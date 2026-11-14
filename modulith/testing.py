@@ -35,6 +35,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import importlib
 import inspect
@@ -129,7 +130,9 @@ def modulith_app() -> Iterator[ModulithTestApp]:
     plugin, and yields a handle exposing what was published and dispatched.
     On teardown the runtime is reset again and every module of the
     application package first imported during the test is dropped from
-    ``sys.modules`` so import-time state can't leak into the next test. The
+    ``sys.modules``, and from its parent package's attributes, which ``from
+    pkg import mod`` reads first, so import-time state can't leak into the
+    next test. The
     package is the one the test configured or bootstrapped (``configure(package=...)``
     or the resolved ``Configuration.package``). For a test that did neither,
     it is the package bootstrap would resolve from ``[tool.modulith] package``,
@@ -163,7 +166,11 @@ def modulith_app() -> Iterator[ModulithTestApp]:
         if package:
             for name in set(sys.modules) - snapshot:
                 if name == package or name.startswith(package + "."):
-                    del sys.modules[name]
+                    module = sys.modules.pop(name)
+                    parent_name, _, attr = name.rpartition(".")
+                    parent = sys.modules.get(parent_name)
+                    if parent is not None and vars(parent).get(attr) is module:
+                        delattr(parent, attr)
 
 
 # ---------------------------------------------------------------------------
@@ -429,8 +436,12 @@ class Scenario:
         # directly on this thread, a stalled trigger would hang within() forever.
         # Python threads can't be force-killed, so an overrun is swallowed
         # (best-effort, matching the coroutine trigger's cancellation) and the
-        # thread is left to finish in the background as a daemon.
-        thread = threading.Thread(target=_invoke, daemon=True)
+        # thread is left to finish in the background as a daemon. A new thread
+        # starts from an empty context, so it runs in a copy of the caller's:
+        # the test's ContextVars (a bound outbox session) reach the trigger.
+        thread = threading.Thread(
+            target=contextvars.copy_context().run, args=(_invoke,), daemon=True
+        )
         thread.start()
         thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
@@ -553,9 +564,10 @@ _ENTRY_POINT_NAME = "modulith"
 def _child_plugin_args(config: pytest.Config) -> list[str]:
     """``-p`` options that load this plugin in the isolated child exactly once.
 
-    The child clears ini ``addopts``, so a plugin loaded there (typical with
-    plugin autoload disabled) would be missing. Loading it under the name the
-    parent used is a no-op when the child registers it anyway. Under any other
+    The parent may have registered it without a ``-p`` the child receives
+    (``pytest.main(plugins=[...])``), and with plugin autoload disabled the
+    child would then run without it. Loading it under the name the parent
+    used is a no-op when the child registers it anyway. Under any other
     name than the entry point, the parent did not autoload the entry point, so
     the child blocks it too: pluggy refuses one module under two names.
     """
@@ -622,13 +634,16 @@ _CHILD_UNSAFE_VALUE_OPTS = {
 
 
 def _forwarded_parent_args(config: pytest.Config) -> list[str]:
-    """The parent invocation's CLI args, minus positional test targets and
-    options that are meaningless or destructive in the isolated child.
+    """The parent's ini ``addopts`` and CLI args, in that order (pytest's own),
+    minus positional test targets and options that are meaningless or
+    destructive in the isolated child.
 
     The child re-runs a single nodeid, so everything else about the parent
     invocation — custom ``pytest_addoption`` flags, ``-m``/``-k`` filters,
     verbosity — must carry over; dropping them would silently revert isolated
-    tests to option defaults. ``--cov*`` options are forwarded verbatim too
+    tests to option defaults. The child clears its own ini ``addopts``
+    (``-o addopts=``) so it receives them only through this filter.
+    ``--cov*`` options are forwarded verbatim too
     but neutralized by the trailing ``--no-cov`` the caller appends: they
     cannot be filtered out here because ``--cov`` takes an optional value
     (``--cov myapp`` is two tokens), so dropping the flag alone would leave a
@@ -640,7 +655,7 @@ def _forwarded_parent_args(config: pytest.Config) -> list[str]:
     positionals = set(config.option.file_or_dir or [])
     forwarded: list[str] = []
     skip_next = False
-    for arg in config.invocation_params.args:
+    for arg in [*config.getini("addopts"), *config.invocation_params.args]:
         if skip_next:
             skip_next = False
             continue
