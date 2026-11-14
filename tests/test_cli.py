@@ -2042,6 +2042,36 @@ def test_outbox_purge_overflow_duration_is_clean_cli_error(make_fake_app, monkey
     assert not isinstance(result.exception, OverflowError)
 
 
+@pytest.mark.parametrize("older_than", ["800000d", "999999999d"])
+def test_outbox_purge_rejects_a_cutoff_before_the_earliest_date(
+    older_than: str, make_fake_app, monkeypatch
+) -> None:
+    """These fit a timedelta, but the cutoff they name (now minus the
+    duration) predates year 1, which no store can compute."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+    outbox.configure(store=StubStore(), serializer=JsonEventSerializer(), start_loop=False)
+
+    result = runner.invoke(app, ["outbox", "purge", "--older-than", older_than])
+
+    assert result.exit_code == 1, result.output
+    assert "too large" in result.stderr
+
+
+def test_outbox_purge_reports_a_bad_duration_before_a_missing_store(
+    make_fake_app, monkeypatch
+) -> None:
+    """Argument validation precedes environment checks, as in verify."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["outbox", "purge", "--older-than", "bogus"])
+
+    assert result.exit_code == 1
+    assert "invalid duration 'bogus'" in result.stderr
+    assert "no outbox store" not in result.stderr
+
+
 def test_dead_letter_list_and_retry_all_are_mutually_exclusive(make_fake_app, monkeypatch) -> None:
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     make_fake_app({"orders": ""})

@@ -42,7 +42,7 @@ import tomllib
 import traceback
 from collections import defaultdict
 from collections.abc import Coroutine
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 from uuid import UUID
@@ -2136,13 +2136,19 @@ def outbox_purge(
     older_than: str = typer.Option("30d", help="e.g. 7d, 24h, 30m"),
 ) -> None:
     """Delete completed publications older than threshold."""
-    _bootstrap_or_exit()
-    _require_outbox_store()
+    # Argument validation precedes environment preconditions, as in verify.
     try:
         threshold = _parse_duration(older_than)
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
+    # The store purges rows completed before now minus the threshold, a date
+    # that must exist.
+    if threshold > datetime.now(UTC) - datetime.min.replace(tzinfo=UTC):
+        typer.echo(f"duration {older_than!r} is too large", err=True)
+        raise typer.Exit(code=1)
+    _bootstrap_or_exit()
+    _require_outbox_store()
     deleted = _run_outbox_command(outbox.purge_completed(threshold))
     typer.echo(f"purged {deleted} completed publication(s) older than {older_than}")
 
