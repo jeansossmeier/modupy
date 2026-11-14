@@ -544,6 +544,61 @@ def test_a_local_name_that_reuses_an_imported_module_name_is_not_the_module(
     assert found == [("no-internal-imports", "36")]
 
 
+def test_a_module_alias_or_getattr_reaches_the_module(make_fake_app) -> None:
+    """``stock = fakeapp.inventory`` then ``stock._internal`` reached the
+    private package unseen, and ``getattr(fakeapp, "inventory")`` hid the
+    whole chain. An alias of anything but a module is not one."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+
+        stock = fakeapp.inventory
+
+
+        def module_alias():
+            return stock._internal.secret()
+
+
+        def local_alias():
+            inv = fakeapp.inventory
+            return inv._internal.secret()
+
+
+        def dynamic():
+            return getattr(fakeapp, "inventory")._internal.secret()
+
+
+        def not_a_module():
+            reserve = fakeapp.inventory.reserve
+            return reserve._cache
+        """,
+        deny_all=True,
+    )
+
+    assert found == [
+        ("no-internal-imports", "13"),
+        ("no-internal-imports", "17"),
+        ("no-internal-imports", "8"),
+        ("undeclared-dependency", "4"),
+    ]
+
+
+def test_a_class_getattr_loads_at_runtime_is_not_a_type_import(make_fake_app) -> None:
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from fakeapp.inventory import models
+
+        item = getattr(models, "Item")()
+
+        def f(stock: models.Stock) -> None: ...
+        """,
+    )
+
+    assert found == [("use-contracts", "6")]
+
+
 def test_audit_counts_an_attribute_walk_once(tmp_path: Path) -> None:
     """A chain from the root package reaches a module the import never named,
     so it is a pattern, once per file as ``from myapp.billing import ...``

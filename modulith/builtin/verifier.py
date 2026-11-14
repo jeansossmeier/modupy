@@ -12,9 +12,12 @@ stays an import of ``<pkg>``. An attribute chain on a name an import binds
 to a module counts as the import it amounts to: after ``import myapp``,
 ``myapp.inventory._internal.x()`` breaks the rules
 ``from myapp.inventory import _internal`` does, and is type-only when only
-``if TYPE_CHECKING:`` imports bind the name. A dynamically computed target
-(a variable, a call result) cannot be resolved statically and is an
-undetected residual limitation, not a guarantee.
+``if TYPE_CHECKING:`` imports bind the name. ``getattr(<chain>, "<name>")``
+with a literal name is read as ``<chain>.<name>``, and a name assigned a
+chain that names a module (``stock = myapp.inventory``) as that module. Any
+other dynamically computed target (a variable assigned more than one way, a
+call result) cannot be resolved statically and is an undetected residual
+limitation, not a guarantee.
 
 The six default rules:
   1. No cross-module *private* imports — ``myapp.orders`` cannot import from
@@ -426,7 +429,7 @@ def _string_arg(call: ast.Call, index: int, keyword: str) -> str | None:
     return None
 
 
-@dataclass
+@dataclass(eq=False)
 class _Scope:
     """The names one function, lambda, comprehension, class or module body binds."""
 
@@ -434,23 +437,22 @@ class _Scope:
     is_class: bool = False
     # name -> (the module an import binds it to, bound only by type-only imports)
     modules: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    # name -> (the dotted chain ``name = <chain>`` assigns, assigned in type-only code)
+    aliases: dict[str, tuple[list[str], bool]] = field(default_factory=dict)
     others: set[str] = field(default_factory=set)  # bound to anything else
     declared: set[str] = field(default_factory=set)  # ``global`` / ``nonlocal``
 
-    def lookup(self, name: str) -> tuple[str, bool] | None:
-        """The module *name* reads as here, or None when it is anything else.
-
-        Flow-insensitive: a name a scope binds to a module and to something
-        else is not taken for the module anywhere in that scope.
-        """
+    def binder(self, name: str) -> _Scope | None:
+        """The scope whose binding of *name* is read here, or None."""
         scope: _Scope | None = self
         while scope is not None:
             # A class body's names are not visible in the functions inside it.
-            if name not in scope.declared and (scope is self or not scope.is_class):
-                if name in scope.others:
-                    return None
-                if name in scope.modules:
-                    return scope.modules[name]
+            if (
+                name not in scope.declared
+                and (scope is self or not scope.is_class)
+                and (name in scope.modules or name in scope.aliases or name in scope.others)
+            ):
+                return scope
             scope = scope.parent
         return None
 
@@ -539,7 +541,7 @@ class _ImportCollector(ast.NodeVisitor):
         # Repeated uses merge into the first: a runtime use makes it runtime.
         uses: dict[tuple[str, ...], ImportRecord] = {}
         for line, parts, type_only, scope in self._attribute_chains:
-            binding = scope.lookup(parts[0])
+            binding = self._module_binding(scope, parts[0])
             if binding is None:
                 continue
             for key, record in self._attribute_records(
@@ -549,13 +551,57 @@ class _ImportCollector(ast.NodeVisitor):
                 first.type_only = first.type_only and record.type_only
         self.records.extend(uses.values())
 
-    def visit_Attribute(self, node: ast.Attribute) -> None:
-        parts = _dotted_ast_name(node)
-        if parts is None:
-            self.generic_visit(node)
-        else:
+    def _module_binding(
+        self, scope: _Scope, name: str, seen: frozenset[tuple[_Scope, str]] = frozenset()
+    ) -> tuple[str, bool] | None:
+        """The module *name* reads as in *scope* and whether only type-only
+        code binds it, or None when it is anything else.
+
+        Flow-insensitive: a name a scope binds to a module and to something
+        else is not taken for the module anywhere in that scope.
+        """
+        binder = scope.binder(name)
+        if binder is None or name in binder.others or (binder, name) in seen:
+            return None
+        if name not in binder.aliases:
+            return binder.modules[name]
+        if name in binder.modules:
+            return None
+        # ``name = <chain>`` binds the module the chain names, if it names one.
+        parts, type_only = binder.aliases[name]
+        found = self._module_binding(binder, parts[0], seen | {(binder, name)})
+        if found is None:
+            return None
+        module, bound_type_only = found
+        for part in parts[1:]:
+            if not self._is_submodule(module, part):
+                return None
+            module = f"{module}.{part}"
+        return module, type_only or bound_type_only
+
+    def _record_chain(self, node: ast.Attribute | ast.Call) -> bool:
+        """Record *node* for resolution in ``visit_Module`` when it is a chain."""
+        parts = _chain_parts(node)
+        if parts is not None:
             chain = (node.lineno, parts, self._type_only_depth > 0, self._scope)
             self._attribute_chains.append(chain)
+        return parts is not None
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if not self._record_chain(node):
+            self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        name = node.targets[0] if len(node.targets) == 1 else None
+        parts = _chain_parts(node.value)
+        if not isinstance(name, ast.Name) or parts is None:
+            self.generic_visit(node)
+            return
+        # Two different chains: which one a use reads depends on the flow.
+        if self._scope.aliases.get(name.id, (parts,))[0] != parts:
+            self._scope.others.add(name.id)
+        self._scope.aliases[name.id] = (parts, self._type_only_depth > 0)
+        self.visit(node.value)
 
     def visit_Name(self, node: ast.Name) -> None:
         if not isinstance(node.ctx, ast.Load):
@@ -719,6 +765,8 @@ class _ImportCollector(ast.NodeVisitor):
             )
 
     def visit_Call(self, node: ast.Call) -> None:
+        if self._record_chain(node):  # ``getattr(<chain>, "<name>")``
+            return
         if self._is_dynamic_import(node.func):
             target = self._dynamic_import_target(node)
             if target is None:
@@ -1069,12 +1117,14 @@ class _NameUsageCollector(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load):
             self.runtime_names.add(node.id)
 
-    def visit_Attribute(self, node: ast.Attribute) -> None:
+    def visit_Attribute(self, node: ast.Attribute | ast.Call) -> None:
         # ``models.Item`` too, the local name of an attribute record.
-        parts = _dotted_ast_name(node)
-        if parts is not None and isinstance(node.ctx, ast.Load):
+        parts = _chain_parts(node)
+        if parts is not None and (isinstance(node, ast.Call) or isinstance(node.ctx, ast.Load)):
             self.runtime_names.add(".".join(parts))
         self.generic_visit(node)
+
+    visit_Call = visit_Attribute  # ``getattr(models, "Item")``
 
 
 def _runtime_loaded_names_by_file(module: ModuleInfo) -> dict[Path, set[str]]:
@@ -1275,6 +1325,26 @@ def _dotted_ast_name(node: ast.expr) -> list[str] | None:
         prefix = _dotted_ast_name(node.value)
         return [*prefix, node.attr] if prefix is not None else None
     return None
+
+
+def _chain_parts(node: ast.expr) -> list[str] | None:
+    """Like ``_dotted_ast_name``, reading ``getattr(a.b, "c")`` with a literal name as ``a.b.c``."""
+    if isinstance(node, ast.Attribute):
+        prefix = _chain_parts(node.value)
+        return [*prefix, node.attr] if prefix is not None else None
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) == 2
+        and not node.keywords
+        and isinstance(name := node.args[1], ast.Constant)
+        and isinstance(name.value, str)
+        and name.value.isidentifier()
+    ):
+        prefix = _chain_parts(node.args[0])
+        return [*prefix, name.value] if prefix is not None else None
+    return _dotted_ast_name(node)
 
 
 def _literal_strings(node: ast.expr | None) -> list[str]:
