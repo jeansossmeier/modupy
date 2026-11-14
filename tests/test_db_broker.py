@@ -2588,6 +2588,97 @@ async def test_database_consumer_health_reports_unexpected_task_exit(engine: Any
         await consumer.stop()
 
 
+class _UnprintableError(Exception):
+    """An exception whose ``__str__`` raises, as a third-party one that skips
+    ``super().__init__`` and formats a missing attribute does."""
+
+    def __str__(self) -> str:
+        return str(self.message)  # type: ignore[attr-defined]
+
+
+def _inventory_consumer(broker: DatabaseBroker) -> DatabaseConsumer:
+    return DatabaseConsumer(
+        broker=broker,
+        bus=InMemoryEventBus(),
+        serializer=JsonEventSerializer(),
+        consumer_name="inventory:1",
+        group="modulith-inventory",
+        targets=["fakeapp.orders.WidgetCreated"],
+    )
+
+
+async def test_database_consumer_health_reports_a_startup_failure_whose_text_cannot_be_produced(
+    engine: Any,
+) -> None:
+    """Formatting the health detail raised instead, replacing the broker's
+    error and leaving the health at "starting"."""
+
+    class FailingSubscribeBroker(DatabaseBroker):
+        async def subscribe(self, targets: Any, consumer_group: str) -> None:
+            raise _UnprintableError(7)
+
+    consumer = _inventory_consumer(FailingSubscribeBroker(engine=engine))
+
+    with pytest.raises(_UnprintableError):
+        await consumer.start()
+
+    assert consumer.health() == ConsumerHealth(
+        ready=False, status="failed", detail="_UnprintableError(7)"
+    )
+
+
+async def test_database_consumer_health_reports_a_task_exit_whose_text_cannot_be_produced(
+    engine: Any,
+) -> None:
+    """Formatting the health detail raised inside the task's done callback,
+    so the health stayed "ready" after the poll loop died."""
+    consumer = _inventory_consumer(DatabaseBroker(engine=engine))
+
+    async def crash() -> None:
+        raise _UnprintableError(7)
+
+    consumer._run = crash  # type: ignore[method-assign]
+    try:
+        await consumer.start()
+
+        async def _failed() -> bool:
+            return consumer.health().status == "failed"
+
+        await _until_async(_failed)
+        assert consumer.health().detail == "_UnprintableError(7)"
+    finally:
+        await consumer.stop()
+
+
+async def test_database_consumer_keeps_polling_after_a_claim_failure_whose_text_cannot_be_produced(
+    engine: Any,
+) -> None:
+    """Recording the failure for the health check raised inside the claim's
+    error handling, so the poll loop died instead of backing off and retrying."""
+
+    class UnprintableClaimBroker(DatabaseBroker):
+        claims = 0
+
+        async def claim_batch(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            self.claims += 1
+            raise _UnprintableError(7)
+
+    broker = UnprintableClaimBroker(engine=engine)
+    consumer = _inventory_consumer(broker)
+    try:
+        await consumer.start()
+
+        async def _retried() -> bool:
+            return broker.claims >= 2
+
+        await _until_async(_retried)
+        assert consumer.health() == ConsumerHealth(
+            ready=False, status="degraded", detail="_UnprintableError(7)"
+        )
+    finally:
+        await consumer.stop()
+
+
 async def test_database_consumer_write_failures_recover_independently(engine: Any) -> None:
     class CompletionFlakyBroker(DatabaseBroker):
         def __init__(self, **kwargs: Any) -> None:

@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, runtime_checkable
 
 from .._consumer import StartLock
+from .._errors import exception_text
 from .._health_failures import HealthFailures
 from .._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
 from ..protocols import ConsumerHealth
@@ -142,7 +143,9 @@ class PollingConsumer(DeliveryDispatch):
                     self._prune_task = asyncio.create_task(self._prune_loop())
         except Exception as exc:
             if not stopped_since():
-                self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
+                self._health = ConsumerHealth(
+                    ready=False, status="failed", detail=exception_text(exc)
+                )
             raise
         if self._health.status == "starting":
             self._health = ConsumerHealth(ready=True, status="ready")
@@ -227,7 +230,7 @@ class PollingConsumer(DeliveryDispatch):
         if self._stopping or task.cancelled():
             return
         error = task.exception()
-        detail = str(error) if error is not None else "poll loop exited unexpectedly"
+        detail = exception_text(error) if error is not None else "poll loop exited unexpectedly"
         self._health = ConsumerHealth(ready=False, status="failed", detail=detail)
         if error is None:
             self._logger.error("%s consumer poll task exited unexpectedly", self._scheme)

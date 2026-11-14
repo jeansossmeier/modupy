@@ -200,6 +200,30 @@ def test_a_check_raising_without_a_message_still_names_the_exception(
     assert check.summary == f"check raised: KeyError() ({raised_at})"
 
 
+def test_a_check_raising_an_exception_whose_text_cannot_be_produced_is_still_reported(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Formatting the error raised inside the handler that keeps one broken
+    check from aborting the rest, so the whole report was lost."""
+    make_fake_app({"orders": ""})
+    configure(package="fakeapp")
+
+    class _UnprintableError(Exception):
+        def __str__(self) -> str:
+            return str(self.message)  # type: ignore[attr-defined]
+
+    def _raise(_rt: object) -> None:
+        raise _UnprintableError(7)
+
+    monkeypatch.setattr("modulith.doctor._check_actuator_token", _raise)
+
+    check = _check(run_doctor(), "actuator token")
+
+    assert check.status == "error"
+    raised_at = f"{__file__}:{_raise.__code__.co_firstlineno + 1}"
+    assert check.summary == f"check raised: _UnprintableError(7) ({raised_at})"
+
+
 def test_a_check_raising_an_os_error_keeps_the_file_name_in_its_summary(
     make_fake_app, monkeypatch: pytest.MonkeyPatch
 ) -> None:

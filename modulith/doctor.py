@@ -35,6 +35,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from ._errors import exception_text
 from .runtime import Runtime
 
 logger = logging.getLogger("modulith.doctor")
@@ -133,12 +134,15 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
             # would bury the report, so it is logged at DEBUG.
             logger.debug("doctor check %r failed", name, exc_info=True)
             raised_at = traceback.extract_tb(exc.__traceback__)[-1]
+            try:
+                error = str(exc) or repr(exc)
+            except Exception:
+                error = exception_text(exc)
             checks.append(
                 HealthCheck(
                     name=name,
                     status="error",
-                    summary=f"check raised: {str(exc) or repr(exc)} "
-                    f"({raised_at.filename}:{raised_at.lineno})",
+                    summary=f"check raised: {error} ({raised_at.filename}:{raised_at.lineno})",
                 )
             )
     return HealthReport(checks=checks)
