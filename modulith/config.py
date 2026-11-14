@@ -311,9 +311,23 @@ def _redact_broker_url(url: object) -> str:
         return "<redacted broker URL>"
 
 
-# The userinfo runs to the last "@" before the path, so a raw password that
-# holds a quote, a space or an "@" is masked whole; the rest stops at either.
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#\n]*@)?[^\s'\"]*")
+# A raw password may hold a quote, a space or an "@", so the userinfo may run
+# past them to the last "@" before the path, and is masked whole; the rest
+# stops at a quote or a space. It runs past one only when it reads as
+# credentials rather than a host and port followed by words holding an "@"
+# ("redis://cache:6379 ; ask ops@example.com"): the text before the first
+# quote or space is "user:password" with a password that is not a port
+# number, or the host after the "@" goes on with a port, path or query.
+_URL_IN_TEXT = re.compile(
+    r"""[A-Za-z][A-Za-z0-9+.-]*://
+    (?:
+        [^\s'"/?#@]*@
+      | [^\s'"/?#@:]*:(?=[^\s'"/?#@]*?[^\d\s'"/?#@;,])[^\n/?#]*@
+      | [^\n/?#]*@(?=[^\s'"/?#@:]*(?::\d|[/?#]))
+    )?
+    [^\s'"]*""",
+    re.VERBOSE,
+)
 
 
 def _redact_urls(text: str) -> str:

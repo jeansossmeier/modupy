@@ -624,6 +624,15 @@ def test_broker_url_redaction_fails_closed_for_unparseable_input(url: str) -> No
         ("url='redis://:TOPSECRET@cache:6379/0'", "url='redis://***@cache:6379/0'"),
         ("mysql+aiomysql://alice:TOP@SECRET@db/app", "<redacted broker URL>"),
         ("see https://sqlalche.me/e/20/e3q8 for details", None),
+        ("connect to redis://:TOP SECRET@cache failed", "connect to redis://***@cache failed"),
+        (
+            "connect to redis://:TOP SECRET@cache:6379 failed",
+            "connect to redis://***@cache:6379 failed",
+        ),
+        (
+            "connect to postgresql+asyncpg://alice:1234 5678@db/app failed",
+            "connect to postgresql+asyncpg://***@db/app failed",
+        ),
     ],
 )
 def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
@@ -631,6 +640,37 @@ def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
 ) -> None:
     """The userinfo runs to the last ``@`` before the host, so a raw password
     holding a quote, a space or an ``@`` is masked whole."""
+    from modulith.config import _redact_urls
+
+    assert _redact_urls(text) == (text if redacted is None else redacted)
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        ("could not connect to redis://cache:6379 ; ask ops@example.com", None),
+        # A port with ";" glued on does not parse, so the URL fails closed.
+        (
+            "could not connect to redis://cache:6379; ask ops@example.com",
+            "could not connect to <redacted broker URL> ask ops@example.com",
+        ),
+        ("broker_url redis://cache:6379 rejected (see @REDIS_URL docs)", None),
+        ("connect to redis://cache refused; mail ops@example.com", None),
+        (
+            "replica redis://primary:6379 user admin@corp failover redis://:pw@standby:6379/1",
+            "replica redis://primary:6379 user admin@corp failover redis://***@standby:6379/1",
+        ),
+        (
+            "redis://alice@cache is down, ping admin@corp",
+            "redis://***@cache is down, ping admin@corp",
+        ),
+    ],
+)
+def test_an_at_sign_in_the_words_after_a_url_is_not_read_as_its_userinfo(
+    text: str, redacted: str | None
+) -> None:
+    """Reading ``host:port ; ask ops@example.com`` as a userinfo would show
+    the wrong host, ``redis://***@example.com``."""
     from modulith.config import _redact_urls
 
     assert _redact_urls(text) == (text if redacted is None else redacted)
