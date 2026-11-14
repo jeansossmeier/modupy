@@ -596,6 +596,7 @@ modulith doctor                             # architecture and operations health
 ```
 
 `k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines).
+`k8s-manifest` and `openapi` refuse to replace an existing output file; pass `--force` to regenerate it.
 Install `modupy[otel]` and configure an OpenTelemetry tracer provider, and every publish and every listener call gets a span.
 
 ## Already have a codebase?

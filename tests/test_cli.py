@@ -4694,6 +4694,54 @@ def test_broker_dead_letter_retry_all_resubmits_a_redis_dead_letter(
 
 
 # ---------------------------------------------------------------------------
+# modulith k8s-manifest / openapi — an existing --output needs --force
+# ---------------------------------------------------------------------------
+
+_HAND_EDITED = "# hand-edited\n"
+
+
+@pytest.fixture
+def generated_output(make_fake_app, monkeypatch, tmp_path) -> Path:
+    """An app both generators accept, and an --output file that already exists."""
+    make_fake_app(
+        {
+            "orders": "from fastapi import APIRouter\nrouter = APIRouter()\n\n"
+            "@router.get('/x')\nasync def x() -> dict[str, str]:\n    return {}\n"
+        }
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+        '[tool.modulith.broker_options]\nurl = "postgresql+asyncpg://u@db/app"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "generated.out"
+    output.write_text(_HAND_EDITED)
+    return output
+
+
+@pytest.mark.parametrize("command", ["k8s-manifest", "openapi"])
+def test_generated_output_does_not_replace_an_existing_file_without_force(
+    command: str, generated_output: Path
+) -> None:
+    result = runner.invoke(app, [command, "--output", str(generated_output)])
+
+    assert result.exit_code == 1, result.output
+    assert f"{generated_output} already exists" in result.stderr
+    assert "--force" in result.stderr
+    assert generated_output.read_text() == _HAND_EDITED
+
+
+@pytest.mark.parametrize("command", ["k8s-manifest", "openapi"])
+def test_generated_output_replaces_an_existing_file_with_force(
+    command: str, generated_output: Path
+) -> None:
+    result = runner.invoke(app, [command, "--output", str(generated_output), "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert generated_output.read_text() != _HAND_EDITED
+
+
+# ---------------------------------------------------------------------------
 # modulith migrate
 # ---------------------------------------------------------------------------
 

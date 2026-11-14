@@ -1150,8 +1150,8 @@ modulith verify [--mode=strict|ratchet] [--baseline=PATH] [--update-baseline] [-
 modulith docs [--output-dir=DIR]
 modulith audit [PATH] [--output=FILE] [--force]
 modulith extract MODULE [--output=DIR] [--force]
-modulith k8s-manifest [--output=FILE] [--image=IMAGE] [--namespace=NAME] [--port=PORT] [--host=HOST]
-modulith openapi [--output=FILE] [--title=TITLE] [--api-version=VERSION]
+modulith k8s-manifest [--output=FILE] [--image=IMAGE] [--namespace=NAME] [--port=PORT] [--host=HOST] [--force]
+modulith openapi [--output=FILE] [--title=TITLE] [--api-version=VERSION] [--force]
 modulith doctor [--baseline=PATH]
 modulith migrate [REVISION] [--url=URL] [--schema=SCHEMA]
 modulith outbox status
@@ -1177,7 +1177,9 @@ names are RFC-1123 labels with stable hashes for long inputs, ports must be
 1–65535, only supported broker environment contracts are emitted, and the
 contracts module is passed explicitly. OpenAPI generation requires the
 `fastapi` extra and rejects incompatible collisions or duplicate operation IDs
-instead of silently discarding definitions.
+instead of silently discarding definitions. Like `audit`, `k8s-manifest` and
+`openapi` exit 1 without writing when their `--output` file already exists,
+unless `--force` is passed.
 
 ### Exit codes
 

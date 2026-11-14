@@ -1106,6 +1106,8 @@ mkdir -p k8s   # k8s-manifest does not create the output directory
 modulith k8s-manifest --output k8s/modulith.yaml --image myapp:1.0.0 --namespace prod
 ```
 
+An existing `--output` file is not replaced: the command exits 1 without writing unless you pass `--force`, as `modulith audit` does. Regenerating into the same file therefore needs `--force`.
+
 Each pod runs one worker, so the Ingress and the Services do the routing that the proxy does under `modulith run`.
 
 ```mermaid
@@ -1361,8 +1363,10 @@ are deduplicated, but incompatible paths, components, top-level metadata,
 schema-key collisions, and duplicate operation IDs fail generation rather than
 discarding a definition. Install `modupy[fastapi]`; without FastAPI the command
 exits with that actionable installation instruction. Options: `--output`
-(default `openapi.json`), `--title` (default: the app package name), and
-`--api-version` (default: `[project].version`, else `0.0.0`). Because generation
+(default `openapi.json`), `--title` (default: the app package name),
+`--api-version` (default: `[project].version`, else `0.0.0`), and `--force`
+(replace an existing `--output` file, which the command otherwise refuses to
+overwrite, exiting 1). Because generation
 imports application modules, run it only against trusted source. Alternatively,
 keep a checked-in schema generated from the single-process app.
 

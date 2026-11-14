@@ -1425,10 +1425,37 @@ def extract(
 def _exit_output_exists(output: Path) -> NoReturn:
     typer.echo(
         f"error: {output} already exists; pass --force to overwrite it or --output to "
-        "write the report elsewhere.",
+        "write it elsewhere.",
         err=True,
     )
     raise typer.Exit(code=1)
+
+
+def _write_output(output: Path, text: str, *, force: bool, what: str) -> None:
+    """Write a generated ``--output`` file, replacing an existing one only with ``force``.
+
+    Callers check ``output.is_file()`` before their slow work; the exclusive
+    create here closes the window between that check and the write. An
+    existing non-file (a device such as /dev/null) holds nothing to lose and
+    still opens for writing.
+    """
+    mode = "w" if force or (output.exists() and not output.is_file()) else "x"
+    try:
+        with output.open(mode, encoding="utf-8") as output_file:
+            output_file.write(text)
+    except FileExistsError:
+        _exit_output_exists(output)
+    except OSError as exc:
+        # An --output path in a nonexistent directory (or otherwise
+        # unwritable) is a user/filesystem error per the documented exit
+        # codes — exit 1 with guidance, never the raw traceback + exit 2
+        # reserved for internal bugs (mirrors _write_baseline_or_exit).
+        typer.echo(
+            f"error: could not write {what} to {output} ({exc}). "
+            "Create the directory or pass a writable --output path.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
 
 
 @app.command()
@@ -1472,25 +1499,7 @@ def audit(
     root = find_audit_root(Path(".")) if path is None else path
     result = audit_codebase(root, contracts_module=cfg.contracts_module)
     report = render_report(result)
-    # Exclusive create closes the window between the is_file check above and
-    # the write; an existing non-file (a device) still opens for writing.
-    mode = "w" if force or (output.exists() and not output.is_file()) else "x"
-    try:
-        with output.open(mode, encoding="utf-8") as report_file:
-            report_file.write(report)
-    except FileExistsError:
-        _exit_output_exists(output)
-    except OSError as exc:
-        # An --output path in a nonexistent directory (or otherwise
-        # unwritable) is a user/filesystem error per the documented exit
-        # codes — exit 1 with guidance, never the raw traceback + exit 2
-        # reserved for internal bugs (mirrors _write_baseline_or_exit).
-        typer.echo(
-            f"error: could not write audit report to {output} ({exc}). "
-            "Create the directory or pass a writable --output path.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
+    _write_output(output, report, force=force, what="audit report")
     typer.echo(f"audited {result.audited_root}")
     warning = single_module_warning(result)
     if warning is not None:
@@ -1518,6 +1527,7 @@ def k8s_manifest(
     namespace: str | None = typer.Option(None, help="Kubernetes namespace for every object"),
     port: int = typer.Option(8000, help="Container port every worker listens on"),
     host: str | None = typer.Option(None, help="Ingress host"),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
     """Generate Kubernetes Deployment/Service/Ingress manifests.
 
@@ -1525,10 +1535,14 @@ def k8s_manifest(
     topology, plus a single Ingress fanning out `/<module>` paths to each
     module's Service. The broker connection URL is never embedded in the
     manifest — see the generated header comment for the `kubectl create
-    secret` commands to run once per cluster/namespace.
+    secret` commands to run once per cluster/namespace. Exits 1 without
+    writing when the --output file already exists, unless --force is passed.
     """
     from . import k8s
 
+    to_stdout = str(output) == "-"
+    if not to_stdout and output.is_file() and not force:
+        _exit_output_exists(output)
     _runtime.configure(topology="processes")
     rt = _bootstrap_or_exit()
     cfg = rt.config
@@ -1556,19 +1570,11 @@ def k8s_manifest(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    if str(output) == "-":
+    if to_stdout:
         typer.echo(manifest, nl=False)
         return
 
-    try:
-        output.write_text(manifest, encoding="utf-8")
-    except OSError as exc:
-        typer.echo(
-            f"error: could not write manifest to {output} ({exc}). "
-            "Create the directory or pass a writable --output path.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
+    _write_output(output, manifest, force=force, what="manifest")
     typer.echo(f"wrote {len(specs)} module manifest(s) to {output}")
 
 
@@ -1628,6 +1634,7 @@ def openapi(
     api_version: str | None = typer.Option(
         None, help="Spec version (default: [project].version, else 0.0.0)"
     ),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
     """Aggregate every module's OpenAPI document into one build-time spec.
 
@@ -1637,9 +1644,13 @@ def openapi(
     offline: importing each module, generating its document in isolation,
     and merging them (schema names prefixed per module to avoid collisions)
     into one JSON file suitable for a gateway, an API portal, or
-    client-generation tooling.
+    client-generation tooling. Exits 1 without writing when the --output
+    file already exists, unless --force is passed.
     """
     from . import openapi as openapi_module
+
+    if output.is_file() and not force:
+        _exit_output_exists(output)
 
     try:
         from fastapi.openapi.models import OpenAPI as FastAPIOpenAPI
@@ -1688,15 +1699,7 @@ def openapi(
         typer.echo(f"error: could not merge OpenAPI documents: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    try:
-        output.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
-    except OSError as exc:
-        typer.echo(
-            f"error: could not write OpenAPI document to {output} ({exc}). "
-            "Create the directory or pass a writable --output path.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
+    _write_output(output, json.dumps(merged, indent=2) + "\n", force=force, what="OpenAPI document")
 
     typer.echo(f"wrote OpenAPI for {len(docs)} module(s) to {output}")
     if skipped:
