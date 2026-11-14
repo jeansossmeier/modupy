@@ -586,6 +586,27 @@ async def test_list_dead_letters_ignores_streams_of_another_prefix(
         await theirs.close()
 
 
+async def test_dead_letters_of_a_prefix_extending_ours_with_a_dot_are_not_ours(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """``<prefix>.*.dead`` also matches the dead streams of ``<prefix>.staging``,
+    so a deployment listed another's dead letters under a wrong target and
+    re-added them to that deployment's live stream."""
+    ours = _broker(redis_url, redis_key_prefix)
+    theirs = _broker(redis_url, f"{redis_key_prefix}.staging")
+    try:
+        await _dead_letter_one(theirs, _TARGET, "g", b"x")
+
+        assert await ours.list_dead_letters() == []
+        assert await ours.retry_dead_letters() == 0
+        [dead] = await theirs.list_dead_letters()
+        assert dead.target == _TARGET
+        assert await redis_client.xlen(f"{redis_key_prefix}.staging.{_TARGET}.dead") == 1
+    finally:
+        await ours.close()
+        await theirs.close()
+
+
 async def test_list_dead_letters_pages_by_cursor_without_gaps_or_repeats(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
