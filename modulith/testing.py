@@ -579,6 +579,23 @@ def _child_plugin_args(config: pytest.Config) -> list[str]:
     return args
 
 
+def _phase_hook(item: pytest.Item, name: str) -> Any:
+    """*item*'s hook *name* without pytest's ``runner`` and ``skipping`` plugins.
+
+    Their implementations set up the test's fixtures, run its body and
+    evaluate its skip and xfail marks, all of which happen in the child. The
+    other plugins' implementations still run here, so the state they keep
+    for the reports of the isolated test is in place. Conftests that do not
+    apply to the item stay out, as through ``item.ihook``.
+    """
+    pm = item.config.pluginmanager
+    applies = {impl.plugin for impl in getattr(item.ihook, name).get_hookimpls()}
+    others = {impl.plugin for impl in getattr(pm.hook, name).get_hookimpls()} - applies
+    return pm.subset_hook_caller(
+        name, remove_plugins=[*others, pm.get_plugin("runner"), pm.get_plugin("skipping")]
+    )
+
+
 class _IsolatedResultWriter:
     """Child-side plugin: record each report's outcome for the parent."""
 
@@ -622,13 +639,24 @@ _CHILD_UNSAFE_FLAGS = {
     "--sw-reset",
     "--sw-skip",
     "--clean-alluredir",  # would empty the parent's allure results mid-run
+    # Without it pytest-json-report stays off, its other options inert; one of
+    # them (--json-report-omit) takes several values, so it cannot be dropped.
+    "--json-report",
+    "--benchmark-autosave",
+    # pytest-xdist's looponfail would rerun the child's test on every file
+    # change until the timeout kills it.
+    "-f",
+    "--looponfail",
 }
 # Unsafe options that take a value (possibly as a separate argv token). Report
 # options: the child's outcome reaches the parent's reports through the result
 # file, while the child itself, run from the rootdir, would leave a stray report
 # there or truncate one the parent streams to (``--report-log``).
-# shortcut: pytest's own and the common report plugins' output options only;
-# add another plugin's here when it writes a file per run.
+# shortcut: pytest's options and those of junitxml, report-log, html, allure,
+# json-report, benchmark and xdist only, matched as whole tokens (a short flag
+# in a cluster such as -vf passes); add another plugin's when it writes a file
+# per run. pytest-benchmark still makes its storage directory, empty, in the
+# child, as in every run; --benchmark-storage stays for --benchmark-compare.
 _CHILD_UNSAFE_VALUE_OPTS = {
     "--basetemp",
     "--lfnf",
@@ -638,6 +666,14 @@ _CHILD_UNSAFE_VALUE_OPTS = {
     "--report-log",
     "--html",
     "--alluredir",
+    "--benchmark-json",
+    "--benchmark-save",
+}
+# Unsafe options whose value is optional: as in the parent's own parse, the
+# next token is their value unless it is an option.
+_CHILD_UNSAFE_OPTIONAL_VALUE_OPTS = {
+    "--benchmark-histogram",
+    "--benchmark-cprofile-dump",
 }
 
 
@@ -652,28 +688,33 @@ def _forwarded_parent_args(config: pytest.Config) -> list[str]:
     tests to option defaults. The child clears its own ini ``addopts``
     (``-o addopts=``) and runs without ``PYTEST_ADDOPTS``, so it receives them
     only through this filter. ``--cov*`` options are forwarded verbatim too
-    but neutralized by the trailing ``--no-cov`` the caller appends: they
-    cannot be filtered out here because ``--cov`` takes an optional value
-    (``--cov myapp`` is two tokens), so dropping the flag alone would leave a
-    stray positional in the child. Positional targets are
-    identified by membership in ``config.option.file_or_dir`` (an option
-    *value* that string-equals a positional target would be dropped too —
-    a heuristic, but pytest itself offers no cleaner split).
+    but neutralized by the trailing ``--no-cov`` the caller appends, so the
+    child writes no coverage report or data file of its own; coverage started
+    in it as in any subprocess of the run (pytest-cov 6's ``.pth``, coverage's
+    ``patch = subprocess``) still adds its lines to the parent's data.
+    Positional targets are identified by membership in
+    ``config.option.file_or_dir`` (an option *value* that string-equals a
+    positional target would be dropped too — a heuristic, but pytest itself
+    offers no cleaner split).
     """
     positionals = set(config.option.file_or_dir or [])
     forwarded: list[str] = []
-    skip_next = False
+    skip_next = skip_value = False
     for arg in [
         *config.getini("addopts"),
         *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
         *config.invocation_params.args,
     ]:
-        if skip_next:
-            skip_next = False
+        if skip_next or (skip_value and not arg.startswith("-")):
+            skip_next = skip_value = False
             continue
+        skip_value = False
         base = arg.split("=", 1)[0]
         if base in _CHILD_UNSAFE_VALUE_OPTS:
             skip_next = "=" not in arg
+            continue
+        if base in _CHILD_UNSAFE_OPTIONAL_VALUE_OPTS:
+            skip_value = "=" not in arg
             continue
         if base in _CHILD_UNSAFE_FLAGS:
             continue
@@ -733,8 +774,9 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     synthesize a report from the child's exit code and the outcome it
     records to a private result file, so a skip or xfail stays one and a
     child that ran no test, or exited before the test finished, fails.
-    Setup and teardown reports bracket that call report, as in pytest's own
-    protocol. Retries (``--reruns``) happen inside the child; only the
+    Setup and teardown reports bracket that call report, and other plugins'
+    hooks for each phase run, as in pytest's own protocol (see
+    ``_phase_hook``). Retries (``--reruns``) happen inside the child; only the
     attempt it finishes with decides the outcome. Returning ``None`` for
     every other case hands control straight back to pytest's default
     protocol, so unmarked tests are completely unaffected.
@@ -788,6 +830,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
 
     def _outcome() -> dict[str, Any] | None:
         """Run the child; return its skip/xfail/xpass record, or None for a pass."""
+        _phase_hook(item, "pytest_runtest_call")(item=item)
         raw_timeout = item.config.getini("modulith_isolated_timeout")
         try:
             timeout = float(raw_timeout)
@@ -854,41 +897,38 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
             None,
         )
 
-    def _report_phase(when: typing.Literal["setup", "teardown"], func: Callable[[], None]) -> None:
+    def _report_phase(
+        when: typing.Literal["setup", "teardown"], func: Callable[[], None]
+    ) -> pytest.TestReport:
         phase = CallInfo.from_call(
             func, when=when, reraise=(pytest.exit.Exception, KeyboardInterrupt)
         )
-        ihook.pytest_runtest_logreport(
-            report=ihook.pytest_runtest_makereport(item=item, call=phase)
-        )
+        phase_report: pytest.TestReport = ihook.pytest_runtest_makereport(item=item, call=phase)
+        ihook.pytest_runtest_logreport(report=phase_report)
+        return phase_report
 
-    # Setup, call and teardown reports go through makereport in that order, as
-    # in _pytest.runner.runtestprotocol: pytest-rerunfailures starts its
-    # per-attempt state on the setup report and fails on a call report that
-    # arrives first. Nothing is set up in this process, so setup trivially passes.
-    _report_phase("setup", lambda: None)
-    call = CallInfo.from_call(_outcome, when="call")
-    report = ihook.pytest_runtest_makereport(item=item, call=call)
-    # skip/xfail marks are evaluated in the child only, so its record decides
-    # the outcome; the parent-side report alone would read every one as passed.
-    child = call.result if call.excinfo is None else None
-    if child is not None:
-        report.outcome = child["outcome"]
-        longrepr = child["longrepr"]
-        report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
-        if child["wasxfail"] is not None:
-            report.wasxfail = child["wasxfail"]
-    ihook.pytest_runtest_logreport(report=report)
-    # The test body ran entirely in the child, so this item's per-test
-    # plugin hooks (setup/teardown) never ran here. We must still reconcile
-    # the fixture stack to nextitem, or the next item's setup trips
-    # "previous item was not torn down properly". Drive SetupState directly
-    # rather than the pytest_runtest_teardown hook: the latter also invokes
-    # other plugins' teardown (e.g. logging's caplog stash cleanup) whose
-    # matching setup we skipped. teardown_exact only finalizes the collector
-    # stack and does not require this item to have been set up. A finalizer
-    # that fails is this item's teardown error, as for an inline test.
-    _report_phase("teardown", lambda: item.session._setupstate.teardown_exact(nextitem))
+    # Each phase runs its hooks, then makereport and logreport, in the order of
+    # _pytest.runner.runtestprotocol: plugins carry per-test state from one to
+    # the next (pytest-rerunfailures starts its per-attempt state on the setup
+    # report, pytest-json-report reads in makereport what its phase hook made).
+    if _report_phase("setup", lambda: _phase_hook(item, "pytest_runtest_setup")(item=item)).passed:
+        call = CallInfo.from_call(_outcome, when="call")
+        report = ihook.pytest_runtest_makereport(item=item, call=call)
+        # skip/xfail marks are evaluated in the child only, so its record decides
+        # the outcome; the parent-side report alone would read every one as passed.
+        child = call.result if call.excinfo is None else None
+        if child is not None:
+            report.outcome = child["outcome"]
+            longrepr = child["longrepr"]
+            report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
+            if child["wasxfail"] is not None:
+                report.wasxfail = child["wasxfail"]
+        ihook.pytest_runtest_logreport(report=report)
+    # The whole teardown hook, pytest's runner included: its teardown_exact
+    # reconciles the fixture stack to nextitem (or the next item's setup trips
+    # "previous item was not torn down properly") and needs no setup of this
+    # item. A finalizer that fails is this item's teardown error, as inline.
+    _report_phase("teardown", lambda: ihook.pytest_runtest_teardown(item=item, nextitem=nextitem))
     ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
     return True
 

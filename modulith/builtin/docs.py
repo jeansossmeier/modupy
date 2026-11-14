@@ -407,8 +407,8 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     canvas lists them as defined instead for the contracts module, which holds
     event types and publishes none); the event type annotated on the first
     parameter of each ``@listener`` handler is what it consumes. Test
-    directories are skipped, as by ``modulith audit``: a test that publishes an
-    event does not make the module its publisher. Names only
+    directories and virtualenvs are skipped, as by ``modulith audit``: a test
+    that publishes an event does not make the module its publisher. Names only
     (the canvas lists names), de-duplicated and sorted. Modules following the
     ``@event``/``@listener`` API but shipping no ``_manifest.py`` still get
     their event topology documented.
@@ -448,7 +448,7 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
 
 
 def _parsed_sources(root: Path) -> Iterator[ast.Module]:
-    """The parsed ``.py`` files under *root*, test and build directories skipped."""
+    """The parsed ``.py`` files under *root*, test directories and virtualenvs skipped."""
     for path in _iter_py_files(root):
         # The audit keeps a tests *package* as a module of the application;
         # a module's own tests publish only to drive other modules' listeners.

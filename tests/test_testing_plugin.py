@@ -646,7 +646,13 @@ def test_isolated_child_receives_the_ini_addopts(pytester) -> None:
             parser.addoption("--flavor", default="plain")
         """
     )
-    pytester.makeini("[pytest]\naddopts = --flavor=spicy --lf -W error::UserWarning\n")
+    # pytest-asyncio warns in pytest_configure when the loop scope is unset,
+    # and since pytest 9.2 an ini -W error filter already applies there.
+    pytester.makeini(
+        "[pytest]\n"
+        "addopts = --flavor=spicy --lf -W error::UserWarning\n"
+        "asyncio_default_fixture_loop_scope = function\n"
+    )
     pytester.makepyfile(
         test_addopts="""
         import warnings
@@ -831,6 +837,82 @@ def test_isolated_child_leaves_the_parents_report_log_whole(
     assert calls == ["test_a_before", "test_b_isolated", "test_c_after"]
 
 
+def test_isolated_tests_appear_once_in_the_parents_json_report(pytester, monkeypatch) -> None:
+    """pytest-json-report keeps per-phase state that its setup, call and
+    teardown hooks create and its makereport hook reads, so an isolated test
+    reported without those hooks crashed the whole session. The parent's report
+    records each isolated test once with the child's outcome, and the child,
+    run from the rootdir, writes no report of its own there."""
+    import json
+
+    pytest.importorskip("pytest_jsonreport")
+    pytester.makeini("[pytest]\n")
+    pytester.makepyfile(
+        test_json_report="""
+        import pytest
+
+        def test_inline():
+            pass
+
+        @pytest.mark.modulith_isolated
+        def test_isolated_passes():
+            pass
+
+        @pytest.mark.modulith_isolated
+        def test_isolated_skips():
+            pytest.skip("child outcome")
+
+        @pytest.mark.modulith_isolated
+        def test_isolated_fails():
+            assert False
+        """
+    )
+    sub = pytester.mkdir("sub")
+    monkeypatch.chdir(sub)
+
+    result = pytester.runpytest(
+        "../test_json_report.py", "--json-report", "--json-report-file=report.json"
+    )
+
+    result.assert_outcomes(passed=2, skipped=1, failed=1)
+    assert not (pytester.path / "report.json").exists()
+    tests = json.loads((sub / "report.json").read_text())["tests"]
+    assert [(t["nodeid"].split("::")[1], t["outcome"]) for t in tests] == [
+        ("test_inline", "passed"),
+        ("test_isolated_passes", "passed"),
+        ("test_isolated_skips", "skipped"),
+        ("test_isolated_fails", "failed"),
+    ]
+
+
+def test_isolated_test_errors_without_a_child_when_a_setup_hook_fails(pytester) -> None:
+    """Other plugins' setup hooks run in the parent, as for an inline test; one
+    that raises is the test's setup error, and the child never starts."""
+    pytester.makeconftest(
+        """
+        def pytest_runtest_setup(item):
+            raise RuntimeError("plugin setup failed")
+        """
+    )
+    pytester.makepyfile(
+        test_setup_hook="""
+        import pathlib
+
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated():
+            pathlib.Path("child-ran").touch()
+        """
+    )
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines(["*RuntimeError: plugin setup failed*"])
+    assert not (pytester.path / "child-ran").exists()
+
+
 @pytest.mark.parametrize(
     ("ini_addopts", "env_addopts", "autoload"),
     [
@@ -867,6 +949,153 @@ def test_isolated_child_runs_in_process_under_an_inherited_xdist_option(
     result = pytester.runpytest()
 
     result.assert_outcomes(passed=2)
+
+
+def test_isolated_child_does_not_loop_on_an_inherited_looponfail(pytester) -> None:
+    """In pytest-xdist's looponfail worker the option is off, but an ini or
+    ``PYTEST_ADDOPTS`` ``-f`` still reaches the options the child inherits; the
+    child would then loop waiting for file changes until it is killed."""
+    pytest.importorskip("xdist")
+    pytester.makeini("[pytest]\naddopts = -f\nmodulith_isolated_timeout = 30\n")
+    # Runs this session once, as the looponfail worker does.
+    pytester.makeconftest(
+        """
+        import os
+
+        import pytest
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_cmdline_main(config):
+            if os.environ.get("MODULITH_ISOLATED_SUBPROCESS") != "1":
+                config.option.looponfail = False
+        """
+    )
+    pytester.makepyfile(
+        test_looponfail="""
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated():
+            pass
+        """
+    )
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    "bench_args",
+    [
+        pytest.param(
+            [
+                *("--benchmark-json", "bench.json", "--benchmark-save=named"),
+                *("--benchmark-cprofile-dump", "prof"),
+            ],
+            id="values",
+        ),
+        pytest.param(
+            ["--benchmark-json=bench.json", "--benchmark-autosave", "--benchmark-cprofile-dump"],
+            id="bare",
+        ),
+    ],
+)
+def test_isolated_child_writes_no_benchmark_output(
+    pytester, monkeypatch, bench_args: list[str]
+) -> None:
+    """pytest-benchmark's output options would make the child, run from the
+    rootdir, save a run, a JSON report and profiles of its own there. A token
+    after an option whose value is optional is its value, as in the parent's
+    own parse, unless it is an option."""
+    pytest.importorskip("pytest_benchmark")
+    pytester.makeini("[pytest]\n")
+    pytester.makeconftest(
+        """
+        def pytest_addoption(parser):
+            parser.addoption("--flavor", default="plain")
+        """
+    )
+    pytester.makepyfile(
+        test_bench="""
+        import pytest
+
+        def test_inline(benchmark):
+            benchmark(sum, range(10))
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(benchmark, request):
+            assert request.config.getoption("flavor") == "spicy"
+            benchmark(sum, range(10))
+        """
+    )
+    sub = pytester.mkdir("sub")
+    monkeypatch.chdir(sub)
+
+    result = pytester.runpytest(
+        "../test_bench.py",
+        "--benchmark-storage=file://store",
+        "--benchmark-cprofile=ncalls",
+        *bench_args,
+        "--flavor=spicy",
+    )
+
+    result.assert_outcomes(passed=2)
+    assert (sub / "bench.json").exists()
+    assert not (pytester.path / "bench.json").exists()
+    assert not list((pytester.path / "store").rglob("*.json"))
+    assert not list(pytester.path.glob("*.prof"))
+
+
+def test_isolated_child_adds_its_coverage_to_the_parents_and_writes_none(tmp_path) -> None:
+    """The child runs with ``--no-cov``: no report and no data file of its own
+    under the rootdir. Coverage started in it as in any subprocess of the run
+    (``patch = subprocess``) still adds its lines to the parent's data."""
+    import re
+    import subprocess
+    import sys
+
+    pytest.importorskip("pytest_cov")
+    pytest.importorskip("coverage", minversion="7.10")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text(
+        "def used():\n    return 1\n\n\ndef isolated_only():\n    return 2\n", encoding="utf-8"
+    )
+    (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = .\n", encoding="utf-8")
+    (tmp_path / ".coveragerc").write_text("[run]\npatch = subprocess\n", encoding="utf-8")
+    (tmp_path / "test_cov.py").write_text(
+        "import pytest\n"
+        "import pkg\n"
+        "\n"
+        "def test_inline():\n"
+        "    assert pkg.used() == 1\n"
+        "\n"
+        "@pytest.mark.modulith_isolated\n"
+        "def test_isolated():\n"
+        "    assert pkg.isolated_only() == 2\n",
+        encoding="utf-8",
+    )
+    sub = tmp_path / "sub"
+    sub.mkdir()
+
+    completed = subprocess.run(
+        [
+            *(sys.executable, "-m", "pytest", "-q", "../test_cov.py"),
+            *("--cov=pkg", "--cov-config=../.coveragerc", "--cov-report=term-missing"),
+            "--cov-report=xml:cov.xml",
+        ],
+        cwd=str(sub),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 0, output
+    assert re.search(r"__init__\.py\s+4\s+0\s+100%", output), output
+    assert (sub / "cov.xml").exists()
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith((".coverage.", "cov"))] == []
+    assert not (tmp_path / ".coverage").exists()
 
 
 def test_isolated_child_runs_its_test_under_selection_options_in_pytest_addopts(
