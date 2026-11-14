@@ -35,30 +35,6 @@ def _version_table(name: str, schema: str | None) -> Table:
     return Table(name, MetaData(), Column("version_num", String(32)), schema=schema)
 
 
-def read_revision_table(
-    connection: Connection, schema: str | None
-) -> tuple[str, frozenset[str]] | None:
-    """The table that tracks modulith's revision, with the chain revisions it holds.
-
-    The first of ``modulith_alembic_version`` and ``alembic_version`` holding a
-    chain revision wins, so an install not yet moved is found even beside an
-    empty ``modulith_alembic_version`` left by an interrupted move. With no
-    chain revision anywhere, the first existing table is returned with an
-    empty set; ``None`` means neither table exists.
-    """
-    inspector = inspect(connection)
-    empty: tuple[str, frozenset[str]] | None = None
-    for name in (VERSION_TABLE, LEGACY_VERSION_TABLE):
-        if inspector.has_table(name, schema=schema):
-            table = _version_table(name, schema)
-            stored: list[str] = list(connection.execute(select(table.c.version_num)).scalars())
-            revisions = frozenset(stored) & chain_revisions()
-            if revisions:
-                return name, revisions
-            empty = empty or (name, revisions)
-    return empty
-
-
 # The revisions before 0003_outbox_claim_leases, the first to add a column to
 # event_publications. Leaving one of them in alembic_version is safe whoever
 # wrote it, since the chain then runs from base and 0001-0004 skip what exists;
@@ -69,7 +45,14 @@ _BEFORE_LEASE_COLUMNS = frozenset({"0001_initial", "0002_broker_message"})
 def _chain_written(
     connection: Connection, schema: str | None, revisions: frozenset[str]
 ) -> frozenset[str]:
-    """The ``revisions`` this chain can have recorded beside the outbox table there."""
+    """The ``revisions`` in ``alembic_version`` this chain can have recorded.
+
+    Only beside the ``event_publications`` table every chain revision creates,
+    and an id before ``0003_outbox_claim_leases`` only while that table lacks
+    the ``claim_owner`` column 0003 adds. Otherwise the table came from
+    ``create_all`` or the application's own migration, and an id such as
+    ``0001_initial`` belongs to the application's own history.
+    """
     inspector = inspect(connection)
     if not inspector.has_table("event_publications", schema=schema):
         return frozenset()
@@ -79,33 +62,50 @@ def _chain_written(
     return revisions
 
 
+def read_revision_table(
+    connection: Connection, schema: str | None
+) -> tuple[str, frozenset[str]] | None:
+    """The table that tracks modulith's revision, with the chain revisions it holds.
+
+    The first of ``modulith_alembic_version`` and ``alembic_version`` holding a
+    chain revision wins, so an install not yet moved is found even beside an
+    empty ``modulith_alembic_version`` left by an interrupted move. A chain id
+    in ``alembic_version`` counts only where modulith can have written it (see
+    ``_chain_written``). With no chain revision anywhere, the first existing
+    table is returned with an empty set; ``None`` means neither table exists.
+    """
+    inspector = inspect(connection)
+    empty: tuple[str, frozenset[str]] | None = None
+    for name in (VERSION_TABLE, LEGACY_VERSION_TABLE):
+        if inspector.has_table(name, schema=schema):
+            table = _version_table(name, schema)
+            stored: list[str] = list(connection.execute(select(table.c.version_num)).scalars())
+            revisions = frozenset(stored) & chain_revisions()
+            if revisions and name == LEGACY_VERSION_TABLE:
+                revisions = _chain_written(connection, schema, revisions)
+            if revisions:
+                return name, revisions
+            empty = empty or (name, revisions)
+    return empty
+
+
 def move_legacy_revision(migration_context: MigrationContext, schema: str | None) -> None:
     """Move modulith's revision out of ``alembic_version`` into its own table.
 
     Runs inside the migration transaction when the dialect has transactional
     DDL; otherwise it commits its own transaction before the upgrade starts.
-
-    A chain revision id there is moved only beside the ``event_publications``
-    table every chain revision creates, and an id before
-    ``0003_outbox_claim_leases`` only while that table lacks the
-    ``claim_owner`` column 0003 adds. Otherwise the table came from
-    ``create_all`` or the application's own migration, and an id such as
-    ``0001_initial`` belongs to the application's own history.
+    An application's revision there, one ``read_revision_table`` does not
+    count as modulith's even if it shares a chain id, stays.
     """
     connection = migration_context.connection
     assert connection is not None
     inside_migration_transaction = connection.in_transaction()
     found = read_revision_table(connection, schema)
-    moved = (
-        _chain_written(connection, schema, found[1])
-        if found is not None and found[0] == LEGACY_VERSION_TABLE and found[1]
-        else frozenset()
-    )
-    if moved:
-        for revision in sorted(moved):
+    if found is not None and found[0] == LEGACY_VERSION_TABLE and found[1]:
+        for revision in sorted(found[1]):
             migration_context.stamp(_script_directory(), revision)
         legacy = _version_table(LEGACY_VERSION_TABLE, schema)
-        connection.execute(legacy.delete().where(legacy.c.version_num.in_(moved)))
+        connection.execute(legacy.delete().where(legacy.c.version_num.in_(found[1])))
         remaining = connection.execute(select(func.count()).select_from(legacy)).scalar_one()
         if remaining == 0:
             legacy.drop(connection)

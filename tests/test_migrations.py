@@ -772,3 +772,27 @@ def test_read_revision_table_finds_the_revision_in_either_layout(tmp_path: Path)
     assert read(interrupted) == ("alembic_version", frozenset({"0003_outbox_claim_leases"}))
     assert read(business) == ("alembic_version", frozenset())
     assert read(tmp_path / "empty.db") is None
+
+
+def test_read_revision_table_leaves_a_business_revision_named_like_a_modulith_one(
+    tmp_path: Path,
+) -> None:
+    """The named-schema guard reads public's history with it, so an application's
+    own 0001_initial, which the upgrade itself leaves alone, blocked the move."""
+    from sqlalchemy import create_engine
+
+    from modulith.adapters.migrations.version_table import read_revision_table
+
+    alone = tmp_path / "alone.db"
+    _legacy_install(alone, None, "0001_initial")
+    beside_create_all = tmp_path / "create-all.db"
+    _create_all_outbox(beside_create_all)
+    _legacy_install(beside_create_all, None, "0001_initial")
+
+    for db in (alone, beside_create_all):
+        engine = create_engine(f"sqlite:///{db}")
+        try:
+            with engine.connect() as connection:
+                assert read_revision_table(connection, None) == ("alembic_version", frozenset())
+        finally:
+            engine.dispose()
