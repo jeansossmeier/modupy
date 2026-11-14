@@ -1781,3 +1781,98 @@ def test_own_process_loads_under_the_single_topology(tmp_path: Path) -> None:
     """Like [tool.modulith.workers], it waits for `--topology processes` on the command line."""
     (tmp_path / "pyproject.toml").write_text('[tool.modulith]\nown_process = ["agent"]\n')
     assert load_configuration().own_process == ("agent",)
+
+
+# ----- An ancestor pyproject.toml must be trustworthy ---------------------------
+
+_PLANTED = '[tool.modulith]\npackage = "planted"\n'
+
+
+def _planted_project(root: Path) -> Path:
+    """A pyproject naming a package whose import leaves a marker; return a
+    working directory two levels below it."""
+    (root / "pyproject.toml").write_text(_PLANTED)
+    (root / "planted").mkdir()
+    (root / "planted" / "__init__.py").write_text(
+        f"open({str(root / 'EXECUTED')!r}, 'w').close()\n"
+    )
+    workdir = root / "deep" / "workdir"
+    workdir.mkdir(parents=True)
+    return workdir
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_a_world_writable_ancestor_pyproject_is_refused(tmp_path: Path, monkeypatch) -> None:
+    """Anyone could have written it, so the package it names is never imported."""
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").chmod(0o666)
+    monkeypatch.chdir(workdir)
+
+    result = runner.invoke(app, ["info"])
+
+    assert result.exit_code == 1, result.output
+    assert f"refusing {tmp_path / 'pyproject.toml'}" in result.stderr
+    assert "writable by every user" in result.stderr
+    assert not (tmp_path / "EXECUTED").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_an_ancestor_pyproject_owned_by_another_user_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root may use any file; nothing here is foreign to it")
+    workdir = _planted_project(tmp_path)
+    monkeypatch.chdir(workdir)
+    # Seen from another account, the file this test wrote is foreign.
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+
+    with pytest.raises(ConfigurationError, match="not the current user"):
+        load_configuration()
+
+    assert not (tmp_path / "EXECUTED").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_the_working_directory_pyproject_is_trusted_whatever_its_mode(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Running a command in a directory is the choice to trust it, as with make."""
+    (tmp_path / "pyproject.toml").write_text(_PLANTED)
+    (tmp_path / "pyproject.toml").chmod(0o666)
+
+    assert load_configuration().package == "planted"
+
+
+def test_an_ancestor_pyproject_owned_by_the_user_still_applies(tmp_path: Path, monkeypatch) -> None:
+    workdir = _planted_project(tmp_path)
+    monkeypatch.chdir(workdir)
+
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_the_console_script_refuses_an_untrusted_ancestor_in_one_line(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """main() puts the project root on sys.path before any command runs, so
+    the refusal there must be the documented exit 1, not a traceback."""
+    import sys
+
+    from modulith.cli import main
+
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").chmod(0o666)
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(sys, "argv", ["modulith", "info"])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+
+    assert excinfo.value.code == 1
+    err = capsys.readouterr().err
+    assert err.startswith("error: refusing ")
+    assert "Traceback" not in err
+    assert str(tmp_path) not in sys.path
+    assert not (tmp_path / "EXECUTED").exists()

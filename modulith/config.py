@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import re
+import stat
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -720,13 +721,46 @@ def _resolve_subtable(key: str, *, already_mapped: set[str]) -> str | None:
 
 
 def _find_pyproject() -> Path | None:
-    """Walk up from cwd looking for pyproject.toml. Returns first match."""
+    """Walk up from cwd looking for pyproject.toml. Returns first match.
+
+    The file decides which package gets imported, so a match above the cwd
+    must be one another user could not have placed (see
+    ``_reject_untrusted_pyproject``). The cwd's own file is trusted: running a
+    command in a directory is the choice to trust it.
+    """
     current = Path.cwd()
     for parent in (current, *current.parents):
         candidate = parent / "pyproject.toml"
         if candidate.is_file():
+            if parent != current:
+                _reject_untrusted_pyproject(candidate)
             return candidate
     return None
+
+
+def _reject_untrusted_pyproject(path: Path) -> None:
+    """Refuse a pyproject.toml owned by another user, or writable by everyone.
+
+    On a shared host anyone can leave a pyproject.toml in a common ancestor
+    such as /tmp. Root-owned files pass, as in the state-directory checks of
+    ``modulith.adapters._state_path``: a container image copied in as root
+    and run as an unprivileged user is the usual layout.
+    """
+    if os.name != "posix":
+        return
+    # lstat too: a symlink planted by another user may point at a root file.
+    owners = {path.lstat().st_uid, path.stat().st_uid}
+    if not owners <= {os.geteuid(), 0}:
+        problem = f"owned by uid {max(owners)}, not the current user (uid {os.geteuid()})"
+    elif path.stat().st_mode & stat.S_IWOTH:
+        problem = "writable by every user"
+    else:
+        return
+    raise ConfigurationError(
+        f"refusing {path}: it is above the current directory and {problem}, so "
+        "another user could have placed it to choose the package modulith imports. "
+        f"Fix its ownership or permissions, or run modulith from {path.parent}."
+    )
 
 
 # Accepted spellings for boolean env vars (case-insensitive, stripped).

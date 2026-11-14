@@ -2409,6 +2409,9 @@ def main() -> None:
     try:
         _add_project_root_to_syspath()
         app()
+    except ConfigurationError as exc:  # e.g. an untrusted ancestor pyproject.toml
+        typer.echo(f"error: {exc}", err=True)
+        sys.exit(1)
     except Exception:  # final safety net: internal bugs exit 2, distinctly
         traceback.print_exc()
         sys.exit(2)
