@@ -37,6 +37,7 @@ from modulith.adapters.postgres_outbox import (
 from modulith.builtin import observability, outbox
 from modulith.runtime import _runtime
 from modulith.serializers import JsonEventSerializer
+from tests.test_postgres_outbox_adapter import _mysql_engine
 
 
 @event
@@ -707,6 +708,78 @@ async def test_a_listener_stored_as_bytes_does_not_block_the_sweep(
     assert (row.listener, row.attempt_count) == (r"\x80\xff", 1)
     assert row.last_error is not None and "no registered listener" in row.last_error
     assert await store.count_unknown_listeners({outbox._listener_id(record)}) == {r"\x80\xff": 1}
+
+
+async def _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
+    engine: Any, strategy: str, completion_mode: str, assignment: str
+) -> None:
+    """Another writer stored a retry timestamp that is not one, or a count
+    that is not a number. It raised inside the sweep's read, so no row was
+    delivered again. The value reads as unset instead: the row is delivered
+    like any other and completes on its first delivery."""
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock":
+        _stub_advisory_lock(store)
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        claim_strategy=strategy,
+        completion_mode=completion_mode,
+        start_loop=False,
+    )
+    _bootstrap_with_listener(record)
+    # Older than the longest backoff, so the store finds the row whatever
+    # its stored count compares as.
+    old = datetime.now(UTC) - timedelta(minutes=9)
+    bad = _pub(666, published_at=old, attempt_count=1, last_attempt_at=old)
+    await store.save(bad)
+    await store.save(_pub(1))
+    async with engine.begin() as conn:
+        if engine.dialect.name == "mysql":
+            await conn.execute(text("SET SESSION sql_mode = ''"))
+        result = await conn.execute(
+            text(f"UPDATE event_publications SET {assignment} WHERE id = :id"),
+            {"id": bad.id.hex},
+        )
+        assert result.rowcount == 1
+
+    await outbox._sweep(timedelta(0))
+
+    assert sorted(received) == [1, 666]
+    assert await store.count_open() == 0
+    assert await store.count_archived() == (2 if completion_mode == "archive" else 0)
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "last_attempt_at = '1999 garbage'",
+        "last_attempt_at = 1999",
+        "attempt_count = 'abc'",
+    ],
+)
+@pytest.mark.parametrize("completion_mode", ["update", "archive"])
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
+    engine: Any, strategy: str, completion_mode: str, assignment: str
+) -> None:
+    await _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
+        engine, strategy, completion_mode, assignment
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("completion_mode", ["update", "archive"])
+@pytest.mark.parametrize("strategy", ["none", "lease"])
+async def test_a_mysql_zero_date_retry_timestamp_does_not_block_the_sweep(
+    mysql_url: str, strategy: str, completion_mode: str
+) -> None:
+    """MySQL keeps a zero date written under a relaxed ``sql_mode``, and the
+    driver hands it back as text."""
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
+            mysql_engine, strategy, completion_mode, "last_attempt_at = '0000-00-00 00:00:00'"
+        )
 
 
 @pytest.mark.parametrize("strategy", ["lease", "none"])
