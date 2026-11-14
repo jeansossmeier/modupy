@@ -849,6 +849,38 @@ async def test_run_supervised_stands_down_once_serve_fn_owns_the_signal() -> Non
 
 
 @pytest.mark.real_process
+async def test_run_supervised_hands_serve_fn_a_signal_it_took_over_too_late_to_see() -> None:
+    """A signal can land after the last worker spawns but before serve_fn
+    (uvicorn) installs its handlers, and reach run_supervised's callback only
+    once serve_fn owns the signal. Standing down then dropped it, since
+    serve_fn's handler never saw it, and the supervisor kept serving."""
+    sup = _FakeSupervisor()
+    handled: list[str] = []
+
+    async def serve_like_uvicorn(app: object, host: str, port: int) -> None:
+        os.kill(os.getpid(), signal.SIGTERM)
+        previous = signal.signal(signal.SIGTERM, lambda *_: handled.append("serve_fn"))
+        try:
+            deadline = time.monotonic() + 2.0
+            while not handled and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            sup.events.append("drained")
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    await run_supervised(
+        [WorkerSpec("orders", "app", 9001)],
+        "127.0.0.1",
+        8000,
+        supervisor=sup,
+        serve=serve_like_uvicorn,
+    )
+
+    assert handled == ["serve_fn"]  # serve_fn shut down on the signal it missed
+    assert sup.events == ["start", "drained", "stop"]  # serve_fn was not cancelled
+
+
+@pytest.mark.real_process
 async def test_run_supervised_respawns_no_worker_after_a_shutdown_signal(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

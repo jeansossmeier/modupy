@@ -60,6 +60,8 @@ from ._worker import (
 )
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from .proxy import RoutingRule
 
 logger = logging.getLogger("modulith.supervisor")
@@ -1350,22 +1352,35 @@ async def run_supervised(
     # callbacks fire on one signal. Cancelling the task then throws straight
     # into ``Server.main_loop``, and ``Server.shutdown()`` never runs:
     # listening sockets stay open, in-flight requests die mid-response with a
-    # 500, and the app's lifespan shutdown is skipped. So compare the current
-    # disposition against the one asyncio installed for us and stand down when
-    # they differ — whoever replaced it owns the shutdown from that point.
-    # Nobody replacing it (a serve_fn that installs no handlers) still gets the
-    # cancel, which is what keeps the spawn window covered. Either way the
-    # supervisor learns at once that shutdown has begun.
+    # 500, and the app's lifespan shutdown is skipped. So the Python-level
+    # disposition here is ``_note_arrival``, which runs only for a signal that
+    # arrives before anything replaces it, and the callback stands down for
+    # any other signal: whoever replaced it saw that one and owns the
+    # shutdown. The callback runs at a later loop turn, by which time serve_fn
+    # may have taken the signal over without seeing a signal _note_arrival
+    # took; that one is raised again for serve_fn's handler. Nobody replacing
+    # it (a serve_fn that installs no handlers) still gets the cancel, which
+    # is what keeps the spawn window covered. Either way the supervisor
+    # learns at once that shutdown has begun.
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
     shutdown_signalled = False
     installed_signals: list[signal.Signals] = []
-    own_dispositions: dict[signal.Signals, Any] = {}
+    # Signals _note_arrival took that the callback has not acted on yet.
+    unseen: list[int] = []
+
+    def _note_arrival(signum: int, frame: FrameType | None) -> None:
+        unseen.append(signum)
 
     def _handle_shutdown_signal(sig: signal.Signals) -> None:
         nonlocal shutdown_signalled
         sup._begin_stopping()
-        if signal.getsignal(sig) is not own_dispositions[sig]:
+        if sig not in unseen:
+            return
+        unseen.remove(sig)
+        handler = signal.getsignal(sig)
+        if handler is not _note_arrival and callable(handler):
+            signal.raise_signal(sig)
             return
         shutdown_signalled = True
         if main_task is not None:
@@ -1379,7 +1394,7 @@ async def run_supervised(
             # the spawn window can still orphan the workers there.
             continue
         installed_signals.append(sig)
-        own_dispositions[sig] = signal.getsignal(sig)
+        signal.signal(sig, _note_arrival)
 
     # start() sits INSIDE the try: Supervisor.start() has no mid-loop
     # rollback, so a partial-spawn failure (e.g. the 3rd of 5 workers fails
