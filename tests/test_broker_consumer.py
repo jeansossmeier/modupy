@@ -404,6 +404,40 @@ async def test_second_start_does_not_launch_a_second_poll_loop() -> None:
     assert broker.max_inflight == 1
 
 
+async def test_overlapping_starts_launch_one_poll_loop_that_stop_ends() -> None:
+    """The guard reads ``_task``, which start() sets only after awaiting the
+    consumer groups, so two overlapping calls each launched a poll loop, and
+    stop() neither cancelled nor awaited the first one."""
+
+    class SlowGroupBroker(InjectableBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inflight = 0
+            self.max_inflight = 0
+
+        async def ensure_group(self, target: str, group: str | None = None) -> None:
+            await asyncio.sleep(0.01)
+            await super().ensure_group(target, group)
+
+        async def read(self, target: str, **kwargs: Any) -> Any:
+            self.inflight += 1
+            self.max_inflight = max(self.max_inflight, self.inflight)
+            try:
+                return await super().read(target, **kwargs)
+            finally:
+                self.inflight -= 1
+
+    broker = SlowGroupBroker()
+    consumer = _make_consumer(broker, targets=["t"])
+
+    await asyncio.gather(consumer.start(), consumer.start())
+    await _until(lambda: len(broker.read_calls) >= 5)
+    await consumer.stop()
+
+    assert broker.max_inflight == 1
+    assert broker.inflight == 0
+
+
 # ---------------------------------------------------------------------------
 # NOGROUP must trigger group re-creation, not a permanent stall
 # ---------------------------------------------------------------------------
@@ -647,6 +681,45 @@ async def test_polling_consumer_passes_max_attempts_to_claim_batch() -> None:
         await consumer.stop()
 
     assert broker.claim_batch_calls[0]["max_attempts"] == 7
+
+
+async def test_overlapping_polling_starts_launch_one_poll_loop_that_stop_ends() -> None:
+    """As for BrokerConsumer: start() sets ``_task`` only after awaiting the
+    subscription, so two overlapping calls each launched a poll loop, and
+    stop() neither cancelled nor awaited the first one."""
+
+    class SlowSubscribeBroker(FakePollingBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inflight = 0
+            self.max_inflight = 0
+
+        async def subscribe(self, targets: list[str], group: str) -> None:
+            await asyncio.sleep(0.01)
+
+        async def claim_batch(self, group: str, **kwargs: Any) -> list[dict[str, Any]]:
+            self.inflight += 1
+            self.max_inflight = max(self.max_inflight, self.inflight)
+            try:
+                await asyncio.sleep(0.005)
+                return await super().claim_batch(group, **kwargs)
+            finally:
+                self.inflight -= 1
+
+    async def idle_wait(delay: float) -> None:
+        await asyncio.sleep(0.001)
+
+    broker = SlowSubscribeBroker()
+    consumer = _make_polling_consumer(
+        broker, poll_interval_s=0.01, max_attempts=3, idle_wait=idle_wait
+    )
+
+    await asyncio.gather(consumer.start(), consumer.start())
+    await _until(lambda: len(broker.claim_batch_calls) >= 5)
+    await consumer.stop()
+
+    assert broker.max_inflight == 1
+    assert broker.inflight == 0
 
 
 # ---------------------------------------------------------------------------

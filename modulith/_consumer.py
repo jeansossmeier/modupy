@@ -193,6 +193,7 @@ class BrokerConsumer:
         self._retry_backoff_base_s = retry_backoff_base_seconds
         self._retry_backoff_cap_s = retry_backoff_cap_seconds
         self._task: asyncio.Task[None] | None = None
+        self._start_lock = asyncio.Lock()
         self._stopping = False
         self._health = ConsumerHealth(ready=False, status="stopped")
         self._read_started_at: float | None = None
@@ -213,8 +214,13 @@ class BrokerConsumer:
 
         No-op (no background task) when the worker consumes nothing — a leaf
         module with no @listener has no streams to read — and while the loop
-        is already running.
+        is already running. Overlapping calls run one after another, so the
+        later one finds the loop the first started.
         """
+        async with self._start_lock:
+            await self._start()
+
+    async def _start(self) -> None:
         if self._task is not None and not self._task.done():
             logger.debug("consumer %r already started — ignoring re-start", self._consumer_name)
             return
