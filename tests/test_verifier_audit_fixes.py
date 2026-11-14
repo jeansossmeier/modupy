@@ -123,23 +123,23 @@ def test_audit_scans_test_directories_inside_a_module(tmp_path: Path) -> None:
     assert "tests" not in result.proposed_modules
 
 
-def test_audit_counts_a_tests_package_in_the_application_as_verify_does(tmp_path: Path) -> None:
-    """Discovery makes every public subpackage a module, ``myapp/tests/`` with
-    an ``__init__.py`` included, so ``modulith verify`` failed on its reach
-    into a private helper while the audit skipped it and scored 100/100."""
+@pytest.mark.parametrize("name", ["tests", "test"])
+def test_audit_skips_a_tests_package_in_the_application(tmp_path: Path, name: str) -> None:
+    """A ``myapp/tests/`` package is test code, not a module, and discovery
+    does not make it one. The audit proposed it as a module and listed its
+    imports of the modules' API as patterns that "should become events": the
+    quickstart with its tests moved there verified clean but audited 60/100."""
     root = tmp_path / "myapp"
     _write(root, "__init__.py", "")
-    _write(root, "orders/__init__.py", "def _private_helper(): ...\n")
+    _write(root, "orders/__init__.py", "def place(): ...\n")
     _write(root, "inventory/__init__.py", "")
-    _write(root, "tests/__init__.py", "")
-    _write(root, "tests/test_app.py", "from myapp.orders import _private_helper\n")
+    _write(root, f"{name}/__init__.py", "")
+    _write(root, f"{name}/test_app.py", "from myapp.orders import place\n")
 
     result = audit_codebase(root)
 
-    assert "tests" in result.proposed_modules
-    assert [(src, tgt, count) for src, tgt, count, _s in result.cross_module_imports] == [
-        ("tests", "orders", 1)
-    ]
+    assert set(result.proposed_modules) == {"orders", "inventory"}
+    assert result.cross_module_imports == []
 
 
 def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None:

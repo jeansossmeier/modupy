@@ -115,6 +115,7 @@ Every default decision has a corresponding escape hatch, **and the escape hatch 
 
 The defaults stack:
 - **Discovery**: subpackages of the root package, ignoring underscore-prefixed
+  ones and a `tests` or `test` package (test code)
 - **Event bus**: in-memory async bus, no broker required
 - **Outbox**: disabled by default; turning it on takes several steps, listed in [§7.2](#72-sqlalchemy-integration)
 - **Topology**: single-process; flip to processes with one flag
@@ -545,6 +546,8 @@ myapp/
 
 Discovery imports each module *package* (its `__init__.py`), not every submodule: `@listener` functions in `handlers.py` register only if the package imports them (`from . import handlers`) or a `_manifest.py` declares them.
 
+A `tests` or `test` package directly in the application package (`myapp/tests/`) is test code, not a module: discovery neither imports it nor gives it a worker, `modulith verify` does not check it, so it may import any module's API as a `tests/` beside the package may, and `modulith audit`, `modulith docs` and `modulith extract` skip it. A `tests/` directory inside a module is part of that module and is checked with it.
+
 A module with routes re-exports its `router` from `__init__.py`, because a module running in its own process serves exactly that `router` under `/<module>`. Nothing mounts `api.py` by itself: in a single process `main.py` includes each router.
 
 Conventions enforced by the verifier:
@@ -792,7 +795,7 @@ Same pattern as `mypy --strict` rolling out gradually. The baseline diff in git 
 
 `modulith audit` analyzes an existing codebase non-destructively:
 
-- Proposed module structure based on folder layout: each top-level subdirectory of the audited root is a module candidate. As for the verifier, files directly in the audited root belong to no module and their imports are not counted, and a `tests`/`test` directory inside a candidate is part of it. One directly in the audited root is skipped, unless it is a package (`__init__.py`) and the audited root is one too: discovery makes such a `myapp/tests/` a module that the verifier checks, so the audit counts it as a candidate. At a project root whose only application directory is one package, or `src/` holding one package, the audited root is that package; tests, docs, scripts, examples, migrations, virtualenvs, hidden and build directories are ignored when deciding. The command prints the root it chose.
+- Proposed module structure based on folder layout: each top-level subdirectory of the audited root is a module candidate. As for the verifier, files directly in the audited root belong to no module and their imports are not counted, and a `tests`/`test` directory inside a candidate is part of it. One directly in the audited root is skipped, a package too: like discovery, the audit reads `myapp/tests/` as test code, not a module. At a project root whose only application directory is one package, or `src/` holding one package, the audited root is that package; tests, docs, scripts, examples, migrations, virtualenvs, hidden and build directories are ignored when deciding. The command prints the root it chose.
 - List of cross-module imports that would become violations
 - List of shared database tables that need ownership decisions
 - modupy-readiness score (0-100): percentage of cross-module interactions that go through events vs direct calls. With fewer than two module candidates the score is reported as not applicable, with a warning. It is also not applicable, with a warning naming the packages, when no import crosses candidates but some imports name packages below the audited folder that are not module candidates.

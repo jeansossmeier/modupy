@@ -39,6 +39,7 @@ from .builtin.verifier import (
     _parse_source,
     _table_refs_from_tree,
 )
+from .discovery import _TEST_PACKAGES
 
 logger = logging.getLogger("modulith.audit")
 
@@ -55,15 +56,14 @@ _SKIP_DIRS = frozenset(
     }
 )
 
-# Test directories directly under the audited root are skipped: their contents
-# are real source, they are just not module candidates. Left in, a ``tests/``
-# directory becomes a proposed module and every ``from myapp.orders import ...``
-# inside it is reported as a cross-module import that would become a boundary
-# violation. A test directory inside a module is part of that module and is
-# scanned, as the verifier scans it. A test *package* (``__init__.py``)
-# directly in an audited package is kept: discovery makes it a module, so
-# ``modulith verify`` checks it like any other.
-_TEST_DIRS = frozenset({"tests", "test"})
+# Test directories directly under the audited root are skipped, packages too:
+# their contents are real source, they are just not module candidates, as
+# discovery does not make them modules. Left in, a ``tests/`` directory becomes
+# a proposed module and every ``from myapp.orders import ...`` inside it is
+# reported as a cross-module import that would become a boundary violation. A
+# test directory inside a module is part of that module and is scanned, as the
+# verifier scans it.
+_TEST_DIRS = _TEST_PACKAGES
 
 # Build output and a virtualenv under these names, skipped only directly under
 # a root that is not a package (a project root): inside a package they are
@@ -316,15 +316,11 @@ def _scan_files(root: Path, files: list[Path]) -> tuple[dict[Path, _FileScan], l
 
 def _iter_py_files(root: Path) -> list[Path]:
     """All ``.py`` files under ``root``, skipping vendored dirs and virtualenvs,
-    and directly under ``root`` build output (see ``_ROOT_SKIP_DIRS``) and test
-    directories that are not a package in a package ``root``."""
-    root_is_package = (root / "__init__.py").exists()
-    skip = _SKIP_DIRS if root_is_package else _SKIP_DIRS | _ROOT_SKIP_DIRS
-    skip |= {
-        name
-        for name in _TEST_DIRS
-        if not (root_is_package and (root / name / "__init__.py").exists())
-    }
+    and directly under ``root`` test directories and, in a ``root`` that is not
+    a package, build output (see ``_ROOT_SKIP_DIRS``)."""
+    skip = _SKIP_DIRS | _TEST_DIRS
+    if not (root / "__init__.py").exists():
+        skip |= _ROOT_SKIP_DIRS
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [

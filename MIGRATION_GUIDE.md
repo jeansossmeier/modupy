@@ -47,10 +47,9 @@ subdirectories become the module candidates, and a file path is rejected
 with exit code 1. As in `modulith verify`, files directly in the audited
 directory (`main.py`) belong to no module, so their imports are not listed,
 and a `tests/` directory inside a module is checked as part of it. A
-`tests/` directory directly in the audited directory is skipped, unless it
-is a package (it has an `__init__.py`) inside an audited package: discovery
-makes such a `myapp/tests/` a module, so `modulith verify` checks it and the
-audit counts it as a module candidate too. The report
+`tests/` directory directly in the audited directory is skipped, a package
+too: `myapp/tests/` is test code, not a module, for discovery and
+`modulith verify` as well. The report
 names files relative to the audited directory, so it can be committed and
 diffed. The report holds:
 - A proposed module structure based on your folder layout
@@ -521,6 +520,18 @@ re-exports. An event in a top-level package named like a standard-library
 module (see `sys.stdlib_module_names`) must be listed in
 `allowed_event_types`, which production deployments should set anyway; the
 framework's own outbox and process-per-module worker always set it.
+
+### Upgrading from 0.13.2: a `tests` package is no longer a module
+
+A `tests` or `test` package directly in the application package
+(`myapp/tests/__init__.py`) is now test code, not a module. Discovery no
+longer imports it at startup or gives it a worker under
+`topology = "processes"`, `modulith verify` no longer checks its imports,
+and `modulith audit`, `modulith docs` and `modulith extract` skip it. A
+module that is really named `tests` or `test` stops being one: its
+`@listener` functions no longer register, its `_manifest.py` is not read
+and its routes are not served. Rename it before you upgrade. A `tests/`
+directory inside a module is unchanged: it is part of that module.
 
 ---
 
