@@ -156,13 +156,19 @@ class StubStore:
 
 @pytest.fixture(autouse=True)
 def _reset() -> None:
+    from modulith.adapters import postgres_outbox
+
     received.clear()
     _runtime._reset_for_testing()
     outbox._reset_for_testing()
+    postgres_outbox._reset_for_testing()
     yield
     asyncio.run(outbox.shutdown())
     _runtime._reset_for_testing()
     outbox._reset_for_testing()
+    # A test that disposes only its engine leaves its store on the live-store
+    # stack, where it would become a later test's active store.
+    postgres_outbox._reset_for_testing()
 
 
 def _bootstrap_with_listener(handler) -> None:
