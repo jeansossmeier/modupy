@@ -56,6 +56,7 @@ import importlib.util
 import itertools
 import json
 import logging
+import os
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
@@ -369,7 +370,18 @@ def _is_submodule(
     directory = package_dir(package)
     if directory is None:
         return False
-    return (directory / name).is_dir() or (directory / f"{name}.py").is_file()
+    subpackage, module = directory / name, directory / f"{name}.py"
+    if not (subpackage.is_dir() or module.is_file()):
+        return False
+    # The import system matches the exact case even where the filesystem folds
+    # it: beside ``item.py``, ``from pkg import Item`` is an attribute.
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return True
+    return (name in entries and subpackage.is_dir()) or (
+        module.name in entries and module.is_file()
+    )
 
 
 def _is_type_checking(test: ast.expr, aliases: Collection[str] = ("TYPE_CHECKING",)) -> bool:

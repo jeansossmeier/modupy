@@ -484,3 +484,46 @@ def test_annotated_metadata_is_a_runtime_use(make_fake_app) -> None:
         ("use-contracts", "fakeapp/orders/__init__.py:3")
     ]
     assert "imports type(s) Stock from inventory" in violations[0].message
+
+
+# ---------------------------------------------------------------------------
+# Submodule names match case exactly, as the import system does
+# ---------------------------------------------------------------------------
+
+
+def test_class_name_beside_a_lowercase_module_is_not_a_submodule(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On a case-insensitive filesystem ``Item.py`` finds ``item.py``, so
+    ``from fakeapp.inventory import Item`` was taken for the submodule and the
+    annotation-only type import went unflagged. Python's import system matches
+    the name exactly; this test makes the filesystem fold case."""
+    real_is_file, real_is_dir = Path.is_file, Path.is_dir
+
+    def folding(real):
+        def check(self: Path) -> bool:
+            if real(self):
+                return True
+            try:
+                names = os.listdir(self.parent)
+            except OSError:
+                return False
+            return any(n.lower() == self.name.lower() and real(self.parent / n) for n in names)
+
+        return check
+
+    make_fake_app(
+        {
+            "orders": "from fakeapp.inventory import Item\n\ndef f(x: Item) -> None: ...\n",
+            "inventory": "class Item: ...\n",
+        },
+        extra_files={"inventory/item.py": "x = 1\n"},
+    )
+    monkeypatch.setattr(Path, "is_file", folding(real_is_file))
+    monkeypatch.setattr(Path, "is_dir", folding(real_is_dir))
+    assert (tmp_path / "fakeapp" / "inventory" / "Item.py").is_file()
+
+    mods = [_module("orders"), _module("inventory")]
+    violations = verifier.modulith_verify_module(mods[0], mods)
+
+    assert [v.rule for v in violations] == ["use-contracts"]
