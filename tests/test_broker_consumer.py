@@ -580,6 +580,96 @@ async def test_broker_outage_backs_off_instead_of_busy_spinning() -> None:
         await consumer.stop()
 
 
+class _BrokenStreamBroker(InjectableBroker):
+    """Every read and reclaim of a stream in ``broken`` fails, as for a Redis
+    key that holds no stream."""
+
+    def __init__(self, *broken: str) -> None:
+        super().__init__()
+        self.broken = set(broken)
+        self.broken_calls = 0
+
+    def _check(self, target: str) -> None:
+        if target in self.broken:
+            self.broken_calls += 1
+            raise RuntimeError("WRONGTYPE Operation against a key holding the wrong kind of value")
+
+    async def read(self, target: str, **kwargs: Any) -> Any:
+        self._check(target)
+        return await super().read(target, **kwargs)
+
+    async def reclaim(self, target: str, **kwargs: Any) -> Any:
+        self._check(target)
+        return await super().reclaim(target, **kwargs)
+
+
+async def test_a_broken_stream_backs_off_on_its_own_while_its_neighbour_keeps_reading() -> None:
+    """Every round, the broken stream's reclaim and read each failed and slept
+    the backoff inside the round, and the healthy stream's successes reset the
+    shared failure count, so the backoff never grew: on real Redis a busy
+    neighbour drained at 55/s instead of 373-821/s."""
+    broker = _BrokenStreamBroker("b")
+    consumer = _make_consumer(broker, targets=["a", "b"])
+
+    await consumer.start()
+    try:
+        await _until(
+            lambda: sum(call["target"] == "a" for call in broker.read_calls) >= 20, timeout=10.0
+        )
+        broken_calls = broker.broken_calls
+    finally:
+        await consumer.stop()
+
+    # A read of the idle stream a waits its 10 ms block; b, backing off from
+    # 0.05 s doubling, is tried a handful of times meanwhile, not twice a round.
+    assert broken_calls <= 10
+
+
+async def test_a_broken_stream_logs_one_traceback_then_a_summary_per_interval(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The broken stream logged an ERROR with a traceback about 11 times a second."""
+    import modulith._consumer as consumer_module
+
+    received: list[int] = []
+
+    async def handler(evt: ConsumerEvent) -> None:
+        received.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(ConsumerEvent, handler)
+    broker = _BrokenStreamBroker("b")
+    consumer = _make_consumer(broker, bus, targets=["a", "b"])
+    caplog.set_level(logging.INFO, logger="modulith")
+
+    def about_b(level: int) -> list[logging.LogRecord]:
+        return [r for r in caplog.records if r.levelno == level and "for b" in r.getMessage()]
+
+    await consumer.start()
+    try:
+        await _until(lambda: broker.broken_calls >= 4, timeout=10.0)
+        [first] = about_b(logging.ERROR)
+        assert first.exc_info is not None
+
+        monkeypatch.setattr(consumer_module, "_FAILURE_LOG_INTERVAL_S", 0.0)
+        calls = broker.broken_calls
+        await _until(lambda: broker.broken_calls > calls, timeout=10.0)
+        await _until(lambda: len(about_b(logging.ERROR)) > 1, timeout=10.0)
+        summary = about_b(logging.ERROR)[-1]
+        assert summary.exc_info is None
+        assert "times in a row" in summary.getMessage()
+        assert "WRONGTYPE" in summary.getMessage()
+
+        broker.broken.clear()
+        broker.deliver("b", 7)
+        await _until(lambda: received == [7], timeout=10.0)
+    finally:
+        await consumer.stop()
+
+    [recovered] = about_b(logging.INFO)
+    assert "succeeded" in recovered.getMessage()
+
+
 # ---------------------------------------------------------------------------
 # BLOCK 0 must never reach a real broker (blocks forever)
 # ---------------------------------------------------------------------------
@@ -834,6 +924,37 @@ def test_overlapping_polling_starts_work_again_under_a_new_event_loop() -> None:
     asyncio.run(overlapping_starts_then_stop())
 
     assert consumer.health().status == "stopped"
+
+
+@pytest.mark.parametrize("kind", ["broker", "polling"])
+async def test_a_start_right_after_stop_waits_for_it_and_starts_a_fresh_loop(kind: str) -> None:
+    """A start() called while stop() still waited for the old poll loop to
+    unwind found that loop, returned as if it were running, and stop() then
+    cleared it: no loop ran, though the last call was start()."""
+    if kind == "broker":
+        broker: Any = InjectableBroker()
+        consumer: Any = _make_consumer(broker, targets=["t"])
+        polled = lambda: broker.read_calls  # noqa: E731
+    else:
+        broker = FakePollingBroker()
+        consumer = _make_polling_consumer(
+            broker, poll_interval_s=0.01, max_attempts=3, idle_wait=_short_idle_wait
+        )
+        polled = lambda: broker.claim_batch_calls  # noqa: E731
+    await consumer.start()
+    await _until(lambda: len(polled()) >= 1)
+    old_loop = consumer._task
+
+    await asyncio.gather(consumer.stop(), consumer.start())
+
+    try:
+        assert old_loop.done()
+        assert consumer._task is not None and not consumer._task.done()
+        assert consumer.health().status == "ready"
+        polls = len(polled())
+        await _until(lambda: len(polled()) > polls)
+    finally:
+        await consumer.stop()
 
 
 # ---------------------------------------------------------------------------

@@ -1836,27 +1836,39 @@ one consumer group, so a re-added message reaches every group on that stream:
 a target is resubmitted only when its stream has **one** consumer group. For a
 target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
-Each re-add trims the stream to `MODULITH_STREAM_MAXLEN` entries, oldest first,
-so a run re-adds entries, oldest first, only while the group's backlog stays at
-most half of that cap, and at most 1000 entries: the oldest entry the group has
+A re-add trims nothing, but the events published after the run trim the stream
+to the workers' `MODULITH_STREAM_MAXLEN` entries, oldest first, so a run
+re-adds entries, oldest first, only while the group's backlog stays at most
+half of that cap, and at most 1000 entries: the oldest entry the group has
 not yet read and acknowledged, and every entry after it. Entries a stopped
 worker has not read, a pending entry, and the run's own re-adds all count; on a
 stream with no group every entry counts. When the backlog reaches that limit,
 the rest stay in the dead stream, and the command names the target in the same
-error and exits 1. Run it again once the consumers have caught up. The rest of
+error and exits 1. Run it again once the consumers have caught up. With
+`MODULITH_STREAM_MAXLEN=1` half the cap is 0, so nothing fits: the command
+resubmits nothing to that stream, says to set it to at least 2, and exits 1. The rest of
 the stream is left for the events published after the run: once they fill it,
 they trim the oldest entries, unread re-adds included, as for any backlog (see
 the Redis durability caveat above). So run it while the consumers are running,
 and with the workers' `MODULITH_STREAM_MAXLEN`: a larger value here lets the
-run leave more than half of the workers' cap unread. The 1000-entry limit keeps
-each of the command's Redis scripts short (a few milliseconds) however long the
-stream is. If Redis does not answer within the client's socket timeout, the
+run leave more than half of the workers' cap unread, and Redis stores no cap,
+so the command cannot tell. A smaller value only re-adds fewer per run: since
+the run trims nothing, it keeps the history the workers keep. Redis copies every entry
+the command counts or re-adds, so each of its Redis scripts copies at most
+4 MiB of entries plus one entry, and how long a script blocks Redis does not
+grow with the stream's length or its payload sizes (measured with 100 KB and
+500 KB payloads: under 35 ms per script on Redis 7.4 and 6.2). Redis 7 reports
+the entries a group has not read as its lag, so it copies only the entries from
+the oldest pending one on to count them; Redis 6.2 copies them all. A backlog it
+would have to copy more than 4 MiB of to count counts as full, so with large
+payloads a run stops sooner: on Redis 6.2 with no consumer reading, about 40
+re-adds of 100 KB. If Redis does not answer within the client's socket timeout, the
 command prints `error: the broker did not answer in time` and exits 1; the
 batch it was waiting on may have finished anyway, so list the dead letters to
 see what is left.
 
 **Consuming (every broker):**
-- A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
+- A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again. On redis-streams each stream backs off on its own, so one broken stream (a key that holds something other than a stream, say) does not slow the others, and a call that keeps failing on a stream logs its traceback once, then one summary line at most once a minute, and one INFO line when it succeeds again
 - A message that a stopped or crashed consumer left claimed or pending is delivered again once it has sat idle for `reclaim_stale_seconds` (database and SHM) or `reclaim_min_idle_ms` plus the failure backoff (Redis). Consumers reclaim it themselves: the supervisor takes no part, and nothing rebalances
 - A database or SHM consumer that stops gracefully hands back the messages it claimed but never started delivering, uncharged, so a peer takes them on its next poll. If a listener is still running when the stop's 1 s grace ends, the stop cancels it (except a plain `def` listener; see [Graceful Shutdown](#graceful-shutdown)) and still hands back the messages queued behind it. A database or SHM consumer hands back the message whose listener the stop cancelled at once as well, without charging a delivery attempt, so restarts of a healthy worker never dead-letter it. That holds while the listener has run for less than `reclaim_stale_seconds * 10` (600 s by default), the point where `/health` reports it stuck. A listener past that keeps its message claimed, and the reclaim charges the message one attempt, so a listener that hangs on every delivery still ends dead-lettered after `max_delivery_attempts`
 

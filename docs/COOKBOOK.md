@@ -1089,9 +1089,10 @@ command. On redis-streams a dead letter has no recorded error and `--retry-all` 
 a target only when its stream has exactly one consumer group, because a
 re-added message reaches every group on the stream. It also re-adds only while
 the entries the consumers have not read and acknowledged, re-adds included, stay
-at most half of `max_stream_len` and at most 1000, so new events fill the rest
-before a trim reaches them; a larger burst still trims them, as for any
-backlog. It exits 1 naming any target it left entries of, so run it again once
+at most half of `max_stream_len`, at most 1000 and, where Redis must copy them
+to count them, at most 4 MiB, so new events fill the rest before a trim reaches
+them; a larger burst still trims them, as for any backlog. With large payloads
+the 4 MiB limit stops a run sooner. It exits 1 naming any target it left entries of, so run it again once
 the consumers have caught up. Run it with the workers' `MODULITH_STREAM_MAXLEN`.
 
 With `broker = "database"`, a bare `@externalized` event's default target is
