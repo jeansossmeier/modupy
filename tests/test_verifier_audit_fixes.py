@@ -7,13 +7,22 @@ own docstring describes.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from textwrap import dedent
 
+import pytest
 from typer.testing import CliRunner
 
+from modulith import ModuleInfo
 from modulith.audit import audit_codebase
+from modulith.builtin import verifier
 from modulith.cli import app
+from modulith.config import ConfigurationError
+
+
+def _module(name: str) -> ModuleInfo:
+    return ModuleInfo(name=name, package=f"fakeapp.{name}")
 
 
 def _write(root: Path, rel: str, source: str) -> None:
@@ -127,3 +136,104 @@ def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None
     assert result.exit_code == 0, result.output
     assert "readiness score: n/a" in result.stdout
     assert "no module candidate was found" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# A file the scan cannot read is a parse-error, never a crash
+# ---------------------------------------------------------------------------
+
+_DEEP_EXPRESSION = "x = " + " + ".join(["'a'"] * 1200) + "\n"
+
+
+def _write_unscannable_files(orders: Path) -> None:
+    # An Emacs lock file: a symlink to nowhere.
+    (orders / ".#api.py").symlink_to(orders / "no-such-target")
+    # Generated code nested deeper than the AST walk's recursion limit.
+    (orders / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    # A directory named like a module; its own files are still scanned.
+    _write(orders, "legacy.py/inner.py", "from fakeapp.inventory._internal import Secret\n")
+
+
+def test_unreadable_files_are_parse_errors_not_crashes(make_fake_app, tmp_path: Path) -> None:
+    """The scan caught only SyntaxError, so a ``.py`` it could not read or
+    walk crashed ``modulith verify`` (exit 2), the strict_boundaries startup
+    check and ``modulith docs`` instead of surfacing as a parse-error."""
+    make_fake_app({"orders": "", "inventory": ""})
+    orders = tmp_path / "fakeapp" / "orders"
+    _write_unscannable_files(orders)
+    mods = [_module("orders"), _module("inventory")]
+
+    violations = verifier.modulith_verify_module(mods[0], mods)
+
+    assert sorted((v.rule, v.location) for v in violations) == [
+        ("no-internal-imports", "fakeapp/orders/legacy.py/inner.py:1"),
+        ("parse-error", "fakeapp/orders/.#api.py"),
+        ("parse-error", "fakeapp/orders/generated.py"),
+        ("use-contracts", "fakeapp/orders/legacy.py/inner.py:1"),
+    ]
+    messages = sorted(v.message for v in violations if v.rule == "parse-error")
+    assert messages == [
+        "fakeapp/orders/.#api.py could not be parsed: cannot read the file "
+        "(No such file or directory)",
+        "fakeapp/orders/generated.py could not be parsed: nested too deeply to scan",
+    ]
+    assert verifier.detect_cycles(mods) == []
+    assert verifier._collect_table_refs(mods[0]) == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod-0 file")
+def test_a_file_without_read_permission_is_a_parse_error(make_fake_app, tmp_path: Path) -> None:
+    make_fake_app({"orders": ""})
+    secret = tmp_path / "fakeapp" / "orders" / "secret.py"
+    secret.write_text("x = 1\n", encoding="utf-8")
+    secret.chmod(0)
+
+    violations = verifier.modulith_verify_module(_module("orders"), [_module("orders")])
+
+    assert [v.message for v in violations] == [
+        "fakeapp/orders/secret.py could not be parsed: cannot read the file (Permission denied)"
+    ]
+
+
+def test_strict_boundaries_reports_an_unreadable_file_as_a_violation(
+    make_fake_app, tmp_path: Path
+) -> None:
+    from modulith.runtime import _runtime
+
+    make_fake_app({"orders": ""})
+    (tmp_path / "fakeapp" / "orders" / ".#api.py").symlink_to(tmp_path / "no-such-target")
+
+    _runtime.configure(package="fakeapp", strict_boundaries=True)
+    with pytest.raises(ConfigurationError, match="parse-error"):
+        _runtime.ensure_bootstrapped()
+
+
+def test_docs_does_not_blame_the_output_directory_for_an_unreadable_source(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": "", "inventory": ""})
+    _write_unscannable_files(tmp_path / "fakeapp" / "orders")
+    out = tmp_path / "generated-docs"
+
+    result = CliRunner().invoke(app, ["docs", "--output-dir", str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert (out / "modules" / "orders.md").is_file()
+
+
+def test_audit_reports_a_file_it_cannot_walk_as_a_parse_failure(tmp_path: Path) -> None:
+    root = tmp_path / "myapp"
+    _write(root, "__init__.py", "")
+    _write(root, "orders/__init__.py", "")
+    _write(root, "orders/service.py", "from myapp.inventory import reserve\n")
+    (root / "orders" / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    _write(root, "orders/legacy.py/inner.py", "x = 1\n")
+    _write(root, "inventory/__init__.py", "def reserve(): ...\n")
+
+    result = audit_codebase(root)
+
+    assert result.parse_failures == [root / "orders" / "generated.py"]
+    assert [(src, tgt) for src, tgt, _c, _s in result.cross_module_imports] == [
+        ("orders", "inventory")
+    ]

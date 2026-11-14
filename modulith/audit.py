@@ -246,7 +246,7 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     """
     root = root.resolve()
     files = _iter_py_files(root)
-    parsed, failures = _split_by_parseability(files)
+    parsed, failures = _split_by_parseability(root, files)
     proposed = _propose_module_structure(root, parsed)
     cross = _find_cross_module_imports(root, parsed, proposed, contracts_module)
     shared = _find_shared_tables(root, parsed, contracts_module)
@@ -266,17 +266,26 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     )
 
 
-def _split_by_parseability(files: list[Path]) -> tuple[list[Path], list[Path]]:
+def _split_by_parseability(root: Path, files: list[Path]) -> tuple[list[Path], list[Path]]:
     """Partition files into (successfully parseable, failed).
 
     Computed once up front so ``files_scanned``/``parse_failures`` reflect
     reality — every downstream stage already skips unparseable files on its
-    own independent parse attempt, but silently, with no accounting.
+    own independent parse attempt, but silently, with no accounting. A file
+    that parses but nests an expression past the recursion limit cannot be
+    walked by those stages, so it fails here too.
     """
     parsed: list[Path] = []
     failures: list[Path] = []
     for path in files:
-        if _parse(path) is None:
+        tree = _parse(path)
+        try:
+            if tree is not None:
+                _imports(root, path, tree)
+                _table_refs_from_tree(tree)
+        except RecursionError:
+            tree = None
+        if tree is None:
             failures.append(path)
         else:
             parsed.append(path)
@@ -294,7 +303,7 @@ def _iter_py_files(root: Path) -> list[Path]:
     files: list[Path] = []
     for path in sorted(root.rglob("*.py")):
         parts = path.relative_to(root).parts
-        if parts[0] in _TEST_DIRS or any(part in _SKIP_DIRS for part in parts):
+        if parts[0] in _TEST_DIRS or any(part in _SKIP_DIRS for part in parts) or path.is_dir():
             continue
         files.append(path)
     return files

@@ -678,7 +678,7 @@ Implementation: walk every `.py` file under the application package with `ast.pa
 - Is the target inside a different module's `_internal` package?
 - Is the target a different module's package (not contracts)?
 
-Emit `Violation` for each rule failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute.
+Emit `Violation` for each rule failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute. A `.py` file the scan cannot read, parse or walk (a broken symlink, a file without read permission, an expression nested past the recursion limit) is a `parse-error` violation, since its imports go unchecked.
 
 The data-ownership rule does not analyse queries. It collects the table names written as string literals in `Table(...)` calls, `__tablename__` assignments and `ForeignKey(...)` or `ForeignKeyConstraint(...)` arguments, and compares them with the manifests' `owns_tables`. It is best-effort and reports warnings, not errors: a table named in raw SQL or computed at runtime is not seen, and nothing checks the SQL a module runs. `modulith verify --fail-on-warnings` makes the warnings fail the build.
 
