@@ -491,6 +491,59 @@ def test_attribute_uses_do_not_repeat_the_import_violation(make_fake_app) -> Non
     ]
 
 
+def test_a_local_name_that_reuses_an_imported_module_name_is_not_the_module(
+    make_fake_app,
+) -> None:
+    """Names were resolved per file, so a parameter, comprehension or loop
+    variable, assignment, lambda argument or ``as`` target that reuses an
+    imported module's name was read as the module: ``inventory._cache`` on a
+    ``dict`` parameter became a reach into a sibling's private package."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp.inventory.models as m
+        from fakeapp import inventory
+
+        keys = [m._key for m in []]
+
+
+        def param(inventory: dict):
+            return inventory._cache
+
+
+        def assigned(get):
+            inventory = get()
+            return inventory._cache, (lambda m: m._key)
+
+
+        def loop(rows):
+            for m in rows:
+                m._key
+
+
+        def with_as():
+            with open("x") as inventory:
+                return inventory._buffer
+
+
+        def except_as():
+            try:
+                pass
+            except Exception as inventory:
+                return inventory._traceback
+
+
+        def still_the_module():
+            def inner():
+                return inventory._internal.secret()
+
+            return inner
+        """,
+    )
+
+    assert found == [("no-internal-imports", "36")]
+
+
 def test_audit_counts_an_attribute_walk_once(tmp_path: Path) -> None:
     """A chain from the root package reaches a module the import never named,
     so it is a pattern, once per file as ``from myapp.billing import ...``
