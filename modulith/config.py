@@ -316,17 +316,19 @@ def _redact_broker_url(url: object) -> str:
 
 # A raw password may hold a quote, a space or an "@", so the userinfo may run
 # past them to the last "@" before the path, and is masked whole; the rest
-# stops at a quote or a space. It runs past one only when it reads as
-# credentials rather than a host and port followed by words holding an "@"
-# ("redis://cache:6379 ; ask ops@example.com"): the text before the first
-# quote or space is "user:password" with a password that is not a port
-# number, or the host after the "@" goes on with a port, path or query.
+# stops at a quote or a space. It reads as credentials when the text before
+# the first quote or space is "user:password" with a password that is not a
+# port number, or the host after the "@" goes on with a port, path or query.
+# Otherwise a host and port followed by words holding an "@" ("cache:6379 ;
+# ask ops@example.com") reads like "alice:1234 5678@cache": a span holding a
+# ":" up to an "@" ("unsure") is masked whole, never shown under the wrong host.
 _URL_IN_TEXT = re.compile(
     r"""[A-Za-z][A-Za-z0-9+.-]*://
     (?:
         [^\s'"/?#@]*@
       | [^\s'"/?#@:]*:(?=[^\s'"/?#@]*?[^\d\s'"/?#@;,])[^\n/?#]*@
       | [^\n/?#]*@(?=[^\s'"/?#@:]*(?::\d|[/?#]))
+      | (?P<unsure>[^\n/?#:]*:[^\n/?#]*@)
     )?
     [^\s'"]*""",
     re.VERBOSE,
@@ -335,7 +337,12 @@ _URL_IN_TEXT = re.compile(
 
 def _redact_urls(text: str) -> str:
     """Redact every URL in an error message (see ``_redact_broker_url``)."""
-    return _URL_IN_TEXT.sub(lambda match: _redact_broker_url(match.group()), text)
+    return _URL_IN_TEXT.sub(
+        lambda match: (
+            "<redacted broker URL>" if match["unsure"] else _redact_broker_url(match.group())
+        ),
+        text,
+    )
 
 
 def _configured_broker_url(broker_options: object) -> str | None:
