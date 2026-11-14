@@ -514,6 +514,44 @@ def test_a_gap_at_or_above_capacity_still_scans_the_whole_ring(
         ring.close()
 
 
+def test_a_notify_racing_a_higher_one_leaves_no_hint_below_the_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two publishers notify at once: B runs whole between A's read of the peak
+    and A's write of it, so A's write moves the peak back below B's hint."""
+    path = tmp_path / "race.mmap"
+    writer_a = ShmRing(path, capacity=8, create=True)
+    writer_b = ShmRing(path, capacity=8)
+    reader = ShmRing(path, capacity=8)
+    assert writer_a.notify(5)
+
+    class InterleavingStruct:
+        Struct = struct.Struct
+        error = struct.error
+        pack_into = staticmethod(struct.pack_into)
+        fired = False
+
+        @classmethod
+        def unpack_from(cls, fmt: str, buffer: Any, offset: int = 0) -> tuple[Any, ...]:
+            value = struct.unpack_from(fmt, buffer, offset)
+            if not cls.fired:
+                cls.fired = True
+                assert writer_b.notify(7)
+            return value
+
+    monkeypatch.setattr(shm_ring_module, "struct", InterleavingStruct)
+    try:
+        assert writer_a.notify(6)
+        monkeypatch.undo()
+
+        assert InterleavingStruct.fired
+        assert reader.peak == 7
+        assert reader.read_hints(after_sequence=6) == [7]
+    finally:
+        for ring in (writer_a, writer_b, reader):
+            ring.close()
+
+
 @pytest.mark.parametrize("seed", range(20))
 def test_read_hints_matches_the_slot_contents_for_any_cursor(tmp_path: Path, seed: int) -> None:
     """Whatever the gap, the result is the newest sequence per slot past the cursor."""
