@@ -476,6 +476,15 @@ def _validate_topology(topology: str) -> None:
         raise typer.Exit(code=1)
 
 
+def _validate_ports(port: int, worker_port_base: int | None) -> None:
+    """Exit 1 unless ``--port`` is a TCP port or 0 (any free port, which
+    uvicorn logs) and ``--worker-port-base``, when given, a TCP port."""
+    for flag, value, lowest in (("--port", port, 0), ("--worker-port-base", worker_port_base, 1)):
+        if value is not None and not lowest <= value <= 65535:
+            typer.echo(f"{flag} must be from {lowest} to 65535, got {value}", err=True)
+            raise typer.Exit(code=1)
+
+
 def _warn_process_only_flags(flags: dict[str, object]) -> None:
     """Warn about each flag set that only the process topology reads."""
     for flag, value in flags.items():
@@ -1118,14 +1127,12 @@ def dev(
     ),
     reload: bool = typer.Option(True, help="Reload on file changes"),
     host: str = typer.Option("127.0.0.1"),
-    port: int = typer.Option(8000, min=0, max=65535),
+    port: int = typer.Option(8000),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
     worker_port_base: int | None = typer.Option(
         None,
-        min=1,
-        max=65535,
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
     ),
@@ -1151,6 +1158,7 @@ def dev(
     the command), 1 on invalid arguments or configuration errors, 2 on
     unexpected internal errors.
     """
+    _validate_ports(port, worker_port_base)
     if topology is None:
         try:
             topology = load_configuration().topology
@@ -1211,14 +1219,12 @@ def run(
         "each key must name a discovered module, or be `default`",
     ),
     host: str = typer.Option("0.0.0.0"),
-    port: int = typer.Option(8000, min=0, max=65535),
+    port: int = typer.Option(8000),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
     worker_port_base: int | None = typer.Option(
         None,
-        min=1,
-        max=65535,
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
     ),
@@ -1243,6 +1249,7 @@ def run(
     Exit codes: 0 on a clean launch, 1 on invalid arguments or configuration
     errors, 2 on unexpected internal errors.
     """
+    _validate_ports(port, worker_port_base)
     if topology is None:
         try:
             topology = load_configuration().topology

@@ -1170,7 +1170,7 @@ modulith broker drop-group GROUP [--target=TARGET] [--force] [--yes]
 modulith info  # show detected config, modules, plugins
 ```
 
-`dev` and `run` take a required positional `APP_MODULE` (the ASGI app, e.g. `myapp.main:app`); `audit` takes an optional positional `PATH` (the codebase root, default `.`; a project root resolves to its single application package, see [§8.4](#84-the-audit-tool)).
+`dev` and `run` take a required positional `APP_MODULE` (the ASGI app, e.g. `myapp.main:app`), a `--port` from 0 to 65535 (0 lets uvicorn pick a free port and log it) and a `--worker-port-base` from 1 to 65535, exiting 1 on any other value; `audit` takes an optional positional `PATH` (the codebase root, default `.`; a project root resolves to its single application package, see [§8.4](#84-the-audit-tool)).
 
 `migrate` applies the packaged outbox and broker migrations and `REVISION` defaults to `head` ([§10.1](#101-postgres-outbox-store)). `outbox failing` lists publications that are failing but not yet dead-lettered ([§7.5](#75-maintenance-operations)). `broker dead-letter` lists dead-lettered broker deliveries, or resubmits them with `--retry-all`, on the database, shm and redis-streams brokers. `broker drop-group` removes a retired module's consumer group, with its subscriptions and undelivered work, from the shm or database broker; `--target` limits it to one target (repeatable), it refuses a group a current module or a recent consumer still uses unless `--force`, and it asks for confirmation unless `--yes`, checking again after the answer that the group did not become live while the prompt waited.
 

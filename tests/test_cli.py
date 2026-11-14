@@ -435,13 +435,16 @@ def test_dev_processes_topology_accepts_worker_port_base(
     assert [s.port for s in captured["specs"]] == expected
 
 
-@pytest.mark.parametrize("port", ["99999", "-5"])
+@pytest.mark.parametrize(
+    "flag", ["--port=99999", "--port=-5", "--worker-port-base=0", "--worker-port-base=65536"]
+)
 @pytest.mark.parametrize("command", ["run", "dev"])
 def test_port_outside_the_tcp_range_is_rejected_before_anything_starts(
-    command: str, port: str, make_fake_app, monkeypatch
+    command: str, flag: str, make_fake_app, monkeypatch
 ) -> None:
-    """Like --worker-port-base: the process topology used to spawn every
-    worker before the proxy's bind() failed with an OverflowError."""
+    """An invalid flag value exits 1, as SPEC's exit codes say. The process
+    topology used to spawn every worker before the proxy's bind() failed
+    with an OverflowError."""
     make_fake_app({"orders": ""})
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     monkeypatch.setenv("MODULITH_BROKER", "testbroker")
@@ -452,12 +455,23 @@ def test_port_outside_the_tcp_range_is_rejected_before_anything_starts(
 
     monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
 
-    result = runner.invoke(
-        app, [command, "fakeapp:app", "--topology", "processes", f"--port={port}"]
-    )
+    result = runner.invoke(app, [command, "fakeapp:app", "--topology", "processes", flag])
 
-    assert result.exit_code == 2, result.output
-    assert "--port" in result.stderr
+    assert result.exit_code == 1, result.output
+    assert f"{flag.partition('=')[0]} must be " in result.stderr
+
+
+@pytest.mark.parametrize("command", ["run", "dev"])
+def test_port_zero_asks_uvicorn_for_any_free_port(command: str, monkeypatch) -> None:
+    """uvicorn binds an ephemeral port for 0 and logs the one it got."""
+    launched: list[list[str]] = []
+    monkeypatch.setattr(os, "execvp", lambda file, args: launched.append(args))
+    monkeypatch.setattr("modulith.cli._echo_dev_verify_warnings", lambda app_module: None)
+
+    result = runner.invoke(app, [command, "myapp:app", "--topology", "single", "--port", "0"])
+
+    assert result.exit_code == 0, result.output
+    assert launched[0][launched[0].index("--port") + 1] == "0"
 
 
 def test_single_process_run_banner_has_a_space_after_the_arrow(monkeypatch):
