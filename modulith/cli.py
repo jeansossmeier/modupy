@@ -1016,6 +1016,9 @@ def dev(
 
     # Keep the marker across uvicorn's reload child for single-process dev.
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
+    # The exec'd app resolves its own configuration; without this a
+    # pyproject `topology = "processes"` would override the launcher's choice.
+    os.environ["MODULITH_TOPOLOGY"] = "single"
     _echo_dev_verify_warnings(app_module)
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
     if reload:
@@ -1100,6 +1103,8 @@ def run(
         )
         return
 
+    # As in dev: the exec'd app must run the topology this launcher chose.
+    os.environ["MODULITH_TOPOLOGY"] = "single"
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
     typer.echo(f"modulith run → {app_module} on http://{host}:{port}")
     _exec_uvicorn(argv)

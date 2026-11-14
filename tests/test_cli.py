@@ -133,10 +133,12 @@ def _reset_outbox_state():
     outbox._reset_for_testing()
     _runtime._reset_for_testing()
     replace_current_event_loop()
-    # dev() sets this directly on os.environ (not via monkeypatch — it must
-    # survive an os.execvp that replaces the process), so it needs its own
-    # explicit cleanup or it leaks into every later test in this process.
+    # dev() and run() set these directly on os.environ (not via monkeypatch —
+    # they must survive an os.execvp that replaces the process), so they need
+    # their own explicit cleanup or they leak into every later test in this
+    # process.
     os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
+    os.environ.pop("MODULITH_TOPOLOGY", None)
 
 
 # ---------------------------------------------------------------------------
@@ -2585,6 +2587,19 @@ def test_dev_resolves_topology_from_env_var(make_fake_app, tmp_path, monkeypatch
     assert "specs" in captured  # processes topology was used
 
 
+def _capture_launched_topology(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stub the uvicorn exec with one that records the topology the exec'd
+    app would resolve: the same configuration load, in the environment and
+    working directory the exec would hand it."""
+    from modulith.config import load_configuration
+
+    launched: list[str] = []
+    monkeypatch.setattr(
+        os, "execvp", lambda file, args: launched.append(load_configuration().topology)
+    )
+    return launched
+
+
 def test_dev_flag_overrides_configured_topology(make_fake_app, tmp_path, monkeypatch) -> None:
     """The --topology flag overrides [tool.modulith] topology setting."""
     make_fake_app({"orders": "", "inventory": ""})
@@ -2593,11 +2608,14 @@ def test_dev_flag_overrides_configured_topology(make_fake_app, tmp_path, monkeyp
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
-    monkeypatch.setattr(os, "execvp", lambda file, args: None)
+    launched = _capture_launched_topology(monkeypatch)
 
     result = runner.invoke(app, ["dev", "fakeapp:app", "--topology", "single"])
 
     assert result.exit_code == 0, result.output
+    # The exec'd app resolves its configuration from scratch: it must see the
+    # flag's topology, not the pyproject's.
+    assert launched == ["single"]
     # single-process dev shows the banner with reload status
     assert "modulith dev →" in result.output and "reload=" in result.output
 
@@ -2674,13 +2692,14 @@ def test_run_flag_overrides_configured_topology(make_fake_app, tmp_path, monkeyp
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
-    monkeypatch.setattr(os, "execvp", lambda file, args: None)
+    launched = _capture_launched_topology(monkeypatch)
 
     result = runner.invoke(app, ["run", "fakeapp:app", "--topology", "single"])
 
     assert result.exit_code == 0, result.output
     # single-process run shows the banner
     assert "modulith run →" in result.output
+    assert launched == ["single"]
 
 
 def test_app_bootstrap_still_raises_under_strict_boundaries_after_a_tool_command(
