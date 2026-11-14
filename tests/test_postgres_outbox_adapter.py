@@ -2060,31 +2060,37 @@ async def test_a_claimed_row_never_started_is_not_charged_on_mysql(mysql_url: st
         await _assert_a_claimed_row_never_started_is_not_charged(engine)
 
 
-async def _assert_concurrent_archives_of_one_row_both_complete(engine: Any) -> None:
+async def _assert_concurrent_completions_of_one_row_both_complete(engine: Any, mode: str) -> None:
     """Under claim_strategy none two sweepers can deliver one row and archive
-    it at the same moment. The second archive failed on the archive table's
-    primary key, which the outbox logged as a failed completion with a
-    traceback, or warned that its delete matched no row. Both complete quietly,
-    leaving one archive record."""
+    or delete it at the same moment. The second archive failed on the archive
+    table's primary key, which the outbox logged as a failed completion with a
+    traceback, or warned that its delete matched no row, as the second delete
+    did. With warnings raised as errors, that warning failed the completion and
+    the outbox then reported the failure as not recorded. Both complete
+    quietly, leaving one archive record under archive and none under delete."""
     store = PostgresPublicationStore(engine=engine)
+    complete = store.archive if mode == "archive" else store.delete
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         for i in range(20):
             pub = _pub(i)
             await store.save(pub)
             results = await asyncio.gather(
-                store.archive(pub.id), store.archive(pub.id), return_exceptions=True
+                complete(pub.id), complete(pub.id), return_exceptions=True
             )
             assert list(results) == [None, None]
     assert [w.message for w in caught if issubclass(w.category, SAWarning)] == []
     async with async_sessionmaker(engine)() as s:
         live = await s.scalar(select(func.count()).select_from(EventPublicationRow))
         archived = await s.scalar(select(func.count()).select_from(EventPublicationArchiveRow))
-    assert (live, archived) == (0, 20)
+    assert (live, archived) == (0, 20 if mode == "archive" else 0)
 
 
-async def test_concurrent_archives_of_one_row_both_complete_on_sqlite(engine: Any) -> None:
-    await _assert_concurrent_archives_of_one_row_both_complete(engine)
+@pytest.mark.parametrize("mode", ["archive", "delete"])
+async def test_concurrent_completions_of_one_row_both_complete_on_sqlite(
+    engine: Any, mode: str
+) -> None:
+    await _assert_concurrent_completions_of_one_row_both_complete(engine, mode)
 
 
 async def test_an_archive_that_lost_the_race_moves_nothing(engine: Any) -> None:
@@ -2109,14 +2115,20 @@ async def test_an_archive_that_lost_the_race_moves_nothing(engine: Any) -> None:
 
 
 @pytest.mark.integration
-async def test_concurrent_archives_of_one_row_both_complete_on_postgres(pg_engine: Any) -> None:
-    await _assert_concurrent_archives_of_one_row_both_complete(pg_engine)
+@pytest.mark.parametrize("mode", ["archive", "delete"])
+async def test_concurrent_completions_of_one_row_both_complete_on_postgres(
+    pg_engine: Any, mode: str
+) -> None:
+    await _assert_concurrent_completions_of_one_row_both_complete(pg_engine, mode)
 
 
 @pytest.mark.integration
-async def test_concurrent_archives_of_one_row_both_complete_on_mysql(mysql_url: str) -> None:
+@pytest.mark.parametrize("mode", ["archive", "delete"])
+async def test_concurrent_completions_of_one_row_both_complete_on_mysql(
+    mysql_url: str, mode: str
+) -> None:
     async with _mysql_engine(mysql_url) as engine:
-        await _assert_concurrent_archives_of_one_row_both_complete(engine)
+        await _assert_concurrent_completions_of_one_row_both_complete(engine, mode)
 
 
 @pytest.mark.integration

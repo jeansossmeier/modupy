@@ -906,11 +906,16 @@ class PostgresPublicationStore:
             await s.commit()
 
     async def delete(self, publication_id: UUID) -> None:
+        """Delete the row by id in one statement, matching nothing when it is
+        gone. A peer deleting the same row at the same moment (two
+        ``claim_strategy="none"`` sweepers) made the ORM delete of a row read
+        first warn that it matched no row, which failed the completion where
+        warnings are errors."""
         async with self._open_session() as s:
-            row = await s.get(EventPublicationRow, publication_id)
-            if row is not None:
-                await s.delete(row)
-                await s.commit()
+            await s.execute(
+                delete(EventPublicationRow).where(EventPublicationRow.id == publication_id)
+            )
+            await s.commit()
 
     # ----- Duck-typed maintenance extensions used by the outbox plugin -----
 
