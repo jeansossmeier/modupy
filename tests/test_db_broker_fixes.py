@@ -238,3 +238,39 @@ async def test_cross_loop_publish_keeps_its_wait_policy_past_the_hand_off_limit(
     finally:
         owner.call_soon_threadsafe(owner.stop)
         await asyncio.to_thread(thread.join, 10)
+
+
+async def test_store_replay_on_restart_reads_only_sources_the_group_lacks(tmp_path: Path) -> None:
+    from sqlalchemy import event as sa_event
+    from sqlalchemy import func
+
+    broker = DatabaseBroker(
+        f"sqlite+aiosqlite:///{tmp_path / 'b.db'}", no_subscriber_policy="store"
+    )
+    _, _, message = broker_schema()
+    await broker.subscribe(["orders.placed"], "g1")
+    for i in range(5):
+        await broker.publish("orders.placed", f"{i}".encode(), {"event_type": "x.Y"})
+    payload_reads: list[str] = []
+
+    @sa_event.listens_for(broker.engine.sync_engine, "before_cursor_execute")
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if "broker_retained_message.payload" in statement:
+            payload_reads.append(statement)
+
+    async def queued(group: str) -> int:
+        async with broker.engine.connect() as conn:
+            count = await conn.execute(
+                select(func.count()).select_from(message).where(message.c.consumer_group == group)
+            )
+            return int(count.scalar_one())
+
+    await broker.subscribe(["orders.placed"], "g2")  # a new group gets the backlog
+    assert (await queued("g2"), len(payload_reads) > 0) == (5, True)
+
+    payload_reads.clear()
+    await broker.subscribe(["orders.placed"], "g1")  # g1 restarts holding everything
+    await broker.subscribe(["orders.placed"], "g2")
+    assert payload_reads == []
+    assert (await queued("g1"), await queued("g2")) == (5, 5)
+    await broker.close()

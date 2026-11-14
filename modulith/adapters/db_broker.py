@@ -1859,7 +1859,7 @@ class DatabaseBroker:
         await self._ensure_schema()
         _require_skip_locked(self._engine, await self._mysql_server_version())
         _, subscription, _ = broker_schema()
-        retained, _ = _retained_tables()
+        retained, delivery = _retained_tables()
         ordered_targets = sorted(set(targets))
 
         async def register(conn: Any) -> dict[str, list[str]]:
@@ -1879,7 +1879,7 @@ class DatabaseBroker:
                 await self._prune_expired_retained(conn, now, target)
                 if self._orphan_replay_policy not in {"ttl_all_groups", "first_groups"}:
                     continue
-                id_result = await conn.execute(
+                ids = (
                     select(retained.c.id)
                     .where(
                         retained.c.target == target,
@@ -1887,7 +1887,18 @@ class DatabaseBroker:
                     )
                     .order_by(retained.c.created_at, retained.c.id)
                 )
-                backlog[target] = [row[0] for row in id_result]
+                if self._orphan_replay_policy == "ttl_all_groups":
+                    # The replay fans out to this group alone, so a source it
+                    # already received would only be re-read for nothing.
+                    ids = ids.where(
+                        ~select(delivery.c.retained_message_id)
+                        .where(
+                            delivery.c.retained_message_id == retained.c.id,
+                            delivery.c.consumer_group == group,
+                        )
+                        .exists()
+                    )
+                backlog[target] = [row[0] for row in await conn.execute(ids)]
             return backlog
 
         # The registration commits first: a publish after it fans out to this
@@ -1910,7 +1921,7 @@ class DatabaseBroker:
         Paging by id keeps the backlog's payload volume from being resident at
         once (SQLAlchemy's async ``execute()`` prebuffers a whole result): under
         ``ttl_all_groups`` the retained table holds every publish of the
-        retention window and this runs on every consumer start.
+        retention window, and a group new to it replays all of it.
         """
         from sqlalchemy import select
 
