@@ -175,7 +175,8 @@ Detection strategy:
      own, so publish_sync() also works in the child.
 
 The timeout protects against listener deadlocks. None disables it.
-Default of 30s matches typical HTTP timeouts; tune via configuration.
+Default of 30s matches typical HTTP timeouts; pass ``timeout`` per call
+to change it (no configuration key sets it).
 On timeout, the submitted dispatch is cancelled (best-effort: the
 cancellation lands at the coroutine's next await point, so a sync
 listener already blocking inside an executor thread still runs to
