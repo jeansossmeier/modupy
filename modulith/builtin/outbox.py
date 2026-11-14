@@ -1211,6 +1211,17 @@ def _retry_schedule(publication: EventPublication) -> tuple[datetime, float] | N
     return anchor, min(2.0**exponent, _max_retry_backoff_seconds)
 
 
+def _backoff_schedule() -> list[float]:
+    """``_retry_schedule``'s backoff after 1, 2, ... attempts, up to the first
+    that reaches the cap (or 32 entries), for a store to skip rows still
+    waiting. A row past the last entry is held to it, a wait no longer than
+    its own, so the store never hides a due row."""
+    schedule = [min(1.0, _max_retry_backoff_seconds)]
+    while schedule[-1] < _max_retry_backoff_seconds and len(schedule) < 32:
+        schedule.append(min(2.0 ** len(schedule), _max_retry_backoff_seconds))
+    return schedule
+
+
 def _backoff_elapsed(publication: EventPublication) -> bool:
     """True when enough time has passed since the last attempt to retry this record."""
     schedule = _retry_schedule(publication)
@@ -1364,6 +1375,7 @@ async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[E
             _store.find_incomplete,
             listeners=_local_listener_ids() if hosted else None,
             limit=_claim_batch_size,
+            backoff_seconds=_backoff_schedule(),
         ),
     )
 
@@ -1389,6 +1401,7 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
             _store.claim_batch,  # type: ignore[attr-defined]
             exclude_ids=delivering,
             listeners=_local_listener_ids() if hosted else None,
+            backoff_seconds=_backoff_schedule(),
         ),
     )
     if claimed and not runtime_ready:

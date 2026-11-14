@@ -2507,13 +2507,38 @@ async def test_a_failing_rearm_costs_one_row_not_the_batch(
     assert await _claimable_ids(store) == set()
 
 
+class _NoBackoffFilterStore(PostgresPublicationStore):
+    """A store whose ``claim_batch`` takes no ``backoff_seconds``, as a custom
+    store may, so it claims rows still in backoff for the sweep to release."""
+
+    async def claim_batch(  # type: ignore[override]
+        self,
+        *,
+        owner: str,
+        batch_size: int,
+        lease_seconds: float,
+        older_than: timedelta,
+        exclude_ids: Any = (),
+        listeners: Any = None,
+    ) -> list[Any]:
+        return await super().claim_batch(
+            owner=owner,
+            batch_size=batch_size,
+            lease_seconds=lease_seconds,
+            older_than=older_than,
+            exclude_ids=exclude_ids,
+            listeners=listeners,
+        )
+
+
 async def test_a_failing_early_release_costs_one_row_not_the_batch(
     engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Rows still in backoff are released at once. A release that raises is
-    logged with the row's id and leaves that row to its lease; the later rows
-    of the batch are still released, and a ready row behind them delivered."""
-    store = PostgresPublicationStore(engine=engine)
+    """Rows still in backoff that a store claims are released at once. A
+    release that raises is logged with the row's id and leaves that row to its
+    lease; the later rows of the batch are still released, and a ready row
+    behind them delivered."""
+    store = _NoBackoffFilterStore(engine=engine)
     outbox.configure(
         store,
         JsonEventSerializer(),

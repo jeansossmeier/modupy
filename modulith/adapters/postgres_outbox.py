@@ -457,6 +457,23 @@ def _hosted_rows(listeners: Collection[str]) -> Any:
     )
 
 
+def _due_rows(backoff_seconds: Sequence[float], now: datetime) -> Any:
+    """Rows past their retry backoff. A row attempted ``k`` times waits
+    ``backoff_seconds[k - 1]`` after its last attempt (or its publish), the
+    last entry covering every higher count; a never-attempted row is due."""
+    anchor = func.coalesce(EventPublicationRow.last_attempt_at, EventPublicationRow.published_at)
+    attempts = EventPublicationRow.attempt_count
+    *counted, rest = backoff_seconds
+    return or_(
+        attempts == 0,
+        *(
+            and_(attempts == k, anchor <= now - timedelta(seconds=wait))
+            for k, wait in enumerate(counted, start=1)
+        ),
+        and_(attempts > len(counted), anchor <= now - timedelta(seconds=rest)),
+    )
+
+
 async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
     """Copy a delivered row to the archive table and delete it; the caller
     commits. An id already archived keeps its first record, so a row brought
@@ -763,15 +780,16 @@ class PostgresPublicationStore:
         *,
         listeners: Collection[str] | None = None,
         limit: int = 100,
+        backoff_seconds: Sequence[float] | None = None,
     ) -> list[EventPublication]:
         """Return up to ``limit`` (100) *retryable* incomplete publications,
         least-recently-attempted first (never-attempted rows sort by
         ``published_at``). The outbox passes its ``claim_batch_size``.
 
-        ``listeners`` narrows the rows as ``claim_batch``'s does: a
-        process-per-module worker passes the listener ids it hosts, so a
-        sibling worker's backlog never fills the window and hides its own rows.
-        ``None`` returns every row.
+        ``listeners`` and ``backoff_seconds`` narrow the rows as
+        ``claim_batch``'s do: a process-per-module worker passes the listener
+        ids it hosts, so a sibling worker's backlog never fills the window and
+        hides its own rows. ``None`` returns every row.
 
         Dead-lettered rows are excluded at the SQL level so the LIMIT 100 window
         is never starved by exhausted records that the sweep would only skip —
@@ -800,7 +818,8 @@ class PostgresPublicationStore:
         at-least-once and listeners must be idempotent (see the outbox
         plugin's correctness properties).
         """
-        cutoff = datetime.now(UTC) - older_than
+        now = datetime.now(UTC)
+        cutoff = now - older_than
         async with self._open_session() as s:
             stmt = (
                 select(EventPublicationRow)
@@ -819,6 +838,8 @@ class PostgresPublicationStore:
             )
             if listeners is not None:
                 stmt = stmt.where(_hosted_rows(listeners))
+            if backoff_seconds:
+                stmt = stmt.where(_due_rows(backoff_seconds, now))
             if self._supports_skip_locked:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = (await s.execute(stmt)).scalars().all()
@@ -996,6 +1017,7 @@ class PostgresPublicationStore:
         older_than: timedelta,
         exclude_ids: Collection[UUID] = (),
         listeners: Collection[str] | None = None,
+        backoff_seconds: Sequence[float] | None = None,
     ) -> list[EventPublication]:
         """Atomically claim up to ``batch_size`` claimable rows and COMMIT
         before returning — the caller (the outbox retry loop) dispatches only
@@ -1032,6 +1054,11 @@ class PostgresPublicationStore:
         only rows for those, and broker-route rows (any worker may send them),
         are claimed, so a sibling worker's rows are left alone and never
         occupy a batch slot. ``None`` claims every row.
+
+        ``backoff_seconds`` is the outbox's retry backoff by attempt count
+        (the wait after a row's k-th attempt is entry ``k - 1``, the last
+        entry covering every higher count): only rows past it are claimed, so
+        rows still waiting never fill a batch and keep due rows out of it.
         """
         now = datetime.now(UTC)
         cutoff = now - older_than
@@ -1059,6 +1086,8 @@ class PostgresPublicationStore:
             stmt = stmt.where(EventPublicationRow.id.not_in(exclude_ids))
         if listeners is not None:
             stmt = stmt.where(_hosted_rows(listeners))
+        if backoff_seconds:
+            stmt = stmt.where(_due_rows(backoff_seconds, now))
         if not self._supports_skip_locked:
             return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
         stmt = stmt.with_for_update(skip_locked=True)

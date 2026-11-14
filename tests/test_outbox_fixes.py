@@ -645,3 +645,103 @@ async def test_only_a_full_batch_it_delivered_asks_for_another_sweep(
     assert sorted(received) == [0, 1, 2]
     assert await outbox._sweep(timedelta(0)) is False
     assert sorted(received) == [0, 1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# Rows waiting on their backoff never fill a sweep's batch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_rows_waiting_on_their_backoff_do_not_crowd_a_due_row_out_of_the_batch(
+    engine: Any, strategy: str
+) -> None:
+    """Rows that failed 9 times sort by their last attempt, ahead of a row
+    published after it, yet their 256 s backoff has minutes to run. They must
+    not fill the batch, or the due row waits until they rotate (up to ~5 min)."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store, JsonEventSerializer(), claim_strategy=strategy, claim_batch_size=3, start_loop=False
+    )
+    _bootstrap_with_listener(record)
+    now = datetime.now(UTC)
+    for value in range(3):
+        await store.save(
+            _pub(
+                100 + value,
+                published_at=now - timedelta(minutes=10),
+                attempt_count=9,
+                last_attempt_at=now - timedelta(seconds=10 + value),
+            )
+        )
+    await store.save(_pub(1, published_at=now - timedelta(seconds=5)))
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+
+
+@pytest.mark.parametrize("cap", [300.0, 0.5, 1e12, float("inf"), float("nan"), -5.0])
+def test_the_store_never_waits_longer_than_the_sweeps_own_backoff(
+    cap: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entry ``k - 1`` of the schedule the sweep hands the store is its own
+    backoff after ``k`` attempts; a row past the last entry is held to that
+    entry, never to more than its own backoff, so the store hides no due row."""
+    monkeypatch.setattr(outbox, "_max_retry_backoff_seconds", cap)
+    schedule = outbox._backoff_schedule()
+
+    assert 1 <= len(schedule) <= 32
+    for attempts in range(1, 80):
+        retry = outbox._retry_schedule(_pub(1, attempt_count=attempts))
+        assert retry is not None
+        if attempts <= len(schedule):
+            assert schedule[attempts - 1] == retry[1]
+        else:
+            assert schedule[-1] <= retry[1]
+
+
+async def test_backoff_seconds_selects_only_rows_past_their_backoff(engine: Any) -> None:
+    """A row attempted k times is due ``backoff_seconds[k - 1]`` after its
+    last attempt, the last entry covering every higher count, and a
+    never-attempted row is due at once."""
+    store = PostgresPublicationStore(engine=engine)
+    now = datetime.now(UTC)
+    rows = {
+        "never attempted": _pub(1),
+        "1 attempt, 1 s backoff over": _pub(
+            2, attempt_count=1, last_attempt_at=now - timedelta(seconds=3)
+        ),
+        "2 attempts, 2 s backoff running": _pub(
+            3, attempt_count=2, last_attempt_at=now - timedelta(seconds=1)
+        ),
+        "5 attempts, last backoff over": _pub(
+            4, attempt_count=5, last_attempt_at=now - timedelta(seconds=10)
+        ),
+        "5 attempts, last backoff running": _pub(
+            5, attempt_count=5, last_attempt_at=now - timedelta(seconds=2)
+        ),
+    }
+    for pub in rows.values():
+        await store.save(pub)
+    due = {
+        rows[name].id
+        for name in (
+            "never attempted",
+            "1 attempt, 1 s backoff over",
+            "5 attempts, last backoff over",
+        )
+    }
+    schedule = [1.0, 2.0, 4.0]
+
+    found = await store.find_incomplete(timedelta(0), backoff_seconds=schedule)
+    claimed = await store.claim_batch(
+        owner="me",
+        batch_size=10,
+        lease_seconds=60,
+        older_than=timedelta(0),
+        backoff_seconds=schedule,
+    )
+
+    assert {p.id for p in found} == due
+    assert {p.id for p in claimed} == due

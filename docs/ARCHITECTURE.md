@@ -556,7 +556,9 @@ A background retry loop drives redelivery:
     exited.
 - Backoff is exponential, measured from `last_attempt_at` (not `published_at`),
   and **capped at 5 minutes** — a persistently-failing listener actually backs
-  off instead of being retried every sweep.
+  off instead of being retried every sweep. The SQL store leaves rows still
+  waiting on their backoff out of the sweep's query, so they never fill the
+  `claim_batch_size` batch and hold back a row that is due.
 - After **10 attempts** a publication is **dead-lettered** (surfaced via
   `modulith outbox status` and the doctor command) instead of retrying forever.
   Rows already over a lowered `dead_letter_after_attempts` are dead-lettered at
