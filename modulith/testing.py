@@ -642,13 +642,21 @@ _CHILD_UNSAFE_FLAGS = {
     # Without it pytest-json-report stays off, its other options inert; one of
     # them (--json-report-omit) takes several values, so it cannot be dropped.
     "--json-report",
+    "--benchmark-autosave",
+    # pytest-xdist's looponfail would rerun the child's test on every file
+    # change until the timeout kills it.
+    "-f",
+    "--looponfail",
 }
 # Unsafe options that take a value (possibly as a separate argv token). Report
 # options: the child's outcome reaches the parent's reports through the result
 # file, while the child itself, run from the rootdir, would leave a stray report
 # there or truncate one the parent streams to (``--report-log``).
-# shortcut: pytest's own and the common report plugins' output options only;
-# add another plugin's here when it writes a file per run.
+# shortcut: pytest's options and those of junitxml, report-log, html, allure,
+# json-report, benchmark and xdist only, matched as whole tokens (a short flag
+# in a cluster such as -vf passes); add another plugin's when it writes a file
+# per run. pytest-benchmark still makes its storage directory, empty, in the
+# child, as in every run; --benchmark-storage stays for --benchmark-compare.
 _CHILD_UNSAFE_VALUE_OPTS = {
     "--basetemp",
     "--lfnf",
@@ -658,6 +666,14 @@ _CHILD_UNSAFE_VALUE_OPTS = {
     "--report-log",
     "--html",
     "--alluredir",
+    "--benchmark-json",
+    "--benchmark-save",
+}
+# Unsafe options whose value is optional: as in the parent's own parse, the
+# next token is their value unless it is an option.
+_CHILD_UNSAFE_OPTIONAL_VALUE_OPTS = {
+    "--benchmark-histogram",
+    "--benchmark-cprofile-dump",
 }
 
 
@@ -672,28 +688,33 @@ def _forwarded_parent_args(config: pytest.Config) -> list[str]:
     tests to option defaults. The child clears its own ini ``addopts``
     (``-o addopts=``) and runs without ``PYTEST_ADDOPTS``, so it receives them
     only through this filter. ``--cov*`` options are forwarded verbatim too
-    but neutralized by the trailing ``--no-cov`` the caller appends: they
-    cannot be filtered out here because ``--cov`` takes an optional value
-    (``--cov myapp`` is two tokens), so dropping the flag alone would leave a
-    stray positional in the child. Positional targets are
-    identified by membership in ``config.option.file_or_dir`` (an option
-    *value* that string-equals a positional target would be dropped too —
-    a heuristic, but pytest itself offers no cleaner split).
+    but neutralized by the trailing ``--no-cov`` the caller appends, so the
+    child writes no coverage report or data file of its own; coverage started
+    in it as in any subprocess of the run (pytest-cov 6's ``.pth``, coverage's
+    ``patch = subprocess``) still adds its lines to the parent's data.
+    Positional targets are identified by membership in
+    ``config.option.file_or_dir`` (an option *value* that string-equals a
+    positional target would be dropped too — a heuristic, but pytest itself
+    offers no cleaner split).
     """
     positionals = set(config.option.file_or_dir or [])
     forwarded: list[str] = []
-    skip_next = False
+    skip_next = skip_value = False
     for arg in [
         *config.getini("addopts"),
         *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
         *config.invocation_params.args,
     ]:
-        if skip_next:
-            skip_next = False
+        if skip_next or (skip_value and not arg.startswith("-")):
+            skip_next = skip_value = False
             continue
+        skip_value = False
         base = arg.split("=", 1)[0]
         if base in _CHILD_UNSAFE_VALUE_OPTS:
             skip_next = "=" not in arg
+            continue
+        if base in _CHILD_UNSAFE_OPTIONAL_VALUE_OPTS:
+            skip_value = "=" not in arg
             continue
         if base in _CHILD_UNSAFE_FLAGS:
             continue

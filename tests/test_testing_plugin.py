@@ -951,6 +951,153 @@ def test_isolated_child_runs_in_process_under_an_inherited_xdist_option(
     result.assert_outcomes(passed=2)
 
 
+def test_isolated_child_does_not_loop_on_an_inherited_looponfail(pytester) -> None:
+    """In pytest-xdist's looponfail worker the option is off, but an ini or
+    ``PYTEST_ADDOPTS`` ``-f`` still reaches the options the child inherits; the
+    child would then loop waiting for file changes until it is killed."""
+    pytest.importorskip("xdist")
+    pytester.makeini("[pytest]\naddopts = -f\nmodulith_isolated_timeout = 30\n")
+    # Runs this session once, as the looponfail worker does.
+    pytester.makeconftest(
+        """
+        import os
+
+        import pytest
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_cmdline_main(config):
+            if os.environ.get("MODULITH_ISOLATED_SUBPROCESS") != "1":
+                config.option.looponfail = False
+        """
+    )
+    pytester.makepyfile(
+        test_looponfail="""
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated():
+            pass
+        """
+    )
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    "bench_args",
+    [
+        pytest.param(
+            [
+                *("--benchmark-json", "bench.json", "--benchmark-save=named"),
+                *("--benchmark-cprofile-dump", "prof"),
+            ],
+            id="values",
+        ),
+        pytest.param(
+            ["--benchmark-json=bench.json", "--benchmark-autosave", "--benchmark-cprofile-dump"],
+            id="bare",
+        ),
+    ],
+)
+def test_isolated_child_writes_no_benchmark_output(
+    pytester, monkeypatch, bench_args: list[str]
+) -> None:
+    """pytest-benchmark's output options would make the child, run from the
+    rootdir, save a run, a JSON report and profiles of its own there. A token
+    after an option whose value is optional is its value, as in the parent's
+    own parse, unless it is an option."""
+    pytest.importorskip("pytest_benchmark")
+    pytester.makeini("[pytest]\n")
+    pytester.makeconftest(
+        """
+        def pytest_addoption(parser):
+            parser.addoption("--flavor", default="plain")
+        """
+    )
+    pytester.makepyfile(
+        test_bench="""
+        import pytest
+
+        def test_inline(benchmark):
+            benchmark(sum, range(10))
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(benchmark, request):
+            assert request.config.getoption("flavor") == "spicy"
+            benchmark(sum, range(10))
+        """
+    )
+    sub = pytester.mkdir("sub")
+    monkeypatch.chdir(sub)
+
+    result = pytester.runpytest(
+        "../test_bench.py",
+        "--benchmark-storage=file://store",
+        "--benchmark-cprofile=ncalls",
+        *bench_args,
+        "--flavor=spicy",
+    )
+
+    result.assert_outcomes(passed=2)
+    assert (sub / "bench.json").exists()
+    assert not (pytester.path / "bench.json").exists()
+    assert not list((pytester.path / "store").rglob("*.json"))
+    assert not list(pytester.path.glob("*.prof"))
+
+
+def test_isolated_child_adds_its_coverage_to_the_parents_and_writes_none(tmp_path) -> None:
+    """The child runs with ``--no-cov``: no report and no data file of its own
+    under the rootdir. Coverage started in it as in any subprocess of the run
+    (``patch = subprocess``) still adds its lines to the parent's data."""
+    import re
+    import subprocess
+    import sys
+
+    pytest.importorskip("pytest_cov")
+    pytest.importorskip("coverage", minversion="7.10")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text(
+        "def used():\n    return 1\n\n\ndef isolated_only():\n    return 2\n", encoding="utf-8"
+    )
+    (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = .\n", encoding="utf-8")
+    (tmp_path / ".coveragerc").write_text("[run]\npatch = subprocess\n", encoding="utf-8")
+    (tmp_path / "test_cov.py").write_text(
+        "import pytest\n"
+        "import pkg\n"
+        "\n"
+        "def test_inline():\n"
+        "    assert pkg.used() == 1\n"
+        "\n"
+        "@pytest.mark.modulith_isolated\n"
+        "def test_isolated():\n"
+        "    assert pkg.isolated_only() == 2\n",
+        encoding="utf-8",
+    )
+    sub = tmp_path / "sub"
+    sub.mkdir()
+
+    completed = subprocess.run(
+        [
+            *(sys.executable, "-m", "pytest", "-q", "../test_cov.py"),
+            *("--cov=pkg", "--cov-config=../.coveragerc", "--cov-report=term-missing"),
+            "--cov-report=xml:cov.xml",
+        ],
+        cwd=str(sub),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 0, output
+    assert re.search(r"__init__\.py\s+4\s+0\s+100%", output), output
+    assert (sub / "cov.xml").exists()
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith((".coverage.", "cov"))] == []
+    assert not (tmp_path / ".coverage").exists()
+
+
 def test_isolated_child_runs_its_test_under_selection_options_in_pytest_addopts(
     pytester, monkeypatch
 ) -> None:
