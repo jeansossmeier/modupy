@@ -890,9 +890,10 @@ keeps starting rows. Past the deadline the claim lapses, so a peer's claim
 reclaims the stuck row, charges it and, after the failure backoff, delivers it
 again while the first call may still be running; the first call's completion is
 then fenced off and its result discarded. The consumer's own claims skip the rows
-its listeners still run (`exclude_ids` on `claim_batch`), so it never runs a
-listener twice beside itself, and without a peer the row waits for its listener
-or a restart.
+its listeners still run, whether their claim lapsed or a peer's charge put them
+back to `pending` (`exclude_ids` on `claim_batch`), so it never runs a listener
+twice beside itself, and without a peer the row waits for its listener or a
+restart.
 The consumer's health reports `degraded`, naming the stuck event type, target
 and row, and it logs one ERROR line per stuck row. While the worker runs, modupy cancels a listener only when it declares a
 budget with `@listener(timeout=...)`: past it an async listener gets

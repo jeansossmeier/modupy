@@ -280,6 +280,69 @@ async def test_a_hung_listener_does_not_stop_the_consumer_claiming_new_rows(brok
         await consumer.stop()
 
 
+async def test_a_consumer_never_runs_a_row_beside_itself_after_a_peer_charge(broker: Any) -> None:
+    """A listener running past the renew deadline loses its claim, and a peer's
+    claim charges the row back to pending. The consumer still running that
+    listener does not claim the row again until the listener returns."""
+    stale_s = 0.1  # the renew deadline is ten times this
+    calls = 0
+    running = 0
+    most_running = 0
+    first_may_end = asyncio.Event()
+
+    async def triage(ticket: Ticket) -> None:
+        nonlocal calls, running, most_running
+        calls += 1
+        running += 1
+        most_running = max(most_running, running)
+        try:
+            if calls == 1:
+                await first_may_end.wait()
+        finally:
+            running -= 1
+
+    claim = broker.claim_batch
+    claims = 0
+
+    async def counted_claim(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal claims
+        rows = await claim(*args, **kwargs)
+        claims += 1
+        return list(rows)
+
+    broker.claim_batch = counted_claim
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "slow")
+    consumer = _consumer(broker, bus, "agent-1", max_attempts=5, reclaim_stale_seconds=stale_s)
+    await consumer.start()
+    try:
+        await _until(lambda: calls == 1)
+        await asyncio.sleep(12 * stale_s)
+        peer = await claim(
+            GROUP,
+            batch_size=10,
+            consumer_name="agent-2",
+            reclaim_stale_seconds=stale_s,
+            max_attempts=5,
+            targets=[TARGET],
+        )
+        assert peer == []  # charged back to pending for the failure backoff
+
+        await asyncio.sleep(0.2)  # past the backoff: the row is due again
+        polled = claims
+        await _until(lambda: claims >= polled + 3)
+        assert calls == 1
+
+        first_may_end.set()
+        await _until(lambda: calls == 2)
+    finally:
+        first_may_end.set()
+        await consumer.stop()
+    assert most_running == 1
+
+
 async def test_a_charged_reclaim_waits_out_the_failure_backoff(tmp_path: Path) -> None:
     """A reclaim that charges a delivery its consumer died in puts it back to
     pending for the failure backoff instead of handing it out at once; once
