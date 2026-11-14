@@ -207,6 +207,25 @@ def test_builtin_discovery_skips_underscore_and_single_file_submodules(make_fake
     assert {m.name for m in modules} == {"good"}
 
 
+@pytest.mark.parametrize("name", ["tests", "test"])
+def test_builtin_discovery_skips_a_tests_package_without_importing_it(
+    make_fake_app, name: str
+) -> None:
+    """A ``tests`` package in the application is test code: discovery made it
+    a module, imported it at startup and gave it a worker of its own."""
+    import sys as _sys
+
+    from modulith.builtin.discovery import _import_failures, modulith_discover_modules
+
+    pkg = make_fake_app({"good": "value = 1\n", name: "raise RuntimeError('imported test code')\n"})
+
+    modules = modulith_discover_modules(pkg)
+
+    assert {m.name for m in modules} == {"good"}
+    assert f"{pkg}.{name}" not in _sys.modules
+    assert _import_failures == {}
+
+
 def test_builtin_discovery_fails_loud_for_unimportable_app_package() -> None:
     """A missing or unimportable app package raises ConfigurationError so
     verify/doctor cannot go CI-green on an app that doesn't import — it

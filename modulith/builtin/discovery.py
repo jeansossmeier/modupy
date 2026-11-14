@@ -3,7 +3,8 @@
 Every direct subpackage that doesn't start with an underscore becomes a
 module. Single-file modules (.py files at the top level) are not modules
 in the modulith sense — modules are packages with their own internal
-structure.
+structure. A ``tests`` or ``test`` package is test code, not a module, and
+is never imported.
 
 This implementation is registered as a built-in plugin. Users who want
 custom discovery (namespace packages, multi-root projects, manifest
@@ -19,6 +20,7 @@ import logging
 import pkgutil
 
 from modulith import ConfigurationError, ModuleInfo, hookimpl
+from modulith.discovery import _TEST_PACKAGES
 
 logger = logging.getLogger("modulith.discovery")
 
@@ -40,7 +42,8 @@ _import_failures: dict[str, str] = {}
 def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
     """Discover modules as direct subpackages of `app_package`.
 
-    Subpackages starting with underscore are private and skipped.
+    Subpackages starting with underscore are private and skipped, as is
+    a ``tests`` or ``test`` package: test code, not a module.
     Each surviving subpackage is imported eagerly so any @listener
     decorators it contains register against the event bus.
 
@@ -88,8 +91,9 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
     # the "direct subpackages are modules" convention.
     for _finder, name, is_pkg in pkgutil.iter_modules(root.__path__):
         # Skip private subpackages. The underscore convention is the
-        # Python-native way to mark something as internal.
-        if name.startswith("_"):
+        # Python-native way to mark something as internal. Test code is
+        # not a module either, and importing it could run test fixtures.
+        if name.startswith("_") or name in _TEST_PACKAGES:
             continue
         # Skip single-file submodules — modules are packages.
         if not is_pkg:
