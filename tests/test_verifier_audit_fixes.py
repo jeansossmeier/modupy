@@ -123,6 +123,25 @@ def test_audit_scans_test_directories_inside_a_module(tmp_path: Path) -> None:
     assert "tests" not in result.proposed_modules
 
 
+def test_audit_counts_a_tests_package_in_the_application_as_verify_does(tmp_path: Path) -> None:
+    """Discovery makes every public subpackage a module, ``myapp/tests/`` with
+    an ``__init__.py`` included, so ``modulith verify`` failed on its reach
+    into a private helper while the audit skipped it and scored 100/100."""
+    root = tmp_path / "myapp"
+    _write(root, "__init__.py", "")
+    _write(root, "orders/__init__.py", "def _private_helper(): ...\n")
+    _write(root, "inventory/__init__.py", "")
+    _write(root, "tests/__init__.py", "")
+    _write(root, "tests/test_app.py", "from myapp.orders import _private_helper\n")
+
+    result = audit_codebase(root)
+
+    assert "tests" in result.proposed_modules
+    assert [(src, tgt, count) for src, tgt, count, _s in result.cross_module_imports] == [
+        ("tests", "orders", 1)
+    ]
+
+
 def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None:
     """With root files in no module, a package of loose files has no module
     candidate at all; the CLI says why the score is withheld."""

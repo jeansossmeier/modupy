@@ -46,8 +46,11 @@ decides. It prints the directory it chose. Pass a directory
 subdirectories become the module candidates, and a file path is rejected
 with exit code 1. As in `modulith verify`, files directly in the audited
 directory (`main.py`) belong to no module, so their imports are not listed,
-and a `tests/` directory inside a module is checked as part of it; a
-`tests/` directory directly in the audited directory is skipped. The report
+and a `tests/` directory inside a module is checked as part of it. A
+`tests/` directory directly in the audited directory is skipped, unless it
+is a package (it has an `__init__.py`) inside an audited package: discovery
+makes such a `myapp/tests/` a module, so `modulith verify` checks it and the
+audit counts it as a module candidate too. The report
 names files relative to the audited directory, so it can be committed and
 diffed. The report holds:
 - A proposed module structure based on your folder layout

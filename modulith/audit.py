@@ -61,7 +61,9 @@ _SKIP_DIRS = frozenset(
 # directory becomes a proposed module and every ``from myapp.orders import ...``
 # inside it is reported as a cross-module import that would become a boundary
 # violation. A test directory inside a module is part of that module and is
-# scanned, as the verifier scans it.
+# scanned, as the verifier scans it. A test *package* (``__init__.py``)
+# directly in an audited package is kept: discovery makes it a module, so
+# ``modulith verify`` checks it like any other.
 _TEST_DIRS = frozenset({"tests", "test"})
 
 # Top-level directories that hold Python but are never the application package.
@@ -299,11 +301,16 @@ def _split_by_parseability(root: Path, files: list[Path]) -> tuple[list[Path], l
 
 def _iter_py_files(root: Path) -> list[Path]:
     """All ``.py`` files under ``root``, skipping vendored/build dirs and
-    test directories directly under ``root``."""
+    test directories directly under ``root`` that are not a package in a
+    package ``root``."""
+    root_is_package = (root / "__init__.py").exists()
     files: list[Path] = []
     for path in sorted(root.rglob("*.py")):
         parts = path.relative_to(root).parts
-        if parts[0] in _TEST_DIRS or any(part in _SKIP_DIRS for part in parts) or path.is_dir():
+        skipped_tests = parts[0] in _TEST_DIRS and not (
+            root_is_package and (root / parts[0] / "__init__.py").exists()
+        )
+        if skipped_tests or any(part in _SKIP_DIRS for part in parts) or path.is_dir():
             continue
         files.append(path)
     return files
