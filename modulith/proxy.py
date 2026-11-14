@@ -42,6 +42,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.convertors import PathConvertor, register_url_convertor
 from starlette.datastructures import Headers
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ._worker import NONCE_HEADER, identity_proof
@@ -714,11 +715,15 @@ def create_proxy_app(
         # (single-request unbounded-memory DoS otherwise).
         chunks: list[bytes] = []
         received = 0
-        async for chunk in request.stream():
-            received += len(chunk)
-            if max_request_body_bytes is not None and received > max_request_body_bytes:
-                return JSONResponse({"detail": "request body too large"}, status_code=413)
-            chunks.append(chunk)
+        try:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if max_request_body_bytes is not None and received > max_request_body_bytes:
+                    return JSONResponse({"detail": "request body too large"}, status_code=413)
+                chunks.append(chunk)
+        except ClientDisconnect:
+            # Gone mid-upload: nothing to forward, and no one to answer.
+            return Response(status_code=499)
         body = b"".join(chunks)
         # Build from .raw (a list, not a dict) so a client sending the same
         # header twice (e.g. two Cookie lines) forwards both — dict(request.

@@ -267,6 +267,51 @@ async def test_proxy_aborts_oversized_chunked_body_before_buffering_it() -> None
     assert consumed < total_chunks
 
 
+async def test_proxy_answers_an_upload_abandoned_mid_body_without_raising() -> None:
+    """A client that disconnected mid-upload made ``request.stream()`` raise
+    ``ClientDisconnect`` out of the proxy, which uvicorn logs as an ERROR with a
+    full traceback. The truncated body must not reach the worker either."""
+    reached: list[httpx.Request] = []
+
+    def worker(request: httpx.Request) -> httpx.Response:
+        reached.append(request)
+        return httpx.Response(200)
+
+    proxy_app = create_proxy_app(
+        [RoutingRule(prefix="/orders", backend_url="http://orders-worker")],
+        client=httpx.AsyncClient(transport=httpx.MockTransport(worker)),
+    )
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/orders/echo",
+        "raw_path": b"/orders/echo",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"proxy"), (b"content-length", b"100000")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("proxy", 80),
+    }
+    incoming: list[MutableMapping[str, Any]] = [
+        {"type": "http.request", "body": b"a" * 100, "more_body": True}
+    ]
+    messages: list[MutableMapping[str, Any]] = []
+
+    async def receive() -> MutableMapping[str, Any]:
+        return incoming.pop(0) if incoming else {"type": "http.disconnect"}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        messages.append(message)
+
+    await proxy_app(scope, receive, send)
+
+    assert reached == []
+    assert next(m for m in messages if m["type"] == "http.response.start")["status"] == 499
+
+
 # ---------------------------------------------------------------------------
 # build_request failures must not escape as raw 500s
 # ---------------------------------------------------------------------------
