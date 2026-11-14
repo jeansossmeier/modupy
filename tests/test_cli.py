@@ -3014,6 +3014,40 @@ def test_a_locked_sqlite_store_is_a_one_line_error(outbox_url_app, monkeypatch, 
     assert len(result.stderr.splitlines()) == 1, result.stderr
 
 
+def test_a_locked_shm_broker_store_is_a_one_line_error(
+    make_fake_app, monkeypatch, tmp_path
+) -> None:
+    """The SHM broker's store raises sqlite3's own lock error, not
+    SQLAlchemy's, once its busy wait runs out."""
+    import sqlite3
+
+    from modulith.adapters._shm_schema import open_database
+    from modulith.config import DEFAULT_SHM_BROKER_DB_FILENAME
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    db = state / DEFAULT_SHM_BROKER_DB_FILENAME
+    open_database(str(db), "NORMAL", 10**9).close()
+    db.chmod(0o600)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
+    monkeypatch.setenv("MODULITH_BROKER", "shm")
+    monkeypatch.setenv("MODULITH_BROKER_STATE_DIR", str(state))
+    make_fake_app({"orders": ""})
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        result = runner.invoke(app, ["broker", "dead-letter"])
+    finally:
+        holder.close()
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith("error: the database is locked: OperationalError: ")
+    assert "Another process holds its write lock" in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+
+
 @pytest.fixture
 def outbox_url_app(make_fake_app, monkeypatch, tmp_path) -> None:
     """A fake app whose outbox store bootstrap builds from a SQLite ``outbox_url``."""

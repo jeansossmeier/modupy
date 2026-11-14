@@ -35,6 +35,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -336,7 +337,10 @@ def _store_failure(exc: Exception) -> str | None:
             f"the database is missing a table: {detail}. Create the tables with "
             "`modulith migrate` (pass --url when this is not the outbox_url database)."
         )
-    if isinstance(exc, _with_sqlalchemy_errors()) and _is_sqlite_locked(exc):
+    # The SHM broker's store raises sqlite3's own error, the others SQLAlchemy's.
+    if (isinstance(exc, sqlite3.OperationalError) and "is locked" in str(exc)) or (
+        isinstance(exc, _with_sqlalchemy_errors()) and _is_sqlite_locked(exc)
+    ):
         return (
             f"the database is locked: {detail}. Another process holds its write lock "
             "past the busy wait; retry once it is done, or stop that process."
