@@ -423,6 +423,37 @@ def _recording_proxy(calls: list[httpx.Request]) -> FastAPI:
     )
 
 
+async def test_proxy_forwards_only_the_headers_its_client_sent() -> None:
+    """httpx merges its client's defaults (``User-Agent: python-httpx/...``,
+    ``Accept: */*``, ``Accept-Encoding: gzip, deflate``) into every request it
+    builds, so a worker saw headers the client never sent, and could compress a
+    response for a client that never accepted gzip."""
+    calls: list[httpx.Request] = []
+    proxy = _recording_proxy(calls)
+
+    async def client_sending_two_headers(
+        scope: MutableMapping[str, Any], receive: Any, send: Any
+    ) -> None:
+        headers = [(b"host", b"shop.example"), (b"accept", b"text/html")]
+        await proxy({**scope, "headers": headers}, receive, send)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=client_sending_two_headers), base_url="http://shop"
+    ) as client:
+        response = await client.get("/orders/ping")
+
+    assert response.status_code == 200
+    assert sorted(calls[0].headers) == [
+        "accept",
+        "host",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-proto",
+    ]
+    assert calls[0].headers["accept"] == "text/html"
+
+
 async def _get_with_host(
     app: Any, path: str, host: str, base_url: str = "http://public.example.com:8080"
 ) -> httpx.Response:

@@ -760,6 +760,14 @@ def create_proxy_app(
                 ("x-forwarded-port", str(_listening_port(request.scope))),
             ]
         )
+        # httpx merges its client's own defaults (User-Agent, Accept,
+        # Accept-Encoding, Connection) into every request it builds; the worker
+        # gets only these headers, plus the Host and framing httpx derives.
+        forwarded_names = {k.lower() for k, _ in fwd_headers} | {
+            "host",
+            "content-length",
+            "transfer-encoding",
+        }
         attempts = max(1, connect_retry_attempts)
         while True:
             # Log-only rendering; never parsed. The request itself is built from
@@ -786,6 +794,8 @@ def create_proxy_app(
                     exc,
                 )
                 return JSONResponse({"detail": "invalid request"}, status_code=400)
+            for name in set(upstream_req.headers) - forwarded_names:
+                del upstream_req.headers[name]
             # Answer given when this replica fails before it can have received
             # the request and no other replica is left.
             failover = JSONResponse({"detail": "backend unreachable"}, status_code=502)
