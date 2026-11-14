@@ -331,6 +331,19 @@ def _package_portions(package: str) -> list[Path]:
     return namespace_dirs
 
 
+def _module_file(package: str) -> Path | None:
+    """The ``.py`` file of a single-file module such as ``myapp/contracts.py``.
+
+    None for a package: Python imports ``name/__init__.py`` over ``name.py``.
+    """
+    parent, _, name = package.rpartition(".")
+    directory = _find_package_dir(parent) if parent else None
+    if directory is None or (directory / name / "__init__.py").is_file():
+        return None
+    path = directory / f"{name}.py"
+    return path if path.is_file() else None
+
+
 def _is_submodule(
     package: str, name: str, package_dir: Callable[[str], Path | None] = _find_package_dir
 ) -> bool:
@@ -591,18 +604,22 @@ def _scan_files(
     verification could pass while missing real violations. When
     *parse_errors* is given, each failure is logged and appended as
     ``(path, message)`` so the caller can surface it as its own violation
-    (``_check_parse_errors``).
+    (``_check_parse_errors``). A single-file module is that one file.
     """
-    root = _package_dir(module.package)
-    if root is None:
+    single = _module_file(module.package)
+    if single is not None:
+        root, package, paths = single.parent, module.package.rpartition(".")[0], [single]
+    elif (directory := _package_dir(module.package)) is not None:
+        root, package, paths = directory, module.package, sorted(directory.rglob("*.py"))
+    else:
         return []
     results: list[tuple[Path, _T]] = []
-    for path in sorted(root.rglob("*.py")):
+    for path in paths:
         if path.is_dir():
             continue  # a directory named like a module; rglob lists its files too
         try:
             tree = _parse_source(path)
-            results.append((path, scan(path, _file_package(root, module.package, path), tree)))
+            results.append((path, scan(path, _file_package(root, package, path), tree)))
         except (OSError, SyntaxError, RecursionError) as exc:
             if parse_errors is not None:
                 message = _scan_failure(exc)
@@ -680,7 +697,7 @@ def _project_root(module: ModuleInfo) -> Path | None:
     top-level name: for a PEP 420 namespace root the first portion on
     ``sys.path`` may be another installed distribution, not the project.
     """
-    root = _package_dir(module.package)
+    root = _module_file(module.package) or _package_dir(module.package)
     if root is None:
         return None
     return root.parents[module.package.count(".")]
@@ -1278,8 +1295,12 @@ def collect_violations(
     The single collection point for ``modulith verify``, ``modulith doctor`` and
     the strict_boundaries bootstrap. Violations of a rule named in
     ``[tool.modulith.verify].disabled_rules`` are dropped here, whichever plugin
-    emitted them; ``parse-error`` is never dropped.
+    emitted them; ``parse-error`` is never dropped. A contracts module that
+    discovery skips (see ``_undiscovered_contracts``) is checked with the rest.
     """
+    contracts = _undiscovered_contracts(modules)
+    if contracts is not None:
+        modules = [*modules, contracts]
     violations: list[Violation] = []
     for module in modules:
         for result in plugin_manager.hook.modulith_verify_module(
@@ -1289,6 +1310,24 @@ def collect_violations(
     violations.extend(detect_cycles(modules))
     disabled = _disabled_rules_from_config() - {"parse-error"}
     return [v for v in violations if v.rule not in disabled]
+
+
+def _undiscovered_contracts(modules: list[ModuleInfo]) -> ModuleInfo | None:
+    """The contracts module when discovery skipped it, or None.
+
+    Discovery makes modules of packages only, but contracts may also be a
+    single ``contracts.py`` or a directory without ``__init__.py``, shapes
+    ``modulith extract`` copies. Left out, the sink rule and cycle detection
+    never see what such contracts import.
+    """
+    name = _configured_contracts_module()
+    parents = {m.package.rpartition(".")[0] for m in modules}
+    if len(parents) != 1 or "" in parents or any(m.name == name for m in modules):
+        return None
+    package = f"{parents.pop()}.{name}"
+    if _module_file(package) is None and _find_package_dir(package) is None:
+        return None
+    return ModuleInfo(name=name, package=package)
 
 
 def detect_cycles(all_modules: list[ModuleInfo]) -> list[Violation]:

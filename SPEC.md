@@ -412,7 +412,7 @@ myapp/
     └── __init__.py            # imports from myapp.contracts
 ```
 
-The verifier treats `myapp.contracts` (or whatever name `[tool.modulith].contracts_module` points at) as a sink: everyone may import from it; it may not import from any module. Schema changes there are intentional and visible.
+The verifier treats `myapp.contracts` (or whatever name `[tool.modulith].contracts_module` points at) as a sink: everyone may import from it; it may not import from any module. That holds, cycle detection included, when contracts is a single `contracts.py` or a directory without `__init__.py`, shapes discovery does not list as modules. Schema changes there are intentional and visible.
 
 For the distributed case, `contracts` becomes versioned. Today the broker carries an `event_type` header (the fully-qualified class name) that consumers use to resolve and deserialize each message; arbitrary additional headers pass through the generic `headers` dict. A dedicated `schema_version` header is **planned, not yet provided** — until it lands, consumers that need version checks build them on the headers passthrough (and the doctor's schema-drift check flags event-definition changes as the cue to version consciously, see [§8.5](#85-the-doctor-command)).
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from modulith import ModuleInfo
 from modulith.audit import audit_codebase
@@ -237,3 +237,69 @@ def test_audit_reports_a_file_it_cannot_walk_as_a_parse_failure(tmp_path: Path) 
     assert [(src, tgt) for src, tgt, _c, _s in result.cross_module_imports] == [
         ("orders", "inventory")
     ]
+
+
+# ---------------------------------------------------------------------------
+# A contracts module discovery skips is still a sink in the dependency graph
+# ---------------------------------------------------------------------------
+
+
+def _verify(monkeypatch: pytest.MonkeyPatch) -> Result:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    return CliRunner().invoke(app, ["verify"])
+
+
+def test_single_file_contracts_is_a_sink(make_fake_app, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Discovery makes modules of packages only, so a ``contracts.py`` file,
+    a shape ``modulith extract`` supports, was never checked: importing a
+    module from it passed clean, while the same import in
+    ``contracts/events.py`` broke contracts-is-sink and made a cycle."""
+    make_fake_app(
+        {"orders": "from fakeapp.contracts import OrderPlaced\n\ndef is_fulfilled(): ...\n"},
+        extra_files={
+            "contracts.py": """
+                class OrderPlaced: ...
+
+                def fulfilled():
+                    from fakeapp.orders import is_fulfilled
+
+                    return is_fulfilled()
+            """
+        },
+    )
+
+    result = _verify(monkeypatch)
+
+    assert result.exit_code == 1, result.output
+    assert "contracts-is-sink: contracts imports from orders" in result.output
+    assert "(fakeapp/contracts.py:5)" in result.output
+    assert "cyclic dependency among modules: contracts, orders" in result.output
+
+
+def test_namespace_contracts_directory_is_a_sink(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A contracts directory without ``__init__.py`` is skipped by discovery
+    the same way."""
+    make_fake_app(
+        {"orders": "def is_fulfilled(): ...\n"},
+        extra_files={"contracts/events.py": "from fakeapp.orders import is_fulfilled\n"},
+    )
+
+    result = _verify(monkeypatch)
+
+    assert result.exit_code == 1, result.output
+    assert "(fakeapp/contracts/events.py:1)" in result.output
+
+
+def test_single_file_contracts_importing_nothing_verifies_clean(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_fake_app(
+        {"orders": "from fakeapp.contracts import OrderPlaced\n"},
+        extra_files={"contracts.py": "class OrderPlaced: ...\n"},
+    )
+
+    result = _verify(monkeypatch)
+
+    assert result.exit_code == 0, result.output
