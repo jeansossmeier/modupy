@@ -35,6 +35,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import importlib
 import inspect
@@ -435,8 +436,12 @@ class Scenario:
         # directly on this thread, a stalled trigger would hang within() forever.
         # Python threads can't be force-killed, so an overrun is swallowed
         # (best-effort, matching the coroutine trigger's cancellation) and the
-        # thread is left to finish in the background as a daemon.
-        thread = threading.Thread(target=_invoke, daemon=True)
+        # thread is left to finish in the background as a daemon. A new thread
+        # starts from an empty context, so it runs in a copy of the caller's:
+        # the test's ContextVars (a bound outbox session) reach the trigger.
+        thread = threading.Thread(
+            target=contextvars.copy_context().run, args=(_invoke,), daemon=True
+        )
         thread.start()
         thread.join(timeout=max(0.0, deadline - time.monotonic()))
 

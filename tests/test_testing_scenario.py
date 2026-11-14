@@ -146,6 +146,38 @@ def test_within_call_coroutine_shares_single_time_budget():
     )
 
 
+def test_within_call_sync_trigger_runs_in_the_callers_context(scenario):
+    """The sync trigger's background thread must not start from an empty
+    context: a ContextVar the test set, such as a bound outbox session, must
+    reach the trigger and the listeners its publish dispatches."""
+    from contextvars import ContextVar
+
+    from modulith.builtin import outbox
+    from modulith.sync import publish_sync
+
+    _isolate()
+    tenant: ContextVar[str] = ContextVar("tenant", default="<unset>")
+    seen: dict[str, object] = {}
+
+    @listener
+    async def record(evt: SlowTrigger) -> None:
+        seen["listener_tenant"] = tenant.get()
+
+    def place_order() -> None:
+        seen["tenant"] = tenant.get()
+        seen["session_bound"] = outbox._bound_session() is not None
+        publish_sync(SlowTrigger(n=1))
+
+    tenant.set("acme")
+    token = outbox.bind_session(object())
+    try:
+        scenario.call(place_order).expect_event(SlowTrigger).within(seconds=5)
+    finally:
+        outbox.unbind_session(token)
+
+    assert seen == {"tenant": "acme", "session_bound": True, "listener_tenant": "acme"}
+
+
 def test_within_rejects_non_finite_or_negative_seconds():
     """``within(seconds=...)`` computes ``time.monotonic() + seconds`` as its
     deadline. A NaN budget makes every ``>=`` comparison against it False,
