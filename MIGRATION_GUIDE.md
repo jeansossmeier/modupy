@@ -476,8 +476,8 @@ Every 0.13.2 consumer already failed to decode these, which are refused too:
 - A value its field's type would reject on decode: `Decimal("1.5")` or
   `"abc"` in an `int` field, a non-member in an Enum field, an unparseable
   string or a dict in a `datetime`, `date`, `UUID`, `Decimal`, `int` or
-  `float` field, or a dataclass or dict whose fields its declared dataclass
-  does not take.
+  `float` field, an int, list or bool in a `UUID` field, or a dataclass or
+  dict whose fields its declared dataclass does not take.
 - A dict key its key type would reject on decode, such as `"a"`, or `True`
   (which JSON writes as `"true"`), in a `dict[int, X]`.
 

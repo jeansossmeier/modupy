@@ -219,6 +219,11 @@ case("C_opt_level", Optional[Level], Level.LOW)  # noqa: UP045
 # A value X's decode rejects under Optional[X]: 0.13.2 sent it, and its consumers
 # delivered it unchanged; Optional[X] now decodes like X (see UPGRADE_REFUSALS).
 case("C_opt_bad_uuid", Optional[UUID], "legacy-ref-17")  # noqa: UP045
+# A UUID field holding a value that is no string: refused with TypeError.
+case("C_uuid_not_str", UUID, 5, [1], True, {"a": 1})
+case("C_opt_uuid_not_str", Optional[UUID], 5)  # noqa: UP045
+case("L_uuid_not_str", list[UUID], [5])
+case("U_uuid_int_float", UUID | int, 1.5)
 case("C_opt_bad_dt", Optional[datetime], "yesterday")  # noqa: UP045
 case("C_opt_bad_date", Optional[date], "soon")  # noqa: UP045
 case("C_opt_bad_color", Optional[Color], "green")  # noqa: UP045
@@ -499,6 +504,7 @@ legacy("UT_dec_str", Decimal | str, "1.5", "abc")
 legacy("UT_str_dec", str | Decimal, "1.5")
 legacy("UT_int_dec", int | Decimal, 3, "1.5")
 legacy("UT_uuid_str", UUID | str, str(U1), "abc")
+legacy("UT_uuid_int", UUID | int, 5, [1])
 legacy("UT_date_dt", date | datetime, "2024-01-01", "2024-01-01T10:00:00")
 legacy("UT_dt_date", datetime | date, "2024-01-01", "2024-01-01T10:00:00")
 legacy("UT_li_ls", list[int] | list[str], [1], ["1"], ["a"])
@@ -673,6 +679,13 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'C_opt_list_item[1]': (b'{"v":null}', "('C_opt_list_item', (('v', ('NoneType', 'None')),))"),
     'C_opt_level[0]': (b'{"v":1}', "('C_opt_level', (('v', ('Level', 'LOW')),))"),
     'C_opt_bad_uuid[0]': (b'{"v":"legacy-ref-17"}', '(\'C_opt_bad_uuid\', ((\'v\', (\'str\', "\'legacy-ref-17\'")),))'),
+    'C_uuid_not_str[0]': (b'{"v":5}', "'!AttributeError'"),
+    'C_uuid_not_str[1]': (b'{"v":[1]}', "'!AttributeError'"),
+    'C_uuid_not_str[2]': (b'{"v":true}', "'!AttributeError'"),
+    'C_uuid_not_str[3]': (b'{"v":{"a":1}}', "'!AttributeError'"),
+    'C_opt_uuid_not_str[0]': (b'{"v":5}', "'!AttributeError'"),
+    'L_uuid_not_str[0]': (b'{"v":[5]}', "'!AttributeError'"),
+    'U_uuid_int_float[0]': (b'{"v":{"__modulith_union_type__":"uuid.UUID","value":1.5}}', "'!AttributeError'"),
     'C_opt_bad_dt[0]': (b'{"v":"yesterday"}', '(\'C_opt_bad_dt\', ((\'v\', (\'str\', "\'yesterday\'")),))'),
     'C_opt_bad_date[0]': (b'{"v":"soon"}', '(\'C_opt_bad_date\', ((\'v\', (\'str\', "\'soon\'")),))'),
     'C_opt_bad_color[0]': (b'{"v":"green"}', '(\'C_opt_bad_color\', ((\'v\', (\'str\', "\'green\'")),))'),
@@ -891,6 +904,8 @@ LEGACY_GOLDEN: dict[str, str] = {
     'UT_int_dec[1]': '(\'UT_int_dec\', ((\'v\', (\'Decimal\', "Decimal(\'1.5\')")),))',
     'UT_uuid_str[0]': '(\'UT_uuid_str\', ((\'v\', (\'UUID\', "UUID(\'12345678-1234-5678-1234-567812345678\')")),))',
     'UT_uuid_str[1]': '(\'UT_uuid_str\', ((\'v\', (\'str\', "\'abc\'")),))',
+    'UT_uuid_int[0]': "'!AttributeError'",
+    'UT_uuid_int[1]': "'!AttributeError'",
     'UT_date_dt[0]': "('UT_date_dt', (('v', ('date', 'datetime.date(2024, 1, 1)')),))",
     'UT_date_dt[1]': "('UT_date_dt', (('v', ('datetime', 'datetime.datetime(2024, 1, 1, 10, 0)')),))",
     'UT_dt_date[0]': "('UT_dt_date', (('v', ('datetime', 'datetime.datetime(2024, 1, 1, 0, 0)')),))",
@@ -1024,6 +1039,26 @@ WIRE_CHANGES: dict[str, Change] = {
         "'!TypeError'",
         '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
     ),
+    'C_opt_uuid_not_str[0]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
+    'C_uuid_not_str[0]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
+    'C_uuid_not_str[1]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
+    'C_uuid_not_str[2]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
+    'C_uuid_not_str[3]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
     'DC_dict_in_item[0]': Change(
         "'!TypeError'",
         'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
@@ -1041,6 +1076,10 @@ WIRE_CHANGES: dict[str, Change] = {
         'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
     ),
     'D_int_key_bad[1]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
+    'L_uuid_not_str[0]': Change(
         "'!TypeError'",
         'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
     ),
@@ -1071,6 +1110,10 @@ WIRE_CHANGES: dict[str, Change] = {
     'U_listint_liststr[2]': Change(
         b'{"v":{"__modulith_union_type__":"list[str]","value":["a"]}}',
         "0.13.2 tagged the first member of one class (list[int] for a list[str] value), so its consumers rebuilt the wrong type or raised; the tag now names the member the items fit, which 0.13.2's decoder reads correctly",
+    ),
+    'U_uuid_int_float[0]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
     ),
 }
 
@@ -1189,13 +1232,37 @@ DECODE_CHANGES: dict[str, Change] = {
         "('C_opt_int', (('v', ('float', '1.5')),))",
         '0.13.2 truncated 1.5 to 1 in an int field; decode no longer truncates',
     ),
+    'C_opt_uuid_not_str[0]': Change(
+        "'!TypeError'",
+        'a UUID decode of a value that is no string raises TypeError, where 0.13.2 raised AttributeError',
+    ),
     'C_pair[0]': Change(
         "('C_pair', (('v', ('Pair', 'B')),))",
         '0.13.2 raised on an Enum member whose value JSON lacks; its JSON form now decodes to the member',
     ),
+    'C_uuid_not_str[0]': Change(
+        "'!TypeError'",
+        'a UUID decode of a value that is no string raises TypeError, where 0.13.2 raised AttributeError',
+    ),
+    'C_uuid_not_str[1]': Change(
+        "'!TypeError'",
+        'a UUID decode of a value that is no string raises TypeError, where 0.13.2 raised AttributeError',
+    ),
+    'C_uuid_not_str[2]': Change(
+        "'!TypeError'",
+        'a UUID decode of a value that is no string raises TypeError, where 0.13.2 raised AttributeError',
+    ),
+    'C_uuid_not_str[3]': Change(
+        "'!TypeError'",
+        'a UUID decode of a value that is no string raises TypeError, where 0.13.2 raised AttributeError',
+    ),
     'D_optint_key[1]': Change(
         '(\'D_optint_key\', ((\'v\', (\'dict\', (("(\'NoneType\', \'None\')", (\'str\', "\'n\'")),))),))',
         "json.dumps writes a None key as 'null'; under Optional[int] it decodes back to None (0.13.2 delivered 'null')",
+    ),
+    'L_uuid_not_str[0]': Change(
+        "'!TypeError'",
+        'a UUID decode of a value that is no string raises TypeError, where 0.13.2 raised AttributeError',
     ),
     'TD_field[0]': Change(
         '(\'TD_field\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'either\\\'")\', (\'str\', "\'s\'")), (\'(\\\'str\\\', "\\\'n\\\'")\', (\'int\', \'1\')), (\'(\\\'str\\\', "\\\'when\\\'")\', (\'datetime\', \'datetime.datetime(2024, 5, 6, 7, 8, 9, tzinfo=datetime.timezone.utc)\'))))),))',
@@ -1228,6 +1295,10 @@ DECODE_CHANGES: dict[str, Change] = {
     'U_listint_liststr[2]': Change(
         '(\'U_listint_liststr\', ((\'v\', (\'list\', ((\'str\', "\'a\'"),))),))',
         '0.13.2 mis-tagged this list[str] value list[int] and rebuilt ints or raised; it now decodes as the member its items have, unparsed',
+    ),
+    'U_uuid_int_float[0]': Change(
+        "'!TypeError'",
+        'a UUID decode of a value that is no string raises TypeError, where 0.13.2 raised AttributeError',
     ),
 }
 
@@ -1273,6 +1344,14 @@ LEGACY_CHANGES: dict[str, Change] = {
         '(\'UT_tagged_li_ls\', ((\'v\', (\'list\', ((\'str\', "\'1\'"), (\'str\', "\'a\'")))),))',
         '0.13.2 tagged list[str] values list[int]; such a row decodes as the member its items have, unparsed',
     ),
+    'UT_uuid_int[0]': Change(
+        "('UT_uuid_int', (('v', ('int', '5')),))",
+        "an untagged int in a UUID | int field: 0.13.2's decode crashed on the UUID member (AttributeError); the int member now takes it",
+    ),
+    'UT_uuid_int[1]': Change(
+        "'!TypeError'",
+        'a UUID decode of a value that is no string raises TypeError, where 0.13.2 raised AttributeError',
+    ),
     'V_opt_item[0]': Change(
         "'!TypeError'",
         'Optional[X] decodes like X: a nested field the consumer does not know raises instead of arriving as a dict (version skew fails loudly)',
@@ -1304,8 +1383,13 @@ REFUSED: dict[str, str] = {
     'C_opt_bad_items[0]': 'an unrelated dataclass in an Optional[list[dataclass]] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
     'C_opt_bad_level[0]': 'a non-member in an Optional[Enum] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
     'C_opt_bad_uuid[0]': 'a string that is not a UUID in an Optional[UUID] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
+    'C_opt_uuid_not_str[0]': 'an int in an Optional[UUID] field: every 0.13.2 consumer raised AttributeError',
     'C_time[0]': 'JSON cannot hold a time; 0.13.2 refused it too',
     'C_timedelta[0]': 'JSON cannot hold a timedelta; 0.13.2 refused it too',
+    'C_uuid_not_str[0]': 'an int in a UUID field: every 0.13.2 consumer raised AttributeError',
+    'C_uuid_not_str[1]': 'a list in a UUID field: every 0.13.2 consumer raised AttributeError',
+    'C_uuid_not_str[2]': 'a bool in a UUID field: every 0.13.2 consumer raised AttributeError',
+    'C_uuid_not_str[3]': 'a dict in a UUID field: every 0.13.2 consumer raised AttributeError',
     'DC_dict_in_item[0]': 'a dict with a field its declared dataclass does not take: every 0.13.2 consumer raised',
     'DC_dict_in_item[2]': "a dict with a field value its declared dataclass's decode rejects: every 0.13.2 consumer raised",
     'DC_other_in_item[0]': 'an unrelated dataclass whose fields the declared dataclass does not take: every 0.13.2 consumer raised',
@@ -1315,7 +1399,9 @@ REFUSED: dict[str, str] = {
     'D_optint_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
     'D_optstr_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
     'D_union_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
+    'L_uuid_not_str[0]': 'an int in a list[UUID] field: every 0.13.2 consumer raised AttributeError',
     'PlainPrivEvt': 'a non-dataclass event whose constructor rejects its stored attributes: every 0.13.2 consumer raised',
+    'U_uuid_int_float[0]': 'a float in a UUID | int field, which 0.13.2 tagged as UUID: every 0.13.2 consumer raised AttributeError',
 }
 
 # Refused events that 0.13.2 sent and its consumers delivered: no consumer of this

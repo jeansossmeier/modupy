@@ -40,12 +40,12 @@ field, only for an event no consumer of this release could decode: a value
 JSON cannot hold (a ``time``, ``bytes``, a dict whose keys do not sort
 together such as ``1`` and ``"a"``), one its declared type's decode would
 reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
-field, a dict in a ``UUID`` field, a dataclass or dict whose fields its
-declared dataclass does not take, a dict key its key type would not parse
-back), also under ``Optional``, a virtual subclass, an ``InitVar`` without
-a default, or a non-dataclass event whose constructor rejects its
-attributes. A few of these 0.13.2 sent and delivered; MIGRATION_GUIDE.md
-lists them.
+field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
+fields its declared dataclass does not take, a dict key its key type would
+not parse back), also under ``Optional``, a virtual subclass, an
+``InitVar`` without a default, or a non-dataclass event whose constructor
+rejects its attributes. A few of these 0.13.2 sent and delivered;
+MIGRATION_GUIDE.md lists them.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -454,7 +454,7 @@ def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
     """Refuse ``obj`` when the decode of ``hint`` rejects ``encoded``, its JSON form."""
     try:
         _coerce(encoded, hint)
-    except (ValueError, TypeError, ArithmeticError) as exc:
+    except Exception as exc:  # whatever the decode raises, the refusal is a TypeError
         raise _RefusedValue(
             f"{type(obj).__qualname__} {obj!r}",
             f"no consumer could decode it as {_hint_name(hint)} ({exc})",
@@ -552,7 +552,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 (text,) = json.loads(json.dumps({wire_key: None}))
                 try:
                     _coerce_key(text, key_hint)
-                except (ValueError, TypeError, ArithmeticError) as exc:
+                except Exception as exc:
                     raise _RefusedValue(
                         f"dict key {key!r}",
                         f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
@@ -978,6 +978,8 @@ def _coerce(value: Any, hint: Any) -> Any:
         except ValueError:  # a datetime is a date; its ISO string carries the time
             return datetime.fromisoformat(value)
     if hint is UUID:
+        if not isinstance(value, str):  # UUID() fails on one with AttributeError
+            raise TypeError(f"a UUID is written as a string, not {type(value).__name__}")
         return UUID(value)
     if hint is Decimal:
         return Decimal(value)

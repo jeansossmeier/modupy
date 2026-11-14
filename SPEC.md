@@ -340,9 +340,11 @@ Fields decode by their annotations:
   Where the annotation's decode would reject it and so fail every consumer
   (`Decimal("1.5")` or `"abc"` in an `int` field, a non-member in an Enum
   field, an unparseable string or a dict in a `datetime`, `date`, `UUID`,
-  `Decimal`, `int` or `float` field, a dataclass or dict whose fields its
-  declared dataclass does not take, a dict key its key type would not parse
-  back), `serialize` raises `TypeError` instead, naming the event type and
+  `Decimal`, `int` or `float` field, an int, list or bool in a `UUID` field,
+  a dataclass or dict whose fields its declared dataclass does not take, a
+  dict key its key type would not parse back), `serialize` raises
+  `TypeError` instead, whatever error the decode would raise, naming the
+  event type and
   the nearest field. That holds in an `Optional[X]` field too, where 0.13.2
   sent such a value and its consumers delivered it unchanged (the upgrade
   notes list these). Inside an abstract collection or a `TypedDict`, which
