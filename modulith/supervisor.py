@@ -1065,6 +1065,12 @@ async def _serve_uvicorn(app: Any, host: str, port: int) -> None:
     seconds to finish, the time ``stop()`` then gives the workers, before
     uvicorn cancels them; one waiting on a worker that never answers would
     otherwise hold the proxy, and every worker behind it, up for good.
+
+    The proxy trusts ``X-Forwarded-For`` and ``X-Forwarded-Proto`` only from
+    the addresses in ``FORWARDED_ALLOW_IPS``, and from no one when it is unset:
+    uvicorn's own default trusts 127.0.0.1, which would let any client on this
+    host (an SSH tunnel, ``kubectl port-forward``) choose the client address
+    and scheme the proxy forwards to every worker.
     """
     import uvicorn
 
@@ -1074,6 +1080,7 @@ async def _serve_uvicorn(app: Any, host: str, port: int) -> None:
         port=port,
         log_level=logging.getLogger().getEffectiveLevel(),
         timeout_graceful_shutdown=_SHUTDOWN_TIMEOUT,
+        proxy_headers=bool(os.environ.get("FORWARDED_ALLOW_IPS")),
     )
     install_access_log_filter()
     install_filter_once("httpx", LogTargetQueryFilter(_HTTPX_REQUEST_LINE, 1))

@@ -525,6 +525,10 @@ proxy itself sees the ingress as the client unless you configure trust: set
 uvicorn's `FORWARDED_ALLOW_IPS` (env var, e.g. the ingress CIDR or `*` when
 the proxy is reachable only through the ingress) **on the proxy process only**
 so `request.client`/scheme reflect the real client before this overwrite runs.
+Unset, the proxy trusts these headers from no address, 127.0.0.1 included
+(uvicorn's own default trusts it), so a client reaching the proxy through an
+SSH tunnel or `kubectl port-forward` cannot spoof them either; an nginx on the
+same host that sets them needs `FORWARDED_ALLOW_IPS=127.0.0.1`.
 Workers run with the default `FORWARDED_ALLOW_IPS` and trust forwarded headers
 only from the local proxy at 127.0.0.1.
 `X-Forwarded-Port` is the port the proxy's socket accepted the connection on,

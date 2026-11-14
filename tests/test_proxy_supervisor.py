@@ -1183,6 +1183,58 @@ def test_build_worker_env_does_not_inherit_forwarded_allow_ips(monkeypatch) -> N
     assert "FORWARDED_ALLOW_IPS" not in env
 
 
+@pytest.mark.real_process
+@pytest.mark.parametrize(
+    ("allowed", "worker_sees"),
+    [(None, ("127.0.0.1", "http")), ("127.0.0.1", ("6.6.6.6", "https"))],
+)
+async def test_proxy_server_trusts_forwarded_headers_only_from_forwarded_allow_ips(
+    monkeypatch, allowed: str | None, worker_sees: tuple[str, str]
+) -> None:
+    """uvicorn trusts X-Forwarded-For/-Proto from 127.0.0.1 unless told otherwise,
+    so any client on the proxy's host (an SSH tunnel, ``kubectl port-forward``,
+    an nginx that does not overwrite them) chose the address and scheme every
+    worker saw. The proxy is the edge: it trusts them only from the
+    ``FORWARDED_ALLOW_IPS`` an operator sets for an ingress."""
+    from modulith.supervisor import _serve_uvicorn
+
+    if allowed is None:
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    else:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", allowed)
+    worker = FastAPI()
+
+    @worker.get("/orders/whoami")
+    async def whoami(request: Request) -> list[str]:
+        return [request.headers["x-forwarded-for"], request.headers["x-forwarded-proto"]]
+
+    worker_port, proxy_port = _free_port(), _free_port()
+    worker_server, worker_task = await _serve(worker, worker_port, "h11")
+    proxy_app = create_proxy_app([RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")])
+    proxy_task = asyncio.create_task(_serve_uvicorn(proxy_app, "127.0.0.1", proxy_port))
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{proxy_port}") as client:
+            deadline = time.monotonic() + 15.0
+            while True:
+                try:
+                    await client.get("/_modulith/live")
+                    break
+                except httpx.TransportError:
+                    assert not proxy_task.done(), f"proxy died: {proxy_task.exception()!r}"
+                    assert time.monotonic() < deadline, "the proxy never became reachable"
+                    await asyncio.sleep(0.05)
+            resp = await client.get(
+                "/orders/whoami",
+                headers={"x-forwarded-for": "6.6.6.6", "x-forwarded-proto": "https"},
+            )
+    finally:
+        proxy_task.cancel()
+        worker_server.should_exit = True
+        await asyncio.gather(proxy_task, worker_task, return_exceptions=True)
+
+    assert tuple(resp.json()) == worker_sees
+
+
 # ---------------------------------------------------------------------------
 # Deployment identity: a proxy never vouches for another deployment's worker
 # ---------------------------------------------------------------------------
