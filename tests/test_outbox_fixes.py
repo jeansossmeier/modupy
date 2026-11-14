@@ -21,12 +21,18 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from modulith import EventPublication, event, hookimpl
 from modulith.adapters import postgres_outbox
-from modulith.adapters.postgres_outbox import Base, PostgresPublicationStore
+from modulith.adapters.postgres_outbox import (
+    Base,
+    EventPublicationArchiveRow,
+    EventPublicationRow,
+    PostgresPublicationStore,
+)
 from modulith.builtin import observability, outbox
 from modulith.runtime import _runtime
 from modulith.serializers import JsonEventSerializer
@@ -268,10 +274,10 @@ async def test_the_dispatch_span_ends_when_recording_the_listener_failure_fails(
     pub = _pub(1, fails)
     await store.save(pub)
 
-    async def store_down(publication: EventPublication) -> None:
+    async def store_down(publication: EventPublication) -> bool:
         raise ConnectionError("database is down")
 
-    monkeypatch.setattr(store, "save", store_down)
+    monkeypatch.setattr(store, "record_attempt", store_down)
 
     with pytest.raises(ConnectionError):
         await outbox._dispatch_publication(pub)
@@ -343,9 +349,88 @@ async def test_the_complete_hook_fires_when_recording_a_failed_completion_fails(
         raise ConnectionError("database is down")
 
     monkeypatch.setattr(store, "mark_complete", store_down)
-    monkeypatch.setattr(store, "save", store_down)
+    monkeypatch.setattr(store, "record_attempt", store_down)
 
     with pytest.raises(ConnectionError):
         await outbox._dispatch_publication(pub)
 
     assert plugin.calls == [("dispatch", None), ("complete", None)]
+
+
+# ---------------------------------------------------------------------------
+# A losing sweeper never brings back a row a peer completed and removed
+# ---------------------------------------------------------------------------
+
+
+async def _count(engine: Any, table: Any) -> int:
+    async with engine.connect() as conn:
+        return int((await conn.execute(select(func.count()).select_from(table))).scalar_one())
+
+
+@pytest.mark.parametrize("mode", ["delete", "archive"])
+async def test_a_failed_duplicate_delivery_does_not_bring_back_a_removed_row(
+    engine: Any, mode: str
+) -> None:
+    """Under claim_strategy none two sweepers can read the same row. One
+    delivers it and the delete or archive completion removes it; the other's
+    duplicate delivery then fails (an idempotent listener refusing the
+    repeat). Recording that failure must not insert the row again, or later
+    sweeps redeliver it until it dead-letters."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store, JsonEventSerializer(), completion_mode=mode, claim_strategy="none", start_loop=False
+    )
+    calls: list[int] = []
+
+    async def refuses_repeats(event: FixEvent) -> None:
+        calls.append(event.value)
+        if len(calls) > 1:
+            raise RuntimeError("already processed")
+
+    _bootstrap_with_listener(refuses_repeats)
+    await store.save(_pub(1, refuses_repeats))
+    [snapshot_a] = await store.find_incomplete(timedelta(0))
+    [snapshot_b] = await store.find_incomplete(timedelta(0))
+
+    await outbox._dispatch_publication(snapshot_a)
+    await outbox._dispatch_publication(snapshot_b)
+    for _ in range(3):
+        await outbox._sweep(timedelta(0))
+
+    assert len(calls) == 2
+    assert await _count(engine, EventPublicationRow) == 0
+    assert await _count(engine, EventPublicationArchiveRow) == (1 if mode == "archive" else 0)
+
+
+async def test_archiving_an_id_already_archived_keeps_the_first_record(engine: Any) -> None:
+    """A row brought back after it was archived (by an older release, or by
+    hand) must still complete: archiving it again removes it and keeps the
+    archive record already there instead of failing on its primary key."""
+    store = PostgresPublicationStore(engine=engine)
+    pub = _pub(1)
+    await store.save(pub)
+    await store.archive(pub.id)
+    await store.save(pub)
+
+    await store.archive(pub.id)
+
+    assert await _count(engine, EventPublicationRow) == 0
+    assert await _count(engine, EventPublicationArchiveRow) == 1
+
+
+async def test_a_claimed_archive_of_an_id_already_archived_completes(engine: Any) -> None:
+    """The fenced archive completion (lease mode) is idempotent the same way."""
+    store = PostgresPublicationStore(engine=engine)
+    pub = _pub(1)
+    await store.save(pub)
+    await store.archive(pub.id)
+    await store.save(pub)
+    [claimed] = await store.claim_batch(
+        owner="me", batch_size=10, lease_seconds=60, older_than=timedelta(0)
+    )
+    assert claimed.claim_token is not None
+
+    assert await store.complete_claim(pub.id, claimed.claim_token, "archive") is True
+
+    assert await _count(engine, EventPublicationRow) == 0
+    assert await _count(engine, EventPublicationArchiveRow) == 1

@@ -870,7 +870,8 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
     Lease mode: fence the failure write with ``fail_claim`` when a claim
     token is present. A stale token means we lost the lease mid-dispatch —
     revert the in-memory attempt bump so we don't pretend the failure was
-    recorded, and leave the peer claimant alone.
+    recorded, and leave the peer claimant alone. An unclaimed row a peer
+    already completed or removed is left alone the same way.
     """
     assert _store is not None
     publication.attempt_count += 1
@@ -881,8 +882,8 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
         # Revert optimistic bump — the failure was not persisted.
         publication.attempt_count -= 1
         logger.warning(
-            "stale claim token on fail for publication %s — abandoning "
-            "(another sweeper owns this row)",
+            "failure of publication %s not recorded — abandoning (another "
+            "sweeper owns, completed or removed this row)",
             publication.id,
         )
         return
@@ -892,16 +893,23 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
 
 
 async def _persist_failure(publication: EventPublication) -> bool:
-    """Write the publication's attempt state; False when a held claim was lost.
+    """Write the publication's attempt state; False when a held claim was
+    lost, or the row was completed or removed elsewhere.
 
     A claimed row goes through the token-fenced ``fail_claim`` (which also
-    releases the claim); an unclaimed one through ``save``.
+    releases the claim); an unclaimed one through ``record_attempt`` when the
+    store has it, else ``save``. ``record_attempt`` never inserts: under
+    ``claim_strategy="none"`` a peer may have delivered the row and the delete
+    or archive completion removed it, and ``save`` would bring it back.
     """
     assert _store is not None
     token = publication.claim_token
     fail_claim = getattr(_store, "fail_claim", None) if token else None
     if token is not None and fail_claim is not None:
         return bool(await fail_claim(publication, token))
+    record_attempt = getattr(_store, "record_attempt", None)
+    if record_attempt is not None:
+        return bool(await record_attempt(publication))
     await _store.save(publication)
     return True
 

@@ -433,6 +433,29 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
     )
 
 
+async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
+    """Copy a delivered row to the archive table and delete it; the caller
+    commits. An id already archived keeps its first record, so a row brought
+    back after it was archived still completes instead of failing on the
+    archive's primary key and being redelivered."""
+    if await s.get(EventPublicationArchiveRow, row.id) is None:
+        s.add(
+            EventPublicationArchiveRow(
+                id=row.id,
+                event_type=row.event_type,
+                payload=row.payload,
+                listener=row.listener,
+                published_at=row.published_at,
+                completed_at=datetime.now(UTC),
+                attempt_count=row.attempt_count,
+                last_error=row.last_error,
+                last_attempt_at=row.last_attempt_at,
+                trace_context=row.trace_context,
+            )
+        )
+    await s.delete(row)
+
+
 _INTERRUPTED_DELIVERY = "delivery interrupted: its claim lapsed before the listener finished"
 
 # One try plus two retries of the claim transaction after a MySQL deadlock.
@@ -631,14 +654,17 @@ class PostgresPublicationStore:
 
         Inside a bound transaction: enlist the row in that session so it
         commits atomically, and queue its id for after-commit dispatch.
-        Outside a transaction (retry/failure re-save): a *guarded partial
+        Outside a transaction (reopening a dead-lettered row, or a failure
+        re-save from a caller without ``record_attempt``): a *guarded partial
         upsert* — insert if new, otherwise update only the mutable
         attempt/error/dead-letter fields. It never reopens an
         already-completed row: a stale failed re-save (e.g. the crash sweep
         racing the after-commit task) must not resurrect a delivered
         publication by blanking ``completed_at``. Reopening a dead-lettered
         row clears ``dispatch_started``, so the fresh budget is not charged
-        for an interruption from before the row died.
+        for an interruption from before the row died. The outbox records an
+        unclaimed delivery's failed attempt with ``record_attempt``, which
+        never inserts a row the delete or archive completion removed.
         """
         session = _bound_session()
         dead = publication.attempt_count >= self.dead_letter_after_attempts
@@ -672,6 +698,33 @@ class PostgresPublicationStore:
             existing.last_attempt_at = _to_utc(publication.last_attempt_at)
             existing.is_dead_lettered = dead
             await s.commit()
+
+    async def record_attempt(self, publication: EventPublication) -> bool:
+        """Write a failed attempt (``attempt_count``, ``last_error``,
+        ``last_attempt_at``, dead-letter flag) to an unclaimed delivery's row.
+
+        Unlike ``save`` it never inserts: a single conditional UPDATE lands
+        only while the row is stored and incomplete. False when it is not,
+        because a peer sweeper delivered the row first and completed it or,
+        under the delete and archive completion modes, removed it; inserting
+        it again would have it delivered again until it dead-lettered."""
+        dead = publication.attempt_count >= self.dead_letter_after_attempts
+        async with self._open_session() as s:
+            result = await s.execute(
+                update(EventPublicationRow)
+                .where(
+                    EventPublicationRow.id == publication.id,
+                    EventPublicationRow.completed_at.is_(None),
+                )
+                .values(
+                    attempt_count=publication.attempt_count,
+                    last_error=publication.last_error,
+                    last_attempt_at=_to_utc(publication.last_attempt_at),
+                    is_dead_lettered=dead,
+                )
+            )
+            await s.commit()
+            return bool(cast(CursorResult[Any], result).rowcount)
 
     async def mark_complete(self, publication_id: UUID) -> None:
         async with self._open_session() as s:
@@ -738,21 +791,7 @@ class PostgresPublicationStore:
             row = await s.get(EventPublicationRow, publication_id)
             if row is None:
                 return
-            s.add(
-                EventPublicationArchiveRow(
-                    id=row.id,
-                    event_type=row.event_type,
-                    payload=row.payload,
-                    listener=row.listener,
-                    published_at=row.published_at,
-                    completed_at=datetime.now(UTC),
-                    attempt_count=row.attempt_count,
-                    last_error=row.last_error,
-                    last_attempt_at=row.last_attempt_at,
-                    trace_context=row.trace_context,
-                )
-            )
-            await s.delete(row)
+            await _move_to_archive(s, row)
             await s.commit()
 
     async def delete(self, publication_id: UUID) -> None:
@@ -1213,21 +1252,7 @@ class PostgresPublicationStore:
             if mode == "delete":
                 await s.delete(row)
             elif mode == "archive":
-                s.add(
-                    EventPublicationArchiveRow(
-                        id=row.id,
-                        event_type=row.event_type,
-                        payload=row.payload,
-                        listener=row.listener,
-                        published_at=row.published_at,
-                        completed_at=datetime.now(UTC),
-                        attempt_count=row.attempt_count,
-                        last_error=row.last_error,
-                        last_attempt_at=row.last_attempt_at,
-                        trace_context=row.trace_context,
-                    )
-                )
-                await s.delete(row)
+                await _move_to_archive(s, row)
             else:
                 row.completed_at = datetime.now(UTC)
             await s.commit()
