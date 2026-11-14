@@ -2559,7 +2559,10 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
             "outbox_url",
         ),
         (
-            {**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "postgresql://alice:TOPSECRET@db:5432/app"},
+            {
+                **_OUTBOX_ENV,
+                "MODULITH_OUTBOX_URL": "postgresql+psycopg2://alice:TOPSECRET@db:5432/app",
+            },
             "outbox_url",
         ),
         ({**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "localhost:5432/app"}, "outbox_url"),
@@ -2568,7 +2571,10 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
             "NoSuchModuleError",
         ),
         (
-            {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgresql://alice:TOPSECRET@db/app"},
+            {
+                **_DATABASE_BROKER_ENV,
+                "MODULITH_BROKER_URL": "postgresql+psycopg2://alice:TOPSECRET@db/app",
+            },
             "psycopg2",
         ),
     ],
