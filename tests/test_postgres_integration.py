@@ -347,3 +347,28 @@ async def test_find_incomplete_caps_the_sweep_window_at_100_rows(engine) -> None
 
     assert len(found) == 100
     assert {p.id for p in found} == oldest_100_ids
+
+
+async def test_a_listener_error_with_a_nul_byte_is_recorded(engine) -> None:
+    """Postgres TEXT refuses a NUL byte, so recording a listener error that
+    carries one raised and the attempt was never charged. It is escaped."""
+
+    async def fails(evt: PgIntegrationEvent) -> None:
+        raise ValueError("bad\x00byte")
+
+    _runtime.configure(package="pgint", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    assert _runtime.event_bus is not None
+    _runtime.event_bus.register(PgIntegrationEvent, fails)
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    pub = _pub(1, listener=outbox._listener_id(fails))
+    await store.save(pub)
+    try:
+        await outbox._sweep(timedelta(0))
+        row = await store.find_by_id(pub.id)
+    finally:
+        await store.dispose()
+
+    assert row is not None
+    assert (row.attempt_count, row.last_error) == (1, r"bad\x00byte")

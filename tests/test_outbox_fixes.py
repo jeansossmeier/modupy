@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -534,3 +535,33 @@ async def test_a_row_with_an_unreadable_trace_context_does_not_block_the_sweep(
     assert sorted(received) == [1, 666]
     row = await store.find_by_id(bad.id)
     assert row is not None and row.trace_context is None
+
+
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_a_listener_error_the_database_cannot_store_is_still_recorded(
+    engine: Any, strategy: str
+) -> None:
+    """An error text with a lone surrogate (``os.fsdecode`` of an undecodable
+    file name) cannot be encoded for the database, and Postgres TEXT refuses a
+    NUL byte. The failure write raised, so the attempt was never charged and
+    the sweep never reached the rows behind it. Both are escaped instead."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    name = os.fsdecode(b"report-\xff.csv")
+
+    async def fails_on_666(event: FixEvent) -> None:
+        if event.value == 666:
+            raise FileNotFoundError(f"no such file: {name}\x00")
+        received.append(event.value)
+
+    _bootstrap_with_listener(fails_on_666)
+    bad = _pub(666, fails_on_666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(bad)
+    await store.save(_pub(1, fails_on_666))
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+    row = await store.find_by_id(bad.id)
+    assert row is not None
+    assert (row.attempt_count, row.last_error) == (1, r"no such file: report-\udcff.csv\x00")

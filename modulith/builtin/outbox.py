@@ -875,7 +875,11 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
     """
     assert _store is not None
     publication.attempt_count += 1
-    publication.last_error = (str(exc) or type(exc).__name__)[:500]
+    # Escape what the database cannot store (a lone surrogate from os.fsdecode,
+    # a NUL byte on Postgres TEXT): a failing failure write would never charge
+    # the row and would abort the sweep at it.
+    error = (str(exc) or type(exc).__name__).encode("utf-8", "backslashreplace").decode()
+    publication.last_error = error.replace("\x00", "\\x00")[:500]
     publication.last_attempt_at = datetime.now(UTC)
 
     if not await _persist_failure(publication):
