@@ -1103,6 +1103,41 @@ def test_run_processes_topology_fails_fast_when_another_module_left_a_thread_run
     assert "orders: DATABASE_URL is not set" in result.stderr
 
 
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "exit_call",
+    [
+        pytest.param("import sys\nsys.exit(0)", id="sys-exit-0"),
+        pytest.param("import sys\nsys.exit()", id="sys-exit-none"),
+        pytest.param("import os\nos._exit(0)", id="os-exit-0"),
+    ],
+)
+def test_run_processes_topology_fails_cleanly_when_a_module_exits_0_on_import(
+    make_fake_app, monkeypatch, exit_call: str
+):
+    """A module whose import ends the inspecting child with code 0 leaves no
+    report of the modules; that is a failed bootstrap with one line of error,
+    not a traceback."""
+    make_fake_app({"inventory": "", "orders": exit_call})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+
+    async def must_not_supervise(specs, host, port, **kwargs):
+        pytest.fail("no worker may start for an application that fails to bootstrap")
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", must_not_supervise)
+
+    result = runner.invoke(app, ["run", "fakeapp:app", "--topology", "processes"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr == (
+        "error: inspecting package 'fakeapp' exited 0 before it reported its modules: "
+        "does a module call sys.exit() when imported?\n"
+    )
+
+
 _GUARDED_ORDERS = """
 from fastapi import APIRouter, Depends
 

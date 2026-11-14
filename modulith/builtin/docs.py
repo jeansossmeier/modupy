@@ -21,12 +21,15 @@ from __future__ import annotations
 import ast
 import logging
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 from modulith import ModuleInfo, hookimpl
+from modulith.audit import _iter_py_files
 from modulith.builtin.verifier import (
     _collect_imports,
     _configured_contracts_module,
+    _find_package_dir,
     _owning_module,
     _package_dir,
     _parse_source,
@@ -397,12 +400,15 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     """Best-effort ``(published, consumed)`` event names via AST, no manifest.
 
     The documented introspection fallback: a module's ``@event``-decorated
-    classes, and each event it constructs as the first argument of a bare
-    ``publish(...)``/``publish_sync(...)`` call (``publish(OrderCreated(...))``),
-    are what it publishes (the canvas lists them as defined instead
-    for the contracts module, which holds event types and publishes none); the
-    event type annotated on the first parameter of each ``@listener`` handler
-    is what it consumes. Names only
+    classes, and each event class of the module or of the contracts module
+    that it constructs in the first argument of a bare
+    ``publish(...)``/``publish_sync(...)`` call (``publish(OrderCreated(...))``,
+    ``publish(OrderCreated.from_order(order))``), are what it publishes (the
+    canvas lists them as defined instead for the contracts module, which holds
+    event types and publishes none); the event type annotated on the first
+    parameter of each ``@listener`` handler is what it consumes. Test
+    directories are skipped, as by ``modulith audit``: a test that publishes an
+    event does not make the module its publisher. Names only
     (the canvas lists names), de-duplicated and sorted. Modules following the
     ``@event``/``@listener`` API but shipping no ``_manifest.py`` still get
     their event topology documented.
@@ -410,26 +416,13 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     root = _package_dir(module.package)
     if root is None:
         return [], []
-    published: set[str] = set()
+    defined: set[str] = set()
+    sent: list[ast.expr] = []
     consumed: set[str] = set()
-    for path in sorted(root.rglob("*.py")):
-        try:
-            tree = _parse_source(path)
-        except (OSError, SyntaxError) as exc:
-            # One unreadable file (broken symlink, permission denied) or
-            # unparseable file must degrade this module's introspection, not
-            # abort the whole render — and never silently: name the file and
-            # the reason.
-            logger.warning(
-                "docs: skipping %s during event introspection (%s: %s)",
-                path,
-                type(exc).__name__,
-                exc,
-            )
-            continue
+    for tree in _parsed_sources(root):
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and _has_decorator(node, "event"):
-                published.add(node.name)
+                defined.add(node.name)
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _has_decorator(
                 node, "listener"
             ):
@@ -441,11 +434,55 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
                 and isinstance(node.func, ast.Name)
                 and node.func.id in ("publish", "publish_sync")
                 and node.args
-                and isinstance(node.args[0], ast.Call)
-                and (evt := _annotation_name(node.args[0].func))
             ):
+                sent.append(node.args[0])
+    contracts = f"{module.package.rpartition('.')[0]}.{_configured_contracts_module()}"
+    contracts_root = _find_package_dir(contracts) if contracts != module.package else None
+    events = defined | (_event_classes(contracts_root) if contracts_root else set())
+    published = set(defined)
+    for arg in sent:
+        for call in ast.walk(arg):
+            if isinstance(call, ast.Call) and (evt := _constructed_event(call.func, events)):
                 published.add(evt)
     return sorted(published), sorted(consumed)
+
+
+def _parsed_sources(root: Path) -> Iterator[ast.Module]:
+    """The parsed ``.py`` files under *root*, test and build directories skipped."""
+    for path in _iter_py_files(root):
+        try:
+            yield _parse_source(path)
+        except (OSError, SyntaxError) as exc:
+            # One unreadable file (broken symlink, permission denied) or
+            # unparseable file must degrade this module's introspection, not
+            # abort the whole render — and never silently: name the file and
+            # the reason.
+            logger.warning(
+                "docs: skipping %s during event introspection (%s: %s)",
+                path,
+                type(exc).__name__,
+                exc,
+            )
+
+
+def _event_classes(root: Path) -> set[str]:
+    """Names of the ``@event``-decorated classes under *root*."""
+    return {
+        node.name
+        for tree in _parsed_sources(root)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and _has_decorator(node, "event")
+    }
+
+
+def _constructed_event(func: ast.expr, events: set[str]) -> str | None:
+    """The event a call of *func* constructs: ``X(...)`` or a classmethod
+    constructor ``X.from_y(...)``, for X one of *events*."""
+    if (name := _annotation_name(func)) in events:
+        return name
+    if isinstance(func, ast.Attribute) and (owner := _annotation_name(func.value)) in events:
+        return owner
+    return None
 
 
 def _public_api(module: ModuleInfo) -> list[str]:

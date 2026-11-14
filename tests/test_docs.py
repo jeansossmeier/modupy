@@ -338,6 +338,85 @@ def test_event_flow_and_canvas_without_manifests_read_publish_calls(make_fake_ap
     assert "orders --> contracts" in docs._render_architecture_diagram(modules)
 
 
+def test_introspection_lists_only_event_classes_built_in_publish_calls(make_fake_app) -> None:
+    """A call inside ``publish(...)`` names an event only when it builds an
+    ``@event`` class of the module or of the contracts module: a classmethod
+    constructor names its class; a factory or wrapper function names nothing."""
+    make_fake_app(
+        {
+            "contracts": _defines_event("OrderShipped")
+            + """
+        @event
+        @dataclass(frozen=True)
+        class OrderCreated:
+            order_id: str
+
+            @classmethod
+            def from_order(cls, order: dict) -> "OrderCreated":
+                return cls(order["id"])
+    """,
+            "orders": """
+                from modulith import publish
+                from fakeapp import contracts
+                from fakeapp.contracts import OrderCreated, OrderShipped
+
+                def make_shipped(order_id):
+                    return OrderShipped(order_id)
+
+                def build(evt):
+                    return evt
+
+                async def place(order):
+                    await publish(OrderCreated.from_order(order))
+                    await publish(contracts.OrderCreated.from_order(order))
+                    await publish(make_shipped(order["id"]))
+                    await publish(build(OrderShipped(order["id"])))
+            """,
+        }
+    )
+
+    published, _ = docs._introspect_events(_module("orders"))
+
+    assert published == ["OrderCreated", "OrderShipped"]
+
+
+def test_event_flow_ignores_publish_calls_in_a_modules_tests(make_fake_app) -> None:
+    """A test inside a module that publishes an event to drive another module's
+    listener does not make that module the event's publisher."""
+    from modulith import manifest as manifest_module
+
+    manifest_module._reset_for_testing()
+    make_fake_app(
+        {
+            "contracts": _defines_event("PaymentFailed"),
+            "billing": "",
+            "shipping": """
+                from modulith import listener
+                from fakeapp.contracts import PaymentFailed
+
+                @listener
+                async def on_failed(event: PaymentFailed) -> None: ...
+            """,
+        },
+        extra_files={
+            "billing/tests/__init__.py": "",
+            "billing/tests/test_billing.py": """
+                from modulith.sync import publish_sync
+                from fakeapp.contracts import PaymentFailed
+
+                def test_shipping_reacts():
+                    publish_sync(PaymentFailed("1"))
+            """,
+        },
+    )
+    modules = [_module(name) for name in ("billing", "contracts", "shipping")]
+
+    flow = docs._render_event_flow_diagram(modules)
+
+    assert "->>" not in flow
+    assert docs._introspect_events(_module("billing")) == ([], [])
+
+
 def test_event_flow_joins_a_manifest_publisher_to_a_listener_without_one(make_fake_app) -> None:
     from modulith import manifest as manifest_module
 
