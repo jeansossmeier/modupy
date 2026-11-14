@@ -631,7 +631,7 @@ def test_a_name_that_may_still_be_the_module_is_the_module(make_fake_app) -> Non
     the module, so a reach went unreported after an ``except ImportError:``
     fallback, after a module-level loop that may not run, and from a function
     after another one's ``global`` lazy import. Inside the block of a loop,
-    ``with`` or ``except`` target, the name is that target."""
+    ``with``, ``except`` or ``case`` target, the name is that target."""
     found = _verify_orders(
         make_fake_app,
         """
@@ -655,6 +655,10 @@ def test_a_name_that_may_still_be_the_module_is_the_module(make_fake_app) -> Non
         except Exception as inventory:
             inventory._error
 
+        match None:
+            case [inventory]:
+                inventory._capture
+
         stock = None
 
 
@@ -670,9 +674,39 @@ def test_a_name_that_may_still_be_the_module_is_the_module(make_fake_app) -> Non
 
     assert found == [
         ("no-internal-imports", "12"),
-        ("no-internal-imports", "31"),
+        ("no-internal-imports", "35"),
         ("no-internal-imports", "7"),
     ]
+
+
+def test_walrus_in_a_comprehension_and_match_captures_are_not_the_module(make_fake_app) -> None:
+    """``:=`` in a comprehension binds in the enclosing function and a ``case``
+    pattern binds its captures, as Python resolves them, but neither was
+    seen: a later ``inventory._x`` in the function was read as the module."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from fakeapp import inventory
+
+
+        def walrus(rows):
+            [row for row in rows if (inventory := row)]
+            return inventory._row
+
+
+        def capture(value):
+            match value:
+                case {"inventory": inventory}:
+                    pass
+                case [*inventory]:
+                    pass
+                case {**inventory}:
+                    pass
+            return inventory._value
+        """,
+    )
+
+    assert found == []
 
 
 def test_a_module_alias_or_getattr_reaches_the_module(make_fake_app) -> None:

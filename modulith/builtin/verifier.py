@@ -439,12 +439,24 @@ def _store_names(target: ast.expr) -> list[str]:
     ]
 
 
+def _capture_names(pattern: ast.pattern) -> list[str]:
+    """The names a ``case`` pattern binds."""
+    found: list[str | None] = []
+    for node in ast.walk(pattern):
+        if isinstance(node, ast.MatchAs | ast.MatchStar):
+            found.append(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            found.append(node.rest)
+    return [name for name in found if name]
+
+
 @dataclass(eq=False)
 class _Scope:
     """The names one function, lambda, comprehension, class or module body binds."""
 
     parent: _Scope | None
     is_class: bool = False
+    is_comprehension: bool = False
     # name -> (the module an import binds it to, bound only by type-only imports)
     modules: dict[str, tuple[str, bool]] = field(default_factory=dict)
     # name -> (the dotted chain ``name = <chain>`` assigns, assigned in type-only code)
@@ -503,11 +515,11 @@ class _ImportCollector(ast.NodeVisitor):
     no record. A runtime use counts only runtime imports as naming it, so a
     type-only import never hides it. Names are resolved by scope, as Python
     does but regardless of statement order: a parameter, a loop or
-    comprehension variable, an assignment or an ``as`` target that reuses an
-    imported module's name in another scope is not the module, nor is a loop,
-    ``with`` or ``except`` target in its own block; a name its scope binds
-    both by an import and otherwise may still be the module and is taken for
-    it (see ``_module_binding``). A
+    comprehension variable, an assignment, ``:=`` or ``as`` target or a
+    ``match`` capture that reuses an imported module's name in another scope
+    is not the module, nor is a loop, ``with``, ``except`` or ``case`` target
+    in its own block; a name its scope binds both by an import and otherwise
+    may still be the module and is taken for it (see ``_module_binding``). A
     quoted annotation (``item: "models.Item"``) is read like the unquoted
     one, as type-only code.
     """
@@ -623,7 +635,7 @@ class _ImportCollector(ast.NodeVisitor):
 
     def _visit_block(self, targets: Collection[str], nodes: Collection[ast.AST]) -> None:
         """Visit *nodes*, the block in which each name in *targets* holds what
-        its loop, ``with`` or ``except`` target bound, not a module."""
+        its loop, ``with``, ``except`` or ``case`` target bound, not a module."""
         outer = self._shadowed
         self._shadowed = outer | {(self._binding_scope(name), name) for name in targets}
         for child in nodes:
@@ -650,6 +662,15 @@ class _ImportCollector(ast.NodeVisitor):
     def visit_Name(self, node: ast.Name) -> None:
         if not isinstance(node.ctx, ast.Load):
             self._bind_other(node.id)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        # In a comprehension, ``:=`` binds in the enclosing scope (PEP 572).
+        outer = self._scope
+        while self._scope.is_comprehension and self._scope.parent is not None:
+            self._scope = self._scope.parent
+        self._bind_other(node.target.id)
+        self._scope = outer
 
     def visit_Global(self, node: ast.Global | ast.Nonlocal) -> None:
         self._scope.declared.update(dict.fromkeys(node.names, isinstance(node, ast.Global)))
@@ -682,6 +703,13 @@ class _ImportCollector(ast.NodeVisitor):
         if node.name:
             self._bind_other(node.name)
         self._visit_block([node.name] if node.name else [], node.body)
+
+    def visit_match_case(self, node: ast.match_case) -> None:
+        captures = _capture_names(node.pattern)
+        for name in captures:
+            self._bind_other(name)
+        self.visit(node.pattern)
+        self._visit_block(captures, [*([node.guard] if node.guard else []), *node.body])
 
     def _visit_in_scope(self, nodes: Collection[ast.AST], scope: _Scope) -> None:
         outer, self._scope = self._scope, scope
@@ -747,7 +775,7 @@ class _ImportCollector(ast.NodeVisitor):
         for index, generator in enumerate(node.generators):
             inside += [generator.target, *([generator.iter] if index else []), *generator.ifs]
         inside += [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
-        self._visit_in_scope(inside, _Scope(self._scope))
+        self._visit_in_scope(inside, _Scope(self._scope, is_comprehension=True))
 
     visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _visit_comprehension
 
