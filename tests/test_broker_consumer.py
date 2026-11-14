@@ -371,6 +371,39 @@ async def test_stop_still_cancels_a_running_listener() -> None:
     assert broker.dead == []
 
 
+async def test_second_start_does_not_launch_a_second_poll_loop() -> None:
+    """start() had no already-started guard: a second call launched another
+    poll loop beside the first, reading and dispatching the same streams."""
+
+    class InflightBroker(InjectableBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inflight = 0
+            self.max_inflight = 0
+
+        async def read(self, target: str, **kwargs: Any) -> Any:
+            self.inflight += 1
+            self.max_inflight = max(self.max_inflight, self.inflight)
+            try:
+                return await super().read(target, **kwargs)
+            finally:
+                self.inflight -= 1
+
+    broker = InflightBroker()
+    consumer = _make_consumer(broker, targets=["t"])
+
+    await consumer.start()
+    first = consumer._task
+    try:
+        await consumer.start()
+        await _until(lambda: len(broker.read_calls) >= 5)
+        assert consumer._task is first
+    finally:
+        await consumer.stop()
+
+    assert broker.max_inflight == 1
+
+
 # ---------------------------------------------------------------------------
 # NOGROUP must trigger group re-creation, not a permanent stall
 # ---------------------------------------------------------------------------

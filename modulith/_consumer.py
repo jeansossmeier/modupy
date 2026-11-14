@@ -212,8 +212,12 @@ class BrokerConsumer:
         """Create consumer groups, recover pending messages, start the loop.
 
         No-op (no background task) when the worker consumes nothing — a leaf
-        module with no @listener has no streams to read.
+        module with no @listener has no streams to read — and while the loop
+        is already running.
         """
+        if self._task is not None and not self._task.done():
+            logger.debug("consumer %r already started — ignoring re-start", self._consumer_name)
+            return
         if not self._targets:
             self._stopping = False
             self._health_failures.clear()
