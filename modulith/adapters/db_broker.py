@@ -796,12 +796,13 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
       writer); WAL + ``busy_timeout`` are installed per connection. Pass a
       SQLAlchemy ``URL`` object (not ``str(URL)``) when the path may contain
       ``?`` / ``#`` — stringifying and reparsing truncates at ``?``.
-    - In-memory SQLite: ``StaticPool``, one shared connection, so the database
-      lives as long as the engine.
+    - In-memory SQLite: a one-connection queue pool, so the database lives as
+      long as the engine and callers use its one connection in turn;
+      ``pool_size`` / ``max_overflow`` do not apply.
     """
     try:
         from sqlalchemy.ext.asyncio import create_async_engine
-        from sqlalchemy.pool import StaticPool
+        from sqlalchemy.pool import AsyncAdaptedQueuePool
     except ImportError as exc:  # pragma: no cover — exercised via an import shim
         # The adapter is a BUILTIN plugin (lazy imports, module docstring), so a
         # missing extra only surfaces here — when an app actually selects
@@ -852,10 +853,15 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         if max_overflow is not None:
             kwargs["max_overflow"] = max_overflow
     else:
-        # SQLAlchemy 2.1 deprecates inferring StaticPool from a mode=memory URL;
-        # a later release would hand out separate connections, each seeing an
-        # empty database.
-        kwargs["poolclass"] = StaticPool
+        # One connection holds the whole database, so it must never be handed
+        # to two callers at once (StaticPool does: a claim's BEGIN IMMEDIATE
+        # then fails mid-publish and its rollback discards the publish). A
+        # one-slot queue pool makes callers take turns, as file SQLite does.
+        # The explicit pool class also avoids SQLAlchemy 2.1's deprecated
+        # inference from a mode=memory URL.
+        kwargs["poolclass"] = AsyncAdaptedQueuePool
+        kwargs["pool_size"] = 1
+        kwargs["max_overflow"] = 0
     engine = create_async_engine(url, **kwargs)
     if sqlite:
         assert busy_timeout_ms is not None
