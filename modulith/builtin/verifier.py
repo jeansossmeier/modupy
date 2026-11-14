@@ -21,7 +21,8 @@ limitation, not a guarantee.
 
 The six default rules:
   1. No cross-module *private* imports — ``myapp.orders`` cannot import from
-     ``myapp.inventory._internal`` (or any other ``_``-prefixed subpackage).
+     ``myapp.inventory._internal`` (or any other ``_``-prefixed subpackage
+     or name; a ``__dunder__`` name such as ``__version__`` is not private).
   2. No cyclic dependencies — the module dependency graph must be a DAG
      (``detect_cycles``, run once over all modules by the CLI).
   3. Declared dependencies match observed — when a manifest declares
@@ -721,8 +722,7 @@ class _ImportCollector(ast.NodeVisitor):
             record = ImportRecord(self.source_file, line, target, [], type_only=type_only, via=via)
             found.append(((target, via, parts[0]), record))
         name = rest[0] if rest else ""
-        dunder = name.startswith("__") and name.endswith("__")
-        if (name[:1] == "_" or name[:1].isupper()) and not dunder and (target, name) not in named:
+        if (_is_private(name) or name[:1].isupper()) and (target, name) not in named:
             local = ".".join(parts[: len(parts) - len(rest) + 1])
             record = ImportRecord(
                 self.source_file, line, target, [name], [local], type_only=type_only, via=target
@@ -962,6 +962,11 @@ def _check_parse_errors(
 # ---------------------------------------------------------------------------
 
 
+def _is_private(name: str) -> bool:
+    """``_``-prefixed, but not a ``__dunder__`` name such as ``__version__``."""
+    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+
 def _owning_module(target: str, all_modules: list[ModuleInfo]) -> ModuleInfo | None:
     """The application module a dotted import path belongs to, if any."""
     best: ModuleInfo | None = None
@@ -1036,7 +1041,7 @@ def _check_no_internal_imports(
         # exactly as ``owner._internal`` does. An attribute record's path
         # adds only public submodules to the import it goes through, which
         # is checked on its own.
-        if record.via is None and any(seg.startswith("_") for seg in remainder.split(".") if seg):
+        if record.via is None and any(_is_private(seg) for seg in remainder.split(".")):
             violations.append(
                 Violation(
                     rule="no-internal-imports",
@@ -1057,7 +1062,7 @@ def _check_no_internal_imports(
         # target_module to the owner package itself, and `from
         # <owner-pkg>.models import <name>` resolves it to a public
         # submodule. Either way `<name>` may be the private part.
-        private_names = sorted(n for n in record.imported_names if n.startswith("_"))
+        private_names = sorted(n for n in record.imported_names if _is_private(n))
         if private_names:
             violations.append(
                 Violation(

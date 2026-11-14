@@ -455,6 +455,24 @@ def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake
     assert found == [("no-internal-imports", "5"), ("no-internal-imports", "6")]
 
 
+def test_a_dunder_name_is_not_private(make_fake_app) -> None:
+    """``__version__`` follows the dunder convention, not the private one, but
+    any ``_``-prefixed imported name or path segment counted as private."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from fakeapp.inventory import __version__
+        import fakeapp.inventory.__main__
+        from fakeapp.inventory import __author__, _hidden
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("no-internal-imports", "fakeapp/orders/__init__.py:4")
+    ]
+    assert "imports _hidden from inventory" in violations[0].message
+
+
 def test_attribute_uses_do_not_repeat_the_import_violation(make_fake_app) -> None:
     """A use reports only what its file's imports do not, and once: one
     undeclared dependency per import, not one per call; one private reach and

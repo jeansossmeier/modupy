@@ -660,7 +660,7 @@ Exposed via the CLI and as plugin-callable APIs:
 
 The built-in verifier in `modulith/builtin/verifier.py` ships these rules:
 
-1. **No cross-module internal imports** — `myapp.orders` cannot import from `myapp.inventory._internal.*`
+1. **No cross-module internal imports** — `myapp.orders` cannot import from `myapp.inventory._internal.*`, nor any other `_`-prefixed name of another module; a `__dunder__` name such as `__version__` is not private
 2. **No cyclic dependencies** — the module dependency graph must be a DAG
 3. **Declared dependencies match observed** — if a manifest declares `declared_dependencies=["payments"]`, only those modules may be imported (when manifest is present)
 4. **Events flow through contracts module** — cross-module type imports must come from `myapp.contracts.*`, not from another module's package
