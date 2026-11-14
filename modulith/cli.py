@@ -42,7 +42,7 @@ import tomllib
 import traceback
 from collections import defaultdict
 from collections.abc import Coroutine
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 from uuid import UUID
@@ -58,7 +58,7 @@ except ImportError:
     sys.exit(1)
 
 from .builtin import outbox, verifier
-from .config import ConfigurationError, _find_pyproject, load_configuration
+from .config import ConfigurationError, _find_pyproject, _redact_urls, load_configuration
 from .discovery import _detect_from_pyproject_name
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
@@ -187,7 +187,39 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
+    except _with_sqlalchemy_errors(ImportError) as exc:
+        # A broker URL naming an unknown dialect or an uninstalled driver fails
+        # inside the adapter's engine construction: an environment error.
+        typer.echo(
+            f"error: could not bootstrap the application: {type(exc).__name__}: "
+            f"{_redact_urls(str(exc))}. Check the configured broker and outbox URLs "
+            "and that the packages they need are installed.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
     return _runtime
+
+
+def _with_sqlalchemy_errors(*errors: type[Exception]) -> tuple[type[Exception], ...]:
+    """``errors`` plus SQLAlchemy's base error when it is installed (an optional extra)."""
+    try:
+        from sqlalchemy.exc import SQLAlchemyError
+    except ImportError:
+        return errors
+    return (*errors, SQLAlchemyError)
+
+
+def _run_against_database(coro: Coroutine[Any, Any, _T]) -> _T:
+    """``asyncio.run`` for a command that reads or writes a broker or outbox
+    database, exiting 1 when that database cannot be reached."""
+    try:
+        return asyncio.run(coro)
+    except _with_sqlalchemy_errors(OSError) as exc:
+        typer.echo(
+            f"error: could not reach the database: {type(exc).__name__}: {_redact_urls(str(exc))}",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
 
 
 def _package_from_app_module(app_module: str) -> str:
@@ -347,6 +379,13 @@ def _validate_topology(topology: str) -> None:
         raise typer.Exit(code=1)
 
 
+def _warn_process_only_flags(flags: dict[str, object]) -> None:
+    """Warn about each flag set that only the process topology reads."""
+    for flag, value in flags.items():
+        if value is not None:
+            typer.echo(f"warning: {flag} is ignored outside --topology processes", err=True)
+
+
 _LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
 
 
@@ -460,6 +499,30 @@ def _write_baseline_or_exit(baseline: Path, violations: list[Violation]) -> None
 def _collect_violations(rt: Runtime) -> list[Violation]:
     """Aggregate every boundary rule: plugin verify hooks + cycle detection."""
     return verifier.collect_violations(rt.modules, rt.plugin_manager)
+
+
+def _warn_if_no_modules(rt: Runtime) -> None:
+    """Warn on stderr that a check found no module to inspect.
+
+    Every rule passes vacuously over zero modules, so a clean verdict would
+    otherwise read as a real one.
+    """
+    if rt.modules:
+        return
+    cfg = rt.config
+    assert cfg is not None  # bootstrapped
+    if not cfg.auto_discover:
+        reason = (
+            "auto_discover is off; set [tool.modulith].auto_discover = true "
+            "or MODULITH_AUTO_DISCOVER=1"
+        )
+    else:
+        reason = "modules are its subpackages, not single-file or _private ones"
+    typer.echo(
+        f"warning: no modules discovered under {cfg.package!r} ({reason}) — "
+        "the boundary checks had nothing to inspect",
+        err=True,
+    )
 
 
 def _echo_violation_warnings(violations: list[Violation]) -> None:
@@ -587,7 +650,7 @@ def _run_outbox_command(coro: Coroutine[Any, Any, _T]) -> _T:
         finally:
             await outbox.shutdown()
 
-    return asyncio.run(run())
+    return _run_against_database(run())
 
 
 def _parse_workers_json(workers_json: str) -> dict[str, Any]:
@@ -958,7 +1021,7 @@ def dev(
     ),
     reload: bool = typer.Option(True, help="Reload on file changes"),
     host: str = typer.Option("127.0.0.1"),
-    port: int = typer.Option(8000),
+    port: int = typer.Option(8000, min=0, max=65535),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
@@ -1014,8 +1077,12 @@ def dev(
         )
         return
 
+    _warn_process_only_flags({"--worker-port-base": worker_port_base})
     # Keep the marker across uvicorn's reload child for single-process dev.
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
+    # The exec'd app resolves its own configuration; without this a
+    # pyproject `topology = "processes"` would override the launcher's choice.
+    os.environ["MODULITH_TOPOLOGY"] = "single"
     _echo_dev_verify_warnings(app_module)
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
     if reload:
@@ -1047,7 +1114,7 @@ def run(
         "each key must name a discovered module, or be `default`",
     ),
     host: str = typer.Option("0.0.0.0"),
-    port: int = typer.Option(8000),
+    port: int = typer.Option(8000, min=0, max=65535),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
@@ -1068,7 +1135,9 @@ def run(
     \[tool.modulith.workers] table entirely — a full override, not a
     per-module patch. Each key must name a discovered module (or be
     `default`); an unknown name exits 1 listing the valid ones. The
-    single-process path execs a plain uvicorn.
+    single-process path execs a plain uvicorn; it still rejects invalid
+    `--workers` JSON, and warns that `--workers` and `--worker-port-base`
+    are ignored.
 
     `--log-level` sets this process's root log level and is passed on to
     uvicorn (and, under the process topology, to every worker subprocess), so
@@ -1100,6 +1169,11 @@ def run(
         )
         return
 
+    if workers:
+        _parse_workers_json(workers)
+    _warn_process_only_flags({"--workers": workers, "--worker-port-base": worker_port_base})
+    # As in dev: the exec'd app must run the topology this launcher chose.
+    os.environ["MODULITH_TOPOLOGY"] = "single"
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
     typer.echo(f"modulith run → {app_module} on http://{host}:{port}")
     _exec_uvicorn(argv)
@@ -1129,6 +1203,7 @@ def verify(
     Exit code 1 on violations or invalid usage; 2 on unexpected internal
     errors. Designed to drop into CI as a single line. `--update-baseline`
     records the current violation set as the accepted baseline and exits 0.
+    When no module is discovered it warns on stderr that nothing was inspected.
     """
     # Argument validation precedes bootstrap: a typo'd mode would otherwise
     # fall through to strict semantics, ignoring the baseline.
@@ -1137,6 +1212,7 @@ def verify(
         raise typer.Exit(code=1)
 
     rt = _bootstrap_or_exit(inspection=True)
+    _warn_if_no_modules(rt)
     violations = _collect_violations(rt)
 
     if update_baseline:
@@ -1349,10 +1425,37 @@ def extract(
 def _exit_output_exists(output: Path) -> NoReturn:
     typer.echo(
         f"error: {output} already exists; pass --force to overwrite it or --output to "
-        "write the report elsewhere.",
+        "write it elsewhere.",
         err=True,
     )
     raise typer.Exit(code=1)
+
+
+def _write_output(output: Path, text: str, *, force: bool, what: str) -> None:
+    """Write a generated ``--output`` file, replacing an existing one only with ``force``.
+
+    Callers check ``output.is_file()`` before their slow work; the exclusive
+    create here closes the window between that check and the write. An
+    existing non-file (a device such as /dev/null) holds nothing to lose and
+    still opens for writing.
+    """
+    mode = "w" if force or (output.exists() and not output.is_file()) else "x"
+    try:
+        with output.open(mode, encoding="utf-8") as output_file:
+            output_file.write(text)
+    except FileExistsError:
+        _exit_output_exists(output)
+    except OSError as exc:
+        # An --output path in a nonexistent directory (or otherwise
+        # unwritable) is a user/filesystem error per the documented exit
+        # codes — exit 1 with guidance, never the raw traceback + exit 2
+        # reserved for internal bugs (mirrors _write_baseline_or_exit).
+        typer.echo(
+            f"error: could not write {what} to {output} ({exc}). "
+            "Create the directory or pass a writable --output path.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
 
 
 @app.command()
@@ -1396,25 +1499,7 @@ def audit(
     root = find_audit_root(Path(".")) if path is None else path
     result = audit_codebase(root, contracts_module=cfg.contracts_module)
     report = render_report(result)
-    # Exclusive create closes the window between the is_file check above and
-    # the write; an existing non-file (a device) still opens for writing.
-    mode = "w" if force or (output.exists() and not output.is_file()) else "x"
-    try:
-        with output.open(mode, encoding="utf-8") as report_file:
-            report_file.write(report)
-    except FileExistsError:
-        _exit_output_exists(output)
-    except OSError as exc:
-        # An --output path in a nonexistent directory (or otherwise
-        # unwritable) is a user/filesystem error per the documented exit
-        # codes — exit 1 with guidance, never the raw traceback + exit 2
-        # reserved for internal bugs (mirrors _write_baseline_or_exit).
-        typer.echo(
-            f"error: could not write audit report to {output} ({exc}). "
-            "Create the directory or pass a writable --output path.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
+    _write_output(output, report, force=force, what="audit report")
     typer.echo(f"audited {result.audited_root}")
     warning = single_module_warning(result)
     if warning is not None:
@@ -1442,6 +1527,7 @@ def k8s_manifest(
     namespace: str | None = typer.Option(None, help="Kubernetes namespace for every object"),
     port: int = typer.Option(8000, help="Container port every worker listens on"),
     host: str | None = typer.Option(None, help="Ingress host"),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
     """Generate Kubernetes Deployment/Service/Ingress manifests.
 
@@ -1449,10 +1535,14 @@ def k8s_manifest(
     topology, plus a single Ingress fanning out `/<module>` paths to each
     module's Service. The broker connection URL is never embedded in the
     manifest — see the generated header comment for the `kubectl create
-    secret` commands to run once per cluster/namespace.
+    secret` commands to run once per cluster/namespace. Exits 1 without
+    writing when the --output file already exists, unless --force is passed.
     """
     from . import k8s
 
+    to_stdout = str(output) == "-"
+    if not to_stdout and output.is_file() and not force:
+        _exit_output_exists(output)
     _runtime.configure(topology="processes")
     rt = _bootstrap_or_exit()
     cfg = rt.config
@@ -1480,19 +1570,11 @@ def k8s_manifest(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    if str(output) == "-":
+    if to_stdout:
         typer.echo(manifest, nl=False)
         return
 
-    try:
-        output.write_text(manifest, encoding="utf-8")
-    except OSError as exc:
-        typer.echo(
-            f"error: could not write manifest to {output} ({exc}). "
-            "Create the directory or pass a writable --output path.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
+    _write_output(output, manifest, force=force, what="manifest")
     typer.echo(f"wrote {len(specs)} module manifest(s) to {output}")
 
 
@@ -1519,7 +1601,7 @@ def doctor(
     """
     from .doctor import render_report, run_doctor
 
-    _bootstrap_or_exit(inspection=True)
+    _warn_if_no_modules(_bootstrap_or_exit(inspection=True))
     report = run_doctor(baseline)
     typer.echo(render_report(report))
     if report.overall_status == "error":
@@ -1552,6 +1634,7 @@ def openapi(
     api_version: str | None = typer.Option(
         None, help="Spec version (default: [project].version, else 0.0.0)"
     ),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
     """Aggregate every module's OpenAPI document into one build-time spec.
 
@@ -1561,9 +1644,13 @@ def openapi(
     offline: importing each module, generating its document in isolation,
     and merging them (schema names prefixed per module to avoid collisions)
     into one JSON file suitable for a gateway, an API portal, or
-    client-generation tooling.
+    client-generation tooling. Exits 1 without writing when the --output
+    file already exists, unless --force is passed.
     """
     from . import openapi as openapi_module
+
+    if output.is_file() and not force:
+        _exit_output_exists(output)
 
     try:
         from fastapi.openapi.models import OpenAPI as FastAPIOpenAPI
@@ -1612,15 +1699,7 @@ def openapi(
         typer.echo(f"error: could not merge OpenAPI documents: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    try:
-        output.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
-    except OSError as exc:
-        typer.echo(
-            f"error: could not write OpenAPI document to {output} ({exc}). "
-            "Create the directory or pass a writable --output path.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
+    _write_output(output, json.dumps(merged, indent=2) + "\n", force=force, what="OpenAPI document")
 
     typer.echo(f"wrote OpenAPI for {len(docs)} module(s) to {output}")
     if skipped:
@@ -1903,7 +1982,7 @@ def broker_drop_group(
         removed: tuple[int, int] = await broker.drop_group(group, targets=targets)
         return removed
 
-    subscriptions, deliveries = asyncio.run(drop())
+    subscriptions, deliveries = _run_against_database(drop())
     if not subscriptions and not deliveries:
         typer.echo(
             f"error: {scope} has no subscription or undelivered work in the "
@@ -1991,7 +2070,7 @@ def broker_dead_letter(
                 return dead
             after = page[-1].cursor
 
-    outcome = asyncio.run(run())
+    outcome = _run_against_database(run())
     if isinstance(outcome, int):
         typer.echo(f"resubmitted {outcome} dead-lettered message(s)")
         return
@@ -2060,13 +2139,19 @@ def outbox_purge(
     older_than: str = typer.Option("30d", help="e.g. 7d, 24h, 30m"),
 ) -> None:
     """Delete completed publications older than threshold."""
-    _bootstrap_or_exit()
-    _require_outbox_store()
+    # Argument validation precedes environment preconditions, as in verify.
     try:
         threshold = _parse_duration(older_than)
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
+    # The store purges rows completed before now minus the threshold, a date
+    # that must exist.
+    if threshold > datetime.now(UTC) - datetime.min.replace(tzinfo=UTC):
+        typer.echo(f"duration {older_than!r} is too large", err=True)
+        raise typer.Exit(code=1)
+    _bootstrap_or_exit()
+    _require_outbox_store()
     deleted = _run_outbox_command(outbox.purge_completed(threshold))
     typer.echo(f"purged {deleted} completed publication(s) older than {older_than}")
 
@@ -2206,7 +2291,12 @@ def info() -> None:
 # ---------------------------------------------------------------------------
 
 
-_SYNC_DRIVER_SUFFIXES = (("+asyncpg", "+psycopg"), ("+aiosqlite", ""), ("+aiomysql", "+pymysql"))
+_SYNC_DRIVER_SUFFIXES = (
+    ("+asyncpg", "+psycopg"),
+    ("+aiosqlite", ""),
+    ("+aiomysql", "+pymysql"),
+    ("+asyncmy", "+pymysql"),
+)
 
 
 def _migration_url(url: str) -> str:
@@ -2293,8 +2383,10 @@ def migrate(
     config = Config(str(ini), cmd_opts=argparse.Namespace(x=x_args))
     try:
         command.upgrade(config, revision)
-    except (CommandError, SQLAlchemyError, ConfigurationError) as exc:
-        typer.echo(f"error: migration failed: {exc}", err=True)
+    # ImportError: the URL names a driver that is not installed; ValueError:
+    # SQLAlchemy could not parse its port.
+    except (CommandError, SQLAlchemyError, ConfigurationError, ImportError, ValueError) as exc:
+        typer.echo(f"error: migration failed: {_redact_urls(str(exc))}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"migrated {_masked_url(target)} to {revision}")
 
@@ -2317,6 +2409,9 @@ def main() -> None:
     try:
         _add_project_root_to_syspath()
         app()
+    except ConfigurationError as exc:  # e.g. an untrusted ancestor pyproject.toml
+        typer.echo(f"error: {exc}", err=True)
+        sys.exit(1)
     except Exception:  # final safety net: internal bugs exit 2, distinctly
         traceback.print_exc()
         sys.exit(2)

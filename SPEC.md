@@ -551,6 +551,8 @@ In `modulith/config.py`. Resolution order (highest priority first):
 3. `[tool.modulith]` section in pyproject.toml
 4. Hardcoded defaults
 
+The pyproject.toml read is the nearest one walking up from the working directory; the CLI also puts its directory on `sys.path`. Because that file names the package to import, one found above the working directory must be owned by the current user or root and not writable by every user, or loading raises `ConfigurationError` (on POSIX). The working directory's own file is always trusted.
+
 Every *scalar* `Configuration` field has a `MODULITH_<KEY>` env var equivalent: `MODULITH_PACKAGE`, `MODULITH_CONTRACTS_MODULE`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_ACTUATOR_MODE`, `MODULITH_WORKER_PORT_BASE` (an integer), `MODULITH_WORKER_LIVENESS_TIMEOUT_SECONDS` (a number of seconds), `MODULITH_PRODUCTION`, `MODULITH_AUTO_DISCOVER`, `MODULITH_OBSERVABILITY`, `MODULITH_VERIFY_MANIFESTS`, `MODULITH_STRICT_BOUNDARIES`. Booleans accept `1`/`true`/`yes` and `0`/`false`/`no` (case-insensitive); any other non-empty value raises `ConfigurationError`. The dict-typed fields (`outbox_options`, `broker_options`, `workers`, `subscriptions`) have **no generic** env var — they come from the `[tool.modulith.*]` subtables in pyproject.toml, listed below. Adapter-specific env vars are separate contracts: SHM and database options use `MODULITH_BROKER_<KEY>`, Redis Streams reads `REDIS_URL`, `MODULITH_STREAM_PREFIX`, `MODULITH_STREAM_MAXLEN`, `MODULITH_BROKER_DLQ_MAX_STREAM_LEN`, and `MODULITH_BROKER_MAX_PAYLOAD_BYTES`, and the packaged alembic runner reads `MODULITH_DB_URL`.
 
 Each subtable fills one `Configuration` field:
@@ -931,7 +933,11 @@ There is no `[tool.modulith.supervisor]` subtable; the subtables configuration r
 Startup failure modes for the cross-process broker are deliberately loud:
 
 - `topology = "processes"` with no broker or URL/DSN selects local `shm`; a
-  URL/DSN instead selects `database`. Explicit `broker = "memory"` raises
+  URL/DSN instead selects `database`, except that a `redis://` or `rediss://`
+  URL raises and asks for `broker = "redis-streams"`. A database URL naming an
+  unknown dialect or a driver that is not installed raises at bootstrap; the
+  CLI reports it, and a database it cannot reach, in one line with exit 1.
+  Explicit `broker = "memory"` raises
   because an in-memory broker cannot carry events between processes.
 - Explicit `broker = "shm"` rejects DSNs and SQLAlchemy/network URLs; use its
   canonical filesystem options or select `database`.
@@ -1192,8 +1198,8 @@ modulith verify [--mode=strict|ratchet] [--baseline=PATH] [--update-baseline] [-
 modulith docs [--output-dir=DIR]
 modulith audit [PATH] [--output=FILE] [--force]
 modulith extract MODULE [--output=DIR] [--force]
-modulith k8s-manifest [--output=FILE] [--image=IMAGE] [--namespace=NAME] [--port=PORT] [--host=HOST]
-modulith openapi [--output=FILE] [--title=TITLE] [--api-version=VERSION]
+modulith k8s-manifest [--output=FILE] [--image=IMAGE] [--namespace=NAME] [--port=PORT] [--host=HOST] [--force]
+modulith openapi [--output=FILE] [--title=TITLE] [--api-version=VERSION] [--force]
 modulith doctor [--baseline=PATH]
 modulith migrate [REVISION] [--url=URL] [--schema=SCHEMA]
 modulith outbox status
@@ -1219,17 +1225,19 @@ names are RFC-1123 labels with stable hashes for long inputs, ports must be
 1–65535, only supported broker environment contracts are emitted, and the
 contracts module is passed explicitly. OpenAPI generation requires the
 `fastapi` extra and rejects incompatible collisions or duplicate operation IDs
-instead of silently discarding definitions.
+instead of silently discarding definitions. Like `audit`, `k8s-manifest` and
+`openapi` exit 1 without writing when their `--output` file already exists,
+unless `--force` is passed.
 
 ### Exit codes
 
 Uniform across every command:
 
-- **0** — success. Warnings may still have been reported (verify's WARNING-severity violations without `--fail-on-warnings`, `dev`'s startup boundary warnings, doctor's warn-tier checks).
+- **0** — success. Warnings may still have been reported (verify's WARNING-severity violations without `--fail-on-warnings`, `dev`'s startup boundary warnings, doctor's warn-tier checks, verify's and doctor's warning that no module was discovered).
 - **1** — violations or user error *within a recognized command line*: failed verification, invalid flag **values**/arguments (typo'd `--mode`/`--topology` values are rejected loudly, never silently defaulted), configuration errors, unknown ids, missing uvicorn, unwritable `--baseline` paths.
 - **2** — unexpected internal errors (a modupy bug; traceback printed to stderr) **and CLI usage errors** (a missing required argument, an unknown option): the CLI is built on click, whose convention exits 2 for usage errors — modupy follows it rather than fighting the framework.
 
-`modulith verify` exits 0 when no ERROR-severity violations are reported (strict) or none are new relative to the baseline (ratchet); `--fail-on-warnings` opts in to failing on WARNING-severity findings too. `modulith doctor` exits 1 only when a check reports an error, so both drop into CI as a single line.
+`modulith verify` exits 0 when no ERROR-severity violations are reported (strict) or none are new relative to the baseline (ratchet); `--fail-on-warnings` opts in to failing on WARNING-severity findings too. `modulith doctor` exits 1 only when a check reports an error, so both drop into CI as a single line. When bootstrap discovers no module (`auto_discover` off, or a package with no module subpackages), both warn on stderr that the boundary checks had nothing to inspect, since every rule passes vacuously over zero modules.
 
 ### `modulith dev` semantics
 

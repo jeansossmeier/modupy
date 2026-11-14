@@ -133,10 +133,12 @@ def _reset_outbox_state():
     outbox._reset_for_testing()
     _runtime._reset_for_testing()
     replace_current_event_loop()
-    # dev() sets this directly on os.environ (not via monkeypatch — it must
-    # survive an os.execvp that replaces the process), so it needs its own
-    # explicit cleanup or it leaks into every later test in this process.
+    # dev() and run() set these directly on os.environ (not via monkeypatch —
+    # they must survive an os.execvp that replaces the process), so they need
+    # their own explicit cleanup or they leak into every later test in this
+    # process.
     os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
+    os.environ.pop("MODULITH_TOPOLOGY", None)
 
 
 # ---------------------------------------------------------------------------
@@ -431,6 +433,31 @@ def test_dev_processes_topology_accepts_worker_port_base(
 
     assert result.exit_code == 0, result.output
     assert [s.port for s in captured["specs"]] == expected
+
+
+@pytest.mark.parametrize("port", ["99999", "-5"])
+@pytest.mark.parametrize("command", ["run", "dev"])
+def test_port_outside_the_tcp_range_is_rejected_before_anything_starts(
+    command: str, port: str, make_fake_app, monkeypatch
+) -> None:
+    """Like --worker-port-base: the process topology used to spawn every
+    worker before the proxy's bind() failed with an OverflowError."""
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        pytest.fail("must not spawn workers")
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+
+    result = runner.invoke(
+        app, [command, "fakeapp:app", "--topology", "processes", f"--port={port}"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "--port" in result.stderr
 
 
 def test_single_process_run_banner_has_a_space_after_the_arrow(monkeypatch):
@@ -1275,6 +1302,34 @@ def test_verify_dirty_exits_one_and_reports_violation(make_fake_app, monkeypatch
     assert "orders" in result.output
 
 
+def test_verify_warns_that_auto_discover_off_leaves_nothing_checked(make_fake_app, monkeypatch):
+    """With discovery off, verify sees no module, so its clean verdict covers
+    nothing: it must say so instead of passing silently over a violation."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_AUTO_DISCOVER", "0")
+    make_fake_app(
+        {"orders": "from fakeapp.inventory._internal import secret\n", "inventory": ""},
+        extra_files={"inventory/_internal.py": "secret = 1\n"},
+    )
+
+    result = runner.invoke(app, ["verify"])
+
+    assert result.exit_code == 0, result.output
+    assert "no modules discovered under 'fakeapp'" in result.stderr
+    assert "auto_discover" in result.stderr
+
+
+def test_verify_warns_when_the_package_has_no_module_subpackages(make_fake_app, monkeypatch):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({}, extra_files={"orders.py": "", "inventory.py": ""})
+
+    result = runner.invoke(app, ["verify"])
+
+    assert result.exit_code == 0, result.output
+    assert "no modules discovered under 'fakeapp'" in result.stderr
+    assert "subpackage" in result.stderr
+
+
 def test_verify_under_strict_boundaries_reports_violations_and_exits_one(
     make_fake_app, monkeypatch
 ):
@@ -2021,6 +2076,36 @@ def test_outbox_purge_overflow_duration_is_clean_cli_error(make_fake_app, monkey
     assert not isinstance(result.exception, OverflowError)
 
 
+@pytest.mark.parametrize("older_than", ["800000d", "999999999d"])
+def test_outbox_purge_rejects_a_cutoff_before_the_earliest_date(
+    older_than: str, make_fake_app, monkeypatch
+) -> None:
+    """These fit a timedelta, but the cutoff they name (now minus the
+    duration) predates year 1, which no store can compute."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+    outbox.configure(store=StubStore(), serializer=JsonEventSerializer(), start_loop=False)
+
+    result = runner.invoke(app, ["outbox", "purge", "--older-than", older_than])
+
+    assert result.exit_code == 1, result.output
+    assert "too large" in result.stderr
+
+
+def test_outbox_purge_reports_a_bad_duration_before_a_missing_store(
+    make_fake_app, monkeypatch
+) -> None:
+    """Argument validation precedes environment checks, as in verify."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["outbox", "purge", "--older-than", "bogus"])
+
+    assert result.exit_code == 1
+    assert "invalid duration 'bogus'" in result.stderr
+    assert "no outbox store" not in result.stderr
+
+
 def test_dead_letter_list_and_retry_all_are_mutually_exclusive(make_fake_app, monkeypatch) -> None:
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     make_fake_app({"orders": ""})
@@ -2172,6 +2257,59 @@ def test_run_workers_json_bad_count_is_clean_error(count, make_fake_app, monkeyp
 
     assert result.exit_code == 1, result.output
     assert "positive integer counts" in result.stderr
+
+
+def test_run_rejects_invalid_workers_json_under_the_single_topology(
+    make_fake_app, monkeypatch
+) -> None:
+    """--workers only shapes the process topology, but a bad value is still
+    rejected loudly rather than launching as if it had never been passed."""
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+
+    result = runner.invoke(
+        app, ["run", "fakeapp:app", "--topology", "single", "--workers", "this is not json"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "invalid --workers JSON" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "flags"),
+    [
+        ("run", ["--workers", '{"orders": 2}']),
+        ("run", ["--worker-port-base", "9500"]),
+        ("dev", ["--worker-port-base", "9500", "--no-reload"]),
+    ],
+)
+def test_process_only_flags_warn_that_the_single_topology_ignores_them(
+    command: str, flags: list[str], make_fake_app, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    launched = _capture_launched_topology(monkeypatch)
+
+    result = runner.invoke(app, [command, "fakeapp:app", "--topology", "single", *flags])
+
+    assert result.exit_code == 0, result.output
+    assert launched == ["single"]
+    assert f"warning: {flags[0]} is ignored outside --topology processes" in result.stderr
+
+
+def test_run_single_topology_without_process_flags_does_not_warn(
+    make_fake_app, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    launched = _capture_launched_topology(monkeypatch)
+
+    result = runner.invoke(app, ["run", "fakeapp:app", "--topology", "single"])
+
+    assert result.exit_code == 0, result.output
+    assert launched == ["single"]
+    assert "ignored outside" not in result.stderr
 
 
 def test_run_process_topology_config_error_exits_one(make_fake_app, monkeypatch) -> None:
@@ -2358,6 +2496,89 @@ def test_outbox_status_uses_store_built_from_outbox_url(make_fake_app, monkeypat
     result = runner.invoke(app, ["outbox", "status"])
 
     assert (result.exit_code, result.output.splitlines()[:1]) == (0, ["incomplete:    0"])
+
+
+_OUTBOX_ENV = {"MODULITH_OUTBOX": "postgres"}
+_DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "database"}
+
+
+@pytest.mark.parametrize(
+    ("env", "named"),
+    [
+        (
+            {**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "postgres://alice:TOPSECRET@db:5432/app"},
+            "outbox_url",
+        ),
+        (
+            {**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "postgresql://alice:TOPSECRET@db:5432/app"},
+            "outbox_url",
+        ),
+        ({**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "localhost:5432/app"}, "outbox_url"),
+        (
+            {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgres://alice:TOPSECRET@db/app"},
+            "NoSuchModuleError",
+        ),
+        (
+            {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgresql://alice:TOPSECRET@db/app"},
+            "psycopg2",
+        ),
+    ],
+    ids=[
+        "outbox-heroku-scheme",
+        "outbox-sync-driver",
+        "outbox-unparsable",
+        "broker-heroku-scheme",
+        "broker-sync-driver",
+    ],
+)
+def test_an_unusable_database_url_is_a_one_line_error(
+    env: dict[str, str], named: str, make_fake_app, monkeypatch
+) -> None:
+    """An unknown dialect, a driver that is not installed or an unparsable
+    URL is a configuration error: exit 1 with a message, never the internal
+    error's traceback and exit 2, and never the password."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["verify"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "error:" in result.stderr
+    assert named in result.stderr
+    assert "TOPSECRET" not in result.output
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["outbox", "status"],
+        ["outbox", "failing"],
+        ["broker", "dead-letter"],
+        ["broker", "drop-group", "modulith-gone", "--yes"],
+    ],
+)
+def test_a_database_that_refuses_connections_is_a_one_line_error(
+    command: list[str], make_fake_app, monkeypatch
+) -> None:
+    from conftest import _free_port
+
+    url = f"postgresql+asyncpg://alice:TOPSECRET@127.0.0.1:{_free_port()}/app"
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    for key, value in {**_OUTBOX_ENV, **_DATABASE_BROKER_ENV}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
+    monkeypatch.setenv("MODULITH_BROKER_URL", url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, command)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "could not reach the database" in result.stderr
+    assert "TOPSECRET" not in result.output
 
 
 @pytest.fixture
@@ -2619,6 +2840,19 @@ def test_dev_resolves_topology_from_env_var(make_fake_app, tmp_path, monkeypatch
     assert "specs" in captured  # processes topology was used
 
 
+def _capture_launched_topology(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stub the uvicorn exec with one that records the topology the exec'd
+    app would resolve: the same configuration load, in the environment and
+    working directory the exec would hand it."""
+    from modulith.config import load_configuration
+
+    launched: list[str] = []
+    monkeypatch.setattr(
+        os, "execvp", lambda file, args: launched.append(load_configuration().topology)
+    )
+    return launched
+
+
 def test_dev_flag_overrides_configured_topology(make_fake_app, tmp_path, monkeypatch) -> None:
     """The --topology flag overrides [tool.modulith] topology setting."""
     make_fake_app({"orders": "", "inventory": ""})
@@ -2627,11 +2861,14 @@ def test_dev_flag_overrides_configured_topology(make_fake_app, tmp_path, monkeyp
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
-    monkeypatch.setattr(os, "execvp", lambda file, args: None)
+    launched = _capture_launched_topology(monkeypatch)
 
     result = runner.invoke(app, ["dev", "fakeapp:app", "--topology", "single"])
 
     assert result.exit_code == 0, result.output
+    # The exec'd app resolves its configuration from scratch: it must see the
+    # flag's topology, not the pyproject's.
+    assert launched == ["single"]
     # single-process dev shows the banner with reload status
     assert "modulith dev →" in result.output and "reload=" in result.output
 
@@ -2708,13 +2945,14 @@ def test_run_flag_overrides_configured_topology(make_fake_app, tmp_path, monkeyp
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
-    monkeypatch.setattr(os, "execvp", lambda file, args: None)
+    launched = _capture_launched_topology(monkeypatch)
 
     result = runner.invoke(app, ["run", "fakeapp:app", "--topology", "single"])
 
     assert result.exit_code == 0, result.output
     # single-process run shows the banner
     assert "modulith run →" in result.output
+    assert launched == ["single"]
 
 
 def test_app_bootstrap_still_raises_under_strict_boundaries_after_a_tool_command(
@@ -4490,6 +4728,54 @@ def test_broker_dead_letter_retry_all_resubmits_a_redis_dead_letter(
 
 
 # ---------------------------------------------------------------------------
+# modulith k8s-manifest / openapi — an existing --output needs --force
+# ---------------------------------------------------------------------------
+
+_HAND_EDITED = "# hand-edited\n"
+
+
+@pytest.fixture
+def generated_output(make_fake_app, monkeypatch, tmp_path) -> Path:
+    """An app both generators accept, and an --output file that already exists."""
+    make_fake_app(
+        {
+            "orders": "from fastapi import APIRouter\nrouter = APIRouter()\n\n"
+            "@router.get('/x')\nasync def x() -> dict[str, str]:\n    return {}\n"
+        }
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+        '[tool.modulith.broker_options]\nurl = "postgresql+asyncpg://u@db/app"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "generated.out"
+    output.write_text(_HAND_EDITED)
+    return output
+
+
+@pytest.mark.parametrize("command", ["k8s-manifest", "openapi"])
+def test_generated_output_does_not_replace_an_existing_file_without_force(
+    command: str, generated_output: Path
+) -> None:
+    result = runner.invoke(app, [command, "--output", str(generated_output)])
+
+    assert result.exit_code == 1, result.output
+    assert f"{generated_output} already exists" in result.stderr
+    assert "--force" in result.stderr
+    assert generated_output.read_text() == _HAND_EDITED
+
+
+@pytest.mark.parametrize("command", ["k8s-manifest", "openapi"])
+def test_generated_output_replaces_an_existing_file_with_force(
+    command: str, generated_output: Path
+) -> None:
+    result = runner.invoke(app, [command, "--output", str(generated_output), "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert generated_output.read_text() != _HAND_EDITED
+
+
+# ---------------------------------------------------------------------------
 # modulith migrate
 # ---------------------------------------------------------------------------
 
@@ -4680,6 +4966,7 @@ def test_migrate_without_a_url_names_both_accepted_forms(tmp_path, monkeypatch) 
         ("sqlite+aiosqlite:///rel.db", "sqlite:///rel.db"),
         ("sqlite+aiosqlite:////abs/x.db", "sqlite:////abs/x.db"),
         ("mysql+aiomysql://u:p@h/db?charset=utf8mb4", "mysql+pymysql://u:p@h/db?charset=utf8mb4"),
+        ("mysql+asyncmy://u:p@h/db", "mysql+pymysql://u:p@h/db"),
         ("postgresql+psycopg://u:p@h/db", "postgresql+psycopg://u:p@h/db"),
         ("sqlite:///plain.db", "sqlite:///plain.db"),
     ],
@@ -4808,6 +5095,32 @@ def test_migrate_failure_reports_an_error_without_leaking_the_password(
 
     assert result.exit_code == 1, result.output
     assert result.output.startswith("error: migration failed")
+    assert "s3cret" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("url", "named"),
+    [
+        ("postgresql+pg8000://alice:s3cret@127.0.0.1:1/db", "pg8000"),
+        ("postgresql://alice:s3cret@127.0.0.1:notaport/db", "notaport"),
+    ],
+    ids=["missing-driver", "bad-port"],
+)
+def test_migrate_reports_a_missing_driver_or_a_bad_port_in_one_line(
+    url: str, named: str, tmp_path, monkeypatch
+) -> None:
+    import importlib.util
+
+    if importlib.util.find_spec("pg8000") is not None:
+        pytest.skip("pg8000 is installed; the missing-driver case needs it absent")
+    _migrate_project(tmp_path, monkeypatch)
+
+    result = runner.invoke(app, ["migrate", "--url", url])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.output.startswith("error: migration failed")
+    assert named in result.output
     assert "s3cret" not in result.output
 
 

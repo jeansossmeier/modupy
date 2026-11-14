@@ -149,7 +149,9 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
   your business tables. `modulith migrate` creates it. It migrates `outbox_url`
   by default, swapping the async driver for the sync one Alembic runs on
   (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`, `+aiomysql`
-  `+pymysql`), and prints the target with the password masked. The same
+  and `+asyncmy` `+pymysql`), and prints the target with the password masked.
+  A driver that is not installed or an unparsable URL fails in one line with
+  exit 1. The same
   migration chain also creates the `broker_*` tables of the database broker,
   which stay unused unless you select that broker.
 
@@ -1116,6 +1118,8 @@ mkdir -p k8s   # k8s-manifest does not create the output directory
 modulith k8s-manifest --output k8s/modulith.yaml --image myapp:1.0.0 --namespace prod
 ```
 
+An existing `--output` file is not replaced: the command exits 1 without writing unless you pass `--force`, as `modulith audit` does. Regenerating into the same file therefore needs `--force`.
+
 Each pod runs one worker, so the Ingress and the Services do the routing that the proxy does under `modulith run`.
 
 ```mermaid
@@ -1201,7 +1205,7 @@ MODULITH_OUTBOX=postgres uvicorn myapp.main:app --workers 4 --port 8002 &
 MODULITH_OUTBOX=postgres uvicorn myapp.main:app --workers 4 --port 8003 &
 ```
 
-For **process-per-module**, increase worker counts via `--workers` JSON flag or `pyproject.toml` configuration. The two `--workers` differ: `uvicorn --workers 4` above is a process count, while `modulith run --workers` takes a JSON object of per-module counts:
+For **process-per-module**, increase worker counts via `--workers` JSON flag or `pyproject.toml` configuration. The two `--workers` differ: `uvicorn --workers 4` above is a process count, while `modulith run --workers` takes a JSON object of per-module counts. Under the single topology `modulith run` still rejects invalid `--workers` JSON, and warns that `--workers` and `--worker-port-base` are ignored:
 
 ```bash
 # Run more inventory workers (the JSON replaces the pyproject table, so every other module gets one worker):
@@ -1371,8 +1375,10 @@ are deduplicated, but incompatible paths, components, top-level metadata,
 schema-key collisions, and duplicate operation IDs fail generation rather than
 discarding a definition. Install `modupy[fastapi]`; without FastAPI the command
 exits with that actionable installation instruction. Options: `--output`
-(default `openapi.json`), `--title` (default: the app package name), and
-`--api-version` (default: `[project].version`, else `0.0.0`). Because generation
+(default `openapi.json`), `--title` (default: the app package name),
+`--api-version` (default: `[project].version`, else `0.0.0`), and `--force`
+(replace an existing `--output` file, which the command otherwise refuses to
+overwrite, exiting 1). Because generation
 imports application modules, run it only against trusted source. Alternatively,
 keep a checked-in schema generated from the single-process app.
 
