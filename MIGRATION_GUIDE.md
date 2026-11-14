@@ -44,8 +44,12 @@ virtualenvs, hidden, build and unreadable directories are ignored when it
 decides. It prints the directory it chose. Pass a directory
 (`modulith audit app`) to audit exactly that directory instead: its
 subdirectories become the module candidates, and a file path is rejected
-with exit code 1. The report names files relative to the audited directory,
-so it can be committed and diffed. The report holds:
+with exit code 1. As in `modulith verify`, files directly in the audited
+directory (`main.py`) belong to no module, so their imports are not listed,
+and a `tests/` directory inside a module is checked as part of it; a
+`tests/` directory directly in the audited directory is skipped. The report
+names files relative to the audited directory, so it can be committed and
+diffed. The report holds:
 - A proposed module structure based on your folder layout
 - A list of cross-module imports that would become violations
 - A list of database tables that multiple parts of the code touch (these

@@ -1,0 +1,567 @@
+"""Regression tests for the boundary verifier and ``modulith audit``: what
+each one reads from disk, and that the two agree on what a module is.
+
+Every behavioral test here failed against the pre-fix code for the reason its
+own docstring describes.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from textwrap import dedent
+
+import pytest
+from typer.testing import CliRunner, Result
+
+from modulith import ModuleInfo, Violation
+from modulith.audit import audit_codebase
+from modulith.builtin import verifier
+from modulith.cli import app
+from modulith.config import ConfigurationError
+
+
+def _module(name: str) -> ModuleInfo:
+    return ModuleInfo(name=name, package=f"fakeapp.{name}")
+
+
+def _write(root: Path, rel: str, source: str) -> None:
+    target = root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(dedent(source), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# The audit reads submodules from the audited tree, not from sys.path
+# ---------------------------------------------------------------------------
+
+
+def test_audit_sees_submodule_imports_of_a_package_that_is_not_importable(
+    tmp_path: Path,
+) -> None:
+    """``from pkg import inventory`` names the submodule only when it is one on
+    disk, and the audit looked that up on ``sys.path``: a src-layout package
+    the audit process cannot import made both imports below plain attribute
+    imports of the root package, and the report read 100/100."""
+    package = tmp_path / "src" / "a1shop"
+    _write(package, "__init__.py", "")
+    _write(package, "inventory/__init__.py", "")
+    _write(package, "inventory/stock.py", "def reserve(sku): ...\n")
+    _write(package, "billing/__init__.py", "")
+    _write(package, "billing/charge.py", "def charge(): ...\n")
+    _write(package, "orders/__init__.py", "")
+    _write(
+        package,
+        "orders/service.py",
+        """
+        from a1shop import inventory
+        from .. import billing
+        """,
+    )
+
+    result = audit_codebase(package)
+
+    assert {(src, tgt) for src, tgt, _c, _s in result.cross_module_imports} == {
+        ("orders", "inventory"),
+        ("orders", "billing"),
+    }
+    assert result.readiness_score == 0
+
+
+# ---------------------------------------------------------------------------
+# The audit's modules are the verifier's modules
+# ---------------------------------------------------------------------------
+
+
+def test_audit_does_not_make_root_files_a_module(tmp_path: Path) -> None:
+    """Files directly in the application package (``main.py``) belong to no
+    module, so the verifier never checks their imports. The audit made them a
+    module named after the package: the quickstart verified clean but audited
+    60/100, told to turn ``main.py``'s router imports into events."""
+    root = tmp_path / "myapp"
+    _write(root, "__init__.py", "")
+    _write(
+        root,
+        "main.py",
+        """
+        from sqlalchemy import Table
+        from myapp.orders import router as orders_router
+        from myapp.inventory import router as inventory_router
+
+        audit_log = Table("orders")
+        """,
+    )
+    _write(root, "orders/__init__.py", "router = None\n")
+    _write(root, "orders/models.py", 'from sqlalchemy import Table\nt = Table("orders")\n')
+    _write(root, "inventory/__init__.py", "router = None\n")
+
+    result = audit_codebase(root)
+
+    assert result.cross_module_imports == []
+    assert result.shared_tables == []
+    assert set(result.proposed_modules) == {"orders", "inventory"}
+    assert result.readiness_score == 100
+    assert result.score_applicable
+
+
+def test_audit_scans_test_directories_inside_a_module(tmp_path: Path) -> None:
+    """The verifier scans every file below a module's package, colocated tests
+    included, and reports their boundary violations. The audit skipped every
+    ``tests/`` directory, so it never listed those imports."""
+    root = tmp_path / "myapp"
+    _write(root, "__init__.py", "")
+    _write(root, "orders/__init__.py", "")
+    _write(root, "orders/tests/test_orders.py", "from myapp.inventory import _reserved\n")
+    _write(root, "inventory/__init__.py", "_reserved = 1\n")
+    _write(root, "tests/test_app.py", "from myapp.inventory import _reserved\n")
+
+    result = audit_codebase(root)
+
+    assert [(src, tgt, count) for src, tgt, count, _s in result.cross_module_imports] == [
+        ("orders", "inventory", 1)
+    ]
+    assert "tests" not in result.proposed_modules
+
+
+def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None:
+    """With root files in no module, a package of loose files has no module
+    candidate at all; the CLI says why the score is withheld."""
+    root = tmp_path / "solo"
+    _write(root, "__init__.py", "")
+    _write(root, "a.py", "from solo.b import thing\n")
+    _write(root, "b.py", "thing = 1\n")
+
+    result = CliRunner().invoke(app, ["audit", str(root), "--output", str(tmp_path / "M.md")])
+
+    assert result.exit_code == 0, result.output
+    assert "readiness score: n/a" in result.stdout
+    assert "no module candidate was found" in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# A file the scan cannot read is a parse-error, never a crash
+# ---------------------------------------------------------------------------
+
+_DEEP_EXPRESSION = "x = " + " + ".join(["'a'"] * 1200) + "\n"
+
+
+def _write_unscannable_files(orders: Path) -> None:
+    # An Emacs lock file: a symlink to nowhere.
+    (orders / ".#api.py").symlink_to(orders / "no-such-target")
+    # Generated code nested deeper than the AST walk's recursion limit.
+    (orders / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    # A directory named like a module; its own files are still scanned.
+    _write(orders, "legacy.py/inner.py", "from fakeapp.inventory._internal import Secret\n")
+
+
+def test_unreadable_files_are_parse_errors_not_crashes(make_fake_app, tmp_path: Path) -> None:
+    """The scan caught only SyntaxError, so a ``.py`` it could not read or
+    walk crashed ``modulith verify`` (exit 2), the strict_boundaries startup
+    check and ``modulith docs`` instead of surfacing as a parse-error."""
+    make_fake_app({"orders": "", "inventory": ""})
+    orders = tmp_path / "fakeapp" / "orders"
+    _write_unscannable_files(orders)
+    mods = [_module("orders"), _module("inventory")]
+
+    violations = verifier.modulith_verify_module(mods[0], mods)
+
+    assert sorted((v.rule, v.location) for v in violations) == [
+        ("no-internal-imports", "fakeapp/orders/legacy.py/inner.py:1"),
+        ("parse-error", "fakeapp/orders/.#api.py"),
+        ("parse-error", "fakeapp/orders/generated.py"),
+        ("use-contracts", "fakeapp/orders/legacy.py/inner.py:1"),
+    ]
+    messages = sorted(v.message for v in violations if v.rule == "parse-error")
+    assert messages == [
+        "fakeapp/orders/.#api.py could not be parsed: cannot read the file "
+        "(No such file or directory)",
+        "fakeapp/orders/generated.py could not be parsed: nested too deeply to scan",
+    ]
+    assert verifier.detect_cycles(mods) == []
+    assert verifier._collect_table_refs(mods[0]) == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod-0 file")
+def test_a_file_without_read_permission_is_a_parse_error(make_fake_app, tmp_path: Path) -> None:
+    make_fake_app({"orders": ""})
+    secret = tmp_path / "fakeapp" / "orders" / "secret.py"
+    secret.write_text("x = 1\n", encoding="utf-8")
+    secret.chmod(0)
+
+    violations = verifier.modulith_verify_module(_module("orders"), [_module("orders")])
+
+    assert [v.message for v in violations] == [
+        "fakeapp/orders/secret.py could not be parsed: cannot read the file (Permission denied)"
+    ]
+
+
+def test_strict_boundaries_reports_an_unreadable_file_as_a_violation(
+    make_fake_app, tmp_path: Path
+) -> None:
+    from modulith.runtime import _runtime
+
+    make_fake_app({"orders": ""})
+    (tmp_path / "fakeapp" / "orders" / ".#api.py").symlink_to(tmp_path / "no-such-target")
+
+    _runtime.configure(package="fakeapp", strict_boundaries=True)
+    with pytest.raises(ConfigurationError, match="parse-error"):
+        _runtime.ensure_bootstrapped()
+
+
+def test_docs_does_not_blame_the_output_directory_for_an_unreadable_source(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": "", "inventory": ""})
+    _write_unscannable_files(tmp_path / "fakeapp" / "orders")
+    out = tmp_path / "generated-docs"
+
+    result = CliRunner().invoke(app, ["docs", "--output-dir", str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert (out / "modules" / "orders.md").is_file()
+
+
+def test_audit_reports_a_file_it_cannot_walk_as_a_parse_failure(tmp_path: Path) -> None:
+    root = tmp_path / "myapp"
+    _write(root, "__init__.py", "")
+    _write(root, "orders/__init__.py", "")
+    _write(root, "orders/service.py", "from myapp.inventory import reserve\n")
+    (root / "orders" / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    _write(root, "orders/legacy.py/inner.py", "x = 1\n")
+    _write(root, "inventory/__init__.py", "def reserve(): ...\n")
+
+    result = audit_codebase(root)
+
+    assert result.parse_failures == [root / "orders" / "generated.py"]
+    assert [(src, tgt) for src, tgt, _c, _s in result.cross_module_imports] == [
+        ("orders", "inventory")
+    ]
+
+
+def test_source_too_complex_for_the_parser_is_a_parse_failure_everywhere(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ast.parse() itself raises RecursionError on a very long generated chain
+    and MemoryError on very deep nesting. Only SyntaxError and OSError were
+    caught around it, so verify, audit, docs and doctor crashed on such a file."""
+    from modulith import configure
+    from modulith.doctor import run_doctor
+    from modulith.runtime import _runtime
+
+    make_fake_app({"orders": "", "inventory": ""})
+    root = tmp_path / "fakeapp"
+    (root / "orders" / "chain.py").write_text(
+        "x = " + " + ".join(["1"] * 100_000) + "\n", encoding="utf-8"
+    )
+    (root / "orders" / "nested.py").write_text("x = " + "-" * 100_000 + "1\n", encoding="utf-8")
+    mods = [_module("orders"), _module("inventory")]
+
+    violations = verifier.modulith_verify_module(mods[0], mods)
+
+    assert sorted(v.message for v in violations) == [
+        "fakeapp/orders/chain.py could not be parsed: source too complex for the parser",
+        "fakeapp/orders/nested.py could not be parsed: source too complex for the parser",
+    ]
+    assert audit_codebase(root).parse_failures == [
+        root / "orders" / "chain.py",
+        root / "orders" / "nested.py",
+    ]
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    out = tmp_path / "generated-docs"
+    docs = CliRunner().invoke(app, ["docs", "--output-dir", str(out)])
+    assert docs.exit_code == 0, docs.output
+    _runtime._reset_for_testing()
+    configure(package="fakeapp")
+    boundary = next(c for c in run_doctor().checks if c.name == "boundary health")
+    assert boundary.status == "error"
+
+
+# ---------------------------------------------------------------------------
+# A contracts module discovery skips is still a sink in the dependency graph
+# ---------------------------------------------------------------------------
+
+
+def _verify(monkeypatch: pytest.MonkeyPatch) -> Result:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    return CliRunner().invoke(app, ["verify"])
+
+
+def test_single_file_contracts_is_a_sink(make_fake_app, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Discovery makes modules of packages only, so a ``contracts.py`` file,
+    a shape ``modulith extract`` supports, was never checked: importing a
+    module from it passed clean, while the same import in
+    ``contracts/events.py`` broke contracts-is-sink and made a cycle."""
+    make_fake_app(
+        {"orders": "from fakeapp.contracts import OrderPlaced\n\ndef is_fulfilled(): ...\n"},
+        extra_files={
+            "contracts.py": """
+                class OrderPlaced: ...
+
+                def fulfilled():
+                    from fakeapp.orders import is_fulfilled
+
+                    return is_fulfilled()
+            """
+        },
+    )
+
+    result = _verify(monkeypatch)
+
+    assert result.exit_code == 1, result.output
+    assert "contracts-is-sink: contracts imports from orders" in result.output
+    assert "(fakeapp/contracts.py:5)" in result.output
+    assert "cyclic dependency among modules: contracts, orders" in result.output
+
+
+def test_namespace_contracts_directory_is_a_sink(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A contracts directory without ``__init__.py`` is skipped by discovery
+    the same way."""
+    make_fake_app(
+        {"orders": "def is_fulfilled(): ...\n"},
+        extra_files={"contracts/events.py": "from fakeapp.orders import is_fulfilled\n"},
+    )
+
+    result = _verify(monkeypatch)
+
+    assert result.exit_code == 1, result.output
+    assert "(fakeapp/contracts/events.py:1)" in result.output
+
+
+def test_single_file_contracts_importing_nothing_verifies_clean(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_fake_app(
+        {"orders": "from fakeapp.contracts import OrderPlaced\n"},
+        extra_files={"contracts.py": "class OrderPlaced: ...\n"},
+    )
+
+    result = _verify(monkeypatch)
+
+    assert result.exit_code == 0, result.output
+
+
+# ---------------------------------------------------------------------------
+# Reaching a sibling through an attribute chain is the import it amounts to
+# ---------------------------------------------------------------------------
+
+_INVENTORY_FILES = {
+    "inventory/_internal/__init__.py": "def secret(): ...\n",
+    "inventory/models.py": "class Item: ...\n_hidden = 1\n",
+}
+
+
+def _orders_violations(make_fake_app, orders: str, *, deny_all: bool = False) -> list[Violation]:
+    """The violations in ``orders``; *deny_all* declares
+    ``declared_dependencies=()`` for it."""
+    from modulith import manifest as manifest_module
+    from modulith.manifest import Manifest
+
+    manifest_module._reset_for_testing()
+    make_fake_app(
+        {"orders": orders, "inventory": "def reserve(): ...\n"}, extra_files=_INVENTORY_FILES
+    )
+    if deny_all:
+        manifest_module._manifests["fakeapp.orders"] = Manifest(
+            package="fakeapp.orders", declared_dependencies=()
+        )
+    try:
+        mods = [_module("orders"), _module("inventory")]
+        violations = verifier.modulith_verify_module(mods[0], mods)
+    finally:
+        manifest_module._reset_for_testing()
+    return violations
+
+
+def _verify_orders(make_fake_app, orders: str, *, deny_all: bool = False) -> list[tuple[str, str]]:
+    """``(rule, line)`` of each violation in ``orders``."""
+    violations = _orders_violations(make_fake_app, orders, deny_all=deny_all)
+    return sorted((v.rule, (v.location or "").rsplit(":", 1)[-1]) for v in violations)
+
+
+def test_attribute_walk_from_the_root_package_breaks_the_rules(make_fake_app) -> None:
+    """``import fakeapp`` names no module, and the chain below it was never
+    read: reaching ``fakeapp.inventory._internal`` that way passed every rule
+    the ``import fakeapp.inventory._internal`` spelling breaks."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+
+        def place():
+            return fakeapp.inventory._internal.secret()
+        """,
+        deny_all=True,
+    )
+
+    assert found == [("no-internal-imports", "5"), ("undeclared-dependency", "5")]
+
+
+def test_attribute_walk_from_the_root_package_is_a_dependency_edge(make_fake_app) -> None:
+    make_fake_app(
+        {
+            "orders": "import fakeapp\n\ndef place():\n    return fakeapp.inventory.reserve()\n",
+            "inventory": "from fakeapp.orders import place\n\ndef reserve(): ...\n",
+        }
+    )
+
+    violations = verifier.detect_cycles([_module("orders"), _module("inventory")])
+
+    assert [v.rule for v in violations] == ["no-cyclic-dependency"]
+
+
+def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from fakeapp.inventory import models
+        from fakeapp import inventory
+
+        a = models._hidden
+        b = inventory._internal.secret
+        c = models.__name__
+        """,
+    )
+
+    assert found == [("no-internal-imports", "5"), ("no-internal-imports", "6")]
+
+
+def test_attribute_uses_do_not_repeat_the_import_violation(make_fake_app) -> None:
+    """Each use of a name the import already reported adds nothing: one
+    undeclared dependency, not one per call."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp.inventory
+        from fakeapp.inventory import models
+
+        fakeapp.inventory.reserve()
+        fakeapp.inventory.reserve()
+        item = models.Item()
+        """,
+        deny_all=True,
+    )
+
+    assert found == [("undeclared-dependency", "2"), ("undeclared-dependency", "3")]
+
+
+def test_audit_counts_an_attribute_walk_once(tmp_path: Path) -> None:
+    """A chain from the root package reaches a module the import never named,
+    so it is a pattern; uses of a module the file imports are not new ones."""
+    root = tmp_path / "myapp"
+    _write(root, "__init__.py", "")
+    _write(root, "inventory/__init__.py", "")
+    _write(root, "inventory/models.py", "class Item: ...\n")
+    _write(root, "billing/__init__.py", "def charge(): ...\n")
+    _write(root, "orders/__init__.py", "")
+    _write(
+        root,
+        "orders/service.py",
+        """
+        import myapp
+        import myapp.inventory.models as m
+
+        def place(item: m.Item) -> m.Item:
+            myapp.billing.charge()
+            return m.Item()
+        """,
+    )
+
+    result = audit_codebase(root)
+
+    assert [(src, tgt, count) for src, tgt, count, _s in result.cross_module_imports] == [
+        ("orders", "billing", 1),
+        ("orders", "inventory", 1),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# use-contracts reads the type positions an attribute chain or Annotated uses
+# ---------------------------------------------------------------------------
+
+
+def test_annotation_through_a_module_alias_is_a_type_import(make_fake_app) -> None:
+    """``m.Item`` in an annotation is the annotation-only type import rule 4
+    exists for, but only ``from ... import Item`` was ever checked."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp.inventory.models as m
+        from fakeapp.inventory import models
+
+        def one(item: m.Item) -> None: ...
+
+        def two(item: models.Item) -> None: ...
+        """,
+    )
+
+    assert found == [("use-contracts", "5"), ("use-contracts", "7")]
+
+
+def test_annotated_metadata_is_a_runtime_use(make_fake_app) -> None:
+    """``Annotated[T, Depends(T)]`` calls ``Depends(T)``: ``T`` is a runtime
+    value there, as in ``svc = Depends(T)``. Only a name that appears solely as
+    the annotated type stays a type import."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+        from fakeapp.inventory.models import Item, Stock
+
+        def Depends(dependency): ...
+
+        def handler(svc: Annotated[Item, Depends(Item)]) -> None: ...
+
+        def other(stock: Annotated[Stock, "a note"]) -> None: ...
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("use-contracts", "fakeapp/orders/__init__.py:3")
+    ]
+    assert "imports type(s) Stock from inventory" in violations[0].message
+
+
+# ---------------------------------------------------------------------------
+# Submodule names match case exactly, as the import system does
+# ---------------------------------------------------------------------------
+
+
+def test_class_name_beside_a_lowercase_module_is_not_a_submodule(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On a case-insensitive filesystem ``Item.py`` finds ``item.py``, so
+    ``from fakeapp.inventory import Item`` was taken for the submodule and the
+    annotation-only type import went unflagged. Python's import system matches
+    the name exactly; this test makes the filesystem fold case."""
+    real_is_file, real_is_dir = Path.is_file, Path.is_dir
+
+    def folding(real):
+        def check(self: Path) -> bool:
+            if real(self):
+                return True
+            try:
+                names = os.listdir(self.parent)
+            except OSError:
+                return False
+            return any(n.lower() == self.name.lower() and real(self.parent / n) for n in names)
+
+        return check
+
+    make_fake_app(
+        {
+            "orders": "from fakeapp.inventory import Item\n\ndef f(x: Item) -> None: ...\n",
+            "inventory": "class Item: ...\n",
+        },
+        extra_files={"inventory/item.py": "x = 1\n"},
+    )
+    monkeypatch.setattr(Path, "is_file", folding(real_is_file))
+    monkeypatch.setattr(Path, "is_dir", folding(real_is_dir))
+    assert (tmp_path / "fakeapp" / "inventory" / "Item.py").is_file()
+
+    mods = [_module("orders"), _module("inventory")]
+    violations = verifier.modulith_verify_module(mods[0], mods)
+
+    assert [v.rule for v in violations] == ["use-contracts"]

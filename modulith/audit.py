@@ -32,6 +32,7 @@ from pathlib import Path
 
 from .builtin.verifier import (
     CONTRACTS_MODULE,
+    ImportRecord,
     _file_package,
     _ImportCollector,
     _parse_source,
@@ -41,14 +42,6 @@ from .builtin.verifier import (
 logger = logging.getLogger("modulith.audit")
 
 # Directories that never contain application source worth auditing.
-#
-# ``tests``/``test`` are here for a different reason than the vendored and
-# build directories: their contents are real source, they are just not module
-# candidates. Left in, a ``tests/`` directory becomes a proposed module and
-# every ``from myapp.orders import ...`` inside it is reported as a
-# cross-module import that would become a boundary violation — pure noise that
-# also drags the readiness score down, because reaching across module
-# boundaries is precisely what test code is allowed to do.
 _SKIP_DIRS = frozenset(
     {
         "__pycache__",
@@ -60,14 +53,21 @@ _SKIP_DIRS = frozenset(
         "dist",
         "node_modules",
         ".mypy_cache",
-        "tests",
-        "test",
     }
 )
+
+# Test directories directly under the audited root are skipped: their contents
+# are real source, they are just not module candidates. Left in, a ``tests/``
+# directory becomes a proposed module and every ``from myapp.orders import ...``
+# inside it is reported as a cross-module import that would become a boundary
+# violation. A test directory inside a module is part of that module and is
+# scanned, as the verifier scans it.
+_TEST_DIRS = frozenset({"tests", "test"})
 
 # Top-level directories that hold Python but are never the application package.
 # Only consulted when deciding whether a project root wraps a single package.
 _NON_APPLICATION_DIRS = _SKIP_DIRS | {
+    *_TEST_DIRS,
     "docs",
     "doc",
     "scripts",
@@ -149,9 +149,9 @@ class AuditResult:
     def _module_candidates(self) -> list[str]:
         """Proposed modules that can hold a boundary.
 
-        Leaves out a root package holding only its ``__init__.py`` and a
-        directory of loose scripts (no ``__init__.py``, no subdirectories
-        with Python), such as ``tools/`` beside the application package.
+        Leaves out a directory of loose scripts (no ``__init__.py``, no
+        subdirectories with Python), such as ``tools/`` beside the
+        application package.
         """
         root = self.audited_root
         if root is None:
@@ -159,11 +159,7 @@ class AuditResult:
         return sorted(
             module
             for module, files in self.proposed_modules.items()
-            if not (
-                module == root.name
-                and all(f.parent == root and f.name == "__init__.py" for f in files)
-            )
-            and not all(f.parent == root / module and f.name != "__init__.py" for f in files)
+            if not all(f.parent == root / module and f.name != "__init__.py" for f in files)
         )
 
 
@@ -250,7 +246,7 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     """
     root = root.resolve()
     files = _iter_py_files(root)
-    parsed, failures = _split_by_parseability(files)
+    parsed, failures = _split_by_parseability(root, files)
     proposed = _propose_module_structure(root, parsed)
     cross = _find_cross_module_imports(root, parsed, proposed, contracts_module)
     shared = _find_shared_tables(root, parsed, contracts_module)
@@ -270,17 +266,26 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     )
 
 
-def _split_by_parseability(files: list[Path]) -> tuple[list[Path], list[Path]]:
+def _split_by_parseability(root: Path, files: list[Path]) -> tuple[list[Path], list[Path]]:
     """Partition files into (successfully parseable, failed).
 
     Computed once up front so ``files_scanned``/``parse_failures`` reflect
     reality — every downstream stage already skips unparseable files on its
-    own independent parse attempt, but silently, with no accounting.
+    own independent parse attempt, but silently, with no accounting. A file
+    that parses but nests an expression past the recursion limit cannot be
+    walked by those stages, so it fails here too.
     """
     parsed: list[Path] = []
     failures: list[Path] = []
     for path in files:
-        if _parse(path) is None:
+        tree = _parse(path)
+        try:
+            if tree is not None:
+                _imports(root, path, tree)
+                _table_refs_from_tree(tree)
+        except RecursionError:
+            tree = None
+        if tree is None:
             failures.append(path)
         else:
             parsed.append(path)
@@ -293,25 +298,50 @@ def _split_by_parseability(files: list[Path]) -> tuple[list[Path], list[Path]]:
 
 
 def _iter_py_files(root: Path) -> list[Path]:
-    """All ``.py`` files under ``root``, skipping vendored/build dirs."""
+    """All ``.py`` files under ``root``, skipping vendored/build dirs and
+    test directories directly under ``root``."""
     files: list[Path] = []
     for path in sorted(root.rglob("*.py")):
-        if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
+        parts = path.relative_to(root).parts
+        if parts[0] in _TEST_DIRS or any(part in _SKIP_DIRS for part in parts) or path.is_dir():
             continue
         files.append(path)
     return files
 
 
-def _module_of(root: Path, path: Path) -> str:
-    """The proposed module a file belongs to.
+def _module_of(root: Path, path: Path) -> str | None:
+    """The proposed module a file belongs to, if any.
 
-    A top-level directory under ``root`` is a module candidate; files
-    directly under ``root`` are attributed to the root package itself.
+    A top-level directory under ``root`` is a module candidate. Files directly
+    under ``root`` (``main.py``) belong to no module, as files directly in the
+    application package belong to none for the verifier.
     """
     rel = path.relative_to(root)
-    if len(rel.parts) > 1:
-        return rel.parts[0]
-    return root.name
+    return rel.parts[0] if len(rel.parts) > 1 else None
+
+
+def _imports(root: Path, path: Path, tree: ast.Module) -> list[ImportRecord]:
+    """The imports in *tree*, with submodules looked up below *root*.
+
+    The audited code is not importable in this process (nor should it be),
+    so ``sys.path`` cannot tell ``from pkg import orders`` the submodule from
+    an attribute of ``pkg``; the audited tree itself can.
+    """
+    root_is_package = (root / "__init__.py").exists()
+
+    def package_dir(package: str) -> Path | None:
+        head, *rest = package.split(".")
+        if head == root.name:
+            directory = root.joinpath(*rest)
+        elif root_is_package:
+            return None
+        else:
+            directory = root.joinpath(head, *rest)
+        return directory if directory.is_dir() else None
+
+    collector = _ImportCollector(path, _file_package(root, root.name, path), package_dir)
+    collector.visit(tree)
+    return collector.records
 
 
 def _parse(path: Path) -> ast.Module | None:
@@ -332,7 +362,9 @@ def _propose_module_structure(root: Path, files: list[Path]) -> dict[str, list[P
     """Group files by their top-level directory under ``root``."""
     modules: dict[str, list[Path]] = defaultdict(list)
     for path in files:
-        modules[_module_of(root, path)].append(path)
+        module = _module_of(root, path)
+        if module is not None:
+            modules[module].append(path)
     return dict(modules)
 
 
@@ -375,11 +407,9 @@ def _find_unresolved_packages(root: Path, files: list[Path], module_names: set[s
         tree = _parse(path)
         if tree is None:
             continue
-        collector = _ImportCollector(path, _file_package(root, root.name, path))
-        collector.visit(tree)
         found.update(
             head
-            for record in collector.records
+            for record in _imports(root, path, tree)
             if (head := record.target_module.split(".")[0]) in nested
         )
     return sorted(found)
@@ -402,15 +432,18 @@ def _find_cross_module_imports(
     root_is_package = (root / "__init__.py").exists()
 
     for path in files:
-        tree = _parse(path)
-        if tree is None:
-            continue
         source_module = _module_of(root, path)
-        collector = _ImportCollector(path, _file_package(root, root.name, path))
-        collector.visit(tree)
-        for record in collector.records:
+        tree = _parse(path)
+        if source_module is None or tree is None:
+            continue
+        for record in _imports(root, path, tree):
             target = _target_module(record.target_module, root.name, module_names, root_is_package)
             if target is None or target == source_module:
+                continue
+            # An attribute use of a module this file's import already counted.
+            if record.via is not None and target == _target_module(
+                record.via, root.name, module_names, root_is_package
+            ):
                 continue
             # The conventional contracts module is the sanctioned shared
             # dependency that survives a process split — importing it is the
@@ -446,11 +479,11 @@ def _find_shared_tables(
     """
     table_modules: dict[str, set[str]] = defaultdict(set)
     for path in files:
+        module = _module_of(root, path)
+        if module is None or module == contracts_module:
+            continue
         tree = _parse(path)
         if tree is None:
-            continue
-        module = _module_of(root, path)
-        if module == contracts_module:
             continue
         for table in _string_table_refs(tree):
             table_modules[table].add(module)
@@ -640,9 +673,15 @@ def render_report(result: AuditResult) -> str:
 
 
 def single_module_warning(result: AuditResult) -> str | None:
-    """Why the score is withheld: one module candidate, or imports that name
-    packages below the audited root instead of its module candidates."""
+    """Why the score is withheld: no module candidate or only one, or imports
+    that name packages below the audited root instead of its module candidates."""
     candidates = result._module_candidates
+    if not candidates and result.files_scanned:
+        return (
+            "no module candidate was found: files directly in the audited directory "
+            "belong to no module. Run `modulith audit <dir>` on the directory whose "
+            "subdirectories are your intended modules."
+        )
     if len(candidates) > 1 and not result.score_applicable:
         names = ", ".join(f"`{name}`" for name in result.unresolved_packages)
         return (

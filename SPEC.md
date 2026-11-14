@@ -456,7 +456,7 @@ myapp/
     └── __init__.py            # imports from myapp.contracts
 ```
 
-The verifier treats `myapp.contracts` (or whatever name `[tool.modulith].contracts_module` points at) as a sink: everyone may import from it; it may not import from any module. Schema changes there are intentional and visible.
+The verifier treats `myapp.contracts` (or whatever name `[tool.modulith].contracts_module` points at) as a sink: everyone may import from it; it may not import from any module. That holds, cycle detection included, when contracts is a single `contracts.py` or a directory without `__init__.py`, shapes discovery does not list as modules. Schema changes there are intentional and visible.
 
 For the distributed case, `contracts` becomes versioned. Today the broker carries an `event_type` header (the fully-qualified class name) that consumers use to resolve and deserialize each message; arbitrary additional headers pass through the generic `headers` dict. A dedicated `schema_version` header is **planned, not yet provided** — until it lands, consumers that need version checks build them on the headers passthrough (and the doctor's schema-drift check flags event-definition changes as the cue to version consciously, see [§8.5](#85-the-doctor-command)).
 
@@ -716,13 +716,13 @@ The built-in verifier in `modulith/builtin/verifier.py` ships these rules:
 
 ### 8.2 The AST-Based Verifier
 
-Implementation: walk every `.py` file under the application package with `ast.parse()`. Collect all `Import` and `ImportFrom` nodes. For each, check:
+Implementation: walk every `.py` file under the application package with `ast.parse()`. Collect all `Import` and `ImportFrom` nodes, and each attribute chain on a name an import binds to a module, as the import it amounts to (`import myapp` then `myapp.inventory._internal.x()` reaches what `from myapp.inventory import _internal` does). For each, check:
 
 - Is the source inside an application module?
 - Is the target inside a different module's `_internal` package?
 - Is the target a different module's package (not contracts)?
 
-Emit `Violation` for each rule failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute.
+Emit `Violation` for each rule failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute. A `.py` file the scan cannot read, parse or walk (a broken symlink, a file without read permission, an expression nested past the recursion limit, generated source too complex for the parser) is a `parse-error` violation, since its imports go unchecked.
 
 The data-ownership rule does not analyse queries. It collects the table names written as string literals in `Table(...)` calls, `__tablename__` assignments and `ForeignKey(...)` or `ForeignKeyConstraint(...)` arguments, and compares them with the manifests' `owns_tables`. It is best-effort and reports warnings, not errors: a table named in raw SQL or computed at runtime is not seen, and nothing checks the SQL a module runs. `modulith verify --fail-on-warnings` makes the warnings fail the build.
 
@@ -751,7 +751,7 @@ Same pattern as `mypy --strict` rolling out gradually. The baseline diff in git 
 
 `modulith audit` analyzes an existing codebase non-destructively:
 
-- Proposed module structure based on folder layout: each top-level subdirectory of the audited root is a module candidate. At a project root whose only application directory is one package, or `src/` holding one package, the audited root is that package; tests, docs, scripts, examples, migrations, virtualenvs, hidden and build directories are ignored when deciding. The command prints the root it chose.
+- Proposed module structure based on folder layout: each top-level subdirectory of the audited root is a module candidate. As for the verifier, files directly in the audited root belong to no module and their imports are not counted, and a `tests`/`test` directory inside a candidate is part of it; one directly in the audited root is skipped. At a project root whose only application directory is one package, or `src/` holding one package, the audited root is that package; tests, docs, scripts, examples, migrations, virtualenvs, hidden and build directories are ignored when deciding. The command prints the root it chose.
 - List of cross-module imports that would become violations
 - List of shared database tables that need ownership decisions
 - modupy-readiness score (0-100): percentage of cross-module interactions that go through events vs direct calls. With fewer than two module candidates the score is reported as not applicable, with a warning. It is also not applicable, with a warning naming the packages, when no import crosses candidates but some imports name packages below the audited folder that are not module candidates.

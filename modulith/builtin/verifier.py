@@ -8,7 +8,10 @@ are collected alongside static imports. ``from <pkg> import <name>`` (and
 the relative ``from .. import <name>``) counts as an import of ``<pkg>.<name>``
 when that is a module or package on disk, so ``from myapp import orders``
 breaks the same rules ``import myapp.orders`` does; a plain attribute
-stays an import of ``<pkg>``. A dynamically computed target
+stays an import of ``<pkg>``. An attribute chain on a name an import binds
+to a module counts as the import it amounts to: after ``import myapp``,
+``myapp.inventory._internal.x()`` breaks the rules
+``from myapp.inventory import _internal`` does. A dynamically computed target
 (a variable, a call result) cannot be resolved statically and is an
 undetected residual limitation, not a guarantee.
 
@@ -53,10 +56,12 @@ import importlib.util
 import itertools
 import json
 import logging
+import os
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 import pluggy
 
@@ -64,6 +69,8 @@ from modulith import ModuleInfo, Violation, hookimpl
 from modulith.types import ViolationSeverity
 
 logger = logging.getLogger("modulith.verifier")
+
+_T = TypeVar("_T")
 
 # The default name of the shared-contracts module. A convention, not a
 # hardcode — the actual name is read from config (see _configured_contracts_module).
@@ -254,6 +261,13 @@ class ImportRecord:
     # the sanctioned idiom for breaking a runtime cycle.
     type_only: bool = False
 
+    # Set for an attribute chain on an imported module name (``models._x``
+    # after ``from pkg.inventory import models``): the import in the same file
+    # the chain goes through. Owner-based rules skip the record when that
+    # import already names the same module, so a use never repeats its
+    # import's violation.
+    via: str | None = None
+
 
 _unresolved_reported: set[str] = set()
 
@@ -328,19 +342,46 @@ def _package_portions(package: str) -> list[Path]:
     return namespace_dirs
 
 
-def _is_submodule(package: str, name: str) -> bool:
+def _module_file(package: str) -> Path | None:
+    """The ``.py`` file of a single-file module such as ``myapp/contracts.py``.
+
+    None for a package: Python imports ``name/__init__.py`` over ``name.py``.
+    """
+    parent, _, name = package.rpartition(".")
+    directory = _find_package_dir(parent) if parent else None
+    if directory is None or (directory / name / "__init__.py").is_file():
+        return None
+    path = directory / f"{name}.py"
+    return path if path.is_file() else None
+
+
+def _is_submodule(
+    package: str, name: str, package_dir: Callable[[str], Path | None] = _find_package_dir
+) -> bool:
     """True when ``from <package> import <name>`` binds a submodule on disk.
 
     A plain attribute stays an import of *package*. A ``_``-prefixed name is
     never split off: application modules are never private, and rule 1 already
-    reads such names from the import statement itself.
+    reads such names from the import statement itself. *package_dir* finds
+    a package's directory; the default searches ``sys.path``.
     """
     if name == "*" or name.startswith("_"):
         return False
-    directory = _find_package_dir(package)
+    directory = package_dir(package)
     if directory is None:
         return False
-    return (directory / name).is_dir() or (directory / f"{name}.py").is_file()
+    subpackage, module = directory / name, directory / f"{name}.py"
+    if not (subpackage.is_dir() or module.is_file()):
+        return False
+    # The import system matches the exact case even where the filesystem folds
+    # it: beside ``item.py``, ``from pkg import Item`` is an attribute.
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return True
+    return (name in entries and subpackage.is_dir()) or (
+        module.name in entries and module.is_file()
+    )
 
 
 def _is_type_checking(test: ast.expr, aliases: Collection[str] = ("TYPE_CHECKING",)) -> bool:
@@ -404,17 +445,46 @@ class _ImportCollector(ast.NodeVisitor):
     relative name without a literal package) produces no ImportRecord;
     ``unresolved`` lists each such call outside type-only code as
     ``(line, source)`` so a caller can report what the scan did not follow.
+
+    *package_dir* finds a package's directory to tell submodules from
+    attributes (see ``_is_submodule``); a caller scanning a tree that is not
+    on ``sys.path`` passes a lookup into that tree.
+
+    An attribute chain on a name an import binds to a module is recorded as
+    the import it amounts to: after ``import myapp``, the chain
+    ``myapp.inventory._internal.x`` reaches what ``from myapp.inventory import
+    _internal`` does. The chain is followed through submodules on disk; its
+    first other name is the imported name. A chain that reaches nothing new —
+    a public lowercase name of a module the file already imports — adds no
+    record. Names are file-scoped: a local variable that shadows an imported
+    module name is not told apart.
     """
 
-    def __init__(self, source_file: Path, file_package: str) -> None:
+    def __init__(
+        self,
+        source_file: Path,
+        file_package: str,
+        package_dir: Callable[[str], Path | None] = _find_package_dir,
+    ) -> None:
         self.records: list[ImportRecord] = []
         self.unresolved: list[tuple[int, str]] = []
         self.source_file = source_file
         self.file_package = file_package
+        self.package_dir = package_dir
         self._tc_aliases: set[str] = {"TYPE_CHECKING"}
         self._type_only_depth = 0
         self._importlib_aliases: set[str] = set()
         self._import_module_aliases: set[str] = set()
+        self._module_names: dict[str, str] = {}  # local name -> the module it is bound to
+        self._attribute_chains: list[tuple[int, list[str], bool]] = []
+        self._submodules: dict[tuple[str, str], bool] = {}
+
+    def _is_submodule(self, package: str, name: str) -> bool:
+        # Memoized: a file repeats the same chains (``ast.Name``) many times.
+        key = (package, name)
+        if key not in self._submodules:
+            self._submodules[key] = _is_submodule(package, name, self.package_dir)
+        return self._submodules[key]
 
     def visit_If(self, node: ast.If) -> None:
         if _is_type_checking(node.test, self._tc_aliases) or (
@@ -429,10 +499,57 @@ class _ImportCollector(ast.NodeVisitor):
             return
         self.generic_visit(node)
 
+    def visit_Module(self, node: ast.Module) -> None:
+        self.generic_visit(node)
+        # Resolved last, so an import below the function that uses its name counts.
+        imported = {record.target_module for record in self.records}
+        for line, parts, type_only in self._attribute_chains:
+            record = self._attribute_record(line, parts, type_only, imported)
+            if record is not None:
+                self.records.append(record)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        parts = _dotted_ast_name(node)
+        if parts is None:
+            self.generic_visit(node)
+        else:
+            self._attribute_chains.append((node.lineno, parts, self._type_only_depth > 0))
+
+    def _attribute_record(
+        self, line: int, parts: list[str], type_only: bool, imported: set[str]
+    ) -> ImportRecord | None:
+        """The import an attribute chain on a module name amounts to, or None."""
+        bound = self._module_names.get(parts[0])
+        if bound is None:
+            return None
+        target, rest = bound, parts[1:]
+        while rest and self._is_submodule(target, rest[0]):
+            target, rest = f"{target}.{rest[0]}", rest[1:]
+        via = max(
+            (p for p in (*imported, bound) if target == p or target.startswith(f"{p}.")), key=len
+        )
+        name = rest[0] if rest else None
+        dunder = name is not None and name.startswith("__") and name.endswith("__")
+        if dunder or (
+            target == via and (name is None or not (name[:1] == "_" or name[:1].isupper()))
+        ):
+            return None
+        return ImportRecord(
+            self.source_file,
+            line,
+            target,
+            [name] if name else [],
+            local_names=[".".join(parts[: len(parts) - len(rest) + 1])] if name else [],
+            type_only=type_only,
+            via=via,
+        )
+
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
+            head = alias.name.split(".", 1)[0]
+            self._module_names[alias.asname or head] = alias.name if alias.asname else head
             if alias.name == "importlib" or alias.name.startswith("importlib."):
-                self._importlib_aliases.add(alias.asname or alias.name.split(".", 1)[0])
+                self._importlib_aliases.add(alias.asname or head)
             self.records.append(
                 ImportRecord(
                     self.source_file,
@@ -454,7 +571,8 @@ class _ImportCollector(ast.NodeVisitor):
         type_only = self._type_only_depth > 0
         remaining = []
         for alias in node.names:
-            if _is_submodule(target, alias.name):
+            if self._is_submodule(target, alias.name):
+                self._module_names[alias.asname or alias.name] = f"{target}.{alias.name}"
                 self.records.append(
                     ImportRecord(
                         self.source_file,
@@ -547,9 +665,61 @@ def _parse_source(path: Path) -> ast.Module:
     The bytes go to ``ast.parse`` undecoded, so a UTF-8 BOM and a PEP 263
     coding line are honored; decoding as UTF-8 first rejects both. Any source
     the interpreter cannot read, undecodable bytes included, raises
-    ``SyntaxError``.
+    ``SyntaxError``, as does source chained or nested too deeply for the
+    parser, which raises RecursionError or MemoryError on its own.
     """
-    return ast.parse(path.read_bytes(), filename=str(path))
+    source = path.read_bytes()
+    try:
+        return ast.parse(source, filename=str(path))
+    except (RecursionError, MemoryError):
+        raise SyntaxError("source too complex for the parser") from None
+
+
+def _scan_failure(exc: Exception) -> str:
+    """Why a file could not be scanned, without the absolute path an OSError names."""
+    if isinstance(exc, OSError):
+        return f"cannot read the file ({exc.strerror or type(exc).__name__})"
+    if isinstance(exc, RecursionError):
+        return "nested too deeply to scan"
+    return str(exc)
+
+
+def _scan_files(
+    module: ModuleInfo,
+    scan: Callable[[Path, str, ast.Module], _T],
+    parse_errors: list[tuple[Path, str]] | None = None,
+) -> list[tuple[Path, _T]]:
+    """Parse every ``.py`` file under the module's package and *scan* it.
+
+    *scan* gets the file, the package containing it (the base for its
+    relative imports) and its AST. A file that cannot be read, parsed or
+    walked (an expression nested past the recursion limit) is skipped — but
+    that silently blinds every rule to whatever it would have imported, so
+    verification could pass while missing real violations. When
+    *parse_errors* is given, each failure is logged and appended as
+    ``(path, message)`` so the caller can surface it as its own violation
+    (``_check_parse_errors``). A single-file module is that one file.
+    """
+    single = _module_file(module.package)
+    if single is not None:
+        root, package, paths = single.parent, module.package.rpartition(".")[0], [single]
+    elif (directory := _package_dir(module.package)) is not None:
+        root, package, paths = directory, module.package, sorted(directory.rglob("*.py"))
+    else:
+        return []
+    results: list[tuple[Path, _T]] = []
+    for path in paths:
+        if path.is_dir():
+            continue  # a directory named like a module; rglob lists its files too
+        try:
+            tree = _parse_source(path)
+            results.append((path, scan(path, _file_package(root, package, path), tree)))
+        except (OSError, SyntaxError, RecursionError) as exc:
+            if parse_errors is not None:
+                message = _scan_failure(exc)
+                logger.warning("skipping unparseable file %s: %s", path, message)
+                parse_errors.append((path, message))
+    return results
 
 
 def _collect_imports(
@@ -557,29 +727,16 @@ def _collect_imports(
 ) -> list[ImportRecord]:
     """Parse every ``.py`` file under the module's package; return imports.
 
-    A file that fails to parse contributes no imports and is skipped — but
-    that silently blinds every rule to whatever it would have imported,
-    so verification could pass while missing real violations. When
-    *parse_errors* is given, each failure is appended as ``(path, message)``
-    so the caller can surface it as its own violation (``_check_parse_errors``).
+    A file the scan cannot read contributes no imports; see ``_scan_files``
+    for *parse_errors*.
     """
-    root = _package_dir(module.package)
-    if root is None:
-        return []
 
-    records: list[ImportRecord] = []
-    for path in sorted(root.rglob("*.py")):
-        try:
-            tree = _parse_source(path)
-        except SyntaxError as exc:
-            logger.warning("skipping unparseable file %s: %s", path, exc)
-            if parse_errors is not None:
-                parse_errors.append((path, str(exc)))
-            continue
-        collector = _ImportCollector(path, _file_package(root, module.package, path))
+    def scan(path: Path, package: str, tree: ast.Module) -> list[ImportRecord]:
+        collector = _ImportCollector(path, package)
         collector.visit(tree)
-        records.extend(collector.records)
-    return records
+        return collector.records
+
+    return [record for _, records in _scan_files(module, scan, parse_errors) for record in records]
 
 
 def _check_parse_errors(
@@ -621,6 +778,13 @@ def _owning_module(target: str, all_modules: list[ModuleInfo]) -> ModuleInfo | N
     return best
 
 
+def _named_by_its_import(
+    record: ImportRecord, owner: ModuleInfo, all_modules: list[ModuleInfo]
+) -> bool:
+    """Whether an attribute record reaches the module its file's import names."""
+    return record.via is not None and _owning_module(record.via, all_modules) == owner
+
+
 def _project_root(module: ModuleInfo) -> Path | None:
     """The directory containing the top-level application package.
 
@@ -634,7 +798,7 @@ def _project_root(module: ModuleInfo) -> Path | None:
     top-level name: for a PEP 420 namespace root the first portion on
     ``sys.path`` may be another installed distribution, not the project.
     """
-    root = _package_dir(module.package)
+    root = _module_file(module.package) or _package_dir(module.package)
     if root is None:
         return None
     return root.parents[module.package.count(".")]
@@ -674,8 +838,10 @@ def _check_no_internal_imports(
         remainder = record.target_module[len(owner.package) + 1 :]
         # Any ``_``-prefixed segment makes the whole path private, not just
         # the first: ``owner.models._priv`` reaches into a private subpackage
-        # exactly as ``owner._internal`` does.
-        if any(seg.startswith("_") for seg in remainder.split(".") if seg):
+        # exactly as ``owner._internal`` does. An attribute record's path
+        # adds only public submodules to the import it goes through, which
+        # is checked on its own.
+        if record.via is None and any(seg.startswith("_") for seg in remainder.split(".") if seg):
             violations.append(
                 Violation(
                     rule="no-internal-imports",
@@ -741,6 +907,18 @@ class _NameUsageCollector(ast.NodeVisitor):
             return
         self.generic_visit(node)
 
+    def _visit_annotation(self, annotation: ast.expr | None) -> None:
+        # The metadata of ``Annotated[T, *metadata]`` runs (FastAPI calls
+        # ``Depends(Cls)``), so it is a runtime use; the rest is a type position.
+        for node in ast.walk(annotation) if annotation is not None else ():
+            if (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.slice, ast.Tuple)
+                and (_dotted_ast_name(node.value) or [""])[-1] == "Annotated"
+            ):
+                for metadata in node.slice.elts[1:]:
+                    self.visit(metadata)
+
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # Argument/return annotations are NOT runtime uses — skip them so an
         # annotation-only type still gets flagged. Everything else is runtime.
@@ -750,6 +928,10 @@ class _NameUsageCollector(ast.NodeVisitor):
         for default in (*args.defaults, *args.kw_defaults):
             if default is not None:
                 self.visit(default)
+        for arg in (*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg):
+            if arg is not None:
+                self._visit_annotation(arg.annotation)
+        self._visit_annotation(node.returns)
         for stmt in node.body:
             self.visit(stmt)
 
@@ -758,12 +940,20 @@ class _NameUsageCollector(ast.NodeVisitor):
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         # The annotation is a type position; the assigned value (if any) is runtime.
+        self._visit_annotation(node.annotation)
         if node.value is not None:
             self.visit(node.value)
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
             self.runtime_names.add(node.id)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        # ``models.Item`` too, the local name of an attribute record.
+        parts = _dotted_ast_name(node)
+        if parts is not None and isinstance(node.ctx, ast.Load):
+            self.runtime_names.add(".".join(parts))
+        self.generic_visit(node)
 
 
 def _runtime_loaded_names_by_file(module: ModuleInfo) -> dict[Path, set[str]]:
@@ -775,20 +965,14 @@ def _runtime_loaded_names_by_file(module: ModuleInfo) -> dict[Path, set[str]]:
     file's runtime use of a same-named local binding falsely exempt a real
     annotation-only import elsewhere in the module.
     """
-    root = _package_dir(module.package)
-    if root is None:
-        return {}
-    names_by_file: dict[Path, set[str]] = {}
-    for path in sorted(root.rglob("*.py")):
-        try:
-            tree = _parse_source(path)
-        except SyntaxError:
-            continue
+
+    def scan(_path: Path, _package: str, tree: ast.Module) -> set[str]:
         # Fresh collector per file: TYPE_CHECKING aliases are file-scoped.
         collector = _NameUsageCollector()
         collector.visit(tree)
-        names_by_file[path] = collector.runtime_names
-    return names_by_file
+        return collector.runtime_names
+
+    return dict(_scan_files(module, scan))
 
 
 def _check_uses_contracts_module(
@@ -891,7 +1075,11 @@ def _check_declared_dependencies(
     violations: list[Violation] = []
     for record in imports:
         owner = _owning_module(record.target_module, all_modules)
-        if owner is None or owner.package == module.package:
+        if (
+            owner is None
+            or owner.package == module.package
+            or _named_by_its_import(record, owner, all_modules)
+        ):
             continue
         if owner.name not in allowed:
             violations.append(
@@ -930,6 +1118,7 @@ def _check_own_process_imports(
             or owner is None
             or owner.package == module.package
             or owner.name not in own_process
+            or _named_by_its_import(record, owner, all_modules)
         ):
             continue
         violations.append(
@@ -1064,17 +1253,14 @@ def _table_refs_from_tree(tree: ast.Module) -> list[tuple[str, int, str]]:
 
 def _collect_table_refs(module: ModuleInfo) -> list[tuple[str, str, str]]:
     """Return best-effort SQLAlchemy references as ``(name, location, kind)`` tuples."""
-    root = _package_dir(module.package)
-    if root is None:
-        return []
+
+    def scan(_path: Path, _package: str, tree: ast.Module) -> list[tuple[str, int, str]]:
+        return _table_refs_from_tree(tree)
+
     refs: list[tuple[str, str, str]] = []
-    for path in sorted(root.rglob("*.py")):
-        try:
-            tree = _parse_source(path)
-        except SyntaxError:
-            continue
+    for path, file_refs in _scan_files(module, scan):
         portable_path: str | None = None
-        for table, line, kind in _table_refs_from_tree(tree):
+        for table, line, kind in file_refs:
             if portable_path is None:
                 portable_path = _portable_path(path, module)
             refs.append((table, f"{portable_path}:{line}", kind))
@@ -1210,7 +1396,11 @@ def _check_contracts_is_sink(
     violations: list[Violation] = []
     for record in imports:
         owner = _owning_module(record.target_module, all_modules)
-        if owner is None or owner.package == module.package:
+        if (
+            owner is None
+            or owner.package == module.package
+            or _named_by_its_import(record, owner, all_modules)
+        ):
             continue
         violations.append(
             Violation(
@@ -1241,8 +1431,12 @@ def collect_violations(
     The single collection point for ``modulith verify``, ``modulith doctor`` and
     the strict_boundaries bootstrap. Violations of a rule named in
     ``[tool.modulith.verify].disabled_rules`` are dropped here, whichever plugin
-    emitted them; ``parse-error`` is never dropped.
+    emitted them; ``parse-error`` is never dropped. A contracts module that
+    discovery skips (see ``_undiscovered_contracts``) is checked with the rest.
     """
+    contracts = _undiscovered_contracts(modules)
+    if contracts is not None:
+        modules = [*modules, contracts]
     violations: list[Violation] = []
     for module in modules:
         for result in plugin_manager.hook.modulith_verify_module(
@@ -1252,6 +1446,24 @@ def collect_violations(
     violations.extend(detect_cycles(modules))
     disabled = _disabled_rules_from_config() - {"parse-error"}
     return [v for v in violations if v.rule not in disabled]
+
+
+def _undiscovered_contracts(modules: list[ModuleInfo]) -> ModuleInfo | None:
+    """The contracts module when discovery skipped it, or None.
+
+    Discovery makes modules of packages only, but contracts may also be a
+    single ``contracts.py`` or a directory without ``__init__.py``, shapes
+    ``modulith extract`` copies. Left out, the sink rule and cycle detection
+    never see what such contracts import.
+    """
+    name = _configured_contracts_module()
+    parents = {m.package.rpartition(".")[0] for m in modules}
+    if len(parents) != 1 or "" in parents or any(m.name == name for m in modules):
+        return None
+    package = f"{parents.pop()}.{name}"
+    if _module_file(package) is None and _find_package_dir(package) is None:
+        return None
+    return ModuleInfo(name=name, package=package)
 
 
 def detect_cycles(all_modules: list[ModuleInfo]) -> list[Violation]:
