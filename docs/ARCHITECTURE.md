@@ -742,7 +742,9 @@ An explicit networked broker. Producing side: `XADD` to the target stream
 with a bounded `MAXLEN`. Consuming side (`BrokerConsumer`, one per worker):
 creates the consumer group (`XGROUP CREATE`, idempotent), reads new messages
 with one `XREADGROUP` over all its streams, which returns as soon as any of them
-has an entry, `XACK`s on success, and reclaims messages a crashed consumer
+has an entry (when that read fails, say because one key is no longer a stream,
+the round reads each stream on its own, so only the broken one stops),
+`XACK`s on success, and reclaims messages a crashed consumer
 left pending via `XAUTOCLAIM` past an idle threshold — the at-least-once
 recovery path. A reclaim lists the idle entries with `XPENDING ... IDLE` and
 claims them one at a time, each just before its dispatch, with one Lua script

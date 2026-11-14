@@ -478,6 +478,12 @@ async def test_nogroup_on_a_read_of_every_stream_recreates_every_group() -> None
     NOGROUP on any of them fails the whole read and names one stream."""
 
     class MultiReadBroker(InjectableBroker):
+        async def read(self, target: str, **kwargs: Any) -> Any:
+            # As in Redis, a stream's read fails until its group is created again.
+            if not any(stream == target for stream, _group in self.groups):
+                raise RuntimeError(f"NOGROUP No such key '{target}' or consumer group")
+            return await super().read(target, **kwargs)
+
         async def read_streams(self, targets: list[str], **kwargs: Any) -> list[Any]:
             return [await self.read(target, **kwargs) for target in targets]
 
@@ -494,8 +500,7 @@ async def test_nogroup_on_a_read_of_every_stream_recreates_every_group() -> None
     await consumer.start()
     try:
         broker.groups.clear()
-        broker.fail_read.append(RuntimeError("NOGROUP No such key 'b' or consumer group"))
-        await _until(lambda: broker.groups)
+        await _until(lambda: len(broker.groups) == 2)
         broker.deliver("b", 7)
         await _until(lambda: received == [7])
     finally:

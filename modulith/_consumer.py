@@ -451,8 +451,10 @@ class BrokerConsumer:
 
         A broker offering ``read_streams`` (Redis Streams) reads them all in one
         call, which returns as soon as any stream has entries, so an event never
-        waits for another stream's block to run out. Otherwise every stream gets
-        its own read, all CONCURRENTLY. Each read blocks server-side for up to
+        waits for another stream's block to run out. One broken stream (a key
+        that is no longer a stream, a lost consumer group) fails that whole
+        call, so then, as for any other broker, every stream gets its own read,
+        all CONCURRENTLY, and only the broken one fails. Each read blocks server-side for up to
         poll_block_ms, so awaiting them one after another would make an idle
         worker's delivery latency scale with its stream count — an event landing
         just after its own stream was polled would wait (N-1) * poll_block_ms for
@@ -462,31 +464,33 @@ class BrokerConsumer:
         holding one broker connection per stream for the duration of the block.
         """
         read_streams = getattr(self._broker, "read_streams", None)
-        if not callable(read_streams):
-            return list(
-                await asyncio.gather(*(self._read(target, block_ms) for target in self._targets))
-            )
-        try:
-            batches = list(
-                await read_streams(
-                    self._targets,
-                    consumer=self._consumer_name,
-                    group=self._group,
-                    block_ms=block_ms,
+        if callable(read_streams):
+            try:
+                batches = list(
+                    await read_streams(
+                        self._targets,
+                        consumer=self._consumer_name,
+                        group=self._group,
+                        block_ms=block_ms,
+                    )
                 )
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            for target in self._targets:
-                self._mark_broker_failure("read", target, exc)
-            logger.exception("broker read failed for %s", ", ".join(self._targets))
-            await self._recover_after_broker_failure(self._targets, exc)
-            return [None] * len(self._targets)
-        self._consecutive_failures = 0
-        for target in self._targets:
-            self._mark_broker_recovered("read", target)
-        return batches
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # The per-stream reads below record and log the failure that matters.
+                logger.debug(
+                    "one read of %s failed; reading each stream on its own",
+                    ", ".join(self._targets),
+                    exc_info=True,
+                )
+            else:
+                self._consecutive_failures = 0
+                for target in self._targets:
+                    self._mark_broker_recovered("read", target)
+                return batches
+        return list(
+            await asyncio.gather(*(self._read(target, block_ms) for target in self._targets))
+        )
 
     async def _read(self, target: str, block_ms: int) -> Any:
         """One blocking read, or None when the broker failed (already handled).

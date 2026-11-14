@@ -229,6 +229,43 @@ async def test_a_stream_that_lost_its_group_does_not_stall_the_others_for_good(
     assert [group["name"] for group in groups] == [b"modulith-mod"]
 
 
+async def test_a_subscribed_key_that_is_no_stream_stops_only_its_own_delivery(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """One XREADGROUP read every stream, so a subscribed key replaced by a
+    string failed it with WRONGTYPE every round and no stream delivered."""
+    broker = _broker(redis_url, redis_key_prefix)
+    received: list[int] = []
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=InMemoryEventBus(),
+        serializer=JsonEventSerializer(),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET, "other.Event"],
+        poll_block_ms=50,
+    )
+
+    async def handler(evt: StreamEvent) -> None:
+        received.append(evt.value)
+
+    consumer._bus.register(StreamEvent, handler)
+    try:
+        await consumer.start()
+        await redis_client.delete(f"{redis_key_prefix}.other.Event")
+        await redis_client.set(f"{redis_key_prefix}.other.Event", "not a stream")
+        for value in range(3):
+            await _publish(broker, value)
+        await _until(lambda: received == [0, 1, 2])
+        health = consumer.health()
+    finally:
+        await consumer.stop()
+        await broker.close()
+    assert health.status == "degraded"
+    assert "WRONGTYPE" in (health.detail or "")
+    assert _TARGET not in (health.detail or "")
+
+
 async def test_running_consumer_receives_events_over_resp3(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
