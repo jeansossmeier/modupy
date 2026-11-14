@@ -21,7 +21,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -501,3 +501,36 @@ async def test_find_incomplete_narrows_to_the_given_listeners_and_broker_routes(
 
     assert {p.id for p in found} == {own.id, route.id}
     assert len(await store.find_incomplete(timedelta(0))) == 3
+
+
+# ---------------------------------------------------------------------------
+# A row the store cannot fully read or write never blocks the sweep
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stored", ["{not json", "[1, 2]"])
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_a_row_with_an_unreadable_trace_context_does_not_block_the_sweep(
+    engine: Any, strategy: str, stored: str
+) -> None:
+    """A stored trace context that is not JSON (written by another tool, or
+    corrupted) is dropped like a broker message's unreadable headers. It used
+    to raise inside the sweep's read, so no row was ever delivered again."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record)
+    bad = _pub(666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(bad)
+    await store.save(_pub(1))
+    async with engine.begin() as conn:
+        await conn.execute(
+            update(EventPublicationRow)
+            .where(EventPublicationRow.id == bad.id)
+            .values(trace_context=stored)
+        )
+
+    await outbox._sweep(timedelta(0))
+
+    assert sorted(received) == [1, 666]
+    row = await store.find_by_id(bad.id)
+    assert row is not None and row.trace_context is None

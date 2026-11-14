@@ -429,8 +429,24 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
         attempt_count=row.attempt_count,
         last_error=row.last_error,
         last_attempt_at=_aware(row.last_attempt_at),
-        trace_context=None if row.trace_context is None else json.loads(row.trace_context),
+        trace_context=_stored_trace_context(row.trace_context),
     )
+
+
+def _stored_trace_context(text: str | None) -> dict[str, str] | None:
+    """The row's stored trace carrier; None when it is missing or not a JSON
+    object.
+
+    Another writer or a corrupted value must not fail the read: it would
+    raise inside the sweep's claim and block every row, as the broker's
+    unreadable headers do not."""
+    if text is None:
+        return None
+    try:
+        carrier = json.loads(text)
+    except ValueError:
+        return None
+    return carrier if isinstance(carrier, dict) else None
 
 
 def _hosted_rows(listeners: Collection[str]) -> Any:
