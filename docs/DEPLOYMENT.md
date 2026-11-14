@@ -922,6 +922,13 @@ order. These images run as root, and so does the generated one.
 [Running as a Non-Root User](#running-as-a-non-root-user) adds the lines that
 drop privileges.
 
+Run `modulith` commands in the directory that holds `pyproject.toml`, the
+`WORKDIR` below. From a subdirectory, the CLI uses a `pyproject.toml` above it
+only when the current user or root owns it and no other user can write to it
+or its directory. A source tree bind-mounted from the host belongs to your
+host user, so a root container refuses it there: keep the working directory at
+the project root, or run the container as that user (`--user 1000:1000`).
+
 ### Single-Process
 
 ```dockerfile

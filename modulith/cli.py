@@ -123,8 +123,15 @@ def _add_project_root_to_syspath() -> None:
     Idempotent, and deliberately at the front: a root already on ``sys.path``
     is left where it is, so ``python -m modulith.cli`` and an application
     installed into site-packages both keep the resolution order they had.
+
+    An untrusted pyproject.toml above the working directory adds nothing:
+    each command that reads the configuration reports the refusal, and
+    ``--help`` or ``--version`` still work.
     """
-    pyproject = _find_pyproject()
+    try:
+        pyproject = _find_pyproject()
+    except ConfigurationError:
+        return
     if pyproject is None:
         return
     root = str(pyproject.parent)

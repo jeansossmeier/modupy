@@ -1821,7 +1821,7 @@ def test_an_ancestor_pyproject_owned_by_another_user_is_refused(
     tmp_path: Path, monkeypatch
 ) -> None:
     if os.geteuid() == 0:
-        pytest.skip("root may use any file; nothing here is foreign to it")
+        pytest.skip("the files this test writes are root's, which pass for every user")
     workdir = _planted_project(tmp_path)
     monkeypatch.chdir(workdir)
     # Seen from another account, the file this test wrote is foreign.
@@ -1831,6 +1831,67 @@ def test_an_ancestor_pyproject_owned_by_another_user_is_refused(
         load_configuration()
 
     assert not (tmp_path / "EXECUTED").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_root_refuses_an_ancestor_pyproject_another_user_owns_saying_what_to_do(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Docker's default user in a subdirectory of a bind-mounted project: root
+    gets no exemption, as for the broker state directory, because the files'
+    owner could otherwise choose the code root runs."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    workdir = _planted_project(tmp_path)
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    owner = (tmp_path / "pyproject.toml").stat()
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    message = str(excinfo.value)
+    assert f"is owned by uid {owner.st_uid}, not the current user (root)" in message
+    assert f"run modulith as its owner (in a container, --user {owner.st_uid}:{owner.st_gid})" in (
+        message
+    )
+    assert not (tmp_path / "EXECUTED").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_root_uses_the_working_directory_pyproject_another_user_owns(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A bind-mounted project run from its own directory keeps working as root."""
+    (tmp_path / "pyproject.toml").write_text(_PLANTED)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+@pytest.mark.parametrize("argv", [["--help"], ["--version"]])
+def test_help_and_version_work_under_an_untrusted_ancestor(
+    argv: list[str], tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Neither reads the configuration, and neither may put the untrusted
+    file's directory on sys.path."""
+    import sys
+
+    from modulith.cli import main
+
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").chmod(0o666)
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(sys, "argv", ["modulith", *argv])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+
+    assert excinfo.value.code == 0, capsys.readouterr().err
+    assert "modulith" in capsys.readouterr().out
+    assert str(tmp_path) not in sys.path
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
