@@ -640,6 +640,33 @@ async def test_dead_letters_of_a_prefix_extending_ours_with_a_dot_are_not_ours(
         await theirs.close()
 
 
+async def test_a_dead_letter_of_another_prefix_is_skipped_beside_an_old_format_one(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Only the newest dead letter of a stream was checked, so when it predated
+    the prefix record (an older release still running), the entries beside it
+    that record the other prefix were listed and resubmitted too."""
+    ours = _broker(redis_url, redis_key_prefix)
+    theirs = _broker(redis_url, f"{redis_key_prefix}.staging")
+    dead = f"{redis_key_prefix}.staging.{_TARGET}.dead"
+    try:
+        await _dead_letter_one(theirs, _TARGET, "g", b"theirs")
+        await redis_client.xadd(dead, {b"data": b"old format", b"h:source_group": b"g"})
+
+        listed = await ours.list_dead_letters()
+        retried = await ours.retry_dead_letters()
+
+        left = [fields[b"data"] for _id, fields in await redis_client.xrange(dead)]
+        theirs_listed = await theirs.list_dead_letters()
+    finally:
+        await ours.close()
+        await theirs.close()
+    assert [entry.target for entry in listed] == [f"staging.{_TARGET}"]
+    assert retried == 1
+    assert left == [b"theirs"]
+    assert [entry.target for entry in theirs_listed] == [_TARGET]
+
+
 async def test_list_dead_letters_pages_by_cursor_without_gaps_or_repeats(
     redis_url, redis_client, redis_key_prefix
 ) -> None:

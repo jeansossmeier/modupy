@@ -710,18 +710,23 @@ class RedisStreamsBroker:
 
         The pattern also matches the dead streams of a prefix that extends this
         one with a dot (``modulith.events.staging`` for ``modulith.events``), so
-        a stream whose newest dead letter records another prefix is skipped. A
-        dead letter written before ``h:source_prefix`` existed records none.
+        a stream whose newest dead letter is not ours (``_ours``) is skipped,
+        and in the others listing and retry skip each entry that is not.
         """
         pattern = f"{_glob_escape(self._stream_prefix)}.*{_DEAD_SUFFIX}"
         streams: list[str] = []
         async for key in self._client.scan_iter(match=pattern, _type="stream"):
             stream = _cursor_str(key)
             newest = await self._client.xrevrange(stream, count=1)
-            prefix = newest[0][1].get(b"h:source_prefix") if newest else None
-            if prefix is None or _cursor_str(prefix) == self._stream_prefix:
+            if not newest or self._ours(newest[0][1]):
                 streams.append(stream)
         return sorted(streams)
+
+    def _ours(self, fields: dict[bytes, bytes]) -> bool:
+        """Whether a dead letter records this deployment's stream prefix. One
+        written before ``h:source_prefix`` existed records none, and counts as ours."""
+        prefix = fields.get(b"h:source_prefix")
+        return prefix is None or _cursor_str(prefix) == self._stream_prefix
 
     def _dead_target(self, dead_stream: str) -> str:
         return dead_stream.removeprefix(f"{self._stream_prefix}.").removesuffix(_DEAD_SUFFIX)
@@ -766,6 +771,8 @@ class RedisStreamsBroker:
             while taken < limit:
                 entries = await self._client.xrange(stream, min=start, max="+", count=limit)
                 for entry_id, fields in entries:
+                    if not self._ours(fields):
+                        continue
                     dead = self._dead_letter_of(target, entry_id, fields)
                     if after is None or dead.cursor > after:
                         found.append(dead)
@@ -787,8 +794,9 @@ class RedisStreamsBroker:
         return sorted(_cursor_str(group["name"]) for group in groups)
 
     async def _resubmit(self, dead_stream: str, stream: str) -> tuple[int, bool]:
-        """Move entries present now from ``dead_stream`` back to ``stream``, oldest
-        first; return how many moved and whether some were left for want of room.
+        """Move our entries (``_ours``) present now from ``dead_stream`` back to
+        ``stream``, oldest first; return how many moved and whether some were
+        left for want of room.
 
         Each re-add trims ``stream`` to ``max_stream_len``, oldest first, so it
         stops before a trim could reach an entry some consumer group has not yet
@@ -800,12 +808,12 @@ class RedisStreamsBroker:
         newest = await self._client.xrevrange(dead_stream, count=1)
         if not newest:
             return 0, False
-        moved = 0
+        start, moved = "-", 0
         while True:
-            count, stopped = await self._client.eval(
+            count, stopped, last = await self._client.eval(
                 """
-                local entries = redis.call('XRANGE', KEYS[1], '-', ARGV[1], 'COUNT', 100)
-                local maxlen = tonumber(ARGV[2])
+                local entries = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[2], 'COUNT', 100)
+                local maxlen = tonumber(ARGV[3])
                 local length = redis.call('XLEN', KEYS[2])
                 -- How many of the oldest entries the re-adds would trim.
                 local need = length + #entries - maxlen
@@ -832,34 +840,43 @@ class RedisStreamsBroker:
                   room = #entries - need + safe
                 end
                 local dead_only = {}
-                for i = 3, #ARGV do dead_only[ARGV[i]] = true end
+                for i = 5, #ARGV do dead_only[ARGV[i]] = true end
                 local moved = 0
                 for _, entry in ipairs(entries) do
-                  if moved >= room then return {moved, 1} end
-                  local command = {KEYS[2], 'MAXLEN', '~', maxlen, '*'}
-                  local fields = entry[2]
+                  local fields, prefix = entry[2], nil
                   for i = 1, #fields, 2 do
-                    if not dead_only[fields[i]] then
-                      table.insert(command, fields[i])
-                      table.insert(command, fields[i + 1])
-                    end
+                    if fields[i] == 'h:source_prefix' then prefix = fields[i + 1] end
                   end
-                  redis.call('XADD', unpack(command))
-                  redis.call('XDEL', KEYS[1], entry[1])
-                  moved = moved + 1
+                  if prefix == nil or prefix == ARGV[4] then
+                    if moved >= room then return {moved, 1, ''} end
+                    local command = {KEYS[2], 'MAXLEN', '~', maxlen, '*'}
+                    for i = 1, #fields, 2 do
+                      if not dead_only[fields[i]] then
+                        table.insert(command, fields[i])
+                        table.insert(command, fields[i + 1])
+                      end
+                    end
+                    redis.call('XADD', unpack(command))
+                    redis.call('XDEL', KEYS[1], entry[1])
+                    moved = moved + 1
+                  end
                 end
-                return {moved, 0}
+                return {moved, 0, #entries > 0 and entries[#entries][1] or ''}
                 """,
                 2,
                 dead_stream,
                 stream,
+                start,
                 newest[0][0],
                 self._max_stream_len,
+                self._stream_prefix,
                 *_DEAD_ONLY_FIELDS,
             )
             moved += int(count)
-            if stopped or not count:
+            if stopped or not last:
                 return moved, bool(stopped)
+            # Entries of another prefix stay behind, so the next batch starts after this one.
+            start = f"({_cursor_str(last)}"
 
     async def retry_dead_letters(self) -> int:
         """Re-add every dead letter to its stream and remove it from the dead stream.
