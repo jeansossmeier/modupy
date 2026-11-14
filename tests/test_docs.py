@@ -453,6 +453,33 @@ def test_introspection_reads_aliased_events_and_the_event_keyword(make_fake_app)
     assert published == ["OrderClosed", "OrderPaid", "OrderShipped"]
 
 
+def test_introspection_reads_a_listener_of_an_aliased_event_under_its_own_name(
+    make_fake_app,
+) -> None:
+    """A listener annotated with an event class imported under another name
+    consumes that class, also when the import comes after the listener."""
+    make_fake_app(
+        {
+            "contracts": _defines_event("OrderPaid") + _defines_event("OrderShipped"),
+            "shipping": """
+                from modulith import listener
+
+                @listener
+                async def on_paid(event: OP) -> None: ...
+
+                @listener
+                async def on_shipped(event: Shipped) -> None: ...
+
+                from fakeapp.contracts import OrderPaid as OP, OrderShipped as Shipped
+            """,
+        },
+    )
+
+    _, consumed = docs._introspect_events(_module("shipping"))
+
+    assert consumed == ["OrderPaid", "OrderShipped"]
+
+
 def test_render_parses_an_unparseable_contracts_file_once(
     make_fake_app, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

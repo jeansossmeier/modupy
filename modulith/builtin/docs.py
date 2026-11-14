@@ -419,7 +419,8 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     imported the class ``as``), are what it publishes (the
     canvas lists them as defined instead for the contracts module, which holds
     event types and publishes none); the event type annotated on the first
-    parameter of each ``@listener`` handler is what it consumes. Test
+    parameter of each ``@listener`` handler, read through the same ``as``
+    names, is what it consumes. Test
     directories and virtualenvs are skipped, as by ``modulith audit``: a test
     that publishes an event does not make the module its publisher. Names only
     (the canvas lists names), de-duplicated and sorted. Modules following the
@@ -430,10 +431,10 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     if root is None:
         return [], []
     defined: set[str] = set()
-    # Each event argument with its file's ``import ... as`` names, which the
-    # walk may reach after the call.
+    # Each event argument and listener annotation with its file's
+    # ``import ... as`` names, which the walk may reach after it.
     sent: list[tuple[ast.expr, dict[str, str]]] = []
-    consumed: set[str] = set()
+    listened: list[tuple[ast.expr | None, dict[str, str]]] = []
     for tree in _parsed_sources(root):
         aliases: dict[str, str] = {}
         for node in ast.walk(tree):
@@ -442,9 +443,8 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _has_decorator(
                 node, "listener"
             ):
-                params = [*node.args.posonlyargs, *node.args.args]
-                if params and (evt := _annotation_name(params[0].annotation)):
-                    consumed.add(evt)
+                if params := [*node.args.posonlyargs, *node.args.args]:
+                    listened.append((params[0].annotation, aliases))
             elif isinstance(node, ast.ImportFrom):
                 aliases.update((a.asname, a.name) for a in node.names if a.asname)
             elif (
@@ -463,6 +463,9 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
                 evt := _constructed_event(call.func, events, aliases)
             ):
                 published.add(evt)
+    consumed = {
+        evt for annotation, aliases in listened if (evt := _bound_name(annotation, aliases))
+    }
     return sorted(published), sorted(consumed)
 
 
@@ -539,7 +542,7 @@ def _constructed_event(func: ast.expr, events: set[str], aliases: dict[str, str]
     return None
 
 
-def _bound_name(expr: ast.expr, aliases: dict[str, str]) -> str | None:
+def _bound_name(expr: ast.expr | None, aliases: dict[str, str]) -> str | None:
     """The rightmost identifier of *expr*, a bare name read through *aliases*."""
     if isinstance(expr, ast.Name):
         return aliases.get(expr.id, expr.id)
