@@ -11,6 +11,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from enum import Enum
 from typing import Any, Protocol, TypedDict
 from uuid import UUID
 
@@ -262,3 +263,54 @@ def test_dataclass_under_a_declared_type_it_does_not_inherit_fails_at_serialize(
 ) -> None:
     with pytest.raises(TypeError, match="Box"):
         JsonEventSerializer().serialize(event)
+
+
+# ---------------------------------------------------------------------------
+# An Optional or legacy untagged union value that does not decode fails like a
+# required field instead of reaching the listener raw
+# ---------------------------------------------------------------------------
+
+
+class Status(Enum):
+    PAID = "paid"
+
+
+@dataclass(frozen=True)
+class Street:
+    name: str
+
+
+@dataclass(frozen=True)
+class OptionalFields:
+    status: Status | None = None
+    street: Street | None = None
+    when: datetime | None = None
+    ref: UUID | datetime | None = None
+
+
+@pytest.mark.parametrize(
+    ("payload", "error", "match"),
+    [
+        (b'{"status":"refunded"}', ValueError, "refunded"),
+        (b'{"street":{"name":"s","country":"BR"}}', TypeError, "country"),
+        (b'{"when":"garbage"}', ValueError, "garbage"),
+        (b'{"ref":"garbage"}', ValueError, "garbage"),
+    ],
+)
+def test_optional_or_legacy_union_value_that_does_not_decode_raises(
+    payload: bytes, error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        JsonEventSerializer().deserialize(payload, _fqcn(OptionalFields))
+
+
+def test_optional_fields_still_round_trip() -> None:
+    original = OptionalFields(
+        status=Status.PAID,
+        street=Street("s"),
+        when=datetime(2024, 1, 1, tzinfo=UTC),
+        ref=UUID(int=3),
+    )
+
+    assert _round_trip(original) == original
+    assert _round_trip(OptionalFields()) == OptionalFields()

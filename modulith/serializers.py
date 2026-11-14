@@ -579,8 +579,9 @@ def _coerce(value: Any, hint: Any) -> Any:
 
     Driven by the event class's annotations: a field typed ``Decimal``
     parses the stored string back into a ``Decimal``, a ``datetime`` field
-    parses the ISO string, etc. ``Optional``/union types unwrap to their
-    first non-``None`` member. Unknown or plain types pass through.
+    parses the ISO string, etc. A tagged union value decodes as its tagged
+    member, an untagged one as the first member that decodes it; a value no
+    member decodes raises. Unknown or plain types pass through.
     """
     if value is None or hint is None:
         return value
@@ -606,12 +607,16 @@ def _coerce(value: Any, hint: Any) -> Any:
             if owner is None:
                 raise ValueError(f"union type tag {tag!r} names no member of {hint!r}")
             return _coerce(value, owner)
-        for member in members:
+        # An untagged value (stored before union tags) takes the first member
+        # that decodes it, and the last member's error propagates: a value no
+        # member decodes never reaches the listener raw. Optional[X] decodes
+        # exactly like X.
+        for member in members[:-1]:
             try:
                 return _coerce(value, member)
             except (ValueError, TypeError):
                 continue
-        return value
+        return _coerce(value, members[-1]) if members else value
 
     # Parameterized containers: recurse into element/value types so rich inner
     # types survive the round-trip (list[datetime], dict[str, Decimal],

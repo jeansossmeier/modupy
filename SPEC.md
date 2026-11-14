@@ -294,6 +294,12 @@ Fields decode by their annotations:
   with no dataclass member, or more than one, it raises `ValueError`. A tagged
   value in a union never reaches the listener as the raw tagged dict: its
   reconstruction errors propagate.
+- An `Optional[X]` field decodes exactly like an `X` field: a value that does
+  not decode, such as an Enum value or a nested field the consumer's version
+  of the class does not know, raises instead of reaching the listener in its
+  JSON form. An untagged value in a multi-member union (a row stored before
+  union tags) decodes as the first member that accepts it, and raises when
+  none does.
 
 **`Broker`** — external message broker (producer side):
 ```
