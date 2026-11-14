@@ -197,7 +197,7 @@ class RedisStreamsBroker:
     """Broker using Redis Streams (XADD / XREADGROUP / XAUTOCLAIM).
 
     Conforms structurally to ``modulith.Broker`` (publish + close); the extra
-    consumer-side methods (``ensure_group``, ``read``, ``ack``,
+    consumer-side methods (``ensure_group``, ``read_streams``, ``read``, ``ack``,
     ``pending_entries``, ``claim_pending``, ``dead_letter``) are what the
     process-per-module worker drives. Duck-typed — no inheritance.
 
@@ -342,10 +342,31 @@ class RedisStreamsBroker:
         one over is its first delivery. A crash between the two calls, or a
         reset that fails (logged), leaves them charged one delivery each.
         """
-        stream = self._stream_name(target)
+        [messages] = await self.read_streams(
+            [target], consumer=consumer, group=group, count=count, block_ms=block_ms
+        )
+        return messages
+
+    async def read_streams(
+        self,
+        targets: list[str],
+        *,
+        consumer: str,
+        group: str | None = None,
+        count: int = 10,
+        block_ms: int = 1000,
+    ) -> list[Any]:
+        """``read`` for several targets in one XREADGROUP, which returns as soon
+        as any of their streams has entries: one ``read``-shaped reply per
+        target, in order, empty for a target with none.
+
+        Every stream is read with the same group, so it serves a consumer whose
+        targets share one.
+        """
+        streams = [self._stream_name(target) for target in targets]
         group_name = group or self._consumer_group
         messages = await self._client.xreadgroup(
-            group_name, consumer, {stream: ">"}, count=count, block=block_ms
+            group_name, consumer, dict.fromkeys(streams, ">"), count=count, block=block_ms
         )
         if isinstance(messages, dict):
             # RESP3 (``protocol=3`` in the URL) answers with a map, which
@@ -355,7 +376,11 @@ class RedisStreamsBroker:
                 (key, entries[0] if entries and isinstance(entries[0], list) else entries)
                 for key, entries in messages.items()
             ]
-        for _stream, entries in messages or ():
+        by_stream = {_cursor_str(key): (key, entries) for key, entries in messages or ()}
+        replies: list[Any] = []
+        for stream in streams:
+            key, entries = by_stream.get(stream, (stream, []))
+            replies.append([(key, entries)] if entries else [])
             if not entries:
                 continue
             try:
@@ -385,7 +410,7 @@ class RedisStreamsBroker:
                     stream,
                     exc_info=True,
                 )
-        return messages
+        return replies
 
     async def ack(self, target: str, message_id: str, group: str | None = None) -> None:
         """XACK a successfully-processed message so it stops being redelivered."""

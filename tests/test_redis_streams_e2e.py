@@ -159,6 +159,76 @@ async def test_an_idle_stream_does_not_throttle_a_busy_one_on_real_redis(
     assert received == list(range(200))
 
 
+async def test_an_event_beside_an_idle_stream_does_not_wait_out_its_block(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Each stream had its own blocking read and a round dispatched once all of
+    them returned, so an event published mid-block waited for the idle
+    stream's block to run out: here about 1.5 s of the 2 s block."""
+    broker = _broker(redis_url, redis_key_prefix)
+    loop = asyncio.get_running_loop()
+    received_at: list[float] = []
+    bus = InMemoryEventBus()
+
+    async def handler(evt: StreamEvent) -> None:
+        received_at.append(loop.time())
+
+    bus.register(StreamEvent, handler)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET, "idle.Event"],
+        poll_block_ms=2000,
+    )
+    try:
+        await consumer.start()
+        await asyncio.sleep(0.5)
+        published_at = loop.time()
+        await _publish(broker, 1)
+        await _until(lambda: received_at, timeout=4.0)
+    finally:
+        await consumer.stop()
+        await broker.close()
+    assert received_at[0] - published_at < 0.5
+
+
+async def test_a_stream_that_lost_its_group_does_not_stall_the_others_for_good(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """One XREADGROUP reads every stream, so NOGROUP on one fails the read of
+    all of them until the consumer re-creates the group."""
+    broker = _broker(redis_url, redis_key_prefix)
+    received: list[int] = []
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=InMemoryEventBus(),
+        serializer=JsonEventSerializer(),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET, "other.Event"],
+        poll_block_ms=50,
+    )
+
+    async def handler(evt: StreamEvent) -> None:
+        received.append(evt.value)
+
+    consumer._bus.register(StreamEvent, handler)
+    try:
+        await consumer.start()
+        await redis_client.delete(f"{redis_key_prefix}.other.Event")
+        await asyncio.sleep(0.2)
+        await _publish(broker, 3)
+        await _until(lambda: received == [3])
+        groups = await redis_client.xinfo_groups(f"{redis_key_prefix}.other.Event")
+    finally:
+        await consumer.stop()
+        await broker.close()
+    assert [group["name"] for group in groups] == [b"modulith-mod"]
+
+
 async def test_running_consumer_receives_events_over_resp3(
     redis_url, redis_client, redis_key_prefix
 ) -> None:

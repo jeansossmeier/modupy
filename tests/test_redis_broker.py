@@ -1139,7 +1139,7 @@ async def test_read_returns_its_batch_when_marking_it_not_started_fails(caplog) 
     class ResetFails(FakeRedis):
         async def xreadgroup(self, *args: Any, **kwargs: Any) -> list:
             await super().xreadgroup(*args, **kwargs)
-            return [("stream", [(b"1-0", {b"data": b"{}"}), (b"2-0", {b"data": b"{}"})])]
+            return [(b"modulith.events.t", _ENTRIES)]
 
         async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> int:
             raise ConnectionError("connection reset")

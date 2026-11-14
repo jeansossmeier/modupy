@@ -473,6 +473,37 @@ async def test_nogroup_triggers_group_recreation_and_recovery() -> None:
     assert len(broker.groups) >= 2
 
 
+async def test_nogroup_on_a_read_of_every_stream_recreates_every_group() -> None:
+    """A broker with ``read_streams`` reads all the streams in one call, so
+    NOGROUP on any of them fails the whole read and names one stream."""
+
+    class MultiReadBroker(InjectableBroker):
+        async def read_streams(self, targets: list[str], **kwargs: Any) -> list[Any]:
+            return [await self.read(target, **kwargs) for target in targets]
+
+    received: list[int] = []
+
+    async def handler(evt: ConsumerEvent) -> None:
+        received.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(ConsumerEvent, handler)
+    broker = MultiReadBroker()
+    consumer = _make_consumer(broker, bus, targets=["a", "b"])
+
+    await consumer.start()
+    try:
+        broker.groups.clear()
+        broker.fail_read.append(RuntimeError("NOGROUP No such key 'b' or consumer group"))
+        await _until(lambda: broker.groups)
+        broker.deliver("b", 7)
+        await _until(lambda: received == [7])
+    finally:
+        await consumer.stop()
+
+    assert broker.groups == [("a", "modulith-g05"), ("b", "modulith-g05")]
+
+
 # ---------------------------------------------------------------------------
 # Broker outage must back off, not busy-spin (~281 failures/sec)
 # ---------------------------------------------------------------------------

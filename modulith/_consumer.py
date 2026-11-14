@@ -416,25 +416,15 @@ class BrokerConsumer:
             await self._drop_resolved_completion_failures()
             for target in self._targets:
                 await self._reclaim(target)
-            # Read every subscribed stream CONCURRENTLY. Each read blocks
-            # server-side for up to poll_block_ms, so awaiting them one after
-            # another would make an idle worker's delivery latency scale with
-            # its stream count — an event landing just after its own stream was
-            # polled would wait (N-1) * poll_block_ms for the cycle to come back
-            # around (~9s for a module listening to 10 event types on the 1s
-            # default). Concurrently, idle latency is one poll_block_ms no
-            # matter how many streams there are, at the cost of holding one
-            # broker connection per stream for the duration of the block.
             self._read_started_at = time.monotonic()
             try:
-                batches = await asyncio.gather(
-                    *(self._read(target, block_ms) for target in self._targets)
-                )
+                batches = await self._read_all(block_ms)
             finally:
                 self._read_started_at = None
-            # A round waits for its slowest read, so after one that returned
-            # entries the next must not block: an idle stream's full block
-            # would cap a busy stream at one COUNT-sized batch per block.
+            # Without read_streams a round waits for its slowest read, so after
+            # one that returned entries the next must not block: an idle
+            # stream's full block would cap a busy stream at one COUNT-sized
+            # batch per block.
             block_ms = 1 if any(batches) else self._poll_block_ms
             # Dispatch stays sequential: only the *waiting* is parallel, so a
             # slow listener on one stream still cannot interleave with another.
@@ -451,6 +441,49 @@ class BrokerConsumer:
                     # otherwise kill this task permanently and silently. The
                     # unacked remainder stays pending and is retried via reclaim.
                     logger.exception("message handling failed for %s — loop continues", target)
+
+    async def _read_all(self, block_ms: int) -> list[Any]:
+        """One blocking read of every subscribed stream: a reply per target, in
+        order, None for a target whose read failed (already handled, as in ``_read``).
+
+        A broker offering ``read_streams`` (Redis Streams) reads them all in one
+        call, which returns as soon as any stream has entries, so an event never
+        waits for another stream's block to run out. Otherwise every stream gets
+        its own read, all CONCURRENTLY. Each read blocks server-side for up to
+        poll_block_ms, so awaiting them one after another would make an idle
+        worker's delivery latency scale with its stream count — an event landing
+        just after its own stream was polled would wait (N-1) * poll_block_ms for
+        the cycle to come back around (~9s for a module listening to 10 event
+        types on the 1s default). Concurrently, latency is at most one
+        poll_block_ms no matter how many streams there are, at the cost of
+        holding one broker connection per stream for the duration of the block.
+        """
+        read_streams = getattr(self._broker, "read_streams", None)
+        if not callable(read_streams):
+            return list(
+                await asyncio.gather(*(self._read(target, block_ms) for target in self._targets))
+            )
+        try:
+            batches = list(
+                await read_streams(
+                    self._targets,
+                    consumer=self._consumer_name,
+                    group=self._group,
+                    block_ms=block_ms,
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            for target in self._targets:
+                self._mark_broker_failure("read", target, exc)
+            logger.exception("broker read failed for %s", ", ".join(self._targets))
+            await self._recover_after_broker_failure(self._targets, exc)
+            return [None] * len(self._targets)
+        self._consecutive_failures = 0
+        for target in self._targets:
+            self._mark_broker_recovered("read", target)
+        return batches
 
     async def _read(self, target: str, block_ms: int) -> Any:
         """One blocking read, or None when the broker failed (already handled).
@@ -471,7 +504,7 @@ class BrokerConsumer:
         except Exception as exc:
             self._mark_broker_failure("read", target, exc)
             logger.exception("broker read failed for %s", target)
-            await self._recover_after_broker_failure(target, exc)
+            await self._recover_after_broker_failure([target], exc)
             return None
         self._consecutive_failures = 0
         self._mark_broker_recovered("read", target)
@@ -557,7 +590,7 @@ class BrokerConsumer:
         except Exception as exc:
             self._mark_broker_failure("reclaim", target, exc)
             logger.exception("reclaim failed for %s", target)
-            await self._recover_after_broker_failure(target, exc)
+            await self._recover_after_broker_failure([target], exc)
             return None
         self._consecutive_failures = 0
         self._mark_broker_recovered("reclaim", target)
@@ -644,14 +677,15 @@ class BrokerConsumer:
                 nil_entries,
             )
 
-    async def _recover_after_broker_failure(self, target: str, exc: Exception) -> None:
-        """Backoff + NOGROUP recovery after a failed broker ``read``/``reclaim``.
+    async def _recover_after_broker_failure(self, targets: list[str], exc: Exception) -> None:
+        """Backoff + NOGROUP recovery after a failed broker ``read``/``reclaim`` of ``targets``.
 
         * NOGROUP means the broker lost the stream/consumer-group state (e.g.
           Redis restarted without a snapshot). ``ensure_group`` at ``start()``
           alone would leave a recovered-but-empty Redis stalling consumption
-          permanently and silently — re-issue it here so the next
-          read()/reclaim() can succeed. A failure to re-create (broker still
+          permanently and silently — re-issue it here, for every target of
+          the failed call (it is idempotent), so the next read()/reclaim()
+          can succeed. A failure to re-create (broker still
           down) is logged and retried next cycle.
         * Sleep with capped exponential backoff so an outage degrades to
           periodic retries instead of a CPU-bound spin. The
@@ -660,18 +694,21 @@ class BrokerConsumer:
         """
         self._consecutive_failures += 1
         if "NOGROUP" in str(exc):
-            try:
-                await self._broker.ensure_group(target, self._group)
-                logger.warning(
-                    "re-created consumer group %r on %s after NOGROUP "
-                    "(broker lost stream/group state)",
-                    self._group,
-                    target,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("re-creating consumer group for %s failed — will retry", target)
+            for target in targets:
+                try:
+                    await self._broker.ensure_group(target, self._group)
+                    logger.warning(
+                        "re-created consumer group %r on %s after NOGROUP "
+                        "(broker lost stream/group state)",
+                        self._group,
+                        target,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "re-creating consumer group for %s failed — will retry", target
+                    )
         exponent = min(self._consecutive_failures - 1, _BACKOFF_MAX_EXPONENT)
         delay = min(_BACKOFF_BASE_S * (2**exponent), _BACKOFF_CAP_S)
         await asyncio.sleep(delay)

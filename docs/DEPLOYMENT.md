@@ -728,6 +728,8 @@ retry_backoff_base_seconds = 0.05  # extra wait past the threshold after one del
 retry_backoff_cap_seconds = 5      # longest extra wait
 ```
 
+A worker reads every stream its module consumes with one `XREADGROUP`, which returns as soon as any of them has an entry, so `poll_block_ms` is how long an idle read waits, not how long an event waits.
+
 The Redis client gets `socket_timeout = poll_block_ms / 1000 + 5` seconds (6 s by default) and `socket_keepalive = true`. `XREADGROUP BLOCK` is only a server-side timeout, so without these a hung server or a half-open connection would stall reads forever. Query options in `REDIS_URL` win over these defaults, for example `redis://cache:6379?socket_timeout=30&socket_keepalive=false`. Keep any `socket_timeout` you set above the block time, or every idle poll times out. With the timeout, a slow direct `publish()` raises `TimeoutError` instead of hanging.
 
 Read batch size and listener concurrency are not tunable on the Redis path; scale out with more workers per module (`[tool.modulith.workers]`) instead.
