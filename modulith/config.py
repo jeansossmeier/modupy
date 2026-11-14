@@ -235,14 +235,16 @@ def load_configuration(**overrides: Any) -> Configuration:
     """
     # Collect explicitly-set values from every source.
     explicit: dict[str, Any] = {}
-    explicit.update(_read_pyproject())
+    pyproject = _read_pyproject()
+    explicit.update(pyproject)
     explicit.update(_read_env_vars())
     explicit.update(overrides)
     if isinstance(explicit.get("broker"), str):
         explicit["broker"] = explicit["broker"].strip()
 
     # Validate before constructing — fail fast on typos and bad values.
-    _validate(explicit)
+    # broker_options has no environment variable: it comes whole from one source.
+    _validate(explicit, overrides if "broker_options" in overrides else pyproject)
     for list_field in ("verify_disabled_rules", "own_process"):
         if list_field in explicit:
             explicit[list_field] = tuple(explicit[list_field])
@@ -323,6 +325,11 @@ def _configured_broker_url(broker_options: object) -> str | None:
     env_dsn = _env_str("MODULITH_BROKER_DSN")
     if env_dsn is not None:
         return env_dsn
+    return _options_broker_url(broker_options)
+
+
+def _options_broker_url(broker_options: object) -> str | None:
+    """The connection URL ``broker_options`` itself names, ignoring the environment."""
     if isinstance(broker_options, dict):
         url = broker_options.get("url")
         if isinstance(url, str) and url:
@@ -1136,6 +1143,39 @@ _BUILTIN_BROKER_OPTION_KEYS = {
         "reclaim_min_idle_ms",
     },
 }
+_ALL_BUILTIN_BROKER_OPTION_KEYS = frozenset().union(*_BUILTIN_BROKER_OPTION_KEYS.values())
+
+
+def _validate_broker_option_keys(source: dict[str, Any], effective_broker: object) -> None:
+    """Reject a ``broker_options`` key the broker it was written for does not read.
+
+    The keys are checked against the broker their own source (pyproject.toml or
+    ``configure()`` arguments) selects, by name or inferred from that source's
+    own topology and URL, so an environment variable that switches brokers at
+    deploy time does not fail options tuned for the configured one. Options
+    whose source selects no broker are checked against every built-in broker's
+    keys when a built-in broker runs. A third-party broker's are not checked.
+    """
+    options = source.get("broker_options")
+    if not isinstance(options, dict):
+        return
+    broker = source.get("broker")
+    if isinstance(broker, str):
+        broker = broker.strip()
+    elif source.get("topology") == "processes":
+        broker = "database" if _options_broker_url(options) is not None else "shm"
+    if broker in _BUILTIN_BROKER_OPTION_KEYS:
+        label, known = (
+            f"broker_options keys for broker={broker!r}",
+            _BUILTIN_BROKER_OPTION_KEYS[broker],
+        )
+    elif broker is None and effective_broker in _BUILTIN_BROKER_OPTION_KEYS:
+        label, known = "broker_options keys", _ALL_BUILTIN_BROKER_OPTION_KEYS
+    else:
+        return
+    unknown = {str(key) for key in options} - known
+    if unknown:
+        raise ConfigurationError(_unknown_keys_message(label, unknown, known))
 
 
 def _unknown_keys_message(label: str, unknown: set[str], known: set[str] | frozenset[str]) -> str:
@@ -1148,8 +1188,12 @@ def _unknown_keys_message(label: str, unknown: set[str], known: set[str] | froze
     return f"Unknown {label}: {sorted(unknown)}. Valid keys: {sorted(known)}.{guidance}"
 
 
-def _validate(data: dict[str, Any]) -> None:
-    """Validate config values, raising ConfigurationError with guidance."""
+def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None = None) -> None:
+    """Validate config values, raising ConfigurationError with guidance.
+
+    ``broker_options_source`` is the source ``data["broker_options"]`` came
+    from, before environment variables applied; ``data`` itself by default.
+    """
     # Catch typos — unknown keys would silently fail otherwise.
     known = {f.name for f in fields(Configuration)} - {"explicit_keys"}
     unknown = set(data.keys()) - known
@@ -1221,17 +1265,9 @@ def _validate(data: dict[str, Any]) -> None:
         _validate_shm_broker_options(broker_options or {})
     if selected_broker == "database" and broker_options is not None:
         _validate_database_broker_options(broker_options)
-    if selected_broker in _BUILTIN_BROKER_OPTION_KEYS and broker_options is not None:
-        known_broker_keys = _BUILTIN_BROKER_OPTION_KEYS[selected_broker]
-        unknown = {str(key) for key in broker_options} - known_broker_keys
-        if unknown:
-            raise ConfigurationError(
-                _unknown_keys_message(
-                    f"broker_options keys for broker={selected_broker!r}",
-                    unknown,
-                    known_broker_keys,
-                )
-            )
+    _validate_broker_option_keys(
+        data if broker_options_source is None else broker_options_source, selected_broker
+    )
     payload_cap_maximum = _SHM_MAX_PAYLOAD_BYTES if selected_broker == "shm" else MAX_PAYLOAD_BYTES
     _validate_max_payload_bytes(
         os.environ.get(_MAX_PAYLOAD_BYTES_ENV),
