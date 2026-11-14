@@ -138,6 +138,26 @@ def test_proxy_forwards_post_body(proxy_app) -> None:
     assert resp.json() == {"got": {"x": 1}}
 
 
+@pytest.mark.parametrize("method", ["PROPFIND", "QUERY", "TRACE"])
+def test_proxy_forwards_any_method_a_worker_route_accepts(method: str) -> None:
+    """The catch-all listed seven methods, so the proxy answered 405 for any
+    other one, though the module's own route accepts it in a single process."""
+    up = FastAPI()
+
+    @up.api_route("/orders/dav", methods=["PROPFIND", "QUERY", "TRACE"])
+    async def dav(request: Request) -> dict[str, str]:
+        return {"method": request.method}
+
+    app = create_proxy_app(
+        [RoutingRule("/orders", "http://orders-worker")],
+        client=httpx.AsyncClient(transport=httpx.ASGITransport(app=up)),
+    )
+    with TestClient(app) as client:
+        resp = client.request(method, "/orders/dav")
+
+    assert (resp.status_code, resp.json()) == (200, {"method": method})
+
+
 def test_proxy_returns_404_for_unmatched_path(proxy_app) -> None:
     with TestClient(proxy_app) as client:
         resp = client.get("/inventory/thing")

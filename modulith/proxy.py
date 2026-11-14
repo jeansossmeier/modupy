@@ -647,14 +647,15 @@ def create_proxy_app(
                 return JSONResponse(body, status_code=503)
             return body
 
-    # ``include_in_schema=False``: FastAPI derives one operation id per *route*
-    # but emits one OpenAPI operation per *method*, so a single multi-method
-    # route yields seven operations sharing one id and FastAPI warns
-    # ("Duplicate Operation ID") once per collision while building the schema.
-    # A catch-all that forwards opaque bytes has nothing to describe anyway.
+    # ``methods=[]``: a route with no methods matches every one, so PROPFIND,
+    # QUERY or any other method reaches the worker, whose own route decides;
+    # ``operation_id`` spares FastAPI deriving one, which needs a method.
+    # ``include_in_schema=False``: a catch-all that forwards opaque bytes has
+    # nothing to describe.
     @app.api_route(
         "/{path:any_path}",
-        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+        methods=[],
+        operation_id="proxy",
         include_in_schema=False,
     )
     async def proxy(request: Request, path: str) -> Response:
