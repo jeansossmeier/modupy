@@ -662,7 +662,7 @@ When the runtime binds the store from `outbox_url`, it validates these keys and 
 | `completion_mode` | `"update"` | `"update"`, `"delete"` or `"archive"`, as above |
 | `claim_strategy` | `"lease"` | how concurrent sweepers coordinate: `"lease"`, `"advisory_lock"` (Postgres only) or `"none"` ([§7.4](#74-the-retry-loop)) |
 | `claim_lease_seconds` | 60 | how long a claimed batch belongs to one sweeper; at most 86400 (one day) |
-| `claim_batch_size` | 100 | records claimed per sweep |
+| `claim_batch_size` | 100 | records one sweep takes: claimed under `lease`, read under `advisory_lock` and `none` |
 | `dead_letter_after_attempts` | store's own setting, else 10 | attempts before a record is dead-lettered |
 | `retry_interval_seconds` | 30 | pause between sweeps |
 | `retry_stale_seconds` | 30 | minimum age of a record before the retry loop picks it up |
@@ -676,7 +676,7 @@ Any other key in the table is rejected at startup with a `ConfigurationError` th
 A background task started by the outbox plugin sweeps for incomplete publications:
 
 - On startup: one sweep with `older_than=timedelta(0)` over the records a previous process left incomplete. A record the dead process still holds, under a lease or an advisory lock, waits: the first sweep that runs after the lease expires or the lock's session ends retries it. Recovery is immediate, with no grace period for fresh records: under `lease`, a record published just before the sweep claims its batch is delivered behind the older records of that batch, because its own after-commit delivery finds it claimed and leaves it to the sweep. The cost is delay, not loss
-- During normal operation: a sweep every `retry_interval_seconds` (30 by default) over records at least `retry_stale_seconds` (30 by default) old, to avoid thrashing fresh events
+- During normal operation: a sweep every `retry_interval_seconds` (30 by default) over records at least `retry_stale_seconds` (30 by default) old, to avoid thrashing fresh events. A sweep that took a full batch of `claim_batch_size` records and delivered at least one of them is followed at once by the next, so a backlog drains without waiting an interval per batch; a batch whose records all failed, or are still waiting on their backoff or a full broker store, waits for the interval
 
 How a sweep finds its records depends on `claim_strategy`:
 
@@ -686,7 +686,7 @@ How a sweep finds its records depends on `claim_strategy`:
 
 A store without the matching capability falls back to the `find_incomplete` path.
 
-Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` and `modulith outbox failing`, and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
+Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes); the SQL store leaves records still waiting on their backoff out of the sweep's batch, so they never hold back a record that is due. Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` and `modulith outbox failing`, and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
 
 ### 7.5 Maintenance Operations
 

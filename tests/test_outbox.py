@@ -4479,12 +4479,14 @@ async def test_a_full_shm_store_hands_a_swept_route_claim_back_uncharged(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("strategy", "held_back"), [("lease", 2), ("none", 100)])
+@pytest.mark.parametrize("strategy", ["lease", "none"])
 async def test_routes_a_full_shm_store_holds_back_do_not_starve_newer_rows(
-    tmp_path: Path, strategy: str, held_back: int
+    tmp_path: Path, strategy: str
 ) -> None:
     """A held-back route moves behind newer rows in the sweep order, so a full
-    page of them cannot keep every sweep from reaching the rest."""
+    page of them (``claim_batch_size`` rows under every strategy) cannot keep
+    every sweep from reaching the rest."""
+    held_back = 2
     shm = await _full_shm_broker(tmp_path)
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{tmp_path / 'outbox.db'}", poolclass=NullPool
@@ -4516,8 +4518,9 @@ async def test_routes_a_full_shm_store_holds_back_do_not_starve_newer_rows(
             await store.save(route)
         await store.save(_make_pub(record, value=9))
 
-        for _ in range(2):
-            await outbox._sweep(timedelta(0))
+        # A page of held-back routes asks for no immediate re-sweep: nothing
+        # was delivered, so the loop must not spin while the store stays full.
+        assert [await outbox._sweep(timedelta(0)) for _ in range(2)] == [False, True]
 
         assert received == [9]
         pending = await store.find_incomplete(timedelta(0))

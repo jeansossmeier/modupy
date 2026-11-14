@@ -384,6 +384,26 @@ async def test_purge_completed_trims_the_archive_table(pg_engine) -> None:
     await store.dispose()
 
 
+async def test_purge_completed_takes_an_age_past_the_datetime_range(pg_engine) -> None:
+    """An age reaching before year 1 purges nothing and a negative one past
+    year 9999 purges every completed row; neither raises OverflowError."""
+
+    async def handler(evt: OutboxEvent) -> None:
+        return None
+
+    store = PostgresPublicationStore(engine=pg_engine)
+    done, archived = _pub(1, handler), _pub(2, handler)
+    for pub in (done, archived):
+        await store.save(pub)
+    await store.mark_complete(done.id)
+    await store.archive(archived.id)
+    try:
+        assert await store.purge_completed(timedelta.max) == 0
+        assert await store.purge_completed(timedelta.min) == 2
+    finally:
+        await store.dispose()
+
+
 @pytest.mark.parametrize("fenced_write", ["complete_claim", "fail_claim"])
 async def test_fenced_write_loses_to_a_peer_reclaim_it_did_not_see(
     pg_engine, fenced_write: str

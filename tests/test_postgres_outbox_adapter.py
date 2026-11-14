@@ -2211,13 +2211,13 @@ async def test_a_cancelled_delivery_whose_release_fails_still_stops(
     assert held == []
 
 
-async def test_a_listener_raising_cancelled_error_is_charged_like_an_interrupted_delivery(
+async def test_a_listener_raising_cancelled_error_is_charged_like_a_listener_failure(
     engine: Any,
 ) -> None:
     """A listener can raise CancelledError while nothing is stopping the
-    outbox, for instance by awaiting a task another component cancelled. Only
-    a stop releases the claim, so this row is charged when its lease lapses
-    and a listener that always does this dead-letters."""
+    outbox, for instance by awaiting a task another component cancelled. The
+    sweep records it as a failed attempt and releases the claim, so a listener
+    that always does this dead-letters, and the sweep itself carries on."""
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
 
@@ -2228,10 +2228,7 @@ async def test_a_listener_raising_cancelled_error_is_charged_like_an_interrupted
     pub = _pub(1, cancelled_from_inside)
     await store.save(pub)
 
-    sweep = asyncio.create_task(outbox._sweep(timedelta(0)))
-    with pytest.raises(asyncio.CancelledError):
-        await sweep
-    await _expire_claims(engine)
+    await outbox._sweep(timedelta(0))
 
     [again] = await store.claim_batch(
         owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
@@ -2510,13 +2507,38 @@ async def test_a_failing_rearm_costs_one_row_not_the_batch(
     assert await _claimable_ids(store) == set()
 
 
+class _NoBackoffFilterStore(PostgresPublicationStore):
+    """A store whose ``claim_batch`` takes no ``backoff_seconds``, as a custom
+    store may, so it claims rows still in backoff for the sweep to release."""
+
+    async def claim_batch(  # type: ignore[override]
+        self,
+        *,
+        owner: str,
+        batch_size: int,
+        lease_seconds: float,
+        older_than: timedelta,
+        exclude_ids: Any = (),
+        listeners: Any = None,
+    ) -> list[Any]:
+        return await super().claim_batch(
+            owner=owner,
+            batch_size=batch_size,
+            lease_seconds=lease_seconds,
+            older_than=older_than,
+            exclude_ids=exclude_ids,
+            listeners=listeners,
+        )
+
+
 async def test_a_failing_early_release_costs_one_row_not_the_batch(
     engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Rows still in backoff are released at once. A release that raises is
-    logged with the row's id and leaves that row to its lease; the later rows
-    of the batch are still released, and a ready row behind them delivered."""
-    store = PostgresPublicationStore(engine=engine)
+    """Rows still in backoff that a store claims are released at once. A
+    release that raises is logged with the row's id and leaves that row to its
+    lease; the later rows of the batch are still released, and a ready row
+    behind them delivered."""
+    store = _NoBackoffFilterStore(engine=engine)
     outbox.configure(
         store,
         JsonEventSerializer(),

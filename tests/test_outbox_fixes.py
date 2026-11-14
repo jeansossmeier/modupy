@@ -1,0 +1,777 @@
+"""Regression tests for outbox sweep and dispatch failures that stalled delivery.
+
+Each test's docstring states the contract it pins. They run the real outbox
+against ``PostgresPublicationStore`` on a file-backed aiosqlite database (see
+tests/test_postgres_outbox_adapter.py's ``engine`` fixture for why NullPool).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
+
+from modulith import EventPublication, event, hookimpl
+from modulith.adapters import postgres_outbox
+from modulith.adapters.postgres_outbox import (
+    Base,
+    EventPublicationArchiveRow,
+    EventPublicationRow,
+    PostgresPublicationStore,
+)
+from modulith.builtin import observability, outbox
+from modulith.runtime import _runtime
+from modulith.serializers import JsonEventSerializer
+
+
+@event
+@dataclass(frozen=True)
+class FixEvent:
+    value: int
+
+
+received: list[int] = []
+
+
+async def record(event: FixEvent) -> None:
+    received.append(event.value)
+
+
+async def cancels_on_666(event: FixEvent) -> None:
+    """Raise CancelledError the way a listener awaiting a task another
+    component cancelled does, while nothing cancels the delivering task."""
+    if event.value == 666:
+        future = asyncio.get_running_loop().create_future()
+        future.cancel()
+        await future
+    received.append(event.value)
+
+
+@pytest.fixture
+async def engine(tmp_path: Path) -> Any:
+    eng = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'fixes.db'}", poolclass=NullPool)
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield eng
+    await eng.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _reset() -> Any:
+    received.clear()
+    _runtime._reset_for_testing()
+    outbox._reset_for_testing()
+    postgres_outbox._reset_for_testing()
+    yield
+    _runtime._reset_for_testing()
+    outbox._reset_for_testing()
+    postgres_outbox._reset_for_testing()
+
+
+def _bootstrap_with_listener(*handlers: Any) -> None:
+    _runtime.configure(package="fixestest", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    assert _runtime.event_bus is not None
+    for handler in handlers:
+        _runtime.event_bus.register(FixEvent, handler)
+
+
+def _pub(value: int, handler: Any = record, **overrides: Any) -> EventPublication:
+    defaults: dict[str, Any] = dict(
+        id=uuid4(),
+        payload=JsonEventSerializer().serialize(FixEvent(value=value)),
+        event_type=f"{FixEvent.__module__}.{FixEvent.__qualname__}",
+        listener=outbox._listener_id(handler),
+        published_at=datetime.now(UTC),
+    )
+    defaults.update(overrides)
+    return EventPublication(**defaults)
+
+
+async def _wait_for(predicate: Any, timeout: float = 5.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not await predicate():
+        assert asyncio.get_running_loop().time() < deadline, "condition never held"
+        await asyncio.sleep(0.02)
+
+
+# ---------------------------------------------------------------------------
+# A listener that raises CancelledError
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("strategy", ["none", "lease"])
+async def test_a_listener_raising_cancelled_error_fails_without_ending_the_sweep(
+    engine: Any, strategy: str
+) -> None:
+    """A listener can raise CancelledError while nothing cancels the sweep (it
+    awaited a task cancelled elsewhere). That delivery fails like any listener
+    error, charged at once, and the sweep goes on to deliver the rows behind it."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(cancels_on_666)
+    poison = _pub(666, cancels_on_666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(poison)
+    healthy = _pub(1, cancels_on_666)
+    await store.save(healthy)
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+    row = await store.find_by_id(poison.id)
+    assert row is not None
+    assert (row.attempt_count, row.last_error) == (1, "CancelledError")
+
+
+async def test_the_retry_loop_outlives_a_listener_raising_cancelled_error(engine: Any) -> None:
+    """The retry loop keeps running after a listener raises CancelledError, and
+    under claim_strategy none the row is charged until it dead-letters."""
+    store = PostgresPublicationStore(engine=engine)
+    _bootstrap_with_listener(cancels_on_666)
+    poison = _pub(666, cancels_on_666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(poison)
+    healthy = _pub(1, cancels_on_666)
+    await store.save(healthy)
+
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        claim_strategy="none",
+        dead_letter_after_attempts=2,
+        retry_interval_seconds=0.02,
+        retry_stale_seconds=0.0,
+        max_retry_backoff_seconds=0.05,
+    )
+    task = outbox._retry_task
+    assert task is not None
+
+    async def dead_lettered() -> bool:
+        row = await store.find_by_id(poison.id)
+        return row is not None and row.attempt_count >= 2
+
+    await _wait_for(dead_lettered)
+    assert received == [1]
+    assert not task.done()
+    assert outbox._retry_task is task
+
+
+async def test_a_sweep_survives_a_cancelled_error_nothing_aimed_at_it(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A store call can raise CancelledError without the sweep's task being
+    cancelled (a driver awaiting a future cancelled elsewhere). The guarded
+    sweep contains it like any sweep error so the retry loop survives."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+
+    async def raises_cancelled(older_than: timedelta) -> list[EventPublication]:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(store, "find_incomplete", raises_cancelled)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._guarded_sweep(timedelta(0))
+
+    assert "outbox sweep failed" in caplog.text
+
+
+async def test_a_cancelled_sweep_still_stops(engine: Any) -> None:
+    """Cancelling the sweeping task itself, as a stop does, still propagates."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    entered = asyncio.Event()
+
+    async def hangs(event: FixEvent) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    _bootstrap_with_listener(hangs)
+    pub = _pub(1, hangs)
+    await store.save(pub)
+
+    sweep = asyncio.create_task(outbox._guarded_sweep(timedelta(0)))
+    await entered.wait()
+    sweep.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sweep
+    row = await store.find_by_id(pub.id)
+    assert row is not None and row.attempt_count == 0
+
+
+# ---------------------------------------------------------------------------
+# The dispatch span ends on every exit
+# ---------------------------------------------------------------------------
+
+
+class _LifecyclePlugin:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, BaseException | None]] = []
+
+    @hookimpl
+    def modulith_on_listener_dispatch(
+        self, event: Any, listener_name: str, publication: Any
+    ) -> None:
+        self.calls.append(("dispatch", None))
+
+    @hookimpl
+    def modulith_on_listener_error(
+        self, event: Any, listener_name: str, publication: Any, exception: BaseException
+    ) -> None:
+        self.calls.append(("error", exception))
+
+    @hookimpl
+    def modulith_on_listener_complete(
+        self, event: Any, listener_name: str, publication: Any, exception: BaseException | None
+    ) -> None:
+        self.calls.append(("complete", exception))
+
+
+@pytest.fixture
+def span_exporter(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(observability, "_tracer", provider.get_tracer("test"))
+    monkeypatch.setattr(observability, "_OTEL_AVAILABLE", True)
+    return exporter
+
+
+def _dispatch_spans(exporter: InMemorySpanExporter) -> list[Any]:
+    return [s for s in exporter.get_finished_spans() if s.name == "modulith.event.dispatch"]
+
+
+async def test_the_dispatch_span_ends_when_recording_the_listener_failure_fails(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter
+) -> None:
+    """A listener fails while the store is down, so recording the failure
+    raises too. The error and complete hooks still fire, so the dispatch span
+    ends and the next span is not parented to it."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    plugin = _LifecyclePlugin()
+    _runtime._extra_plugins.append(plugin)
+    listener_error = ValueError("listener failed")
+
+    async def fails(event: FixEvent) -> None:
+        raise listener_error
+
+    _bootstrap_with_listener(fails)
+    pub = _pub(1, fails)
+    await store.save(pub)
+
+    async def store_down(publication: EventPublication) -> bool:
+        raise ConnectionError("database is down")
+
+    monkeypatch.setattr(store, "record_attempt", store_down)
+
+    with pytest.raises(ConnectionError):
+        await outbox._dispatch_publication(pub)
+
+    assert plugin.calls == [
+        ("dispatch", None),
+        ("error", listener_error),
+        ("complete", listener_error),
+    ]
+    [span] = _dispatch_spans(span_exporter)
+    assert span.status.status_code is StatusCode.ERROR
+    assert not trace.get_current_span().get_span_context().is_valid
+
+
+async def test_the_dispatch_span_ends_when_a_stop_cancels_the_listener(
+    engine: Any, span_exporter: InMemorySpanExporter
+) -> None:
+    """A stop cancelling the listener mid-delivery still fires the complete
+    hook, so the dispatch span ends and its context is detached; it is not a
+    listener error, so the error hook stays silent."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    plugin = _LifecyclePlugin()
+    _runtime._extra_plugins.append(plugin)
+    entered = asyncio.Event()
+
+    async def hangs(event: FixEvent) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    _bootstrap_with_listener(hangs)
+    pub = _pub(1, hangs)
+    await store.save(pub)
+    current_after: list[bool] = []
+
+    async def deliver() -> None:
+        try:
+            await outbox._dispatch_publication(pub)
+        finally:
+            current_after.append(trace.get_current_span().get_span_context().is_valid)
+
+    task = asyncio.create_task(deliver())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert [name for name, _ in plugin.calls] == ["dispatch", "complete"]
+    assert isinstance(plugin.calls[1][1], asyncio.CancelledError)
+    assert len(_dispatch_spans(span_exporter)) == 1
+    assert current_after == [False]
+
+
+async def test_the_complete_hook_fires_when_recording_a_failed_completion_fails(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The listener succeeded but the completion write failed, and so did
+    recording that. The complete hook still fires, reporting the listener's
+    own success."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    plugin = _LifecyclePlugin()
+    _runtime._extra_plugins.append(plugin)
+    _bootstrap_with_listener(record)
+    pub = _pub(1)
+    await store.save(pub)
+
+    async def store_down(*args: Any) -> None:
+        raise ConnectionError("database is down")
+
+    monkeypatch.setattr(store, "mark_complete", store_down)
+    monkeypatch.setattr(store, "record_attempt", store_down)
+
+    with pytest.raises(ConnectionError):
+        await outbox._dispatch_publication(pub)
+
+    assert plugin.calls == [("dispatch", None), ("complete", None)]
+
+
+# ---------------------------------------------------------------------------
+# A losing sweeper never brings back a row a peer completed and removed
+# ---------------------------------------------------------------------------
+
+
+async def _count(engine: Any, table: Any) -> int:
+    async with engine.connect() as conn:
+        return int((await conn.execute(select(func.count()).select_from(table))).scalar_one())
+
+
+@pytest.mark.parametrize("mode", ["delete", "archive"])
+async def test_a_failed_duplicate_delivery_does_not_bring_back_a_removed_row(
+    engine: Any, mode: str
+) -> None:
+    """Under claim_strategy none two sweepers can read the same row. One
+    delivers it and the delete or archive completion removes it; the other's
+    duplicate delivery then fails (an idempotent listener refusing the
+    repeat). Recording that failure must not insert the row again, or later
+    sweeps redeliver it until it dead-letters."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store, JsonEventSerializer(), completion_mode=mode, claim_strategy="none", start_loop=False
+    )
+    calls: list[int] = []
+
+    async def refuses_repeats(event: FixEvent) -> None:
+        calls.append(event.value)
+        if len(calls) > 1:
+            raise RuntimeError("already processed")
+
+    _bootstrap_with_listener(refuses_repeats)
+    await store.save(_pub(1, refuses_repeats))
+    [snapshot_a] = await store.find_incomplete(timedelta(0))
+    [snapshot_b] = await store.find_incomplete(timedelta(0))
+
+    await outbox._dispatch_publication(snapshot_a)
+    await outbox._dispatch_publication(snapshot_b)
+    for _ in range(3):
+        await outbox._sweep(timedelta(0))
+
+    assert len(calls) == 2
+    assert await _count(engine, EventPublicationRow) == 0
+    assert await _count(engine, EventPublicationArchiveRow) == (1 if mode == "archive" else 0)
+
+
+async def test_archiving_an_id_already_archived_keeps_the_first_record(engine: Any) -> None:
+    """A row brought back after it was archived (by an older release, or by
+    hand) must still complete: archiving it again removes it and keeps the
+    archive record already there instead of failing on its primary key."""
+    store = PostgresPublicationStore(engine=engine)
+    pub = _pub(1)
+    await store.save(pub)
+    await store.archive(pub.id)
+    await store.save(pub)
+
+    await store.archive(pub.id)
+
+    assert await _count(engine, EventPublicationRow) == 0
+    assert await _count(engine, EventPublicationArchiveRow) == 1
+
+
+async def test_a_claimed_archive_of_an_id_already_archived_completes(engine: Any) -> None:
+    """The fenced archive completion (lease mode) is idempotent the same way."""
+    store = PostgresPublicationStore(engine=engine)
+    pub = _pub(1)
+    await store.save(pub)
+    await store.archive(pub.id)
+    await store.save(pub)
+    [claimed] = await store.claim_batch(
+        owner="me", batch_size=10, lease_seconds=60, older_than=timedelta(0)
+    )
+    assert claimed.claim_token is not None
+
+    assert await store.complete_claim(pub.id, claimed.claim_token, "archive") is True
+
+    assert await _count(engine, EventPublicationRow) == 0
+    assert await _count(engine, EventPublicationArchiveRow) == 1
+
+
+# ---------------------------------------------------------------------------
+# A sibling worker's backlog never fills this worker's sweep
+# ---------------------------------------------------------------------------
+
+
+async def sibling_listener(event: FixEvent) -> None:
+    raise AssertionError("runs only in the sibling module's worker")
+
+
+def _stub_advisory_lock(store: PostgresPublicationStore) -> None:
+    """SQLite has no pg_try_advisory_lock: grant every lock, keeping the real
+    find_incomplete and the real advisory sweep."""
+
+    async def try_lock(publication_id: Any) -> object:
+        return object()
+
+    async def unlock(handle: Any, publication_id: Any) -> None:
+        return None
+
+    store.supports_advisory_lock = True
+    store.try_lock_publication = try_lock  # type: ignore[method-assign]
+    store.unlock_publication = unlock  # type: ignore[method-assign]
+    store.check_advisory_lock_config = lambda: None  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock"])
+async def test_a_sibling_workers_backlog_does_not_starve_this_workers_rows(
+    engine: Any, strategy: str
+) -> None:
+    """In a process-per-module worker, 100 older rows only a sibling module's
+    worker delivers (its worker is down) must not fill this worker's sweep, or
+    its own rows are never retried. The lease sweep already narrows its claim
+    to the listeners this worker hosts; the find_incomplete sweeps must too."""
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock":
+        _stub_advisory_lock(store)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record, sibling_listener)
+    _runtime._listener_owners[sibling_listener] = "fixestest.billing"
+    _runtime.host_module("fixestest.orders")
+    old = datetime.now(UTC) - timedelta(hours=1)
+    for i in range(100):
+        await store.save(_pub(1000 + i, sibling_listener, published_at=old + timedelta(seconds=i)))
+    await store.save(_pub(7))
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [7]
+
+
+async def test_find_incomplete_narrows_to_the_given_listeners_and_broker_routes(
+    engine: Any,
+) -> None:
+    """``listeners`` keeps the rows of those listeners and broker-route rows,
+    which any worker may send, like ``claim_batch``'s filter."""
+    store = PostgresPublicationStore(engine=engine)
+    own, sibling = _pub(1), _pub(2, sibling_listener)
+    route = _pub(3, listener=outbox._BROKER_ROUTE_LISTENER_PREFIX + "memory://x")
+    for pub in (own, sibling, route):
+        await store.save(pub)
+
+    found = await store.find_incomplete(timedelta(0), listeners={outbox._listener_id(record)})
+
+    assert {p.id for p in found} == {own.id, route.id}
+    assert len(await store.find_incomplete(timedelta(0))) == 3
+
+
+# ---------------------------------------------------------------------------
+# A row the store cannot fully read or write never blocks the sweep
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stored", ["{not json", "[1, 2]"])
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_a_row_with_an_unreadable_trace_context_does_not_block_the_sweep(
+    engine: Any, strategy: str, stored: str
+) -> None:
+    """A stored trace context that is not JSON (written by another tool, or
+    corrupted) is dropped like a broker message's unreadable headers. It used
+    to raise inside the sweep's read, so no row was ever delivered again."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record)
+    bad = _pub(666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(bad)
+    await store.save(_pub(1))
+    async with engine.begin() as conn:
+        await conn.execute(
+            update(EventPublicationRow)
+            .where(EventPublicationRow.id == bad.id)
+            .values(trace_context=stored)
+        )
+
+    await outbox._sweep(timedelta(0))
+
+    assert sorted(received) == [1, 666]
+    row = await store.find_by_id(bad.id)
+    assert row is not None and row.trace_context is None
+
+
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_a_listener_error_the_database_cannot_store_is_still_recorded(
+    engine: Any, strategy: str
+) -> None:
+    """An error text with a lone surrogate (``os.fsdecode`` of an undecodable
+    file name) cannot be encoded for the database, and Postgres TEXT refuses a
+    NUL byte. The failure write raised, so the attempt was never charged and
+    the sweep never reached the rows behind it. Both are escaped instead."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    name = os.fsdecode(b"report-\xff.csv")
+
+    async def fails_on_666(event: FixEvent) -> None:
+        if event.value == 666:
+            raise FileNotFoundError(f"no such file: {name}\x00")
+        received.append(event.value)
+
+    _bootstrap_with_listener(fails_on_666)
+    bad = _pub(666, fails_on_666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(bad)
+    await store.save(_pub(1, fails_on_666))
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+    row = await store.find_by_id(bad.id)
+    assert row is not None
+    assert (row.attempt_count, row.last_error) == (1, r"no such file: report-\udcff.csv\x00")
+
+
+# ---------------------------------------------------------------------------
+# A backlog drains without waiting an interval per batch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("strategy", "backlog"), [("none", 105), ("lease", 25)])
+async def test_a_backlog_larger_than_a_batch_drains_without_waiting_an_interval_per_batch(
+    engine: Any, strategy: str, backlog: int
+) -> None:
+    """A sweep that took a full batch and delivered from it is followed at
+    once by the next, so a crashed process's backlog does not drain at one
+    batch per ``retry_interval_seconds`` (the none strategy's batch was a
+    fixed 100 rows, so its backlog here is larger than that)."""
+    store = PostgresPublicationStore(engine=engine)
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=5)
+    for value in range(backlog):
+        await store.save(_pub(value, published_at=old + timedelta(milliseconds=value)))
+
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        claim_strategy=strategy,
+        claim_batch_size=10,
+        retry_interval_seconds=3600,
+    )
+
+    async def drained() -> bool:
+        return len(received) == backlog
+
+    await _wait_for(drained, timeout=20.0)
+    assert sorted(received) == list(range(backlog))
+
+
+async def always_fails(event: FixEvent) -> None:
+    raise RuntimeError("downstream is down")
+
+
+@pytest.mark.parametrize("rows", ["in backoff", "failing"])
+@pytest.mark.parametrize("strategy", ["none", "lease"])
+async def test_a_full_batch_it_delivered_nothing_from_waits_for_the_interval(
+    engine: Any, strategy: str, rows: str
+) -> None:
+    """Only a sweep that delivered something asks for another at once: a full
+    batch of rows still inside their backoff, or of rows that all fail, must
+    not spin the loop or retry failures in a tight loop."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store, JsonEventSerializer(), claim_strategy=strategy, claim_batch_size=3, start_loop=False
+    )
+    _bootstrap_with_listener(always_fails)
+    for value in range(3):
+        if rows == "in backoff":
+            pub = _pub(value, always_fails, attempt_count=1, last_attempt_at=datetime.now(UTC))
+        else:
+            pub = _pub(value, always_fails)
+        await store.save(pub)
+
+    assert await outbox._sweep(timedelta(0)) is False
+
+
+@pytest.mark.parametrize("strategy", ["none", "lease"])
+async def test_only_a_full_batch_it_delivered_asks_for_another_sweep(
+    engine: Any, strategy: str
+) -> None:
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store, JsonEventSerializer(), claim_strategy=strategy, claim_batch_size=3, start_loop=False
+    )
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=5)
+    for value in range(4):
+        await store.save(_pub(value, published_at=old + timedelta(seconds=value)))
+
+    assert await outbox._sweep(timedelta(0)) is True
+    assert sorted(received) == [0, 1, 2]
+    assert await outbox._sweep(timedelta(0)) is False
+    assert sorted(received) == [0, 1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# Rows waiting on their backoff never fill a sweep's batch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_rows_waiting_on_their_backoff_do_not_crowd_a_due_row_out_of_the_batch(
+    engine: Any, strategy: str
+) -> None:
+    """Rows that failed 9 times sort by their last attempt, ahead of a row
+    published after it, yet their 256 s backoff has minutes to run. They must
+    not fill the batch, or the due row waits until they rotate (up to ~5 min)."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store, JsonEventSerializer(), claim_strategy=strategy, claim_batch_size=3, start_loop=False
+    )
+    _bootstrap_with_listener(record)
+    now = datetime.now(UTC)
+    for value in range(3):
+        await store.save(
+            _pub(
+                100 + value,
+                published_at=now - timedelta(minutes=10),
+                attempt_count=9,
+                last_attempt_at=now - timedelta(seconds=10 + value),
+            )
+        )
+    await store.save(_pub(1, published_at=now - timedelta(seconds=5)))
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+
+
+@pytest.mark.parametrize("cap", [300.0, 0.5, 1e12, float("inf"), float("nan"), -5.0])
+def test_the_store_never_waits_longer_than_the_sweeps_own_backoff(
+    cap: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Entry ``k - 1`` of the schedule the sweep hands the store is its own
+    backoff after ``k`` attempts; a row past the last entry is held to that
+    entry, never to more than its own backoff, so the store hides no due row."""
+    monkeypatch.setattr(outbox, "_max_retry_backoff_seconds", cap)
+    schedule = outbox._backoff_schedule()
+
+    assert 1 <= len(schedule) <= 32
+    for attempts in range(1, 80):
+        retry = outbox._retry_schedule(_pub(1, attempt_count=attempts))
+        assert retry is not None
+        if attempts <= len(schedule):
+            assert schedule[attempts - 1] == retry[1]
+        else:
+            assert schedule[-1] <= retry[1]
+
+
+async def test_backoff_seconds_selects_only_rows_past_their_backoff(engine: Any) -> None:
+    """A row attempted k times is due ``backoff_seconds[k - 1]`` after its
+    last attempt, the last entry covering every higher count, and a
+    never-attempted row is due at once."""
+    store = PostgresPublicationStore(engine=engine)
+    now = datetime.now(UTC)
+    rows = {
+        "never attempted": _pub(1),
+        "1 attempt, 1 s backoff over": _pub(
+            2, attempt_count=1, last_attempt_at=now - timedelta(seconds=3)
+        ),
+        "2 attempts, 2 s backoff running": _pub(
+            3, attempt_count=2, last_attempt_at=now - timedelta(seconds=1)
+        ),
+        "5 attempts, last backoff over": _pub(
+            4, attempt_count=5, last_attempt_at=now - timedelta(seconds=10)
+        ),
+        "5 attempts, last backoff running": _pub(
+            5, attempt_count=5, last_attempt_at=now - timedelta(seconds=2)
+        ),
+    }
+    for pub in rows.values():
+        await store.save(pub)
+    due = {
+        rows[name].id
+        for name in (
+            "never attempted",
+            "1 attempt, 1 s backoff over",
+            "5 attempts, last backoff over",
+        )
+    }
+    schedule = [1.0, 2.0, 4.0]
+
+    found = await store.find_incomplete(timedelta(0), backoff_seconds=schedule)
+    claimed = await store.claim_batch(
+        owner="me",
+        batch_size=10,
+        lease_seconds=60,
+        older_than=timedelta(0),
+        backoff_seconds=schedule,
+    )
+
+    assert {p.id for p in found} == due
+    assert {p.id for p in claimed} == due
+
+
+# ---------------------------------------------------------------------------
+# Purging with an age past the datetime range
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("older_than", "purged"),
+    [
+        (timedelta(days=800_000), 0),
+        (timedelta.max, 0),
+        (timedelta(days=-800_000), 2),
+        (timedelta.min, 2),
+    ],
+)
+async def test_purging_with_an_age_past_the_datetime_range_does_not_raise(
+    engine: Any, older_than: timedelta, purged: int
+) -> None:
+    """No row is older than an age that reaches back before year 1, and every
+    completed row is older than a negative one past year 9999."""
+    store = PostgresPublicationStore(engine=engine)
+    done, archived, open_row = _pub(1), _pub(2), _pub(3)
+    for pub in (done, archived, open_row):
+        await store.save(pub)
+    await store.mark_complete(done.id)
+    await store.archive(archived.id)
+
+    assert await store.purge_completed(older_than) == purged
+    assert await store.count_open() == 1

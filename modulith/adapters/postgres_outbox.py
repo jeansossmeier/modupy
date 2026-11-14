@@ -429,8 +429,72 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
         attempt_count=row.attempt_count,
         last_error=row.last_error,
         last_attempt_at=_aware(row.last_attempt_at),
-        trace_context=None if row.trace_context is None else json.loads(row.trace_context),
+        trace_context=_stored_trace_context(row.trace_context),
     )
+
+
+def _stored_trace_context(text: str | None) -> dict[str, str] | None:
+    """The row's stored trace carrier; None when it is missing or not a JSON
+    object.
+
+    Another writer or a corrupted value must not fail the read: it would
+    raise inside the sweep's claim and block every row, as the broker's
+    unreadable headers do not."""
+    if text is None:
+        return None
+    try:
+        carrier = json.loads(text)
+    except ValueError:
+        return None
+    return carrier if isinstance(carrier, dict) else None
+
+
+def _hosted_rows(listeners: Collection[str]) -> Any:
+    """Rows for these listener ids, and broker-route rows any worker may send."""
+    return or_(
+        EventPublicationRow.listener.in_(listeners),
+        EventPublicationRow.listener.startswith(BROKER_ROUTE_LISTENER_PREFIX, autoescape=True),
+    )
+
+
+def _due_rows(backoff_seconds: Sequence[float], now: datetime) -> Any:
+    """Rows past their retry backoff. A row attempted ``k`` times waits
+    ``backoff_seconds[k - 1]`` after its last attempt (or its publish), the
+    last entry covering every higher count; a never-attempted row is due."""
+    anchor = func.coalesce(EventPublicationRow.last_attempt_at, EventPublicationRow.published_at)
+    attempts = EventPublicationRow.attempt_count
+    *counted, rest = backoff_seconds
+    return or_(
+        attempts == 0,
+        *(
+            and_(attempts == k, anchor <= now - timedelta(seconds=wait))
+            for k, wait in enumerate(counted, start=1)
+        ),
+        and_(attempts > len(counted), anchor <= now - timedelta(seconds=rest)),
+    )
+
+
+async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
+    """Copy a delivered row to the archive table and delete it; the caller
+    commits. An id already archived keeps its first record, so a row brought
+    back after it was archived still completes instead of failing on the
+    archive's primary key and being redelivered."""
+    if await s.get(EventPublicationArchiveRow, row.id) is None:
+        s.add(
+            EventPublicationArchiveRow(
+                id=row.id,
+                event_type=row.event_type,
+                payload=row.payload,
+                listener=row.listener,
+                published_at=row.published_at,
+                completed_at=datetime.now(UTC),
+                attempt_count=row.attempt_count,
+                last_error=row.last_error,
+                last_attempt_at=row.last_attempt_at,
+                trace_context=row.trace_context,
+            )
+        )
+    await s.delete(row)
 
 
 _INTERRUPTED_DELIVERY = "delivery interrupted: its claim lapsed before the listener finished"
@@ -631,14 +695,17 @@ class PostgresPublicationStore:
 
         Inside a bound transaction: enlist the row in that session so it
         commits atomically, and queue its id for after-commit dispatch.
-        Outside a transaction (retry/failure re-save): a *guarded partial
+        Outside a transaction (reopening a dead-lettered row, or a failure
+        re-save from a caller without ``record_attempt``): a *guarded partial
         upsert* — insert if new, otherwise update only the mutable
         attempt/error/dead-letter fields. It never reopens an
         already-completed row: a stale failed re-save (e.g. the crash sweep
         racing the after-commit task) must not resurrect a delivered
         publication by blanking ``completed_at``. Reopening a dead-lettered
         row clears ``dispatch_started``, so the fresh budget is not charged
-        for an interruption from before the row died.
+        for an interruption from before the row died. The outbox records an
+        unclaimed delivery's failed attempt with ``record_attempt``, which
+        never inserts a row the delete or archive completion removed.
         """
         session = _bound_session()
         dead = publication.attempt_count >= self.dead_letter_after_attempts
@@ -673,6 +740,33 @@ class PostgresPublicationStore:
             existing.is_dead_lettered = dead
             await s.commit()
 
+    async def record_attempt(self, publication: EventPublication) -> bool:
+        """Write a failed attempt (``attempt_count``, ``last_error``,
+        ``last_attempt_at``, dead-letter flag) to an unclaimed delivery's row.
+
+        Unlike ``save`` it never inserts: a single conditional UPDATE lands
+        only while the row is stored and incomplete. False when it is not,
+        because a peer sweeper delivered the row first and completed it or,
+        under the delete and archive completion modes, removed it; inserting
+        it again would have it delivered again until it dead-lettered."""
+        dead = publication.attempt_count >= self.dead_letter_after_attempts
+        async with self._open_session() as s:
+            result = await s.execute(
+                update(EventPublicationRow)
+                .where(
+                    EventPublicationRow.id == publication.id,
+                    EventPublicationRow.completed_at.is_(None),
+                )
+                .values(
+                    attempt_count=publication.attempt_count,
+                    last_error=publication.last_error,
+                    last_attempt_at=_to_utc(publication.last_attempt_at),
+                    is_dead_lettered=dead,
+                )
+            )
+            await s.commit()
+            return bool(cast(CursorResult[Any], result).rowcount)
+
     async def mark_complete(self, publication_id: UUID) -> None:
         async with self._open_session() as s:
             row = await s.get(EventPublicationRow, publication_id)
@@ -680,9 +774,22 @@ class PostgresPublicationStore:
                 row.completed_at = datetime.now(UTC)
                 await s.commit()
 
-    async def find_incomplete(self, older_than: timedelta) -> list[EventPublication]:
-        """Return up to 100 *retryable* incomplete publications, least-recently-
-        attempted first (never-attempted rows sort by ``published_at``).
+    async def find_incomplete(
+        self,
+        older_than: timedelta,
+        *,
+        listeners: Collection[str] | None = None,
+        limit: int = 100,
+        backoff_seconds: Sequence[float] | None = None,
+    ) -> list[EventPublication]:
+        """Return up to ``limit`` (100) *retryable* incomplete publications,
+        least-recently-attempted first (never-attempted rows sort by
+        ``published_at``). The outbox passes its ``claim_batch_size``.
+
+        ``listeners`` and ``backoff_seconds`` narrow the rows as
+        ``claim_batch``'s do: a process-per-module worker passes the listener
+        ids it hosts, so a sibling worker's backlog never fills the window and
+        hides its own rows. ``None`` returns every row.
 
         Dead-lettered rows are excluded at the SQL level so the LIMIT 100 window
         is never starved by exhausted records that the sweep would only skip —
@@ -711,7 +818,8 @@ class PostgresPublicationStore:
         at-least-once and listeners must be idempotent (see the outbox
         plugin's correctness properties).
         """
-        cutoff = datetime.now(UTC) - older_than
+        now = datetime.now(UTC)
+        cutoff = now - older_than
         async with self._open_session() as s:
             stmt = (
                 select(EventPublicationRow)
@@ -726,8 +834,12 @@ class PostgresPublicationStore:
                         EventPublicationRow.published_at,
                     )
                 )
-                .limit(100)
+                .limit(limit)
             )
+            if listeners is not None:
+                stmt = stmt.where(_hosted_rows(listeners))
+            if backoff_seconds:
+                stmt = stmt.where(_due_rows(backoff_seconds, now))
             if self._supports_skip_locked:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = (await s.execute(stmt)).scalars().all()
@@ -738,21 +850,7 @@ class PostgresPublicationStore:
             row = await s.get(EventPublicationRow, publication_id)
             if row is None:
                 return
-            s.add(
-                EventPublicationArchiveRow(
-                    id=row.id,
-                    event_type=row.event_type,
-                    payload=row.payload,
-                    listener=row.listener,
-                    published_at=row.published_at,
-                    completed_at=datetime.now(UTC),
-                    attempt_count=row.attempt_count,
-                    last_error=row.last_error,
-                    last_attempt_at=row.last_attempt_at,
-                    trace_context=row.trace_context,
-                )
-            )
-            await s.delete(row)
+            await _move_to_archive(s, row)
             await s.commit()
 
     async def delete(self, publication_id: UUID) -> None:
@@ -919,6 +1017,7 @@ class PostgresPublicationStore:
         older_than: timedelta,
         exclude_ids: Collection[UUID] = (),
         listeners: Collection[str] | None = None,
+        backoff_seconds: Sequence[float] | None = None,
     ) -> list[EventPublication]:
         """Atomically claim up to ``batch_size`` claimable rows and COMMIT
         before returning — the caller (the outbox retry loop) dispatches only
@@ -955,6 +1054,11 @@ class PostgresPublicationStore:
         only rows for those, and broker-route rows (any worker may send them),
         are claimed, so a sibling worker's rows are left alone and never
         occupy a batch slot. ``None`` claims every row.
+
+        ``backoff_seconds`` is the outbox's retry backoff by attempt count
+        (the wait after a row's k-th attempt is entry ``k - 1``, the last
+        entry covering every higher count): only rows past it are claimed, so
+        rows still waiting never fill a batch and keep due rows out of it.
         """
         now = datetime.now(UTC)
         cutoff = now - older_than
@@ -981,14 +1085,9 @@ class PostgresPublicationStore:
         if exclude_ids:
             stmt = stmt.where(EventPublicationRow.id.not_in(exclude_ids))
         if listeners is not None:
-            stmt = stmt.where(
-                or_(
-                    EventPublicationRow.listener.in_(listeners),
-                    EventPublicationRow.listener.startswith(
-                        BROKER_ROUTE_LISTENER_PREFIX, autoescape=True
-                    ),
-                )
-            )
+            stmt = stmt.where(_hosted_rows(listeners))
+        if backoff_seconds:
+            stmt = stmt.where(_due_rows(backoff_seconds, now))
         if not self._supports_skip_locked:
             return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
         stmt = stmt.with_for_update(skip_locked=True)
@@ -1213,21 +1312,7 @@ class PostgresPublicationStore:
             if mode == "delete":
                 await s.delete(row)
             elif mode == "archive":
-                s.add(
-                    EventPublicationArchiveRow(
-                        id=row.id,
-                        event_type=row.event_type,
-                        payload=row.payload,
-                        listener=row.listener,
-                        published_at=row.published_at,
-                        completed_at=datetime.now(UTC),
-                        attempt_count=row.attempt_count,
-                        last_error=row.last_error,
-                        last_attempt_at=row.last_attempt_at,
-                        trace_context=row.trace_context,
-                    )
-                )
-                await s.delete(row)
+                await _move_to_archive(s, row)
             else:
                 row.completed_at = datetime.now(UTC)
             await s.commit()
@@ -1391,8 +1476,16 @@ class PostgresPublicationStore:
         holds no completed rows at all: purging only the primary table would
         report a truthful-looking zero every night while the archive grows
         without bound.
+
+        An age reaching past the datetime range purges nothing, or every
+        completed row when it is negative, instead of raising.
         """
-        cutoff = datetime.now(UTC) - older_than
+        try:
+            cutoff = datetime.now(UTC) - older_than
+        except OverflowError:
+            cutoff = (datetime.min if older_than > timedelta(0) else datetime.max).replace(
+                tzinfo=UTC
+            )
         purged = 0
         async with self._open_session() as s:
             for table in (EventPublicationRow, EventPublicationArchiveRow):

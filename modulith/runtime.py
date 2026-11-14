@@ -385,8 +385,23 @@ class Runtime:
                         event_type.__qualname__,
                     )
                 self._event_bus.register(event_type, handler)
+                self._refresh_owned_outbox_allowlist()
             else:
                 self._pending_listeners.append((event_type, handler))
+
+    def _refresh_owned_outbox_allowlist(self) -> None:
+        """Re-derive the deserialization allowlist of the outbox store
+        ``bind_configured_outbox`` built from the live bus, so the durable rows
+        of a listener registered after the bind are delivered, not refused."""
+        from .builtin import outbox
+        from .serializers import JsonEventSerializer
+
+        owned = self._owned_outbox
+        if owned is None or self._event_bus is None or outbox._store is not owned[0]:
+            return
+        outbox._serializer = JsonEventSerializer(
+            allowed_event_types=self.local_event_types(self._event_bus)
+        )
 
     def mark_consumer_built(self) -> None:
         """Record that a worker fixed its broker subscriptions from the current listeners."""
@@ -498,7 +513,7 @@ class Runtime:
         ``configure()`` that raises leaves no store or engine behind. The
         serializer admits only the event types of this process's local
         listeners on ``bus`` (default: the installed bus), the only rows it
-        may deserialize. The claim, retry,
+        may deserialize; a listener registered later adds its own. The claim, retry,
         dead-letter and completion settings of ``outbox_options`` are applied
         by the same ``configure()`` call that
         binds the store, so no after-commit dispatch runs without them. That
