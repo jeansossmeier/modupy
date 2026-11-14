@@ -129,6 +129,42 @@ async def test_durable_persist_failure_ends_publish_span_with_error(
     assert observability._publish_span.get() is None
 
 
+class _UnprintableError(Exception):
+    """An exception whose text cannot be produced, like a third-party one whose
+    ``__str__`` formats a missing attribute."""
+
+    def __str__(self) -> str:
+        raise AttributeError("detail")
+
+
+class UnprintableFailingStore(FailingStore):
+    async def save(self, publication: Any) -> None:
+        raise _UnprintableError
+
+
+async def test_a_persist_failure_whose_text_cannot_be_produced_still_ends_the_publish_span(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    configure(package="modulith_w3r4obs_metatest", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    assert _runtime.event_bus is not None
+    _runtime.event_bus.register(DurableEvt, _noop_listener)
+    outbox.configure(UnprintableFailingStore(), JsonEventSerializer(), start_loop=False)
+
+    token = outbox._current_session.set(object())
+    try:
+        with pytest.raises(_UnprintableError):
+            await _runtime.publish(DurableEvt(x=1))
+    finally:
+        outbox._current_session.reset(token)
+
+    spans = _publish_spans(span_exporter)
+    assert len(spans) == 1, "publish span was never ended (leaked, not exported)"
+    assert spans[0].status.status_code is StatusCode.ERROR
+    assert spans[0].status.description == "_UnprintableError()"
+    assert observability._publish_span.get() is None
+
+
 async def test_direct_broker_route_failure_ends_publish_span_with_error(
     span_exporter: InMemorySpanExporter,
 ) -> None:

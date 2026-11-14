@@ -186,6 +186,52 @@ async def test_listener_error_marks_dispatch_span_error(make_fake_app, span_expo
     assert any(e.name == "exception" for e in span.events)
 
 
+async def test_a_listener_error_whose_text_cannot_be_produced_still_ends_its_dispatch_span(
+    make_fake_app, span_exporter
+) -> None:
+    """OTel's ``record_exception`` and the status text both need ``str()`` of
+    the exception; one whose ``__str__`` raises must not leave the span open."""
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event, publish
+
+                @event
+                @dataclass(frozen=True)
+                class Boom:
+                    msg: str
+
+                async def detonate() -> None:
+                    await publish(Boom(msg="x"))
+            """,
+            "inventory": """
+                from modulith import listener
+                from fakeapp.orders import Boom
+
+                class UnprintableError(Exception):
+                    def __str__(self) -> str:
+                        raise AttributeError("detail")
+
+                @listener
+                async def explode(evt: Boom) -> None:
+                    raise UnprintableError
+            """,
+        }
+    )
+    configure(package="fakeapp")
+    import fakeapp.inventory as inventory
+    import fakeapp.orders as orders
+
+    with pytest.raises(inventory.UnprintableError):
+        await orders.detonate()
+
+    dispatch_spans = _spans_by_name(span_exporter, "modulith.event.dispatch")
+    assert len(dispatch_spans) == 1, "dispatch span was never ended (leaked, not exported)"
+    assert dispatch_spans[0].status.status_code is StatusCode.ERROR
+    assert dispatch_spans[0].status.description == "UnprintableError()"
+
+
 # ---------------------------------------------------------------------------
 # A span started inside a listener belongs to that listener's dispatch span
 # ---------------------------------------------------------------------------

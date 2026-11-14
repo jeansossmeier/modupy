@@ -1489,6 +1489,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `testing.py` | ✅ | pytest plugin entry points (Phase 2) |
 | `__main__.py` | ✅ | `python -m modulith`, the same entry point as the `modulith` command |
 | `_claims.py` | ✅ | Claim strategies (`lease`, `advisory_lock`, `none`) and the store capabilities the outbox sweep checks for |
+| `_errors.py` | ✅ | The text of an application's exception for logs, spans and stored errors, even when its `__str__` raises |
 | `_health_failures.py` | ✅ | Broker-operation failures that hold a consumer's health at `degraded` |
 | `_shutdown.py` | ✅ | Bounded cancellation for consumer shutdown |
 | `extract.py` | ✅ | `modulith extract`: scaffold a standalone service from one module |

@@ -398,3 +398,26 @@ async def test_publish_logs_every_failing_listener_and_reraises_the_first(caplog
     failures = [r.getMessage() for r in caplog.records if "failed for BusEvent" in r.getMessage()]
     assert any("fails_first" in message for message in failures)
     assert any("fails_second" in message for message in failures)
+
+
+async def test_publish_logs_a_listener_failure_whose_text_cannot_be_produced(caplog) -> None:
+    """A listener exception whose ``__str__`` raises is still logged (by its
+    repr) and re-raised; formatting it must not lose the log line."""
+    bus = InMemoryEventBus()
+
+    class UnprintableError(Exception):
+        def __str__(self) -> str:
+            raise AttributeError("detail")
+
+    async def fails(event: BusEvent) -> None:
+        raise UnprintableError
+
+    bus.register(BusEvent, fails)
+
+    with caplog.at_level(logging.ERROR, logger="modulith.event_bus"):
+        with pytest.raises(UnprintableError):
+            await bus.publish(BusEvent(n=1))
+
+    failures = [r.getMessage() for r in caplog.records if "failed for BusEvent" in r.getMessage()]
+    assert len(failures) == 1
+    assert failures[0].endswith(": UnprintableError()")

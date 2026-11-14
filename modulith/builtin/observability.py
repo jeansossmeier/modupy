@@ -54,12 +54,14 @@ of every delivery, after commit or on retry, is parented to that span.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from contextvars import ContextVar, Token
 from typing import Any
 
 from modulith import EventPublication, __version__, hookimpl
+from modulith._errors import exception_text
 from modulith.types import EventPublishReceipt
 
 logger = logging.getLogger("modulith.observability")
@@ -188,8 +190,7 @@ def modulith_on_publish_error(event: Any, exception: BaseException) -> None:
         return
     duration_ms = (time.monotonic() - _publish_start.get()) * 1000
     span.set_attribute("modulith.duration_ms", duration_ms)
-    span.record_exception(exception)
-    span.set_status(Status(StatusCode.ERROR, str(exception)))
+    _mark_error(span, exception)
     span.end()
     _publish_span.set(None)
 
@@ -251,14 +252,25 @@ def modulith_on_listener_complete(
         return
     _dispatch_span.set(None)
     if exception is not None:
-        span.record_exception(exception)
-        span.set_status(Status(StatusCode.ERROR, str(exception)))
+        _mark_error(span, exception)
     span.end()
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _mark_error(span: Any, exception: BaseException) -> None:
+    """Record *exception* on *span* and set its ERROR status.
+
+    OTel's ``record_exception`` formats the exception's text; one whose
+    ``__str__`` raises must still leave a span the caller can end, and must not
+    replace the error the listener or publish raised.
+    """
+    with contextlib.suppress(Exception):  # the status below still names it
+        span.record_exception(exception)
+    span.set_status(Status(StatusCode.ERROR, exception_text(exception)))
 
 
 def _publish_trace_context() -> dict[str, str] | None:

@@ -23,6 +23,8 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
+from ._errors import exception_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -134,7 +136,7 @@ class InMemoryEventBus:
                     "listener %s failed for %s: %s",
                     getattr(handler, "__qualname__", repr(handler)),
                     type(event).__name__,
-                    result,
+                    exception_text(result),
                 )
                 if first_error is None:
                     first_error = result
