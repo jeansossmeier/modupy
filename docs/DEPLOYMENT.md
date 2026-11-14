@@ -1787,17 +1787,22 @@ target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
 Each re-add trims the stream to `MODULITH_STREAM_MAXLEN` entries, oldest first,
 so a run re-adds entries, oldest first, only while the group's backlog stays at
-most half of that cap: the oldest entry the group has not yet read and
-acknowledged, and every entry after it. Entries a stopped worker has not read, a
-pending entry, and the run's own re-adds all count; on a stream with no group
-every entry counts. When the backlog reaches half the cap, the rest stay in the
-dead stream, and the command names the target in the same error and exits 1.
-Run it again once the consumers have caught up. The other half is left for the
-events published after the run: once they fill it, they trim the oldest
-entries, unread re-adds included, as for any backlog (see the Redis durability
-caveat above). So run it while the consumers are running, and with the workers'
-`MODULITH_STREAM_MAXLEN`: a larger value here lets the run leave more than half
-of the workers' cap unread.
+most half of that cap, and at most 1000 entries: the oldest entry the group has
+not yet read and acknowledged, and every entry after it. Entries a stopped
+worker has not read, a pending entry, and the run's own re-adds all count; on a
+stream with no group every entry counts. When the backlog reaches that limit,
+the rest stay in the dead stream, and the command names the target in the same
+error and exits 1. Run it again once the consumers have caught up. The rest of
+the stream is left for the events published after the run: once they fill it,
+they trim the oldest entries, unread re-adds included, as for any backlog (see
+the Redis durability caveat above). So run it while the consumers are running,
+and with the workers' `MODULITH_STREAM_MAXLEN`: a larger value here lets the
+run leave more than half of the workers' cap unread. The 1000-entry limit keeps
+each of the command's Redis scripts short (a few milliseconds) however long the
+stream is. If Redis does not answer within the client's socket timeout, the
+command prints `error: the broker did not answer in time` and exits 1; the
+batch it was waiting on may have finished anyway, so list the dead letters to
+see what is left.
 
 **Consuming (every broker):**
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again

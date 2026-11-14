@@ -4482,6 +4482,31 @@ def test_broker_dead_letter_retry_all_exits_1_rather_than_trim_unread_events(
         client.close()
 
 
+@pytest.mark.integration
+def test_broker_dead_letter_retry_all_reports_a_redis_timeout_in_one_line(
+    redis_dead_letter_project, redis_url, monkeypatch
+):
+    """A retry whose script outlived the client's socket timeout ended in a
+    redis TimeoutError traceback, although Redis went on to finish it."""
+    import redis
+
+    separator = "&" if "?" in redis_url else "?"
+    monkeypatch.setenv("REDIS_URL", f"{redis_url}{separator}socket_timeout=0.3")
+    client = redis.Redis.from_url(redis_url)
+    try:
+        # Reads still answer; the retry's script waits out the pause.
+        client.execute_command("CLIENT", "PAUSE", 3000, "WRITE")
+        result = runner.invoke(app, ["broker", "dead-letter", "--retry-all"])
+    finally:
+        client.execute_command("CLIENT", "UNPAUSE")
+        client.close()
+
+    assert result.exit_code == 1, result.output
+    assert result.stderr.startswith("error: the broker did not answer in time (")
+    assert result.stderr.count("\n") == 1
+    assert "Some may have been resubmitted: list them to see what is left." in result.stderr
+
+
 # ---------------------------------------------------------------------------
 # modulith migrate
 # ---------------------------------------------------------------------------

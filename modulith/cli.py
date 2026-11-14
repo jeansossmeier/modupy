@@ -1946,10 +1946,12 @@ def broker_dead_letter(
     brokers. On redis-streams, `--retry-all` resubmits a target only when
     its stream has one consumer group, and only while the entries its
     consumers have not read and acknowledged, re-adds included, stay at most
-    half of max_stream_len. It exits 1 naming any target it left entries of:
-    run it again once the consumers have caught up. New events fill the other
-    half before a trim reaches those entries; a larger burst still trims them,
-    as for any backlog. Run it with the workers' MODULITH_STREAM_MAXLEN.
+    half of max_stream_len and at most 1000. It exits 1 naming any target it
+    left entries of: run it again once the consumers have caught up. New events
+    fill the rest of the stream before a trim reaches those entries; a larger
+    burst still trims them, as for any backlog. Run it with the workers'
+    MODULITH_STREAM_MAXLEN. A broker that does not answer in time ends it with
+    exit 1.
     """
     # The flag conflict is an argument error: report it before any environment check.
     if retry_all and list_dead:
@@ -1996,7 +1998,17 @@ def broker_dead_letter(
                 return dead
             after = page[-1].cursor
 
-    outcome = asyncio.run(run())
+    try:
+        outcome = asyncio.run(run())
+    except Exception as exc:
+        # Matched by name: redis.exceptions.TimeoutError is no builtin TimeoutError.
+        if type(exc).__name__ != "TimeoutError":
+            raise
+        done = (
+            " Some may have been resubmitted: list them to see what is left." if retry_all else ""
+        )
+        typer.echo(f"error: the broker did not answer in time ({exc}).{done}", err=True)
+        raise typer.Exit(code=1) from exc
     if isinstance(outcome, int):
         typer.echo(f"resubmitted {outcome} dead-lettered message(s)")
         return

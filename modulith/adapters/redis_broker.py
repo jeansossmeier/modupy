@@ -129,6 +129,9 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SOCKET_TIMEOUT_MARGIN_S = 5.0
 # Most of one consumer's pending entries examined per purge_trimmed_pending call.
 _PURGE_SCAN_LIMIT = 1000
+# Most backlog entries a dead-letter retry leaves. Its script copies up to twice
+# as many per consumer group to count them, so this bounds how long it blocks Redis.
+_RETRY_MAX_BACKLOG = 1000
 
 
 def _env(name: str) -> str | None:
@@ -818,7 +821,7 @@ class RedisStreamsBroker:
             return []
         return sorted(_cursor_str(group["name"]) for group in groups)
 
-    async def _resubmit(self, dead_stream: str, stream: str) -> tuple[int, bool]:
+    async def _resubmit(self, dead_stream: str, stream: str, limit: int) -> tuple[int, bool]:
         """Move our entries (``_ours``) present now from ``dead_stream`` back to
         ``stream``, oldest first; return how many moved and whether some were
         left for want of room.
@@ -827,20 +830,21 @@ class RedisStreamsBroker:
         consumer group has not yet read and acknowledged only after every entry
         older than it: the group's backlog is that entry and every later one. A
         run re-adds only while the largest group's backlog, its re-adds
-        included, stays at most half of ``max_stream_len``, so its own re-adds
-        never trim that backlog and the other half stays free for the events
-        published after it. With no group every entry counts, since a group
-        created later starts from the beginning of the stream. Each batch runs
-        as one script, so the room it measures still holds when it re-adds, and
-        a dead letter is deleted only after its re-add succeeded.
+        included, stays at most ``limit``, at most half of ``max_stream_len``,
+        so its own re-adds never trim that backlog and the other half stays
+        free for the events published after it. With no group every entry
+        counts, since a group created later starts from the beginning of the
+        stream. Each batch runs as one script, so the room it measures still
+        holds when it re-adds, and a dead letter is deleted only after its
+        re-add succeeded.
         """
         newest = await self._client.xrevrange(dead_stream, count=1)
         if not newest:
             return 0, False
         start, moved = "-", 0
         while True:
-            # shortcut: the script copies up to max_stream_len // 2 backlog entries to count
-            # them, which blocks Redis for long on a large cap; bound it if that shows up.
+            # shortcut: the count copies whole entries, so a backlog of large payloads makes
+            # each script slower; count ids only (XINFO GROUPS lag, Redis 7) if that shows up.
             count, stopped, last = await self._client.eval(
                 """
                 local entries = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[2], 'COUNT', 100)
@@ -895,7 +899,7 @@ class RedisStreamsBroker:
                 start,
                 newest[0][0],
                 self._max_stream_len,
-                self._max_stream_len // 2,
+                limit,
                 self._stream_prefix,
                 *_DEAD_ONLY_FIELDS,
             )
@@ -915,23 +919,24 @@ class RedisStreamsBroker:
         ``DeadLetterRetryRefused`` names them and their groups. Entries are
         re-added oldest first, and only while the entries the stream's group
         has not read and acknowledged, re-adds included, stay at most half of
-        ``max_stream_len`` (see ``_resubmit``); the same error names a target
-        whose entries it left for want of room. Events published after the run
-        trim re-added entries the group has not read yet once they fill the
-        other half, as for any backlog. The re-added
-        entry gets a new id, so a later dead-lettering of it is not suppressed
-        by the dedup key of the first one.
+        ``max_stream_len`` and at most 1000 (see ``_resubmit``); the same error
+        names a target whose entries it left for want of room. Events published
+        after the run trim re-added entries the group has not read yet once
+        they fill the rest, as for any backlog. The re-added entry gets a new
+        id, so a later dead-lettering of it is not suppressed by the dedup key
+        of the first one.
         """
         resubmitted = 0
         refused: list[str] = []
         partial: list[str] = []
+        limit = min(self._max_stream_len // 2, _RETRY_MAX_BACKLOG)
         for dead_stream in await self._dead_streams():
             stream = dead_stream.removesuffix(_DEAD_SUFFIX)
             groups = await self._consumer_groups(stream)
             if len(groups) > 1:
                 refused.append(f"{self._dead_target(dead_stream)} (groups: {', '.join(groups)})")
                 continue
-            moved, stopped = await self._resubmit(dead_stream, stream)
+            moved, stopped = await self._resubmit(dead_stream, stream, limit)
             resubmitted += moved
             if stopped:
                 partial.append(self._dead_target(dead_stream))
@@ -947,9 +952,9 @@ class RedisStreamsBroker:
                 message += (
                     f" Stopped early for want of room: {'; '.join(partial)}. A run re-adds only "
                     "while the entries the consumer group has not read and acknowledged stay at "
-                    f"most {self._max_stream_len // 2}, half of max_stream_len="
-                    f"{self._max_stream_len}, so new events fill the other half before a trim "
-                    "reaches them; run it again once the consumers have caught up."
+                    f"most {limit} (half of max_stream_len={self._max_stream_len}, at most "
+                    f"{_RETRY_MAX_BACKLOG}), so new events fill the rest before a trim reaches "
+                    "them; run it again once the consumers have caught up."
                 )
             raise DeadLetterRetryRefused(message)
         return resubmitted

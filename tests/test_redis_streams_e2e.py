@@ -1042,6 +1042,33 @@ async def test_retry_leaves_half_the_stream_for_the_events_published_after_it(
     assert "run it again once the consumers have caught up" in str(refused.value)
 
 
+async def test_retry_leaves_at_most_1000_backlog_entries_however_large_the_cap(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """The script copies the backlog into Lua to count it, so with half of a
+    large cap as its limit one run blocked Redis for about a second per 300k
+    unread entries."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=1_000_000)
+    stream, dlq = _stream(redis_key_prefix), _dlq(redis_key_prefix)
+    try:
+        await broker.ensure_group(_TARGET, "modulith-mod")
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for value in range(1000):
+                pipe.xadd(stream, {b"data": str(value).encode()})
+            pipe.xadd(dlq, {b"data": b"dead", b"h:event_type": _TARGET.encode()})
+            await pipe.execute()
+
+        with pytest.raises(DeadLetterRetryRefused) as refused:
+            await broker.retry_dead_letters()
+
+        assert await redis_client.xlen(stream) == 1000
+        assert await redis_client.xlen(dlq) == 1
+    finally:
+        await broker.close()
+    assert "0 dead-lettered message(s) were resubmitted" in str(refused.value)
+    assert "at most 1000" in str(refused.value)
+
+
 async def test_retry_never_trims_an_entry_still_pending_behind_acknowledged_ones(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
