@@ -32,6 +32,7 @@ from pathlib import Path
 
 from .builtin.verifier import (
     CONTRACTS_MODULE,
+    ImportRecord,
     _file_package,
     _ImportCollector,
     _parse_source,
@@ -314,6 +315,30 @@ def _module_of(root: Path, path: Path) -> str:
     return root.name
 
 
+def _imports(root: Path, path: Path, tree: ast.Module) -> list[ImportRecord]:
+    """The imports in *tree*, with submodules looked up below *root*.
+
+    The audited code is not importable in this process (nor should it be),
+    so ``sys.path`` cannot tell ``from pkg import orders`` the submodule from
+    an attribute of ``pkg``; the audited tree itself can.
+    """
+    root_is_package = (root / "__init__.py").exists()
+
+    def package_dir(package: str) -> Path | None:
+        head, *rest = package.split(".")
+        if head == root.name:
+            directory = root.joinpath(*rest)
+        elif root_is_package:
+            return None
+        else:
+            directory = root.joinpath(head, *rest)
+        return directory if directory.is_dir() else None
+
+    collector = _ImportCollector(path, _file_package(root, root.name, path), package_dir)
+    collector.visit(tree)
+    return collector.records
+
+
 def _parse(path: Path) -> ast.Module | None:
     """Parse a file to an AST, returning None on unreadable/invalid source."""
     try:
@@ -375,11 +400,9 @@ def _find_unresolved_packages(root: Path, files: list[Path], module_names: set[s
         tree = _parse(path)
         if tree is None:
             continue
-        collector = _ImportCollector(path, _file_package(root, root.name, path))
-        collector.visit(tree)
         found.update(
             head
-            for record in collector.records
+            for record in _imports(root, path, tree)
             if (head := record.target_module.split(".")[0]) in nested
         )
     return sorted(found)
@@ -406,9 +429,7 @@ def _find_cross_module_imports(
         if tree is None:
             continue
         source_module = _module_of(root, path)
-        collector = _ImportCollector(path, _file_package(root, root.name, path))
-        collector.visit(tree)
-        for record in collector.records:
+        for record in _imports(root, path, tree):
             target = _target_module(record.target_module, root.name, module_names, root_is_package)
             if target is None or target == source_module:
                 continue

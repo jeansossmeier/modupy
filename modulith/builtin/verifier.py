@@ -54,7 +54,7 @@ import itertools
 import json
 import logging
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -328,16 +328,19 @@ def _package_portions(package: str) -> list[Path]:
     return namespace_dirs
 
 
-def _is_submodule(package: str, name: str) -> bool:
+def _is_submodule(
+    package: str, name: str, package_dir: Callable[[str], Path | None] = _find_package_dir
+) -> bool:
     """True when ``from <package> import <name>`` binds a submodule on disk.
 
     A plain attribute stays an import of *package*. A ``_``-prefixed name is
     never split off: application modules are never private, and rule 1 already
-    reads such names from the import statement itself.
+    reads such names from the import statement itself. *package_dir* finds
+    a package's directory; the default searches ``sys.path``.
     """
     if name == "*" or name.startswith("_"):
         return False
-    directory = _find_package_dir(package)
+    directory = package_dir(package)
     if directory is None:
         return False
     return (directory / name).is_dir() or (directory / f"{name}.py").is_file()
@@ -404,13 +407,23 @@ class _ImportCollector(ast.NodeVisitor):
     relative name without a literal package) produces no ImportRecord;
     ``unresolved`` lists each such call outside type-only code as
     ``(line, source)`` so a caller can report what the scan did not follow.
+
+    *package_dir* finds a package's directory to tell submodules from
+    attributes (see ``_is_submodule``); a caller scanning a tree that is not
+    on ``sys.path`` passes a lookup into that tree.
     """
 
-    def __init__(self, source_file: Path, file_package: str) -> None:
+    def __init__(
+        self,
+        source_file: Path,
+        file_package: str,
+        package_dir: Callable[[str], Path | None] = _find_package_dir,
+    ) -> None:
         self.records: list[ImportRecord] = []
         self.unresolved: list[tuple[int, str]] = []
         self.source_file = source_file
         self.file_package = file_package
+        self.package_dir = package_dir
         self._tc_aliases: set[str] = {"TYPE_CHECKING"}
         self._type_only_depth = 0
         self._importlib_aliases: set[str] = set()
@@ -454,7 +467,7 @@ class _ImportCollector(ast.NodeVisitor):
         type_only = self._type_only_depth > 0
         remaining = []
         for alias in node.names:
-            if _is_submodule(target, alias.name):
+            if _is_submodule(target, alias.name, self.package_dir):
                 self.records.append(
                     ImportRecord(
                         self.source_file,
