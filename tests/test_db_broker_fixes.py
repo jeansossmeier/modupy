@@ -11,6 +11,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import event as sa_event
@@ -126,6 +127,35 @@ async def test_cancelled_calls_never_drop_the_in_memory_database() -> None:
         await broker.close()
 
     assert invalidations > 0
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite+aiosqlite://",
+        "sqlite+aiosqlite:///:memory:",
+        "sqlite+aiosqlite:///:memory:?cache=shared",
+        "sqlite+aiosqlite:///:memory:?uri=true",
+        "sqlite+aiosqlite:///file::memory:?uri=true",
+        "sqlite+aiosqlite:///file:{name}?mode=memory&uri=1",
+        "sqlite+aiosqlite:///file:{name}?mode=memory&cache=shared&uri=yes",
+    ],
+)
+async def test_every_in_memory_url_keeps_its_database_when_the_connection_is_replaced(
+    url: str,
+) -> None:
+    broker = DatabaseBroker(url.format(name=f"modulith-test-{uuid4().hex}"))
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    for _ in range(3):
+        await broker.publish("orders.placed", b"x", {"event_type": "x.Y"})
+    try:
+        async with broker.engine.connect() as conn:
+            await conn.invalidate()
+        rows = await _rows(broker)
+    finally:
+        await broker.close()
+
+    assert len(rows) == 3
 
 
 @pytest.mark.parametrize("on_file", [False, True], ids=["memory", "file"])

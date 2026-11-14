@@ -735,13 +735,22 @@ def _is_sqlite_memory_url(url: Any) -> bool:
         return False
     if parsed.database in (None, "", ":memory:"):
         return True
-
-    uri_enabled = str(parsed.query.get("uri", "")).lower() == "true"
-    if not uri_enabled:
+    if not _sqlite_uri_mode(parsed):
         return False
     return (
         parsed.database == "file::memory:" or str(parsed.query.get("mode", "")).lower() == "memory"
     )
+
+
+def _sqlite_uri_mode(parsed: Any) -> bool:
+    """Whether SQLAlchemy opens this parsed SQLite URL as a SQLite URI: it reads
+    the ``uri`` query value as a boolean, so ``1`` and ``yes`` count too."""
+    from sqlalchemy.util import asbool
+
+    try:
+        return bool(asbool(parsed.query.get("uri", False)))
+    except ValueError:
+        return False  # SQLAlchemy refuses the value when it builds the engine
 
 
 _SQLITE_SYNCHRONOUS_MODES = frozenset({"OFF", "NORMAL", "FULL", "EXTRA"})
@@ -919,12 +928,12 @@ def _unusable_url_error(url: Any, exc: Exception) -> ConfigurationError:
 
 def _shared_memory_url(url: Any) -> Any:
     """Name a private in-memory SQLite database, unique to this engine, so every
-    connection the pool opens reaches the same one. A URL that already asks for
-    a shared cache keeps the database it names."""
+    connection the pool opens reaches the same one. A shared-cache URI keeps the
+    database it names; outside URI mode SQLite ignores ``cache=shared``."""
     from sqlalchemy.engine import make_url
 
     parsed = make_url(url)
-    if str(parsed.query.get("cache", "")).lower() == "shared":
+    if _sqlite_uri_mode(parsed) and str(parsed.query.get("cache", "")).lower() == "shared":
         return parsed
     return parsed.set(database=f"file:modulith-broker-{uuid4().hex}").update_query_dict(
         {"mode": "memory", "cache": "shared", "uri": "true"}
