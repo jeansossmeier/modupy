@@ -138,17 +138,20 @@ def is_foreign_event_type(event_type: object, bus: Any) -> bool:
     """Whether a message's ``event_type`` header names a loaded class that the
     module has no listener for (several event types can share one target).
 
-    Decided from the name alone, before deserializing: the serializer's allowlist
-    must never be asked to import it. A missing, empty, undecodable or
-    unresolvable name is not foreign, so it still reaches the dead-letter path.
+    Decided before deserializing, from the name and the class it points at in
+    already-imported modules: the serializer's allowlist must never be asked to
+    import it. Another name for a listened class (an old module path that
+    re-exports it) is not foreign. A missing, empty, undecodable or
+    unresolvable name is not foreign either, so it still reaches the
+    dead-letter path.
     """
     if not isinstance(event_type, str) or not event_type:
         return False
-    if any(
-        f"{t.__module__}.{t.__qualname__}" == event_type for t in _runtime.local_event_types(bus)
-    ):
+    local = _runtime.local_event_types(bus)
+    if any(f"{t.__module__}.{t.__qualname__}" == event_type for t in local):
         return False
-    return _loaded_class(event_type) is not None
+    resolved = _loaded_class(event_type)
+    return resolved is not None and resolved not in local
 
 
 class BrokerConsumer:

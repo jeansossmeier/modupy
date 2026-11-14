@@ -18,6 +18,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
+import types
 from dataclasses import FrozenInstanceError, dataclass
 from typing import Any
 
@@ -881,6 +883,37 @@ async def test_event_type_header_that_names_no_loaded_class_is_dead_lettered(
 
     assert broker.dead == [("t", "4-0", fields)]
     assert broker.acked == []
+
+
+@pytest.mark.asyncio
+async def test_alias_name_of_a_listened_class_is_not_acked_unread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A class moved and re-exported from its old module still answers to the
+    old name, which an older producer keeps writing. The name differs from the
+    class's own, but it is the class this module listens to, so the message
+    must not be acked unread as another module's event."""
+    legacy = types.ModuleType("legacy_contracts")
+    monkeypatch.setattr(legacy, "CrossEvent", CrossEvent, raising=False)
+    monkeypatch.setitem(sys.modules, "legacy_contracts", legacy)
+    received: list[int] = []
+
+    async def handler(evt: CrossEvent) -> None:
+        received.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(CrossEvent, handler)
+    broker = FakeConsumerBroker()
+    consumer = _make_consumer(broker, bus, targets=["t"])
+
+    fields = {
+        b"data": JsonEventSerializer().serialize(CrossEvent(value=7)),
+        b"h:event_type": b"legacy_contracts.CrossEvent",
+    }
+    await consumer._dispatch_one("t", b"5-0", fields)
+
+    assert received == [7]
+    assert broker.acked == [("t", "5-0")]
 
 
 @pytest.mark.asyncio

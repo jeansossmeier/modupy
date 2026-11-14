@@ -1743,9 +1743,12 @@ same worker are not covered: a crash charges whatever that worker was running,
 so give a module whose events can kill the process `own_process`. Several event types can
 share one target (an explicit `@externalized(target=...)`), so a module can
 receive messages for types it has no listener for. Its consumer compares the
-message's `event_type` header with the types the module listens to before
-deserializing, and acks (Redis Streams) or completes (database and SHM) such a
-message without dead-lettering it, logging it at DEBUG. A message whose header
+class the message's `event_type` header names with the types the module listens
+to before deserializing, and acks (Redis Streams) or completes (database and SHM) such a
+message without dead-lettering it, logging it at DEBUG. A header that names a
+listened class by another path (an old module that re-exports it) is not such a
+type: the worker's serializer accepts only each class's own name, so that
+message is dead-lettered. A message whose header
 is missing, empty, undecodable or names a class the process has not loaded
 (including a class renamed or removed since publishing), or whose payload cannot
 be read, is still dead-lettered. In process-per-module topology this includes a
