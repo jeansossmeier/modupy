@@ -3360,6 +3360,23 @@ def test_process_topology_rejects_all_in_memory_sqlite_urls(make_fake_app: Any, 
         _runtime.ensure_bootstrapped()
 
 
+@pytest.mark.parametrize("topology", ["single", "processes"])
+@pytest.mark.parametrize("url", ["postgres://app:s3cret@db/app", "not a url app:s3cret"])
+def test_bootstrap_reports_an_unusable_broker_url_without_its_password(
+    make_fake_app: Any, topology: str, url: str
+) -> None:
+    make_fake_app({"orders": ""})
+    from modulith import ConfigurationError, configure
+
+    configure(package="fakeapp", topology=topology, broker="database", broker_options={"url": url})
+
+    with pytest.raises(
+        ConfigurationError, match=r"^broker URL .+ cannot be used \(.*MODULITH_BROKER_URL"
+    ) as caught:
+        _runtime.ensure_bootstrapped()
+    assert "s3cret" not in str(caught.value)
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -4244,9 +4261,11 @@ async def _settled(coro: Any, what: str) -> asyncio.Task[Any]:
 
 
 async def test_write_deadline_bounds_a_blocked_operation(monkeypatch: Any) -> None:
+    """A write that never gets its connection is bounded by the connection
+    wait, which is kept apart from the lock budget."""
     import modulith.adapters.db_broker as db_broker_module
 
-    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.05)
+    monkeypatch.setattr(db_broker_module, "_SQLITE_CONNECTION_WAIT_S", 0.05)
     broker = DatabaseBroker(engine=_BlockedEngine())
 
     async def op(_conn: Any) -> None:
@@ -4254,7 +4273,7 @@ async def test_write_deadline_bounds_a_blocked_operation(monkeypatch: Any) -> No
 
     task = await _settled(broker._write(op), "a write blocked on begin()")
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError, match="no connection from the broker's pool"):
         task.result()
 
 

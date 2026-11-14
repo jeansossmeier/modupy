@@ -869,8 +869,11 @@ started), so a peer claims them on its next poll instead of after
 row back uncharged (`release_interrupted_claims`, database and SHM brokers) when
 the listener ran for less than `reclaim_stale_seconds * 10`; past that the row
 stays claimed and the reclaim charges it. A stop that lands during the renewal
-marking a row's dispatch started hands it back the same way, since its listener
-never ran.
+marking a row's dispatch started, or during the ack or dead-letter of a row no
+listener runs for (an event type the module has no listener for, or a poison
+row), hands it back the same way, since no listener ran. So does a stop that
+lands during the ack of a row whose listener returned; a consumer then delivers
+that row again.
 
 A charged reclaim does not hand the row out at once. Like `fail()`, it puts the
 row back to `pending` for the failure backoff, with the `last_error`
@@ -905,9 +908,10 @@ keeps starting rows. Past the deadline the claim lapses, so a peer's claim
 reclaims the stuck row, charges it and, after the failure backoff, delivers it
 again while the first call may still be running; the first call's completion is
 then fenced off and its result discarded. The consumer's own claims skip the rows
-its listeners still run (`exclude_ids` on `claim_batch`), so it never runs a
-listener twice beside itself, and without a peer the row waits for its listener
-or a restart.
+its listeners still run, whether their claim lapsed or a peer's charge put them
+back to `pending` (`exclude_ids` on `claim_batch`), so it never runs a listener
+twice beside itself, and without a peer the row waits for its listener or a
+restart.
 The consumer's health reports `degraded`, naming the stuck event type, target
 and row, and it logs one ERROR line per stuck row. While the worker runs, modupy cancels a listener only when it declares a
 budget with `@listener(timeout=...)`: past it an async listener gets

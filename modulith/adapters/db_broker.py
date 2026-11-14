@@ -166,6 +166,7 @@ from ..config import (
     DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     MAX_PAYLOAD_BYTES,
     _expected_groups_target,
+    _redact_broker_url,
     _validate_retry_backoff,
     _validate_sql_schema,
     retry_backoff_s,
@@ -262,6 +263,9 @@ _DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 250
 # contended fleet cannot stall a single write for 8 x busy_timeout.
 _SQLITE_BUSY_MAX_RETRIES = 8
 _SQLITE_BUSY_TOTAL_BUDGET_S = 2.0
+# Longest a SQLite write waits for a connection from the broker's pool, kept
+# apart from the lock budget above (see _write); SQLAlchemy's own pool_timeout.
+_SQLITE_CONNECTION_WAIT_S = 30.0
 # Schema create is startup-only and may wait on a peer's create_all; allow a
 # longer wall budget / retry count than the hot-path write retries.
 _SQLITE_SCHEMA_BUSY_BUDGET_S = 15.0
@@ -702,9 +706,19 @@ def _is_sqlite_url(url: Any) -> bool:
     bare ``sqlite://`` both classify correctly. Accepts a SQLAlchemy ``URL``
     object too — callers must not ``str()`` a URL whose path contains ``?``.
     """
-    from sqlalchemy.engine import make_url
+    backend: str = _parse_url(url).get_backend_name()
+    return backend == "sqlite"
 
-    return make_url(url).get_backend_name() == "sqlite"
+
+def _parse_url(url: Any) -> Any:
+    """``make_url``, raising ConfigurationError for a URL it cannot parse."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        return make_url(url)
+    except (ValueError, SQLAlchemyError) as exc:
+        raise _unusable_url_error(url, exc) from exc
 
 
 def _is_sqlite_memory_url(url: Any) -> bool:
@@ -715,9 +729,7 @@ def _is_sqlite_memory_url(url: Any) -> bool:
     SQLAlchemy exposes those URI controls in the parsed query mapping.
     Accepts a SQLAlchemy ``URL`` object (same reason as ``_is_sqlite_url``).
     """
-    from sqlalchemy.engine import make_url
-
-    parsed = make_url(url)
+    parsed = _parse_url(url)
     if parsed.get_backend_name() != "sqlite":
         return False
     if parsed.database in (None, "", ":memory:"):
@@ -802,11 +814,14 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
       writer); WAL + ``busy_timeout`` are installed per connection. Pass a
       SQLAlchemy ``URL`` object (not ``str(URL)``) when the path may contain
       ``?`` / ``#`` — stringifying and reparsing truncates at ``?``.
-    - In-memory SQLite: a one-connection queue pool, so the database lives as
-      long as the engine and callers use its one connection in turn;
-      ``pool_size`` / ``max_overflow`` do not apply.
+    - In-memory SQLite: a one-connection queue pool, so callers use its one
+      connection in turn; ``pool_size`` / ``max_overflow`` do not apply. The
+      database lives as long as the engine, even when the pool replaces its
+      connection, as it does after a cancelled call: see
+      ``_hold_memory_database``.
     """
     try:
+        from sqlalchemy.exc import SQLAlchemyError
         from sqlalchemy.ext.asyncio import create_async_engine
         from sqlalchemy.pool import AsyncAdaptedQueuePool
     except ImportError as exc:  # pragma: no cover — exercised via an import shim
@@ -844,7 +859,8 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
             busy_timeout_ms = maximum_timeout_ms
 
     kwargs: dict[str, Any] = {}
-    if sqlite and not _is_sqlite_memory_url(url):
+    memory = sqlite and _is_sqlite_memory_url(url)
+    if sqlite and not memory:
         # File-backed SQLite has one writer. SQLAlchemy's default QueuePool
         # (5+10) only multiplies SQLITE_BUSY under concurrent dispatch.
         pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
@@ -868,7 +884,14 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         kwargs["poolclass"] = AsyncAdaptedQueuePool
         kwargs["pool_size"] = 1
         kwargs["max_overflow"] = 0
-    engine = create_async_engine(url, **kwargs)
+        url = _shared_memory_url(url)
+    try:
+        engine = create_async_engine(url, **kwargs)
+    except (ImportError, ValueError, SQLAlchemyError) as exc:
+        # An unknown dialect, or a driver that is not installed or not async.
+        raise _unusable_url_error(url, exc) from exc
+    if memory:
+        _hold_memory_database(engine)
     if sqlite:
         assert busy_timeout_ms is not None
         synchronous = _option_or_default(
@@ -877,6 +900,51 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         )
         _install_sqlite_pragmas(engine, busy_timeout_ms, str(synchronous))
     return engine
+
+
+def _unusable_url_error(url: Any, exc: Exception) -> ConfigurationError:
+    """Report a broker URL no engine can be built for, credentials masked."""
+    from sqlalchemy.engine import URL
+
+    raw = url.render_as_string(hide_password=True) if isinstance(url, URL) else url
+    shown = _redact_broker_url(raw)
+    detail = str(exc).replace(raw, shown) if isinstance(raw, str) else str(exc)
+    return ConfigurationError(
+        f"broker URL {shown} cannot be used ({type(exc).__name__}: {detail}). Set an async "
+        "SQLAlchemy URL such as postgresql+asyncpg://... (broker_options url / "
+        "MODULITH_BROKER_URL) and install its driver."
+    )
+
+
+def _shared_memory_url(url: Any) -> Any:
+    """Name a private in-memory SQLite database, unique to this engine, so every
+    connection the pool opens reaches the same one. A URL that already asks for
+    a shared cache keeps the database it names."""
+    from sqlalchemy.engine import make_url
+
+    parsed = make_url(url)
+    if str(parsed.query.get("cache", "")).lower() == "shared":
+        return parsed
+    return parsed.set(database=f"file:modulith-broker-{uuid4().hex}").update_query_dict(
+        {"mode": "memory", "cache": "shared", "uri": "true"}
+    )
+
+
+def _hold_memory_database(engine: Any) -> None:
+    """Keep the engine's shared in-memory database open as long as the engine.
+
+    SQLite frees an in-memory database when its last connection closes, and
+    SQLAlchemy closes the pool's one connection whenever it invalidates it, as
+    it does when a call is cancelled mid-statement. The pool's next connection
+    would then open an empty database, losing every queued row and
+    subscription. This idle connection outside the pool keeps the database, so
+    a cancelled call only rolls back its own transaction, as on a file.
+    """
+    import sqlite3
+
+    args, connect_kwargs = engine.dialect.create_connect_args(engine.url)
+    holder = sqlite3.connect(*args, **{**connect_kwargs, "check_same_thread": False})
+    weakref.finalize(engine.sync_engine, holder.close)
 
 
 # ---------------------------------------------------------------------------
@@ -1399,9 +1467,13 @@ class DatabaseBroker:
         On Postgres / MySQL ``_is_sqlite_locked`` never matches, so this is a
         plain single-attempt transaction there.
 
-        The wall budget covers waiting — acquiring the connection/transaction
-        and the geometric backoff sleeps — but NOT ``operation`` itself. An
-        attempt that has started doing work runs to completion: capping the
+        The wall budget covers waiting for the lock — on the transaction or a
+        statement inside it — and the geometric backoff sleeps, but NOT the
+        wait for a connection from the pool, nor ``operation`` itself. Callers
+        queue for the pool's connections (an in-memory database has one), so a
+        burst of concurrent writes would spend the budget before reaching the
+        database; that wait has its own bound, ``_SQLITE_CONNECTION_WAIT_S``.
+        An attempt that has started doing work runs to completion: capping the
         work would abort legitimately long writes (a bulk ``prune`` delete over
         a few hundred thousand rows) with a ``TimeoutError`` that
         ``_is_sqlite_locked`` cannot match, so it would never retry, and could
@@ -1417,15 +1489,31 @@ class DatabaseBroker:
             async with self._engine.begin() as conn:
                 return await operation(conn)
 
+        from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
         attempt = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _SQLITE_BUSY_TOTAL_BUDGET_S
+        lock_timeout = (
+            f"SQLite write did not get its lock within {_SQLITE_BUSY_TOTAL_BUDGET_S:g}s, a "
+            "fixed budget (busy_timeout_ms sets how long each attempt waits within it)"
+        )
         while True:
             attempt += 1
             try:
                 async with AsyncExitStack() as stack:
-                    async with asyncio.timeout_at(deadline):
-                        conn = await stack.enter_async_context(self._engine.begin())
+                    queued_at = loop.time()
+                    try:
+                        async with asyncio.timeout(_SQLITE_CONNECTION_WAIT_S):
+                            conn = await stack.enter_async_context(self._engine.begin())
+                    except (TimeoutError, PoolTimeoutError) as exc:
+                        raise TimeoutError(
+                            "SQLite write got no connection from the broker's pool within "
+                            f"{_SQLITE_CONNECTION_WAIT_S:g}s, a fixed wait: every connection "
+                            "stayed in use (pool_size / max_overflow size the pool of a "
+                            "SQLite file; an in-memory database has exactly one)"
+                        ) from exc
+                    deadline += loop.time() - queued_at
                     return await operation(conn)
             except asyncio.CancelledError:
                 raise
@@ -1433,9 +1521,7 @@ class DatabaseBroker:
                 if not _is_sqlite_locked(exc):
                     raise
                 if loop.time() >= deadline:
-                    raise TimeoutError(
-                        f"SQLite write did not get its lock within {_SQLITE_BUSY_TOTAL_BUDGET_S}s"
-                    ) from exc
+                    raise TimeoutError(lock_timeout) from exc
                 if attempt >= _SQLITE_BUSY_MAX_RETRIES:
                     raise
                 logger.warning(
@@ -1443,8 +1529,11 @@ class DatabaseBroker:
                     attempt,
                     _SQLITE_BUSY_MAX_RETRIES,
                 )
-                async with asyncio.timeout_at(deadline):
-                    await asyncio.sleep(_sqlite_busy_delay(attempt))
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await asyncio.sleep(_sqlite_busy_delay(attempt))
+                except TimeoutError:
+                    raise TimeoutError(lock_timeout) from exc
 
     async def _write_target_locked(
         self,

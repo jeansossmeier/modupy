@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from modulith import event
+from modulith.adapters import db_broker
 from modulith.adapters._consumer_protocol import RECLAIMED_MID_DISPATCH
 from modulith.adapters._polling_consumer import PollingConsumer
 from modulith.adapters.db_broker import DatabaseBroker, DatabaseConsumer
@@ -33,7 +34,16 @@ class Ticket:
     name: str
 
 
+@event
+@dataclass(frozen=True)
+class Memo:
+    """A loaded event type no listener of the consumer under test handles."""
+
+    name: str
+
+
 EVENT_TYPE = f"{Ticket.__module__}.{Ticket.__qualname__}"
+MEMO_TYPE = f"{Memo.__module__}.{Memo.__qualname__}"
 TARGET = "tickets"
 GROUP = "modulith-agent"
 SERIALIZER = JsonEventSerializer(allowed_event_types=[Ticket])
@@ -100,6 +110,9 @@ async def broker(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterato
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{tmp_path / 'broker.db'}", poolclass=NullPool
     )
+    # WAL and a busy timeout, as on every SQLite broker built from a URL: without
+    # them readers and writers block each other, and a loaded run's writes time out.
+    db_broker._install_sqlite_pragmas(engine, db_broker._DEFAULT_SQLITE_BUSY_TIMEOUT_MS, "NORMAL")
     database = _CrashableDatabase(engine=engine)
     try:
         yield database
@@ -154,6 +167,10 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
             broker.crashed = True
             crashed.set()
             await asyncio.Event().wait()
+        if incarnation == 1:
+            # Every row starts beside the poison here. A killed process finishes
+            # none of them, so neither may this one, however late its stop comes.
+            await asyncio.Event().wait()
         await asyncio.sleep(0.3)
         delivered.append(ticket.name)
 
@@ -176,7 +193,6 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
             max_attempts=max_attempts,
             reclaim_stale_seconds=0.3,
         )
-        consumer._stop_drain_grace_s = 0.0
         await consumer.start()
         try:
             deadline = asyncio.get_running_loop().time() + 10.0
@@ -189,6 +205,8 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
                 with contextlib.suppress(AssertionError):
                     await _until(lambda: sorted(delivered) == healthy, timeout=5.0)
         finally:
+            # With its default drain grace: a stop cutting a claim mid-transaction
+            # can drop the claim's dead-letter ERROR or leave the next start locked out.
             await consumer.stop()
         if not crashed.is_set():
             break
@@ -278,6 +296,140 @@ async def test_a_hung_listener_does_not_stop_the_consumer_claiming_new_rows(brok
     finally:
         release.set()
         await consumer.stop()
+
+
+async def test_a_consumer_never_runs_a_row_beside_itself_after_a_peer_charge(broker: Any) -> None:
+    """A listener running past the renew deadline loses its claim, and a peer's
+    claim charges the row back to pending. The consumer still running that
+    listener does not claim the row again until the listener returns."""
+    stale_s = 0.1  # the renew deadline is ten times this
+    calls = 0
+    running = 0
+    most_running = 0
+    first_may_end = asyncio.Event()
+
+    async def triage(ticket: Ticket) -> None:
+        nonlocal calls, running, most_running
+        calls += 1
+        running += 1
+        most_running = max(most_running, running)
+        try:
+            if calls == 1:
+                await first_may_end.wait()
+        finally:
+            running -= 1
+
+    claim = broker.claim_batch
+    claims = 0
+
+    async def counted_claim(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal claims
+        rows = await claim(*args, **kwargs)
+        claims += 1
+        return list(rows)
+
+    broker.claim_batch = counted_claim
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "slow")
+    consumer = _consumer(broker, bus, "agent-1", max_attempts=5, reclaim_stale_seconds=stale_s)
+    await consumer.start()
+    try:
+        await _until(lambda: calls == 1)
+        await asyncio.sleep(12 * stale_s)
+        peer = await claim(
+            GROUP,
+            batch_size=10,
+            consumer_name="agent-2",
+            reclaim_stale_seconds=stale_s,
+            max_attempts=5,
+            targets=[TARGET],
+        )
+        assert peer == []  # charged back to pending for the failure backoff
+
+        await asyncio.sleep(0.2)  # past the backoff: the row is due again
+        polled = claims
+        await _until(lambda: claims >= polled + 3)
+        assert calls == 1
+
+        first_may_end.set()
+        await _until(lambda: calls == 2)
+    finally:
+        first_may_end.set()
+        await consumer.stop()
+    assert most_running == 1
+
+
+def _ticket(name: str) -> tuple[bytes, dict[str, str]]:
+    return SERIALIZER.serialize(Ticket(name)), {"event_type": EVENT_TYPE}
+
+
+@pytest.mark.parametrize(
+    ("blocked", "published", "delivered_before_stop"),
+    [
+        (None, [_ticket("hang"), _ticket("queued")], []),
+        ("renew_claims", [_ticket("t1")], []),
+        ("ack", [(b"{}", {"event_type": MEMO_TYPE})], []),
+        ("dead_letter", [(b"{}", {})], []),
+        ("dead_letter", [(b"not json", {"event_type": EVENT_TYPE})], []),
+        ("ack", [_ticket("t1")], ["t1"]),
+    ],
+    ids=[
+        "waiting-for-a-slot",
+        "start-of-dispatch-renewal",
+        "ack-of-a-foreign-event-type",
+        "dead-letter-of-a-row-without-event-type",
+        "dead-letter-of-an-undeserializable-row",
+        "ack-after-the-listener-returned",
+    ],
+)
+async def test_a_stop_hands_back_uncharged_every_row_no_listener_failed(
+    broker: Any,
+    blocked: str | None,
+    published: list[tuple[bytes, dict[str, str]]],
+    delivered_before_stop: list[str],
+) -> None:
+    """A stop cancelling a row at any wait before its listener could fail hands
+    the row back uncharged. Left claimed and marked started, the next reclaim
+    would charge it and run it alone as a crash suspect."""
+    reached = asyncio.Event()
+    delivered: list[str] = []
+
+    async def triage(ticket: Ticket) -> None:
+        if ticket.name == "hang":
+            reached.set()
+            await asyncio.Event().wait()
+        delivered.append(ticket.name)
+
+    if blocked is not None:
+        write = getattr(broker, blocked)
+
+        async def blocked_write(*args: Any, **kwargs: Any) -> Any:
+            if blocked != "renew_claims" or kwargs.get("start_dispatch"):
+                reached.set()
+                await asyncio.Event().wait()
+            return await write(*args, **kwargs)
+
+        setattr(broker, blocked, blocked_write)
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    for payload, headers in published:
+        await broker.publish(TARGET, payload, headers)
+    consumer = _consumer(broker, bus, "agent-1", dispatch_concurrency=1, reclaim_stale_seconds=30.0)
+    consumer._stop_drain_grace_s = 0.0
+    await consumer.start()
+    try:
+        await asyncio.wait_for(reached.wait(), 5.0)
+    finally:
+        await consumer.stop()
+
+    rows = await broker.claim_batch(
+        GROUP, batch_size=10, consumer_name="agent-2", reclaim_stale_seconds=30.0
+    )
+    assert [(row["attempts"], row["last_error"]) for row in rows] == [(0, None)] * len(published)
+    assert delivered == delivered_before_stop
 
 
 async def test_a_charged_reclaim_waits_out_the_failure_backoff(tmp_path: Path) -> None:
