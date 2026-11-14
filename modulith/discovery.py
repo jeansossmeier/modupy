@@ -32,6 +32,12 @@ from .config import ConfigurationError, _pyproject_candidates, _read_pyproject_b
 # Used to identify and skip frames inside the modulith package itself.
 _MODULITH_ROOT = Path(__file__).parent.resolve()
 
+# A directory of these names directly in the application package is test code,
+# not a module, package or not: module discovery neither imports it nor makes
+# it a module (so ``modulith verify``, ``docs`` and ``extract`` never see it),
+# and ``modulith audit`` skips it. One inside a module is part of that module.
+_TEST_PACKAGES = frozenset({"tests", "test"})
+
 
 def detect_application_package() -> str:
     """Detect the application's root package.

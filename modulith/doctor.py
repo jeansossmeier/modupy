@@ -478,6 +478,20 @@ def _write_schema_cache(fingerprints: dict[str, str]) -> OSError | None:
     return None
 
 
+def _is_missing_table(exc: Exception) -> bool:
+    """Whether the database answered that a table does not exist."""
+    try:
+        from sqlalchemy.exc import DBAPIError
+    except ImportError:  # an optional extra, which every SQL store needs
+        return False
+    driver_error = exc.orig if isinstance(exc, DBAPIError) else None
+    return (
+        getattr(driver_error, "sqlstate", None) == "42P01"  # Postgres undefined_table
+        or getattr(driver_error, "args", ())[:1] == (1146,)  # MySQL ER_NO_SUCH_TABLE
+        or str(driver_error).startswith("no such table")  # SQLite
+    )
+
+
 def _check_outbox_health(rt: Runtime) -> HealthCheck:
     """Query the outbox for stuck or dead-lettered events."""
     import asyncio
@@ -507,6 +521,17 @@ def _check_outbox_health(rt: Runtime) -> HealthCheck:
             "outbox health",
             "error",
             f"outbox status query timed out after {_OUTBOX_HEALTH_TIMEOUT}s",
+        )
+    except Exception as exc:
+        if not _is_missing_table(exc):
+            raise
+        # SQLAlchemy appends the statement and a link on lines of their own.
+        message = str(exc).partition("\n")[0]
+        return HealthCheck(
+            "outbox health",
+            "error",
+            f"the database is missing a table: {type(exc).__name__}: {message}. "
+            "Create the tables with `modulith migrate`.",
         )
     dead = counts["dead_lettered"]
     incomplete = counts["incomplete"]

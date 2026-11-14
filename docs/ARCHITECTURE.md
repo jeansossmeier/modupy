@@ -204,7 +204,9 @@ return a non-`None` list wins). The built-in implementation:
 
 - detects the application package from the call stack / config,
 - walks its immediate subpackages, treating each **non-underscore-prefixed**
-  subpackage as a module (`_internal/` and friends are private),
+  subpackage as a module (`_internal/` and friends are private), except a
+  `tests` or `test` package, which is test code and is never imported (the
+  names live in `modulith/discovery.py`, which `modulith audit` reads too),
 - imports each module package so its `@listener`s register, and imports the
   module's optional `_manifest.py`.
 

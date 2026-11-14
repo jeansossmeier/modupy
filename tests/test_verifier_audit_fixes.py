@@ -123,23 +123,23 @@ def test_audit_scans_test_directories_inside_a_module(tmp_path: Path) -> None:
     assert "tests" not in result.proposed_modules
 
 
-def test_audit_counts_a_tests_package_in_the_application_as_verify_does(tmp_path: Path) -> None:
-    """Discovery makes every public subpackage a module, ``myapp/tests/`` with
-    an ``__init__.py`` included, so ``modulith verify`` failed on its reach
-    into a private helper while the audit skipped it and scored 100/100."""
+@pytest.mark.parametrize("name", ["tests", "test"])
+def test_audit_skips_a_tests_package_in_the_application(tmp_path: Path, name: str) -> None:
+    """A ``myapp/tests/`` package is test code, not a module, and discovery
+    does not make it one. The audit proposed it as a module and listed its
+    imports of the modules' API as patterns that "should become events": the
+    quickstart with its tests moved there verified clean but audited 60/100."""
     root = tmp_path / "myapp"
     _write(root, "__init__.py", "")
-    _write(root, "orders/__init__.py", "def _private_helper(): ...\n")
+    _write(root, "orders/__init__.py", "def place(): ...\n")
     _write(root, "inventory/__init__.py", "")
-    _write(root, "tests/__init__.py", "")
-    _write(root, "tests/test_app.py", "from myapp.orders import _private_helper\n")
+    _write(root, f"{name}/__init__.py", "")
+    _write(root, f"{name}/test_app.py", "from myapp.orders import place\n")
 
     result = audit_codebase(root)
 
-    assert "tests" in result.proposed_modules
-    assert [(src, tgt, count) for src, tgt, count, _s in result.cross_module_imports] == [
-        ("tests", "orders", 1)
-    ]
+    assert set(result.proposed_modules) == {"orders", "inventory"}
+    assert result.cross_module_imports == []
 
 
 def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None:
@@ -458,6 +458,73 @@ def test_use_of_a_type_checking_module_import_is_not_a_cycle(make_fake_app) -> N
     assert verifier.detect_cycles([_module("orders"), _module("inventory")]) == []
 
 
+def test_a_type_checking_import_does_not_hide_a_runtime_use(make_fake_app) -> None:
+    """A use adds only what the file's imports do not name, and that counted
+    ``if TYPE_CHECKING:`` imports too: under the guard, ``from fakeapp import
+    inventory`` (or ``import fakeapp.inventory.models``) left the runtime
+    ``fakeapp.inventory.reserve()`` without a runtime record, so the cycle and
+    the own-process import went unseen and extract left ``inventory`` out."""
+    from modulith.runtime import _runtime
+
+    make_fake_app(
+        {
+            "orders": """
+            from typing import TYPE_CHECKING
+
+            import fakeapp
+
+            if TYPE_CHECKING:
+                import fakeapp.inventory.models
+                from fakeapp import inventory
+
+            def place():
+                fakeapp.inventory.reserve()
+                return fakeapp.inventory.models.Item()
+            """,
+            "inventory": "from fakeapp.orders import place\n\ndef reserve(): ...\n",
+        },
+        extra_files=_INVENTORY_FILES,
+    )
+    _runtime.configure(package="fakeapp", own_process=["inventory"], auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    mods = [_module("orders"), _module("inventory")]
+
+    runtime = {
+        (r.target_module, r.line) for r in verifier._collect_imports(mods[0]) if not r.type_only
+    }
+    warned = [
+        v.location
+        for v in verifier.modulith_verify_module(mods[0], mods)
+        if v.rule == "own-process-import"
+    ]
+
+    assert {("fakeapp.inventory", 11), ("fakeapp.inventory.models", 12)} <= runtime
+    assert warned == ["fakeapp/orders/__init__.py:11", "fakeapp/orders/__init__.py:12"]
+    assert [v.rule for v in verifier.detect_cycles(mods)] == ["no-cyclic-dependency"]
+
+
+def test_a_type_checking_import_of_a_name_does_not_hide_its_runtime_use(make_fake_app) -> None:
+    """``if TYPE_CHECKING: from fakeapp.inventory.models import _hidden`` named
+    the private name, so the runtime reach ``fakeapp.inventory.models._hidden``
+    below it added no record: only the guarded import was reported."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from typing import TYPE_CHECKING
+
+        import fakeapp.inventory.models
+
+        if TYPE_CHECKING:
+            from fakeapp.inventory.models import _hidden
+
+        def place():
+            return fakeapp.inventory.models._hidden
+        """,
+    )
+
+    assert found == [("no-internal-imports", "10"), ("no-internal-imports", "7")]
+
+
 def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
@@ -579,6 +646,89 @@ def test_a_local_name_that_reuses_an_imported_module_name_is_not_the_module(
     )
 
     assert found == [("no-internal-imports", "36")]
+
+
+def test_a_name_that_may_still_be_the_module_is_the_module(make_fake_app) -> None:
+    """A name a scope bound to a module and to anything else was never read as
+    the module, so a reach went unreported after an ``except ImportError:``
+    fallback, after a module-level loop that may not run, and from a function
+    after another one's ``global`` lazy import. Inside the block of a loop,
+    ``with``, ``except`` or ``case`` target, the name is that target."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        try:
+            from fakeapp import inventory
+        except ImportError:
+            inventory = None
+
+        inventory._after_fallback
+
+        for inventory in []:
+            inventory._loop_variable
+
+        inventory._after_loop
+
+        with open(__file__) as inventory:
+            inventory._file
+
+        try:
+            pass
+        except Exception as inventory:
+            inventory._error
+
+        match None:
+            case [inventory]:
+                inventory._capture
+
+        stock = None
+
+
+        def load():
+            global stock
+            from fakeapp import inventory as stock
+
+
+        def use():
+            return stock._after_global_import
+        """,
+    )
+
+    assert found == [
+        ("no-internal-imports", "12"),
+        ("no-internal-imports", "35"),
+        ("no-internal-imports", "7"),
+    ]
+
+
+def test_walrus_in_a_comprehension_and_match_captures_are_not_the_module(make_fake_app) -> None:
+    """``:=`` in a comprehension binds in the enclosing function and a ``case``
+    pattern binds its captures, as Python resolves them, but neither was
+    seen: a later ``inventory._x`` in the function was read as the module."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from fakeapp import inventory
+
+
+        def walrus(rows):
+            [row for row in rows if (inventory := row)]
+            return inventory._row
+
+
+        def capture(value):
+            match value:
+                case {"inventory": inventory}:
+                    pass
+                case [*inventory]:
+                    pass
+                case {**inventory}:
+                    pass
+            return inventory._value
+        """,
+    )
+
+    assert found == []
 
 
 def test_a_module_alias_or_getattr_reaches_the_module(make_fake_app) -> None:
@@ -763,8 +913,7 @@ def test_fastapi_class_shortcut_is_a_runtime_use(make_fake_app) -> None:
         """
         from typing import Annotated
         from fakeapp.inventory.models import Gadget, Item, Note, Stock
-
-        def Depends(dependency=None, *, use_cache=True): ...
+        from fastapi import Depends
 
         def annotated(item: Annotated[Item, Depends()]) -> None: ...
 
@@ -778,6 +927,63 @@ def test_fastapi_class_shortcut_is_a_runtime_use(make_fake_app) -> None:
         ("use-contracts", "fakeapp/orders/__init__.py:3")
     ]
     assert "imports type(s) Note from inventory" in violations[0].message
+
+
+def test_only_fastapi_depends_is_the_class_shortcut(make_fake_app) -> None:
+    """Any function named ``Depends`` or ``Security`` exempted the annotated
+    type, so an annotation-only import passed when ``Depends`` was the
+    file's own function. FastAPI's, under any import spelling, still does."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        import fastapi as fa
+        from fastapi import Security as Guard
+        from fakeapp.inventory.models import Gadget, Item, Stock
+
+        def Depends(): ...
+
+        def local(item: Item = Depends()) -> None: ...
+
+        def module_attribute(stock: Annotated[Stock, fa.Depends()]) -> None: ...
+
+        def aliased(gadget: Gadget = Guard()) -> None: ...
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("use-contracts", "fakeapp/orders/__init__.py:6")
+    ]
+    assert "imports type(s) Item from inventory" in violations[0].message
+
+
+def test_a_local_getattr_is_not_the_builtin(make_fake_app) -> None:
+    """``getattr(fakeapp, "inventory")`` was read as ``fakeapp.inventory`` even
+    where the file defines its own ``getattr``, a false private reach. The
+    object passed to it is still a use."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+
+        def getattr(obj, name):
+            return {}
+
+        def lookup():
+            return getattr(fakeapp, "inventory")._cache
+
+        def passes_the_module():
+            return getattr(fakeapp.inventory, "name")._cache
+
+        def through_an_alias():
+            stock = getattr(fakeapp, "inventory")
+            return stock._cache
+        """,
+        deny_all=True,
+    )
+
+    assert found == [("undeclared-dependency", "11")]
 
 
 # ---------------------------------------------------------------------------
