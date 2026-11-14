@@ -9,7 +9,6 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -375,7 +374,8 @@ def test_state_file_rejects_path_races(
             changed_kind == "file" and stat.S_ISREG(info.st_mode)
         )
         if is_selected_kind:
-            return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1)
+            # A whole stat_result: pytest's own fstat calls read its other fields.
+            return os.stat_result((info[0], info.st_ino + 1, *info[2:10]))
         return info
 
     monkeypatch.setattr(os, "fstat", changed_fstat)
