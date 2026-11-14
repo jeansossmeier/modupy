@@ -467,16 +467,21 @@ reads them differently:
   `[1, 2]`, and `["a"]` instead of failing.
 - A non-dataclass event whose constructor does not accept its stored
   attributes by name makes `serialize` raise `TypeError`, where 0.13.2 wrote
-  a row every consumer failed to decode. So does a value an `int` or `float`
-  field cannot parse, such as `Decimal("1.5")` or `"abc"` in an `int` field;
-  inside an abstract collection, a `TypedDict`, or an `Optional[int]` or
-  `Optional[float]` field, which deliver it unchanged, it is still sent.
+  a row every consumer failed to decode. So does a value its field's type
+  would reject on decode: `Decimal("1.5")` or `"abc"` in an `int` field, a
+  non-member in an Enum field, an unparseable string in a `datetime`,
+  `date`, `UUID` or `Decimal` field, or a dataclass whose fields its declared
+  dataclass does not take. Inside an abstract collection, a `TypedDict`, or
+  an `Optional[int]` or `Optional[float]` field, which deliver such a value
+  unchanged, it is still sent.
 
 Rows already stored decode as before, except:
 
 - An abstract collection's elements decode by their annotation
-  (`Sequence[Item]` as `Item` instances, `Mapping[str, Decimal]` values as
-  `Decimal`, `Set[int]` as a `frozenset`), and a `TypedDict` field's values by
+  (`Sequence[Item]` or `Iterable[Item]` as `Item` instances, `Sequence[int]`
+  holding `["7"]` as `[7]`, `Mapping[str, Decimal]` or
+  `DefaultDict[str, Decimal]` values as `Decimal`, `Set[int]` as a
+  `frozenset`), and a `TypedDict` field's values by
   its annotations, where 0.13.2 delivered the parsed JSON. A stored value
   whose elements do not decode that way, such as a subclass 0.13.2 wrote
   untagged into a `Sequence[Base]`, is still delivered as parsed JSON, with

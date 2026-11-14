@@ -9,13 +9,39 @@ the overwhelming majority of applications.
 JSON cannot natively represent ``datetime``, ``date``, ``UUID``, or
 ``Decimal``. We encode those as strings on the way out and coerce them
 back to their declared types on the way in, using the event class's own
-type annotations as the schema. The round-trip preserves dataclass
-equality for every value whose type its annotation names — the property the
-outbox retry loop depends on. A value its annotation does not describe (a
-``datetime`` under ``Any``, a ``tuple`` in a ``list`` field) is sent in its
-JSON form, as modulith 0.13.2 sent it, and SPEC.md lists how each such shape
-decodes; ``serialize`` raises ``TypeError`` only for an event no consumer
-could decode.
+type annotations as the schema.
+
+What is guaranteed: a value whose type is the one its annotation names (or
+a dataclass subclass of the declared class, imported in the consuming
+process) decodes back equal, with that type —
+the property the outbox retry loop depends on. That covers nested
+dataclasses, ``NewType`` and type aliases, unions and ``Optional``,
+``list``/``tuple``/``set``/``frozenset``/``dict``, ``TypedDict``, Enums,
+``datetime``/``date``/``UUID``/``Decimal``, and abstract collections, which
+decode as ``list`` (``Sequence``, ``Iterable``, ``Collection``), ``frozenset``
+(``Set``), ``set`` (``MutableSet``) or ``dict`` (``Mapping``,
+``defaultdict``, ``OrderedDict``).
+
+What is not: everything else is sent in its JSON form, as modulith 0.13.2
+sent it, and decodes as SPEC.md lists. A value under ``Any``, ``object``, a
+bare container or a ``TypeVar`` arrives in its JSON form (a ``datetime`` as
+its string, a dataclass as a dict); a parameterized generic dataclass as a
+dict; a value of another type than its annotation as that annotation's
+type where decode can convert it (a ``tuple`` in a ``list`` field as a list,
+``Decimal("1.5")`` in a ``float`` field as ``1.5``, a ``date`` in a
+``datetime`` field as midnight) and unchanged otherwise (a ``UUID`` in a
+``str`` field as its string); union items inside an abstract collection,
+which carry no tag, as the first member that takes their JSON value
+unchanged, else the first that decodes it; a
+``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
+
+``serialize`` raises ``TypeError`` only for an event no consumer could
+decode: a value JSON cannot hold (a ``time``, ``bytes``, a dict whose keys
+do not sort together such as ``1`` and ``"a"``), one its declared
+type's decode would reject (``Decimal("1.5")`` in an ``int`` field, a
+non-member in an Enum field, a dataclass whose fields its declared
+dataclass does not take), a virtual subclass, an ``InitVar`` without a
+default, or a non-dataclass event whose constructor rejects its attributes.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -61,9 +87,10 @@ logger = logging.getLogger("modulith.serializers")
 
 _UNION_TAG = "__modulith_union_type__"
 
-# Abstract collection hints decode as these concrete containers. modulith
-# 0.13.2 wrote them with no type tags and handed them over as parsed JSON, so
-# they keep that wire format and a decoded value that already fits stays as is.
+# Abstract collection hints (and the dict subclasses decode cannot rebuild)
+# decode as these concrete containers. modulith 0.13.2 wrote them with no type
+# tags and handed them over as parsed JSON, so they keep that wire format and
+# a decoded value that already fits stays as is.
 _ABSTRACT_CONTAINERS: dict[Any, type] = {
     collections.abc.Sequence: list,
     collections.abc.MutableSequence: list,
@@ -71,7 +98,15 @@ _ABSTRACT_CONTAINERS: dict[Any, type] = {
     collections.abc.MutableSet: set,
     collections.abc.Mapping: dict,
     collections.abc.MutableMapping: dict,
+    collections.abc.Iterable: list,
+    collections.abc.Collection: list,
+    collections.defaultdict: dict,
+    collections.OrderedDict: dict,
 }
+
+# Declared types whose decode raises on a value it cannot rebuild (with Enum
+# subclasses and dataclasses): serialize refuses such a value up front.
+_DECODE_MAY_REJECT = frozenset({int, float, datetime, date, UUID, Decimal})
 
 _kept_json_warned: set[str] = set()
 
@@ -420,8 +455,10 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
     abstract collection (``tag_unions`` false) union values carry no tag, the
     bytes modulith 0.13.2 wrote there. Where decode raises on a value it
     cannot rebuild (``checked``: not inside an abstract collection or a
-    ``TypedDict``, which deliver such a value as parsed JSON), an ``int`` or
-    ``float`` value it could not parse raises ``TypeError`` here instead.
+    ``TypedDict``, which deliver such a value as parsed JSON), a value of
+    another type than its annotation that decode would reject (``"abc"`` in
+    an ``int`` field, a non-member in an Enum field, a dataclass whose fields
+    its declared dataclass does not take) raises ``TypeError`` here instead.
     """
     hint = _unwrap_alias(hint)
     if hint is Any or hint is object:
@@ -513,6 +550,26 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
             _UNION_TAG: _hint_tag(type(obj)),
             "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
         }
+    if (
+        checked
+        and type(obj) is not hint
+        and isinstance(hint, type)
+        and (hint in _DECODE_MAY_REJECT or issubclass(hint, Enum) or dataclasses.is_dataclass(hint))
+        and not _isinstance(obj, hint)
+    ):
+        encoded = (
+            _to_jsonable_typed(obj, type(obj), tag_unions, checked)
+            if dataclasses.is_dataclass(obj)
+            else _to_jsonable(obj)
+        )
+        try:
+            _coerce(encoded, hint)
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            raise TypeError(
+                f"cannot JSON-serialize {type(obj).__qualname__} {obj!r} in a field "
+                f"declared {hint.__qualname__}: no consumer could decode it ({exc})"
+            ) from None
+        return encoded
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         hints = _safe_type_hints(type(obj))
         return {
@@ -521,16 +578,6 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
             )
             for field in _stored_fields(obj)
         }
-    if checked and (hint is int or hint is float) and not isinstance(obj, (int, float)):
-        encoded = _to_jsonable(obj)
-        try:
-            _coerce(encoded, hint)
-        except (ValueError, TypeError, ArithmeticError) as exc:
-            raise TypeError(
-                f"cannot JSON-serialize {obj!r} in a field declared {hint.__name__}: "
-                f"no consumer could decode it ({exc})"
-            ) from None
-        return encoded
     return _to_jsonable(obj)
 
 
@@ -1023,10 +1070,11 @@ class JsonEventSerializer:
         Reads dataclass fields when the event is a dataclass (the
         documented ``@event @dataclass`` pattern), falling back to the
         instance attributes (``__dict__`` or ``__slots__``) otherwise, which
-        its constructor must accept by name. ``TypeError`` means no consumer
-        could decode the event; a value its annotation does not describe is
-        sent in its JSON form (see the module docstring). Keys are sorted for
-        stable, diffable output in the outbox table.
+        its constructor must accept by name. A value of the type its
+        annotation names decodes back equal; any other value is sent in its
+        JSON form, as modulith 0.13.2 sent it, and ``TypeError`` means no
+        consumer could decode the event (the module docstring lists both).
+        Keys are sorted for stable, diffable output in the outbox table.
         """
         if dataclasses.is_dataclass(event) and not isinstance(event, type):
             raw = {f.name: getattr(event, f.name) for f in _stored_fields(event)}

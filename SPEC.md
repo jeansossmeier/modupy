@@ -260,9 +260,10 @@ Fields decode by their annotations:
   `InitVar` with a default is accepted and takes that default on decode. This
   applies to nested dataclasses too.
 - An abstract collection decodes as a concrete one, each element coerced by
-  its own annotation: `Sequence` and `MutableSequence` as `list`, `Set`
-  (`AbstractSet`) as `frozenset`, `MutableSet` as `set`, and `Mapping` and
-  `MutableMapping` as `dict`. Union members inside an abstract collection
+  its own annotation: `Sequence`, `MutableSequence`, `Iterable` and
+  `Collection` as `list`, `Set` (`AbstractSet`) as `frozenset`, `MutableSet`
+  as `set`, and `Mapping`, `MutableMapping`, `defaultdict` and `OrderedDict`
+  as `dict`. Union members inside an abstract collection
   carry no tag, as in 0.13.2, and decode like an untagged union value (below).
   A container of another kind than its field decodes as the field's: a
   `tuple` in a `Sequence` field (such as the default `()`) or a `list` field
@@ -326,10 +327,15 @@ Fields decode by their annotations:
   decimal string equal to an int (`2.0`, `"5.00"`, from a `Decimal`
   published into it), and an int-valued Enum field parses its member's value
   from a string. A `Decimal` in a `float` field therefore decodes as that
-  `float`, and one equal to an int in an `int` field as that `int`. Where a
-  value its `int` or `float` field could not parse would fail every
-  consumer, such as `Decimal("1.5")` or `"abc"` in an `int` field,
-  `serialize` raises `TypeError` instead; inside an abstract collection or a
+  `float`, and one equal to an int in an `int` field as that `int`.
+- A value of another type than its annotation is sent in its JSON form and
+  decodes as that annotation's type where decode can convert it (`"paid"` in
+  an Enum field as the member, a `date` in a `datetime` field as midnight).
+  Where the annotation's decode would reject it and so fail every consumer
+  (`Decimal("1.5")` or `"abc"` in an `int` field, a non-member in an Enum
+  field, an unparseable string in a `datetime`, `date`, `UUID` or `Decimal`
+  field, a dataclass whose fields its declared dataclass does not take),
+  `serialize` raises `TypeError` instead. Inside an abstract collection or a
   `TypedDict`, which deliver such a value as parsed JSON, and in an
   `Optional[int]` or `Optional[float]` field, it is sent as before.
 - A dict key, which JSON always writes as a string, decodes by the key

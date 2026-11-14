@@ -8,13 +8,22 @@ from __future__ import annotations
 
 import abc
 import logging
-from collections.abc import Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
+from collections import OrderedDict, defaultdict
+from collections.abc import (
+    Collection,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+)
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Protocol, TypedDict
+from typing import Any, DefaultDict, Protocol, TypedDict  # noqa: UP035
 from uuid import UUID
 
 import pytest
@@ -725,3 +734,79 @@ def test_none_key_of_an_optional_str_key_type_still_decodes_as_the_string_null()
     restored = _round_trip(OptionalKeys(by_maybe_str={None: "n"}))
 
     assert restored.by_maybe_str == {"null": "n"}
+
+
+# ---------------------------------------------------------------------------
+# More abstract collection hints, and values every consumer would reject
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MoreCollections:
+    iterable: Iterable[Decimal] = ()
+    collection: Collection[Item] = ()
+    by_default: DefaultDict[str, Decimal] = field(  # noqa: UP006
+        default_factory=lambda: defaultdict(Decimal)
+    )
+    ordered: OrderedDict[str, Decimal] = field(default_factory=OrderedDict)
+
+
+def test_iterable_collection_and_dict_subclass_hints_decode_by_element_type() -> None:
+    original = MoreCollections(
+        iterable=[Decimal("1")],
+        collection=[Item("a", Decimal("2"))],
+        by_default=defaultdict(Decimal, {"a": Decimal("1")}),
+        ordered=OrderedDict(a=Decimal("3")),
+    )
+
+    wire = JsonEventSerializer().serialize(original)
+    restored = _round_trip(original)
+
+    assert wire == (
+        b'{"by_default":{"a":"1"},"collection":[{"price":"2","sku":"a"}],'
+        b'"iterable":["1"],"ordered":{"a":"3"}}'
+    )
+    assert restored == original
+    assert [type(restored.iterable), type(next(iter(restored.iterable)))] == [list, Decimal]
+    assert [type(i) for i in restored.collection] == [Item]
+    assert type(restored.by_default["a"]) is Decimal
+    assert type(restored.ordered["a"]) is Decimal
+
+
+@dataclass(frozen=True)
+class Declared:
+    status: Status = Status.PAID
+    item: Item = field(default_factory=lambda: Item("a", Decimal("1")))
+    at: datetime = datetime(2024, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        Declared(status="refunded"),  # type: ignore[arg-type]
+        Declared(item=Box(1)),  # type: ignore[arg-type]
+        Declared(at="soon"),  # type: ignore[arg-type]
+    ],
+)
+def test_value_its_declared_type_would_reject_fails_at_serialize(event: Declared) -> None:
+    with pytest.raises(TypeError, match="no consumer could decode it"):
+        JsonEventSerializer().serialize(event)
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        (Declared(status="paid"), Declared(status=Status.PAID)),  # type: ignore[arg-type]
+        (Declared(at=date(2024, 1, 1)), Declared(at=datetime(2024, 1, 1))),  # type: ignore[arg-type]
+    ],
+)
+def test_value_its_declared_type_converts_is_sent_and_decodes_as_that_type(
+    event: Declared, expected: Declared
+) -> None:
+    assert _round_trip(event) == expected
+
+
+def test_value_a_consumer_would_reject_inside_an_abstract_collection_is_still_sent() -> None:
+    wire = JsonEventSerializer().serialize(Basket(items=[Box(1)]))  # type: ignore[list-item]
+
+    assert wire == b'{"items":[{"size":1}]}'
