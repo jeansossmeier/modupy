@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from modulith import event
+from modulith.adapters import db_broker
 from modulith.adapters._consumer_protocol import RECLAIMED_MID_DISPATCH
 from modulith.adapters._polling_consumer import PollingConsumer
 from modulith.adapters.db_broker import DatabaseBroker, DatabaseConsumer
@@ -109,6 +110,9 @@ async def broker(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterato
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{tmp_path / 'broker.db'}", poolclass=NullPool
     )
+    # WAL and a busy timeout, as on every SQLite broker built from a URL: without
+    # them readers and writers block each other, and a loaded run's writes time out.
+    db_broker._install_sqlite_pragmas(engine, db_broker._DEFAULT_SQLITE_BUSY_TIMEOUT_MS, "NORMAL")
     database = _CrashableDatabase(engine=engine)
     try:
         yield database
@@ -163,6 +167,10 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
             broker.crashed = True
             crashed.set()
             await asyncio.Event().wait()
+        if incarnation == 1:
+            # Every row starts beside the poison here. A killed process finishes
+            # none of them, so neither may this one, however late its stop comes.
+            await asyncio.Event().wait()
         await asyncio.sleep(0.3)
         delivered.append(ticket.name)
 
@@ -185,7 +193,6 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
             max_attempts=max_attempts,
             reclaim_stale_seconds=0.3,
         )
-        consumer._stop_drain_grace_s = 0.0
         await consumer.start()
         try:
             deadline = asyncio.get_running_loop().time() + 10.0
@@ -198,6 +205,8 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
                 with contextlib.suppress(AssertionError):
                     await _until(lambda: sorted(delivered) == healthy, timeout=5.0)
         finally:
+            # With its default drain grace: a stop cutting a claim mid-transaction
+            # can drop the claim's dead-letter ERROR or leave the next start locked out.
             await consumer.stop()
         if not crashed.is_set():
             break
