@@ -29,6 +29,7 @@ from modulith.adapters._shm_store import (
     PublishResult,
     SqliteQueueStore,
 )
+from modulith.adapters._shm_types import ShmStoreFullError
 
 
 async def _published_store(
@@ -427,6 +428,54 @@ def test_a_full_prune_batch_commits_in_a_full_store(tmp_path: Path) -> None:
             pruned += batch
         assert pruned == published
     finally:
+        store.close()
+
+
+_FULL_DISK = "BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+
+
+def test_a_publish_that_fails_mid_fan_out_leaves_the_store_writable(tmp_path: Path) -> None:
+    path = tmp_path / "fanout.db"
+    store = _bounded_store(path, 4 * 1024 * 1024)
+    other = sqlite3.connect(path, isolation_level=None)
+    try:
+        for group in ("g1", "g2", "g3"):
+            store.subscribe(["events.Created"], group)
+        other.execute(
+            "CREATE TRIGGER full_disk BEFORE INSERT ON shm_delivery "
+            f"WHEN NEW.consumer_group='g2' {_FULL_DISK}"
+        )
+        # Holding the error keeps the failed publish's frame alive, as a caller
+        # or a reference cycle does until the garbage collector runs.
+        with pytest.raises(ShmStoreFullError) as refused:
+            store.publish("events.Created", b"{}", None, None)
+        other.execute("DROP TRIGGER full_disk")
+
+        store.publish("events.Created", b"{}", None, None)
+        assert store.group_backlog() == {"g1": 1, "g2": 1, "g3": 1}
+        assert refused.value.__cause__ is not None
+    finally:
+        other.close()
+        store.close()
+
+
+def test_a_prune_that_fails_mid_walk_leaves_the_store_writable(tmp_path: Path) -> None:
+    path = tmp_path / "prune.db"
+    store = _bounded_store(path, 4 * 1024 * 1024, orphan_retention_seconds=1e-9)
+    other = sqlite3.connect(path, isolation_level=None)
+    try:
+        for _ in range(3):
+            store.publish("events.Created", b"{}", None, None)
+        other.execute(f"CREATE TRIGGER full_disk BEFORE DELETE ON shm_publication {_FULL_DISK}")
+        with pytest.raises(sqlite3.Error, match="disk is full") as refused:
+            store.prune(86400.0, 1)
+        other.execute("DROP TRIGGER full_disk")
+
+        store.publish("events.Created", b"{}", None, None)
+        assert store.prune(86400.0, 10) == 4
+        assert refused.value is not None
+    finally:
+        other.close()
         store.close()
 
 

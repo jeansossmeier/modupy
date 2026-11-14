@@ -131,13 +131,16 @@ def publish(
             )
             if not inserted:
                 return publication
+            # Fetched in full: a cursor left mid-result when an insert below fails
+            # keeps this connection's read snapshot for as long as the error lives,
+            # and every later BEGIN IMMEDIATE then fails once another process commits.
             groups = conn.execute(
                 """
                 SELECT consumer_group FROM shm_subscription
                 WHERE target=? ORDER BY consumer_group
                 """,
                 (target,),
-            )
+            ).fetchall()
             for row in groups:
                 _insert_delivery(
                     conn,
@@ -692,18 +695,20 @@ def prune_expired_empty_publications(
     database_file = str(conn.execute("PRAGMA database_list").fetchone()[2])
     cursor = _PRUNE_CURSORS.setdefault(database_file, _PruneCursor())
     resume = cursor.after
-    rows = itertools.chain(
-        _expired_between(conn, now, resume or _BEFORE_ALL, _AFTER_ALL),
-        _expired_between(conn, now, _BEFORE_ALL, resume) if resume else (),
-    )
+    walks = [_expired_between(conn, now, resume or _BEFORE_ALL, _AFTER_ALL)]
+    if resume:
+        walks.append(_expired_between(conn, now, _BEFORE_ALL, resume))
     prunable: list[int] = []
     cursor.after = None
-    for examined, row in enumerate(rows, 1):
+    for examined, row in enumerate(itertools.chain(*walks), 1):
         if row["prunable"]:
             prunable.append(row["sequence"])
         if examined >= PRUNE_EXAMINE_ROWS or len(prunable) >= limit:
             cursor.after = (row["retained_until"], row["sequence"])
             break
+    # A walk left mid-result would pin the read snapshot if the DELETE failed (see publish).
+    for walk in walks:
+        walk.close()
     if prunable:
         placeholders = ",".join("?" for _ in prunable)
         conn.execute(f"DELETE FROM shm_publication WHERE sequence IN ({placeholders})", prunable)
