@@ -68,7 +68,6 @@ import sys
 import types
 import typing
 import warnings
-import weakref
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from decimal import Decimal
@@ -725,7 +724,10 @@ def _event_type_name(event_type: str | type) -> str:
     return f"{event_type.__module__}.{event_type.__qualname__}"
 
 
-_resolved_hints: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
+# Resolved hints live on the class or function itself, so they go with it: a
+# module-level cache, even a weak-keyed one, keeps alive a class its own hints
+# refer to (a dataclass with a field of its own type).
+_HINTS_ATTR = "__modulith_type_hints__"
 
 
 def _safe_type_hints(obj: Any) -> dict[str, Any]:
@@ -739,22 +741,26 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
     (the same eval-against-module-globals mechanism ``get_type_hints`` uses);
     names that don't resolve simply yield no coercion for that field.
 
-    Hints that all resolve are cached per class or function, and the returned
-    dict is then shared, so callers must not change it. A fallback result is
-    not cached, so a name defined later still resolves on the next call.
+    Hints that all resolve are cached on the class or function itself (read
+    from its own ``__dict__``, so a subclass never sees its base's), and the
+    returned dict is then shared, so callers must not change it. A fallback
+    result is not cached, so a name defined later still resolves on the next
+    call.
     """
-    with contextlib.suppress(TypeError):  # not weak-referenceable: no cache
-        cached = _resolved_hints.get(obj)
-        if cached is not None:
-            return cached
+    cached: dict[str, Any] | None = getattr(obj, "__dict__", {}).get(_HINTS_ATTR)
+    if cached is not None:
+        return cached
     try:
         resolved = typing.get_type_hints(obj)
     except Exception:
         pass
     else:
         complete = {name: hint for name, hint in resolved.items() if name != "return"}
-        with contextlib.suppress(TypeError):
-            _resolved_hints[obj] = complete
+        with contextlib.suppress(Exception):  # a built-in takes no attribute: no cache
+            if isinstance(obj, type):  # past a metaclass __setattr__ (an Enum's)
+                type.__setattr__(obj, _HINTS_ATTR, complete)
+            else:
+                setattr(obj, _HINTS_ATTR, complete)
         return complete
     if sys.version_info >= (3, 14):
         # Under deferred annotations a class has no ``__annotations__`` entry

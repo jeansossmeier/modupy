@@ -7,11 +7,13 @@ still sent with 0.13.2's bytes and decodes to the documented form.
 from __future__ import annotations
 
 import abc
+import gc
 import json
 import logging
 import subprocess
 import sys
 import types
+import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import (
     Collection,
@@ -927,6 +929,34 @@ def test_value_a_consumer_would_reject_inside_an_abstract_collection_is_still_se
 # ---------------------------------------------------------------------------
 # Field hints are cached only once every annotation resolves
 # ---------------------------------------------------------------------------
+
+
+def test_hints_of_a_self_referencing_class_go_with_the_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = types.ModuleType("self_ref_events")
+    monkeypatch.setitem(sys.modules, "self_ref_events", module)
+    freed = []
+    for _ in range(3):  # a hot reload rebinds the module's name to a new class
+        node = make_dataclass("Node", [("n", int), ("parent", "Node | None", field(default=None))])
+        node.__module__ = "self_ref_events"
+        module.Node = node  # type: ignore[attr-defined]
+        JsonEventSerializer().serialize(node(1, node(2)))
+        freed.append(weakref.ref(node))
+    del node
+
+    gc.collect()
+
+    assert [ref() is None for ref in freed] == [True, True, False]
+
+
+def test_a_subclass_does_not_take_its_bases_cached_hints() -> None:
+    base = make_dataclass("Base", [("n", int)])
+    child = make_dataclass("Child", [("when", datetime)], bases=(base,))
+
+    serializers._event_hints(base)
+
+    assert serializers._event_hints(child) == {"n": int, "when": datetime}
 
 
 def test_annotation_that_did_not_resolve_resolves_once_its_name_exists(
