@@ -227,6 +227,41 @@ async def test_the_liveness_watchdog_leaves_a_stopping_worker_alone(
     assert "has not answered" not in caplog.text
 
 
+@pytest.mark.real_process
+async def test_the_liveness_watchdog_leaves_a_worker_alone_while_the_proxy_drains(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A shutdown signal sent to the whole process group (a terminal's Ctrl+C,
+    systemd's control-group kill) reaches the workers while the proxy is still
+    draining, before ``stop()`` runs. A worker's graceful shutdown closes its
+    port, and the watchdog used to take that for a hang and kill it, failing
+    the very requests the proxy was draining."""
+    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    log, command = _fake_worker(tmp_path, boot=0.0, answers=-1)
+    specs = [WorkerSpec("w", "pkg", _free_port())]
+    sup = Supervisor(
+        specs, command_builder=command, liveness_timeout=0.3, restart_initial_delay=0.05
+    )
+    worker: list[asyncio.subprocess.Process] = []
+
+    async def serve_like_uvicorn(app: object, host: str, port: int) -> None:
+        await _until(lambda: bool(_answers_by_pid(log)), 10.0)
+        worker.append(sup._processes["w"])
+        previous = signal.signal(signal.SIGTERM, lambda *_: None)
+        try:
+            worker[0].send_signal(signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGTERM)
+            await _until(lambda: worker[0].returncode is not None, 10.0)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    await run_supervised(specs, "127.0.0.1", _free_port(), supervisor=sup, serve=serve_like_uvicorn)
+
+    assert worker[0].returncode == 0
+    assert "has not answered" not in caplog.text
+    assert sup._processes["w"] is worker[0]
+
+
 async def test_a_health_poll_never_swallows_the_cancel_that_ends_the_watchdog() -> None:
     """The monitor cancels a dead worker's watchdog and waits for it before the
     respawn. On Python 3.11, ``asyncio.wait_for`` drops a cancel that lands in

@@ -646,6 +646,9 @@ class _FakeSupervisor:
     def add_spawn_listener(self, listener: Any) -> None:
         pass
 
+    def _begin_stopping(self) -> None:
+        pass
+
 
 async def test_run_supervised_starts_serves_then_stops() -> None:
     sup = _FakeSupervisor()
@@ -843,6 +846,36 @@ async def test_run_supervised_stands_down_once_serve_fn_owns_the_signal() -> Non
 
     assert handled == ["serve_fn"]  # serve_fn's own handler ran
     assert sup.events == ["start", "drained", "stop"]  # serve_fn was not cancelled
+
+
+@pytest.mark.real_process
+async def test_run_supervised_respawns_no_worker_after_a_shutdown_signal(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A shutdown signal sent to the whole process group (a terminal's Ctrl+C,
+    systemd's control-group kill) stops the workers while the proxy is still
+    draining, before ``stop()`` runs. A worker exiting on it is not a crash,
+    and used to be respawned in the middle of the shutdown."""
+    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    specs = [WorkerSpec("orders", "fakeapp", _free_port())]
+    sup = Supervisor(specs, command_builder=_sleep_builder, restart_initial_delay=0.05)
+    worker: list[asyncio.subprocess.Process] = []
+
+    async def serve_like_uvicorn(app: object, host: str, port: int) -> None:
+        worker.append(sup._processes["orders"])
+        previous = signal.signal(signal.SIGTERM, lambda *_: None)
+        try:
+            worker[0].send_signal(signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGTERM)
+            await worker[0].wait()
+            await asyncio.sleep(0.5)  # the proxy drains for ten restart delays
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    await run_supervised(specs, "127.0.0.1", _free_port(), supervisor=sup, serve=serve_like_uvicorn)
+
+    assert sup._processes["orders"] is worker[0]
+    assert "restarting" not in caplog.text
 
 
 async def test_run_supervised_honors_the_proxy_body_cap_env_var(monkeypatch) -> None:
