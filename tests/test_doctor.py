@@ -1281,6 +1281,54 @@ def test_outbox_health_check_is_bounded_by_a_timeout(make_fake_app, monkeypatch)
     assert "timed out" in check.summary.lower()
 
 
+def test_outbox_health_says_to_run_migrate_for_a_never_migrated_outbox(
+    make_fake_app, monkeypatch, tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A database whose outbox table was never created failed the check with
+    ``check raised:`` and the driver's message, the SQL statement on three
+    more lines, and no word of what to do."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{tmp_path / 'empty.db'}")
+    make_fake_app({"orders": ""})
+
+    with caplog.at_level(logging.DEBUG, logger="modulith.doctor"):
+        result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 1, result.output
+    lines = [line for line in result.stdout.splitlines() if "outbox health" in line]
+    assert lines == [
+        "✗ outbox health — the database is missing a table: OperationalError: "
+        "(sqlite3.OperationalError) no such table: event_publications. "
+        "Create the tables with `modulith migrate`."
+    ]
+    assert "[SQL:" not in result.stdout
+    assert [r for r in caplog.records if r.exc_info] == []
+
+
+class _UndefinedTable(Exception):
+    sqlstate = "42P01"
+
+
+@pytest.mark.parametrize(
+    ("orig", "missing"),
+    [
+        (_UndefinedTable('relation "event_publications" does not exist'), True),
+        (Exception(1146, "Table 'app.event_publications' doesn't exist"), True),
+        (Exception("no such table: event_publications"), True),
+        (Exception(1045, "Access denied"), False),
+        (Exception("syntax error"), False),
+    ],
+)
+def test_a_missing_table_is_read_from_each_driver_s_answer(orig: Exception, missing: bool) -> None:
+    from sqlalchemy.exc import ProgrammingError
+
+    from modulith.doctor import _is_missing_table
+
+    assert _is_missing_table(ProgrammingError("SELECT 1", {}, orig)) is missing
+    assert _is_missing_table(RuntimeError("no such table: event_publications")) is False
+
+
 def test_doctor_cli_passes_with_low_readiness_score(make_fake_app, monkeypatch) -> None:
     """A low readiness score is an informational maturity signal —
     it renders as 'warn' and must not fail the doctor CI gate on its own."""
