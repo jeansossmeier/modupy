@@ -813,7 +813,15 @@ class BrokerConsumer:
                     fields.get(b"h:" + _PUBLISHER_MODULE_HEADER.encode())
                 ),
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
+            # A listener can raise CancelledError itself (it awaited a future
+            # something else cancelled); only stop() or a cancel of this task
+            # ends the loop, any other cancel is a failed delivery.
+            task = asyncio.current_task()
+            if isinstance(exc, asyncio.CancelledError) and (
+                self._stopping or (task is not None and task.cancelling() > 0)
+            ):
+                raise
             attempts = await self._failed_delivery_attempts(target, mid, key)
             if attempts is None:
                 return
