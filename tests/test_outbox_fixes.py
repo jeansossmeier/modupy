@@ -745,3 +745,33 @@ async def test_backoff_seconds_selects_only_rows_past_their_backoff(engine: Any)
 
     assert {p.id for p in found} == due
     assert {p.id for p in claimed} == due
+
+
+# ---------------------------------------------------------------------------
+# Purging with an age past the datetime range
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("older_than", "purged"),
+    [
+        (timedelta(days=800_000), 0),
+        (timedelta.max, 0),
+        (timedelta(days=-800_000), 2),
+        (timedelta.min, 2),
+    ],
+)
+async def test_purging_with_an_age_past_the_datetime_range_does_not_raise(
+    engine: Any, older_than: timedelta, purged: int
+) -> None:
+    """No row is older than an age that reaches back before year 1, and every
+    completed row is older than a negative one past year 9999."""
+    store = PostgresPublicationStore(engine=engine)
+    done, archived, open_row = _pub(1), _pub(2), _pub(3)
+    for pub in (done, archived, open_row):
+        await store.save(pub)
+    await store.mark_complete(done.id)
+    await store.archive(archived.id)
+
+    assert await store.purge_completed(older_than) == purged
+    assert await store.count_open() == 1

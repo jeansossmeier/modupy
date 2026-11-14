@@ -1476,8 +1476,16 @@ class PostgresPublicationStore:
         holds no completed rows at all: purging only the primary table would
         report a truthful-looking zero every night while the archive grows
         without bound.
+
+        An age reaching past the datetime range purges nothing, or every
+        completed row when it is negative, instead of raising.
         """
-        cutoff = datetime.now(UTC) - older_than
+        try:
+            cutoff = datetime.now(UTC) - older_than
+        except OverflowError:
+            cutoff = (datetime.min if older_than > timedelta(0) else datetime.max).replace(
+                tzinfo=UTC
+            )
         purged = 0
         async with self._open_session() as s:
             for table in (EventPublicationRow, EventPublicationArchiveRow):
