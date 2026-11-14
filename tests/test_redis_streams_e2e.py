@@ -15,6 +15,8 @@ Redis or ``MODULITH_TEST_REDIS_URL``); skipped without Docker.
 from __future__ import annotations
 
 import asyncio
+import sys
+import types
 from dataclasses import dataclass
 
 import pytest
@@ -688,6 +690,52 @@ async def test_list_dead_letters_pages_by_cursor_without_gaps_or_repeats(
     assert len(everything) == 7
     assert paged == everything
     assert len({entry.id for entry in paged}) == 7
+
+
+async def test_a_retried_dead_letter_under_an_old_path_of_its_class_is_delivered(
+    redis_url, redis_client, redis_key_prefix, monkeypatch
+) -> None:
+    """An older producer writes the path a class was moved from, which the old
+    module still re-exports. The worker's serializer allows each class by its
+    own name only, so the message was dead-lettered, and every retry re-added
+    it under the same name to be dead-lettered again."""
+    legacy = types.ModuleType("legacy_streams")
+    monkeypatch.setattr(legacy, "StreamEvent", StreamEvent, raising=False)
+    monkeypatch.setitem(sys.modules, "legacy_streams", legacy)
+    broker = _broker(redis_url, redis_key_prefix)
+    received: list[int] = []
+
+    async def handler(evt: StreamEvent) -> None:
+        received.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(StreamEvent, handler)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(allowed_event_types=[StreamEvent]),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET],
+        poll_block_ms=50,
+    )
+    payload = JsonEventSerializer().serialize(StreamEvent(value=5))
+    try:
+        await _dead_letter_one(
+            broker, _TARGET, "modulith-mod", payload, {"event_type": "legacy_streams.StreamEvent"}
+        )
+        assert await broker.retry_dead_letters() == 1
+
+        await consumer.start()
+        await _until(lambda: received == [5])
+        await consumer.stop()
+
+        assert await broker.list_dead_letters() == []
+        pending = await redis_client.xpending(_stream(redis_key_prefix), "modulith-mod")
+        assert pending["pending"] == 0
+    finally:
+        await consumer.stop()
+        await broker.close()
 
 
 async def test_retry_with_one_group_redelivers_to_the_consumer_and_empties_the_dead_stream(

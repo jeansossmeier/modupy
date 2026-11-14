@@ -147,11 +147,26 @@ def is_foreign_event_type(event_type: object, bus: Any) -> bool:
     """
     if not isinstance(event_type, str) or not event_type:
         return False
+    return (
+        listened_event_type_name(event_type, bus) is None and _loaded_class(event_type) is not None
+    )
+
+
+def listened_event_type_name(event_type: str, bus: Any) -> str | None:
+    """The own name of the listened class that ``event_type`` names, by that
+    name or by another path to it (an old module that re-exports it), resolved
+    in already-imported modules only; None when it names no listened class.
+
+    The worker's serializer allows each class by its own name only, so a
+    message under another path is deserialized under this one.
+    """
     local = _runtime.local_event_types(bus)
     if any(f"{t.__module__}.{t.__qualname__}" == event_type for t in local):
-        return False
+        return event_type
     resolved = _loaded_class(event_type)
-    return resolved is not None and resolved not in local
+    if resolved is None or resolved not in local:
+        return None
+    return f"{resolved.__module__}.{resolved.__qualname__}"
 
 
 class BrokerConsumer:
@@ -781,7 +796,9 @@ class BrokerConsumer:
         """Deserialize one message and dispatch it to local listeners.
 
         ACKs on success. A message whose event type the module has no listener
-        for (``is_foreign_event_type``) is ACK'd unread. Malformed/undeserializable
+        for (``is_foreign_event_type``) is ACK'd unread, and one that names a
+        listened class by another path is read as that class
+        (``listened_event_type_name``). Malformed/undeserializable
         messages are poison → dead-lettered immediately. Dispatch failures are NOT
         ACK'd (so they stay pending for reclaim/redelivery) until they exceed the
         attempt cap, then dead-lettered.
@@ -806,7 +823,8 @@ class BrokerConsumer:
             await self._dead_letter(target, mid, fields)
             return
 
-        if is_foreign_event_type(type_name, self._bus):
+        own_name = listened_event_type_name(type_name, self._bus)
+        if own_name is None and is_foreign_event_type(type_name, self._bus):
             logger.debug(
                 "message %s on %s has event type %s, which this module has no listener for — acking",
                 mid,
@@ -817,7 +835,7 @@ class BrokerConsumer:
             return
 
         try:
-            event = self._serializer.deserialize(data, type_name)
+            event = self._serializer.deserialize(data, own_name or type_name)
         except Exception:
             logger.exception("undeserializable message %s on %s — dead-lettering", mid, target)
             await self._dead_letter(target, mid, fields)

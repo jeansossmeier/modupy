@@ -1746,9 +1746,11 @@ receive messages for types it has no listener for. Its consumer compares the
 class the message's `event_type` header names with the types the module listens
 to before deserializing, and acks (Redis Streams) or completes (database and SHM) such a
 message without dead-lettering it, logging it at DEBUG. A header that names a
-listened class by another path (an old module that re-exports it) is not such a
-type: the worker's serializer accepts only each class's own name, so that
-message is dead-lettered. A message whose header
+listened class by another path (an old module that re-exports it, which the
+worker has imported) is not such a type. The Redis Streams consumer delivers
+that message as the class. The database and SHM consumers dead-letter it,
+because the worker's serializer accepts only each class's own name, and a retry
+dead-letters it again. A message whose header
 is missing, empty, undecodable or names a class the process has not loaded
 (including a class renamed or removed since publishing), or whose payload cannot
 be read, is still dead-lettered. In process-per-module topology this includes a

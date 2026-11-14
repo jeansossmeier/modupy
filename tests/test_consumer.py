@@ -892,7 +892,9 @@ async def test_alias_name_of_a_listened_class_is_not_acked_unread(
     """A class moved and re-exported from its old module still answers to the
     old name, which an older producer keeps writing. The name differs from the
     class's own, but it is the class this module listens to, so the message
-    must not be acked unread as another module's event."""
+    must not be acked unread as another module's event. The worker's
+    serializer allows each class by its own name only, so the message was
+    dead-lettered instead, and a retry re-added it under the same name."""
     legacy = types.ModuleType("legacy_contracts")
     monkeypatch.setattr(legacy, "CrossEvent", CrossEvent, raising=False)
     monkeypatch.setitem(sys.modules, "legacy_contracts", legacy)
@@ -904,7 +906,15 @@ async def test_alias_name_of_a_listened_class_is_not_acked_unread(
     bus = InMemoryEventBus()
     bus.register(CrossEvent, handler)
     broker = FakeConsumerBroker()
-    consumer = _make_consumer(broker, bus, targets=["t"])
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        # As the worker builds it.
+        serializer=JsonEventSerializer(allowed_event_types=_runtime.local_event_types(bus)),
+        consumer_name="orders:1",
+        group="modulith-orders",
+        targets=["t"],
+    )
 
     fields = {
         b"data": JsonEventSerializer().serialize(CrossEvent(value=7)),
