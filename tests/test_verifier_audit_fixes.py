@@ -626,6 +626,55 @@ def test_a_local_name_that_reuses_an_imported_module_name_is_not_the_module(
     assert found == [("no-internal-imports", "36")]
 
 
+def test_a_name_that_may_still_be_the_module_is_the_module(make_fake_app) -> None:
+    """A name a scope bound to a module and to anything else was never read as
+    the module, so a reach went unreported after an ``except ImportError:``
+    fallback, after a module-level loop that may not run, and from a function
+    after another one's ``global`` lazy import. Inside the block of a loop,
+    ``with`` or ``except`` target, the name is that target."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        try:
+            from fakeapp import inventory
+        except ImportError:
+            inventory = None
+
+        inventory._after_fallback
+
+        for inventory in []:
+            inventory._loop_variable
+
+        inventory._after_loop
+
+        with open(__file__) as inventory:
+            inventory._file
+
+        try:
+            pass
+        except Exception as inventory:
+            inventory._error
+
+        stock = None
+
+
+        def load():
+            global stock
+            from fakeapp import inventory as stock
+
+
+        def use():
+            return stock._after_global_import
+        """,
+    )
+
+    assert found == [
+        ("no-internal-imports", "12"),
+        ("no-internal-imports", "31"),
+        ("no-internal-imports", "7"),
+    ]
+
+
 def test_a_module_alias_or_getattr_reaches_the_module(make_fake_app) -> None:
     """``stock = fakeapp.inventory`` then ``stock._internal`` reached the
     private package unseen, and ``getattr(fakeapp, "inventory")`` hid the

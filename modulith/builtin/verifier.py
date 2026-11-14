@@ -430,6 +430,15 @@ def _string_arg(call: ast.Call, index: int, keyword: str) -> str | None:
     return None
 
 
+def _store_names(target: ast.expr) -> list[str]:
+    """The names an assignment target binds (``a``, ``a, *b``), not ``a.x`` or ``a[i]``."""
+    return [
+        node.id
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    ]
+
+
 @dataclass(eq=False)
 class _Scope:
     """The names one function, lambda, comprehension, class or module body binds."""
@@ -441,7 +450,8 @@ class _Scope:
     # name -> (the dotted chain ``name = <chain>`` assigns, assigned in type-only code)
     aliases: dict[str, tuple[list[str], bool]] = field(default_factory=dict)
     others: set[str] = field(default_factory=set)  # bound to anything else
-    declared: set[str] = field(default_factory=set)  # ``global`` / ``nonlocal``
+    # ``global`` (True) and ``nonlocal`` (False) names
+    declared: dict[str, bool] = field(default_factory=dict)
 
     def binder(self, name: str) -> _Scope | None:
         """The scope whose binding of *name* is read here, or None."""
@@ -491,9 +501,13 @@ class _ImportCollector(ast.NodeVisitor):
     use adds only what the file's imports do not name, once however often it
     repeats: a public lowercase name of a module the file already imports adds
     no record. A runtime use counts only runtime imports as naming it, so a
-    type-only import never hides it. Names are resolved by scope, as Python does: a parameter, a
-    loop or comprehension variable, an assignment or an ``as`` target that
-    reuses an imported module's name is not the module (see ``_Scope``). A
+    type-only import never hides it. Names are resolved by scope, as Python
+    does but regardless of statement order: a parameter, a loop or
+    comprehension variable, an assignment or an ``as`` target that reuses an
+    imported module's name in another scope is not the module, nor is a loop,
+    ``with`` or ``except`` target in its own block; a name its scope binds
+    both by an import and otherwise may still be the module and is taken for
+    it (see ``_module_binding``). A
     quoted annotation (``item: "models.Item"``) is read like the unquoted
     one, as type-only code.
     """
@@ -513,8 +527,12 @@ class _ImportCollector(ast.NodeVisitor):
         self._type_only_depth = 0
         self._importlib_aliases: set[str] = set()
         self._import_module_aliases: set[str] = set()
-        self._scope = _Scope(None)
-        self._attribute_chains: list[tuple[int, list[str], bool, _Scope]] = []
+        self._scope = self._module_scope = _Scope(None)
+        # (scope, name) of each target whose block is being visited (see ``_visit_block``)
+        self._shadowed: frozenset[tuple[_Scope, str]] = frozenset()
+        self._attribute_chains: list[
+            tuple[int, list[str], bool, _Scope, frozenset[tuple[_Scope, str]]]
+        ] = []
         self._submodules: dict[tuple[str, str], bool] = {}
 
     def _is_submodule(self, package: str, name: str) -> bool:
@@ -546,8 +564,8 @@ class _ImportCollector(ast.NodeVisitor):
         named = {(r.target_module, name) for r in self.records for name in r.imported_names}
         # Repeated uses merge into the first: a runtime use makes it runtime.
         uses: dict[tuple[str, ...], ImportRecord] = {}
-        for line, parts, type_only, scope in self._attribute_chains:
-            binding = self._module_binding(scope, parts[0])
+        for line, parts, type_only, scope, shadowed in self._attribute_chains:
+            binding = self._module_binding(scope, parts[0], shadowed)
             if binding is None:
                 continue
             counted = imported if type_only or binding[1] else runtime_imported
@@ -564,15 +582,17 @@ class _ImportCollector(ast.NodeVisitor):
         """The module *name* reads as in *scope* and whether only type-only
         code binds it, or None when it is anything else.
 
-        Flow-insensitive: a name a scope binds to a module and to something
-        else is not taken for the module anywhere in that scope.
+        Flow-insensitive: a name a scope binds by an import and also to
+        something else may still be the module, so it is taken for it. *seen*
+        holds the ``(scope, name)`` pairs not read as a module: aliases
+        already followed, and the targets whose block the use sits in.
         """
         binder = scope.binder(name)
-        if binder is None or name in binder.others or (binder, name) in seen:
+        if binder is None or (binder, name) in seen:
             return None
-        if name not in binder.aliases:
-            return binder.modules[name]
         if name in binder.modules:
+            return binder.modules[name]
+        if name in binder.others:
             return None
         # ``name = <chain>`` binds the module the chain names, if it names one.
         parts, type_only = binder.aliases[name]
@@ -590,9 +610,25 @@ class _ImportCollector(ast.NodeVisitor):
         """Record *node* for resolution in ``visit_Module`` when it is a chain."""
         parts = _chain_parts(node)
         if parts is not None:
-            chain = (node.lineno, parts, self._type_only_depth > 0, self._scope)
+            chain = (node.lineno, parts, self._type_only_depth > 0, self._scope, self._shadowed)
             self._attribute_chains.append(chain)
         return parts is not None
+
+    def _binding_scope(self, name: str) -> _Scope:
+        """The scope a binding of *name* in the code being visited lands in."""
+        return self._module_scope if self._scope.declared.get(name) else self._scope
+
+    def _bind_other(self, name: str) -> None:
+        self._binding_scope(name).others.add(name)
+
+    def _visit_block(self, targets: Collection[str], nodes: Collection[ast.AST]) -> None:
+        """Visit *nodes*, the block in which each name in *targets* holds what
+        its loop, ``with`` or ``except`` target bound, not a module."""
+        outer = self._shadowed
+        self._shadowed = outer | {(self._binding_scope(name), name) for name in targets}
+        for child in nodes:
+            self.visit(child)
+        self._shadowed = outer
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if not self._record_chain(node):
@@ -604,25 +640,48 @@ class _ImportCollector(ast.NodeVisitor):
         if not isinstance(name, ast.Name) or parts is None:
             self.generic_visit(node)
             return
+        scope = self._binding_scope(name.id)
         # Two different chains: which one a use reads depends on the flow.
-        if self._scope.aliases.get(name.id, (parts,))[0] != parts:
-            self._scope.others.add(name.id)
-        self._scope.aliases[name.id] = (parts, self._type_only_depth > 0)
+        if scope.aliases.get(name.id, (parts,))[0] != parts:
+            scope.others.add(name.id)
+        scope.aliases[name.id] = (parts, self._type_only_depth > 0)
         self.visit(node.value)
 
     def visit_Name(self, node: ast.Name) -> None:
         if not isinstance(node.ctx, ast.Load):
-            self._scope.others.add(node.id)
+            self._bind_other(node.id)
 
     def visit_Global(self, node: ast.Global | ast.Nonlocal) -> None:
-        self._scope.declared.update(node.names)
+        self._scope.declared.update(dict.fromkeys(node.names, isinstance(node, ast.Global)))
 
     visit_Nonlocal = visit_Global
 
+    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
+        self.visit(node.iter)
+        self.visit(node.target)
+        self._visit_block(_store_names(node.target), node.body)
+        for child in node.orelse:
+            self.visit(child)
+
+    visit_AsyncFor = visit_For
+
+    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+        targets: list[str] = []
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                self.visit(item.optional_vars)
+                targets += _store_names(item.optional_vars)
+        self._visit_block(targets, node.body)
+
+    visit_AsyncWith = visit_With
+
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.type is not None:
+            self.visit(node.type)
         if node.name:
-            self._scope.others.add(node.name)
-        self.generic_visit(node)
+            self._bind_other(node.name)
+        self._visit_block([node.name] if node.name else [], node.body)
 
     def _visit_in_scope(self, nodes: Collection[ast.AST], scope: _Scope) -> None:
         outer, self._scope = self._scope, scope
@@ -638,7 +697,7 @@ class _ImportCollector(ast.NodeVisitor):
         outside: list[ast.expr | None] = [*args.defaults, *args.kw_defaults]
         annotations = [param.annotation for param in params if param is not None]
         if not isinstance(node, ast.Lambda):
-            self._scope.others.add(node.name)
+            self._bind_other(node.name)
             outside += [*node.decorator_list, *getattr(node, "type_params", ())]
             annotations.append(node.returns)
         for expr in outside:
@@ -673,7 +732,7 @@ class _ImportCollector(ast.NodeVisitor):
         self._type_only_depth -= 1
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        self._scope.others.add(node.name)
+        self._bind_other(node.name)
         outside = [*node.decorator_list, *node.bases, *node.keywords]
         for expr in (*outside, *getattr(node, "type_params", ())):
             self.visit(expr)
@@ -738,9 +797,10 @@ class _ImportCollector(ast.NodeVisitor):
         return found
 
     def _bind_module(self, name: str, module: str) -> None:
-        previous = self._scope.modules.get(name)
+        scope = self._binding_scope(name)
+        previous = scope.modules.get(name)
         type_only = self._type_only_depth > 0 and (previous is None or previous[1])
-        self._scope.modules[name] = (module, type_only)
+        scope.modules[name] = (module, type_only)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -784,7 +844,7 @@ class _ImportCollector(ast.NodeVisitor):
             else:
                 remaining.append(alias)
                 if alias.name != "*":
-                    self._scope.others.add(alias.asname or alias.name)
+                    self._bind_other(alias.asname or alias.name)
         if remaining:
             self.records.append(
                 ImportRecord(
