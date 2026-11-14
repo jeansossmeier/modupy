@@ -53,6 +53,9 @@ _DOWN_RETRY_SECONDS = 5.0
 DEFAULT_IDENTITY_PROBE_TIMEOUT = 30.0
 _MAX_HEALTH_BODY_BYTES = 64 * 1024
 _PROBE_MAX_CONNECTIONS = 100
+# Under the 5 s keep-alive uvicorn gives a worker by default, so the proxy never
+# reuses an idle connection just as its worker closes it.
+_KEEPALIVE_EXPIRY = 4.0
 _T = TypeVar("_T")
 
 
@@ -243,7 +246,9 @@ def create_proxy_app(
     ``"proxy connection pool exhausted"``, logged with the pool's name; the
     backend is not marked down.
     Both clients ignore ``HTTP_PROXY``/``ALL_PROXY`` and related environment
-    variables and always connect to the worker directly.
+    variables and always connect to the worker directly, and close a connection
+    left idle for 4 s, before a worker's own 5 s keep-alive timeout (uvicorn's
+    default) can close it just as it is reused.
 
     ``timeout`` configures the httpx client's request timeout. Defaults to
     ``httpx.Timeout(5.0, read=None)`` — finite connect/write/pool timeouts
@@ -352,7 +357,9 @@ def create_proxy_app(
         if client is not None
         else httpx.AsyncClient(
             timeout=2.0,
-            limits=httpx.Limits(max_connections=probe_max_connections),
+            limits=httpx.Limits(
+                max_connections=probe_max_connections, keepalive_expiry=_KEEPALIVE_EXPIRY
+            ),
             trust_env=False,
         )
     )
@@ -1097,8 +1104,9 @@ def _backend_pools(rules: list[RoutingRule], limit: int) -> dict[str, httpx.Asyn
     bundle each time, about 0.1 s per backend.
     """
     tls = httpx.create_ssl_context()
+    limits = httpx.Limits(max_connections=limit, keepalive_expiry=_KEEPALIVE_EXPIRY)
     return {
-        url: httpx.AsyncHTTPTransport(verify=tls, limits=httpx.Limits(max_connections=limit))
+        url: httpx.AsyncHTTPTransport(verify=tls, limits=limits)
         for url in {url for rule in rules for url in rule.backend_urls}
     }
 

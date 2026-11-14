@@ -575,6 +575,53 @@ async def test_x_forwarded_port_under_uvicorn_is_the_port_the_proxy_listens_on()
     assert [headers["x-forwarded-host"] for headers in seen] == ["example.com:9999"]
 
 
+@pytest.mark.real_process
+async def test_proxy_reconnects_rather_than_reuse_a_connection_its_worker_is_closing() -> None:
+    """uvicorn closes a worker connection idle for 5 s (``--timeout-keep-alive``).
+    The proxy's pools kept idle connections just as long, so one reused as its
+    worker closed it failed with a spurious 502 and marked the worker down. Idle
+    for 4.5 s, a connection of either pool is replaced by a new one."""
+    import uvicorn
+
+    seen: list[tuple[str, int]] = []
+
+    async def worker(scope: Any, receive: Any, send: Any) -> None:
+        seen.append((scope["path"], scope["client"][1]))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    worker_port = _free_port()
+    # proxy_headers=False: the client port must be the proxy's own connection's.
+    config = uvicorn.Config(
+        worker,
+        host="127.0.0.1",
+        port=worker_port,
+        proxy_headers=False,
+        lifespan="off",
+        log_level="warning",
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    await _wait_for(lambda: server.started, 15.0)
+    proxy_app = create_proxy_app([RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")])
+    try:
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy"
+            ) as c:
+                first = [await c.get("/orders/x"), await c.get("/_modulith/health")]
+                await asyncio.sleep(4.5)
+                second = [await c.get("/orders/x"), await c.get("/_modulith/health")]
+    finally:
+        server.should_exit = True
+        await task
+
+    assert [r.status_code for r in first + second] == [200] * 4
+    request_ports = {port for path, port in seen if path == "/orders/x"}
+    probe_ports = {port for path, port in seen if path == "/health"}
+    assert (len(request_ports), len(probe_ports)) == (2, 2)
+
+
 def test_proxy_makes_a_backend_redirect_client_followable(proxy_app) -> None:
     # Because the client's Host is dropped, the worker builds absolute URLs
     # against its own loopback authority — Starlette's trailing-slash redirect
