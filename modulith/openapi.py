@@ -21,8 +21,17 @@ _SCHEMA_REF_PREFIX = "#/components/schemas/"
 _HTTP_METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 _SINGLETON_FIELDS = ("openapi", "jsonSchemaDialect", "externalDocs", "security", "servers")
 _EXAMPLE_FIELDS = frozenset({"example", "examples"})
+# Keywords whose children are names (of a property, a header, ...), never keywords.
 _NAMED_SCHEMA_MAPS = frozenset(
-    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+    {
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "headers",
+        "encoding",
+    }
 )
 
 
@@ -64,9 +73,9 @@ def _rewrite_named_schemas(names: dict[str, Any], module_name: str) -> dict[str,
 def _rewrite_schema_refs(node: Any, module_name: str) -> Any:
     """Prefix ``$ref`` and discriminator mappings while preserving examples and extensions.
 
-    The children of a name-keyed mapping (``properties``, ``components.schemas``, ...) are
-    schema names, so one called ``example`` or ``x-foo`` is still rewritten; only an
-    ``example``/``examples``/``x-*`` keyword is skipped.
+    The children of a name-keyed mapping (``properties``, ``headers``, every
+    ``components`` section, ...) are names, so one called ``example`` or ``x-foo`` is still
+    rewritten; only an ``example``/``examples``/``x-*`` keyword is skipped.
     """
     if isinstance(node, dict):
         rewritten: dict[str, Any] = {}
@@ -79,9 +88,11 @@ def _rewrite_schema_refs(node: Any, module_name: str) -> Any:
                 rewritten[key] = _rewrite_named_schemas(value, module_name)
             elif key == "components" and isinstance(value, dict):
                 rewritten[key] = {
-                    part: _rewrite_named_schemas(item, module_name)
-                    if part == "schemas" and isinstance(item, dict)
-                    else _rewrite_schema_refs(item, module_name)
+                    part: item
+                    if part in _EXAMPLE_FIELDS
+                    or part.startswith("x-")
+                    or not isinstance(item, dict)
+                    else _rewrite_named_schemas(item, module_name)
                     for part, item in value.items()
                 }
             else:

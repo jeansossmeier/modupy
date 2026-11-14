@@ -250,6 +250,59 @@ def test_merge_openapi_rewrites_refs_under_names_that_look_like_keywords() -> No
     assert holder["example"]["properties"]["p"]["$ref"] == schema_ref
 
 
+def test_merge_openapi_rewrites_refs_under_header_encoding_and_component_names() -> None:
+    """A header, an encoded property and a reusable component may be named
+    ``x-...``; that is a name, not a specification extension, so the ``$ref``
+    under it must be prefixed like any other or it dangles after the merge."""
+    schema_ref = "#/components/schemas/Money"
+    prefixed = "#/components/schemas/orders_Money"
+    header = {"schema": {"$ref": schema_ref}}
+    doc: dict[str, Any] = {
+        "openapi": "3.1.0",
+        "info": {"title": "orders", "version": "0.0.0"},
+        "paths": {
+            "/orders": {
+                "post": {
+                    "operationId": "createOrder",
+                    "requestBody": {
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {"type": "object"},
+                                "encoding": {"x-meta": {"headers": {"x-checksum": header}}},
+                            }
+                        }
+                    },
+                    "responses": {
+                        "201": {"description": "created", "headers": {"x-rate-limit": header}},
+                        "x-ext": {"$ref": schema_ref},
+                    },
+                }
+            }
+        },
+        "components": {
+            "schemas": {"Money": {"type": "object"}},
+            "headers": {"x-request-id": header},
+            "responses": {"x-error": {"description": "e", "headers": {"x-trace": header}}},
+            "examples": {"sample": {"value": {"$ref": schema_ref}}},
+            "x-internal": {"$ref": schema_ref},
+        },
+    }
+
+    merged = merge_openapi({"orders": doc}, title="t", version="1")
+
+    operation = merged["paths"]["/orders"]["post"]
+    encoding = operation["requestBody"]["content"]["multipart/form-data"]["encoding"]
+    assert encoding["x-meta"]["headers"]["x-checksum"]["schema"]["$ref"] == prefixed
+    assert operation["responses"]["201"]["headers"]["x-rate-limit"]["schema"]["$ref"] == prefixed
+    components = merged["components"]
+    assert components["headers"]["x-request-id"]["schema"]["$ref"] == prefixed
+    assert components["responses"]["x-error"]["headers"]["x-trace"]["schema"]["$ref"] == prefixed
+    # A specification extension and an example value are kept as written.
+    assert operation["responses"]["x-ext"]["$ref"] == schema_ref
+    assert components["examples"]["sample"]["value"]["$ref"] == schema_ref
+    assert components["x-internal"]["$ref"] == schema_ref
+
+
 def test_merge_openapi_rejects_conflicting_path_items() -> None:
     doc_a: dict[str, Any] = {
         "openapi": "3.1.0",
