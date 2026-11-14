@@ -207,12 +207,24 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
         # inside the adapter's engine construction: an environment error. The
         # same error from a plugin's or the application's own code keeps the
         # traceback that names its file.
-        if not _raised_by_sqlalchemy_for_modulith(exc):
+        if not _raised_by_library_for_modulith(exc):
             raise
         typer.echo(
             f"error: could not bootstrap the application: {type(exc).__name__}: "
             f"{_redact_urls(str(exc))}. Check the configured broker and outbox URLs "
             "and that the packages they need are installed.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+    except ValueError as exc:
+        # redis-py's error for a URL it cannot parse quotes the text it took
+        # for the port, which may be part of a raw password, so it is not shown.
+        if not _raised_by_library_for_modulith(exc, ("redis.", "urllib.")):
+            raise
+        typer.echo(
+            f"error: could not bootstrap the application: {type(exc).__name__}: the Redis "
+            "broker URL cannot be parsed. Check its host and port, and percent-encode "
+            'a "/", "?", "#" or "@" in its password.',
             err=True,
         )
         raise typer.Exit(code=1) from None
@@ -264,14 +276,16 @@ def _is_modulith_module(name: str) -> bool:
     return name == "modulith" or name.startswith("modulith.")
 
 
-def _raised_by_sqlalchemy_for_modulith(exc: BaseException) -> bool:
-    """Whether SQLAlchemy raised ``exc`` in a call straight from modulith's own
-    code, as when an adapter builds an engine from a configured URL."""
+def _raised_by_library_for_modulith(
+    exc: BaseException, libraries: tuple[str, ...] = ("sqlalchemy.", "importlib.")
+) -> bool:
+    """Whether ``libraries`` raised ``exc`` in a call straight from modulith's
+    own code, as when an adapter builds an engine from a configured URL."""
     library_frames = 0
     for module, _ in reversed(_traceback_frames(exc)):
         if _is_modulith_module(module):
             return library_frames > 0
-        if not module.startswith(("sqlalchemy.", "importlib.")):
+        if not module.startswith(libraries):
             return False
         library_frames += 1
     return False

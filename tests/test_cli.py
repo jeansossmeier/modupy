@@ -2636,6 +2636,13 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
         ),
         ({**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "localhost:5432/app"}, "outbox_url"),
         (
+            {
+                **_OUTBOX_ENV,
+                "MODULITH_OUTBOX_URL": "postgresql+psycopg2://alice:8/TOPSECRET@db:5432/app",
+            },
+            "outbox_url <redacted broker URL> cannot be used",
+        ),
+        (
             {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgres://alice:TOPSECRET@db/app"},
             "NoSuchModuleError",
         ),
@@ -2651,6 +2658,7 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
         "outbox-heroku-scheme",
         "outbox-sync-driver",
         "outbox-unparsable",
+        "outbox-raw-slash-in-password",
         "broker-heroku-scheme",
         "broker-sync-driver",
     ],
@@ -2791,6 +2799,29 @@ def test_a_redis_server_that_refuses_connections_is_a_one_line_error(
     assert isinstance(result.exception, SystemExit), result.exception
     assert "could not reach Redis: ConnectionError:" in result.stderr
     assert "TOPSECRET" not in result.output
+
+
+@pytest.mark.parametrize(
+    "url", ["redis://:SECa/SECb@127.0.0.1:1/0", "redis://:SECa SECb/x@127.0.0.1:1/0"]
+)
+def test_a_redis_url_redis_py_cannot_parse_is_a_one_line_error_without_the_password(
+    url: str, make_fake_app, monkeypatch
+) -> None:
+    """redis-py ends the netloc at a raw ``/`` in the password and quotes the
+    text before it in its port error."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+    monkeypatch.setenv("REDIS_URL", url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith("error: could not bootstrap the application: ValueError")
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "SEC" not in result.output
 
 
 @pytest.mark.parametrize("command", [["outbox", "status"], ["outbox", "failing"]])

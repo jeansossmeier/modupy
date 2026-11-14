@@ -569,6 +569,9 @@ def test_implicit_shm_validates_canonical_path_options() -> None:
             ("alice", "malformed-secret"),
         ),
         ("host=db password=rawsecret", ("rawsecret",)),
+        ("postgresql+asyncpg://app:/SECa@db/app", ("SECa",)),
+        ("postgresql+asyncpg://app:8/SECa@db:5432/app", ("SECa",)),
+        ("postgresql+asyncpg://app:?SECa@db/app", ("SECa",)),
     ],
 )
 def test_inferred_broker_warning_redacts_adversarial_urls(
@@ -607,6 +610,22 @@ def test_broker_url_redaction_fails_closed_for_unparseable_input(url: str) -> No
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+asyncpg://app:/SECa@db/app",
+        "postgresql+asyncpg://app:8/SECa@db:5432/app",
+        "postgresql+asyncpg://app:?SECa@db/app",
+        "redis://:97531#SECa@cache:6379/0",
+        "postgresql+asyncpg://app:pw@db/app?user=SECa@corp",
+    ],
+)
+def test_broker_url_redaction_fails_closed_for_an_at_sign_outside_the_netloc(url: str) -> None:
+    """SQLAlchemy reads ``app:/SECa@db`` as password ``/SECa``; urlsplit ends
+    the netloc at the ``/``, so no ``@`` is left in it to mask."""
+    assert _redact_broker_url(url) == "<redacted broker URL>"
+
+
+@pytest.mark.parametrize(
     ("text", "redacted"),
     [
         (
@@ -631,7 +650,7 @@ def test_broker_url_redaction_fails_closed_for_unparseable_input(url: str) -> No
         ),
         (
             "connect to postgresql+asyncpg://alice:1234 5678@db/app failed",
-            "connect to postgresql+asyncpg://***@db/app failed",
+            "connect to <redacted broker URL> failed",
         ),
         ("connect to redis://:1234 5678@cache failed", "connect to <redacted broker URL> failed"),
         (
@@ -639,6 +658,10 @@ def test_broker_url_redaction_fails_closed_for_unparseable_input(url: str) -> No
             "connect to <redacted broker URL> failed",
         ),
         ("connect to redis://my user:pw@cache failed", "connect to <redacted broker URL> failed"),
+        (
+            "connect to redis://:!Secret@cache:6379 failed",
+            "connect to redis://***@cache:6379 failed",
+        ),
     ],
 )
 def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
@@ -669,8 +692,26 @@ def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
         ("connect to redis://cache refused; mail ops@example.com", None),
         (
             "replica redis://primary:6379 user admin@corp failover redis://:pw@standby:6379/1",
-            "replica <redacted broker URL> failover redis://***@standby:6379/1",
+            "replica <redacted broker URL>",
         ),
+        (
+            "could not connect to redis://cache:6379. Ask ops@example.com",
+            "could not connect to <redacted broker URL>",
+        ),
+        (
+            "url (redis://cache:6379) refused; contact ops@example.com",
+            "url (<redacted broker URL>",
+        ),
+        ("redis://cache:6379! mail ops@example.com", "<redacted broker URL>"),
+        (
+            "redis://cache:6379 refused, see git@github.com/org/repo",
+            "<redacted broker URL>",
+        ),
+        (
+            "could not connect to redis://[2001:db8::1]:6379 ; ask ops@example.com",
+            "could not connect to redis://[2001:db8::1]:6379 ; ask ops@example.com",
+        ),
+        ("copy redis://cache to redis://:pw@standby:6379/1", "copy <redacted broker URL>"),
         (
             "redis://alice@cache is down, ping admin@corp",
             "redis://***@cache is down, ping admin@corp",
@@ -687,6 +728,53 @@ def test_an_at_sign_in_the_words_after_a_url_is_not_read_as_its_userinfo(
     from modulith.config import _redact_urls
 
     assert _redact_urls(text) == (text if redacted is None else redacted)
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        (
+            "connect to redis://:SECa@SECb x@cache:6379/0 failed",
+            "connect to <redacted broker URL> failed",
+        ),
+        (
+            "connect to redis://:SECa@SECb'x@cache:6379/0 failed",
+            "connect to <redacted broker URL> failed",
+        ),
+        (
+            "connect to redis://:SECa SECb/x@cache:6379/0 failed",
+            "connect to redis://***@cache:6379/0 failed",
+        ),
+        (
+            "connect to redis://:SECa SECb?x@cache:6379 failed",
+            "connect to redis://***@cache:6379 failed",
+        ),
+        (
+            "connect to redis://alice:SECa SECb#x@cache:6379 failed",
+            "connect to redis://***@cache:6379 failed",
+        ),
+        ("redis://alice:97531 86420/x@cache:6379/0 refused", "<redacted broker URL> refused"),
+        ('url="redis://alice:/SECa@cache:6379/0"', 'url="<redacted broker URL>"'),
+        (
+            "connect to redis://:SECa evil://SECb@cache:6379/0 failed",
+            "connect to redis://***@cache:6379/0 failed",
+        ),
+        (
+            "connect to redis://:12 evil://SECb@cache failed",
+            "connect to <redacted broker URL> failed",
+        ),
+    ],
+)
+def test_a_raw_password_s_tail_is_never_shown_whatever_follows_its_first_word(
+    text: str, redacted: str
+) -> None:
+    """A raw password may hold an ``@``, a ``/``, a ``?``, a ``#`` or even
+    ``scheme://`` after a space or a quote, so the userinfo may end at any
+    later ``@`` on the line: with more than one there, the URL is masked
+    whole through the last."""
+    from modulith.config import _redact_urls
+
+    assert _redact_urls(text) == redacted
 
 
 @pytest.mark.parametrize(

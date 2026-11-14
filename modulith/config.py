@@ -299,7 +299,8 @@ def _redact_broker_url(url: object) -> str:
         # These properties perform urllib's bracket and port validation.
         _ = parsed.hostname, parsed.port
         netloc = parsed.netloc
-        if netloc.count("@") > 1:
+        # A raw "/", "?" or "#" in a password ends the netloc before its "@".
+        if url.count("@") > 1 or ("@" in url and "@" not in netloc):
             return "<redacted broker URL>"
         if "@" in netloc:
             _userinfo, host = netloc.rsplit("@", 1)
@@ -314,35 +315,63 @@ def _redact_broker_url(url: object) -> str:
         return "<redacted broker URL>"
 
 
-# A raw password may hold a quote, a space or an "@", so the userinfo may run
-# past them to the last "@" before the path, and is masked whole; the rest
-# stops at a quote or a space. It reads as credentials when the text before
-# the first quote or space is "user:password" with a password that is not a
-# port number, or the host after the "@" goes on with a port, path or query.
-# Otherwise a host and port followed by words holding an "@" ("cache:6379 ;
-# ask ops@example.com") reads like "alice:1234 5678@cache": a span holding a
-# ":" up to an "@" ("unsure") is masked whole, never shown under the wrong host.
-_URL_IN_TEXT = re.compile(
-    r"""[A-Za-z][A-Za-z0-9+.-]*://
-    (?:
-        [^\s'"/?#@]*@
-      | [^\s'"/?#@:]*:(?=[^\s'"/?#@]*?[^\d\s'"/?#@;,])[^\n/?#]*@
-      | [^\n/?#]*@(?=[^\s'"/?#@:]*(?::\d|[/?#]))
-      | (?P<unsure>[^\n/?#:]*:[^\n/?#]*@)
-    )?
-    [^\s'"]*""",
-    re.VERBOSE,
-)
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_WORD_END = re.compile(r"[\s'\"]")
+_PORT_END = re.compile(r"[\s'\"/?#]")
 
 
 def _redact_urls(text: str) -> str:
-    """Redact every URL in an error message (see ``_redact_broker_url``)."""
-    return _URL_IN_TEXT.sub(
-        lambda match: (
-            "<redacted broker URL>" if match["unsure"] else _redact_broker_url(match.group())
-        ),
-        text,
-    )
+    """Redact every URL in an error message (see ``_redact_broker_url``).
+
+    A raw password may hold anything but a line break: a space, a quote, a
+    "/", an "@", even "scheme://". So once a ":" follows a URL's user name,
+    its userinfo may end at any later "@" on the line. It reads as
+    credentials only when the line holds one such "@" and the text after
+    the ":" cannot be a port followed by words ("cache:6379. Ask
+    ops@example.com"); otherwise the URL is masked whole through the last
+    "@" and the host after it, never shown under the wrong host.
+    """
+    parts: list[str] = []
+    end = 0
+    while match := _SCHEME.search(text, end):
+        parts.append(text[end : match.start()])
+        rendered, end = _redact_url_at(text, match)
+        parts.append(rendered)
+    return "".join(parts) + text[end:]
+
+
+def _word_end(text: str, start: int = 0) -> int:
+    """Where the word at ``start`` ends: at a space, a quote or the end."""
+    found = _WORD_END.search(text, start)
+    return found.start() if found else len(text)
+
+
+def _may_be_a_port(text: str) -> bool:
+    """Whether ``text``, from a URL's first ":" to its only "@", may be a
+    port followed by a path or by words: digits, if any, then neither a
+    letter nor the "@", and a space, a quote, "/", "?" or "#" after them."""
+    after = text.lstrip("0123456789")
+    return bool(after) and not after[0].isalpha() and _PORT_END.search(after) is not None
+
+
+def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int]:
+    """Render the URL whose ``scheme://`` is ``match``, and where it ends."""
+    start = match.end()
+    line_end = text.find("\n", start)
+    rest = text[start : len(text) if line_end < 0 else line_end]
+    colon = rest.find(":")
+    word = rest[: _word_end(rest)]
+    at = rest.find("@")
+    # A user name holds no "/", "?", "#", "[" or "@": no password follows one.
+    head = word[:colon] if 0 <= colon < len(word) else word
+    if colon < 0 or at < colon or head.startswith("[") or any(c in head for c in "/?#"):
+        end = start + len(word)
+        if not (_SCHEME.search(word) and "@" in rest[len(word) :]):
+            return _redact_broker_url(text[match.start() : end]), end
+    elif colon < len(word) and rest.count("@") == 1 and not _may_be_a_port(rest[colon + 1 : at]):
+        host = rest[at + 1 : _word_end(rest, at + 1)]
+        return _redact_broker_url(f"{match.group()}***@{host}"), start + at + 1 + len(host)
+    return "<redacted broker URL>", start + _word_end(rest, rest.rfind("@") + 1)
 
 
 def _configured_broker_url(broker_options: object) -> str | None:
