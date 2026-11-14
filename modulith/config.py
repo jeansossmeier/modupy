@@ -254,6 +254,12 @@ def load_configuration(**overrides: Any) -> Configuration:
         explicit["broker"] = "database" if configured_url is not None else "shm"
         if configured_url is not None:
             redacted = _redact_broker_url(configured_url)
+            if configured_url.split("://", 1)[0].lower() in ("redis", "rediss"):
+                raise ConfigurationError(
+                    f"broker URL {redacted} is a Redis URL, but no broker is named and "
+                    "a broker URL infers the 'database' adapter, which cannot use it. "
+                    "Set [tool.modulith] broker = 'redis-streams' (env MODULITH_BROKER)."
+                )
             _announce_broker_default(
                 f"database:{redacted}",
                 "topology='processes' with a broker URL but no broker "
@@ -298,6 +304,14 @@ def _redact_broker_url(url: object) -> str:
         return urlunsplit((parsed.scheme, netloc, parsed.path, urlencode(query), fragment))
     except (TypeError, ValueError, UnicodeError):
         return "<redacted broker URL>"
+
+
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
+
+
+def _redact_urls(text: str) -> str:
+    """Redact every URL in an error message (see ``_redact_broker_url``)."""
+    return _URL_IN_TEXT.sub(lambda match: _redact_broker_url(match.group()), text)
 
 
 def _configured_broker_url(broker_options: object) -> str | None:

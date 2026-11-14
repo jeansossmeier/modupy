@@ -2356,6 +2356,89 @@ def test_outbox_status_uses_store_built_from_outbox_url(make_fake_app, monkeypat
     assert (result.exit_code, result.output.splitlines()[:1]) == (0, ["incomplete:    0"])
 
 
+_OUTBOX_ENV = {"MODULITH_OUTBOX": "postgres"}
+_DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "database"}
+
+
+@pytest.mark.parametrize(
+    ("env", "named"),
+    [
+        (
+            {**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "postgres://alice:TOPSECRET@db:5432/app"},
+            "outbox_url",
+        ),
+        (
+            {**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "postgresql://alice:TOPSECRET@db:5432/app"},
+            "outbox_url",
+        ),
+        ({**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "localhost:5432/app"}, "outbox_url"),
+        (
+            {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgres://alice:TOPSECRET@db/app"},
+            "NoSuchModuleError",
+        ),
+        (
+            {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgresql://alice:TOPSECRET@db/app"},
+            "psycopg2",
+        ),
+    ],
+    ids=[
+        "outbox-heroku-scheme",
+        "outbox-sync-driver",
+        "outbox-unparsable",
+        "broker-heroku-scheme",
+        "broker-sync-driver",
+    ],
+)
+def test_an_unusable_database_url_is_a_one_line_error(
+    env: dict[str, str], named: str, make_fake_app, monkeypatch
+) -> None:
+    """An unknown dialect, a driver that is not installed or an unparsable
+    URL is a configuration error: exit 1 with a message, never the internal
+    error's traceback and exit 2, and never the password."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["verify"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "error:" in result.stderr
+    assert named in result.stderr
+    assert "TOPSECRET" not in result.output
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["outbox", "status"],
+        ["outbox", "failing"],
+        ["broker", "dead-letter"],
+        ["broker", "drop-group", "modulith-gone", "--yes"],
+    ],
+)
+def test_a_database_that_refuses_connections_is_a_one_line_error(
+    command: list[str], make_fake_app, monkeypatch
+) -> None:
+    from conftest import _free_port
+
+    url = f"postgresql+asyncpg://alice:TOPSECRET@127.0.0.1:{_free_port()}/app"
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    for key, value in {**_OUTBOX_ENV, **_DATABASE_BROKER_ENV}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
+    monkeypatch.setenv("MODULITH_BROKER_URL", url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, command)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "could not reach the database" in result.stderr
+    assert "TOPSECRET" not in result.output
+
+
 @pytest.fixture
 def outbox_url_app(make_fake_app, monkeypatch, tmp_path) -> None:
     """A fake app whose outbox store bootstrap builds from a SQLite ``outbox_url``."""

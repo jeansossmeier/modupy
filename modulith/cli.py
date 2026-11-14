@@ -58,7 +58,7 @@ except ImportError:
     sys.exit(1)
 
 from .builtin import outbox, verifier
-from .config import ConfigurationError, _find_pyproject, load_configuration
+from .config import ConfigurationError, _find_pyproject, _redact_urls, load_configuration
 from .discovery import _detect_from_pyproject_name
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
@@ -187,7 +187,39 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
+    except _with_sqlalchemy_errors(ImportError) as exc:
+        # A broker URL naming an unknown dialect or an uninstalled driver fails
+        # inside the adapter's engine construction: an environment error.
+        typer.echo(
+            f"error: could not bootstrap the application: {type(exc).__name__}: "
+            f"{_redact_urls(str(exc))}. Check the configured broker and outbox URLs "
+            "and that the packages they need are installed.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
     return _runtime
+
+
+def _with_sqlalchemy_errors(*errors: type[Exception]) -> tuple[type[Exception], ...]:
+    """``errors`` plus SQLAlchemy's base error when it is installed (an optional extra)."""
+    try:
+        from sqlalchemy.exc import SQLAlchemyError
+    except ImportError:
+        return errors
+    return (*errors, SQLAlchemyError)
+
+
+def _run_against_database(coro: Coroutine[Any, Any, _T]) -> _T:
+    """``asyncio.run`` for a command that reads or writes a broker or outbox
+    database, exiting 1 when that database cannot be reached."""
+    try:
+        return asyncio.run(coro)
+    except _with_sqlalchemy_errors(OSError) as exc:
+        typer.echo(
+            f"error: could not reach the database: {type(exc).__name__}: {_redact_urls(str(exc))}",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
 
 
 def _package_from_app_module(app_module: str) -> str:
@@ -611,7 +643,7 @@ def _run_outbox_command(coro: Coroutine[Any, Any, _T]) -> _T:
         finally:
             await outbox.shutdown()
 
-    return asyncio.run(run())
+    return _run_against_database(run())
 
 
 def _parse_workers_json(workers_json: str) -> dict[str, Any]:
@@ -1934,7 +1966,7 @@ def broker_drop_group(
         removed: tuple[int, int] = await broker.drop_group(group, targets=targets)
         return removed
 
-    subscriptions, deliveries = asyncio.run(drop())
+    subscriptions, deliveries = _run_against_database(drop())
     if not subscriptions and not deliveries:
         typer.echo(
             f"error: {scope} has no subscription or undelivered work in the "
@@ -2022,7 +2054,7 @@ def broker_dead_letter(
                 return dead
             after = page[-1].cursor
 
-    outcome = asyncio.run(run())
+    outcome = _run_against_database(run())
     if isinstance(outcome, int):
         typer.echo(f"resubmitted {outcome} dead-lettered message(s)")
         return

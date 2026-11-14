@@ -885,7 +885,11 @@ There is no `[tool.modulith.supervisor]` subtable; the subtables configuration r
 Startup failure modes for the cross-process broker are deliberately loud:
 
 - `topology = "processes"` with no broker or URL/DSN selects local `shm`; a
-  URL/DSN instead selects `database`. Explicit `broker = "memory"` raises
+  URL/DSN instead selects `database`, except that a `redis://` or `rediss://`
+  URL raises and asks for `broker = "redis-streams"`. A database URL naming an
+  unknown dialect or a driver that is not installed raises at bootstrap; the
+  CLI reports it, and a database it cannot reach, in one line with exit 1.
+  Explicit `broker = "memory"` raises
   because an in-memory broker cannot carry events between processes.
 - Explicit `broker = "shm"` rejects DSNs and SQLAlchemy/network URLs; use its
   canonical filesystem options or select `database`.

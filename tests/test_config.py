@@ -392,6 +392,16 @@ def test_process_topology_with_url_infers_database_and_redacts_credentials(caplo
     assert "***@db" in joined
 
 
+@pytest.mark.parametrize("url", ["redis://localhost:6379/0", "rediss://alice:secret@cache:6380/0"])
+def test_process_topology_with_a_redis_url_and_no_broker_name_asks_for_one(url: str) -> None:
+    """A broker URL infers the database adapter, which cannot use a Redis URL:
+    name the broker to set instead of failing later inside SQLAlchemy."""
+    with pytest.raises(ConfigurationError, match="broker = 'redis-streams'") as excinfo:
+        load_configuration(topology="processes", broker_options={"url": url})
+
+    assert "secret" not in str(excinfo.value)
+
+
 def test_process_topology_with_plain_filesystem_url_infers_shm(tmp_path: Path) -> None:
     """The SHM adapter's legacy ``url`` path alias is not a database connection."""
     cfg = load_configuration(

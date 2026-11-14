@@ -29,7 +29,13 @@ from uuid import uuid4
 import modulith
 
 from .brokers import BrokerRegistry, ConsumerRegistry, _split_broker_target
-from .config import Configuration, ConfigurationError, load_configuration
+from .config import (
+    Configuration,
+    ConfigurationError,
+    _redact_broker_url,
+    _redact_urls,
+    load_configuration,
+)
 from .discovery import detect_application_package
 from .event_bus import InMemoryEventBus, _require_async_handler
 from .manager import create_plugin_manager
@@ -539,6 +545,7 @@ class Runtime:
                 )
             return
         from sqlalchemy import event
+        from sqlalchemy.exc import SQLAlchemyError
         from sqlalchemy.ext.asyncio import create_async_engine
 
         from .adapters.postgres_outbox import PostgresPublicationStore
@@ -546,7 +553,15 @@ class Runtime:
 
         if bus is None:
             bus = self._event_bus
-        engine = create_async_engine(cfg.outbox_url)
+        try:
+            engine = create_async_engine(cfg.outbox_url)
+        except (ImportError, ValueError, SQLAlchemyError) as exc:
+            # An unknown dialect, an uninstalled driver or an unparsable URL.
+            raise ConfigurationError(
+                f"outbox_url {_redact_broker_url(cfg.outbox_url)} cannot be used "
+                f"({type(exc).__name__}: {_redact_urls(str(exc))}). Set an async "
+                "SQLAlchemy URL such as postgresql+asyncpg://... and install its driver."
+            ) from exc
         if cfg.outbox_options.get("sqlite_wal") and engine.dialect.name == "sqlite":
             event.listen(engine.sync_engine, "connect", _set_journal_mode_wal)
         store = PostgresPublicationStore(engine)
