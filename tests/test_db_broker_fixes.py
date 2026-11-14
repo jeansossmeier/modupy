@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -123,6 +124,49 @@ async def test_cancelled_calls_never_drop_the_in_memory_database() -> None:
         await broker.close()
 
     assert invalidations > 0
+
+
+@pytest.mark.parametrize("on_file", [False, True], ids=["memory", "file"])
+async def test_a_claim_cancelled_mid_select_releases_its_lock_at_once(
+    tmp_path: Path, on_file: bool
+) -> None:
+    """The cancelled claim's statement must not hold its transaction, and so the
+    write lock, until the garbage collector frees it."""
+    url = f"sqlite+aiosqlite:///{tmp_path / 'b.db'}" if on_file else "sqlite+aiosqlite://"
+    broker = DatabaseBroker(url)
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    for _ in range(3):
+        await broker.publish("orders.placed", b"x", {"event_type": "x.Y"})
+    loop = asyncio.get_running_loop()
+    claim: asyncio.Future[Any] | None = None
+    cancelled = threading.Event()
+
+    def cancel_claim() -> None:
+        assert claim is not None
+        claim.cancel()
+        cancelled.set()
+
+    def cancel_mid_select(sql: str) -> None:
+        # SQLite calls this on aiosqlite's thread as each statement starts.
+        if claim is not None and "ORDER BY broker_message.available_at" in sql:
+            loop.call_soon_threadsafe(cancel_claim)
+            cancelled.wait(5)
+
+    async with broker.engine.connect() as conn:
+        raw = await conn.get_raw_connection()
+        await raw.driver_connection.set_trace_callback(cancel_mid_select)
+    gc.disable()
+    try:
+        claim = asyncio.ensure_future(
+            broker.claim_batch("modulith-billing", batch_size=5, consumer_name="c1")
+        )
+        with contextlib.suppress(asyncio.CancelledError):
+            await claim
+        assert cancelled.is_set()
+        await broker.publish("orders.placed", b"y", {"event_type": "x.Y"})
+    finally:
+        gc.enable()
+        await broker.close()
 
 
 @pytest.mark.parametrize("on_file", [False, True], ids=["memory", "file"])

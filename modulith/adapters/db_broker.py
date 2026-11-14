@@ -142,6 +142,7 @@ import os
 import random
 import re
 import threading
+import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack
@@ -938,7 +939,9 @@ def _hold_memory_database(engine: Any) -> None:
     it does when a call is cancelled mid-statement. The pool's next connection
     would then open an empty database, losing every queued row and
     subscription. This idle connection outside the pool keeps the database, so
-    a cancelled call only rolls back its own transaction, as on a file.
+    a cancelled call only rolls back its own transaction, as on a file, and
+    ``DatabaseBroker._write`` makes that rollback, and the table locks it held,
+    end before the cancellation propagates.
     """
     import sqlite3
 
@@ -1463,7 +1466,9 @@ class DatabaseBroker:
         Each attempt is a fresh transaction (``engine.begin()`` rolls back on
         the raised lock error), so a retry re-runs the whole operation from a
         clean state — safe for the SELECT-then-write claim path. Non-lock
-        errors propagate immediately; ``CancelledError`` is never swallowed.
+        errors propagate immediately; ``CancelledError`` is never swallowed, and
+        a cancelled attempt's transaction rolls back, releasing the SQLite lock,
+        before it propagates.
         On Postgres / MySQL ``_is_sqlite_locked`` never matches, so this is a
         plain single-attempt transaction there.
 
@@ -1515,7 +1520,11 @@ class DatabaseBroker:
                         ) from exc
                     deadline += loop.time() - queued_at
                     return await operation(conn)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
+                # A statement cut mid-run keeps its driver cursor, and with it the
+                # transaction and the SQLite lock, referenced from the traceback's
+                # frames, in a cycle only the garbage collector would free.
+                traceback.clear_frames(exc.__traceback__)
                 raise
             except Exception as exc:
                 if not _is_sqlite_locked(exc):
