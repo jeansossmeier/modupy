@@ -607,6 +607,37 @@ async def test_x_forwarded_port_under_uvicorn_is_the_port_the_proxy_listens_on()
 
 
 @pytest.mark.real_process
+async def test_a_proxied_response_carries_one_date_and_one_server_header() -> None:
+    """The worker's uvicorn and the proxy's each add a ``Date`` and a ``Server``
+    to every response; forwarding the worker's gave the client two of each."""
+    worker_port, proxy_port = _free_port(), _free_port()
+    proxy = create_proxy_app(
+        [RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")],
+        actuator_enabled=False,
+        connect_retry_attempts=1,
+    )
+    servers = [
+        await _serve(_header_echo_app([]), worker_port, "h11"),
+        await _serve(proxy, proxy_port, "h11"),
+    ]
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{proxy_port}", trust_env=False
+        ) as client:
+            resp = await client.get("/orders/x")
+    finally:
+        for server, _ in servers:
+            server.should_exit = True
+        await asyncio.gather(*(task for _, task in servers))
+
+    assert resp.status_code == 200
+    assert (len(resp.headers.get_list("date")), resp.headers.get_list("server")) == (
+        1,
+        ["uvicorn"],
+    )
+
+
+@pytest.mark.real_process
 async def test_proxy_reconnects_rather_than_reuse_a_connection_its_worker_is_closing() -> None:
     """uvicorn closes a worker connection idle for 5 s (``--timeout-keep-alive``).
     The proxy's pools kept idle connections just as long, so one reused as its

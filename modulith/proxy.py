@@ -329,7 +329,8 @@ def create_proxy_app(
 
     The proxy never follows a backend redirect, whatever the client's own
     ``follow_redirects`` setting: the redirect reaches the caller intact, with
-    its ``Location`` and ``Set-Cookie``.
+    its ``Location`` and ``Set-Cookie``. A worker's ``Date`` and ``Server``
+    headers are not forwarded: the server running the proxy adds its own.
 
     No client stores upstream cookies: both owned clients, and an injected
     ``client`` (whose jar is replaced), refuse every ``Set-Cookie``, so one
@@ -887,6 +888,7 @@ def create_proxy_app(
                         _filter_headers(_header_pairs(upstream_resp.headers.raw)),
                         backend,
                     )
+                    if k.lower() not in _SERVER_ADDED_HEADERS
                 ]
                 return response
             tried.add(backend)
@@ -930,6 +932,11 @@ _DROPPED_FORWARDING_HEADERS = frozenset(
         "x-real-ip",
     }
 )
+
+
+# The server running the proxy adds its own to every response, as the worker's
+# did; forwarding the worker's would send the client two of each.
+_SERVER_ADDED_HEADERS = frozenset({"date", "server"})
 
 
 def _header_pairs(raw: list[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
