@@ -1263,7 +1263,7 @@ async def _sweep(older_than: timedelta) -> None:
 async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> None:
     """Unclaimed find_incomplete path (claim_strategy=none or no capability)."""
     assert _store is not None
-    pending = await _store.find_incomplete(older_than)
+    pending = await _find_pending(older_than, runtime_ready=runtime_ready)
     if pending and not runtime_ready:
         logger.info(
             "outbox sweep: runtime is not bootstrapped — skipping %d pending "
@@ -1322,17 +1322,35 @@ def _declared_parameters(func: Callable[..., Any]) -> frozenset[str]:
     return frozenset(p.name for p in parameters if p.kind in named)
 
 
-def _optional_claim_batch_kwargs(**candidates: Any) -> dict[str, Any]:
-    """The ``claim_batch`` keywords beyond the protocol's required four that
-    the active store names as parameters (see ``ClaimingStore.claim_batch``).
-    A store's signature is read once per function, a ``**kwargs`` store
+def _optional_kwargs(method: Callable[..., Any], **candidates: Any) -> dict[str, Any]:
+    """The optional keywords a store ``method`` names as parameters, beyond
+    its protocol's required ones (see ``ClaimingStore.claim_batch``). A
+    store's signature is read once per function, a ``**kwargs`` store
     receives none of them, and a candidate of ``None`` is never passed."""
-    assert _store is not None
-    claim_batch = _store.claim_batch  # type: ignore[attr-defined]
-    declared = _declared_parameters(getattr(claim_batch, "__func__", claim_batch))
+    declared = _declared_parameters(getattr(method, "__func__", method))
     return {
         name: value for name, value in candidates.items() if name in declared and value is not None
     }
+
+
+async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[EventPublication]:
+    """``find_incomplete`` for the unclaimed and advisory sweeps.
+
+    Like the lease sweep's claim, a process-per-module worker asks only for
+    the rows its listeners deliver when the store takes ``listeners``: the
+    store returns a capped window, which a sibling worker's backlog would
+    otherwise fill, hiding this worker's own rows from every sweep.
+    """
+    from .. import runtime as _rt
+
+    assert _store is not None
+    hosted = runtime_ready and _rt._runtime._hosted_module is not None
+    return await _store.find_incomplete(
+        older_than,
+        **_optional_kwargs(
+            _store.find_incomplete, listeners=_local_listener_ids() if hosted else None
+        ),
+    )
 
 
 async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> None:
@@ -1352,7 +1370,8 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> None:
         batch_size=_claim_batch_size,
         lease_seconds=_claim_lease_seconds,
         older_than=older_than,
-        **_optional_claim_batch_kwargs(
+        **_optional_kwargs(
+            _store.claim_batch,  # type: ignore[attr-defined]
             exclude_ids=delivering,
             listeners=_local_listener_ids() if hosted else None,
         ),
@@ -1420,7 +1439,7 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> None
     logged at DEBUG as it is skipped, and a sweep that skipped any ends with
     one INFO line counting them."""
     assert _store is not None
-    pending = await _store.find_incomplete(older_than)
+    pending = await _find_pending(older_than, runtime_ready=runtime_ready)
     if pending and not runtime_ready:
         logger.info(
             "outbox sweep: runtime is not bootstrapped — skipping %d pending "

@@ -434,3 +434,70 @@ async def test_a_claimed_archive_of_an_id_already_archived_completes(engine: Any
 
     assert await _count(engine, EventPublicationRow) == 0
     assert await _count(engine, EventPublicationArchiveRow) == 1
+
+
+# ---------------------------------------------------------------------------
+# A sibling worker's backlog never fills this worker's sweep
+# ---------------------------------------------------------------------------
+
+
+async def sibling_listener(event: FixEvent) -> None:
+    raise AssertionError("runs only in the sibling module's worker")
+
+
+def _stub_advisory_lock(store: PostgresPublicationStore) -> None:
+    """SQLite has no pg_try_advisory_lock: grant every lock, keeping the real
+    find_incomplete and the real advisory sweep."""
+
+    async def try_lock(publication_id: Any) -> object:
+        return object()
+
+    async def unlock(handle: Any, publication_id: Any) -> None:
+        return None
+
+    store.supports_advisory_lock = True
+    store.try_lock_publication = try_lock  # type: ignore[method-assign]
+    store.unlock_publication = unlock  # type: ignore[method-assign]
+    store.check_advisory_lock_config = lambda: None  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock"])
+async def test_a_sibling_workers_backlog_does_not_starve_this_workers_rows(
+    engine: Any, strategy: str
+) -> None:
+    """In a process-per-module worker, 100 older rows only a sibling module's
+    worker delivers (its worker is down) must not fill this worker's sweep, or
+    its own rows are never retried. The lease sweep already narrows its claim
+    to the listeners this worker hosts; the find_incomplete sweeps must too."""
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock":
+        _stub_advisory_lock(store)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record, sibling_listener)
+    _runtime._listener_owners[sibling_listener] = "fixestest.billing"
+    _runtime.host_module("fixestest.orders")
+    old = datetime.now(UTC) - timedelta(hours=1)
+    for i in range(100):
+        await store.save(_pub(1000 + i, sibling_listener, published_at=old + timedelta(seconds=i)))
+    await store.save(_pub(7))
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [7]
+
+
+async def test_find_incomplete_narrows_to_the_given_listeners_and_broker_routes(
+    engine: Any,
+) -> None:
+    """``listeners`` keeps the rows of those listeners and broker-route rows,
+    which any worker may send, like ``claim_batch``'s filter."""
+    store = PostgresPublicationStore(engine=engine)
+    own, sibling = _pub(1), _pub(2, sibling_listener)
+    route = _pub(3, listener=outbox._BROKER_ROUTE_LISTENER_PREFIX + "memory://x")
+    for pub in (own, sibling, route):
+        await store.save(pub)
+
+    found = await store.find_incomplete(timedelta(0), listeners={outbox._listener_id(record)})
+
+    assert {p.id for p in found} == {own.id, route.id}
+    assert len(await store.find_incomplete(timedelta(0))) == 3

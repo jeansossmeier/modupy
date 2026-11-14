@@ -433,6 +433,14 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
     )
 
 
+def _hosted_rows(listeners: Collection[str]) -> Any:
+    """Rows for these listener ids, and broker-route rows any worker may send."""
+    return or_(
+        EventPublicationRow.listener.in_(listeners),
+        EventPublicationRow.listener.startswith(BROKER_ROUTE_LISTENER_PREFIX, autoescape=True),
+    )
+
+
 async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
     """Copy a delivered row to the archive table and delete it; the caller
     commits. An id already archived keeps its first record, so a row brought
@@ -733,9 +741,16 @@ class PostgresPublicationStore:
                 row.completed_at = datetime.now(UTC)
                 await s.commit()
 
-    async def find_incomplete(self, older_than: timedelta) -> list[EventPublication]:
+    async def find_incomplete(
+        self, older_than: timedelta, *, listeners: Collection[str] | None = None
+    ) -> list[EventPublication]:
         """Return up to 100 *retryable* incomplete publications, least-recently-
         attempted first (never-attempted rows sort by ``published_at``).
+
+        ``listeners`` narrows the rows as ``claim_batch``'s does: a
+        process-per-module worker passes the listener ids it hosts, so a
+        sibling worker's backlog never fills the window and hides its own rows.
+        ``None`` returns every row.
 
         Dead-lettered rows are excluded at the SQL level so the LIMIT 100 window
         is never starved by exhausted records that the sweep would only skip —
@@ -781,6 +796,8 @@ class PostgresPublicationStore:
                 )
                 .limit(100)
             )
+            if listeners is not None:
+                stmt = stmt.where(_hosted_rows(listeners))
             if self._supports_skip_locked:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = (await s.execute(stmt)).scalars().all()
@@ -1020,14 +1037,7 @@ class PostgresPublicationStore:
         if exclude_ids:
             stmt = stmt.where(EventPublicationRow.id.not_in(exclude_ids))
         if listeners is not None:
-            stmt = stmt.where(
-                or_(
-                    EventPublicationRow.listener.in_(listeners),
-                    EventPublicationRow.listener.startswith(
-                        BROKER_ROUTE_LISTENER_PREFIX, autoescape=True
-                    ),
-                )
-            )
+            stmt = stmt.where(_hosted_rows(listeners))
         if not self._supports_skip_locked:
             return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
         stmt = stmt.with_for_update(skip_locked=True)
