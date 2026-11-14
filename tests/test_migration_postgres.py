@@ -176,6 +176,55 @@ def test_migration_columns_match_orm_on_real_postgres(clean_pg) -> None:
         assert migrated == orm, f"{model.__tablename__}: migration {migrated} != ORM {orm}"
 
 
+def test_upgrade_head_adopts_outbox_tables_made_by_create_all_on_real_postgres(
+    clean_pg,
+) -> None:
+    """0001 aborted the chain on tables ``Base.metadata.create_all`` made, and
+    0003 and 0005 would re-add their lease columns and archive index. The
+    adopted tables keep their rows and end with a fresh install's schema."""
+    from modulith.adapters.postgres_outbox import Base
+
+    url, engine = clean_pg
+
+    def schema() -> dict[str, tuple[object, ...]]:
+        insp = inspect(engine)
+        return {
+            table: (
+                {
+                    c["name"]: (str(c["type"]), c["nullable"], c["default"])
+                    for c in insp.get_columns(table)
+                },
+                {ix["name"] for ix in insp.get_indexes(table)},
+            )
+            for table in _TABLES
+        }
+
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO event_publications (id, event_type, payload, listener, "
+                "published_at, claim_owner, dispatch_started, trace_context) "
+                "VALUES (:id, 'a.B', :payload, 'l', :at, 'w1', true, 't')"
+            ),
+            {"id": uuid4(), "payload": b"\x00", "at": datetime.now(UTC)},
+        )
+
+    command.upgrade(_cfg(url), "head")
+
+    with engine.connect() as conn:
+        version = conn.execute(text("SELECT version_num FROM modulith_alembic_version"))
+        assert version.scalar_one() == "0009_outbox_ts_microseconds"
+        kept = conn.execute(
+            text("SELECT claim_owner, dispatch_started, trace_context FROM event_publications")
+        ).one()
+    assert tuple(kept) == ("w1", True, "t")
+    adopted = schema()
+    _drop(engine)
+    command.upgrade(_cfg(url), "head")
+    assert adopted == schema()
+
+
 def test_alembic_upgrade_head_creates_broker_schema_on_real_postgres(clean_pg) -> None:
     """The full chain creates queue and retained-replay tables plus indexes."""
     url, engine = clean_pg

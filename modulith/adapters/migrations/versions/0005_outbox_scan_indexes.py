@@ -48,6 +48,21 @@ def _is_mysql_family() -> bool:
     return op.get_context().dialect.name in {"mysql", "mariadb"}
 
 
+def _archive_index_exists() -> bool:
+    """Whether the archive index is already there, or False offline (``--sql``).
+
+    ``EventPublicationArchiveRow`` declares it, so an archive table made from
+    the ORM metadata (``Base.metadata.create_all``) already has it.
+    """
+    context = op.get_context()
+    if context.as_sql:
+        return False
+    indexes = sa.inspect(op.get_bind()).get_indexes(
+        "event_publications_archive", schema=context.version_table_schema
+    )
+    return any(index["name"] == _ARCHIVE_INDEX for index in indexes)
+
+
 def upgrade() -> None:
     # Expression index: both sweep queries end in ``ORDER BY <expr> LIMIT n``,
     # and no index on a plain column can serve that ordering, so without this
@@ -79,7 +94,8 @@ def upgrade() -> None:
     # archive is append-only until that purge runs, so it is the one outbox
     # table with no bound on its size — the scan needs an index on every
     # dialect, not just Postgres.
-    op.create_index(_ARCHIVE_INDEX, "event_publications_archive", ["completed_at"])
+    if not _archive_index_exists():
+        op.create_index(_ARCHIVE_INDEX, "event_publications_archive", ["completed_at"])
 
 
 def downgrade() -> None:

@@ -9,6 +9,7 @@ Create Date: 2026-07-14
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import sqlalchemy as sa
 from alembic import op
@@ -75,11 +76,29 @@ def _table_as_of_0001(name: str) -> sa.Table:
     return sa.Table(name, sa.MetaData(), *columns)
 
 
+def _live_columns(table: str) -> set[str]:
+    """The table's column names, or an empty set offline (``--sql``)."""
+    context = op.get_context()
+    if context.as_sql:
+        return set()
+    inspector = sa.inspect(op.get_bind())
+    schema = context.version_table_schema
+    if not inspector.has_table(table, schema=schema):
+        return set()
+    return {column["name"] for column in inspector.get_columns(table, schema=schema)}
+
+
 def upgrade() -> None:
+    live = {table: _live_columns(table) for table in _TABLES}
     # batch_alter_table: SQLite has no ALTER COLUMN ... TYPE statement, so
     # Alembic's batch mode recreates the table under the hood there; on
     # Postgres/MySQL it emits a direct ALTER COLUMN (no table rebuild).
     for table in _TABLES:
+        # A table with columns 0001 does not create was made from the ORM
+        # metadata (Base.metadata.create_all), so it already has the types this
+        # converges onto, and the SQLite rebuild would drop those columns' data.
+        if live[table] - set(_table_as_of_0001(table).columns.keys()):
+            continue
         with op.batch_alter_table(table, copy_from=_table_as_of_0001(table)) as batch_op:
             for column, nullable in _TEXT_COLUMNS.items():
                 batch_op.alter_column(
@@ -102,18 +121,14 @@ def upgrade() -> None:
 
     # Lease columns for the claim protocol, added nullable so this schema-only
     # revision cannot change the behavior of a dispatcher that never sets them.
-    op.add_column(
-        "event_publications",
+    lease_columns: tuple[sa.Column[Any], ...] = (
         sa.Column("claim_owner", sa.String(255), nullable=True),
-    )
-    op.add_column(
-        "event_publications",
         sa.Column("claim_token", sa.String(64), nullable=True),
-    )
-    op.add_column(
-        "event_publications",
         sa.Column("claim_until", sa.DateTime(timezone=True), nullable=True),
     )
+    for lease_column in lease_columns:
+        if lease_column.name not in live["event_publications"]:
+            op.add_column("event_publications", lease_column)
 
 
 def downgrade() -> None:

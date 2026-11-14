@@ -203,6 +203,45 @@ def test_migration_columns_match_orm_on_real_mysql(clean_mysql) -> None:
         assert migrated == orm, f"{model.__tablename__}: migration {migrated} != ORM {orm}"
 
 
+def test_upgrade_head_adopts_outbox_tables_made_by_create_all_on_real_mysql(clean_mysql) -> None:
+    """0001 aborted the chain on tables ``Base.metadata.create_all`` made, and
+    0003 and 0005 would re-add their lease columns and archive index. The
+    adopted tables keep their rows and end with a fresh install's schema."""
+    from modulith.adapters.postgres_outbox import Base
+
+    url, engine = clean_mysql
+
+    def schema() -> tuple[object, ...]:
+        insp = inspect(engine)
+        indexes = {table: {ix["name"] for ix in insp.get_indexes(table)} for table in _TABLES}
+        return _snapshot(engine, list(_TABLES)), indexes
+
+    Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO event_publications (id, event_type, payload, listener, "
+                "published_at, claim_owner, dispatch_started, trace_context) "
+                "VALUES ('0123456789abcdef0123456789abcdef', 'a.B', x'00', 'l', NOW(6), "
+                "'w1', true, 't')"
+            )
+        )
+
+    command.upgrade(_cfg(url), "head")
+
+    with engine.connect() as conn:
+        version = conn.execute(text("SELECT version_num FROM modulith_alembic_version"))
+        assert version.scalar_one() == "0009_outbox_ts_microseconds"
+        kept = conn.execute(
+            text("SELECT claim_owner, dispatch_started, trace_context FROM event_publications")
+        ).one()
+    assert tuple(kept) == ("w1", 1, "t")
+    adopted = schema()
+    _drop(engine)
+    command.upgrade(_cfg(url), "head")
+    assert adopted == schema()
+
+
 def test_upgrade_from_0002_matches_upgrade_from_base_on_real_mysql(clean_mysql) -> None:
     """0003_outbox_claim_leases.py exists to converge an "existing deployment"
     (one that already ran 0001/0002) onto the identical schema a fresh
