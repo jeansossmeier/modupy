@@ -787,7 +787,7 @@ class PostgresPublicationStore:
         limit: int = 100,
         backoff_seconds: Sequence[float] | None = None,
     ) -> list[EventPublication]:
-        """Return up to ``limit`` (100) *retryable* incomplete publications,
+        """Return up to ``limit`` (default 100) *retryable* incomplete publications,
         least-recently-attempted first (never-attempted rows sort by
         ``published_at``). The outbox passes its ``claim_batch_size``.
 
@@ -796,15 +796,15 @@ class PostgresPublicationStore:
         ids it hosts, so a sibling worker's backlog never fills the window and
         hides its own rows. ``None`` returns every row.
 
-        Dead-lettered rows are excluded at the SQL level so the LIMIT 100 window
+        Dead-lettered rows are excluded at the SQL level so the ``limit`` window
         is never starved by exhausted records that the sweep would only skip —
         a backlog of dead-letters could otherwise hide live retryable rows past
-        row 100. Operational counts come from the unbounded ``count_*`` helpers,
+        its end. Operational counts come from the unbounded ``count_*`` helpers,
         not this capped query.
 
         The ordering key is ``coalesce(last_attempt_at, published_at)``, not raw
         ``published_at``: retries update ``last_attempt_at`` but never
-        ``published_at``, so a >100-row backlog of legitimately-retrying rows
+        ``published_at``, so a backlog of legitimately-retrying rows larger than ``limit``
         would otherwise occupy the capped window on every sweep and starve newer
         publications indefinitely. Sorting by the last attempt rotates each
         attempted row to the back of the queue, bounding how long any row —
@@ -892,7 +892,7 @@ class PostgresPublicationStore:
     async def count_open(self) -> int:
         """Count incomplete, *retryable* publications (not dead-lettered).
 
-        Unbounded — unlike ``find_incomplete`` (LIMIT 100), this is the source
+        Unbounded — unlike ``find_incomplete`` (``limit`` rows), this is the source
         of truth for operational dashboards/doctor, which must see the real
         backlog (e.g. 50k stuck rows) rather than a capped sample.
         """

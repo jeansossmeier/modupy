@@ -437,6 +437,61 @@ async def test_a_claimed_archive_of_an_id_already_archived_completes(engine: Any
     assert await _count(engine, EventPublicationArchiveRow) == 1
 
 
+class _StoreWithoutRecordAttempt(PostgresPublicationStore):
+    record_attempt = None  # type: ignore[assignment]
+
+
+class _CoreOnlyStore:
+    """The five required PublicationStore methods and nothing else."""
+
+    async def save(self, publication: EventPublication) -> None: ...
+
+    async def mark_complete(self, publication_id: Any) -> None: ...
+
+    async def find_incomplete(self, older_than: timedelta) -> list[EventPublication]:
+        return []
+
+    async def archive(self, publication_id: Any) -> None: ...
+
+    async def delete(self, publication_id: Any) -> None: ...
+
+
+@pytest.mark.parametrize(
+    ("store_class", "mode", "strategy", "warns"),
+    [
+        (_StoreWithoutRecordAttempt, "delete", "none", True),
+        (_StoreWithoutRecordAttempt, "archive", "none", True),
+        (_CoreOnlyStore, "archive", "lease", True),
+        (_StoreWithoutRecordAttempt, "update", "none", False),
+        (_StoreWithoutRecordAttempt, "archive", "lease", False),
+        (PostgresPublicationStore, "archive", "none", False),
+    ],
+)
+def test_configure_warns_when_a_failed_duplicate_can_bring_back_a_removed_row(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    store_class: Any,
+    mode: str,
+    strategy: str,
+    warns: bool,
+) -> None:
+    """A store without record_attempt records failures with save, which
+    re-inserts a row a peer removed. That needs two unfenced deliveries of
+    one row and a completion mode that removes it, so only then is it said."""
+    store = store_class() if store_class is _CoreOnlyStore else store_class(engine=engine)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        outbox.configure(
+            store,
+            JsonEventSerializer(),
+            completion_mode=mode,
+            claim_strategy=strategy,
+            start_loop=False,
+        )
+
+    assert ("has no record_attempt" in caplog.text) is warns
+
+
 # ---------------------------------------------------------------------------
 # A sibling worker's backlog never fills this worker's sweep
 # ---------------------------------------------------------------------------

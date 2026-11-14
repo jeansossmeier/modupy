@@ -541,6 +541,19 @@ startup and on schedule.
 All methods are async because real outbox stores are network-bound.
 Implementations may use any async DB driver (asyncpg, motor, aioredis).
 
+The outbox also uses optional methods a store may add. It checks for
+each one, so a store without them keeps working, without what it gives.
+The one that bears on correctness is ``record_attempt(publication) ->
+bool``: write a failed attempt (``attempt_count``, ``last_error``,
+``last_attempt_at``) to the stored record only while that record is
+stored and incomplete, never inserting it, and return whether the write
+landed. Without it the outbox records failures with ``save``, and under
+``claim_strategy="none"`` with the delete or archive completion mode, a
+sweeper whose duplicate delivery failed inserts again a record its peer
+already delivered and removed; that record is then delivered again until
+it dead-letters. ``find_incomplete`` takes optional keywords the same way
+(see there); ``modulith._claims`` describes the claim capabilities.
+
 **Methods:**
 
 - `async def save(self, publication: EventPublication) -> None:`

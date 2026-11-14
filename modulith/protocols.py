@@ -69,6 +69,19 @@ class PublicationStore(Protocol):
 
     All methods are async because real outbox stores are network-bound.
     Implementations may use any async DB driver (asyncpg, motor, aioredis).
+
+    The outbox also uses optional methods a store may add. It checks for
+    each one, so a store without them keeps working, without what it gives.
+    The one that bears on correctness is ``record_attempt(publication) ->
+    bool``: write a failed attempt (``attempt_count``, ``last_error``,
+    ``last_attempt_at``) to the stored record only while that record is
+    stored and incomplete, never inserting it, and return whether the write
+    landed. Without it the outbox records failures with ``save``, and under
+    ``claim_strategy="none"`` with the delete or archive completion mode, a
+    sweeper whose duplicate delivery failed inserts again a record its peer
+    already delivered and removed; that record is then delivered again until
+    it dead-letters. ``find_incomplete`` takes optional keywords the same way
+    (see there); ``modulith._claims`` describes the claim capabilities.
     """
 
     async def save(self, publication: EventPublication) -> None:
@@ -80,11 +93,11 @@ class PublicationStore(Protocol):
 
         The outbox calls ``save`` again, outside the business transaction,
         for an id the store already holds: to record a failed attempt
-        (``attempt_count``, ``last_error``, ``last_attempt_at``) or to reopen
-        a dead-lettered record for a fresh retry. That call updates the
-        stored record. It never reopens a completed record: a stale failed
-        re-save racing a successful delivery must leave the record
-        completed.
+        (``attempt_count``, ``last_error``, ``last_attempt_at``) when the
+        store has no ``record_attempt``, or to reopen a dead-lettered record
+        for a fresh retry. That call updates the stored record. It never
+        reopens a completed record: a stale failed re-save racing a
+        successful delivery must leave the record completed.
         """
         ...
 
@@ -103,6 +116,26 @@ class PublicationStore(Protocol):
         ``older_than`` is measured from ``published_at``. Used by the
         retry loop to find work without thrashing on freshly-published
         events that simply haven't been dispatched yet.
+
+        Optional keywords: the outbox passes one only to a store whose
+        ``find_incomplete`` names it as a parameter (``**kwargs`` does not
+        count), so a store that takes ``older_than`` alone keeps working.
+
+        * ``listeners`` (a collection of listener ids) — the listeners a
+          process-per-module worker hosts. Return only their records, plus
+          broker-route records (any worker may send those). Without it, a
+          store returning a capped window can fill it with a sibling
+          worker's backlog, and this worker's own records are never retried.
+        * ``limit`` (an int) — the most records to return; the outbox passes
+          its ``claim_batch_size``. Without it the store's own cap, if any,
+          sets the batch.
+        * ``backoff_seconds`` (a sequence of floats) — leave out records
+          still waiting on their retry backoff. A record attempted ``k``
+          times waits ``backoff_seconds[k - 1]`` after its
+          ``last_attempt_at`` (else its ``published_at``), the last entry
+          covering every higher count; a never-attempted record is due.
+          Without it, a capped window can fill with waiting records and
+          hold back one that is due.
         """
         ...
 

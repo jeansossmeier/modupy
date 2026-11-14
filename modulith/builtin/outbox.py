@@ -545,6 +545,22 @@ def configure(
             "outbox claim_strategy='none': concurrent sweepers may double-dispatch "
             "the same publication; listeners must be idempotent"
         )
+    unfenced = claim_strategy == "none" or (
+        claim_strategy == "lease" and not hasattr(store, "claim_batch")
+    )
+    if (
+        unfenced
+        and completion_mode in ("delete", "archive")
+        and getattr(store, "record_attempt", None) is None
+    ):
+        logger.warning(
+            "outbox store %s has no record_attempt, so failed attempts are recorded with "
+            "save: with completion_mode=%r and no claim fencing, a duplicate delivery that "
+            "fails can insert again a row another sweeper delivered and removed, and that "
+            "row is delivered again until it dead-letters",
+            type(store).__name__,
+            completion_mode,
+        )
 
     resolved_dead_letter = _resolve_dead_letter_threshold(store, dead_letter_after_attempts)
 
@@ -1902,7 +1918,7 @@ async def status() -> dict[str, int]:
 
     Counts come from the store's *unbounded* ``count_open``/
     ``count_dead_lettered`` capabilities when available — the SQL store's
-    ``find_incomplete`` is capped (LIMIT 100) and must NOT be the source of
+    ``find_incomplete`` is capped (``limit``, 100 by default) and must NOT be the source of
     operational counts (a 50k backlog would otherwise read as 100). Stores
     without those capabilities (the in-memory test double) fall back to
     partitioning the incomplete set by the attempt threshold. ``completed``
@@ -1945,7 +1961,7 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
 
     Uses the store's ``find_by_id`` capability (a direct point lookup) when
     available: ``find_incomplete``/``find_dead_lettered`` are both capped
-    windows (LIMIT 100), so scanning them could never reach a targeted row
+    windows (100 rows by default), so scanning them could never reach a targeted row
     sitting further back in a large backlog. Stores without ``find_by_id``
     (third-party stores implementing only the paged finders) fall back to the
     bounded scan.
