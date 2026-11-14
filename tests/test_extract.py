@@ -579,6 +579,50 @@ def test_extract_blocked_when_shared_table_scan_has_parse_failures(
     assert not out_dir.exists()
 
 
+_DEEP_EXPRESSION = "x = " + " + ".join(["'a'"] * 1200) + "\n"
+
+
+def test_extract_lists_files_it_cannot_scan_as_blockers(make_fake_app, monkeypatch, tmp_path):
+    """The import-closure scan caught only SyntaxError, so a module file it could
+    not read crashed `modulith extract` with a traceback before any blocker was
+    listed. Such a file is the verifier's parse-error, which blocks extraction."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": "", "inventory": ""}, extra_files={"contracts/__init__.py": ""})
+    orders = tmp_path / "fakeapp" / "orders"
+    # An Emacs lock file: a symlink to nowhere.
+    (orders / ".#api.py").symlink_to(orders / "no-such-target")
+    (orders / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    out_dir = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "fakeapp/orders/.#api.py could not be parsed" in result.output
+    assert "fakeapp/orders/generated.py could not be parsed" in result.output
+    assert not out_dir.exists()
+
+
+def test_forced_extract_copies_files_the_scans_cannot_walk(make_fake_app, monkeypatch, tmp_path):
+    """A directory named like a module and an expression nested past the AST
+    walk's recursion limit crashed the import-closure scan and the scan of the
+    copied sources for dynamic imports. Extraction copies them as they are."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": "", "inventory": ""}, extra_files={"contracts/__init__.py": ""})
+    orders = tmp_path / "fakeapp" / "orders"
+    (orders / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    (orders / "legacy.py").mkdir()
+    (orders / "legacy.py" / "inner.py").write_text("X = 1\n", encoding="utf-8")
+    out_dir = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir), "--force"])
+
+    assert result.exit_code == 0, result.output
+    copied = out_dir / "fakeapp" / "orders"
+    assert (copied / "generated.py").read_text(encoding="utf-8") == _DEEP_EXPRESSION
+    assert (copied / "legacy.py" / "inner.py").read_text(encoding="utf-8") == "X = 1\n"
+
+
 def test_extract_succeeds_for_a_module_holding_a_bom_file(make_fake_app, monkeypatch, tmp_path):
     """The interpreter reads a UTF-8 BOM file, so the shared-table scan must too:
     an unparsed file would block extraction as an incomplete scan."""

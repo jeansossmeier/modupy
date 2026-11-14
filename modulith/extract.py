@@ -178,14 +178,14 @@ def _closure(rt: Runtime, module: str) -> tuple[list[str], dict[str, str]]:
         if source is None:
             continue
         for path in sorted(source.rglob("*.py")) if source.is_dir() else [source]:
-            if path.suffix != ".py":
-                continue  # a compiled module has no source to scan
+            if path.suffix != ".py" or path.is_dir():
+                continue  # a compiled module, or a directory named like one
             try:
                 tree = _parse_source(path)
-            except SyntaxError:
-                continue
-            collector = _ImportCollector(path, _file_package(package_dir, package, path))
-            collector.visit(tree)
+                collector = _ImportCollector(path, _file_package(package_dir, package, path))
+                collector.visit(tree)
+            except (OSError, SyntaxError, RecursionError):
+                continue  # the shared-table scan reports it as a blocker
             for record in collector.records:
                 submodules = [
                     f"{record.target_module}.{imported}" for imported in record.imported_names
@@ -679,12 +679,14 @@ def _unresolved_dynamic_imports(output: Path, dest_pkg: Path, package: str) -> l
 
     entries: list[str] = []
     for path in sorted(dest_pkg.rglob("*.py")):
+        if path.is_dir():
+            continue
         try:
             tree = _parse_source(path)
-        except SyntaxError:
+            collector = _ImportCollector(path, _file_package(dest_pkg, package, path))
+            collector.visit(tree)
+        except (OSError, SyntaxError, RecursionError):
             continue
-        collector = _ImportCollector(path, _file_package(dest_pkg, package, path))
-        collector.visit(tree)
         where = path.relative_to(output).as_posix()
         entries += [f"`{where}:{line}` `{call}`" for line, call in collector.unresolved]
     return entries
