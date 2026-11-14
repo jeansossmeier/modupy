@@ -470,6 +470,29 @@ def test_windows_default_state_home_falls_back_below_user_home(
     assert _state_path._default_state_home() == tmp_path / "AppData" / "Local"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ACLs")
+def test_an_ancestor_another_user_may_write_through_an_acl_is_rejected(tmp_path: Path) -> None:
+    """Its mode bits pass, but the ACL entry lets that user swap out the
+    private directory below it."""
+    ancestor = tmp_path / "acl"
+    ancestor.mkdir()
+    try:
+        result = subprocess.run(
+            ["setfacl", "-m", f"u:{os.getuid() + 1}:rwx", str(ancestor)],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        pytest.skip("setfacl is not installed")
+    if result.returncode:
+        pytest.skip(f"no POSIX ACL support here: {result.stderr.strip()}")
+
+    with pytest.raises(ConfigurationError, match=rf"{re.escape(str(ancestor))} has an ACL entry"):
+        resolve_state_directory("acme.orders", state_dir=ancestor / "state")
+
+    assert not (ancestor / "state").exists()
+
+
 def test_state_directory_rejects_regular_file_parent_with_configuration_error(
     tmp_path: Path,
 ) -> None:

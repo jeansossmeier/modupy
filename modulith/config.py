@@ -810,8 +810,9 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
     ``opened`` describes the file itself (a symlink's target). The rules are
     those of the broker state directory in ``modulith.adapters._state_path``:
     the file, and every symlink on the way to it, must belong to the current
-    user or root, and no other user may write to the file nor to the directory
-    holding it or any of those symlinks. A group-writable one passes only in the user's own group (the
+    user or root, and no other user may write to the file, through its mode
+    bits or a POSIX ACL entry, nor to the directory holding it or any of those
+    symlinks. A group-writable one passes only in the user's own group (the
     umask 002 layout), and a directory with the sticky bit, like /tmp,
     passes. A root-owned file is the usual container layout, an image copied
     in as root and run as an unprivileged user; a root process gets no
@@ -820,6 +821,8 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
     """
     if os.name != "posix":
         return
+    from .adapters._state_path import _acl_lets_others_write
+
     euid = os.geteuid()
     links = [(link, link.lstat()) for link in _symlinks_followed(path)]
     target = Path(os.path.realpath(path)) if links else path
@@ -847,14 +850,20 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
         offender, problem = target, f"{subject} is writable by every user"
     elif opened.st_mode & stat.S_IWGRP and opened.st_gid != os.getegid():
         offender, problem = target, f"{subject} is writable by the users of group {opened.st_gid}"
+    elif _acl_lets_others_write(target):
+        offender, problem = target, f"{subject} has an ACL entry giving other users write access"
     elif directory is not None:
         info = directory.lstat()
         offender = directory
         which = "its directory" if directory == path.parent else "the directory"
-        problem = (
-            f"{which} {offender} lets other users replace it (mode "
-            f"{stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid})"
-        )
+        if info.st_uid not in {euid, 0}:
+            owner = (info.st_uid, info.st_gid)
+            problem = f"{which} {offender} is owned by uid {info.st_uid}"
+        else:
+            detail = f"mode {stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid}"
+            if _acl_lets_others_write(directory):
+                detail += ", and an ACL entry giving other users write access"
+            problem = f"{which} {offender} lets other users replace it ({detail})"
     else:
         return
     if owner is None:

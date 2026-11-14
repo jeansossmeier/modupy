@@ -2223,6 +2223,41 @@ def test_a_symlink_on_the_way_in_a_directory_other_users_can_write_is_refused(
     assert not (tmp_path / "EXECUTED").exists()
 
 
+def _grant_write_by_acl(path: Path, uid: int) -> None:
+    """Give ``uid`` write access to ``path`` through a POSIX ACL entry."""
+    try:
+        result = subprocess.run(
+            ["setfacl", "-m", f"u:{uid}:rwx", str(path)], capture_output=True, text=True
+        )
+    except FileNotFoundError:
+        pytest.skip("setfacl is not installed")
+    if result.returncode:
+        pytest.skip(f"no POSIX ACL support here: {result.stderr.strip()}")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ACLs")
+@pytest.mark.parametrize("where", ["file", "directory"])
+def test_an_ancestor_pyproject_another_user_may_write_through_an_acl_is_refused(
+    where: str, tmp_path: Path, monkeypatch
+) -> None:
+    """The mode bits look private, but an ACL entry lets that user rewrite the
+    file or swap it out; the suggested chmod takes the grant away."""
+    project = tmp_path / "project"
+    project.mkdir()
+    workdir = _planted_project(project)
+    offender = project / "pyproject.toml" if where == "file" else project
+    _grant_write_by_acl(offender, os.getuid() + 1)
+    monkeypatch.chdir(workdir)
+
+    with pytest.raises(ConfigurationError, match="ACL") as excinfo:
+        load_configuration()
+
+    assert f"chmod go-w {offender}" in str(excinfo.value)
+    assert not (project / "EXECUTED").exists()
+    offender.chmod(offender.stat().st_mode & ~0o022)
+    assert load_configuration().package == "planted"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_the_cli_refuses_an_untrusted_ancestor_naming_the_project(
     tmp_path: Path, monkeypatch
