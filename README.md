@@ -529,7 +529,7 @@ app = FastAPI(lifespan=lifespan)
 Watch delivery, and fix it when a listener keeps failing:
 
 ```bash
-modulith outbox status                    # incomplete, completed and dead-lettered counts
+modulith outbox status                    # incomplete, completed, dead-lettered and no-listener counts
 modulith outbox dead-letter --retry-all   # replay the events whose listeners gave up
 ```
 
@@ -644,7 +644,7 @@ Every setting directly under `[tool.modulith]` except the `own_process` list can
 | `modulith docs` | writes Mermaid diagrams of your modules to `docs/modulith` | onboarding |
 | `modulith doctor` | reports architecture and operations health | reviews and incidents |
 | `modulith migrate` | creates the outbox and database-broker tables | deploying |
-| `modulith outbox status` | counts incomplete, completed and dead-lettered events | operations |
+| `modulith outbox status` | counts incomplete, completed and dead-lettered events, and incomplete ones whose listener no module registers any more | operations |
 | `modulith outbox failing` | lists events that are failing but not yet dead-lettered, with their last error and next retry time | incidents |
 | `modulith outbox dead-letter` | lists dead-lettered events, or replays them with `--retry-all` | incidents |
 | `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group, and only as many entries as fit beside the ones its consumers have not read yet, exiting 1 when it leaves some: run it again once they catch up) | incidents |
