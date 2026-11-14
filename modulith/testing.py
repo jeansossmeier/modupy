@@ -563,19 +563,30 @@ _ENTRY_POINT_NAME = "modulith"
 
 
 def _child_plugin_args(config: pytest.Config) -> list[str]:
-    """``-p`` options that load this plugin in the isolated child exactly once.
+    """``-p`` options that load this plugin, and pytest-xdist when the parent
+    has it, in the isolated child exactly once, and keep xdist in-process.
 
-    The parent may have registered it without a ``-p`` the child receives
+    The parent may have registered either without a ``-p`` the child receives
     (``pytest.main(plugins=[...])``), and with plugin autoload disabled the
     child would then run without it. Loading it under the name the parent
     used is a no-op when the child registers it anyway. Under any other
     name than the entry point, the parent did not autoload the entry point, so
     the child blocks it too: pluggy refuses one module under two names.
     """
-    name = config.pluginmanager.get_name(sys.modules[__name__]) or _ENTRY_POINT_NAME
-    args = ["-p", name]
-    if name != _ENTRY_POINT_NAME:
-        args += ["-p", f"no:{_ENTRY_POINT_NAME}"]
+    pm = config.pluginmanager
+    plugins = [(pm.get_name(sys.modules[__name__]) or _ENTRY_POINT_NAME, _ENTRY_POINT_NAME)]
+    xdist = sys.modules.get("xdist.plugin")
+    xdist_name = pm.get_name(xdist) if xdist is not None else None
+    if xdist_name:
+        plugins.append((xdist_name, "xdist"))
+    args: list[str] = []
+    for name, entry_point in plugins:
+        args += ["-p", name]
+        if name != entry_point:
+            args += ["-p", f"no:{entry_point}"]
+    # An inherited -n would start a whole xdist session per isolated test.
+    if xdist_name:
+        args.append("--numprocesses=0")
     return args
 
 
@@ -784,8 +795,8 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     protocol, so unmarked tests are completely unaffected.
 
     The child inherits the parent invocation's options (see
-    ``_forwarded_parent_args``), runs in-process under pytest-xdist, and
-    loads this plugin under the parent's name
+    ``_forwarded_parent_args``), loads this plugin and pytest-xdist under the
+    parent's names and runs in-process under xdist
     (see ``_child_plugin_args``), runs from pytest's rootdir so the nodeid
     resolves regardless of the parent's cwd, and is killed after
     ``modulith_isolated_timeout`` seconds (ini option, default 300) so one
@@ -831,10 +842,6 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # logging plugin is blocked, for the child too.
     if hasattr(item.config.option, "log_file"):
         argv.append(f"--log-file={os.devnull}")
-    # An inherited -n would start a whole xdist session per isolated test. The
-    # option, not the plugin name, tells: xdist may be loaded as xdist.plugin.
-    if hasattr(item.config.option, "numprocesses"):
-        argv.append("--numprocesses=0")
 
     def _outcome() -> dict[str, Any] | None:
         """Run the child; return its skip/xfail/xpass record, or None for a pass."""

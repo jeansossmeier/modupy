@@ -1030,6 +1030,30 @@ def test_isolated_child_runs_in_process_under_an_inherited_xdist_option(
     result.assert_outcomes(passed=2)
 
 
+def test_isolated_child_loads_xdist_registered_as_a_plugin_object(pytester, monkeypatch) -> None:
+    """``pytest.main(plugins=[xdist.plugin])`` with autoload off gives the child
+    no ``-p`` to load xdist with; the child must still accept the option that
+    keeps it in-process."""
+    xdist_plugin = pytest.importorskip("xdist.plugin")
+    import modulith.testing
+
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    pytester.makeini("[pytest]\n")
+    pytester.makepyfile(
+        test_xdist_object="""
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(request):
+            assert not hasattr(request.config, "workerinput"), "ran in an xdist worker"
+        """
+    )
+
+    result = pytester.runpytest(plugins=[xdist_plugin, modulith.testing])
+
+    result.assert_outcomes(passed=1)
+
+
 def test_isolated_child_does_not_loop_on_an_inherited_looponfail(pytester) -> None:
     """In pytest-xdist's looponfail worker the option is off, but an ini or
     ``PYTEST_ADDOPTS`` ``-f`` still reaches the options the child inherits; the
