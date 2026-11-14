@@ -15,7 +15,7 @@ from sqlalchemy import event as sa_event
 from sqlalchemy import select
 
 import modulith.adapters.db_broker as db_broker_module
-from modulith import event
+from modulith import ConfigurationError, event
 from modulith.adapters.db_broker import (
     DatabaseBroker,
     DatabaseConsumer,
@@ -178,6 +178,26 @@ async def test_a_write_that_never_gets_the_lock_says_which_budget_ran_out(
         lock.rollback()
         lock.close()
         await broker.close()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgres://app:s3cret@db/app",
+        "postgresql+nosuchdriver://app:s3cret@db/app",
+        "postgresql://app:s3cret@db/app",
+        "not a url app:s3cret",
+    ],
+    ids=["unknown-dialect", "unknown-driver", "sync-or-missing-driver", "unparsable"],
+)
+def test_a_broker_url_no_engine_can_be_built_for_names_its_setting_without_the_password(
+    url: str,
+) -> None:
+    with pytest.raises(
+        ConfigurationError, match=r"^broker URL .+ cannot be used \(.*MODULITH_BROKER_URL"
+    ) as caught:
+        DatabaseBroker(url)
+    assert "s3cret" not in str(caught.value)
 
 
 @event

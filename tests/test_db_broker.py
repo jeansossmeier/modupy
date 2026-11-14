@@ -3360,6 +3360,23 @@ def test_process_topology_rejects_all_in_memory_sqlite_urls(make_fake_app: Any, 
         _runtime.ensure_bootstrapped()
 
 
+@pytest.mark.parametrize("topology", ["single", "processes"])
+@pytest.mark.parametrize("url", ["postgres://app:s3cret@db/app", "not a url app:s3cret"])
+def test_bootstrap_reports_an_unusable_broker_url_without_its_password(
+    make_fake_app: Any, topology: str, url: str
+) -> None:
+    make_fake_app({"orders": ""})
+    from modulith import ConfigurationError, configure
+
+    configure(package="fakeapp", topology=topology, broker="database", broker_options={"url": url})
+
+    with pytest.raises(
+        ConfigurationError, match=r"^broker URL .+ cannot be used \(.*MODULITH_BROKER_URL"
+    ) as caught:
+        _runtime.ensure_bootstrapped()
+    assert "s3cret" not in str(caught.value)
+
+
 @pytest.mark.parametrize(
     "url",
     [

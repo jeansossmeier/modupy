@@ -166,6 +166,7 @@ from ..config import (
     DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     MAX_PAYLOAD_BYTES,
     _expected_groups_target,
+    _redact_broker_url,
     _validate_retry_backoff,
     _validate_sql_schema,
     retry_backoff_s,
@@ -705,9 +706,19 @@ def _is_sqlite_url(url: Any) -> bool:
     bare ``sqlite://`` both classify correctly. Accepts a SQLAlchemy ``URL``
     object too — callers must not ``str()`` a URL whose path contains ``?``.
     """
-    from sqlalchemy.engine import make_url
+    backend: str = _parse_url(url).get_backend_name()
+    return backend == "sqlite"
 
-    return make_url(url).get_backend_name() == "sqlite"
+
+def _parse_url(url: Any) -> Any:
+    """``make_url``, raising ConfigurationError for a URL it cannot parse."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        return make_url(url)
+    except (ValueError, SQLAlchemyError) as exc:
+        raise _unusable_url_error(url, exc) from exc
 
 
 def _is_sqlite_memory_url(url: Any) -> bool:
@@ -718,9 +729,7 @@ def _is_sqlite_memory_url(url: Any) -> bool:
     SQLAlchemy exposes those URI controls in the parsed query mapping.
     Accepts a SQLAlchemy ``URL`` object (same reason as ``_is_sqlite_url``).
     """
-    from sqlalchemy.engine import make_url
-
-    parsed = make_url(url)
+    parsed = _parse_url(url)
     if parsed.get_backend_name() != "sqlite":
         return False
     if parsed.database in (None, "", ":memory:"):
@@ -812,6 +821,7 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
       ``_hold_memory_database``.
     """
     try:
+        from sqlalchemy.exc import SQLAlchemyError
         from sqlalchemy.ext.asyncio import create_async_engine
         from sqlalchemy.pool import AsyncAdaptedQueuePool
     except ImportError as exc:  # pragma: no cover — exercised via an import shim
@@ -875,7 +885,11 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         kwargs["pool_size"] = 1
         kwargs["max_overflow"] = 0
         url = _shared_memory_url(url)
-    engine = create_async_engine(url, **kwargs)
+    try:
+        engine = create_async_engine(url, **kwargs)
+    except (ImportError, ValueError, SQLAlchemyError) as exc:
+        # An unknown dialect, or a driver that is not installed or not async.
+        raise _unusable_url_error(url, exc) from exc
     if memory:
         _hold_memory_database(engine)
     if sqlite:
@@ -886,6 +900,20 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         )
         _install_sqlite_pragmas(engine, busy_timeout_ms, str(synchronous))
     return engine
+
+
+def _unusable_url_error(url: Any, exc: Exception) -> ConfigurationError:
+    """Report a broker URL no engine can be built for, credentials masked."""
+    from sqlalchemy.engine import URL
+
+    raw = url.render_as_string(hide_password=True) if isinstance(url, URL) else url
+    shown = _redact_broker_url(raw)
+    detail = str(exc).replace(raw, shown) if isinstance(raw, str) else str(exc)
+    return ConfigurationError(
+        f"broker URL {shown} cannot be used ({type(exc).__name__}: {detail}). Set an async "
+        "SQLAlchemy URL such as postgresql+asyncpg://... (broker_options url / "
+        "MODULITH_BROKER_URL) and install its driver."
+    )
 
 
 def _shared_memory_url(url: Any) -> Any:
