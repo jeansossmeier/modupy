@@ -227,3 +227,25 @@ def test_an_order_beyond_stock_is_cancelled_as_out_of_stock(
         {"kind": "cancelled", "message": "order cancelled: out of stock"},
     ]
     assert totals == {"confirmed": 0, "cancelled": 1, "shipped": 0, "revenue_cents": 0}
+
+
+def test_an_order_for_no_or_negative_quantity_is_refused_and_stores_nothing(
+    database: str, modulith_app: ModulithTestApp
+) -> None:
+    list_mug(10)
+
+    from marketplace.main import app
+
+    with TestClient(app) as client:
+        placed = [
+            client.post("/orders", json=order_body(f"o-{n}", quantity, "tok_visa"))
+            for n, quantity in enumerate((0, -5))
+        ]
+        stored = [client.get(f"/orders/o-{n}").status_code for n in range(2)]
+        on_hand = client.get("/inventory/SKU-MUG").json()
+        totals = client.get("/reporting/summary").json()
+
+    assert [response.status_code for response in placed] == [422, 422]
+    assert stored == [404, 404]
+    assert on_hand == {"sku": "SKU-MUG", "on_hand": 10}
+    assert totals == {"confirmed": 0, "cancelled": 0, "shipped": 0, "revenue_cents": 0}
