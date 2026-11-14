@@ -239,6 +239,44 @@ def test_audit_reports_a_file_it_cannot_walk_as_a_parse_failure(tmp_path: Path) 
     ]
 
 
+def test_source_too_complex_for_the_parser_is_a_parse_failure_everywhere(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ast.parse() itself raises RecursionError on a very long generated chain
+    and MemoryError on very deep nesting. Only SyntaxError and OSError were
+    caught around it, so verify, audit, docs and doctor crashed on such a file."""
+    from modulith import configure
+    from modulith.doctor import run_doctor
+    from modulith.runtime import _runtime
+
+    make_fake_app({"orders": "", "inventory": ""})
+    root = tmp_path / "fakeapp"
+    (root / "orders" / "chain.py").write_text(
+        "x = " + " + ".join(["1"] * 100_000) + "\n", encoding="utf-8"
+    )
+    (root / "orders" / "nested.py").write_text("x = " + "-" * 100_000 + "1\n", encoding="utf-8")
+    mods = [_module("orders"), _module("inventory")]
+
+    violations = verifier.modulith_verify_module(mods[0], mods)
+
+    assert sorted(v.message for v in violations) == [
+        "fakeapp/orders/chain.py could not be parsed: source too complex for the parser",
+        "fakeapp/orders/nested.py could not be parsed: source too complex for the parser",
+    ]
+    assert audit_codebase(root).parse_failures == [
+        root / "orders" / "chain.py",
+        root / "orders" / "nested.py",
+    ]
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    out = tmp_path / "generated-docs"
+    docs = CliRunner().invoke(app, ["docs", "--output-dir", str(out)])
+    assert docs.exit_code == 0, docs.output
+    _runtime._reset_for_testing()
+    configure(package="fakeapp")
+    boundary = next(c for c in run_doctor().checks if c.name == "boundary health")
+    assert boundary.status == "error"
+
+
 # ---------------------------------------------------------------------------
 # A contracts module discovery skips is still a sink in the dependency graph
 # ---------------------------------------------------------------------------

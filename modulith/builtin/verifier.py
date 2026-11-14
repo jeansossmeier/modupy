@@ -665,9 +665,14 @@ def _parse_source(path: Path) -> ast.Module:
     The bytes go to ``ast.parse`` undecoded, so a UTF-8 BOM and a PEP 263
     coding line are honored; decoding as UTF-8 first rejects both. Any source
     the interpreter cannot read, undecodable bytes included, raises
-    ``SyntaxError``.
+    ``SyntaxError``, as does source chained or nested too deeply for the
+    parser, which raises RecursionError or MemoryError on its own.
     """
-    return ast.parse(path.read_bytes(), filename=str(path))
+    source = path.read_bytes()
+    try:
+        return ast.parse(source, filename=str(path))
+    except (RecursionError, MemoryError):
+        raise SyntaxError("source too complex for the parser") from None
 
 
 def _scan_failure(exc: Exception) -> str:
