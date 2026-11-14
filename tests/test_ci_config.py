@@ -294,6 +294,33 @@ def test_integration_job_cannot_go_green_without_docker(tmp_path: Path) -> None:
     )
 
 
+def test_plugin_job_runs_the_plugin_tests_and_fails_on_a_skip(tmp_path: Path) -> None:
+    """tests/test_testing_plugin.py importorskips the third-party plugins it
+    runs the isolated marker against, and only the ``plugins`` job installs
+    them; a skip there means those tests ran nowhere, so it fails the job."""
+    assert "modupy[test-suite]" in _optional_dependencies()["test-plugins"]
+    runs = [step["run"] for step in _job_steps("plugins") if isinstance(step.get("run"), str)]
+    assert any(
+        _has_shell_command(run, ["uv", "pip", "install", "--system", "-e", ".[test-plugins]"])
+        for run in runs
+    ), "plugins job must install the `.[test-plugins]` extra"
+    guards = [
+        run for run in runs if _has_shell_command(run, ["pytest", "tests/test_testing_plugin.py"])
+    ]
+    assert len(guards) == 1, "plugins job must run tests/test_testing_plugin.py once"
+
+    noise = "tests/test_testing_plugin.py::test_isolated_marker_runs_in_subprocess PASSED"
+    outcomes = {
+        "clean": (f"{noise}\n======= 65 passed in 40.00s =======", 0, True),
+        "skips": (f"{noise}\n======= 60 passed, 5 skipped in 40.00s =======", 0, False),
+        "all-skipped": ("======= 65 skipped in 1.00s =======", 0, False),
+        "failing": (f"{noise}\n======= 1 failed, 64 passed in 40.00s =======", 1, False),
+    }
+    for label, (output, exit_code, green) in outcomes.items():
+        result = _run_guard_script(guards[0], tmp_path / label, output, exit_code)
+        assert (result.returncode == 0) is green, f"{label}:\n{result.stdout}\n{result.stderr}"
+
+
 def test_standalone_tool_pins_mirror_pyproject() -> None:
     """No constraint drift between ci.yml and pyproject.
 
