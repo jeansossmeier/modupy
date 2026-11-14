@@ -1055,10 +1055,12 @@ class Runtime:
         (``host_module``'s ``remote_event_types``; every event when that is
         unknown), and when ``listener_failed`` says a co-hosted listener raised
         at a non-transactional publish, whose module's consumer then retries
-        it from the copy (see ``publisher_modules``). That route alone is
+        it from the copy (see ``publisher_modules``). Of those, a route sent
+        only because ``remote_event_types`` is unknown or a listener failed is
         optional: an event with no JSON form stays in-process (see
         ``_wire_payload``), as it would in a worker hosting only the
-        publisher. The destination is the
+        publisher. One a module in another process consumes is not, so such
+        an event fails the publish instead of missing that module. The destination is the
         fully-qualified event name (module + qualname), matching the
         ``event_type`` header so a future consumer keys producer and consumer
         identically.
@@ -1087,12 +1089,13 @@ class Runtime:
             # whose peers elsewhere would miss it.
             fqn = f"{type(event).__module__}.{type(event).__qualname__}"
             remote = self._remote_event_types
+            consumed_elsewhere = remote is not None and fqn in remote
             copied = bool(self._cohosted_modules) and (
-                listener_failed or remote is None or fqn in remote
+                listener_failed or remote is None or consumed_elsewhere
             )
             if has_local_handler and not copied:
                 return None
-            optional = has_local_handler
+            optional = has_local_handler and not consumed_elsewhere
             target = f"{cfg.broker}:{fqn}"
 
         event_type = f"{type(event).__module__}.{type(event).__qualname__}"

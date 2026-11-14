@@ -235,12 +235,15 @@ rejects any other `event_type` with `ValueError` before resolving the
 class. The cross-process worker applies this automatically, allowlisting
 exactly the event types its listeners consume. Without the allowlist, an
 `event_type` in a standard-library module (`subprocess.Popen`, `io.FileIO`)
-raises `TypeError` before anything is imported, and one that resolves to
-anything but a class (a function), or to a class the standard library
-defines that another module re-exports, raises `TypeError` before it is
-called. Any other module named by `event_type` is still imported, running
-its import-time code, and any class in it is instantiated with the
-payload's keys: the allowlist is the guard for untrusted payloads.
+raises `TypeError` before anything is imported (an application package
+named like a standard-library module must therefore be listed), and one that
+resolves to anything but a class (a function), to a class the standard
+library defines that another module re-exports, or to a class that is
+neither a dataclass nor marked `@event` (a template engine, a file handler),
+raises `TypeError` before it is called. Any other module named by
+`event_type` is still imported, running its import-time code, and any
+dataclass or `@event` class in it is instantiated with the payload's keys:
+the allowlist is the guard for untrusted payloads.
 
 Fields decode by their annotations:
 
@@ -274,11 +277,15 @@ Fields decode by their annotations:
   carry no tag, as in 0.13.2, and decode like an untagged union value (below).
   A container of another kind than its field decodes as the field's: a
   `tuple` in a `Sequence` field (such as the default `()`) or a `list` field
-  decodes as a `list`, a `list` in a `tuple` field as a `tuple`. A stored
-  value whose elements do not decode by their annotation, such as a dataclass
-  subclass modulith 0.13.2 wrote untagged into a `Sequence[Base]`, reaches
-  the listener as its parsed JSON, as in 0.13.2, with one WARNING per
-  annotation.
+  decodes as a `list`, a `list` in a `tuple` field as a `tuple`. Where the
+  annotation names a class other than an Enum (one a dataclass, or a
+  dataclass subclass, can fill), a stored value whose elements do not decode
+  by their annotation, such as a dataclass subclass modulith 0.13.2 wrote
+  untagged into a `Sequence[Base]`, reaches the listener as its parsed JSON,
+  as in 0.13.2, with one WARNING per annotation. Any other abstract
+  collection decodes like its concrete form, so a value it cannot decode,
+  such as an Enum value the consumer does not know in a `Sequence[Status]`,
+  raises, as in a `list[Status]`.
 - Under `Any`, `object` or an unparameterized container (`list`, `dict`,
   `tuple`, `set`), decode has no type to coerce by: a value is sent in its
   JSON form and reaches the listener in that form, as in 0.13.2. A
@@ -340,14 +347,25 @@ Fields decode by their annotations:
   an Enum field as the member, a `date` in a `datetime` field as midnight).
   Where the annotation's decode would reject it and so fail every consumer
   (`Decimal("1.5")` or `"abc"` in an `int` field, a non-member in an Enum
-  field, an unparseable string in a `datetime`, `date`, `UUID` or `Decimal`
-  field, a dataclass whose fields its declared dataclass does not take),
-  `serialize` raises `TypeError` instead. Inside an abstract collection or a
-  `TypedDict`, which deliver such a value as parsed JSON, and in an
-  `Optional[int]` or `Optional[float]` field, it is sent as before.
+  field, an unparseable string or a dict in a `datetime`, `date`, `UUID`,
+  `Decimal`, `int` or `float` field, an int, list or bool in a `UUID` field,
+  a dataclass or dict whose fields its declared dataclass does not take, a
+  dict key its key type would not parse back), `serialize` raises
+  `TypeError` instead, whatever error the decode would raise, naming the
+  event type and the nearest field. That holds in an `Optional[X]` field and
+  in an abstract collection that names no class but Enums and plain types
+  too, where 0.13.2 sent such a value and its consumers delivered it (the
+  upgrade notes list these). Inside any other abstract collection or a
+  `TypedDict`, which deliver such a value as parsed JSON, in an `Optional[int]` or
+  `Optional[float]` field, and under `Any`, `object` or no annotation (at any
+  depth) or in a dict under an annotated class that is not a dataclass, which
+  decode hands over as is, it is sent as before.
 - A dict key, which JSON always writes as a string, decodes by the key
   annotation: `int`, `float` and `bool` keys parse back, a union key takes
-  the first member that decodes it, and the `"null"` a `None` key becomes
+  the first member that decodes it (so a key changes type where an earlier
+  member takes its string: the `str` key `"1"` of a `dict[int | str, X]`
+  decodes as the `int` `1`, and the `int` key `1` of a `dict[str | int, X]`
+  as the `str` `"1"`, as in 0.13.2), and the `"null"` a `None` key becomes
   decodes back to `None` when the key type is optional and no other member
   takes it. An `Optional[str]` key cannot tell the two apart and keeps the
   string `"null"`.

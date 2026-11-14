@@ -455,7 +455,46 @@ to another worker, so it stays pending with no attempts and no error recorded.
 
 ### Upgrading from 0.13.2: JSON event serializer
 
-Every event 0.13.2 delivered is still sent, and its bytes are unchanged
+**Find these before upgrading.** `serialize` now raises `TypeError`, naming
+the event type and the field, for an event no consumer of this release could
+decode, where 0.13.2 wrote it. The publish fails at the producer instead of
+the row dead-lettering at every consumer. 0.13.2 consumers delivered these
+events to the listener, with the value unchanged:
+
+- In an `Optional[X]` field other than `Optional[int]` or `Optional[float]`,
+  a value `X`'s decode rejects: a string that is not a UUID, an ISO
+  `datetime` or an ISO `date`, a non-member of an Enum, a dataclass whose
+  fields `X`'s dataclass does not take, or a string `int()` rejects in an
+  `Optional[list[int]]`. This release decodes `Optional[X]` like `X` (see
+  below), so its consumers raise on such a value.
+- Inside an abstract collection that names no class but Enums and plain
+  types (`Sequence[Status]`, `Sequence[int]`, `Mapping[str, Decimal]`), an
+  item its type's decode rejects: a non-member of the Enum, a string `int()`
+  rejects, a string that is not a number. 0.13.2 consumers delivered the
+  parsed JSON; this release decodes such a collection like a `list` or
+  `dict` (see below), so its consumers raise on it.
+
+Every 0.13.2 consumer already failed to decode these, which are refused too:
+
+- A non-dataclass event whose constructor does not accept its stored
+  attributes by name.
+- A value its field's type would reject on decode: `Decimal("1.5")` or
+  `"abc"` in an `int` field, a non-member in an Enum field, an unparseable
+  string or a dict in a `datetime`, `date`, `UUID`, `Decimal`, `int` or
+  `float` field, an int, list or bool in a `UUID` field, or a dataclass or
+  dict whose fields its declared dataclass does not take.
+- A dict key its key type would reject on decode, such as `"a"`, or `True`
+  (which JSON writes as `"true"`), in a `dict[int, X]`.
+
+Inside an abstract collection that names a class other than an Enum, a
+`TypedDict`, an `Optional[int]` or `Optional[float]` field, under `Any`,
+`object` or no annotation, or in a dict under an annotated class that is not
+a dataclass, which deliver such a value unchanged, it is still sent. A worker
+that several modules share fails the publish of such an event when a module
+in another process consumes it; it no longer keeps the event for its own
+listeners with a WARNING.
+
+Every other event 0.13.2 delivered is still sent, and its bytes are unchanged
 wherever 0.13.2 decoded the value back equal. Upgrade consumers before
 producers: a few shapes that did not survive the round trip on 0.13.2 are
 now written so the new consumer rebuilds them, and a consumer still on 0.13.2
@@ -472,15 +511,6 @@ reads them differently:
   tag names the member the items match, so `["1", "2"]` is tagged
   `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of
   `[1, 2]`, and `["a"]` instead of failing.
-- A non-dataclass event whose constructor does not accept its stored
-  attributes by name makes `serialize` raise `TypeError`, where 0.13.2 wrote
-  a row every consumer failed to decode. So does a value its field's type
-  would reject on decode: `Decimal("1.5")` or `"abc"` in an `int` field, a
-  non-member in an Enum field, an unparseable string in a `datetime`,
-  `date`, `UUID` or `Decimal` field, or a dataclass whose fields its declared
-  dataclass does not take. Inside an abstract collection, a `TypedDict`, or
-  an `Optional[int]` or `Optional[float]` field, which deliver such a value
-  unchanged, it is still sent.
 
 Rows already stored decode as before, except:
 
@@ -489,10 +519,11 @@ Rows already stored decode as before, except:
   holding `["7"]` as `[7]`, `Mapping[str, Decimal]` or
   `DefaultDict[str, Decimal]` values as `Decimal`, `Set[int]` as a
   `frozenset`), and a `TypedDict` field's values by
-  its annotations, where 0.13.2 delivered the parsed JSON. A stored value
-  whose elements do not decode that way, such as a subclass 0.13.2 wrote
-  untagged into a `Sequence[Base]`, is still delivered as parsed JSON, with
-  one WARNING per annotation.
+  its annotations, where 0.13.2 delivered the parsed JSON. Where the
+  annotation names a class other than an Enum, a stored value whose elements
+  do not decode that way, such as a subclass 0.13.2 wrote untagged into a
+  `Sequence[Base]`, is still delivered as parsed JSON, with one WARNING per
+  annotation; any other abstract collection raises on it, like a `list`.
 - A `date` field holding a `datetime`, and an Enum whose member values JSON
   lacks, now decode where 0.13.2 raised.
 - An `int` field holding `1.5` decodes as `1.5`, where 0.13.2 truncated it to
@@ -507,16 +538,19 @@ Rows already stored decode as before, except:
   reaching the listener raw.
 - The `"null"` key of a `dict[Optional[int], X]` (a `None` key, as JSON
   writes it) decodes as `None`, where 0.13.2 delivered the string `"null"`.
-- An `Optional[X]` field decodes like an `X` field, so a value the consumer
-  cannot decode, such as an Enum value or a nested field it does not know
-  yet, fails to decode, so the consumer dead-letters it, instead of reaching
-  the listener as a `str` or `dict`. Deploy consumers that know a new
-  Enum member or field before producers that send it.
+- An `Optional[X]` field decodes like an `X` field, and a `Sequence[Status]`
+  like a `list[Status]`, so a value the consumer cannot decode, such as an
+  Enum value or a nested field it does not know yet, fails to decode, so the
+  consumer dead-letters it, instead of reaching the listener as a `str` or
+  `dict`. Deploy consumers that know a new Enum member or field before
+  producers that send it.
 
 A `JsonEventSerializer` without `allowed_event_types` now refuses, with
 `TypeError`, an `event_type` in a standard-library module before importing
-it, and a class the standard library defines that another module
-re-exports. An event in a top-level package named like a standard-library
+it, a class the standard library defines that another module re-exports, and
+a class that is neither a dataclass nor marked `@event`, before calling it.
+Mark a plain-class event `@event`, as the README asks, or list it. An event in
+a top-level package named like a standard-library
 module (see `sys.stdlib_module_names`) must be listed in
 `allowed_event_types`, which production deployments should set anyway; the
 framework's own outbox and process-per-module worker always set it.

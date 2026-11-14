@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 import pytest
 from typing_extensions import TypeAliasType
 
+from modulith import event
 from modulith.config import (
     DEFAULT_MAX_PAYLOAD_BYTES,
     MAX_PAYLOAD_BYTES,
@@ -86,6 +87,7 @@ class NestedEvent:
     extra: list[LineItem]
 
 
+@event
 class PlainEvent:
     """Non-dataclass event exercising the documented vars() fallback."""
 
@@ -98,6 +100,7 @@ class PlainEvent:
         return isinstance(other, PlainEvent) and vars(self) == vars(other)
 
 
+@event
 class SlottedEvent:
     """Non-dataclass event with __slots__ (no __dict__)."""
 

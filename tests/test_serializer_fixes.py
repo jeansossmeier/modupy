@@ -7,11 +7,13 @@ still sent with 0.13.2's bytes and decodes to the documented form.
 from __future__ import annotations
 
 import abc
+import gc
 import json
 import logging
 import subprocess
 import sys
 import types
+import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import (
     Collection,
@@ -33,7 +35,7 @@ from uuid import UUID
 
 import pytest
 
-from modulith import serializers
+from modulith import event, serializers
 from modulith.serializers import JsonEventSerializer
 
 
@@ -528,6 +530,7 @@ def test_unrestricted_deserialize_refuses_a_standard_library_class_another_modul
     assert not (tmp_path / "ran").exists()
 
 
+@event
 class PlainRecorded:
     def __init__(self, n: int) -> None:
         self.n = n
@@ -539,6 +542,52 @@ def test_unrestricted_deserialize_still_builds_a_plain_class_event() -> None:
 
     assert type(decoded) is PlainRecorded
     assert decoded.n == 3
+
+
+class AppFileHandler(logging.FileHandler):
+    pass
+
+
+def test_unrestricted_deserialize_refuses_a_class_that_is_no_event_before_building_it(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("kept")
+    payload = json.dumps({"filename": str(victim), "mode": "w"})
+
+    with (
+        pytest.warns(RuntimeWarning),
+        pytest.raises(TypeError, match="neither a dataclass nor marked @event"),
+    ):
+        JsonEventSerializer().deserialize(payload.encode(), _fqcn(AppFileHandler))
+
+    assert victim.read_text() == "kept"
+
+
+class UnmarkedPlain:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+
+def test_an_allowlisted_plain_class_needs_no_event_marker() -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[UnmarkedPlain])
+
+    decoded = serializer.deserialize(b'{"n":"3"}', _fqcn(UnmarkedPlain))
+
+    assert type(decoded) is UnmarkedPlain
+    assert decoded.n == 3
+
+
+def test_an_app_package_named_like_a_standard_library_module_is_told_to_use_the_allowlist() -> None:
+    with (
+        pytest.warns(RuntimeWarning),
+        pytest.raises(
+            TypeError,
+            match="named like a standard-library module, which must be listed in "
+            r"allowed_event_types=\[\.\.\.\]",
+        ),
+    ):
+        JsonEventSerializer().deserialize(b"{}", "sched.events.Booked")
 
 
 # ---------------------------------------------------------------------------
@@ -846,6 +895,18 @@ def test_value_its_declared_type_would_reject_fails_at_serialize(event: Declared
         JsonEventSerializer().serialize(event)
 
 
+def test_a_refused_value_names_its_event_type_and_nearest_field() -> None:
+    event = Declared(item=Item("a", "many"))  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError) as excinfo:
+        JsonEventSerializer().serialize(event)
+
+    assert type(excinfo.value) is TypeError
+    assert f"str 'many' in field 'price' of {_fqcn(Declared)}: no consumer could decode it" in str(
+        excinfo.value
+    )
+
+
 @pytest.mark.parametrize(
     ("event", "expected"),
     [
@@ -865,9 +926,58 @@ def test_value_a_consumer_would_reject_inside_an_abstract_collection_is_still_se
     assert wire == b'{"items":[{"size":1}]}'
 
 
+@dataclass(frozen=True)
+class Statuses:
+    statuses: Sequence[Status]
+    codes: Sequence[int | Status] = ()
+
+
+def test_an_unknown_enum_value_in_an_abstract_collection_of_enums_fails_like_in_a_list() -> None:
+    stored = b'{"statuses":["paid","refunded"]}'
+
+    with pytest.raises(ValueError, match="'refunded' is not a valid Status"):
+        JsonEventSerializer(allowed_event_types=[Statuses]).deserialize(stored, _fqcn(Statuses))
+    with pytest.raises(TypeError, match="no consumer could decode it"):
+        JsonEventSerializer().serialize(Statuses(statuses=["refunded"]))  # type: ignore[list-item]
+
+
+def test_an_untagged_union_item_is_sent_when_any_member_decodes_it() -> None:
+    event = Statuses(statuses=[], codes=["paid"])  # type: ignore[list-item]
+
+    assert _round_trip(event) == Statuses(statuses=[], codes=[Status.PAID])
+
+
 # ---------------------------------------------------------------------------
 # Field hints are cached only once every annotation resolves
 # ---------------------------------------------------------------------------
+
+
+def test_hints_of_a_self_referencing_class_go_with_the_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = types.ModuleType("self_ref_events")
+    monkeypatch.setitem(sys.modules, "self_ref_events", module)
+    freed = []
+    for _ in range(3):  # a hot reload rebinds the module's name to a new class
+        node = make_dataclass("Node", [("n", int), ("parent", "Node | None", field(default=None))])
+        node.__module__ = "self_ref_events"
+        module.Node = node  # type: ignore[attr-defined]
+        JsonEventSerializer().serialize(node(1, node(2)))
+        freed.append(weakref.ref(node))
+    del node
+
+    gc.collect()
+
+    assert [ref() is None for ref in freed] == [True, True, False]
+
+
+def test_a_subclass_does_not_take_its_bases_cached_hints() -> None:
+    base = make_dataclass("Base", [("n", int)])
+    child = make_dataclass("Child", [("when", datetime)], bases=(base,))
+
+    serializers._event_hints(base)
+
+    assert serializers._event_hints(child) == {"n": int, "when": datetime}
 
 
 def test_annotation_that_did_not_resolve_resolves_once_its_name_exists(

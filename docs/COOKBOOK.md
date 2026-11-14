@@ -936,7 +936,8 @@ so before starting the workers `modulith run` works out which event types a
 module in another process listens to, and the shared worker sends those to the
 broker as well, whether or not one of its own modules listens: a module in
 another process receives them without `@externalized` (one that cannot be
-JSON-serialized stays with the shared worker's listeners, with a WARNING), and
+JSON-serialized fails its publish with a `TypeError` naming the event type and
+field, rather than missing that module), and
 the shared worker's consumers skip the copy, because its `publisher_module`
 header names every module the worker hosts. An event only its own modules
 listen to stays in memory, as in a single process, so a broker that is down,
@@ -947,7 +948,8 @@ module out of the header, so that module's consumer retries the listener from
 it, as it would in a worker of its own; a transactional publish needs no such
 retry, since the outbox retries each listener's own row. A shared worker you
 start yourself, without `modulith run`, sends every event it publishes to the
-broker, since it cannot know that no module elsewhere listens. The shared
+broker, since it cannot know that no module elsewhere listens; one that cannot
+be JSON-serialized then stays with its own listeners, with a WARNING. The shared
 worker serves one OpenAPI schema for all its modules, under the first module's
 prefix (`/billing/docs` for `billing` and `orders`). It runs as many replicas as
 the largest `[tool.modulith.workers]` count among its modules.
