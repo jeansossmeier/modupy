@@ -25,7 +25,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from modulith import ModuleInfo, hookimpl
-from modulith.audit import _iter_py_files
+from modulith.audit import _TEST_DIRS, _iter_py_files
 from modulith.builtin.verifier import (
     _collect_imports,
     _configured_contracts_module,
@@ -450,6 +450,10 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
 def _parsed_sources(root: Path) -> Iterator[ast.Module]:
     """The parsed ``.py`` files under *root*, test and build directories skipped."""
     for path in _iter_py_files(root):
+        # The audit keeps a tests *package* as a module of the application;
+        # a module's own tests publish only to drive other modules' listeners.
+        if path.relative_to(root).parts[0] in _TEST_DIRS:
+            continue
         try:
             yield _parse_source(path)
         except (OSError, SyntaxError) as exc:
