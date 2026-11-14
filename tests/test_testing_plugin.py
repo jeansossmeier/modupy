@@ -477,6 +477,72 @@ def test_isolated_test_reports_the_childs_skip_and_xfail_outcomes(pytester) -> N
     )
 
 
+_CHILD_OUTCOMES_IN_THE_REPORT = {
+    "test_passes": ("passed", None),
+    "test_marked_skip": ("skipped", None),
+    "test_skipif": ("skipped", None),
+    "test_imperative_skip": ("skipped", None),
+    "test_xfail": ("skipped", "known bug"),
+    "test_xpass": ("passed", "fixed upstream"),
+    "test_strict_xpass": ("failed", None),
+}
+
+
+def test_makereport_wrappers_see_the_childs_outcome(pytester) -> None:
+    """A plugin that reads the call report in its makereport wrapper, as
+    allure-pytest does, gets the child's skip, xfail or xpass, not the
+    parent's pass."""
+    import json
+
+    pytester.makeconftest(
+        """
+        import json
+
+        import pytest
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_makereport(item, call):
+            report = yield
+            if report.when == "call":
+                with open("seen.jsonl", "a") as fh:
+                    seen = [item.name, report.outcome, getattr(report, "wasxfail", None)]
+                    fh.write(json.dumps(seen) + "\\n")
+            return report
+        """
+    )
+    pytester.makepyfile(test_outcomes=_ISOLATED_OUTCOMES)
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(passed=1, skipped=3, xfailed=1, xpassed=1, failed=1)
+    lines = (pytester.path / "seen.jsonl").read_text().splitlines()
+    seen = {name: (outcome, wasxfail) for name, outcome, wasxfail in map(json.loads, lines)}
+    assert seen == _CHILD_OUTCOMES_IN_THE_REPORT
+
+
+def test_allure_records_the_childs_outcome(pytester) -> None:
+    """allure-pytest takes a test's status from the report its makereport
+    wrapper gets, so an isolated skip was recorded as passed."""
+    import json
+
+    pytest.importorskip("allure_pytest")
+    pytester.makepyfile(test_outcomes=_ISOLATED_OUTCOMES)
+
+    result = pytester.runpytest("--alluredir=allure")
+
+    result.assert_outcomes(passed=1, skipped=3, xfailed=1, xpassed=1, failed=1)
+    results = [json.loads(p.read_text()) for p in (pytester.path / "allure").glob("*-result.json")]
+    assert {r["name"]: r["status"] for r in results} == {
+        "test_passes": "passed",
+        "test_marked_skip": "skipped",
+        "test_skipif": "skipped",
+        "test_imperative_skip": "skipped",
+        "test_xfail": "skipped",
+        "test_xpass": "passed",
+        "test_strict_xpass": "failed",
+    }
+
+
 def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_parent(
     pytester,
 ) -> None:

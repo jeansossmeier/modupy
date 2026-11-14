@@ -560,6 +560,9 @@ _RESULT_FILE_ENV = "MODULITH_ISOLATED_RESULT_FILE"
 _open = open
 # Must match the ``pytest11`` entry-point name in pyproject.toml.
 _ENTRY_POINT_NAME = "modulith"
+# The skip, xfail or xpass record of the isolated child whose call report the
+# parent is making; see pytest_runtest_makereport.
+_CHILD_RECORD: pytest.StashKey[dict[str, Any] | None] = pytest.StashKey()
 
 
 def _child_plugin_args(config: pytest.Config) -> list[str]:
@@ -588,6 +591,29 @@ def _child_plugin_args(config: pytest.Config) -> list[str]:
     if xdist_name:
         args.append("--numprocesses=0")
     return args
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[Any]
+) -> pytest.TestReport | None:
+    """The call report of an isolated test, with the outcome its child recorded.
+
+    Skip and xfail marks are evaluated in the child only, so the parent's own
+    report would read every such test as passed. Made here, ahead of pytest's
+    runner, so the makereport wrappers of other plugins (allure-pytest) read
+    the child's outcome too.
+    """
+    child = item.stash.get(_CHILD_RECORD, None) if call.when == "call" else None
+    if child is None:
+        return None
+    report = pytest.TestReport.from_item_and_call(item, call)
+    report.outcome = child["outcome"]
+    longrepr = child["longrepr"]
+    report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
+    if child["wasxfail"] is not None:
+        report.wasxfail = child["wasxfail"]
+    return report
 
 
 def _phase_hook(item: pytest.Item, name: str) -> Any:
@@ -933,16 +959,9 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # report, pytest-json-report reads in makereport what its phase hook made).
     if _report_phase("setup", lambda: _phase_hook(item, "pytest_runtest_setup")(item=item)).passed:
         call = CallInfo.from_call(_outcome, when="call", reraise=reraise)
+        item.stash[_CHILD_RECORD] = call.result if call.excinfo is None else None
         report = ihook.pytest_runtest_makereport(item=item, call=call)
-        # skip/xfail marks are evaluated in the child only, so its record decides
-        # the outcome; the parent-side report alone would read every one as passed.
-        child = call.result if call.excinfo is None else None
-        if child is not None:
-            report.outcome = child["outcome"]
-            longrepr = child["longrepr"]
-            report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
-            if child["wasxfail"] is not None:
-                report.wasxfail = child["wasxfail"]
+        del item.stash[_CHILD_RECORD]
         ihook.pytest_runtest_logreport(report=report)
     # The whole teardown hook, pytest's runner included: its teardown_exact
     # reconciles the fixture stack to nextitem (or the next item's setup trips
