@@ -736,6 +736,31 @@ def test_annotated_metadata_is_a_runtime_use(make_fake_app) -> None:
     assert "imports type(s) Stock from inventory" in violations[0].message
 
 
+def test_fastapi_class_shortcut_is_a_runtime_use(make_fake_app) -> None:
+    """With no dependency, ``Depends()`` makes FastAPI call the annotated class,
+    as ``Depends(Item)`` does, but only the explicit form was exempt."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+        from fakeapp.inventory.models import Gadget, Item, Note, Stock
+
+        def Depends(dependency=None, *, use_cache=True): ...
+
+        def annotated(item: Annotated[Item, Depends()]) -> None: ...
+
+        def default(stock: Stock = Depends(), *, gadget: Gadget = Depends(use_cache=False)): ...
+
+        def other(note: Annotated[Note, Depends(lambda: None)]) -> None: ...
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("use-contracts", "fakeapp/orders/__init__.py:3")
+    ]
+    assert "imports type(s) Note from inventory" in violations[0].message
+
+
 # ---------------------------------------------------------------------------
 # Submodule names match case exactly, as the import system does
 # ---------------------------------------------------------------------------

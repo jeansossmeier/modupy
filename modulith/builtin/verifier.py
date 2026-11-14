@@ -1107,17 +1107,27 @@ class _NameUsageCollector(ast.NodeVisitor):
             return
         self.generic_visit(node)
 
-    def _visit_annotation(self, annotation: ast.expr | None) -> None:
+    def _visit_annotation(
+        self, annotation: ast.expr | None, default: ast.expr | None = None
+    ) -> None:
         # The metadata of ``Annotated[T, *metadata]`` runs (FastAPI calls
         # ``Depends(Cls)``), so it is a runtime use; the rest is a type position.
+        # FastAPI's class shortcut, a bare ``Depends()`` in the metadata or as
+        # the parameter's default, calls the annotated type itself.
+        if annotation is not None and _is_class_shortcut(default):
+            self.visit(annotation)
+            return
         for node in ast.walk(annotation) if annotation is not None else ():
             if (
                 isinstance(node, ast.Subscript)
                 and isinstance(node.slice, ast.Tuple)
                 and (_dotted_ast_name(node.value) or [""])[-1] == "Annotated"
             ):
-                for metadata in node.slice.elts[1:]:
-                    self.visit(metadata)
+                annotated, *metadata = node.slice.elts
+                for item in metadata:
+                    self.visit(item)
+                if any(_is_class_shortcut(item) for item in metadata):
+                    self.visit(annotated)
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # Argument/return annotations are NOT runtime uses — skip them so an
@@ -1128,9 +1138,14 @@ class _NameUsageCollector(ast.NodeVisitor):
         for default in (*args.defaults, *args.kw_defaults):
             if default is not None:
                 self.visit(default)
-        for arg in (*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg):
+        positional = [*args.posonlyargs, *args.args]
+        defaults: dict[ast.arg, ast.expr | None] = dict(
+            zip(positional[len(positional) - len(args.defaults) :], args.defaults, strict=True)
+        )
+        defaults.update(zip(args.kwonlyargs, args.kw_defaults, strict=True))
+        for arg in (*positional, args.vararg, *args.kwonlyargs, args.kwarg):
             if arg is not None:
-                self._visit_annotation(arg.annotation)
+                self._visit_annotation(arg.annotation, defaults.get(arg))
         self._visit_annotation(node.returns)
         for stmt in node.body:
             self.visit(stmt)
@@ -1376,6 +1391,17 @@ def _chain_parts(node: ast.expr) -> list[str] | None:
         prefix = _chain_parts(node.args[0])
         return [*prefix, name.value] if prefix is not None else None
     return _dotted_ast_name(node)
+
+
+def _is_class_shortcut(node: ast.expr | None) -> bool:
+    """FastAPI's ``Depends()`` or ``Security()`` without a dependency, which
+    makes FastAPI call the parameter's annotated class."""
+    return (
+        isinstance(node, ast.Call)
+        and (_dotted_ast_name(node.func) or [""])[-1] in ("Depends", "Security")
+        and not node.args
+        and all(keyword.arg != "dependency" for keyword in node.keywords)
+    )
 
 
 def _forward_references(annotation: ast.expr) -> list[tuple[str, int]]:
