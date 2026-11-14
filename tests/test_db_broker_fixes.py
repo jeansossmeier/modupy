@@ -185,7 +185,7 @@ async def test_a_write_that_never_gets_the_lock_says_which_budget_ran_out(
     [
         "postgres://app:s3cret@db/app",
         "postgresql+nosuchdriver://app:s3cret@db/app",
-        "postgresql://app:s3cret@db/app",
+        "postgresql+psycopg2://app:s3cret@db/app",
         "not a url app:s3cret",
     ],
     ids=["unknown-dialect", "unknown-driver", "sync-or-missing-driver", "unparsable"],
