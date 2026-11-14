@@ -2087,6 +2087,27 @@ async def test_concurrent_archives_of_one_row_both_complete_on_sqlite(engine: An
     await _assert_concurrent_archives_of_one_row_both_complete(engine)
 
 
+async def test_an_archive_that_lost_the_race_moves_nothing(engine: Any) -> None:
+    """The archiver that read the row before a peer moved it finds nothing to
+    delete: it copies nothing, and neither fails nor warns, whatever the
+    timing."""
+    store = PostgresPublicationStore(engine=engine)
+    pub = _pub(1)
+    await store.save(pub)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        async with async_sessionmaker(engine)() as s:
+            row = await s.get(EventPublicationRow, pub.id)
+            assert row is not None
+            await store.archive(pub.id)
+            await postgres_outbox._move_to_archive(s, row)
+            await s.commit()
+            live = await s.scalar(select(func.count()).select_from(EventPublicationRow))
+            archived = await s.scalar(select(func.count()).select_from(EventPublicationArchiveRow))
+    assert [w.message for w in caught if issubclass(w.category, SAWarning)] == []
+    assert (live, archived) == (0, 1)
+
+
 @pytest.mark.integration
 async def test_concurrent_archives_of_one_row_both_complete_on_postgres(pg_engine: Any) -> None:
     await _assert_concurrent_archives_of_one_row_both_complete(pg_engine)
