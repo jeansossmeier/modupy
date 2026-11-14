@@ -59,6 +59,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from ._errors import exception_text
 from ._health_failures import HealthFailures
 from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
 from .adapters._consumer_protocol import log_dead_letter
@@ -291,7 +292,9 @@ class BrokerConsumer:
             self._task.add_done_callback(self._on_task_done)
         except Exception as exc:
             if not stopped_since():
-                self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
+                self._health = ConsumerHealth(
+                    ready=False, status="failed", detail=exception_text(exc)
+                )
             raise
         if self._health.status == "starting":
             self._health = ConsumerHealth(ready=True, status="ready")
@@ -352,7 +355,7 @@ class BrokerConsumer:
                             self._consumer_name,
                             self._group,
                             target,
-                            exc,
+                            exception_text(exc),
                         )
         except TimeoutError:
             logger.warning(
@@ -392,7 +395,7 @@ class BrokerConsumer:
         if self._stopping or task.cancelled():
             return
         error = task.exception()
-        detail = str(error) if error is not None else "poll loop exited unexpectedly"
+        detail = exception_text(error) if error is not None else "poll loop exited unexpectedly"
         self._health = ConsumerHealth(ready=False, status="failed", detail=detail)
         if error is None:
             logger.error("consumer %r task exited unexpectedly", self._consumer_name)
