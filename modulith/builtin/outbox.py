@@ -1233,8 +1233,12 @@ def next_retry_at(publication: EventPublication) -> datetime | None:
     return anchor + timedelta(seconds=backoff)
 
 
-async def _sweep(older_than: timedelta) -> None:
-    """One pass: dispatch every eligible incomplete publication.
+async def _sweep(older_than: timedelta) -> bool:
+    """One pass: dispatch every eligible incomplete publication. True when
+    the pass took a full batch and completed a delivery from it, so more
+    deliverable rows may be waiting: the retry loop then sweeps again at once
+    instead of sleeping. Failed, held-back or skipped rows never count, so a
+    page of rows that cannot go out yet waits for the interval.
 
     Pre-dispatch guard: when the runtime isn't bootstrapped (startup
     ordering, or a bootstrap that is currently failing), dispatch cannot
@@ -1256,15 +1260,13 @@ async def _sweep(older_than: timedelta) -> None:
     assert _store is not None
 
     if _claim_strategy == "lease" and hasattr(_store, "claim_batch"):
-        await _sweep_lease(older_than, runtime_ready=_rt._runtime.event_bus is not None)
-        return
+        return await _sweep_lease(older_than, runtime_ready=_rt._runtime.event_bus is not None)
     if _claim_strategy == "advisory_lock" and hasattr(_store, "try_lock_publication"):
-        await _sweep_advisory(older_than, runtime_ready=_rt._runtime.event_bus is not None)
-        return
-    await _sweep_unclaimed(older_than, runtime_ready=_rt._runtime.event_bus is not None)
+        return await _sweep_advisory(older_than, runtime_ready=_rt._runtime.event_bus is not None)
+    return await _sweep_unclaimed(older_than, runtime_ready=_rt._runtime.event_bus is not None)
 
 
-async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> None:
+async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> bool:
     """Unclaimed find_incomplete path (claim_strategy=none or no capability)."""
     assert _store is not None
     pending = await _find_pending(older_than, runtime_ready=runtime_ready)
@@ -1274,16 +1276,22 @@ async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> Non
             "publication(s) this cycle without burning retry attempts",
             len(pending),
         )
-        return
+        return False
     for pub in pending:
         if _stop_requested.is_set():
-            return
+            return False
         if pub.attempt_count >= _dead_letter_after_attempts:
             await _dead_letter_swept(pub)
             continue
         if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub):
             continue
         await _dispatch_publication(pub)
+    return _completed_a_full_batch(pending)
+
+
+def _completed_a_full_batch(batch: list[EventPublication]) -> bool:
+    """A sweep's verdict on sweeping again at once (see ``_sweep``)."""
+    return len(batch) >= _claim_batch_size and any(p.completed_at for p in batch)
 
 
 async def _renew_swept_claim(publication: EventPublication, lease_seconds: float) -> bool:
@@ -1343,7 +1351,8 @@ async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[E
     Like the lease sweep's claim, a process-per-module worker asks only for
     the rows its listeners deliver when the store takes ``listeners``: the
     store returns a capped window, which a sibling worker's backlog would
-    otherwise fill, hiding this worker's own rows from every sweep.
+    otherwise fill, hiding this worker's own rows from every sweep. A store
+    that takes ``limit`` caps that window at ``claim_batch_size``.
     """
     from .. import runtime as _rt
 
@@ -1352,12 +1361,14 @@ async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[E
     return await _store.find_incomplete(
         older_than,
         **_optional_kwargs(
-            _store.find_incomplete, listeners=_local_listener_ids() if hosted else None
+            _store.find_incomplete,
+            listeners=_local_listener_ids() if hosted else None,
+            limit=_claim_batch_size,
         ),
     )
 
 
-async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> None:
+async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
     """Lease mode: claim a batch, re-arm each row's lease before its turn,
     renew during dispatch, fence complete/fail. A stop request releases the
     rows not yet dispatched."""
@@ -1388,14 +1399,14 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> None:
         )
         # Release immediately so another process can reclaim once ready.
         await _release_claims(claimed)
-        return
+        return False
     for index, pub in enumerate(claimed):
         if _stop_requested.is_set():
             # Rows another task here is delivering keep their claim, as below.
             with _inflight_lock:
                 undelivered = [p for p in claimed[index:] if p.id not in _inflight_ids]
             await _release_claims(undelivered)
-            return
+            return False
         if pub.attempt_count >= _dead_letter_after_attempts:
             await _dead_letter_swept(pub)
             continue
@@ -1426,12 +1437,13 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> None:
         # dead lease.
         if not pub.claim_token or await _renew_swept_claim(pub, _claim_lease_seconds):
             await _dispatch_with_lease_renewal(pub)
+    return _completed_a_full_batch(claimed)
 
 
 _LockConnectionTimeout = LockConnectionTimeout  # keeps the name importable from this module
 
 
-async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> None:
+async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> bool:
     """Advisory-lock mode: hold a PG advisory lock through each dispatch.
 
     When the lock pool has no free connection within its timeout, the
@@ -1450,10 +1462,12 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> None
             "publication(s) this cycle without burning retry attempts",
             len(pending),
         )
-        return
+        return False
     skipped = 0
+    finished = True
     for pub in pending:
         if _stop_requested.is_set():
+            finished = False
             break
         if pub.attempt_count >= _dead_letter_after_attempts:
             await _dead_letter_swept(pub)
@@ -1470,9 +1484,11 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> None
                 "to the next sweep",
                 pub.id,
             )
+            finished = False
             break
     if skipped:
         logger.info("outbox sweep: skipped %d row(s) locked by another dispatcher", skipped)
+    return finished and _completed_a_full_batch(pending)
 
 
 async def _dispatch_under_advisory_lock(
@@ -1515,6 +1531,7 @@ async def _dispatch_under_advisory_lock(
         ):
             await _dispatch_publication(current)
             delivered = current.completed_at is not None
+            publication.completed_at = current.completed_at  # read by the sweep
     finally:
         try:
             await store_any.unlock_publication(handle, publication.id)
@@ -1654,8 +1671,9 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
                 raise
 
 
-async def _guarded_sweep(older_than: timedelta) -> None:
+async def _guarded_sweep(older_than: timedelta) -> bool:
     """Run one sweep, containing failures so the retry loop survives them.
+    Returns ``_sweep``'s verdict on sweeping again at once; False on a failure.
 
     A transient store error (connection blip, failover) must only cost the
     one sweep it hit — without this containment it would kill the retry-loop
@@ -1666,12 +1684,13 @@ async def _guarded_sweep(older_than: timedelta) -> None:
     a future cancelled elsewhere) is contained like any other sweep error.
     """
     try:
-        await _sweep(older_than)
+        return await _sweep(older_than)
     except (Exception, asyncio.CancelledError) as exc:
         current = asyncio.current_task()
         if isinstance(exc, asyncio.CancelledError) and current and current.cancelling():
             raise
         logger.exception("outbox sweep failed — retrying on the next interval")
+        return False
 
 
 async def _retry_loop() -> None:
@@ -1683,9 +1702,11 @@ async def _retry_loop() -> None:
     the first sweep that runs after the lease expires or the lock's session
     ends retries it. Then polls on the configured
     interval with a staleness threshold so freshly-published-but-not-yet-
-    committed-dispatched events aren't thrashed. Returns after the sweep in
-    progress once ``shutdown()`` requests a stop; ``shutdown()`` cancels it
-    while it sleeps between sweeps.
+    committed-dispatched events aren't thrashed. A sweep that took a full
+    batch and completed a delivery from it is followed at once by the next,
+    so a backlog drains without waiting an interval per batch. Returns after the
+    sweep in progress once ``shutdown()`` requests a stop; ``shutdown()``
+    cancels it while it sleeps between sweeps.
     """
     # ``_ensure_retry_loop`` starts this task in an empty context. A copy of
     # the creating call site's — a live request's bound session, its publish
@@ -1700,13 +1721,14 @@ async def _retry_loop() -> None:
         while True:
             _sweeping.add(task)
             try:
-                await _guarded_sweep(older_than)
+                more = await _guarded_sweep(older_than)
             finally:
                 _sweeping.discard(task)
             if _stop_requested.is_set():
                 return
             older_than = timedelta(seconds=_retry_stale_seconds)
-            await asyncio.sleep(_retry_interval_seconds)
+            if not more:
+                await asyncio.sleep(_retry_interval_seconds)
     except asyncio.CancelledError:
         logger.debug("outbox retry loop stopping")
         raise

@@ -565,3 +565,83 @@ async def test_a_listener_error_the_database_cannot_store_is_still_recorded(
     row = await store.find_by_id(bad.id)
     assert row is not None
     assert (row.attempt_count, row.last_error) == (1, r"no such file: report-\udcff.csv\x00")
+
+
+# ---------------------------------------------------------------------------
+# A backlog drains without waiting an interval per batch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("strategy", "backlog"), [("none", 105), ("lease", 25)])
+async def test_a_backlog_larger_than_a_batch_drains_without_waiting_an_interval_per_batch(
+    engine: Any, strategy: str, backlog: int
+) -> None:
+    """A sweep that took a full batch and delivered from it is followed at
+    once by the next, so a crashed process's backlog does not drain at one
+    batch per ``retry_interval_seconds`` (the none strategy's batch was a
+    fixed 100 rows, so its backlog here is larger than that)."""
+    store = PostgresPublicationStore(engine=engine)
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=5)
+    for value in range(backlog):
+        await store.save(_pub(value, published_at=old + timedelta(milliseconds=value)))
+
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        claim_strategy=strategy,
+        claim_batch_size=10,
+        retry_interval_seconds=3600,
+    )
+
+    async def drained() -> bool:
+        return len(received) == backlog
+
+    await _wait_for(drained, timeout=20.0)
+    assert sorted(received) == list(range(backlog))
+
+
+async def always_fails(event: FixEvent) -> None:
+    raise RuntimeError("downstream is down")
+
+
+@pytest.mark.parametrize("rows", ["in backoff", "failing"])
+@pytest.mark.parametrize("strategy", ["none", "lease"])
+async def test_a_full_batch_it_delivered_nothing_from_waits_for_the_interval(
+    engine: Any, strategy: str, rows: str
+) -> None:
+    """Only a sweep that delivered something asks for another at once: a full
+    batch of rows still inside their backoff, or of rows that all fail, must
+    not spin the loop or retry failures in a tight loop."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store, JsonEventSerializer(), claim_strategy=strategy, claim_batch_size=3, start_loop=False
+    )
+    _bootstrap_with_listener(always_fails)
+    for value in range(3):
+        if rows == "in backoff":
+            pub = _pub(value, always_fails, attempt_count=1, last_attempt_at=datetime.now(UTC))
+        else:
+            pub = _pub(value, always_fails)
+        await store.save(pub)
+
+    assert await outbox._sweep(timedelta(0)) is False
+
+
+@pytest.mark.parametrize("strategy", ["none", "lease"])
+async def test_only_a_full_batch_it_delivered_asks_for_another_sweep(
+    engine: Any, strategy: str
+) -> None:
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store, JsonEventSerializer(), claim_strategy=strategy, claim_batch_size=3, start_loop=False
+    )
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=5)
+    for value in range(4):
+        await store.save(_pub(value, published_at=old + timedelta(seconds=value)))
+
+    assert await outbox._sweep(timedelta(0)) is True
+    assert sorted(received) == [0, 1, 2]
+    assert await outbox._sweep(timedelta(0)) is False
+    assert sorted(received) == [0, 1, 2, 3]

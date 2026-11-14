@@ -758,10 +758,15 @@ class PostgresPublicationStore:
                 await s.commit()
 
     async def find_incomplete(
-        self, older_than: timedelta, *, listeners: Collection[str] | None = None
+        self,
+        older_than: timedelta,
+        *,
+        listeners: Collection[str] | None = None,
+        limit: int = 100,
     ) -> list[EventPublication]:
-        """Return up to 100 *retryable* incomplete publications, least-recently-
-        attempted first (never-attempted rows sort by ``published_at``).
+        """Return up to ``limit`` (100) *retryable* incomplete publications,
+        least-recently-attempted first (never-attempted rows sort by
+        ``published_at``). The outbox passes its ``claim_batch_size``.
 
         ``listeners`` narrows the rows as ``claim_batch``'s does: a
         process-per-module worker passes the listener ids it hosts, so a
@@ -810,7 +815,7 @@ class PostgresPublicationStore:
                         EventPublicationRow.published_at,
                     )
                 )
-                .limit(100)
+                .limit(limit)
             )
             if listeners is not None:
                 stmt = stmt.where(_hosted_rows(listeners))

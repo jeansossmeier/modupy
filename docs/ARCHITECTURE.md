@@ -481,7 +481,11 @@ A background retry loop drives redelivery:
   (recover everything a crash left behind); steady-state it runs every
   `retry_interval_seconds` (30) and takes only rows at least
   `retry_stale_seconds` (30) old, so it doesn't thrash on freshly-published
-  events.
+  events. Each sweep takes up to `claim_batch_size` rows, and one that took a
+  full batch and delivered at least one of its rows is followed at once by the
+  next, so a backlog drains without waiting an interval per batch. A batch
+  whose rows all failed, or still wait on their backoff or a full broker store,
+  waits for the interval, so failing rows are not retried in a tight loop.
 - Start-up recovery is immediate: no grace period holds fresh rows back, so a
   new publication can wait behind a crashed process's backlog. Under the
   default `"lease"` strategy, `claim_batch` takes up to `claim_batch_size`
