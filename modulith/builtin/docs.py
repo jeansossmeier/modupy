@@ -413,9 +413,10 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
 
     The documented introspection fallback: a module's ``@event``-decorated
     classes, and each event class of the module or of the contracts module (a
-    package or a single file) that it constructs in the first argument of a
+    package or a single file) that it constructs in the event argument of a
     bare ``publish(...)``/``publish_sync(...)`` call (``publish(OrderCreated(...))``,
-    ``publish(OrderCreated.from_order(order))``), are what it publishes (the
+    ``publish(event=OrderCreated.from_order(order))``, also under a name it
+    imported the class ``as``), are what it publishes (the
     canvas lists them as defined instead for the contracts module, which holds
     event types and publishes none); the event type annotated on the first
     parameter of each ``@listener`` handler is what it consumes. Test
@@ -429,9 +430,12 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     if root is None:
         return [], []
     defined: set[str] = set()
-    sent: list[ast.expr] = []
+    # Each event argument with its file's ``import ... as`` names, which the
+    # walk may reach after the call.
+    sent: list[tuple[ast.expr, dict[str, str]]] = []
     consumed: set[str] = set()
     for tree in _parsed_sources(root):
+        aliases: dict[str, str] = {}
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and _has_decorator(node, "event"):
                 defined.add(node.name)
@@ -441,18 +445,23 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
                 params = [*node.args.posonlyargs, *node.args.args]
                 if params and (evt := _annotation_name(params[0].annotation)):
                     consumed.add(evt)
+            elif isinstance(node, ast.ImportFrom):
+                aliases.update((a.asname, a.name) for a in node.names if a.asname)
             elif (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
                 and node.func.id in ("publish", "publish_sync")
-                and node.args
             ):
-                sent.append(node.args[0])
+                keyword = (k.value for k in node.keywords if k.arg == "event")
+                if (arg := node.args[0] if node.args else next(keyword, None)) is not None:
+                    sent.append((arg, aliases))
     events = defined | _event_classes(_contracts_sources(module.package))
     published = set(defined)
-    for arg in sent:
+    for arg, aliases in sent:
         for call in ast.walk(arg):
-            if isinstance(call, ast.Call) and (evt := _constructed_event(call.func, events)):
+            if isinstance(call, ast.Call) and (
+                evt := _constructed_event(call.func, events, aliases)
+            ):
                 published.add(evt)
     return sorted(published), sorted(consumed)
 
@@ -519,14 +528,22 @@ def _event_classes(trees: Iterable[ast.Module]) -> set[str]:
     }
 
 
-def _constructed_event(func: ast.expr, events: set[str]) -> str | None:
+def _constructed_event(func: ast.expr, events: set[str], aliases: dict[str, str]) -> str | None:
     """The event a call of *func* constructs: ``X(...)`` or a classmethod
-    constructor ``X.from_y(...)``, for X one of *events*."""
-    if (name := _annotation_name(func)) in events:
+    constructor ``X.from_y(...)``, for X one of *events*, also when imported
+    under another name (*aliases* maps each ``as`` name to the imported one)."""
+    if (name := _bound_name(func, aliases)) in events:
         return name
-    if isinstance(func, ast.Attribute) and (owner := _annotation_name(func.value)) in events:
+    if isinstance(func, ast.Attribute) and (owner := _bound_name(func.value, aliases)) in events:
         return owner
     return None
+
+
+def _bound_name(expr: ast.expr, aliases: dict[str, str]) -> str | None:
+    """The rightmost identifier of *expr*, a bare name read through *aliases*."""
+    if isinstance(expr, ast.Name):
+        return aliases.get(expr.id, expr.id)
+    return _annotation_name(expr)
 
 
 def _public_api(module: ModuleInfo) -> list[str]:

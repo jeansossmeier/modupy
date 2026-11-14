@@ -412,6 +412,47 @@ def test_event_flow_reads_the_events_of_a_single_file_contracts_module(make_fake
     assert "orders->>shipping: OrderCreated" in flow
 
 
+def test_introspection_reads_aliased_events_and_the_event_keyword(make_fake_app) -> None:
+    """An event class imported under another name is listed under its own name,
+    and ``publish(event=...)``/``publish_sync(event=...)`` count like the
+    positional form. An alias applies only in the file that imports it."""
+    make_fake_app(
+        {
+            "contracts": _defines_event("OrderPaid")
+            + _defines_event("OrderShipped")
+            + _defines_event("OrderClosed"),
+            "orders": """
+                from modulith import publish
+                from modulith.sync import publish_sync
+                from fakeapp.contracts import OrderPaid as OP, OrderShipped, OrderClosed
+
+                async def place(order_id):
+                    await publish(OP(order_id))
+                    await publish(event=OrderShipped(order_id))
+                    publish_sync(event=OP.from_id(order_id), timeout=1)
+
+                def close(order_id):
+                    publish_sync(timeout=1, event=OrderClosed(order_id))
+            """,
+        },
+        extra_files={
+            "orders/other.py": """
+                from modulith import publish
+
+                def OP(order_id):
+                    return order_id
+
+                async def nudge(order_id):
+                    await publish(OP(order_id))
+            """,
+        },
+    )
+
+    published, _ = docs._introspect_events(_module("orders"))
+
+    assert published == ["OrderClosed", "OrderPaid", "OrderShipped"]
+
+
 def test_render_parses_an_unparseable_contracts_file_once(
     make_fake_app, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
