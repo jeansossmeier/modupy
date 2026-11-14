@@ -446,6 +446,49 @@ counts a failed attempt until the row dead-letters (after 10 attempts by
 default). In a process-per-module worker the sweep skips the row as belonging
 to another worker, so it stays pending with no attempts and no error recorded.
 
+### Upgrading from 0.13.2: JSON event serializer
+
+Every event 0.13.2 delivered is still sent, and its bytes are unchanged
+wherever 0.13.2 decoded the value back equal. Upgrade consumers before
+producers: a few shapes that did not survive the round trip on 0.13.2 are
+now written so the new consumer rebuilds them, and a consumer still on 0.13.2
+reads them differently:
+
+- A dataclass subclass instance inside an abstract collection (a
+  `Sequence[Item]` holding a `SpecialItem`) or under a declared class that is
+  not a dataclass (an ABC) now carries the subclass tag that a nested
+  dataclass field already used,
+  `{"__modulith_union_type__": "<module>.<qualname>", "value": {...}}`. A
+  0.13.2 consumer hands its listener that tagged dict instead of the dict of
+  fields.
+- In a union of members of one class, such as `list[int] | list[str]`, the
+  tag names the member the items match, so `["1", "2"]` is tagged
+  `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of
+  `[1, 2]`, and `["a"]` instead of failing.
+- A non-dataclass event whose constructor does not accept its stored
+  attributes by name makes `serialize` raise `TypeError`, where 0.13.2 wrote
+  a row every consumer failed to decode.
+
+Rows already stored decode as before, except:
+
+- An abstract collection's elements decode by their annotation
+  (`Sequence[Item]` as `Item` instances, `Mapping[str, Decimal]` values as
+  `Decimal`, `Set[int]` as a `frozenset`), and a `TypedDict` field's values by
+  its annotations, where 0.13.2 delivered the parsed JSON. A stored value
+  whose elements do not decode that way, such as a subclass 0.13.2 wrote
+  untagged into a `Sequence[Base]`, is still delivered as parsed JSON, with
+  one WARNING per annotation.
+- A `date` field holding a `datetime`, and an Enum whose member values JSON
+  lacks, now decode where 0.13.2 raised.
+- An `int` field holding `1.5` decodes as `1.5`, where 0.13.2 truncated it to
+  `1`, and a fixed-length tuple keeps items past its declared length, where
+  0.13.2 dropped them.
+- An `Optional[X]` field decodes like an `X` field, so a value the consumer
+  cannot decode, such as an Enum value or a nested field it does not know
+  yet, fails to decode, so the consumer dead-letters it, instead of reaching
+  the listener as a `str` or `dict`. Deploy consumers that know a new
+  Enum member or field before producers that send it.
+
 ---
 
 ## Step 6 (optional) — Process-per-module (when one module needs more CPU)

@@ -1,11 +1,13 @@
 """Round-trip guarantees of the JSON event serializer for annotation shapes
-beyond the basic field types: every value either decodes back equal to what
-was published, or ``serialize`` raises ``TypeError`` at publish time.
+beyond the basic field types: a value decodes back equal to what was
+published, or, for a shape that did not round-trip on modulith 0.13.2, it is
+still sent with 0.13.2's bytes and decodes to the documented form.
 """
 
 from __future__ import annotations
 
 import abc
+import logging
 from collections.abc import Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -17,6 +19,7 @@ from uuid import UUID
 
 import pytest
 
+from modulith import serializers
 from modulith.serializers import JsonEventSerializer
 
 
@@ -97,6 +100,32 @@ def test_abstract_collection_wire_format_is_unchanged() -> None:
 
 
 @dataclass(frozen=True)
+class Basket:
+    items: Sequence[Item]
+
+
+def test_stored_row_with_an_untagged_subclass_in_an_abstract_collection_is_still_delivered(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    stored = b'{"items":[{"price":"1","sku":"a"},{"discount":"0.5","price":"2","sku":"b"}]}'
+    serializer = JsonEventSerializer(allowed_event_types=[Basket])
+
+    with caplog.at_level(logging.WARNING, logger="modulith.serializers"):
+        first = serializer.deserialize(stored, _fqcn(Basket))
+        second = serializer.deserialize(stored, _fqcn(Basket))
+
+    assert (
+        first
+        == second
+        == Basket(
+            items=[{"price": "1", "sku": "a"}, {"discount": "0.5", "price": "2", "sku": "b"}]  # type: ignore[list-item]
+        )
+    )
+    assert caplog.text.count("did not decode by its annotations") == 1
+
+
+@dataclass(frozen=True)
 class SequenceField:
     tags: Sequence[str]
 
@@ -112,17 +141,21 @@ class TupleField:
 
 
 @pytest.mark.parametrize(
-    "event",
+    ("event", "wire", "decoded"),
     [
-        SequenceField(tags=("a",)),
-        SequenceField(tags=()),
-        ListField(tags=("a",)),  # type: ignore[arg-type]
-        TupleField(tags=["a"]),  # type: ignore[arg-type]
+        (SequenceField(tags=("a",)), b'{"tags":["a"]}', ["a"]),
+        (SequenceField(tags=()), b'{"tags":[]}', []),
+        (ListField(tags=("a",)), b'{"tags":["a"]}', ["a"]),  # type: ignore[arg-type]
+        (TupleField(tags=["a"]), b'{"tags":["a"]}', ("a",)),  # type: ignore[arg-type]
     ],
 )
-def test_container_that_would_decode_as_another_type_fails_at_serialize(event: Any) -> None:
-    with pytest.raises(TypeError, match="would decode as a"):
-        JsonEventSerializer().serialize(event)
+def test_container_of_another_kind_publishes_as_before_and_decodes_as_the_annotation(
+    event: Any, wire: bytes, decoded: Any
+) -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[type(event)])
+
+    assert serializer.serialize(event) == wire
+    assert serializer.deserialize(wire, _fqcn(type(event))).tags == decoded
 
 
 @dataclass(frozen=True)
@@ -157,24 +190,38 @@ def test_untyped_positions_round_trip_json_values_with_unchanged_wire() -> None:
 
 
 @pytest.mark.parametrize(
-    "event",
+    ("event", "json_form"),
     [
-        Untyped(anything=datetime(2024, 1, 1, tzinfo=UTC)),
-        Untyped(obj=Decimal("1.5")),
-        Untyped(meta={"at": datetime(2024, 1, 1, tzinfo=UTC)}),
-        Untyped(meta={"item": Item("a", Decimal("1"))}),
-        Untyped(anything=(1, 2)),
-        Untyped(anything={1: "int key"}),
-        Untyped(bare_list=[UUID(int=1)]),
-        Untyped(bare_dict={"k": {1, 2}}),
-        Untyped(bare_tuple=((1, 2),)),
+        (
+            Untyped(anything=datetime(2024, 1, 1, tzinfo=UTC)),
+            Untyped(anything="2024-01-01T00:00:00+00:00"),
+        ),
+        (Untyped(obj=Decimal("1.5")), Untyped(obj="1.5")),
+        (
+            Untyped(meta={"at": datetime(2024, 1, 1, tzinfo=UTC)}),
+            Untyped(meta={"at": "2024-01-01T00:00:00+00:00"}),
+        ),
+        (
+            Untyped(meta={"item": Item("a", Decimal("1"))}),
+            Untyped(meta={"item": {"price": "1", "sku": "a"}}),
+        ),
+        (Untyped(anything=(1, 2)), Untyped(anything=[1, 2])),
+        (Untyped(anything={1: "int key"}), Untyped(anything={"1": "int key"})),
+        (
+            Untyped(bare_list=[UUID(int=1)]),
+            Untyped(bare_list=["00000000-0000-0000-0000-000000000001"]),
+        ),
+        (Untyped(bare_dict={"k": {1, 2}}), Untyped(bare_dict={"k": [1, 2]})),
+        (Untyped(bare_tuple=((1, 2),)), Untyped(bare_tuple=([1, 2],))),
     ],
 )
-def test_untyped_position_holding_a_value_json_cannot_rebuild_fails_at_serialize(
-    event: Untyped,
+def test_untyped_position_holding_a_rich_value_sends_and_decodes_its_json_form(
+    event: Untyped, json_form: Untyped
 ) -> None:
-    with pytest.raises(TypeError, match="gives the decoder no type"):
-        JsonEventSerializer().serialize(event)
+    serializer = JsonEventSerializer()
+
+    assert serializer.serialize(event) == serializer.serialize(json_form)
+    assert _round_trip(event) == json_form
 
 
 class Address(TypedDict):
@@ -257,12 +304,22 @@ class StrTyped:
     name: str
 
 
-@pytest.mark.parametrize("event", [ProtocolTyped(thing=Box(1)), StrTyped(name=Box(1))])  # type: ignore[arg-type]
-def test_dataclass_under_a_declared_type_it_does_not_inherit_fails_at_serialize(
-    event: Any,
+@pytest.mark.parametrize(
+    ("event", "wire"),
+    [
+        (ProtocolTyped(thing=Box(1)), b'{"thing":{"size":1}}'),  # type: ignore[arg-type]
+        (StrTyped(name=Box(1)), b'{"name":{"size":1}}'),  # type: ignore[arg-type]
+    ],
+)
+def test_dataclass_under_a_declared_type_it_does_not_inherit_reaches_the_listener_as_a_dict(
+    event: Any, wire: bytes
 ) -> None:
-    with pytest.raises(TypeError, match="Box"):
-        JsonEventSerializer().serialize(event)
+    serializer = JsonEventSerializer(allowed_event_types=[type(event)])
+
+    assert serializer.serialize(event) == wire
+    assert vars(serializer.deserialize(wire, _fqcn(type(event)))) == {
+        next(iter(vars(event))): {"size": 1}
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -470,9 +527,13 @@ def test_stored_row_tagged_with_the_wrong_same_class_member_decodes_unchanged() 
     assert restored.xs == ["1", "a"]
 
 
-def test_tuple_item_past_its_declared_arity_json_cannot_rebuild_fails_at_serialize() -> None:
-    with pytest.raises(TypeError, match="gives the decoder no type"):
-        JsonEventSerializer().serialize(Mismatched(pair=(1, 2, datetime(2024, 1, 1))))  # type: ignore[arg-type]
+def test_tuple_item_past_its_declared_arity_is_sent_and_kept_in_its_json_form() -> None:
+    serializer = JsonEventSerializer()
+
+    wire = serializer.serialize(Mismatched(pair=(1, 2, datetime(2024, 1, 1))))  # type: ignore[arg-type]
+
+    assert b'"pair":[1,2,"2024-01-01T00:00:00"]' in wire
+    assert serializer.deserialize(wire, _fqcn(Mismatched)).pair == (1, 2, "2024-01-01T00:00:00")
 
 
 @dataclass(frozen=True)

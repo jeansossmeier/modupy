@@ -1177,3 +1177,68 @@ def test_listener_in_package_without_file_keeps_its_owner(make_fake_app) -> None
 
     assert not hasattr(sys.modules["fakeapp.orders"], "__file__")
     assert list(_runtime._listener_owners.values()) == ["fakeapp.orders"]
+
+
+_TALLIED_ORDERS = """
+    from collections.abc import Sequence
+    from dataclasses import dataclass, field
+    from datetime import datetime, timezone
+    from typing import Any
+    from modulith import event, listener, publish
+
+    @event
+    @dataclass(frozen=True)
+    class Tallied:
+        tags: Sequence[str] = ()
+        sizes: Sequence[int | str] = ()
+        meta: dict[str, Any] = field(default_factory=dict)
+
+    seen = []
+
+    @listener
+    async def on_tallied(evt: Tallied) -> None:
+        seen.append(evt)
+
+    async def tally() -> None:
+        at = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        await publish(Tallied(tags=("a",), sizes=[1, "x"], meta={"at": at}))
+"""
+
+_TALLIED_BILLING = """
+    from modulith import listener
+    from fakeapp.orders import Tallied
+
+    @listener
+    async def on_tallied(evt: Tallied) -> None:
+        pass
+"""
+
+
+async def test_cohosted_worker_still_sends_an_event_modulith_0_13_2_sent(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A worker hosting several modules keeps an event with no JSON form in
+    process; one modulith 0.13.2 sent (a tuple under a Sequence, a union inside
+    a Sequence, a datetime under Any) must still reach the broker, with 0.13.2's
+    bytes, so a serializer change never drops another process's delivery."""
+    from tests.test_cross_process import _register_fake_broker
+
+    make_fake_app({"orders": _TALLIED_ORDERS, "billing": _TALLIED_BILLING})
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("fakeapp.orders", "fakeapp.billing")
+    fake = _register_fake_broker("testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        await orders.tally()
+
+    assert len(orders.seen) == 1
+    assert [(target, payload) for target, payload, _ in fake.published] == [
+        (
+            "fakeapp.orders.Tallied",
+            b'{"meta":{"at":"2024-01-01T00:00:00+00:00"},"sizes":[1,"x"],"tags":["a"]}',
+        )
+    ]
+    assert "cannot be sent" not in caplog.text
