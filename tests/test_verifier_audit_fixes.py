@@ -891,8 +891,7 @@ def test_fastapi_class_shortcut_is_a_runtime_use(make_fake_app) -> None:
         """
         from typing import Annotated
         from fakeapp.inventory.models import Gadget, Item, Note, Stock
-
-        def Depends(dependency=None, *, use_cache=True): ...
+        from fastapi import Depends
 
         def annotated(item: Annotated[Item, Depends()]) -> None: ...
 
@@ -906,6 +905,63 @@ def test_fastapi_class_shortcut_is_a_runtime_use(make_fake_app) -> None:
         ("use-contracts", "fakeapp/orders/__init__.py:3")
     ]
     assert "imports type(s) Note from inventory" in violations[0].message
+
+
+def test_only_fastapi_depends_is_the_class_shortcut(make_fake_app) -> None:
+    """Any function named ``Depends`` or ``Security`` exempted the annotated
+    type, so an annotation-only import passed when ``Depends`` was the
+    file's own function. FastAPI's, under any import spelling, still does."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        import fastapi as fa
+        from fastapi import Security as Guard
+        from fakeapp.inventory.models import Gadget, Item, Stock
+
+        def Depends(): ...
+
+        def local(item: Item = Depends()) -> None: ...
+
+        def module_attribute(stock: Annotated[Stock, fa.Depends()]) -> None: ...
+
+        def aliased(gadget: Gadget = Guard()) -> None: ...
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("use-contracts", "fakeapp/orders/__init__.py:6")
+    ]
+    assert "imports type(s) Item from inventory" in violations[0].message
+
+
+def test_a_local_getattr_is_not_the_builtin(make_fake_app) -> None:
+    """``getattr(fakeapp, "inventory")`` was read as ``fakeapp.inventory`` even
+    where the file defines its own ``getattr``, a false private reach. The
+    object passed to it is still a use."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+
+        def getattr(obj, name):
+            return {}
+
+        def lookup():
+            return getattr(fakeapp, "inventory")._cache
+
+        def passes_the_module():
+            return getattr(fakeapp.inventory, "name")._cache
+
+        def through_an_alias():
+            stock = getattr(fakeapp, "inventory")
+            return stock._cache
+        """,
+        deny_all=True,
+    )
+
+    assert found == [("undeclared-dependency", "11")]
 
 
 # ---------------------------------------------------------------------------

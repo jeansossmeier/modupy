@@ -459,8 +459,9 @@ class _Scope:
     is_comprehension: bool = False
     # name -> (the module an import binds it to, bound only by type-only imports)
     modules: dict[str, tuple[str, bool]] = field(default_factory=dict)
-    # name -> (the dotted chain ``name = <chain>`` assigns, assigned in type-only code)
-    aliases: dict[str, tuple[list[str], bool]] = field(default_factory=dict)
+    # name -> (the dotted chain ``name = <chain>`` assigns, assigned in type-only code,
+    # read through ``getattr``)
+    aliases: dict[str, tuple[list[str], bool, bool]] = field(default_factory=dict)
     others: set[str] = field(default_factory=set)  # bound to anything else
     # ``global`` (True) and ``nonlocal`` (False) names
     declared: dict[str, bool] = field(default_factory=dict)
@@ -543,7 +544,7 @@ class _ImportCollector(ast.NodeVisitor):
         # (scope, name) of each target whose block is being visited (see ``_visit_block``)
         self._shadowed: frozenset[tuple[_Scope, str]] = frozenset()
         self._attribute_chains: list[
-            tuple[int, list[str], bool, _Scope, frozenset[tuple[_Scope, str]]]
+            tuple[int, list[str], bool, _Scope, frozenset[tuple[_Scope, str]], int | None]
         ] = []
         self._submodules: dict[tuple[str, str], bool] = {}
 
@@ -576,7 +577,10 @@ class _ImportCollector(ast.NodeVisitor):
         named = {(r.target_module, name) for r in self.records for name in r.imported_names}
         # Repeated uses merge into the first: a runtime use makes it runtime.
         uses: dict[tuple[str, ...], ImportRecord] = {}
-        for line, parts, type_only, scope, shadowed in self._attribute_chains:
+        for line, parts, type_only, scope, shadowed, before_getattr in self._attribute_chains:
+            # A ``getattr`` the file binds is not the built-in: only its object is a use.
+            if before_getattr is not None and scope.binder("getattr") is not None:
+                parts = parts[:before_getattr]
             binding = self._module_binding(scope, parts[0], shadowed)
             if binding is None:
                 continue
@@ -607,7 +611,9 @@ class _ImportCollector(ast.NodeVisitor):
         if name in binder.others:
             return None
         # ``name = <chain>`` binds the module the chain names, if it names one.
-        parts, type_only = binder.aliases[name]
+        parts, type_only, through_getattr = binder.aliases[name]
+        if through_getattr and binder.binder("getattr") is not None:
+            return None  # the file's own ``getattr`` returns anything
         found = self._module_binding(binder, parts[0], seen | {(binder, name)})
         if found is None:
             return None
@@ -622,8 +628,17 @@ class _ImportCollector(ast.NodeVisitor):
         """Record *node* for resolution in ``visit_Module`` when it is a chain."""
         parts = _chain_parts(node)
         if parts is not None:
-            chain = (node.lineno, parts, self._type_only_depth > 0, self._scope, self._shadowed)
-            self._attribute_chains.append(chain)
+            before_getattr = _before_getattr(node, len(parts))
+            self._attribute_chains.append(
+                (
+                    node.lineno,
+                    parts,
+                    self._type_only_depth > 0,
+                    self._scope,
+                    self._shadowed,
+                    before_getattr,
+                )
+            )
         return parts is not None
 
     def _binding_scope(self, name: str) -> _Scope:
@@ -656,7 +671,8 @@ class _ImportCollector(ast.NodeVisitor):
         # Two different chains: which one a use reads depends on the flow.
         if scope.aliases.get(name.id, (parts,))[0] != parts:
             scope.others.add(name.id)
-        scope.aliases[name.id] = (parts, self._type_only_depth > 0)
+        through_getattr = _before_getattr(node.value, len(parts)) is not None
+        scope.aliases[name.id] = (parts, self._type_only_depth > 0, through_getattr)
         self.visit(node.value)
 
     def visit_Name(self, node: ast.Name) -> None:
@@ -1186,6 +1202,12 @@ class _NameUsageCollector(ast.NodeVisitor):
     def __init__(self) -> None:
         self.runtime_names: set[str] = set()
         self._tc_aliases: set[str] = {"TYPE_CHECKING"}
+        self._class_shortcuts: set[str] = set()
+
+    def visit_Module(self, node: ast.Module) -> None:
+        # Read up front: FastAPI resolves a parameter's annotation once the module has run.
+        self._class_shortcuts = _fastapi_class_shortcuts(node)
+        self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         # Track TYPE_CHECKING aliases so visit_If recognizes guarded blocks.
@@ -1209,7 +1231,7 @@ class _NameUsageCollector(ast.NodeVisitor):
         # ``Depends(Cls)``), so it is a runtime use; the rest is a type position.
         # FastAPI's class shortcut, a bare ``Depends()`` in the metadata or as
         # the parameter's default, calls the annotated type itself.
-        if annotation is not None and _is_class_shortcut(default):
+        if annotation is not None and _is_class_shortcut(default, self._class_shortcuts):
             self.visit(annotation)
             return
         for node in ast.walk(annotation) if annotation is not None else ():
@@ -1221,7 +1243,7 @@ class _NameUsageCollector(ast.NodeVisitor):
                 annotated, *metadata = node.slice.elts
                 for item in metadata:
                     self.visit(item)
-                if any(_is_class_shortcut(item) for item in metadata):
+                if any(_is_class_shortcut(item, self._class_shortcuts) for item in metadata):
                     self.visit(annotated)
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -1488,12 +1510,46 @@ def _chain_parts(node: ast.expr) -> list[str] | None:
     return _dotted_ast_name(node)
 
 
-def _is_class_shortcut(node: ast.expr | None) -> bool:
+def _before_getattr(node: ast.expr, length: int) -> int | None:
+    """How many of the *length* names of chain *node* (see ``_chain_parts``)
+    name the object of its innermost ``getattr`` call, or None without one."""
+    found = None
+    while isinstance(node, ast.Attribute | ast.Call):
+        length -= 1
+        if isinstance(node, ast.Call):
+            node, found = node.args[0], length
+        else:
+            node = node.value
+    return found
+
+
+_CLASS_SHORTCUTS = ("Depends", "Security")
+
+
+def _fastapi_class_shortcuts(tree: ast.Module) -> set[str]:
+    """How *tree* spells FastAPI's ``Depends`` and ``Security``: the names
+    ``from fastapi import`` binds, and ``<name>.Depends`` for each name bound
+    to the ``fastapi`` package."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "fastapi" and not node.level:
+            found.update(a.asname or a.name for a in node.names if a.name in _CLASS_SHORTCUTS)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "fastapi" or (
+                    alias.name.startswith("fastapi.") and not alias.asname
+                ):
+                    found.update(f"{alias.asname or 'fastapi'}.{s}" for s in _CLASS_SHORTCUTS)
+    return found
+
+
+def _is_class_shortcut(node: ast.expr | None, shortcuts: Collection[str]) -> bool:
     """FastAPI's ``Depends()`` or ``Security()`` without a dependency, which
-    makes FastAPI call the parameter's annotated class."""
+    makes FastAPI call the parameter's annotated class. *shortcuts* are the
+    spellings of those two (see ``_fastapi_class_shortcuts``)."""
     return (
         isinstance(node, ast.Call)
-        and (_dotted_ast_name(node.func) or [""])[-1] in ("Depends", "Security")
+        and ".".join(_dotted_ast_name(node.func) or []) in shortcuts
         and not node.args
         and all(keyword.arg != "dependency" for keyword in node.keywords)
     )
