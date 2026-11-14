@@ -319,8 +319,9 @@ class PollingConsumer(DeliveryDispatch):
                     reclaim_stale_seconds=self._reclaim_stale_seconds,
                     max_attempts=self._max_attempts,
                     targets=self._targets,
-                    # A listener past its renew deadline holds a lapsed claim;
-                    # reclaiming it here would run it a second time beside itself.
+                    # A listener past its renew deadline holds a lapsed claim, or
+                    # a peer charged it back to pending; claiming it here would
+                    # run it a second time beside itself.
                     exclude_ids=[admission.row["id"] for admission in self._gate.running],
                 )
             except asyncio.CancelledError:

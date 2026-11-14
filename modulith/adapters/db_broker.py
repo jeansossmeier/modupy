@@ -1985,8 +1985,10 @@ class DatabaseBroker:
         latter are orphans left by a consumer that crashed between claim and
         ack, so reclaiming them is what preserves at-least-once delivery across
         a consumer crash (the DB analogue of the Redis adapter's XAUTOCLAIM
-        reclaim). A stale claim of a row in ``exclude_ids`` is left alone: the
-        caller is still running its listener. The order is dialect-specific. Postgres and SQLite run one
+        reclaim). A row in ``exclude_ids`` is never claimed, stale or
+        ``pending``: the caller is still running its listener, and a peer's
+        charged reclaim may have put the row back to ``pending`` meanwhile.
+        The order is dialect-specific. Postgres and SQLite run one
         select over both kinds, ordered by ``available_at``, so an orphaned
         claim is reclaimed ahead of newer pending rows. MySQL and MariaDB claim
         pending rows first and let stale claims fill only what is left of
@@ -2048,13 +2050,13 @@ class DatabaseBroker:
                 )
                 if targets is not None:
                     stmt = stmt.where(message.c.target.in_(list(targets)))
+                if exclude_ids:
+                    stmt = stmt.where(message.c.id.not_in(exclude_ids))
                 if _supports_skip_locked(self._engine, server_version):
                     stmt = stmt.with_for_update(skip_locked=True)
                 return [dict(row._mapping) for row in await conn.execute(stmt)]
 
             stale = and_(message.c.status == "claimed", message.c.claimed_at <= stale_cutoff)
-            if exclude_ids:
-                stale = and_(stale, message.c.id.not_in(exclude_ids))
             dialect = getattr(getattr(self._engine, "dialect", None), "name", "sqlite")
             if dialect in _MYSQL_FAMILY_DIALECTS:
                 # Two selects rather than one OR: InnoDB locks every row an

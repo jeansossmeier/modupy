@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from sqlalchemy import select
 
-from modulith.adapters.db_broker import DatabaseBroker, broker_schema
+from modulith import event
+from modulith.adapters.db_broker import DatabaseBroker, DatabaseConsumer, broker_schema
+from modulith.event_bus import InMemoryEventBus
+from modulith.serializers import JsonEventSerializer
 
 
 async def test_in_memory_broker_keeps_every_acknowledged_publish_beside_claims() -> None:
@@ -56,3 +62,110 @@ async def test_in_memory_broker_keeps_every_acknowledged_publish_beside_claims()
     assert len(acknowledged) == 200
     assert acknowledged - received - left == set()
     assert claim_errors == []
+
+
+@event
+@dataclass(frozen=True)
+class Placed:
+    value: int
+
+
+_PLACED = f"{Placed.__module__}.{Placed.__qualname__}"
+
+
+async def _rows(broker: DatabaseBroker) -> list[tuple[Any, ...]]:
+    _, _, message = broker_schema()
+    async with broker.engine.connect() as conn:
+        result = await conn.execute(
+            select(message.c.status, message.c.attempts, message.c.claimed_by)
+        )
+        return [tuple(row) for row in result]
+
+
+async def test_consumer_never_reclaims_a_row_its_listener_still_runs_after_a_peer_charge(
+    tmp_path: Path,
+) -> None:
+    stale_s = 0.1  # the renew deadline is ten times this
+    broker = DatabaseBroker(
+        f"sqlite+aiosqlite:///{tmp_path / 'b.db'}", retry_backoff_base_seconds=0.05
+    )
+    calls = 0
+    running = 0
+    max_running = 0
+    first_may_end = asyncio.Event()
+
+    async def listener(evt: Placed) -> None:
+        nonlocal calls, running, max_running
+        calls += 1
+        me = calls
+        running += 1
+        max_running = max(max_running, running)
+        try:
+            if me == 1:
+                await first_may_end.wait()
+                raise RuntimeError("first call failed late")
+        finally:
+            running -= 1
+
+    claim = broker.claim_batch
+    consumer_claims = 0
+
+    async def counted_claim(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal consumer_claims
+        rows = await claim(*args, **kwargs)
+        consumer_claims += 1
+        return rows
+
+    broker.claim_batch = counted_claim  # type: ignore[method-assign]
+    bus = InMemoryEventBus()
+    bus.register(Placed, listener)
+    consumer = DatabaseConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(allowed_event_types=[Placed]),
+        consumer_name="orders:A",
+        group="g",
+        targets=["t"],
+        poll_interval_s=0.02,
+        batch_size=10,
+        dispatch_concurrency=4,
+        max_attempts=5,
+        reclaim_stale_seconds=stale_s,
+    )
+    await consumer.start()
+    try:
+        await broker.publish(
+            "t", JsonEventSerializer().serialize(Placed(1)), {"event_type": _PLACED}
+        )
+        while calls < 1:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(12 * stale_s)  # past the renew deadline: the claim lapses
+        peer = await claim(
+            "g",
+            batch_size=10,
+            consumer_name="orders:B",
+            reclaim_stale_seconds=stale_s,
+            max_attempts=5,
+            targets=["t"],
+        )
+        assert peer == []
+        assert await _rows(broker) == [("pending", 1, None)]
+
+        await asyncio.sleep(0.1)  # past the failure backoff: the row is due again
+        polled_before = consumer_claims
+        deadline = asyncio.get_running_loop().time() + 5
+        while consumer_claims < polled_before + 3 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert consumer_claims >= polled_before + 3
+        assert (calls, await _rows(broker)) == (1, [("pending", 1, None)])
+
+        first_may_end.set()  # its late fail() finds the row no longer its own
+        deadline = asyncio.get_running_loop().time() + 5
+        while await _rows(broker) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert await _rows(broker) == []
+    finally:
+        await consumer.stop()
+        await broker.close()
+
+    assert (calls, max_running) == (2, 1)
