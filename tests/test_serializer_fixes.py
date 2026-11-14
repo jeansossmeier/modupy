@@ -394,3 +394,29 @@ def test_non_dataclass_event_its_constructor_cannot_rebuild_fails_at_serialize(
 ) -> None:
     with pytest.raises(TypeError, match=match):
         JsonEventSerializer().serialize(event)
+
+
+# ---------------------------------------------------------------------------
+# event_type must name a class
+# ---------------------------------------------------------------------------
+
+
+recorded_calls: list[dict[str, Any]] = []
+
+
+def recording_function(**kwargs: Any) -> None:
+    recorded_calls.append(kwargs)
+
+
+@pytest.mark.parametrize(
+    "event_type", [f"{__name__}.recording_function", "os.getcwd", "subprocess.check_output"]
+)
+def test_unrestricted_deserialize_refuses_an_event_type_that_is_not_a_class(
+    event_type: str,
+) -> None:
+    recorded_calls.clear()
+
+    with pytest.warns(RuntimeWarning), pytest.raises(TypeError, match="not a class"):
+        JsonEventSerializer().deserialize(b'{"args":["echo","ran"]}', event_type)
+
+    assert recorded_calls == []

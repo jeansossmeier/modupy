@@ -474,7 +474,9 @@ def _resolve_class(fqcn: str) -> type:
     qualname is just the class name; for a nested class it contains dots
     (``Outer.Inner``). We can't assume the last dot separates module from
     class, so we walk decreasing module prefixes until one imports, then
-    ``getattr`` down the remaining attribute path.
+    ``getattr`` down the remaining attribute path. Anything but a class (a
+    function such as ``os.system``) raises ``TypeError`` before it can be
+    called with the payload's keys.
     """
     parts = fqcn.split(".")
     for split in range(len(parts) - 1, 0, -1):
@@ -489,7 +491,9 @@ def _resolve_class(fqcn: str) -> type:
                 obj = getattr(obj, attr)
         except AttributeError:
             continue
-        return obj  # type: ignore[no-any-return]
+        if not isinstance(obj, type):
+            raise TypeError(f"event type {fqcn!r} names a {type(obj).__name__}, not a class")
+        return obj
     raise ImportError(f"could not resolve event type {fqcn!r}")
 
 
@@ -777,7 +781,8 @@ class JsonEventSerializer:
     outside the trusted process boundary (a shared outbox table, a broker):
     ``deserialize`` imports the module named in ``event_type``, so without an
     allowlist a forged record can trigger arbitrary-module import and
-    instantiation.
+    instantiation of any importable class (an ``event_type`` naming anything
+    but a class raises ``TypeError``).
 
     Omitting it stays legal because pure *encoding* has no attack surface —
     ``serialize`` never resolves a class, and the framework's own encode-only

@@ -230,7 +230,10 @@ trusted process boundary (a shared outbox table, a broker): the default
 `allowed_event_types` allowlist (classes or fully-qualified names) and
 rejects any other `event_type` with `ValueError` before resolving the
 class. The cross-process worker applies this automatically, allowlisting
-exactly the event types its listeners consume.
+exactly the event types its listeners consume. An `event_type` that resolves
+to anything but a class (a function such as `os.system`) raises `TypeError`
+before it is called; without the allowlist, any importable class is still
+instantiated with the payload's keys.
 
 Fields decode by their annotations:
 
