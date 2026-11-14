@@ -59,6 +59,26 @@ def read_revision_table(
     return empty
 
 
+# The revisions before 0003_outbox_claim_leases, the first to add a column to
+# event_publications. Leaving one of them in alembic_version is safe whoever
+# wrote it, since the chain then runs from base and 0001-0004 skip what exists;
+# a later id is too specific to be an application's own.
+_BEFORE_LEASE_COLUMNS = frozenset({"0001_initial", "0002_broker_message"})
+
+
+def _chain_written(
+    connection: Connection, schema: str | None, revisions: frozenset[str]
+) -> frozenset[str]:
+    """The ``revisions`` this chain can have recorded beside the outbox table there."""
+    inspector = inspect(connection)
+    if not inspector.has_table("event_publications", schema=schema):
+        return frozenset()
+    columns = inspector.get_columns("event_publications", schema=schema)
+    if any(column["name"] == "claim_owner" for column in columns):
+        return revisions - _BEFORE_LEASE_COLUMNS
+    return revisions
+
+
 def move_legacy_revision(migration_context: MigrationContext, schema: str | None) -> None:
     """Move modulith's revision out of ``alembic_version`` into its own table.
 
@@ -66,23 +86,26 @@ def move_legacy_revision(migration_context: MigrationContext, schema: str | None
     DDL; otherwise it commits its own transaction before the upgrade starts.
 
     A chain revision id there is moved only beside the ``event_publications``
-    table every chain revision creates: without it, an id such as
+    table every chain revision creates, and an id before
+    ``0003_outbox_claim_leases`` only while that table lacks the
+    ``claim_owner`` column 0003 adds. Otherwise the table came from
+    ``create_all`` or the application's own migration, and an id such as
     ``0001_initial`` belongs to the application's own history.
     """
     connection = migration_context.connection
     assert connection is not None
     inside_migration_transaction = connection.in_transaction()
     found = read_revision_table(connection, schema)
-    if (
-        found is not None
-        and found[0] == LEGACY_VERSION_TABLE
-        and found[1]
-        and inspect(connection).has_table("event_publications", schema=schema)
-    ):
-        for revision in sorted(found[1]):
+    moved = (
+        _chain_written(connection, schema, found[1])
+        if found is not None and found[0] == LEGACY_VERSION_TABLE and found[1]
+        else frozenset()
+    )
+    if moved:
+        for revision in sorted(moved):
             migration_context.stamp(_script_directory(), revision)
         legacy = _version_table(LEGACY_VERSION_TABLE, schema)
-        connection.execute(legacy.delete().where(legacy.c.version_num.in_(found[1])))
+        connection.execute(legacy.delete().where(legacy.c.version_num.in_(moved)))
         remaining = connection.execute(select(func.count()).select_from(legacy)).scalar_one()
         if remaining == 0:
             legacy.drop(connection)

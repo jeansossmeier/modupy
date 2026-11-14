@@ -401,6 +401,50 @@ def test_upgrade_moves_a_legacy_revision_inside_the_named_schema(
     assert "modulith_alembic_version" not in inspect(engine).get_table_names(schema="public")
 
 
+def _legacy_alembic_version(engine, revision: str) -> None:
+    """Record ``revision`` where releases before ``modulith_alembic_version`` did."""
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS modulith_alembic_version"))
+        conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)"))
+        conn.execute(text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": revision})
+
+
+def _versions(engine, table: str) -> set[str]:
+    with engine.connect() as conn:
+        return set(conn.execute(text(f"SELECT version_num FROM {table}")).scalars())
+
+
+def test_upgrade_leaves_a_business_0001_initial_beside_create_all_tables_on_real_postgres(
+    clean_pg,
+) -> None:
+    """Tables ``create_all`` made carry ``claim_owner``, which a modulith install
+    before 0003 never has, so the ``0001_initial`` beside them is the application's."""
+    from modulith.adapters.postgres_outbox import Base
+
+    url, engine = clean_pg
+    Base.metadata.create_all(engine)
+    _legacy_alembic_version(engine, "0001_initial")
+
+    command.upgrade(_cfg(url), "head")
+
+    assert _versions(engine, "alembic_version") == {"0001_initial"}
+    assert _versions(engine, "modulith_alembic_version") == {"0009_outbox_ts_microseconds"}
+
+
+@pytest.mark.parametrize(
+    "revision", ["0001_initial", "0002_broker_message", "0003_outbox_claim_leases"]
+)
+def test_upgrade_moves_a_legacy_revision_on_real_postgres(clean_pg, revision: str) -> None:
+    url, engine = clean_pg
+    command.upgrade(_cfg(url), revision)
+    _legacy_alembic_version(engine, revision)
+
+    command.upgrade(_cfg(url), "head")
+
+    assert "alembic_version" not in inspect(engine).get_table_names()
+    assert _versions(engine, "modulith_alembic_version") == {"0009_outbox_ts_microseconds"}
+
+
 def test_enabling_named_schema_refuses_to_abandon_public_migration_history(
     clean_pg, isolated_pg_schema, monkeypatch
 ) -> None:

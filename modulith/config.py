@@ -1178,6 +1178,32 @@ def _validate_broker_option_keys(source: dict[str, Any], effective_broker: objec
         raise ConfigurationError(_unknown_keys_message(label, unknown, known))
 
 
+def _validate_broker_env_names() -> None:
+    """Reject a ``MODULITH_BROKER_<NAME>`` spelled close to a built-in broker option.
+
+    A built-in broker reads each option from ``MODULITH_BROKER_<OPTION>``, so a
+    misspelled name would leave it on its default. Names are checked against
+    every built-in broker's options, since the CLI forwards a configuration's
+    options to its workers under these names. A name close to none stays free,
+    as an unknown subtable does: the environment is shared with other tools.
+    """
+    options = sorted(_ALL_BUILTIN_BROKER_OPTION_KEYS)
+    known = {option.upper() for option in options}
+    suggestions = []
+    for name, value in os.environ.items():
+        suffix = name.removeprefix("MODULITH_BROKER_")
+        if suffix == name or suffix in known or not value.strip():
+            continue
+        close = difflib.get_close_matches(suffix.lower(), options, n=1)
+        if close:
+            suggestions.append(f"{name!r} -> 'MODULITH_BROKER_{close[0].upper()}'")
+    if suggestions:
+        raise ConfigurationError(
+            f"Unknown broker environment variables. Did you mean: {', '.join(sorted(suggestions))}? "
+            "A built-in broker reads each broker_options key from MODULITH_BROKER_<KEY>."
+        )
+
+
 def _unknown_keys_message(label: str, unknown: set[str], known: set[str] | frozenset[str]) -> str:
     suggestions = []
     for key in sorted(unknown):
@@ -1268,6 +1294,8 @@ def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None
     _validate_broker_option_keys(
         data if broker_options_source is None else broker_options_source, selected_broker
     )
+    if selected_broker in _BUILTIN_BROKER_OPTION_KEYS:
+        _validate_broker_env_names()
     payload_cap_maximum = _SHM_MAX_PAYLOAD_BYTES if selected_broker == "shm" else MAX_PAYLOAD_BYTES
     _validate_max_payload_bytes(
         os.environ.get(_MAX_PAYLOAD_BYTES_ENV),

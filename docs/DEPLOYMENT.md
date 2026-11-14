@@ -171,7 +171,12 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 
   The chain records its revision in its own table, `modulith_alembic_version`
   (in the migration schema when one is set), so it can share a database with
-  your application's Alembic history in `alembic_version`. After upgrading
+  your application's Alembic history in `alembic_version`. Before that table
+  existed, modupy kept its revision in `alembic_version`; the next migration
+  run moves it over and leaves your revisions there. A revision of yours named
+  like one of modupy's (`0001_initial`, `0002_broker_message`) is moved too
+  only if `event_publications` exists without its `claim_owner` column, the
+  state modupy's own install at that revision is in. After upgrading
   modupy, run `modulith migrate` again before the new version starts: the
   store maps each of its columns on every save, so against a table that lacks
   one each publish fails, and with a bound session that takes the business
@@ -1987,7 +1992,10 @@ A process a dead worker started (a fork-started pool child, say) can outlive it 
 
 Broker and outbox settings are covered in the topology sections above
 (`MODULITH_BROKER`, `MODULITH_BROKER_<KEY>`, `MODULITH_OUTBOX`,
-`MODULITH_OUTBOX_URL`). `MODULITH_DB_URL` is not a runtime variable: it is the
+`MODULITH_OUTBOX_URL`). While a built-in broker runs, a `MODULITH_BROKER_<KEY>`
+spelled close to a real option, such as `MODULITH_BROKER_URLL`, stops startup
+with a "did you mean" hint instead of leaving the broker on its default; a name
+close to no option is left alone. `MODULITH_DB_URL` is not a runtime variable: it is the
 sync-driver URL the raw Alembic command reads, and `modulith migrate` reads
 `outbox_url` instead. These are the remaining process-level knobs:
 
