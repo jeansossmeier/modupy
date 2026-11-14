@@ -300,6 +300,14 @@ Fields decode by their annotations:
   JSON form. An untagged value in a multi-member union (a row stored before
   union tags) decodes as the first member that accepts it, and raises when
   none does.
+- A `date` field holding a `datetime` (a `datetime` is a `date`) decodes as
+  that `datetime`. An Enum member whose value JSON lacks (a tuple, a
+  `Decimal`) is stored in that value's JSON form and decodes back to the
+  member.
+- An event that is not a dataclass is stored as its instance attributes and
+  rebuilt as `cls(**attributes)`, so `serialize` raises `TypeError` when its
+  constructor would not accept them by name: an attribute `__init__` does not
+  take, or a required parameter it does not store.
 
 **`Broker`** — external message broker (producer side):
 ```

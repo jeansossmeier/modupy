@@ -314,3 +314,83 @@ def test_optional_fields_still_round_trip() -> None:
 
     assert _round_trip(original) == original
     assert _round_trip(OptionalFields()) == OptionalFields()
+
+
+# ---------------------------------------------------------------------------
+# Values that used to publish but could never be decoded
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Shipment:
+    due: date
+    maybe: date | None = None
+    by_day: dict[date, int] | None = None
+
+
+def test_date_field_holding_a_datetime_decodes_as_that_datetime() -> None:
+    at = datetime(2024, 1, 1, 10, 30, tzinfo=UTC)
+    original = Shipment(due=at, maybe=at, by_day={at: 1, date(2024, 1, 2): 2})
+
+    restored = _round_trip(original)
+
+    assert restored == original
+    assert type(restored.due) is datetime
+    assert type(restored.maybe) is datetime
+    assert sorted(type(k).__name__ for k in restored.by_day) == ["date", "datetime"]
+
+
+class Planet(Enum):
+    EARTH = (5.97e24, 6.37e6)
+    MARS = (6.42e23, 3.39e6)
+
+
+class Rate(Enum):
+    LOW = Decimal("0.05")
+    HIGH = Decimal("0.20")
+
+
+@dataclass(frozen=True)
+class Landing:
+    planet: Planet
+    rate: Rate
+
+
+def test_enum_with_non_json_values_round_trips_with_unchanged_wire() -> None:
+    original = Landing(planet=Planet.MARS, rate=Rate.HIGH)
+    serializer = JsonEventSerializer()
+
+    wire = serializer.serialize(original)
+
+    assert wire == b'{"planet":[6.42e+23,3390000.0],"rate":"0.20"}'
+    restored = _round_trip(original)
+    assert restored == original
+    assert restored.planet is Planet.MARS
+    assert restored.rate is Rate.HIGH
+
+
+def test_enum_value_naming_no_member_still_raises() -> None:
+    with pytest.raises(ValueError, match="Planet"):
+        JsonEventSerializer().deserialize(b'{"planet":[1,2],"rate":"0.05"}', _fqcn(Landing))
+
+
+class DerivedAttribute:
+    def __init__(self, order_id: str) -> None:
+        self.order_id = order_id
+        self._created = "fixed"
+
+
+class DroppedParameter:
+    def __init__(self, order_id: str, note: str) -> None:
+        self.order_id = order_id
+
+
+@pytest.mark.parametrize(
+    ("event", "match"),
+    [(DerivedAttribute("o-1"), "_created"), (DroppedParameter("o-1", "n"), "note")],
+)
+def test_non_dataclass_event_its_constructor_cannot_rebuild_fails_at_serialize(
+    event: Any, match: str
+) -> None:
+    with pytest.raises(TypeError, match=match):
+        JsonEventSerializer().serialize(event)

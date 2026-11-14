@@ -25,6 +25,7 @@ import contextvars
 import dataclasses
 import functools
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -652,7 +653,10 @@ def _coerce(value: Any, hint: Any) -> Any:
     if hint is datetime:
         return datetime.fromisoformat(value)
     if hint is date:
-        return date.fromisoformat(value)
+        try:
+            return date.fromisoformat(value)
+        except ValueError:  # a datetime is a date; its ISO string carries the time
+            return datetime.fromisoformat(value)
     if hint is UUID:
         return UUID(value)
     if hint is Decimal:
@@ -679,7 +683,14 @@ def _coerce(value: Any, hint: Any) -> Any:
             values = [member.value for member in hint]
             if values and type(values[0]) is int:
                 value = int(value)
-        return hint(value)
+        try:
+            return hint(value)
+        except ValueError:
+            # A member value JSON lacks (a tuple, a Decimal) is stored in its JSON form.
+            member = next((m for m in hint if _to_jsonable(m.value) == value), None)
+            if member is None:
+                raise
+            return member
     # Nested dataclass field: reconstruct recursively from the decoded dict.
     if dataclasses.is_dataclass(hint) and isinstance(hint, type) and isinstance(value, dict):
         if _is_tagged(value):
@@ -734,6 +745,23 @@ def _instance_attrs(event: Any) -> dict[str, Any]:
             "exposes no __dict__ or __slots__ instance attributes"
         )
     return {name: getattr(event, name) for name in names if hasattr(event, name)}
+
+
+def _check_rebuildable(cls: type, attrs: dict[str, Any]) -> None:
+    """Refuse a non-dataclass event that ``deserialize``'s ``cls(**attrs)`` would reject."""
+    try:
+        signature = inspect.signature(cls)
+    except (TypeError, ValueError):  # no introspectable constructor to check against
+        return
+    try:
+        signature.bind(**attrs)
+    except TypeError as exc:
+        raise TypeError(
+            f"cannot JSON-serialize {cls.__name__}: deserialize rebuilds it as "
+            f"{cls.__name__}(**attributes), and its constructor rejects those attributes "
+            f"({exc}); make each instance attribute an __init__ parameter of the same "
+            "name, or make the event a dataclass"
+        ) from None
 
 
 class JsonEventSerializer:
@@ -802,13 +830,16 @@ class JsonEventSerializer:
 
         Reads dataclass fields when the event is a dataclass (the
         documented ``@event @dataclass`` pattern), falling back to the
-        instance attributes (``__dict__`` or ``__slots__``) otherwise.
-        Keys are sorted for stable, diffable output in the outbox table.
+        instance attributes (``__dict__`` or ``__slots__``) otherwise, which
+        its constructor must accept by name. A value ``deserialize`` could not
+        rebuild equal raises ``TypeError``. Keys are sorted for stable,
+        diffable output in the outbox table.
         """
         if dataclasses.is_dataclass(event) and not isinstance(event, type):
             raw = {f.name: getattr(event, f.name) for f in _stored_fields(event)}
         else:
             raw = _instance_attrs(event)
+            _check_rebuildable(type(event), raw)
         return json.dumps(
             _to_jsonable_typed(raw, type(event)),
             separators=(",", ":"),
