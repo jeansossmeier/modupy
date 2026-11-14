@@ -549,6 +549,29 @@ def test_a_type_checking_import_of_a_private_module_does_not_hide_its_runtime_us
     assert found == [("no-internal-imports", "10"), ("no-internal-imports", "7")]
 
 
+def test_a_type_checking_import_in_a_class_body_does_not_hide_its_runtime_use(
+    make_fake_app,
+) -> None:
+    """A class body reads a name its own code never bound from the module, so
+    a guarded import in the body made the runtime reach below it type-only."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from typing import TYPE_CHECKING
+
+        import fakeapp
+
+        class Orders:
+            if TYPE_CHECKING:
+                import fakeapp.inventory._internal
+
+            secret = fakeapp.inventory._internal.secret
+        """,
+    )
+
+    assert found == [("no-internal-imports", "10"), ("no-internal-imports", "8")]
+
+
 def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
@@ -1011,6 +1034,50 @@ def test_fastapis_own_modules_spell_the_class_shortcut_too(make_fake_app) -> Non
         ("use-contracts", "fakeapp/orders/__init__.py:10")
     ]
     assert "imports type(s) Widget from inventory" in violations[0].message
+
+
+def test_the_class_shortcut_from_a_star_import_with_none_or_a_quoted_type(make_fake_app) -> None:
+    """FastAPI's modules define no ``__all__``, so ``from fastapi import *``
+    binds ``Depends``; ``Depends(None)`` is ``Depends()``; and FastAPI calls a
+    quoted annotation's class as it calls an unquoted one."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import *
+        from fakeapp.inventory.models import Gadget, Item, Note, Stock
+
+        def one(item: Item = Depends(None), stock: Stock = Security(dependency=None)): ...
+
+        def two(note: "Note" = Depends(), gadget: Annotated["Gadget", Depends()] = None): ...
+        """,
+    )
+
+    assert violations == []
+
+
+def test_a_class_shortcut_name_the_file_rebinds_is_not_fastapis(make_fake_app) -> None:
+    """``from fastapi import Depends`` then the file's own ``def Depends`` or
+    ``Security = ...``: the call is the file's, so the type stays annotation-only."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from fastapi import Depends, Security
+        from fakeapp.inventory.models import Gadget, Item
+
+        Security = None
+
+        def Depends(): ...
+
+        def one(item: Item = Depends(), gadget: Gadget = Security()) -> None: ...
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("use-contracts", "fakeapp/orders/__init__.py:3")
+    ]
+    assert "imports type(s) Gadget, Item from inventory" in violations[0].message
 
 
 def test_a_local_getattr_is_not_the_builtin(make_fake_app) -> None:

@@ -611,6 +611,15 @@ class _ImportCollector(ast.NodeVisitor):
         if binder is None or (binder, name) in seen:
             return None
         if name in binder.modules:
+            if binder.is_class and binder.modules[name][1]:
+                # A class body that only type-only code binds the name in reads
+                # the enclosing scopes' binding at runtime.
+                outer = binder.parent
+                while outer is not None and outer.is_class:
+                    outer = outer.parent
+                found = self._module_binding(outer, name, seen) if outer is not None else None
+                if found is not None and not found[1]:
+                    return found
             return binder.modules[name]
         if name in binder.others:
             return None
@@ -1235,7 +1244,7 @@ class _NameUsageCollector(ast.NodeVisitor):
         # FastAPI's class shortcut, a bare ``Depends()`` in the metadata or as
         # the parameter's default, calls the annotated type itself.
         if annotation is not None and _is_class_shortcut(default, self._class_shortcuts):
-            self.visit(annotation)
+            self._visit_called_type(annotation)
             return
         for node in ast.walk(annotation) if annotation is not None else ():
             if (
@@ -1247,7 +1256,17 @@ class _NameUsageCollector(ast.NodeVisitor):
                 for item in metadata:
                     self.visit(item)
                 if any(_is_class_shortcut(item, self._class_shortcuts) for item in metadata):
-                    self.visit(annotated)
+                    self._visit_called_type(annotated)
+
+    def _visit_called_type(self, annotation: ast.expr) -> None:
+        """Visit the type FastAPI's class shortcut calls, quoted names included."""
+        self.visit(annotation)
+        for text, _line in _forward_references(annotation):
+            try:
+                tree = ast.parse(text, mode="eval")
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                continue  # not a type expression; FastAPI cannot resolve it either
+            self._visit_called_type(tree.body)
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # Argument/return annotations are NOT runtime uses — skip them so an
@@ -1536,34 +1555,53 @@ _CLASS_SHORTCUTS = tuple(
 def _fastapi_class_shortcuts(tree: ast.Module) -> set[str]:
     """How *tree* spells FastAPI's ``Depends`` and ``Security``, from the
     package or the ``params`` and ``param_functions`` modules that define
-    them, through each name its imports bind. A re-export by another module
-    is not seen."""
-    bound: list[tuple[str, str]] = []
+    them, through each name its imports bind, a star import's too (they
+    define no ``__all__``). A name the file also binds otherwise is not
+    FastAPI's, and a re-export by another module is not seen."""
+    bound: list[tuple[str, str]] = []  # (name, what an import binds it to)
+    rebound: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            bound += [(a.asname or a.name, f"{node.module}.{a.name}") for a in node.names]
+        if isinstance(node, ast.ImportFrom):
+            module = "" if node.level else node.module or ""
+            for alias in node.names:
+                if alias.name == "*":
+                    bound += [
+                        (shortcut.rpartition(".")[2], shortcut)
+                        for shortcut in _CLASS_SHORTCUTS
+                        if module and shortcut.rpartition(".")[0] == module
+                    ]
+                else:
+                    bound.append((alias.asname or alias.name, f"{module}.{alias.name}"))
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.partition(".")[0]
                 bound.append((alias.asname, alias.name) if alias.asname else (top, top))
-    return {
-        name + shortcut[len(target) :]
-        for name, target in bound
-        for shortcut in _CLASS_SHORTCUTS
-        if shortcut == target or shortcut.startswith(f"{target}.")
-    }
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            rebound.add(node.name)
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            rebound.add(node.id)
+
+    def spellings(name: str, target: str) -> set[str]:
+        return {
+            name + shortcut[len(target) :]
+            for shortcut in _CLASS_SHORTCUTS
+            if shortcut == target or shortcut.startswith(f"{target}.")
+        }
+
+    rebound.update(name for name, target in bound if not spellings(name, target))
+    return {s for name, target in bound if name not in rebound for s in spellings(name, target)}
 
 
 def _is_class_shortcut(node: ast.expr | None, shortcuts: Collection[str]) -> bool:
-    """FastAPI's ``Depends()`` or ``Security()`` without a dependency, which
-    makes FastAPI call the parameter's annotated class. *shortcuts* are the
-    spellings of those two (see ``_fastapi_class_shortcuts``)."""
-    return (
-        isinstance(node, ast.Call)
-        and ".".join(_dotted_ast_name(node.func) or []) in shortcuts
-        and not node.args
-        and all(keyword.arg != "dependency" for keyword in node.keywords)
-    )
+    """FastAPI's ``Depends()`` or ``Security()`` with no dependency (or
+    ``None``), which makes FastAPI call the parameter's annotated class.
+    *shortcuts* are the spellings of those two (see ``_fastapi_class_shortcuts``)."""
+    if not (
+        isinstance(node, ast.Call) and ".".join(_dotted_ast_name(node.func) or []) in shortcuts
+    ):
+        return False
+    given = [*node.args[:1], *(k.value for k in node.keywords if k.arg == "dependency")]
+    return all(isinstance(value, ast.Constant) and value.value is None for value in given)
 
 
 def _forward_references(annotation: ast.expr) -> list[tuple[str, int]]:
