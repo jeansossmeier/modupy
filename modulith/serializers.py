@@ -33,6 +33,9 @@ type where decode can convert it (a ``tuple`` in a ``list`` field as a list,
 ``str`` field as its string); union items inside an abstract collection,
 which carry no tag, as the first member that takes their JSON value
 unchanged, else the first that decodes it; a
+key of a union-keyed dict, which JSON writes as a string, as the first key
+member that decodes that string (``"1"`` under ``dict[int | str, X]`` as
+``1``, and ``1`` under ``dict[str | int, X]`` as ``"1"``); a
 ``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
 
 ``serialize`` raises ``TypeError``, naming the event type and the nearest

@@ -303,6 +303,9 @@ case("D_dt_int", dict[datetime, int], {DT_UTC: 1})
 case("D_dec_int", dict[Decimal, int], {Decimal("1.5"): 1})
 case("D_int_key_bad", dict[int, str], {"a": "x"}, {True: "x"})
 case("D_union_key", dict[int | str, int], {1: 1, "a": 2})
+# A union key carries no tag: it decodes as the first member that takes its string.
+case("D_int_str_key", dict[int | str, str], {"1": "a"}, {1: "a"}, {"a": "b"})
+case("D_str_int_key", dict[str | int, str], {1: "a"}, {"1": "a"})
 case("D_optint_key", dict[Optional[int], str], {None: "n", 1: "a"}, {None: "n"})  # noqa: UP045
 case("D_optstr_key", dict[Optional[str], int], {None: 1, "a": 2}, {None: 1})  # noqa: UP045
 case("D_str_list_item", dict[str, list[Item]], {"k": [Item("a", 1, Decimal("2"))]})
@@ -795,6 +798,11 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'D_int_key_bad[0]': (b'{"v":{"a":"x"}}', "'!ValueError'"),
     'D_int_key_bad[1]': (b'{"v":{"true":"x"}}', "'!ValueError'"),
     'D_union_key[0]': ("'!TypeError'", None),
+    'D_int_str_key[0]': (b'{"v":{"1":"a"}}', '(\'D_int_str_key\', ((\'v\', (\'dict\', (("(\'int\', \'1\')", (\'str\', "\'a\'")),))),))'),
+    'D_int_str_key[1]': (b'{"v":{"1":"a"}}', '(\'D_int_str_key\', ((\'v\', (\'dict\', (("(\'int\', \'1\')", (\'str\', "\'a\'")),))),))'),
+    'D_int_str_key[2]': (b'{"v":{"a":"b"}}', '(\'D_int_str_key\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'str\', "\'b\'")),))),))'),
+    'D_str_int_key[0]': (b'{"v":{"1":"a"}}', '(\'D_str_int_key\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'1\\\'")\', (\'str\', "\'a\'")),))),))'),
+    'D_str_int_key[1]': (b'{"v":{"1":"a"}}', '(\'D_str_int_key\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'1\\\'")\', (\'str\', "\'a\'")),))),))'),
     'D_optint_key[0]': ("'!TypeError'", None),
     'D_optint_key[1]': (b'{"v":{"null":"n"}}', '(\'D_optint_key\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'null\\\'")\', (\'str\', "\'n\'")),))),))'),
     'D_optstr_key[0]': ("'!TypeError'", None),
@@ -1523,10 +1531,12 @@ LOSSY: dict[str, str] = {
     'C_opt_int[2]': "a value of another type than its annotation decodes as the annotation's type, as on 0.13.2",
     'C_str[3]': 'a UUID in a str field arrives as its string, as on 0.13.2',
     'DC_dict_in_item[1]': 'a dict in a dataclass field decodes as that dataclass, as on 0.13.2',
+    'D_int_str_key[0]': 'a union key carries no tag, so it decodes as the first member that takes its string, as on 0.13.2',
     'D_optstr_key[1]': "an Optional[str] key cannot tell a None key from the string 'null', which JSON writes for it",
     'D_str_any_bad[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'D_str_any_dc[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'D_str_any_dt[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
+    'D_str_int_key[0]': 'a union key carries no tag, so it decodes as the first member that takes its string, as on 0.13.2',
     'DefaultsEvt': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'L_float_dec[0]': "a value of another type than its annotation decodes as the annotation's type, as on 0.13.2",
     'L_int_set[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",

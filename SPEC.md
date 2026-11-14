@@ -361,7 +361,10 @@ Fields decode by their annotations:
   decode hands over as is, it is sent as before.
 - A dict key, which JSON always writes as a string, decodes by the key
   annotation: `int`, `float` and `bool` keys parse back, a union key takes
-  the first member that decodes it, and the `"null"` a `None` key becomes
+  the first member that decodes it (so a key changes type where an earlier
+  member takes its string: the `str` key `"1"` of a `dict[int | str, X]`
+  decodes as the `int` `1`, and the `int` key `1` of a `dict[str | int, X]`
+  as the `str` `"1"`, as in 0.13.2), and the `"null"` a `None` key becomes
   decodes back to `None` when the key type is optional and no other member
   takes it. An `Optional[str]` key cannot tell the two apart and keeps the
   string `"null"`.
