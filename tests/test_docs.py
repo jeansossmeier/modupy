@@ -279,6 +279,79 @@ def test_event_flow(make_fake_app) -> None:
     assert "orders->>inventory: OrderCreated" in mmd
 
 
+_QUICKSTART_SHAPED_APP = {
+    "contracts": _defines_event("OrderCreated") + _defines_event("PaymentReceived"),
+    "orders": """
+        from modulith import listener, publish
+        from fakeapp.contracts import OrderCreated, PaymentReceived
+
+        async def create_order(order_id: str) -> None:
+            await publish(OrderCreated(order_id=order_id))
+
+        @listener
+        async def on_payment(event: PaymentReceived) -> None: ...
+    """,
+    "payments": """
+        from modulith import listener
+        from modulith.sync import publish_sync
+        from fakeapp import contracts
+
+        @listener
+        def charge(event: contracts.OrderCreated) -> None:
+            publish_sync(contracts.PaymentReceived(order_id=event.order_id))
+    """,
+    "inventory": """
+        from modulith import listener
+        from fakeapp.contracts import OrderCreated
+
+        @listener
+        async def reserve(event: OrderCreated, broker=None) -> None:
+            broker.publish(StockRecord(event.order_id))  # not modulith's publish
+    """,
+}
+
+
+def test_event_flow_and_canvas_without_manifests_read_publish_calls(make_fake_app) -> None:
+    """Without manifests, the events a module passes to ``publish``/``publish_sync``
+    are what it publishes: the canvas lists them and the event flow draws them
+    against the listeners, while the contracts module that only defines the
+    events publishes none."""
+    from modulith import manifest as manifest_module
+
+    manifest_module._reset_for_testing()
+    make_fake_app(_QUICKSTART_SHAPED_APP)
+    modules = [_module(name) for name in ("contracts", "inventory", "orders", "payments")]
+
+    flow = docs._render_event_flow_diagram(modules)
+    edges = [line.strip() for line in flow.splitlines() if "->>" in line]
+    canvas = docs._render_module_canvas(_module("orders"))
+    inventory_canvas = docs._render_module_canvas(_module("inventory"))
+
+    assert edges == [
+        "orders->>inventory: OrderCreated",
+        "orders->>payments: OrderCreated",
+        "payments->>orders: PaymentReceived",
+    ]
+    assert "## Events Published\n- `OrderCreated`\n" in canvas
+    assert "StockRecord" not in inventory_canvas
+    # The architecture diagram keeps its import-edge fallback.
+    assert "orders --> contracts" in docs._render_architecture_diagram(modules)
+
+
+def test_event_flow_joins_a_manifest_publisher_to_a_listener_without_one(make_fake_app) -> None:
+    from modulith import manifest as manifest_module
+
+    manifest_module._reset_for_testing()
+    make_fake_app({"orders": "", "inventory": _QUICKSTART_SHAPED_APP["inventory"]})
+    _declare("fakeapp.orders", publishes=("OrderCreated",))
+    try:
+        flow = docs._render_event_flow_diagram([_module("orders"), _module("inventory")])
+    finally:
+        manifest_module._reset_for_testing()
+
+    assert "orders->>inventory: OrderCreated" in flow
+
+
 # ---------------------------------------------------------------------------
 # Full render + registration
 # ---------------------------------------------------------------------------

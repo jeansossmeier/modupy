@@ -204,8 +204,15 @@ def modulith_render_documentation(
 # ---------------------------------------------------------------------------
 
 
-def _event_edges(modules: list[ModuleInfo]) -> list[tuple[str, str, str]]:
-    """Manifest-derived (publisher, consumer, event) edges across modules."""
+def _event_edges(
+    modules: list[ModuleInfo], *, introspect: bool = False
+) -> list[tuple[str, str, str]]:
+    """Manifest-derived (publisher, consumer, event) edges across modules.
+
+    With ``introspect``, a module without a manifest contributes the events its
+    canvas lists (``_introspect_events``), except that the contracts module's
+    ``@event`` classes are definitions, so it publishes none.
+    """
     manifests = all_manifests()
     name_by_pkg = {m.package: m.name for m in modules}
     publishers: dict[str, set[str]] = defaultdict(set)
@@ -222,6 +229,16 @@ def _event_edges(modules: list[ModuleInfo]) -> list[tuple[str, str, str]]:
             publishers[event].add(name)
         for event in manifest.consumes:
             consumers[event].add(name)
+    if introspect:
+        contracts = _configured_contracts_module()
+        for module in modules:
+            if module.package in manifests:
+                continue
+            published, consumed = _introspect_events(module)
+            for event in published if module.name != contracts else ():
+                publishers[event].add(module.name)
+            for event in consumed:
+                consumers[event].add(module.name)
 
     edges: list[tuple[str, str, str]] = []
     for event in sorted(set(publishers) | set(consumers)):
@@ -380,7 +397,9 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     """Best-effort ``(published, consumed)`` event names via AST, no manifest.
 
     The documented introspection fallback: a module's ``@event``-decorated
-    classes are what it publishes (the canvas lists them as defined instead
+    classes, and each event it constructs as the first argument of a bare
+    ``publish(...)``/``publish_sync(...)`` call (``publish(OrderCreated(...))``),
+    are what it publishes (the canvas lists them as defined instead
     for the contracts module, which holds event types and publishes none); the
     event type annotated on the first parameter of each ``@listener`` handler
     is what it consumes. Names only
@@ -417,6 +436,15 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
                 params = [*node.args.posonlyargs, *node.args.args]
                 if params and (evt := _annotation_name(params[0].annotation)):
                     consumed.add(evt)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("publish", "publish_sync")
+                and node.args
+                and isinstance(node.args[0], ast.Call)
+                and (evt := _annotation_name(node.args[0].func))
+            ):
+                published.add(evt)
     return sorted(published), sorted(consumed)
 
 
@@ -477,7 +505,8 @@ def _render_event_flow_diagram(modules: list[ModuleInfo]) -> str:
             orders->>inventory: OrderCreated
             payments->>orders: PaymentReceived
 
-    Same data source as architecture diagram (manifests). Different shape.
+    Same data source as architecture diagram (manifests), plus, for a module
+    without a manifest, the events its canvas lists. Different shape.
     Sequence diagrams emphasize the temporal flow; component diagrams
     emphasize the topology.
     """
@@ -490,7 +519,7 @@ def _render_event_flow_diagram(modules: list[ModuleInfo]) -> str:
             lines.append(f"  participant {pid} as {module.name}")
         else:
             lines.append(f"  participant {module.name}")
-    for src, dst, event in _event_edges(modules):
+    for src, dst, event in _event_edges(modules, introspect=True):
         lines.append(f"  {_mermaid_id(src)}->>{_mermaid_id(dst)}: {event}")
     return "\n".join(lines) + "\n"
 
