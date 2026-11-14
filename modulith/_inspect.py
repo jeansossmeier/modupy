@@ -26,8 +26,9 @@ log level, ``1`` to echo boundary warnings, the ``--isolate`` module (empty for
 none), the app the command names and the output file.
 
 Importing the app runs code no worker runs, so it is bounded: an import still
-going after ``_APP_CHECK_SECONDS`` skips the warning, and the child exits
-without waiting for threads the import started.
+going after ``_APP_CHECK_SECONDS`` skips the warning. Whether it succeeds or
+fails, even by ``sys.exit()`` in a module, the child exits without waiting for
+threads a module's or the app's import started.
 """
 
 from __future__ import annotations
@@ -205,8 +206,19 @@ def _skip_slow_check(app_module: str) -> None:
 
 
 if __name__ == "__main__":
-    code = main(sys.argv[1:])
-    # Threads the app's import started would otherwise keep the command waiting.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(code)
+    code = 1
+    try:
+        code = main(sys.argv[1:])
+    except SystemExit as exc:  # sys.exit() in a module's import code
+        if exc.code is None or isinstance(exc.code, int):
+            code = exc.code or 0
+        else:
+            print(exc.code, file=sys.stderr)
+    except BaseException as exc:
+        sys.excepthook(type(exc), exc, exc.__traceback__)
+    finally:
+        # Threads a module's or the app's import started would otherwise keep
+        # the command waiting, after a failure too.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)

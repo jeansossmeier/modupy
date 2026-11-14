@@ -1042,6 +1042,40 @@ def test_run_processes_topology_fails_on_a_module_that_cannot_import(make_fake_a
     assert "orders is broken at import" in result.stderr
 
 
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param("import sys\nsys.exit('orders: DATABASE_URL is not set')", id="sys-exit"),
+        pytest.param("raise RuntimeError('orders: DATABASE_URL is not set')", id="exception"),
+    ],
+)
+def test_run_processes_topology_fails_fast_when_another_module_left_a_thread_running(
+    make_fake_app, monkeypatch, failure: str
+):
+    """A failed bootstrap ends the inspecting child at once, as a successful
+    one does, instead of waiting for a thread another module's import started."""
+    make_fake_app(
+        {
+            "inventory": "import threading\nthreading.Thread(target=threading.Event().wait).start()",
+            "orders": failure,
+        }
+    )
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+
+    async def must_not_supervise(specs, host, port, **kwargs):
+        pytest.fail("no worker may start for an application that fails to bootstrap")
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", must_not_supervise)
+
+    result = runner.invoke(app, ["run", "fakeapp:app", "--topology", "processes"])
+
+    assert result.exit_code == 1, result.output
+    assert "orders: DATABASE_URL is not set" in result.stderr
+
+
 _GUARDED_ORDERS = """
 from fastapi import APIRouter, Depends
 
