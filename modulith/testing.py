@@ -56,7 +56,7 @@ import pytest
 from . import manifest, markers
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator, Iterator
     from concurrent.futures import Future
     from typing import Any
 
@@ -519,13 +519,20 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_cmdline_main(config: pytest.Config) -> None:
-    """Keep pytest-xdist's looponfail off in an isolated child.
+    """Keep pytest-xdist's looponfail off in an isolated child, and give its
+    worker the parent's command line.
 
     An inherited ``-f`` in any spelling (``-vf``, ``--looponfail``) would rerun
-    the child's test on every file change until the timeout killed it.
+    the child's test on every file change until the timeout killed it. The
+    worker's config is rebuilt from this one's option values and positional
+    args alone, so the children it starts would lose every other CLI option.
     """
-    if os.environ.get(_ISOLATION_GUARD) == "1" and getattr(config.option, "looponfail", False):
+    if not getattr(config.option, "looponfail", False):
+        return
+    if os.environ.get(_ISOLATION_GUARD) == "1":
         config.option.looponfail = False
+    else:
+        config.option.modulith_parent_args = list(config.invocation_params.args)
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
@@ -604,34 +611,35 @@ def _child_plugin_args(config: pytest.Config) -> list[str]:
     return args
 
 
-@pytest.hookimpl(tryfirst=True)
+@pytest.hookimpl(wrapper=True, trylast=True)
 def pytest_runtest_makereport(
     item: pytest.Item, call: pytest.CallInfo[Any]
-) -> pytest.TestReport | None:
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
     """The call report of an isolated test, with the outcome its child recorded.
 
     Skip and xfail marks are evaluated in the child only, so the parent's own
-    report would read every such test as passed. Made here, ahead of pytest's
-    runner, so the makereport wrappers of other plugins (allure-pytest) read
-    the child's outcome too.
+    report would read every such test as passed. Edited in the innermost
+    makereport wrapper, so other plugins' plain implementations still run and
+    their wrappers (allure-pytest) read the child's outcome.
     """
+    report = yield
     child = item.stash.get(_CHILD_RECORD, None) if call.when == "call" else None
-    if child is None:
-        return None
-    report = pytest.TestReport.from_item_and_call(item, call)
-    report.outcome = child["outcome"]
-    longrepr = child["longrepr"]
-    report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
-    if child["wasxfail"] is not None:
-        report.wasxfail = child["wasxfail"]
+    if child is not None:
+        report.outcome = child["outcome"]
+        longrepr = child["longrepr"]
+        report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
+        if child["wasxfail"] is not None:
+            report.wasxfail = child["wasxfail"]
     return report
 
 
 def _phase_hook(item: pytest.Item, name: str) -> Any:
-    """*item*'s hook *name* without pytest's ``runner`` and ``skipping`` plugins.
+    """*item*'s hook *name* without pytest's ``runner``, ``skipping`` and (before
+    pytest 8) ``nose`` plugins.
 
-    Their implementations set up the test's fixtures, run its body and
-    evaluate its skip and xfail marks, all of which happen in the child. The
+    Their implementations set up the test's fixtures, run its body and its
+    nose-style setup and evaluate its skip and xfail marks, all of which happen
+    in the child. The
     other plugins' implementations still run here, so the state they keep
     for the reports of the isolated test is in place. Conftests that do not
     apply to the item stay out, as through ``item.ihook``.
@@ -640,7 +648,11 @@ def _phase_hook(item: pytest.Item, name: str) -> Any:
     applies = {impl.plugin for impl in getattr(item.ihook, name).get_hookimpls()}
     others = {impl.plugin for impl in getattr(pm.hook, name).get_hookimpls()} - applies
     return pm.subset_hook_caller(
-        name, remove_plugins=[*others, pm.get_plugin("runner"), pm.get_plugin("skipping")]
+        name,
+        remove_plugins=[
+            *others,
+            *filter(None, (pm.get_plugin(p) for p in ("runner", "skipping", "nose"))),
+        ],
     )
 
 
@@ -727,17 +739,26 @@ _CHILD_UNSAFE_OPTIONAL_VALUE_OPTS = {
 def _read_arg_files(args: typing.Iterable[str], config: pytest.Config) -> typing.Iterator[str]:
     """*args* with each ``@file`` that pytest read as more arguments (pytest
     8.2+) replaced by the file's lines, one argument each, as argparse reads
-    them. One that pytest took as a test target stays, for the positional filter."""
+    them. One that pytest took as a test target stays, for the positional
+    filter, and so does one that can no longer be read: the child then fails on
+    it as pytest would."""
+    if pytest.version_tuple < (8, 2):
+        yield from args
+        return
     for arg in args:
         if not arg.startswith("@") or arg in (config.option.file_or_dir or []):
             yield arg
             continue
         # argparse's encoding, the locale's before Python 3.12.
         fs_encoding = sys.version_info >= (3, 12)
-        text = (config.invocation_params.dir / arg[1:]).read_text(
-            encoding=sys.getfilesystemencoding() if fs_encoding else None,
-            errors=sys.getfilesystemencodeerrors() if fs_encoding else None,
-        )
+        try:
+            text = (config.invocation_params.dir / arg[1:]).read_text(
+                encoding=sys.getfilesystemencoding() if fs_encoding else None,
+                errors=sys.getfilesystemencodeerrors() if fs_encoding else None,
+            )
+        except (OSError, UnicodeError):
+            yield arg
+            continue
         yield from _read_arg_files(text.splitlines(), config)
 
 
@@ -769,7 +790,8 @@ def _forwarded_parent_args(config: pytest.Config) -> list[str]:
         [
             *config.getini("addopts"),
             *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
-            *config.invocation_params.args,
+            # In pytest-xdist's looponfail worker, see pytest_cmdline_main.
+            *getattr(config.option, "modulith_parent_args", config.invocation_params.args),
         ],
         config,
     ):
@@ -874,15 +896,16 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     env[_ISOLATION_GUARD] = "1"
     env.pop("PYTEST_ADDOPTS", None)  # forwarded, filtered, in argv instead
     # The child runs where the parent was started, so the relative paths it
-    # inherits (-c, --rootdir, --confcutdir, --ignore, ...) and its test's own
-    # resolve as in the parent; the nodeid is rootdir-relative, hence absolute.
-    path, sep, rest = item.nodeid.partition("::")
+    # inherits (-c, --rootdir, --confcutdir, --ignore, ...) resolve as in the
+    # parent. Its test is named by its file's path: the nodeid's is relative to
+    # the rootdir, and empty when the rootdir is not above the test.
+    _, sep, rest = item.nodeid.partition("::")
     argv = [
         sys.executable,
         "-m",
         "pytest",
         *_forwarded_parent_args(item.config),
-        f"{item.config.rootpath / path}{sep}{rest}",
+        f"{item.path}{sep}{rest}",
         *_child_plugin_args(item.config),
         "-p",
         "no:cacheprovider",

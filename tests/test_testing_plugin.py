@@ -520,6 +520,31 @@ def test_makereport_wrappers_see_the_childs_outcome(pytester) -> None:
     assert seen == _CHILD_OUTCOMES_IN_THE_REPORT
 
 
+def test_plain_makereport_hooks_run_for_every_phase_of_an_isolated_test(pytester) -> None:
+    """A plugin's plain makereport hook runs for each phase of an isolated
+    test, as of an inline one, whatever outcome its child had."""
+    pytester.makeconftest(
+        """
+        import os
+
+        def pytest_runtest_makereport(item, call):
+            if os.environ.get("MODULITH_ISOLATED_SUBPROCESS") != "1":
+                with open("phases.txt", "a") as fh:
+                    fh.write(f"{item.name} {call.when}\\n")
+        """
+    )
+    pytester.makepyfile(test_outcomes=_ISOLATED_OUTCOMES)
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(passed=1, skipped=3, xfailed=1, xpassed=1, failed=1)
+    phases: dict[str, list[str]] = {}
+    for line in (pytester.path / "phases.txt").read_text().splitlines():
+        name, when = line.split()
+        phases.setdefault(name, []).append(when)
+    assert phases == {name: ["setup", "call", "teardown"] for name in _CHILD_OUTCOMES_IN_THE_REPORT}
+
+
 def test_allure_records_the_childs_outcome(pytester) -> None:
     """allure-pytest takes a test's status from the report its makereport
     wrapper gets, so an isolated skip was recorded as passed."""
@@ -724,7 +749,14 @@ def test_isolated_child_that_exits_0_before_finishing_the_test_fails_the_parent(
         pytest.param("-p modulith", [], True, id="ini-entry-point-name"),
         pytest.param("", ["-p", "modulith.testing"], True, id="cli-module-path"),
         pytest.param(
-            "--disable-plugin-autoload -p modulith.testing", [], False, id="ini-autoload-flag"
+            "--disable-plugin-autoload -p modulith.testing",
+            [],
+            False,
+            id="ini-autoload-flag",
+            marks=pytest.mark.skipif(
+                pytest.version_tuple < (8, 4),
+                reason="--disable-plugin-autoload is new in pytest 8.4",
+            ),
         ),
     ],
 )
@@ -774,13 +806,10 @@ def test_isolated_child_receives_the_ini_addopts(pytester) -> None:
             parser.addoption("--flavor", default="plain")
         """
     )
-    # pytest-asyncio warns in pytest_configure when the loop scope is unset,
-    # and since pytest 9.2 an ini -W error filter already applies there.
-    pytester.makeini(
-        "[pytest]\n"
-        "addopts = --flavor=spicy --lf -W error::UserWarning\n"
-        "asyncio_default_fixture_loop_scope = function\n"
-    )
+    # Not UserWarning: since pytest 9.2 an ini -W error filter already applies
+    # to config-time warnings, as pytest-asyncio's about an unset (or, before
+    # 0.24, unknown) asyncio_default_fixture_loop_scope.
+    pytester.makeini("[pytest]\naddopts = --flavor=spicy --lf -W error::RuntimeWarning\n")
     pytester.makepyfile(
         test_addopts="""
         import warnings
@@ -793,8 +822,8 @@ def test_isolated_child_receives_the_ini_addopts(pytester) -> None:
         @pytest.mark.modulith_isolated
         def test_isolated(request):
             assert request.config.getoption("flavor") == "spicy"
-            with pytest.raises(UserWarning):
-                warnings.warn("an error under the ini -W", UserWarning)
+            with pytest.raises(RuntimeWarning):
+                warnings.warn("an error under the ini -W", RuntimeWarning)
         """
     )
 
@@ -1109,6 +1138,73 @@ def test_isolated_child_gets_an_argument_files_options_filtered(pytester) -> Non
     result.assert_outcomes(passed=2)
 
 
+def test_isolated_child_gets_an_at_value_as_is_from_a_pytest_without_argument_files(
+    monkeypatch, tmp_path
+) -> None:
+    """Before 8.2 pytest takes ``@alice`` as a plain value, so the child gets
+    it unread; no file of that name is opened."""
+    from types import SimpleNamespace
+
+    from modulith.testing import _forwarded_parent_args
+
+    monkeypatch.setattr(pytest, "version_tuple", (8, 1, 2))
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    config = SimpleNamespace(
+        getini=lambda name: [],
+        option=SimpleNamespace(file_or_dir=["test_a.py"]),
+        invocation_params=SimpleNamespace(args=("--owner", "@alice", "test_a.py"), dir=tmp_path),
+    )
+
+    assert _forwarded_parent_args(config) == ["--owner", "@alice"]  # type: ignore[arg-type]
+
+
+def test_an_argument_file_gone_mid_run_fails_only_the_isolated_test(pytester) -> None:
+    """The child reads an ``@file`` it cannot get the content of itself, so it
+    fails on it as pytest would, and the session goes on."""
+    if pytest.version_tuple < (8, 2):
+        pytest.skip("pytest reads @file arguments since 8.2")
+    pytester.makepyfile(
+        test_0_delete="""
+        import pathlib
+
+        def test_delete():
+            pathlib.Path("args.txt").unlink()
+        """,
+        test_1_isolated="""
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated():
+            pass
+
+        def test_after():
+            pass
+        """,
+    )
+    pytester.path.joinpath("args.txt").write_text("-v\n")
+
+    result = pytester.runpytest("@args.txt", "test_0_delete.py", "test_1_isolated.py")
+
+    result.assert_outcomes(passed=2, failed=1)
+    result.stdout.fnmatch_lines(["*isolated subprocess for *test_isolated exited 4*", "*args.txt*"])
+
+
+def test_isolated_test_outside_the_rootdir_runs_in_the_child(pytester) -> None:
+    """A ``--rootdir`` that is not above the test gives a nodeid without its
+    file; the child is still given the test's file, not the rootdir."""
+    pytester.mkdir("other")
+    pytester.mkdir("tests").joinpath("test_c.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.modulith_isolated\n"
+        "def test_isolated():\n    pass\n\n"
+        "def test_inline():\n    pass\n"
+    )
+
+    result = pytester.runpytest("--rootdir=other", "tests/test_c.py")
+
+    result.assert_outcomes(passed=2)
+
+
 def test_isolated_tests_appear_once_in_the_parents_json_report(pytester, monkeypatch) -> None:
     """pytest-json-report keeps per-phase state that its setup, call and
     teardown hooks create and its makereport hook reads, so an isolated test
@@ -1281,6 +1377,46 @@ def test_isolated_child_does_not_loop_on_an_inherited_looponfail(pytester, loopo
     result = pytester.runpytest()
 
     result.assert_outcomes(passed=1)
+
+
+def test_isolated_child_in_the_looponfail_worker_gets_the_cli_options(pytester) -> None:
+    """pytest-xdist's looponfail worker rebuilds its config from the option
+    values and the positional args alone; the child still gets the options
+    given on the command line."""
+    pytest.importorskip("xdist")
+    pytester.makeini("[pytest]\nmodulith_isolated_timeout = 60\n")
+    pytester.makeconftest(
+        """
+        import xdist.looponfail
+
+        def pytest_addoption(parser):
+            parser.addoption("--flavor", default="no")
+
+        def _one_round(config):
+            # The real worker session, run once instead of on every file change.
+            control = xdist.looponfail.RemoteControl(config)
+            control.loop_once()
+            print("looponfail failures:", control.failures)
+
+        xdist.looponfail.looponfail_main = _one_round
+        """
+    )
+    pytester.makepyfile(
+        test_flavor="""
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(request):
+            assert request.config.getoption("flavor") == "yes"
+
+        def test_inline(request):
+            assert request.config.getoption("flavor") == "yes"
+        """
+    )
+
+    result = pytester.runpytest_subprocess("-f", "--flavor=yes")
+
+    result.stdout.fnmatch_lines(["*2 passed*", "looponfail failures: []"])
 
 
 @pytest.mark.parametrize(
