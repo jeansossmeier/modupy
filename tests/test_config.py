@@ -152,6 +152,18 @@ def test_contracts_module_from_env_rejects_keyword(monkeypatch) -> None:
 # ----- Environment variables -------------------------------------------------
 
 
+def test_readme_env_var_promise_excepts_own_process(monkeypatch) -> None:
+    """own_process is a list and, like every non-scalar setting, has no env var,
+    so the README must not promise one for it."""
+    monkeypatch.setenv("MODULITH_OWN_PROCESS", "agent")
+    assert load_configuration().own_process == ()
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    promise = next(
+        line for line in readme.splitlines() if "can also come from an environment variable" in line
+    )
+    assert "own_process" in promise
+
+
 def test_env_vars_override_pyproject(tmp_path: Path, monkeypatch) -> None:
     """MODULITH_* env vars take priority over pyproject.toml."""
     (tmp_path / "pyproject.toml").write_text('[tool.modulith]\noutbox = "postgres"\n')
