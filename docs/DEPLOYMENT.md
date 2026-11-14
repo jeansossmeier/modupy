@@ -1834,7 +1834,9 @@ not yet read and acknowledged, and every entry after it. Entries a stopped
 worker has not read, a pending entry, and the run's own re-adds all count; on a
 stream with no group every entry counts. When the backlog reaches that limit,
 the rest stay in the dead stream, and the command names the target in the same
-error and exits 1. Run it again once the consumers have caught up. The rest of
+error and exits 1. Run it again once the consumers have caught up. With
+`MODULITH_STREAM_MAXLEN=1` half the cap is 0, so nothing fits: the command
+resubmits nothing to that stream, says to set it to at least 2, and exits 1. The rest of
 the stream is left for the events published after the run: once they fill it,
 they trim the oldest entries, unread re-adds included, as for any backlog (see
 the Redis durability caveat above). So run it while the consumers are running,

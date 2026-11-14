@@ -1212,6 +1212,26 @@ async def test_retry_re_adds_large_dead_letters_a_few_per_script_and_every_one(
     assert evals >= 10
 
 
+async def test_retry_with_a_max_stream_len_of_1_refuses_and_keeps_the_dead_letter(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Half of a cap of 1 is no room at all: the script asked Redis for the
+    first 0 entries, got nil back and failed, and the command printed a traceback."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=1)
+    try:
+        await _dead_letter_one(broker, _TARGET, "modulith-mod", b"poison")
+
+        with pytest.raises(DeadLetterRetryRefused) as refused:
+            await broker.retry_dead_letters()
+
+        assert await redis_client.xlen(_dlq(redis_key_prefix)) == 1
+    finally:
+        await broker.close()
+    assert "0 dead-lettered message(s) were resubmitted" in str(refused.value)
+    assert "max_stream_len=1 leaves no room" in str(refused.value)
+    assert "run it again" not in str(refused.value)
+
+
 async def test_retry_with_nothing_dead_returns_zero(
     redis_url, redis_client, redis_key_prefix
 ) -> None:

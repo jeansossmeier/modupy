@@ -981,13 +981,17 @@ class RedisStreamsBroker:
                     "deliver the message to all of them."
                 )
             if partial:
-                message += (
-                    f" Stopped early for want of room: {'; '.join(partial)}. A run re-adds only "
-                    "while the entries the consumer group has not read and acknowledged stay at "
-                    f"most {limit} (half of max_stream_len={self._max_stream_len}, at most "
-                    f"{_RETRY_MAX_BACKLOG}) and, where Redis must copy them to count them, at "
-                    f"most {_RETRY_SCRIPT_BYTES // 2**20} MiB, so new events fill the rest before "
-                    "a trim reaches them; run it again once the consumers have caught up."
+                message += f" Stopped early for want of room: {'; '.join(partial)}." + (
+                    " A run re-adds only while the entries the consumer group has not read and "
+                    f"acknowledged stay at most {limit} (half of max_stream_len="
+                    f"{self._max_stream_len}, at most {_RETRY_MAX_BACKLOG}) and, where Redis must "
+                    f"copy them to count them, at most {_RETRY_SCRIPT_BYTES // 2**20} MiB, so new "
+                    "events fill the rest before a trim reaches them; run it again once the "
+                    "consumers have caught up."
+                    if limit
+                    else " max_stream_len=1 leaves no room: a run keeps the entries the consumer "
+                    "group has not read and acknowledged at most half of it. Set max_stream_len "
+                    "(MODULITH_STREAM_MAXLEN) to at least 2 to resubmit any."
                 )
             raise DeadLetterRetryRefused(message)
         return resubmitted
