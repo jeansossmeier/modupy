@@ -2933,24 +2933,64 @@ def test_outbox_status_counts_rows_whose_listener_no_module_registers(
     ]
 
 
-def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(outbox_url_app) -> None:
+@pytest.mark.parametrize(
+    ("identifier", "options"),
+    [("connect", {}), ("connect", {"once": True}), ("do_connect", {})],
+    ids=["connect", "connect-once", "do-connect"],
+)
+def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
+    outbox_url_app, identifier: str, options: dict[str, bool]
+) -> None:
     """The application's own ``connect`` listener (the usual SQLite PRAGMA
-    hook) runs while a connection opens, but its error is the application's
-    bug, not a database that could not be reached."""
+    hook) or ``do_connect`` one (SQLAlchemy's hook for a fresh token) runs
+    while a connection opens, but its error is the application's bug, not a
+    database that could not be reached, however SQLAlchemy calls it:
+    ``once=True`` wraps it in a SQLAlchemy helper."""
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
 
-    def set_pragmas(dbapi_connection: object, record: object) -> None:
+    def hook(*_args: object) -> None:
         raise NameError("name 'undefined_helper' is not defined")
 
-    event.listen(Engine, "connect", set_pragmas)
+    event.listen(Engine, identifier, hook, **options)
     try:
         result = runner.invoke(app, ["outbox", "status"])
     finally:
-        event.remove(Engine, "connect", set_pragmas)
+        event.remove(Engine, identifier, hook)
 
     assert isinstance(result.exception, NameError), result.output
     assert "could not reach" not in result.output
+
+
+def test_a_refused_connection_stays_one_line_with_healthy_connect_listeners(
+    make_fake_app, monkeypatch
+) -> None:
+    """A ``do_connect`` listener runs, and returns, before the driver is
+    called: the refusal is still the server's."""
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    from conftest import _free_port
+
+    def hook(*_args: object) -> None:
+        pass
+
+    _point_both_stores_at(
+        f"postgresql+asyncpg://alice:TOPSECRET@127.0.0.1:{_free_port()}/app", monkeypatch
+    )
+    make_fake_app({"orders": ""})
+    event.listen(Engine, "do_connect", hook)
+    event.listen(Engine, "connect", hook)
+    try:
+        result = runner.invoke(app, ["outbox", "status"])
+    finally:
+        event.remove(Engine, "do_connect", hook)
+        event.remove(Engine, "connect", hook)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith("error: could not reach the database: ")
+    assert len(result.stderr.splitlines()) == 1, result.stderr
 
 
 def test_a_locked_sqlite_store_is_a_one_line_error(outbox_url_app, monkeypatch, tmp_path) -> None:
