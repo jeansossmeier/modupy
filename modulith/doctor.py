@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 import os
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -127,12 +128,17 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
         try:
             checks.append(check(_runtime))
         except Exception as exc:  # one broken check must not abort the rest
-            # The report's line for the check carries the error; a traceback
-            # (140 lines for an unreachable database) would bury the report.
+            # The report's line for the check carries the error and where it
+            # was raised; a traceback (140 lines for an unreachable database)
+            # would bury the report, so it is logged at DEBUG.
             logger.debug("doctor check %r failed", name, exc_info=True)
+            raised_at = traceback.extract_tb(exc.__traceback__)[-1]
             checks.append(
                 HealthCheck(
-                    name=name, status="error", summary=f"check raised: {str(exc) or repr(exc)}"
+                    name=name,
+                    status="error",
+                    summary=f"check raised: {str(exc) or repr(exc)} "
+                    f"({raised_at.filename}:{raised_at.lineno})",
                 )
             )
     return HealthReport(checks=checks)

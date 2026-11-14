@@ -7,6 +7,7 @@ import importlib.util
 import os
 import re
 import stat
+import struct
 import sys
 from os import PathLike
 from pathlib import Path
@@ -102,6 +103,35 @@ def _reject_foreign_owner(path: Path, info: os.stat_result, label: str) -> None:
     )
 
 
+# Linux's POSIX ACL extended attribute: a 4-byte header, then 8-byte
+# little-endian entries of tag, permission bits and user or group id.
+_ACL_USER, _ACL_GROUP, _ACL_MASK, _ACL_WRITE = 0x02, 0x08, 0x10, 0x02
+
+
+def _acl_lets_others_write(path: Path) -> bool:
+    """Whether a Linux POSIX ACL entry on ``path`` gives write access to a user
+    other than the effective user or root, or to a group other than theirs.
+
+    Other ACL systems (NFSv4, macOS) are not read.
+    """
+    if sys.platform != "linux":
+        return False
+    try:
+        acl = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    except OSError:  # no ACL beyond the mode bits, or no ACL support
+        return False
+    entries = [struct.unpack_from("<HHI", acl, offset) for offset in range(4, len(acl) - 7, 8)]
+    mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), _ACL_WRITE)
+    return any(
+        perm & mask & _ACL_WRITE
+        and (
+            (tag == _ACL_USER and who not in {os.geteuid(), 0})
+            or (tag == _ACL_GROUP and who != os.getegid())
+        )
+        for tag, perm, who in entries
+    )
+
+
 def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str) -> None:
     """Reject an ancestor another user could use to replace the state directory.
 
@@ -116,7 +146,8 @@ def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str)
       effective user's own group. That is the umask 002 / user-private-group
       layout (Ubuntu, Fedora), where the group holds only the user (the same
       trade-off as OpenSSH ``StrictModes``). Any other group-writable
-      directory is rejected.
+      directory is rejected;
+    - a POSIX ACL entry giving another user or group write access is rejected.
     """
     if os.name != "posix":
         return
@@ -141,6 +172,12 @@ def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str)
                 f"(mode {stat.S_IMODE(mode):04o}, uid {info.st_uid}, gid {info.st_gid}) "
                 "without the sticky bit, so they could replace the private directory "
                 "below it; tighten its permissions or choose another path."
+            )
+        if _acl_lets_others_write(directory):
+            raise ConfigurationError(
+                f"{label} ancestor directory {directory} has an ACL entry giving other "
+                "users write access, so they could replace the private directory below "
+                f"it; remove the entry (getfacl {directory} lists it) or choose another path."
             )
 
 

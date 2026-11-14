@@ -645,6 +645,73 @@ def test_dev_processes_topology_forwards_broker_options_to_workers(
     }
 
 
+def test_run_processes_workers_accept_the_broker_variables_it_generated(
+    make_fake_app, monkeypatch, tmp_path
+):
+    """Every broker_options key reaches the workers as MODULITH_BROKER_<KEY>,
+    and a worker running a built-in broker took those names for typos: a
+    third-party broker's ca_path became 'MODULITH_BROKER_CA_PATH' ->
+    'MODULITH_BROKER_HINT_PATH', so every worker exited and restarted forever
+    while the parent stayed up."""
+    make_fake_app(
+        {"orders": ""},
+        extra_files={"main.py": "from fastapi import FastAPI\napp = FastAPI()\n"},
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\nbroker = "kafka"\n\n[tool.modulith.broker_options]\n'
+        'bootstrap_servers = "k:9092"\nca_path = "/etc/ssl/kafka-ca.pem"\n'
+    )
+    monkeypatch.setenv("MODULITH_BROKER", "shm")
+    monkeypatch.setenv("MODULITH_BROKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+    captured: dict[str, object] = {}
+
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        captured["specs"] = specs
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+
+    result = runner.invoke(app, ["run", "fakeapp.main:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    from modulith.config import load_configuration
+    from modulith.supervisor import _build_worker_env
+
+    (spec,) = captured["specs"]
+    worker_env = _build_worker_env(spec)
+    assert worker_env["MODULITH_BROKER_CA_PATH"] == "/etc/ssl/kafka-ca.pem"
+    for name, value in worker_env.items():
+        monkeypatch.setenv(name, value)
+    # What modulith/_worker.py passes to configure().
+    cfg = load_configuration(package="fakeapp", auto_discover=False, topology="processes")
+    assert cfg.broker == "shm"
+
+
+def test_run_processes_rejects_a_misspelled_broker_variable_before_starting_workers(
+    make_fake_app, monkeypatch, tmp_path
+):
+    make_fake_app(
+        {"orders": ""},
+        extra_files={"main.py": "from fastapi import FastAPI\napp = FastAPI()\n"},
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\nbroker = "database"\n\n[tool.modulith.broker_options]\n'
+        'url = "sqlite+aiosqlite:///b.db"\n'
+    )
+    monkeypatch.setenv("MODULITH_BROKER_URLL", "sqlite+aiosqlite:///other.db")
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        pytest.fail("workers must not start")
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+
+    result = runner.invoke(app, ["run", "fakeapp.main:app", "--topology", "processes"])
+
+    assert result.exit_code == 1, result.output
+    assert "'MODULITH_BROKER_URLL' -> 'MODULITH_BROKER_URL'" in result.output
+
+
 def test_process_topology_resolves_shm_paths_once_before_worker_cwd_changes(
     make_fake_app, monkeypatch, tmp_path
 ):
@@ -2559,7 +2626,10 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
             "outbox_url",
         ),
         (
-            {**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "postgresql://alice:TOPSECRET@db:5432/app"},
+            {
+                **_OUTBOX_ENV,
+                "MODULITH_OUTBOX_URL": "postgresql+psycopg2://alice:TOPSECRET@db:5432/app",
+            },
             "outbox_url",
         ),
         ({**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "localhost:5432/app"}, "outbox_url"),
@@ -2568,7 +2638,10 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
             "NoSuchModuleError",
         ),
         (
-            {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgresql://alice:TOPSECRET@db/app"},
+            {
+                **_DATABASE_BROKER_ENV,
+                "MODULITH_BROKER_URL": "postgresql+psycopg2://alice:TOPSECRET@db/app",
+            },
             "psycopg2",
         ),
     ],
@@ -2825,6 +2898,47 @@ def test_outbox_status_counts_rows_whose_listener_no_module_registers(
         "no listener:   2",
         "  fakeapp.orders.on_ping_v1: 2",
     ]
+
+
+def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(outbox_url_app) -> None:
+    """The application's own ``connect`` listener (the usual SQLite PRAGMA
+    hook) runs while a connection opens, but its error is the application's
+    bug, not a database that could not be reached."""
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    def set_pragmas(dbapi_connection: object, record: object) -> None:
+        raise NameError("name 'undefined_helper' is not defined")
+
+    event.listen(Engine, "connect", set_pragmas)
+    try:
+        result = runner.invoke(app, ["outbox", "status"])
+    finally:
+        event.remove(Engine, "connect", set_pragmas)
+
+    assert isinstance(result.exception, NameError), result.output
+    assert "could not reach" not in result.output
+
+
+def test_a_locked_sqlite_store_is_a_one_line_error(outbox_url_app, monkeypatch, tmp_path) -> None:
+    """Another process holding the write lock past the busy wait is an
+    operational condition, not a bug: one line saying so, exit 1."""
+    import sqlite3
+
+    db = tmp_path / "app.db"
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{db}?timeout=0.1")
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        result = runner.invoke(app, ["outbox", "status"])
+    finally:
+        holder.close()
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "database is locked" in result.stderr
+    assert "Another process holds its write lock" in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
 
 
 @pytest.fixture
@@ -4998,6 +5112,31 @@ def test_broker_dead_letter_retry_all_exits_1_rather_than_trim_unread_events(
         assert client.xlen(stream) == 6
     finally:
         client.close()
+
+
+@pytest.mark.integration
+def test_broker_dead_letter_retry_all_reports_a_redis_timeout_in_one_line(
+    redis_dead_letter_project, redis_url, monkeypatch
+):
+    """A retry whose script outlived the client's socket timeout ended in a
+    redis TimeoutError traceback, although Redis went on to finish it."""
+    import redis
+
+    separator = "&" if "?" in redis_url else "?"
+    monkeypatch.setenv("REDIS_URL", f"{redis_url}{separator}socket_timeout=0.3")
+    client = redis.Redis.from_url(redis_url)
+    try:
+        # Reads still answer; the retry's script waits out the pause.
+        client.execute_command("CLIENT", "PAUSE", 3000, "WRITE")
+        result = runner.invoke(app, ["broker", "dead-letter", "--retry-all"])
+    finally:
+        client.execute_command("CLIENT", "UNPAUSE")
+        client.close()
+
+    assert result.exit_code == 1, result.output
+    assert result.stderr.startswith("error: the broker did not answer in time (")
+    assert result.stderr.count("\n") == 1
+    assert "Some may have been resubmitted: list them to see what is left." in result.stderr
 
 
 # ---------------------------------------------------------------------------

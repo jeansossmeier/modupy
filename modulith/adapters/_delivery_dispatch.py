@@ -8,10 +8,12 @@ import logging
 import math
 import time
 from collections import deque
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
-from .._consumer import is_foreign_event_type
+from .._consumer import is_foreign_event_type, listened_event_type_name
+from .._errors import exception_text
 from ..runtime import _PUBLISHER_MODULE_HEADER, _runtime
 from ._consumer_protocol import RECLAIMED_MID_DISPATCH, PollingBroker, log_dead_letter
 
@@ -434,21 +436,27 @@ class DeliveryDispatch:
         payload = cast(bytes, row["payload"])
         if not event_type:
             self._logger.warning("message %s missing event_type -- dead-lettering", row_id)
-            await self._dead_letter(row_id, "missing event_type", target)
+            await self._settle(row_id, self._dead_letter(row_id, "missing event_type", target))
             return
-        if is_foreign_event_type(event_type, self._bus):
+        own_name = (
+            listened_event_type_name(event_type, self._bus) if isinstance(event_type, str) else None
+        )
+        if own_name is None and is_foreign_event_type(event_type, self._bus):
             self._logger.debug(
                 "message %s has event type %s, which this module has no listener for -- completing",
                 row_id,
                 event_type,
             )
-            await self._ack(row_id, target)
+            await self._settle(row_id, self._ack(row_id, target))
             return
         try:
-            event = self._serializer.deserialize(payload, event_type)
+            # The worker's serializer allows each class by its own name only;
+            # a row under an old path that re-exports it is decoded under that.
+            event = self._serializer.deserialize(payload, own_name or event_type)
         except Exception as exc:
             self._logger.exception("undeserializable message %s -- dead-lettering", row_id)
-            await self._dead_letter(row_id, f"deserialize failed: {exc}", target)
+            error = f"deserialize failed: {exception_text(exc)}"
+            await self._settle(row_id, self._dead_letter(row_id, error, target))
             return
         dispatched_at = time.monotonic()
         try:
@@ -480,16 +488,30 @@ class DeliveryDispatch:
             return
         except Exception as exc:
             attempts = cast(int, row.get("attempts", 0))
+            error = exception_text(exc)
             self._logger.warning(
                 "dispatch failed for %s (attempt %d) -- %s",
                 row_id,
                 attempts + 1,
-                exc,
+                error,
             )
-            if await self._fail(row_id, str(exc), target):
-                self._log_if_last_attempt(row, event_type, target, str(exc))
+            if await self._fail(row_id, error, target):
+                self._log_if_last_attempt(row, event_type, target, error)
             return
-        await self._ack(row_id, target)
+        await self._settle(row_id, self._ack(row_id, target))
+
+    async def _settle(self, row_id: str, completion: Awaitable[None]) -> None:
+        """Await the ack or dead-letter of a row whose listener did not fail.
+
+        A stop that cancels it hands the row back uncharged, as it does a
+        cancelled listener: left claimed and marked started, the row would
+        be charged by the next reclaim and run alone as a crash suspect.
+        """
+        try:
+            await completion
+        except asyncio.CancelledError:
+            await self._release_interrupted(row_id, 0.0)
+            raise
 
     def _log_if_last_attempt(
         self, row: dict[str, Any], event_type: str, target: str, error: str

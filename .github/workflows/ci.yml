@@ -71,6 +71,46 @@ jobs:
           coverage report --fail-under=90
           coverage report --include='modulith/builtin/outbox.py' --fail-under=100
 
+  plugins:
+    name: pytest plugin compatibility
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install project with the test plugins
+        # `.[test-plugins]` layers pytest-xdist, pytest-reportlog, pytest-html,
+        # pytest-json-report, pytest-benchmark and allure-pytest on the suite
+        # extra. Only this job installs them.
+        run: uv pip install --system -e ".[test-plugins]"
+
+      - name: Run the pytest plugin's tests
+        # tests/test_testing_plugin.py importorskips each plugin, so a skip here
+        # means one went missing and its tests proved nothing: fail the job on
+        # skipped tests, on no passed tests, and on a failing pytest exit.
+        run: |
+          set -o pipefail
+          pytest tests/test_testing_plugin.py -v | tee pytest-plugins.log
+          summary=$(tail -n 1 pytest-plugins.log)
+          echo "summary line: $summary"
+          if ! echo "$summary" | grep -qE '[0-9]+ passed'; then
+            echo "::error::plugin lane reported no passed tests"
+            exit 1
+          fi
+          if echo "$summary" | grep -qE '[0-9]+ skipped'; then
+            echo "::error::plugin lane skipped tests — a test plugin is missing"
+            exit 1
+          fi
+
   shm:
     name: focused SHM (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}

@@ -174,9 +174,11 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
   your application's Alembic history in `alembic_version`. Before that table
   existed, modupy kept its revision in `alembic_version`; the next migration
   run moves it over and leaves your revisions there. A revision of yours named
-  like one of modupy's (`0001_initial`, `0002_broker_message`) is moved too
-  only if `event_publications` exists without its `claim_owner` column, the
-  state modupy's own install at that revision is in. After upgrading
+  like one of modupy's (`0001_initial`, `0002_broker_message`) counts as
+  modupy's, and is moved, only if `event_publications` exists without one of
+  the claim columns `0003` adds (`claim_owner`, `claim_token`, `claim_until`),
+  the state modupy's own install at that revision is in, or one whose `0003`
+  stopped halfway; enabling a named schema reads `public` the same way. After upgrading
   modupy, run `modulith migrate` again before the new version starts: the
   store maps each of its columns on every save, so against a table that lacks
   one each publish fails, and with a bound session that takes the business
@@ -577,7 +579,7 @@ MODULITH_BROKER_STATE_DIR=/var/lib/myapp/modulith \
   modulith run myapp.main:app --topology processes
 ```
 
-modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). Windows has no such checks.
+modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). On Linux, an ancestor with a POSIX ACL entry giving another user or group write access is refused too (`getfacl` lists the entries); other ACL systems are not read. Windows has no such checks.
 
 **Set `state_dir` for the SHM broker in production.** Without it, the `shm`
 store lives in a per-user directory named after a digest of the package's
@@ -756,7 +758,7 @@ retry_backoff_base_seconds = 0.05  # extra wait past the threshold after one del
 retry_backoff_cap_seconds = 5      # longest extra wait
 ```
 
-A worker reads every stream its module consumes with one `XREADGROUP`, which returns as soon as any of them has an entry, so `poll_block_ms` is how long an idle read waits, not how long an event waits.
+A worker reads every stream its module consumes with one `XREADGROUP`, which returns as soon as any of them has an entry, so `poll_block_ms` is how long an idle read waits, not how long an event waits. When that read fails, for example because one subscribed key is no longer a stream, the worker reads each stream on its own for that round, so only the broken stream stops delivering and `/health` reports it as `degraded`.
 
 The Redis client gets `socket_timeout = poll_block_ms / 1000 + 5` seconds (6 s by default) and `socket_keepalive = true`. `XREADGROUP BLOCK` is only a server-side timeout, so without these a hung server or a half-open connection would stall reads forever. Query options in `REDIS_URL` win over these defaults, for example `redis://cache:6379?socket_timeout=30&socket_keepalive=false`. Keep any `socket_timeout` you set above the block time, or every idle poll times out. With the timeout, a slow direct `publish()` raises `TimeoutError` instead of hanging.
 
@@ -952,10 +954,12 @@ drop privileges.
 
 Run `modulith` commands in the directory that holds `pyproject.toml`, the
 `WORKDIR` below. From a subdirectory, the CLI uses a `pyproject.toml` above it
-only when the current user or root owns it and no other user can write to it
-or its directory. A source tree bind-mounted from the host belongs to your
-host user, so a root container refuses it there: keep the working directory at
-the project root, or run the container as that user (`--user 1000:1000`).
+only when the current user or root owns it and every symlink on the way to it,
+and no other user can write to it or to the directories holding it and those
+symlinks, by mode bits or a Linux POSIX ACL entry. A source tree bind-mounted
+from the host belongs to your host user, so a root container refuses it there:
+keep the working directory at the project root, or run the container as that
+user (`--user 1000:1000`).
 
 ### Single-Process
 
@@ -1788,10 +1792,9 @@ class the message's `event_type` header names with the types the module listens
 to before deserializing, and acks (Redis Streams) or completes (database and SHM) such a
 message without dead-lettering it, logging it at DEBUG. A header that names a
 listened class by another path (an old module that re-exports it, which the
-worker has imported) is not such a type. The Redis Streams consumer delivers
-that message as the class. The database and SHM consumers dead-letter it,
-because the worker's serializer accepts only each class's own name, and a retry
-dead-letters it again. A message whose header
+worker has imported) is not such a type: every consumer delivers that message
+as the class, decoding it under the class's own name, the only one the worker's
+serializer accepts. A message whose header
 is missing, empty, undecodable or names a class the process has not loaded
 (including a class renamed or removed since publishing), or whose payload cannot
 be read, is still dead-lettered. In process-per-module topology this includes a
@@ -1825,15 +1828,23 @@ a target is resubmitted only when its stream has **one** consumer group. For a
 target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
 Each re-add trims the stream to `MODULITH_STREAM_MAXLEN` entries, oldest first,
-so a run re-adds entries, oldest first, only while the stream has room for them
-without trimming an entry its group has not yet read and acknowledged. Entries
-a stopped worker has not read, a pending entry, and the run's own re-adds all
-take up that room; on a stream with no group every entry counts as unread. When
-the room runs out, the rest stay in the dead stream, and the command names the
-target in the same error and exits 1. Run it again once the consumers have
-caught up. Events published after the run still trim the oldest entries once
-the stream is full, re-added ones included, as for any backlog (see the Redis
-durability caveat above), so run it while the consumers are running.
+so a run re-adds entries, oldest first, only while the group's backlog stays at
+most half of that cap, and at most 1000 entries: the oldest entry the group has
+not yet read and acknowledged, and every entry after it. Entries a stopped
+worker has not read, a pending entry, and the run's own re-adds all count; on a
+stream with no group every entry counts. When the backlog reaches that limit,
+the rest stay in the dead stream, and the command names the target in the same
+error and exits 1. Run it again once the consumers have caught up. The rest of
+the stream is left for the events published after the run: once they fill it,
+they trim the oldest entries, unread re-adds included, as for any backlog (see
+the Redis durability caveat above). So run it while the consumers are running,
+and with the workers' `MODULITH_STREAM_MAXLEN`: a larger value here lets the
+run leave more than half of the workers' cap unread. The 1000-entry limit keeps
+each of the command's Redis scripts short (a few milliseconds) however long the
+stream is. If Redis does not answer within the client's socket timeout, the
+command prints `error: the broker did not answer in time` and exits 1; the
+batch it was waiting on may have finished anyway, so list the dead letters to
+see what is left.
 
 **Consuming (every broker):**
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
@@ -2009,9 +2020,10 @@ A process a dead worker started (a fork-started pool child, say) can outlive it 
 Broker and outbox settings are covered in the topology sections above
 (`MODULITH_BROKER`, `MODULITH_BROKER_<KEY>`, `MODULITH_OUTBOX`,
 `MODULITH_OUTBOX_URL`). While a built-in broker runs, a `MODULITH_BROKER_<KEY>`
-spelled close to a real option, such as `MODULITH_BROKER_URLL`, stops startup
-with a "did you mean" hint instead of leaving the broker on its default; a name
-close to no option is left alone. `MODULITH_DB_URL` is not a runtime variable: it is the
+spelled close to an option that broker reads from the environment, such as
+`MODULITH_BROKER_URLL`, stops startup, under `modulith run` before any worker
+starts, with a "did you mean" hint instead of leaving the broker on its
+default; any other name is left alone. `MODULITH_DB_URL` is not a runtime variable: it is the
 sync-driver URL the raw Alembic command reads, and `modulith migrate` reads
 `outbox_url` instead. These are the remaining process-level knobs:
 

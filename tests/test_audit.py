@@ -119,6 +119,36 @@ def test_test_directories_are_not_module_candidates(tmp_path: Path) -> None:
     assert "test_orders.py" not in scanned
 
 
+def test_audit_reads_module_subpackages_named_like_build_output(tmp_path: Path) -> None:
+    """``build``, ``dist`` and ``venv`` are build output only directly under a
+    root that is not a package; in a module they are subpackages like any
+    other, whose cross-module imports count. A virtualenv in a module, known by
+    its ``pyvenv.cfg``, holds no application code."""
+    root = tmp_path / "myapp"
+    _write(root, "__init__.py", "")
+    _write(root, "orders/__init__.py", "")
+    _write(root, "orders/_internal.py", "def secret(): ...\n")
+    _write(root, "ci/__init__.py", "")
+    _write(root, "ci/build/__init__.py", "")
+    _write(root, "ci/build/runner.py", "from myapp.orders._internal import secret\n")
+    _write(root, "ci/localenv/pyvenv.cfg", "home = /usr/bin\n")
+    _write(
+        root,
+        "ci/localenv/lib/python3.13/site-packages/vendored.py",
+        "from myapp.orders._internal import secret\n",
+    )
+
+    result = audit_codebase(root)
+
+    assert [
+        (src, tgt, count, sample.relative_to(root).as_posix())
+        for src, tgt, count, sample in result.cross_module_imports
+    ] == [("ci", "orders", 1, "ci/build/runner.py")]
+    scanned = {p.name for files in result.proposed_modules.values() for p in files}
+    assert "runner.py" in scanned
+    assert "vendored.py" not in scanned
+
+
 def test_relative_cross_module_import_is_detected(tmp_path: Path) -> None:
     root = tmp_path / "app"
     _write(root, "__init__.py", "")

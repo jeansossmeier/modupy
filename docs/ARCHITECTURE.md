@@ -117,9 +117,10 @@ silently guess:
 
 - **Unknown scalar keys raise**, listing the valid keys — a typo can't silently
   no-op. So does a `broker_options` key the built-in broker it was written for
-  does not read: the broker its own source names or infers, not one an
-  environment variable switches to at deploy time. A third-party broker's
-  options are not checked.
+  does not read: the broker `pyproject.toml` or `configure()` names, not one an
+  environment variable switches to at deploy time. With no broker named there,
+  only a key no built-in broker reads raises. A third-party broker's options
+  are not checked.
 - **Only scalar fields have env vars.** The table-valued fields
   (`outbox_options`, `broker_options`, `workers`) come from
   `[tool.modulith.*]` subtables only. An empty-string env var is treated as
@@ -127,9 +128,9 @@ silently guess:
   parsed strictly (`1/true/yes` · `0/false/no`) — any other value raises rather
   than coercing garbage to `False`. Broker adapters additionally layer their
   own `MODULITH_BROKER_<KEY>` environment contract over `broker_options`.
-  While a built-in broker runs, such a name spelled close to one of their
-  options (`MODULITH_BROKER_URLL`) raises with a "did you mean" hint; a name
-  close to none is left alone, as an unknown subtable is.
+  While a built-in broker runs, such a name spelled close to an option it
+  reads there (`MODULITH_BROKER_URLL`) raises with a "did you mean" hint; any
+  other name is left alone, as an unknown subtable is.
 - **Subtable spellings are policed.** `[tool.modulith.outbox_options]` is the
   *only* outbox-options subtable; a `[tool.modulith.outbox]` subtable raises,
   pointing at `outbox_options` (`outbox` is the scalar adapter name).
@@ -758,7 +759,9 @@ An explicit networked broker. Producing side: `XADD` to the target stream
 with a bounded `MAXLEN`. Consuming side (`BrokerConsumer`, one per worker):
 creates the consumer group (`XGROUP CREATE`, idempotent), reads new messages
 with one `XREADGROUP` over all its streams, which returns as soon as any of them
-has an entry, `XACK`s on success, and reclaims messages a crashed consumer
+has an entry (when that read fails, say because one key is no longer a stream,
+the round reads each stream on its own, so only the broken one stops),
+`XACK`s on success, and reclaims messages a crashed consumer
 left pending via `XAUTOCLAIM` past an idle threshold — the at-least-once
 recovery path. A reclaim lists the idle entries with `XPENDING ... IDLE` and
 claims them one at a time, each just before its dispatch, with one Lua script
@@ -871,8 +874,11 @@ started), so a peer claims them on its next poll instead of after
 row back uncharged (`release_interrupted_claims`, database and SHM brokers) when
 the listener ran for less than `reclaim_stale_seconds * 10`; past that the row
 stays claimed and the reclaim charges it. A stop that lands during the renewal
-marking a row's dispatch started hands it back the same way, since its listener
-never ran.
+marking a row's dispatch started, or during the ack or dead-letter of a row no
+listener runs for (an event type the module has no listener for, or a poison
+row), hands it back the same way, since no listener ran. So does a stop that
+lands during the ack of a row whose listener returned; a consumer then delivers
+that row again.
 
 A charged reclaim does not hand the row out at once. Like `fail()`, it puts the
 row back to `pending` for the failure backoff, with the `last_error`
@@ -907,9 +913,10 @@ keeps starting rows. Past the deadline the claim lapses, so a peer's claim
 reclaims the stuck row, charges it and, after the failure backoff, delivers it
 again while the first call may still be running; the first call's completion is
 then fenced off and its result discarded. The consumer's own claims skip the rows
-its listeners still run (`exclude_ids` on `claim_batch`), so it never runs a
-listener twice beside itself, and without a peer the row waits for its listener
-or a restart.
+its listeners still run, whether their claim lapsed or a peer's charge put them
+back to `pending` (`exclude_ids` on `claim_batch`), so it never runs a listener
+twice beside itself, and without a peer the row waits for its listener or a
+restart.
 The consumer's health reports `degraded`, naming the stuck event type, target
 and row, and it logs one ERROR line per stuck row. While the worker runs, modupy cancels a listener only when it declares a
 budget with `@listener(timeout=...)`: past it an async listener gets

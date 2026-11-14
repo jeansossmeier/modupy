@@ -484,17 +484,34 @@ def test_named_schema_guard_ignores_unrelated_public_alembic_history(
 def test_named_schema_guard_rejects_modulith_public_alembic_history(
     clean_pg, isolated_pg_schema, monkeypatch
 ) -> None:
-    """A packaged revision identifies otherwise table-only history as managed."""
+    """A legacy install's revision in public's alembic_version is managed history."""
     url, engine = clean_pg
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)"))
-        conn.execute(text("INSERT INTO alembic_version VALUES ('0001_initial')"))
+    command.upgrade(_cfg(url), "0001_initial")
+    _legacy_alembic_version(engine, "0001_initial")
     monkeypatch.setenv("MODULITH_DB_SCHEMA", isolated_pg_schema)
 
-    with pytest.raises(SystemExit, match="alembic_version"):
+    with pytest.raises(SystemExit, match=r", alembic_version\)"):
         command.upgrade(_cfg(url), "head")
 
     assert isolated_pg_schema not in inspect(engine).get_schema_names()
+
+
+def test_named_schema_guard_ignores_a_public_business_0001_initial(
+    clean_pg, isolated_pg_schema, monkeypatch
+) -> None:
+    """With no modulith table beside it, the 0001_initial in public's
+    alembic_version is the application's, as the upgrade itself treats it,
+    yet it was counted as modulith's history and refused the named schema."""
+    url, engine = clean_pg
+    _legacy_alembic_version(engine, "0001_initial")
+    monkeypatch.setenv("MODULITH_DB_SCHEMA", isolated_pg_schema)
+
+    command.upgrade(_cfg(url), "head")
+
+    assert _versions(engine, "alembic_version") == {"0001_initial"}
+    assert {*_TABLES, *_BROKER_TABLES, "modulith_alembic_version"} == set(
+        inspect(engine).get_table_names(schema=isolated_pg_schema)
+    )
 
 
 def test_named_schema_guard_rejects_public_tables_with_stale_target_history(

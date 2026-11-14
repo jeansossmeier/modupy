@@ -380,6 +380,126 @@ def test_introspection_lists_only_event_classes_built_in_publish_calls(make_fake
     assert published == ["OrderCreated", "OrderShipped"]
 
 
+def test_event_flow_reads_the_events_of_a_single_file_contracts_module(make_fake_app) -> None:
+    """A contracts module may be one file, ``contracts.py``, as well as a
+    package: the events built from its classes count either way."""
+    from modulith import manifest as manifest_module
+
+    manifest_module._reset_for_testing()
+    make_fake_app(
+        {
+            "orders": """
+                from modulith import publish
+                from fakeapp.contracts import OrderCreated
+
+                async def place(order_id):
+                    await publish(OrderCreated(order_id))
+            """,
+            "shipping": """
+                from modulith import listener
+                from fakeapp.contracts import OrderCreated
+
+                @listener
+                async def on_created(event: OrderCreated) -> None: ...
+            """,
+        },
+        extra_files={"contracts.py": _defines_event("OrderCreated")},
+    )
+
+    flow = docs._render_event_flow_diagram([_module("orders"), _module("shipping")])
+
+    assert docs._introspect_events(_module("orders")) == (["OrderCreated"], [])
+    assert "orders->>shipping: OrderCreated" in flow
+
+
+def test_introspection_reads_aliased_events_and_the_event_keyword(make_fake_app) -> None:
+    """An event class imported under another name is listed under its own name,
+    and ``publish(event=...)``/``publish_sync(event=...)`` count like the
+    positional form. An alias applies only in the file that imports it."""
+    make_fake_app(
+        {
+            "contracts": _defines_event("OrderPaid")
+            + _defines_event("OrderShipped")
+            + _defines_event("OrderClosed"),
+            "orders": """
+                from modulith import publish
+                from modulith.sync import publish_sync
+                from fakeapp.contracts import OrderPaid as OP, OrderShipped, OrderClosed
+
+                async def place(order_id):
+                    await publish(OP(order_id))
+                    await publish(event=OrderShipped(order_id))
+                    publish_sync(event=OP.from_id(order_id), timeout=1)
+
+                def close(order_id):
+                    publish_sync(timeout=1, event=OrderClosed(order_id))
+            """,
+        },
+        extra_files={
+            "orders/other.py": """
+                from modulith import publish
+
+                def OP(order_id):
+                    return order_id
+
+                async def nudge(order_id):
+                    await publish(OP(order_id))
+            """,
+        },
+    )
+
+    published, _ = docs._introspect_events(_module("orders"))
+
+    assert published == ["OrderClosed", "OrderPaid", "OrderShipped"]
+
+
+def test_introspection_reads_a_listener_of_an_aliased_event_under_its_own_name(
+    make_fake_app,
+) -> None:
+    """A listener annotated with an event class imported under another name
+    consumes that class, also when the import comes after the listener."""
+    make_fake_app(
+        {
+            "contracts": _defines_event("OrderPaid") + _defines_event("OrderShipped"),
+            "shipping": """
+                from modulith import listener
+
+                @listener
+                async def on_paid(event: OP) -> None: ...
+
+                @listener
+                async def on_shipped(event: Shipped) -> None: ...
+
+                from fakeapp.contracts import OrderPaid as OP, OrderShipped as Shipped
+            """,
+        },
+    )
+
+    _, consumed = docs._introspect_events(_module("shipping"))
+
+    assert consumed == ["OrderPaid", "OrderShipped"]
+
+
+def test_render_parses_an_unparseable_contracts_file_once(
+    make_fake_app, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Every module's introspection reads the contracts module; one render
+    parses each of its files once, so a broken one is reported once."""
+    from modulith import manifest as manifest_module
+
+    manifest_module._reset_for_testing()
+    make_fake_app(
+        {"contracts": _defines_event("Ping"), "m1": "", "m2": "", "m3": ""},
+        extra_files={"contracts/broken.py": "def oops(:\n"},
+    )
+    modules = [_module(name) for name in ("contracts", "m1", "m2", "m3")]
+
+    with caplog.at_level(logging.WARNING, logger="modulith.docs"):
+        docs.modulith_render_documentation(modules, str(tmp_path / "out"))
+
+    assert sum("broken.py" in r.getMessage() for r in caplog.records) == 1
+
+
 def test_event_flow_ignores_publish_calls_in_a_modules_tests(make_fake_app) -> None:
     """A test inside a module that publishes an event to drive another module's
     listener does not make that module the event's publisher."""

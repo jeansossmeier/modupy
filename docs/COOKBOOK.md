@@ -1085,10 +1085,12 @@ that group's consumer receives it again and a group that already handled the
 message does not. The database, shm and redis-streams brokers support this
 command. On redis-streams a dead letter has no recorded error and `--retry-all` resubmits
 a target only when its stream has exactly one consumer group, because a
-re-added message reaches every group on the stream. It also re-adds only as many
-entries as the stream has room for under `max_stream_len` without trimming one
-the consumers have not read and acknowledged. It exits 1 naming any target it
-left entries of, so run it again once the consumers have caught up.
+re-added message reaches every group on the stream. It also re-adds only while
+the entries the consumers have not read and acknowledged, re-adds included, stay
+at most half of `max_stream_len` and at most 1000, so new events fill the rest
+before a trim reaches them; a larger burst still trims them, as for any
+backlog. It exits 1 naming any target it left entries of, so run it again once
+the consumers have caught up. Run it with the workers' `MODULITH_STREAM_MAXLEN`.
 
 With `broker = "database"`, a bare `@externalized` event's default target is
 `database:{event-fqn}`; pin one explicitly with
@@ -1129,7 +1131,9 @@ target's key if the group is the only one listed for it (an empty list is
 rejected) and otherwise remove the group from that key's list; a publish to a
 target with no key raises `ConfigurationError`.
 
-A consumer restart replays the retained messages 500 at a time, each page in
+A consumer start replays the retained messages its group has not received
+yet, so under `ttl_all_groups` a restart skips the ones it already got. It
+replays them 500 at a time, each page in
 its own transaction, so a publish to that target waits for at most one page
 rather than the whole replay, and a message published meanwhile can be
 claimed before older retained ones that are still waiting for their page. If

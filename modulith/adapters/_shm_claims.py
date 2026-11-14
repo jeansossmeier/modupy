@@ -77,11 +77,11 @@ def _target_filter(
     return f" AND p.target IN ({','.join('?' * len(names))})", names
 
 
-def _stale_filter(
+def _claim_filter(
     targets: list[str] | tuple[str, ...] | None,
     excluded: tuple[int, ...],
 ) -> tuple[str, tuple[str | int, ...]]:
-    """``_target_filter`` for the stale branch, also skipping the ``excluded`` deliveries."""
+    """``_target_filter``, also skipping the ``excluded`` deliveries."""
     clause, names = _target_filter(targets)
     if not excluded:
         return clause, names
@@ -104,9 +104,10 @@ def claim(
     """Atomically claim due pending work and abandoned stale claims.
 
     ``targets``, when given, restricts the claim to deliveries of
-    publications for those targets; the rest stay undelivered. The stale
-    claims of the deliveries named in ``exclude`` are not reclaimed: their
-    listener still runs in the caller.
+    publications for those targets; the rest stay undelivered. The deliveries
+    named in ``exclude`` are never claimed, stale or pending: their listener
+    still runs in the caller, and a peer's charged reclaim may have put one
+    back to pending meanwhile.
 
     A stale-claim reclaim bumps ``attempts`` only when the abandoned claim
     had started dispatching the row (``renew_claims(..., start_dispatch=True)``
@@ -212,17 +213,13 @@ def _merged_size_candidates(
             row_bytes = int(row["payload_bytes"]) + int(row["headers_bytes"] or 0)
             yield (row["available_at"], int(row["delivery_id"]), branch, row_bytes)
 
-    clause, names = _target_filter(targets)
+    clause, names = _claim_filter(targets, excluded)
     pending = _entries(
         conn.execute(_PENDING_SIZES_SQL.format(targets=clause), (group, now, *names, limit)),
         "pending",
     )
-    stale_clause, stale_names = _stale_filter(targets, excluded)
     stale = _entries(
-        conn.execute(
-            _STALE_SIZES_SQL.format(targets=stale_clause),
-            (group, now, cutoff, *stale_names, limit),
-        ),
+        conn.execute(_STALE_SIZES_SQL.format(targets=clause), (group, now, cutoff, *names, limit)),
         "stale",
     )
     merged = heapq.merge(pending, stale, key=lambda entry: (entry[0], entry[1]))
@@ -262,16 +259,15 @@ def _fetch_needed_rows(
     """Read full payload rows only for the exact ids the budget affords."""
     needed_pending = sum(1 for candidate in affordable if candidate[0] == "pending")
     needed_stale = len(affordable) - needed_pending
-    clause, names = _target_filter(targets)
+    clause, names = _claim_filter(targets, excluded)
     rows_by_id: dict[int, sqlite3.Row] = {}
     if needed_pending:
         pending_sql = _PENDING_ROWS_SQL.format(targets=clause)
         for row in conn.execute(pending_sql, (group, now, *names, needed_pending)):
             rows_by_id[int(row["delivery_id"])] = row
     if needed_stale:
-        stale_clause, stale_names = _stale_filter(targets, excluded)
-        stale_sql = _STALE_ROWS_SQL.format(targets=stale_clause)
-        for row in conn.execute(stale_sql, (group, now, cutoff, *stale_names, needed_stale)):
+        stale_sql = _STALE_ROWS_SQL.format(targets=clause)
+        for row in conn.execute(stale_sql, (group, now, cutoff, *names, needed_stale)):
             rows_by_id[int(row["delivery_id"])] = row
     return rows_by_id
 

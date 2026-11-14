@@ -624,6 +624,21 @@ def test_broker_url_redaction_fails_closed_for_unparseable_input(url: str) -> No
         ("url='redis://:TOPSECRET@cache:6379/0'", "url='redis://***@cache:6379/0'"),
         ("mysql+aiomysql://alice:TOP@SECRET@db/app", "<redacted broker URL>"),
         ("see https://sqlalche.me/e/20/e3q8 for details", None),
+        ("connect to redis://:TOP SECRET@cache failed", "connect to redis://***@cache failed"),
+        (
+            "connect to redis://:TOP SECRET@cache:6379 failed",
+            "connect to redis://***@cache:6379 failed",
+        ),
+        (
+            "connect to postgresql+asyncpg://alice:1234 5678@db/app failed",
+            "connect to postgresql+asyncpg://***@db/app failed",
+        ),
+        ("connect to redis://:1234 5678@cache failed", "connect to <redacted broker URL> failed"),
+        (
+            "connect to redis://alice:1234 5678@cache failed",
+            "connect to <redacted broker URL> failed",
+        ),
+        ("connect to redis://my user:pw@cache failed", "connect to <redacted broker URL> failed"),
     ],
 )
 def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
@@ -631,6 +646,44 @@ def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
 ) -> None:
     """The userinfo runs to the last ``@`` before the host, so a raw password
     holding a quote, a space or an ``@`` is masked whole."""
+    from modulith.config import _redact_urls
+
+    assert _redact_urls(text) == (text if redacted is None else redacted)
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        (
+            "could not connect to redis://cache:6379 ; ask ops@example.com",
+            "could not connect to <redacted broker URL>",
+        ),
+        (
+            "could not connect to redis://cache:6379; ask ops@example.com",
+            "could not connect to <redacted broker URL>",
+        ),
+        (
+            "broker_url redis://cache:6379 rejected (see @REDIS_URL docs)",
+            "broker_url <redacted broker URL> docs)",
+        ),
+        ("connect to redis://cache refused; mail ops@example.com", None),
+        (
+            "replica redis://primary:6379 user admin@corp failover redis://:pw@standby:6379/1",
+            "replica <redacted broker URL> failover redis://***@standby:6379/1",
+        ),
+        (
+            "redis://alice@cache is down, ping admin@corp",
+            "redis://***@cache is down, ping admin@corp",
+        ),
+    ],
+)
+def test_an_at_sign_in_the_words_after_a_url_is_not_read_as_its_userinfo(
+    text: str, redacted: str | None
+) -> None:
+    """Reading ``host:port ; ask ops@example.com`` as a userinfo would show
+    the wrong host, ``redis://***@example.com``, and it cannot be told from
+    ``alice:1234 5678@cache``, so the URL is masked whole up to the ``@``.
+    Words with no ``:`` before the ``@`` hold no password and stay."""
     from modulith.config import _redact_urls
 
     assert _redact_urls(text) == (text if redacted is None else redacted)
@@ -1160,6 +1213,65 @@ def test_broker_options_naming_no_broker_are_checked_against_every_builtin_one(
 
 
 @pytest.mark.parametrize(
+    ("subtable", "env", "overrides"),
+    [
+        (  # SPEC §10.2: the options in [tool.modulith.broker], the name from MODULITH_BROKER
+            '[tool.modulith.broker]\nurl = "redis://r:6379"\nstream_prefix = "app"\n',
+            {"MODULITH_BROKER": "redis-streams"},
+            {},
+        ),
+        (  # the same, the name from configure(broker=...)
+            '[tool.modulith.broker]\nurl = "redis://r:6379"\nmax_stream_len = 50000\n',
+            {},
+            {"broker": "redis-streams"},
+        ),
+        (  # DEPLOYMENT.md "B. Redis Streams Broker": the URL and the name in the environment
+            "[tool.modulith.broker_options]\npoll_block_ms = 1000\nreclaim_min_idle_ms = 60000\n",
+            {"MODULITH_BROKER": "redis-streams", "REDIS_URL": "redis://r:6379"},
+            {},
+        ),
+    ],
+)
+def test_redis_options_load_when_pyproject_sets_processes_topology_but_no_broker(
+    tmp_path: Path, monkeypatch, subtable: str, env: dict[str, str], overrides: dict[str, str]
+) -> None:
+    """The keys were checked against the broker pyproject.toml's topology and URL
+    would infer, database or shm, so the documented Redis setups failed at
+    startup naming a broker nobody runs."""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\ntopology = "processes"\n\n{subtable}'
+    )
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    assert load_configuration(**overrides).broker == "redis-streams"
+
+
+def test_misspelled_option_fails_when_pyproject_sets_processes_topology_but_no_broker(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\ntopology = "processes"\n\n'
+        '[tool.modulith.broker]\nurl = "redis://r:6379"\nstream_prefx = "app"\n'
+    )
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+
+    with pytest.raises(ConfigurationError, match=r"stream_prefx.*Did you mean.*'stream_prefix'"):
+        load_configuration()
+
+
+def test_configure_broker_options_are_checked_against_the_broker_pyproject_names(
+    tmp_path: Path,
+) -> None:
+    """The same key in pyproject.toml's own broker_options fails, so passing it
+    through configure() must not slip it past the broker pyproject.toml names."""
+    (tmp_path / "pyproject.toml").write_text('[tool.modulith]\nbroker = "database"\n')
+
+    with pytest.raises(ConfigurationError, match=r"for broker='database': \['hint_path'\]"):
+        load_configuration(broker_options={"url": "sqlite+aiosqlite:///b.db", "hint_path": "/x"})
+
+
+@pytest.mark.parametrize(
     ("broker", "options"),
     [
         ("database", {"url": "sqlite+aiosqlite:///b.db", "schema": "m", "retention_count": 5}),
@@ -1204,6 +1316,8 @@ def test_misspelled_builtin_broker_env_var_is_rejected_with_a_hint(
         ({"broker": "database"}, "MODULITH_BROKER_HINT_PATH", "/srv/b.hints"),
         # a name close to no option stays free, as an unknown subtable does
         ({"broker": "database"}, "MODULITH_BROKER_KAFKA_TOPIC", "events"),
+        # Redis reads poll_block_ms from broker_options only, under any spelling
+        ({"broker": "redis-streams"}, "MODULITH_BROKER_POLL_BLOCK_MSS", "50"),
         # blank counts as unset
         ({"broker": "database"}, "MODULITH_BROKER_URLL", " "),
     ],
@@ -1214,6 +1328,48 @@ def test_broker_env_vars_that_are_no_builtin_typo_load(
     monkeypatch.setenv(name, value)
 
     assert load_configuration(**overrides).broker == overrides["broker"]
+
+
+@pytest.mark.parametrize("broker", ["database", "shm", "redis-streams"])
+def test_consumer_group_env_var_is_rejected_as_removed(monkeypatch, broker: str) -> None:
+    """The hint pointed to MODULITH_BROKER_EXPECTED_CONSUMER_GROUPS, a
+    database-only option with another meaning, instead of saying that 0.11.0
+    removed consumer_group."""
+    monkeypatch.setenv("MODULITH_BROKER_CONSUMER_GROUP", "workers")
+
+    with pytest.raises(ConfigurationError, match=r"CONSUMER_GROUP.*removed in 0\.11\.0") as caught:
+        load_configuration(broker=broker)
+    assert "EXPECTED_CONSUMER_GROUPS" not in str(caught.value)
+
+
+def test_consumer_group_broker_option_is_rejected_as_removed(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\nbroker = "database"\n\n'
+        '[tool.modulith.broker_options]\nconsumer_group = "workers"\n'
+    )
+
+    with pytest.raises(
+        ConfigurationError, match=r"consumer_group was removed in 0\.11\.0"
+    ) as caught:
+        load_configuration()
+    assert "Did you mean" not in str(caught.value)
+
+
+def test_hint_for_options_naming_no_broker_says_which_brokers_read_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The broker those options were written for is unknown, so a hint may name
+    an option the running broker ignores; it says whose option it is."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\ntopology = "processes"\n\n'
+        "[tool.modulith.broker_options]\npoll_intervl_ms = 50\n"
+    )
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+
+    with pytest.raises(
+        ConfigurationError, match=r"'poll_intervl_ms' -> 'poll_interval_ms' \(database, shm\)"
+    ):
+        load_configuration()
 
 
 @pytest.mark.parametrize(
@@ -2169,6 +2325,113 @@ def test_the_refusal_names_the_file_at_fault_and_no_way_around_the_check(
     message = str(excinfo.value)
     assert f"its target {target} is owned by uid {foreign}, not the current user" in message
     assert "run modulith from" not in message
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_a_symlink_in_the_middle_of_the_chain_is_checked_like_the_first(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Whoever owns any link on the way to the file could point it at their own."""
+    from modulith.config import _reject_untrusted_pyproject
+
+    target = tmp_path / "mine.toml"
+    target.write_text(_PLANTED)
+    middle = tmp_path / "theirs.lnk"
+    middle.symlink_to(target)
+    link = tmp_path / "pyproject.toml"
+    link.symlink_to(middle)
+    foreign = os.getuid() + 1
+    real_lstat = Path.lstat
+
+    def lstat(path: Path) -> os.stat_result:
+        # The middle link as another account owns it; chown -h would need root.
+        info = real_lstat(path)
+        return os.stat_result((*info[:4], foreign, *info[5:10])) if path == middle else info
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _reject_untrusted_pyproject(link, os.stat(link))
+
+    assert f"the symlink {middle} it resolves through is owned by uid {foreign}" in str(
+        excinfo.value
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_a_symlink_on_the_way_in_a_directory_other_users_can_write_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Anyone who can write that directory can swap the link for their own."""
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").rename(tmp_path / "mine.toml")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "middle.lnk").symlink_to(tmp_path / "mine.toml")
+    shared.chmod(0o777)
+    (tmp_path / "pyproject.toml").symlink_to(shared / "middle.lnk")
+    monkeypatch.chdir(workdir)
+
+    with pytest.raises(ConfigurationError, match="lets other users replace") as excinfo:
+        load_configuration()
+
+    assert f"the directory {shared} " in str(excinfo.value)
+    assert not (tmp_path / "EXECUTED").exists()
+
+
+def _grant_write_by_acl(path: Path, uid: int) -> None:
+    """Give ``uid`` write access to ``path`` through a POSIX ACL entry."""
+    try:
+        result = subprocess.run(
+            ["setfacl", "-m", f"u:{uid}:rwx", str(path)], capture_output=True, text=True
+        )
+    except FileNotFoundError:
+        pytest.skip("setfacl is not installed")
+    if result.returncode:
+        pytest.skip(f"no POSIX ACL support here: {result.stderr.strip()}")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ACLs")
+@pytest.mark.parametrize("where", ["file", "directory"])
+def test_an_ancestor_pyproject_another_user_may_write_through_an_acl_is_refused(
+    where: str, tmp_path: Path, monkeypatch
+) -> None:
+    """The mode bits look private, but an ACL entry lets that user rewrite the
+    file or swap it out; the suggested chmod takes the grant away."""
+    project = tmp_path / "project"
+    project.mkdir()
+    workdir = _planted_project(project)
+    offender = project / "pyproject.toml" if where == "file" else project
+    _grant_write_by_acl(offender, os.getuid() + 1)
+    monkeypatch.chdir(workdir)
+
+    with pytest.raises(ConfigurationError, match="ACL") as excinfo:
+        load_configuration()
+
+    assert f"chmod go-w {offender}" in str(excinfo.value)
+    assert not (project / "EXECUTED").exists()
+    offender.chmod(offender.stat().st_mode & ~0o022)
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_root_is_not_told_to_take_a_file_over_when_its_directory_would_still_be_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """In a subdirectory of a project another user owns, a root-owned file
+    would still be refused for the directory that user owns, so the only
+    remedy offered is running modulith as that user."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    workdir = _planted_project(tmp_path)
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    assert "--user" in str(excinfo.value)
+    assert "make root own" not in str(excinfo.value)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")

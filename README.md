@@ -647,7 +647,7 @@ Every setting directly under `[tool.modulith]` except the `own_process` list can
 | `modulith outbox status` | counts incomplete, completed and dead-lettered events, and incomplete ones whose listener no module registers any more | operations |
 | `modulith outbox failing` | lists events that are failing but not yet dead-lettered, with their last error and next retry time | incidents |
 | `modulith outbox dead-letter` | lists dead-lettered events, or replays them with `--retry-all` | incidents |
-| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group, and only as many entries as fit beside the ones its consumers have not read yet, exiting 1 when it leaves some: run it again once they catch up) | incidents |
+| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group, and only while the entries its consumers have not read and acknowledged stay within half of `max_stream_len` and 1000, exiting 1 when it leaves some: run it again once they catch up; a burst of new events larger than the rest of the stream still trims unread re-adds) | incidents |
 | `modulith broker drop-group <group>` | removes a retired module's consumer group | operations |
 | `modulith extract <module>` | turns one module into a standalone service | splitting a service off |
 | `modulith k8s-manifest` | writes Kubernetes manifests, one Deployment per module | deploying |

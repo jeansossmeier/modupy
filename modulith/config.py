@@ -15,6 +15,7 @@ which defaults are active.
 from __future__ import annotations
 
 import difflib
+import errno
 import keyword
 import logging
 import math
@@ -245,7 +246,10 @@ def load_configuration(**overrides: Any) -> Configuration:
 
     # Validate before constructing — fail fast on typos and bad values.
     # broker_options has no environment variable: it comes whole from one source.
-    _validate(explicit, overrides if "broker_options" in overrides else pyproject)
+    _validate(
+        explicit,
+        {**pyproject, **overrides} if "broker_options" in overrides else {**overrides, **pyproject},
+    )
     for list_field in ("verify_disabled_rules", "own_process"):
         if list_field in explicit:
             explicit[list_field] = tuple(explicit[list_field])
@@ -310,14 +314,35 @@ def _redact_broker_url(url: object) -> str:
         return "<redacted broker URL>"
 
 
-# The userinfo runs to the last "@" before the path, so a raw password that
-# holds a quote, a space or an "@" is masked whole; the rest stops at either.
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#\n]*@)?[^\s'\"]*")
+# A raw password may hold a quote, a space or an "@", so the userinfo may run
+# past them to the last "@" before the path, and is masked whole; the rest
+# stops at a quote or a space. It reads as credentials when the text before
+# the first quote or space is "user:password" with a password that is not a
+# port number, or the host after the "@" goes on with a port, path or query.
+# Otherwise a host and port followed by words holding an "@" ("cache:6379 ;
+# ask ops@example.com") reads like "alice:1234 5678@cache": a span holding a
+# ":" up to an "@" ("unsure") is masked whole, never shown under the wrong host.
+_URL_IN_TEXT = re.compile(
+    r"""[A-Za-z][A-Za-z0-9+.-]*://
+    (?:
+        [^\s'"/?#@]*@
+      | [^\s'"/?#@:]*:(?=[^\s'"/?#@]*?[^\d\s'"/?#@;,])[^\n/?#]*@
+      | [^\n/?#]*@(?=[^\s'"/?#@:]*(?::\d|[/?#]))
+      | (?P<unsure>[^\n/?#:]*:[^\n/?#]*@)
+    )?
+    [^\s'"]*""",
+    re.VERBOSE,
+)
 
 
 def _redact_urls(text: str) -> str:
     """Redact every URL in an error message (see ``_redact_broker_url``)."""
-    return _URL_IN_TEXT.sub(lambda match: _redact_broker_url(match.group()), text)
+    return _URL_IN_TEXT.sub(
+        lambda match: (
+            "<redacted broker URL>" if match["unsure"] else _redact_broker_url(match.group())
+        ),
+        text,
+    )
 
 
 def _configured_broker_url(broker_options: object) -> str | None:
@@ -328,11 +353,6 @@ def _configured_broker_url(broker_options: object) -> str | None:
     env_dsn = _env_str("MODULITH_BROKER_DSN")
     if env_dsn is not None:
         return env_dsn
-    return _options_broker_url(broker_options)
-
-
-def _options_broker_url(broker_options: object) -> str | None:
-    """The connection URL ``broker_options`` itself names, ignoring the environment."""
     if isinstance(broker_options, dict):
         url = broker_options.get("url")
         if isinstance(url, str) and url:
@@ -765,32 +785,83 @@ def _read_pyproject_bytes(path: Path) -> bytes:
         return file.read()
 
 
+def _symlinks_followed(path: Path) -> list[Path]:
+    """Each symlink resolving ``path`` goes through, in order, each named by
+    its real location. Raises OSError for a symlink loop."""
+    links: list[Path] = []
+    resolved = Path(path.anchor)
+    pending = list(path.parts[1:])
+    while pending:
+        part = pending.pop(0)
+        if part == "..":
+            resolved = resolved.parent
+            continue
+        candidate = resolved / part
+        if not candidate.is_symlink():
+            resolved = candidate
+            continue
+        links.append(candidate)
+        if len(links) > 40:  # Linux's own limit
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+        target = Path(os.readlink(candidate))
+        if target.is_absolute():
+            resolved = Path(target.anchor)
+        pending[:0] = target.parts[1:] if target.is_absolute() else target.parts
+    return links
+
+
+def _replaceable_directory(directories: tuple[Path, ...]) -> Path | None:
+    """The first of ``directories`` whose owner or other writers could replace
+    what it holds, by the state directory's rules, or None."""
+    from .adapters._state_path import _reject_shared_writable_ancestors
+
+    for directory in dict.fromkeys(directories):
+        try:
+            _reject_shared_writable_ancestors((directory,), "pyproject.toml")
+        except ConfigurationError:
+            return directory
+    return None
+
+
 def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
     """Refuse a pyproject.toml above the cwd that another user could have placed.
 
     ``opened`` describes the file itself (a symlink's target). The rules are
     those of the broker state directory in ``modulith.adapters._state_path``:
-    the file, and a symlink to it, must belong to the current user or root,
-    and neither the file nor its directory may be writable by other users. A
-    group-writable one passes only in the user's own group (the umask 002
-    layout), and a directory with the sticky bit, like /tmp, passes. A
-    root-owned file is the usual container layout, an image copied in as root
-    and run as an unprivileged user; a root process gets no exemption, since
-    whoever owns the file could otherwise choose the code root runs.
+    the file, and every symlink on the way to it, must belong to the current
+    user or root, and no other user may write to the file, through its mode
+    bits or a POSIX ACL entry, nor to the directory holding it or any of those
+    symlinks. A group-writable one passes only in the user's own group (the
+    umask 002 layout), and a directory with the sticky bit, like /tmp,
+    passes. A root-owned file is the usual container layout, an image copied
+    in as root and run as an unprivileged user; a root process gets no
+    exemption, since whoever owns the file could otherwise choose the code
+    root runs.
     """
     if os.name != "posix":
         return
-    from .adapters._state_path import _reject_shared_writable_ancestors
+    from .adapters._state_path import _acl_lets_others_write
 
     euid = os.geteuid()
-    link = path.lstat()
-    is_link = stat.S_ISLNK(link.st_mode)
-    target = Path(os.path.realpath(path)) if is_link else path
-    subject = f"its target {target}" if is_link else "it"
+    links = [(link, link.lstat()) for link in _symlinks_followed(path)]
+    target = Path(os.path.realpath(path)) if links else path
+    subject = f"its target {target}" if links else "it"
+    directory = _replaceable_directory(
+        (path.parent, *(link.parent for link, _ in links), target.parent)
+    )
+    foreign_link = next(
+        ((link, info) for link, info in links if info.st_uid not in {euid, 0}), None
+    )
     owner: tuple[int, int] | None = None
-    if is_link and link.st_uid not in {euid, 0}:
-        offender, owner = path, (link.st_uid, link.st_gid)
-        problem = f"it is a symlink owned by uid {link.st_uid}"
+    if foreign_link is not None:
+        offender, info = foreign_link
+        owner = (info.st_uid, info.st_gid)
+        which = (
+            "it is a symlink"
+            if offender == path
+            else f"the symlink {offender} it resolves through is"
+        )
+        problem = f"{which} owned by uid {info.st_uid}"
     elif opened.st_uid not in {euid, 0}:
         offender, owner = target, (opened.st_uid, opened.st_gid)
         problem = f"{subject} is owned by uid {opened.st_uid}"
@@ -798,17 +869,22 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
         offender, problem = target, f"{subject} is writable by every user"
     elif opened.st_mode & stat.S_IWGRP and opened.st_gid != os.getegid():
         offender, problem = target, f"{subject} is writable by the users of group {opened.st_gid}"
+    elif _acl_lets_others_write(target):
+        offender, problem = target, f"{subject} has an ACL entry giving other users write access"
+    elif directory is not None:
+        info = directory.lstat()
+        offender = directory
+        which = "its directory" if directory == path.parent else "the directory"
+        if info.st_uid not in {euid, 0}:
+            owner = (info.st_uid, info.st_gid)
+            problem = f"{which} {offender} is owned by uid {info.st_uid}"
+        else:
+            detail = f"mode {stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid}"
+            if _acl_lets_others_write(directory):
+                detail += ", and an ACL entry giving other users write access"
+            problem = f"{which} {offender} lets other users replace it ({detail})"
     else:
-        try:
-            _reject_shared_writable_ancestors((path.parent,), "pyproject.toml")
-            return
-        except ConfigurationError:
-            info = path.parent.lstat()
-            offender = path.parent
-            problem = (
-                f"its directory {offender} lets other users replace it (mode "
-                f"{stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid})"
-            )
+        return
     if owner is None:
         remedy = f"let only its owner write to it: chmod go-w {offender}"
     elif euid:
@@ -816,10 +892,10 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
         remedy = f"make the current user or root own {offender}"
     else:
         problem += ", not the current user (root)"
-        remedy = (
-            f"run modulith as its owner (in a container, --user {owner[0]}:{owner[1]}) "
-            f"or make root own {offender}"
-        )
+        remedy = f"run modulith as its owner (in a container, --user {owner[0]}:{owner[1]})"
+        if directory is None:
+            # Otherwise a root-owned file would still be refused for its directory.
+            remedy += f" or make root own {offender}"
     # No "run modulith from there": the working directory's own file is
     # trusted, so that would import this same file.
     raise ConfigurationError(
@@ -1203,26 +1279,55 @@ _BUILTIN_BROKER_OPTION_KEYS = {
     },
 }
 _ALL_BUILTIN_BROKER_OPTION_KEYS = frozenset().union(*_BUILTIN_BROKER_OPTION_KEYS.values())
+# The built-in brokers reading each key, for a hint when the broker is unknown.
+_BROKER_OPTION_OWNERS = {
+    key: ", ".join(broker for broker, keys in _BUILTIN_BROKER_OPTION_KEYS.items() if key in keys)
+    for key in _ALL_BUILTIN_BROKER_OPTION_KEYS
+}
+# The keys each built-in broker also reads from MODULITH_BROKER_<KEY>: Redis
+# reads its consumer settings from broker_options only (redis_broker.py).
+_BUILTIN_BROKER_ENV_OPTION_KEYS = {
+    **_BUILTIN_BROKER_OPTION_KEYS,
+    "redis-streams": frozenset(
+        {
+            "url",
+            "stream_prefix",
+            "max_stream_len",
+            "dlq_max_stream_len",
+            "max_payload_bytes",
+            "retry_backoff_base_seconds",
+            "retry_backoff_cap_seconds",
+        }
+    ),
+}
+# Keys a release removed, explained instead of answered with a close name.
+_REMOVED_BROKER_OPTIONS = {
+    "consumer_group": (
+        "consumer_group was removed in 0.11.0: each module's workers join their own "
+        "group, modulith-<module>, and stream_prefix separates deployments sharing one Redis"
+    ),
+}
 
 
 def _validate_broker_option_keys(source: dict[str, Any], effective_broker: object) -> None:
     """Reject a ``broker_options`` key the broker it was written for does not read.
 
-    The keys are checked against the broker their own source (pyproject.toml or
-    ``configure()`` arguments) selects, by name or inferred from that source's
-    own topology and URL, so an environment variable that switches brokers at
-    deploy time does not fail options tuned for the configured one. Options
-    whose source selects no broker are checked against every built-in broker's
-    keys when a built-in broker runs. A third-party broker's are not checked.
+    ``source`` holds pyproject.toml and ``configure()`` arguments, the options'
+    own source winning, without environment variables. The keys are checked
+    against the broker it names, so an environment variable that switches
+    brokers at deploy time does not fail options tuned for the configured one.
+    When it names none, the broker may be named or inferred from the
+    environment alone (``MODULITH_BROKER``, a deploy URL), so the keys are
+    checked against every built-in broker's when a built-in broker runs, and a
+    hint says which brokers read the key it names. A third-party broker's are
+    not checked.
     """
     options = source.get("broker_options")
     if not isinstance(options, dict):
         return
     broker = source.get("broker")
-    if isinstance(broker, str):
-        broker = broker.strip()
-    elif source.get("topology") == "processes":
-        broker = "database" if _options_broker_url(options) is not None else "shm"
+    broker = broker.strip() if isinstance(broker, str) else None
+    owners = None
     if broker in _BUILTIN_BROKER_OPTION_KEYS:
         label, known = (
             f"broker_options keys for broker={broker!r}",
@@ -1230,54 +1335,87 @@ def _validate_broker_option_keys(source: dict[str, Any], effective_broker: objec
         )
     elif broker is None and effective_broker in _BUILTIN_BROKER_OPTION_KEYS:
         label, known = "broker_options keys", _ALL_BUILTIN_BROKER_OPTION_KEYS
+        owners = _BROKER_OPTION_OWNERS
     else:
         return
     unknown = {str(key) for key in options} - known
     if unknown:
-        raise ConfigurationError(_unknown_keys_message(label, unknown, known))
+        raise ConfigurationError(
+            _unknown_keys_message(
+                label, unknown, known, owners=owners, removed=_REMOVED_BROKER_OPTIONS
+            )
+        )
 
 
-def _validate_broker_env_names() -> None:
-    """Reject a ``MODULITH_BROKER_<NAME>`` spelled close to a built-in broker option.
+def _validate_broker_env_names(broker: str) -> None:
+    """Reject a ``MODULITH_BROKER_<NAME>`` spelled close to an option ``broker`` reads there.
 
-    A built-in broker reads each option from ``MODULITH_BROKER_<OPTION>``, so a
-    misspelled name would leave it on its default. Names are checked against
-    every built-in broker's options, since the CLI forwards a configuration's
-    options to its workers under these names. A name close to none stays free,
-    as an unknown subtable does: the environment is shared with other tools.
+    A built-in broker reads its options from ``MODULITH_BROKER_<OPTION>``
+    (Redis only some of them), so a misspelled name would leave it on its
+    default. The name of any built-in broker's option is accepted, since the
+    CLI forwards a configuration's options under these names, and so is a name
+    close to none that ``broker`` reads there, as an unknown subtable is: either
+    has no effect on it, and the environment is shared with other tools.
+
+    A worker ``modulith run`` supervises skips the check: it inherits the
+    environment its supervisor checked, plus a ``MODULITH_BROKER_<KEY>`` the
+    CLI made from every broker_options key, a third-party broker's included.
     """
-    options = sorted(_ALL_BUILTIN_BROKER_OPTION_KEYS)
-    known = {option.upper() for option in options}
-    suggestions = []
+    if os.environ.get("MODULITH_SUPERVISOR_PID"):
+        return
+    options = sorted(_BUILTIN_BROKER_ENV_OPTION_KEYS[broker])
+    known = {option.upper() for option in _ALL_BUILTIN_BROKER_OPTION_KEYS}
+    suggestions, removed = [], []
     for name, value in os.environ.items():
         suffix = name.removeprefix("MODULITH_BROKER_")
         if suffix == name or suffix in known or not value.strip():
             continue
+        if suffix.lower() in _REMOVED_BROKER_OPTIONS:
+            removed.append(f" {name!r}: {_REMOVED_BROKER_OPTIONS[suffix.lower()]}.")
+            continue
         close = difflib.get_close_matches(suffix.lower(), options, n=1)
         if close:
             suggestions.append(f"{name!r} -> 'MODULITH_BROKER_{close[0].upper()}'")
-    if suggestions:
+    if suggestions or removed:
+        guidance = (
+            f" Did you mean: {', '.join(sorted(suggestions))}? broker={broker!r} reads "
+            "each of these options from MODULITH_BROKER_<KEY>."
+            if suggestions
+            else ""
+        )
         raise ConfigurationError(
-            f"Unknown broker environment variables. Did you mean: {', '.join(sorted(suggestions))}? "
-            "A built-in broker reads each broker_options key from MODULITH_BROKER_<KEY>."
+            f"Unknown broker environment variables.{guidance}{''.join(sorted(removed))}"
         )
 
 
-def _unknown_keys_message(label: str, unknown: set[str], known: set[str] | frozenset[str]) -> str:
+def _unknown_keys_message(
+    label: str,
+    unknown: set[str],
+    known: set[str] | frozenset[str],
+    *,
+    owners: dict[str, str] | None = None,
+    removed: dict[str, str] | None = None,
+) -> str:
+    """``owners`` labels a suggested key with who reads it; ``removed`` explains
+    a key a release removed instead of suggesting a close one."""
+    removed = removed or {}
     suggestions = []
-    for key in sorted(unknown):
+    for key in sorted(unknown - removed.keys()):
         close = difflib.get_close_matches(key, sorted(known), n=1)
         if close:
-            suggestions.append(f"{key!r} -> {close[0]!r}")
+            owner = f" ({owners[close[0]]})" if owners else ""
+            suggestions.append(f"{key!r} -> {close[0]!r}{owner}")
     guidance = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
-    return f"Unknown {label}: {sorted(unknown)}. Valid keys: {sorted(known)}.{guidance}"
+    notes = "".join(f" {removed[key]}." for key in sorted(unknown & removed.keys()))
+    return f"Unknown {label}: {sorted(unknown)}. Valid keys: {sorted(known)}.{guidance}{notes}"
 
 
 def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None = None) -> None:
     """Validate config values, raising ConfigurationError with guidance.
 
-    ``broker_options_source`` is the source ``data["broker_options"]`` came
-    from, before environment variables applied; ``data`` itself by default.
+    ``broker_options_source`` holds the pyproject.toml and ``configure()``
+    values ``data["broker_options"]`` is checked against, before environment
+    variables applied; ``data`` itself by default.
     """
     # Catch typos — unknown keys would silently fail otherwise.
     known = {f.name for f in fields(Configuration)} - {"explicit_keys"}
@@ -1354,7 +1492,7 @@ def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None
         data if broker_options_source is None else broker_options_source, selected_broker
     )
     if selected_broker in _BUILTIN_BROKER_OPTION_KEYS:
-        _validate_broker_env_names()
+        _validate_broker_env_names(selected_broker)
     payload_cap_maximum = _SHM_MAX_PAYLOAD_BYTES if selected_broker == "shm" else MAX_PAYLOAD_BYTES
     _validate_max_payload_bytes(
         os.environ.get(_MAX_PAYLOAD_BYTES_ENV),

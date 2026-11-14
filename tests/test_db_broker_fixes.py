@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import event as sa_event
 from sqlalchemy import select
 
 import modulith.adapters.db_broker as db_broker_module
-from modulith import event
+from modulith import ConfigurationError, event
 from modulith.adapters.db_broker import (
     DatabaseBroker,
     DatabaseConsumer,
@@ -70,6 +73,131 @@ async def test_in_memory_broker_keeps_every_acknowledged_publish_beside_claims()
     assert len(acknowledged) == 200
     assert acknowledged - received - left == set()
     assert claim_errors == []
+
+
+async def test_cancelled_calls_never_drop_the_in_memory_database() -> None:
+    """A call cancelled mid-statement makes SQLAlchemy invalidate the pool's one
+    connection; the rows and subscription committed before it survive the
+    reconnect."""
+    broker = DatabaseBroker("sqlite+aiosqlite://")
+    invalidations = 0
+
+    def count_invalidation(*_args: Any) -> None:
+        nonlocal invalidations
+        invalidations += 1
+
+    sa_event.listen(broker.engine.sync_engine, "invalidate", count_invalidation)
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    for _ in range(3):
+        await broker.publish("orders.placed", b"x", {"event_type": "x.Y"})
+    published = 3
+    try:
+        for step in range(40):
+            publish = asyncio.ensure_future(
+                broker.publish("orders.placed", b"y", {"event_type": "x.Y"})
+            )
+            await asyncio.sleep(step * 0.0001)
+            publish.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await publish
+            # A cancel that lands during COMMIT cannot undo it, so a cancelled
+            # publish may still be stored.
+            rows = len(await _rows(broker))
+            assert rows in (published, published + 1)
+            published = rows
+
+            claim = asyncio.ensure_future(
+                broker.claim_batch(
+                    "modulith-billing",
+                    batch_size=5,
+                    consumer_name="c1",
+                    reclaim_stale_seconds=60,
+                )
+            )
+            await asyncio.sleep(step * 0.0001)
+            claim.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await claim
+            assert len(await _rows(broker)) == published
+    finally:
+        await broker.close()
+
+    assert invalidations > 0
+
+
+@pytest.mark.parametrize("on_file", [False, True], ids=["memory", "file"])
+async def test_a_burst_of_writes_waits_for_the_connection_outside_the_lock_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_file: bool
+) -> None:
+    """Concurrent writes take turns on SQLite's one pooled connection. Waiting
+    for that turn is no lock contention, so it does not use up the budget."""
+    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.05)
+    url = f"sqlite+aiosqlite:///{tmp_path / 'b.db'}" if on_file else "sqlite+aiosqlite://"
+    broker = DatabaseBroker(url)
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    try:
+        results = await asyncio.gather(
+            *(broker.publish("orders.placed", b"x", {"event_type": "x.Y"}) for _ in range(300)),
+            return_exceptions=True,
+        )
+        rows = await _rows(broker)
+    finally:
+        await broker.close()
+
+    assert [repr(r) for r in results if isinstance(r, BaseException)] == []
+    assert len(rows) == 300
+
+
+async def test_a_write_that_gets_no_connection_says_which_wait_ran_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(db_broker_module, "_SQLITE_CONNECTION_WAIT_S", 0.05)
+    broker = DatabaseBroker("sqlite+aiosqlite://")
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    try:
+        async with broker.engine.connect():
+            with pytest.raises(TimeoutError, match=r"no connection from the broker's pool"):
+                await broker.publish("orders.placed", b"x", {"event_type": "x.Y"})
+    finally:
+        await broker.close()
+
+
+async def test_a_write_that_never_gets_the_lock_says_which_budget_ran_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.1)
+    path = tmp_path / "b.db"
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{path}", engine_options={"busy_timeout_ms": 10})
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    lock = sqlite3.connect(path, isolation_level=None)
+    lock.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(TimeoutError, match=r"did not get its lock within .*busy_timeout_ms"):
+            await broker.publish("orders.placed", b"x", {"event_type": "x.Y"})
+    finally:
+        lock.rollback()
+        lock.close()
+        await broker.close()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgres://app:s3cret@db/app",
+        "postgresql+nosuchdriver://app:s3cret@db/app",
+        "postgresql://app:s3cret@db/app",
+        "not a url app:s3cret",
+    ],
+    ids=["unknown-dialect", "unknown-driver", "sync-or-missing-driver", "unparsable"],
+)
+def test_a_broker_url_no_engine_can_be_built_for_names_its_setting_without_the_password(
+    url: str,
+) -> None:
+    with pytest.raises(
+        ConfigurationError, match=r"^broker URL .+ cannot be used \(.*MODULITH_BROKER_URL"
+    ) as caught:
+        DatabaseBroker(url)
+    assert "s3cret" not in str(caught.value)
 
 
 @event

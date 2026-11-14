@@ -482,8 +482,9 @@ class ShmBroker:
 
         ``targets``, when given, restricts the claim to those targets, so
         deliveries for a target the consumer no longer consumes stay pending.
-        A stale claim of a delivery in ``exclude_ids`` is not reclaimed: the
-        caller is still running its listener.
+        A delivery in ``exclude_ids`` is never claimed, stale or pending: the
+        caller is still running its listener, and a peer's charged reclaim may
+        have put it back to pending meanwhile.
 
         A stale-claim reclaim bumps ``attempts`` only for a row whose
         dispatch had started (``renew_claims(..., start_dispatch=True)``);
