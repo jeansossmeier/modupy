@@ -623,7 +623,7 @@ When the runtime binds the store from `outbox_url`, it validates these keys and 
 | `max_retry_backoff_seconds` | 300 | cap on the backoff between attempts at one record |
 | `sqlite_wal` | unset | `true` puts a SQLite `outbox_url` database in WAL journal mode; any other database ignores it |
 
-Any other key in the table is accepted and ignored. An application that binds its own store passes the same settings to `outbox.configure(...)` as keyword arguments.
+Any other key in the table is rejected at startup with a `ConfigurationError` that suggests the closest valid key. An application that binds its own store passes the same settings to `outbox.configure(...)` as keyword arguments.
 
 ### 7.4 The Retry Loop
 

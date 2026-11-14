@@ -360,9 +360,10 @@ store from `outbox_url`: `claim_strategy`, `claim_lease_seconds`,
 alternatives). `sqlite_wal = true` switches a SQLite `outbox_url` database to
 WAL journal mode, so readers no longer block a commit. It is off by default, is
 ignored for other databases, persists in the database file, and cannot be used
-on network filesystems. Any other key in the table is accepted and ignored. An
-application that binds its own store, as the manual wiring below does, passes
-these settings to `outbox.configure()` as keyword arguments.
+on network filesystems. Any other key in the table is rejected at startup with
+a `ConfigurationError` that suggests the closest valid key. An application that
+binds its own store, as the manual wiring below does, passes these settings to
+`outbox.configure()` as keyword arguments.
 
 The raw Alembic command remains the alternative to `modulith migrate`. modupy
 ships its alembic config *inside* the installed package (your project needs no
