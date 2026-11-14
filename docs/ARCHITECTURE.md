@@ -129,8 +129,9 @@ silently guess:
   than coercing garbage to `False`. Broker adapters additionally layer their
   own `MODULITH_BROKER_<KEY>` environment contract over `broker_options`.
   While a built-in broker runs, such a name spelled close to an option it
-  reads there (`MODULITH_BROKER_URLL`) raises with a "did you mean" hint; any
-  other name is left alone, as an unknown subtable is.
+  reads there (`MODULITH_BROKER_URLL`) raises with a "did you mean" hint, and
+  `MODULITH_BROKER_CONSUMER_GROUP`, removed in 0.11.0, raises naming what replaced
+  it; any other name is left alone, as an unknown subtable is.
 - **Subtable spellings are policed.** `[tool.modulith.outbox_options]` is the
   *only* outbox-options subtable; a `[tool.modulith.outbox]` subtable raises,
   pointing at `outbox_options` (`outbox` is the scalar adapter name).
