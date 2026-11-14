@@ -482,8 +482,9 @@ Every 0.13.2 consumer already failed to decode these, which are refused too:
   (which JSON writes as `"true"`), in a `dict[int, X]`.
 
 Inside an abstract collection, a `TypedDict`, an `Optional[int]` or
-`Optional[float]` field, or a dict under an annotated class that is not a
-dataclass, which deliver such a value unchanged, it is still sent. A worker
+`Optional[float]` field, under `Any`, `object` or no annotation, or in a dict
+under an annotated class that is not a dataclass, which deliver such a value
+unchanged, it is still sent. A worker
 that several modules share fails the publish of such an event when a module
 in another process consumes it; it no longer keeps the event for its own
 listeners with a WARNING.

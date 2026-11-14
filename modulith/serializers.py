@@ -479,16 +479,21 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
     class are wrapped as ``{_UNION_TAG: <tag>, "value": ...}``. Inside an
     abstract collection (``tag_unions`` false) union values carry no tag, the
     bytes modulith 0.13.2 wrote there. Where decode raises on a value it
-    cannot rebuild (``checked``: not inside an abstract collection or a
-    ``TypedDict``, which deliver such a value as parsed JSON), a value of
+    cannot rebuild (``checked``: not under ``Any`` or no annotation, nor
+    inside an abstract collection or a ``TypedDict``, which deliver such a
+    value as parsed JSON), a value of
     another type than its annotation that decode would reject (``"abc"`` in
     an ``int`` field, a non-member in an Enum field, a dataclass whose fields
     its declared dataclass does not take) raises ``TypeError`` here instead.
     """
     hint = _unwrap_alias(hint)
-    if hint is Any or hint is object:
-        if isinstance(obj, dict):  # 0.13.2's bytes: each value encoded by its own type
-            return {key: _encode_field(key, value, None) for key, value in obj.items()}
+    if hint is None or hint is Any or hint is object:
+        checked = False  # decode hands a value with no type over as parsed JSON
+        if hint is not None and isinstance(obj, dict):  # 0.13.2's bytes: values by own type
+            return {
+                key: _encode_field(key, value, None, tag_unions, checked)
+                for key, value in obj.items()
+            }
         hint = None
     origin = typing.get_origin(hint)
     if origin is Union or origin is types.UnionType:

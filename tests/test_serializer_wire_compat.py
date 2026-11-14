@@ -282,6 +282,7 @@ case("T_date_dec", tuple[date, Decimal], (D, Decimal("1.1")))
 case("T_bare", tuple, (1, "a", None))
 case("T_arity", tuple[int, int], (1, 2, 3))
 case("T_arity_dt", tuple[int, int], (1, 2, DT))
+case("T_arity_bad", tuple[int, int], (1, 2, Item("a", "abc", Decimal("1"))))  # type: ignore[arg-type]
 case("T_list", tuple[int, ...], [1, 2])
 case("T_int_str_u", tuple[int | str, ...], (1, "a"))
 case("D_str_int", dict[str, int], {"a": 1})
@@ -305,6 +306,7 @@ case("D_userid_int", dict[UserId, int], {UserId(4): 1})
 case("D_str_any_dt", dict[str, Any], {"a": DT})
 case("D_str_any_ok", dict[str, Any], {"a": 1, "b": [1, "x"], "c": {"d": None}})
 case("D_str_any_dc", dict[str, Any], {"a": Labelled(1)})
+case("D_str_any_bad", dict[str, Any], {"a": Item("a", "abc", Decimal("1"))})  # type: ignore[arg-type]
 case("D_mixed_key", dict[Mixed, int], {Mixed.ONE: 1, Mixed.TWO: 2})
 case("D_str_int_str", dict[str, int | str], {"a": 1, "b": "x"})
 # abstract collections
@@ -342,6 +344,11 @@ case(
     collections.OrderedDict({"a": Decimal("1")}),
 )
 case("A_str_seq_union", dict[str, cabc.Sequence[int | str]], {"k": [1, "a"]})
+# A dict under Any inside an abstract collection: untagged and unchecked, as 0.13.2 wrote it.
+case("A_seq_any_dc", cabc.Sequence[Any], [{"line": Labelled(2)}])
+case("A_map_any_dc", cabc.Mapping[str, Any], {"k": {"line": Labelled("x")}})
+case("A_seq_dict_any", cabc.Sequence[dict[str, Any]], [{"a": {"line": Labelled(2)}}])
+case("A_seq_any_bad", cabc.Sequence[Any], [{"s": Item("a", "abc", Decimal("1"))}])  # type: ignore[arg-type]
 # Any / object / bare containers
 case(
     "X_any",
@@ -357,6 +364,7 @@ case(
     {1: "a"},
 )
 case("X_object", object, 1, DT)
+case("X_any_bad", Any, Item("a", "abc", Decimal("1")))  # type: ignore[arg-type]
 case("X_list", list, [1, "a"], [Decimal("1")], [(1, 2)])
 case("X_dict", dict, {"a": 1}, {1: "a"}, {"a": DT})
 case("X_typevar", T, DT, 5)
@@ -748,6 +756,7 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'T_bare[0]': (b'{"v":[1,"a",null]}', '(\'T_bare\', ((\'v\', (\'tuple\', ((\'int\', \'1\'), (\'str\', "\'a\'"), (\'NoneType\', \'None\')))),))'),
     'T_arity[0]': (b'{"v":[1,2,3]}', "('T_arity', (('v', ('tuple', (('int', '1'), ('int', '2')))),))"),
     'T_arity_dt[0]': (b'{"v":[1,2,"2024-05-06T07:08:09.123456"]}', "('T_arity_dt', (('v', ('tuple', (('int', '1'), ('int', '2')))),))"),
+    'T_arity_bad[0]': (b'{"v":[1,2,{"price":"1","qty":"abc","sku":"a"}]}', "('T_arity_bad', (('v', ('tuple', (('int', '1'), ('int', '2')))),))"),
     'T_list[0]': (b'{"v":[1,2]}', "('T_list', (('v', ('tuple', (('int', '1'), ('int', '2')))),))"),
     'T_int_str_u[0]': (b'{"v":[{"__modulith_union_type__":"builtins.int","value":1},{"__modulith_union_type__":"builtins.str","value":"a"}]}', '(\'T_int_str_u\', ((\'v\', (\'tuple\', ((\'int\', \'1\'), (\'str\', "\'a\'")))),))'),
     'D_str_int[0]': (b'{"v":{"a":1}}', '(\'D_str_int\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'int\', \'1\')),))),))'),
@@ -774,6 +783,7 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'D_str_any_dt[0]': (b'{"v":{"a":"2024-05-06T07:08:09.123456"}}', '(\'D_str_any_dt\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'str\', "\'2024-05-06T07:08:09.123456\'")),))),))'),
     'D_str_any_ok[0]': (b'{"v":{"a":1,"b":[1,"x"],"c":{"d":null}}}', '(\'D_str_any_ok\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'int\', \'1\')), (\'(\\\'str\\\', "\\\'b\\\'")\', (\'list\', ((\'int\', \'1\'), (\'str\', "\'x\'")))), (\'(\\\'str\\\', "\\\'c\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'d\\\'")\', (\'NoneType\', \'None\')),)))))),))'),
     'D_str_any_dc[0]': (b'{"v":{"a":{"label":{"__modulith_union_type__":"builtins.int","value":1}}}}', '(\'D_str_any_dc\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'label\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'__modulith_union_type__\\\'")\', (\'str\', "\'builtins.int\'")), (\'(\\\'str\\\', "\\\'value\\\'")\', (\'int\', \'1\'))))),))),))),))'),
+    'D_str_any_bad[0]': (b'{"v":{"a":{"price":"1","qty":"abc","sku":"a"}}}', '(\'D_str_any_bad\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'price\\\'")\', (\'str\', "\'1\'")), (\'(\\\'str\\\', "\\\'qty\\\'")\', (\'str\', "\'abc\'")), (\'(\\\'str\\\', "\\\'sku\\\'")\', (\'str\', "\'a\'"))))),))),))'),
     'D_mixed_key[0]': ("'!TypeError'", None),
     'D_str_int_str[0]': (b'{"v":{"a":{"__modulith_union_type__":"builtins.int","value":1},"b":{"__modulith_union_type__":"builtins.str","value":"x"}}}', '(\'D_str_int_str\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'int\', \'1\')), (\'(\\\'str\\\', "\\\'b\\\'")\', (\'str\', "\'x\'"))))),))'),
     'A_seq_int[0]': (b'{"v":[1,2]}', "('A_seq_int', (('v', ('list', (('int', '1'), ('int', '2')))),))"),
@@ -807,6 +817,10 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'A_defaultdict[0]': (b'{"v":{"a":"1"}}', '(\'A_defaultdict\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'str\', "\'1\'")),))),))'),
     'A_ordered[0]': (b'{"v":{"a":"1"}}', '(\'A_ordered\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'str\', "\'1\'")),))),))'),
     'A_str_seq_union[0]': (b'{"v":{"k":[1,"a"]}}', '(\'A_str_seq_union\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'k\\\'")\', (\'list\', ((\'int\', \'1\'), (\'str\', "\'a\'")))),))),))'),
+    'A_seq_any_dc[0]': (b'{"v":[{"line":{"label":2}}]}', '(\'A_seq_any_dc\', ((\'v\', (\'list\', ((\'dict\', ((\'(\\\'str\\\', "\\\'line\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'label\\\'")\', (\'int\', \'2\')),))),)),))),))'),
+    'A_map_any_dc[0]': (b'{"v":{"k":{"line":{"label":"x"}}}}', '(\'A_map_any_dc\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'k\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'line\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'label\\\'")\', (\'str\', "\'x\'")),))),))),))),))'),
+    'A_seq_dict_any[0]': (b'{"v":[{"a":{"line":{"label":2}}}]}', '(\'A_seq_dict_any\', ((\'v\', (\'list\', ((\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'line\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'label\\\'")\', (\'int\', \'2\')),))),))),)),))),))'),
+    'A_seq_any_bad[0]': (b'{"v":[{"s":{"price":"1","qty":"abc","sku":"a"}}]}', '(\'A_seq_any_bad\', ((\'v\', (\'list\', ((\'dict\', ((\'(\\\'str\\\', "\\\'s\\\'")\', (\'dict\', ((\'(\\\'str\\\', "\\\'price\\\'")\', (\'str\', "\'1\'")), (\'(\\\'str\\\', "\\\'qty\\\'")\', (\'str\', "\'abc\'")), (\'(\\\'str\\\', "\\\'sku\\\'")\', (\'str\', "\'a\'"))))),)),))),))'),
     'X_any[0]': (b'{"v":1}', "('X_any', (('v', ('int', '1')),))"),
     'X_any[1]': (b'{"v":"x"}', '(\'X_any\', ((\'v\', (\'str\', "\'x\'")),))'),
     'X_any[2]': (b'{"v":[1,"a"]}', '(\'X_any\', ((\'v\', (\'list\', ((\'int\', \'1\'), (\'str\', "\'a\'")))),))'),
@@ -818,6 +832,7 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'X_any[8]': (b'{"v":{"1":"a"}}', '(\'X_any\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'1\\\'")\', (\'str\', "\'a\'")),))),))'),
     'X_object[0]': (b'{"v":1}', "('X_object', (('v', ('int', '1')),))"),
     'X_object[1]': (b'{"v":"2024-05-06T07:08:09.123456"}', '(\'X_object\', ((\'v\', (\'str\', "\'2024-05-06T07:08:09.123456\'")),))'),
+    'X_any_bad[0]': (b'{"v":{"price":"1","qty":"abc","sku":"a"}}', '(\'X_any_bad\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'price\\\'")\', (\'str\', "\'1\'")), (\'(\\\'str\\\', "\\\'qty\\\'")\', (\'str\', "\'abc\'")), (\'(\\\'str\\\', "\\\'sku\\\'")\', (\'str\', "\'a\'"))))),))'),
     'X_list[0]': (b'{"v":[1,"a"]}', '(\'X_list\', ((\'v\', (\'list\', ((\'int\', \'1\'), (\'str\', "\'a\'")))),))'),
     'X_list[1]': (b'{"v":["1"]}', '(\'X_list\', ((\'v\', (\'list\', ((\'str\', "\'1\'"),))),))'),
     'X_list[2]': (b'{"v":[[1,2]]}', "('X_list', (('v', ('list', (('list', (('int', '1'), ('int', '2'))),))),))"),
@@ -1194,6 +1209,10 @@ DECODE_CHANGES: dict[str, Change] = {
         "('T_arity', (('v', ('tuple', (('int', '1'), ('int', '2'), ('int', '3')))),))",
         '0.13.2 dropped tuple items past the declared length; decode keeps them',
     ),
+    'T_arity_bad[0]': Change(
+        '(\'T_arity_bad\', ((\'v\', (\'tuple\', ((\'int\', \'1\'), (\'int\', \'2\'), (\'dict\', ((\'(\\\'str\\\', "\\\'price\\\'")\', (\'str\', "\'1\'")), (\'(\\\'str\\\', "\\\'qty\\\'")\', (\'str\', "\'abc\'")), (\'(\\\'str\\\', "\\\'sku\\\'")\', (\'str\', "\'a\'"))))))),))',
+        '0.13.2 dropped tuple items past the declared length; decode keeps them, in their JSON form',
+    ),
     'T_arity_dt[0]': Change(
         '(\'T_arity_dt\', ((\'v\', (\'tuple\', ((\'int\', \'1\'), (\'int\', \'2\'), (\'str\', "\'2024-05-06T07:08:09.123456\'")))),))',
         '0.13.2 dropped tuple items past the declared length; decode keeps them, in their JSON form',
@@ -1316,9 +1335,13 @@ UPGRADE_REFUSALS: dict[str, str] = {
 LOSSY: dict[str, str] = {
     'A_absset[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_defaultdict[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
+    'A_map_any_dc[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'A_mutseq_tuple[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_ordered[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
+    'A_seq_any_bad[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
+    'A_seq_any_dc[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'A_seq_dec_str[1]': "union items inside an abstract collection carry no tag, as on 0.13.2: '1.5' takes the first member, str",
+    'A_seq_dict_any[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'A_seq_int[1]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_seq_int[2]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_seq_union[1]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
@@ -1338,6 +1361,7 @@ LOSSY: dict[str, str] = {
     'C_str[3]': 'a UUID in a str field arrives as its string, as on 0.13.2',
     'DC_dict_in_item[1]': 'a dict in a dataclass field decodes as that dataclass, as on 0.13.2',
     'D_optstr_key[1]': "an Optional[str] key cannot tell a None key from the string 'null', which JSON writes for it",
+    'D_str_any_bad[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'D_str_any_dc[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'D_str_any_dt[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'DefaultsEvt': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
@@ -1348,6 +1372,7 @@ LOSSY: dict[str, str] = {
     'S_frozen_set[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'S_int_list[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'TD_plain[0]': "a value of another type than its annotation decodes as the annotation's type, as on 0.13.2",
+    'T_arity_bad[0]': 'a tuple item past the declared length has no annotation and keeps its JSON form',
     'T_arity_dt[0]': 'a tuple item past the declared length has no annotation and keeps its JSON form',
     'T_list[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'U_int_str[3]': "a value of another type than its annotation decodes as the annotation's type, as on 0.13.2",
@@ -1355,6 +1380,7 @@ LOSSY: dict[str, str] = {
     'X_any[6]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'X_any[7]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'X_any[8]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
+    'X_any_bad[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'X_box[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'X_box_int[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'X_box_item[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',

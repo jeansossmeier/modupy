@@ -347,8 +347,9 @@ Fields decode by their annotations:
   sent such a value and its consumers delivered it unchanged (the upgrade
   notes list these). Inside an abstract collection or a `TypedDict`, which
   deliver such a value as parsed JSON, in an `Optional[int]` or
-  `Optional[float]` field, and in a dict under an annotated class that is not
-  a dataclass, which decode hands over as is, it is sent as before.
+  `Optional[float]` field, and under `Any`, `object` or no annotation (at any
+  depth) or in a dict under an annotated class that is not a dataclass, which
+  decode hands over as is, it is sent as before.
 - A dict key, which JSON always writes as a string, decodes by the key
   annotation: `int`, `float` and `bool` keys parse back, a union key takes
   the first member that decodes it, and the `"null"` a `None` key becomes
