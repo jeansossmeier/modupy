@@ -42,6 +42,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.convertors import PathConvertor, register_url_convertor
 from starlette.datastructures import Headers
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ._worker import NONCE_HEADER, identity_proof
@@ -53,6 +54,9 @@ _DOWN_RETRY_SECONDS = 5.0
 DEFAULT_IDENTITY_PROBE_TIMEOUT = 30.0
 _MAX_HEALTH_BODY_BYTES = 64 * 1024
 _PROBE_MAX_CONNECTIONS = 100
+# Under the 5 s keep-alive uvicorn gives a worker by default, so the proxy never
+# reuses an idle connection just as its worker closes it.
+_KEEPALIVE_EXPIRY = 4.0
 _T = TypeVar("_T")
 
 
@@ -243,7 +247,9 @@ def create_proxy_app(
     ``"proxy connection pool exhausted"``, logged with the pool's name; the
     backend is not marked down.
     Both clients ignore ``HTTP_PROXY``/``ALL_PROXY`` and related environment
-    variables and always connect to the worker directly.
+    variables and always connect to the worker directly, and close a connection
+    left idle for 4 s, before a worker's own 5 s keep-alive timeout (uvicorn's
+    default) can close it just as it is reused.
 
     ``timeout`` configures the httpx client's request timeout. Defaults to
     ``httpx.Timeout(5.0, read=None)`` — finite connect/write/pool timeouts
@@ -323,7 +329,8 @@ def create_proxy_app(
 
     The proxy never follows a backend redirect, whatever the client's own
     ``follow_redirects`` setting: the redirect reaches the caller intact, with
-    its ``Location`` and ``Set-Cookie``.
+    its ``Location`` and ``Set-Cookie``. A worker's ``Date`` and ``Server``
+    headers are not forwarded: the server running the proxy adds its own.
 
     No client stores upstream cookies: both owned clients, and an injected
     ``client`` (whose jar is replaced), refuse every ``Set-Cookie``, so one
@@ -352,7 +359,9 @@ def create_proxy_app(
         if client is not None
         else httpx.AsyncClient(
             timeout=2.0,
-            limits=httpx.Limits(max_connections=probe_max_connections),
+            limits=httpx.Limits(
+                max_connections=probe_max_connections, keepalive_expiry=_KEEPALIVE_EXPIRY
+            ),
             trust_env=False,
         )
     )
@@ -638,14 +647,15 @@ def create_proxy_app(
                 return JSONResponse(body, status_code=503)
             return body
 
-    # ``include_in_schema=False``: FastAPI derives one operation id per *route*
-    # but emits one OpenAPI operation per *method*, so a single multi-method
-    # route yields seven operations sharing one id and FastAPI warns
-    # ("Duplicate Operation ID") once per collision while building the schema.
-    # A catch-all that forwards opaque bytes has nothing to describe anyway.
+    # ``methods=[]``: a route with no methods matches every one, so PROPFIND,
+    # QUERY or any other method reaches the worker, whose own route decides;
+    # ``operation_id`` spares FastAPI deriving one, which needs a method.
+    # ``include_in_schema=False``: a catch-all that forwards opaque bytes has
+    # nothing to describe.
     @app.api_route(
         "/{path:any_path}",
-        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+        methods=[],
+        operation_id="proxy",
         include_in_schema=False,
     )
     async def proxy(request: Request, path: str) -> Response:
@@ -707,11 +717,15 @@ def create_proxy_app(
         # (single-request unbounded-memory DoS otherwise).
         chunks: list[bytes] = []
         received = 0
-        async for chunk in request.stream():
-            received += len(chunk)
-            if max_request_body_bytes is not None and received > max_request_body_bytes:
-                return JSONResponse({"detail": "request body too large"}, status_code=413)
-            chunks.append(chunk)
+        try:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if max_request_body_bytes is not None and received > max_request_body_bytes:
+                    return JSONResponse({"detail": "request body too large"}, status_code=413)
+                chunks.append(chunk)
+        except ClientDisconnect:
+            # Gone mid-upload: nothing to forward, and no one to answer.
+            return Response(status_code=499)
         body = b"".join(chunks)
         # Build from .raw (a list, not a dict) so a client sending the same
         # header twice (e.g. two Cookie lines) forwards both — dict(request.
@@ -748,6 +762,14 @@ def create_proxy_app(
                 ("x-forwarded-port", str(_listening_port(request.scope))),
             ]
         )
+        # httpx merges its client's own defaults (User-Agent, Accept,
+        # Accept-Encoding, Connection) into every request it builds; the worker
+        # gets only these headers, plus the Host and framing httpx derives.
+        forwarded_names = {k.lower() for k, _ in fwd_headers} | {
+            "host",
+            "content-length",
+            "transfer-encoding",
+        }
         attempts = max(1, connect_retry_attempts)
         while True:
             # Log-only rendering; never parsed. The request itself is built from
@@ -774,6 +796,8 @@ def create_proxy_app(
                     exc,
                 )
                 return JSONResponse({"detail": "invalid request"}, status_code=400)
+            for name in set(upstream_req.headers) - forwarded_names:
+                del upstream_req.headers[name]
             # Answer given when this replica fails before it can have received
             # the request and no other replica is left.
             failover = JSONResponse({"detail": "backend unreachable"}, status_code=502)
@@ -865,6 +889,7 @@ def create_proxy_app(
                         _filter_headers(_header_pairs(upstream_resp.headers.raw)),
                         backend,
                     )
+                    if k.lower() not in _SERVER_ADDED_HEADERS
                 ]
                 return response
             tried.add(backend)
@@ -910,6 +935,11 @@ _DROPPED_FORWARDING_HEADERS = frozenset(
 )
 
 
+# The server running the proxy adds its own to every response, as the worker's
+# did; forwarding the worker's would send the client two of each.
+_SERVER_ADDED_HEADERS = frozenset({"date", "server"})
+
+
 def _header_pairs(raw: list[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
     """Decode a raw ASGI/httpx header list into (name, value) pairs.
 
@@ -950,14 +980,25 @@ def _relativize_location(headers: list[tuple[str, str]], backend_url: str) -> li
     scheme+authority yields a relative Location the client resolves against
     the authority it actually asked for. A redirect to anywhere else (an
     external site) is left alone.
+
+    A path a browser would read as scheme-relative (``//host/...``, or
+    ``/\\host/...`` since browsers treat ``\\`` as ``/``) gets a ``/.`` prefix,
+    which resolves to that same path on the client's authority, as it would
+    served directly, instead of to ``host``.
     """
     prefix = backend_url.rstrip("/")
     return [
-        (name, value[len(prefix) :] or "/")
+        (name, _same_authority_path(value[len(prefix) :]))
         if name.lower() == "location" and (value == prefix or value.startswith(prefix + "/"))
         else (name, value)
         for name, value in headers
     ]
+
+
+def _same_authority_path(path: str) -> str:
+    if path[1:2] in ("/", "\\"):
+        return "/." + path
+    return path or "/"
 
 
 def _body_too_large(request: Request, limit: int | None) -> JSONResponse | None:
@@ -1086,8 +1127,9 @@ def _backend_pools(rules: list[RoutingRule], limit: int) -> dict[str, httpx.Asyn
     bundle each time, about 0.1 s per backend.
     """
     tls = httpx.create_ssl_context()
+    limits = httpx.Limits(max_connections=limit, keepalive_expiry=_KEEPALIVE_EXPIRY)
     return {
-        url: httpx.AsyncHTTPTransport(verify=tls, limits=httpx.Limits(max_connections=limit))
+        url: httpx.AsyncHTTPTransport(verify=tls, limits=limits)
         for url in {url for rule in rules for url in rule.backend_urls}
     }
 

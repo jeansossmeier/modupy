@@ -17,7 +17,7 @@ import json
 import warnings
 from collections.abc import MutableMapping
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 import pytest
@@ -136,6 +136,26 @@ def test_proxy_forwards_post_body(proxy_app) -> None:
         resp = client.post("/orders/echo", json={"x": 1})
     assert resp.status_code == 200
     assert resp.json() == {"got": {"x": 1}}
+
+
+@pytest.mark.parametrize("method", ["PROPFIND", "QUERY", "TRACE"])
+def test_proxy_forwards_any_method_a_worker_route_accepts(method: str) -> None:
+    """The catch-all listed seven methods, so the proxy answered 405 for any
+    other one, though the module's own route accepts it in a single process."""
+    up = FastAPI()
+
+    @up.api_route("/orders/dav", methods=["PROPFIND", "QUERY", "TRACE"])
+    async def dav(request: Request) -> dict[str, str]:
+        return {"method": request.method}
+
+    app = create_proxy_app(
+        [RoutingRule("/orders", "http://orders-worker")],
+        client=httpx.AsyncClient(transport=httpx.ASGITransport(app=up)),
+    )
+    with TestClient(app) as client:
+        resp = client.request(method, "/orders/dav")
+
+    assert (resp.status_code, resp.json()) == (200, {"method": method})
 
 
 def test_proxy_returns_404_for_unmatched_path(proxy_app) -> None:
@@ -423,6 +443,37 @@ def _recording_proxy(calls: list[httpx.Request]) -> FastAPI:
     )
 
 
+async def test_proxy_forwards_only_the_headers_its_client_sent() -> None:
+    """httpx merges its client's defaults (``User-Agent: python-httpx/...``,
+    ``Accept: */*``, ``Accept-Encoding: gzip, deflate``) into every request it
+    builds, so a worker saw headers the client never sent, and could compress a
+    response for a client that never accepted gzip."""
+    calls: list[httpx.Request] = []
+    proxy = _recording_proxy(calls)
+
+    async def client_sending_two_headers(
+        scope: MutableMapping[str, Any], receive: Any, send: Any
+    ) -> None:
+        headers = [(b"host", b"shop.example"), (b"accept", b"text/html")]
+        await proxy({**scope, "headers": headers}, receive, send)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=client_sending_two_headers), base_url="http://shop"
+    ) as client:
+        response = await client.get("/orders/ping")
+
+    assert response.status_code == 200
+    assert sorted(calls[0].headers) == [
+        "accept",
+        "host",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-proto",
+    ]
+    assert calls[0].headers["accept"] == "text/html"
+
+
 async def _get_with_host(
     app: Any, path: str, host: str, base_url: str = "http://public.example.com:8080"
 ) -> httpx.Response:
@@ -575,6 +626,84 @@ async def test_x_forwarded_port_under_uvicorn_is_the_port_the_proxy_listens_on()
     assert [headers["x-forwarded-host"] for headers in seen] == ["example.com:9999"]
 
 
+@pytest.mark.real_process
+async def test_a_proxied_response_carries_one_date_and_one_server_header() -> None:
+    """The worker's uvicorn and the proxy's each add a ``Date`` and a ``Server``
+    to every response; forwarding the worker's gave the client two of each."""
+    worker_port, proxy_port = _free_port(), _free_port()
+    proxy = create_proxy_app(
+        [RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")],
+        actuator_enabled=False,
+        connect_retry_attempts=1,
+    )
+    servers = [
+        await _serve(_header_echo_app([]), worker_port, "h11"),
+        await _serve(proxy, proxy_port, "h11"),
+    ]
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{proxy_port}", trust_env=False
+        ) as client:
+            resp = await client.get("/orders/x")
+    finally:
+        for server, _ in servers:
+            server.should_exit = True
+        await asyncio.gather(*(task for _, task in servers))
+
+    assert resp.status_code == 200
+    assert (len(resp.headers.get_list("date")), resp.headers.get_list("server")) == (
+        1,
+        ["uvicorn"],
+    )
+
+
+@pytest.mark.real_process
+async def test_proxy_reconnects_rather_than_reuse_a_connection_its_worker_is_closing() -> None:
+    """uvicorn closes a worker connection idle for 5 s (``--timeout-keep-alive``).
+    The proxy's pools kept idle connections just as long, so one reused as its
+    worker closed it failed with a spurious 502 and marked the worker down. Idle
+    for 4.5 s, a connection of either pool is replaced by a new one."""
+    import uvicorn
+
+    seen: list[tuple[str, int]] = []
+
+    async def worker(scope: Any, receive: Any, send: Any) -> None:
+        seen.append((scope["path"], scope["client"][1]))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    worker_port = _free_port()
+    # proxy_headers=False: the client port must be the proxy's own connection's.
+    config = uvicorn.Config(
+        worker,
+        host="127.0.0.1",
+        port=worker_port,
+        proxy_headers=False,
+        lifespan="off",
+        log_level="warning",
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    await _wait_for(lambda: server.started, 15.0)
+    proxy_app = create_proxy_app([RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")])
+    try:
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy"
+            ) as c:
+                first = [await c.get("/orders/x"), await c.get("/_modulith/health")]
+                await asyncio.sleep(4.5)
+                second = [await c.get("/orders/x"), await c.get("/_modulith/health")]
+    finally:
+        server.should_exit = True
+        await task
+
+    assert [r.status_code for r in first + second] == [200] * 4
+    request_ports = {port for path, port in seen if path == "/orders/x"}
+    probe_ports = {port for path, port in seen if path == "/health"}
+    assert (len(request_ports), len(probe_ports)) == (2, 2)
+
+
 def test_proxy_makes_a_backend_redirect_client_followable(proxy_app) -> None:
     # Because the client's Host is dropped, the worker builds absolute URLs
     # against its own loopback authority — Starlette's trailing-slash redirect
@@ -596,6 +725,34 @@ def test_proxy_leaves_an_external_redirect_alone(proxy_app) -> None:
 
     assert resp.status_code == 302
     assert resp.headers["location"] == "https://auth.example.com/login"
+
+
+@pytest.mark.parametrize("path", ["//evil.example/phish", "/\\evil.example/phish"])
+def test_proxy_keeps_a_relativized_redirect_on_the_clients_own_host(path: str) -> None:
+    """Stripping the worker's authority off ``http://127.0.0.1:9001//evil.example``
+    used to leave ``//evil.example``, a scheme-relative URL a browser follows to
+    evil.example; browsers read ``/\\`` the same way. Served directly, such a
+    redirect stays on the application's own host."""
+
+    def worker(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            307,
+            headers={"location": f"http://orders-worker{path}"},
+            stream=httpx.ByteStream(b""),
+        )
+
+    app = create_proxy_app(
+        [RoutingRule("/orders", "http://orders-worker")],
+        client=httpx.AsyncClient(transport=httpx.MockTransport(worker)),
+    )
+    with TestClient(app) as client:
+        resp = client.get("/orders/back", follow_redirects=False)
+
+    location = resp.headers["location"]
+    as_a_browser_reads_it = location.replace("\\", "/")
+    followed = urljoin("http://shop.example/orders/back", as_a_browser_reads_it)
+    assert urlsplit(followed).netloc == "shop.example"
+    assert location == "/." + path
 
 
 class _FailingClient:
@@ -1602,11 +1759,9 @@ async def _gated_worker(
     gate: asyncio.Event,
     seen: list[str],
     module: str = "orders",
-    delay: float = 0.0,
 ) -> tuple[asyncio.Server, str]:
     """Loopback worker that accepts every connection but answers nothing until
-    ``gate`` is set and ``delay`` seconds have passed since the request was
-    read, then answers any path with this deployment's ``/health``."""
+    ``gate`` is set, then answers any path with this deployment's ``/health``."""
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -1627,7 +1782,6 @@ async def _gated_worker(
                 b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n"
                 b"content-length: %d\r\n\r\n%s" % (len(body), body)
             )
-            await asyncio.sleep(delay)
             await gate.wait()
             writer.write(answer)
             await writer.drain()
@@ -1770,9 +1924,11 @@ async def test_concurrent_readiness_polls_share_one_probe_per_worker() -> None:
 
 
 async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued() -> None:
+    """The workers answer only once every replica's probe has arrived, which
+    happens only if no probe waits behind another for a pooled connection: a
+    queued probe never arrives, and the poll's 2 s deadline fails them all."""
     gate, seen = asyncio.Event(), list[str]()
-    gate.set()
-    workers = [await _gated_worker("tok", gate, seen, delay=1.2) for _ in range(120)]
+    workers = [await _gated_worker("tok", gate, seen) for _ in range(120)]
     rule = RoutingRule("/orders", workers[0][1], backend_urls=tuple(url for _, url in workers))
     proxy_app = create_proxy_app([rule], deployment_token="tok")
     try:
@@ -1780,7 +1936,10 @@ async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued() -
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy", timeout=30
             ) as c:
-                readiness = await c.get("/_modulith/health")
+                polling = asyncio.create_task(c.get("/_modulith/health"))
+                await _wait_for(lambda: len(seen) == len(workers) or polling.done(), 30.0)
+                gate.set()
+                readiness = await polling
     finally:
         gate.set()
         await _close_workers(*(server for server, _ in workers))

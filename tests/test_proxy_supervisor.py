@@ -267,6 +267,51 @@ async def test_proxy_aborts_oversized_chunked_body_before_buffering_it() -> None
     assert consumed < total_chunks
 
 
+async def test_proxy_answers_an_upload_abandoned_mid_body_without_raising() -> None:
+    """A client that disconnected mid-upload made ``request.stream()`` raise
+    ``ClientDisconnect`` out of the proxy, which uvicorn logs as an ERROR with a
+    full traceback. The truncated body must not reach the worker either."""
+    reached: list[httpx.Request] = []
+
+    def worker(request: httpx.Request) -> httpx.Response:
+        reached.append(request)
+        return httpx.Response(200)
+
+    proxy_app = create_proxy_app(
+        [RoutingRule(prefix="/orders", backend_url="http://orders-worker")],
+        client=httpx.AsyncClient(transport=httpx.MockTransport(worker)),
+    )
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/orders/echo",
+        "raw_path": b"/orders/echo",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"proxy"), (b"content-length", b"100000")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("proxy", 80),
+    }
+    incoming: list[MutableMapping[str, Any]] = [
+        {"type": "http.request", "body": b"a" * 100, "more_body": True}
+    ]
+    messages: list[MutableMapping[str, Any]] = []
+
+    async def receive() -> MutableMapping[str, Any]:
+        return incoming.pop(0) if incoming else {"type": "http.disconnect"}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        messages.append(message)
+
+    await proxy_app(scope, receive, send)
+
+    assert reached == []
+    assert next(m for m in messages if m["type"] == "http.response.start")["status"] == 499
+
+
 # ---------------------------------------------------------------------------
 # build_request failures must not escape as raw 500s
 # ---------------------------------------------------------------------------
@@ -1181,6 +1226,58 @@ def test_build_worker_env_does_not_inherit_forwarded_allow_ips(monkeypatch) -> N
     env = _build_worker_env(spec)
 
     assert "FORWARDED_ALLOW_IPS" not in env
+
+
+@pytest.mark.real_process
+@pytest.mark.parametrize(
+    ("allowed", "worker_sees"),
+    [(None, ("127.0.0.1", "http")), ("127.0.0.1", ("6.6.6.6", "https"))],
+)
+async def test_proxy_server_trusts_forwarded_headers_only_from_forwarded_allow_ips(
+    monkeypatch, allowed: str | None, worker_sees: tuple[str, str]
+) -> None:
+    """uvicorn trusts X-Forwarded-For/-Proto from 127.0.0.1 unless told otherwise,
+    so any client on the proxy's host (an SSH tunnel, ``kubectl port-forward``,
+    an nginx that does not overwrite them) chose the address and scheme every
+    worker saw. The proxy is the edge: it trusts them only from the
+    ``FORWARDED_ALLOW_IPS`` an operator sets for an ingress."""
+    from modulith.supervisor import _serve_uvicorn
+
+    if allowed is None:
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    else:
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", allowed)
+    worker = FastAPI()
+
+    @worker.get("/orders/whoami")
+    async def whoami(request: Request) -> list[str]:
+        return [request.headers["x-forwarded-for"], request.headers["x-forwarded-proto"]]
+
+    worker_port, proxy_port = _free_port(), _free_port()
+    worker_server, worker_task = await _serve(worker, worker_port, "h11")
+    proxy_app = create_proxy_app([RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")])
+    proxy_task = asyncio.create_task(_serve_uvicorn(proxy_app, "127.0.0.1", proxy_port))
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{proxy_port}") as client:
+            deadline = time.monotonic() + 15.0
+            while True:
+                try:
+                    await client.get("/_modulith/live")
+                    break
+                except httpx.TransportError:
+                    assert not proxy_task.done(), f"proxy died: {proxy_task.exception()!r}"
+                    assert time.monotonic() < deadline, "the proxy never became reachable"
+                    await asyncio.sleep(0.05)
+            resp = await client.get(
+                "/orders/whoami",
+                headers={"x-forwarded-for": "6.6.6.6", "x-forwarded-proto": "https"},
+            )
+    finally:
+        proxy_task.cancel()
+        worker_server.should_exit = True
+        await asyncio.gather(proxy_task, worker_task, return_exceptions=True)
+
+    assert tuple(resp.json()) == worker_sees
 
 
 # ---------------------------------------------------------------------------
