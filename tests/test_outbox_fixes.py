@@ -16,13 +16,18 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-from modulith import EventPublication, event
+from modulith import EventPublication, event, hookimpl
 from modulith.adapters import postgres_outbox
 from modulith.adapters.postgres_outbox import Base, PostgresPublicationStore
-from modulith.builtin import outbox
+from modulith.builtin import observability, outbox
 from modulith.runtime import _runtime
 from modulith.serializers import JsonEventSerializer
 
@@ -200,3 +205,147 @@ async def test_a_cancelled_sweep_still_stops(engine: Any) -> None:
         await sweep
     row = await store.find_by_id(pub.id)
     assert row is not None and row.attempt_count == 0
+
+
+# ---------------------------------------------------------------------------
+# The dispatch span ends on every exit
+# ---------------------------------------------------------------------------
+
+
+class _LifecyclePlugin:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, BaseException | None]] = []
+
+    @hookimpl
+    def modulith_on_listener_dispatch(
+        self, event: Any, listener_name: str, publication: Any
+    ) -> None:
+        self.calls.append(("dispatch", None))
+
+    @hookimpl
+    def modulith_on_listener_error(
+        self, event: Any, listener_name: str, publication: Any, exception: BaseException
+    ) -> None:
+        self.calls.append(("error", exception))
+
+    @hookimpl
+    def modulith_on_listener_complete(
+        self, event: Any, listener_name: str, publication: Any, exception: BaseException | None
+    ) -> None:
+        self.calls.append(("complete", exception))
+
+
+@pytest.fixture
+def span_exporter(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(observability, "_tracer", provider.get_tracer("test"))
+    monkeypatch.setattr(observability, "_OTEL_AVAILABLE", True)
+    return exporter
+
+
+def _dispatch_spans(exporter: InMemorySpanExporter) -> list[Any]:
+    return [s for s in exporter.get_finished_spans() if s.name == "modulith.event.dispatch"]
+
+
+async def test_the_dispatch_span_ends_when_recording_the_listener_failure_fails(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, span_exporter: InMemorySpanExporter
+) -> None:
+    """A listener fails while the store is down, so recording the failure
+    raises too. The error and complete hooks still fire, so the dispatch span
+    ends and the next span is not parented to it."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    plugin = _LifecyclePlugin()
+    _runtime._extra_plugins.append(plugin)
+    listener_error = ValueError("listener failed")
+
+    async def fails(event: FixEvent) -> None:
+        raise listener_error
+
+    _bootstrap_with_listener(fails)
+    pub = _pub(1, fails)
+    await store.save(pub)
+
+    async def store_down(publication: EventPublication) -> None:
+        raise ConnectionError("database is down")
+
+    monkeypatch.setattr(store, "save", store_down)
+
+    with pytest.raises(ConnectionError):
+        await outbox._dispatch_publication(pub)
+
+    assert plugin.calls == [
+        ("dispatch", None),
+        ("error", listener_error),
+        ("complete", listener_error),
+    ]
+    [span] = _dispatch_spans(span_exporter)
+    assert span.status.status_code is StatusCode.ERROR
+    assert not trace.get_current_span().get_span_context().is_valid
+
+
+async def test_the_dispatch_span_ends_when_a_stop_cancels_the_listener(
+    engine: Any, span_exporter: InMemorySpanExporter
+) -> None:
+    """A stop cancelling the listener mid-delivery still fires the complete
+    hook, so the dispatch span ends and its context is detached; it is not a
+    listener error, so the error hook stays silent."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    plugin = _LifecyclePlugin()
+    _runtime._extra_plugins.append(plugin)
+    entered = asyncio.Event()
+
+    async def hangs(event: FixEvent) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    _bootstrap_with_listener(hangs)
+    pub = _pub(1, hangs)
+    await store.save(pub)
+    current_after: list[bool] = []
+
+    async def deliver() -> None:
+        try:
+            await outbox._dispatch_publication(pub)
+        finally:
+            current_after.append(trace.get_current_span().get_span_context().is_valid)
+
+    task = asyncio.create_task(deliver())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert [name for name, _ in plugin.calls] == ["dispatch", "complete"]
+    assert isinstance(plugin.calls[1][1], asyncio.CancelledError)
+    assert len(_dispatch_spans(span_exporter)) == 1
+    assert current_after == [False]
+
+
+async def test_the_complete_hook_fires_when_recording_a_failed_completion_fails(
+    engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The listener succeeded but the completion write failed, and so did
+    recording that. The complete hook still fires, reporting the listener's
+    own success."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    plugin = _LifecyclePlugin()
+    _runtime._extra_plugins.append(plugin)
+    _bootstrap_with_listener(record)
+    pub = _pub(1)
+    await store.save(pub)
+
+    async def store_down(*args: Any) -> None:
+        raise ConnectionError("database is down")
+
+    monkeypatch.setattr(store, "mark_complete", store_down)
+    monkeypatch.setattr(store, "save", store_down)
+
+    with pytest.raises(ConnectionError):
+        await outbox._dispatch_publication(pub)
+
+    assert plugin.calls == [("dispatch", None), ("complete", None)]

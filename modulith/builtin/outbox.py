@@ -1014,58 +1014,59 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                 event=event, listener_name=publication.listener, publication=publication
             )
 
+        outcome: BaseException | None = None
         try:
-            await handler(event)
-        except (Exception, asyncio.CancelledError) as exc:
-            current = asyncio.current_task()
-            if isinstance(exc, asyncio.CancelledError) and current and current.cancelling():
-                raise  # a stop cancelled this delivery
-            # Otherwise the listener raised CancelledError itself (it awaited a
-            # task cancelled elsewhere, say): it fails like any listener error,
-            # since escaping would end the sweep and the retry loop with it.
-            await _record_failure(publication, exc)
-            if pm is not None:
-                pm.hook.modulith_on_listener_error(
-                    event=event,
-                    listener_name=publication.listener,
-                    publication=publication,
-                    exception=exc,
+            try:
+                await handler(event)
+            except (Exception, asyncio.CancelledError) as exc:
+                outcome = exc
+                current = asyncio.current_task()
+                if isinstance(exc, asyncio.CancelledError) and current and current.cancelling():
+                    raise  # a stop cancelled this delivery
+                # Otherwise the listener raised CancelledError itself (it awaited a
+                # task cancelled elsewhere, say): it fails like any listener error,
+                # since escaping would end the sweep and the retry loop with it.
+                try:
+                    await _record_failure(publication, exc)
+                finally:
+                    if pm is not None:
+                        pm.hook.modulith_on_listener_error(
+                            event=event,
+                            listener_name=publication.listener,
+                            publication=publication,
+                            exception=exc,
+                        )
+                return
+
+            try:
+                await _complete(publication)
+            except Exception as exc:
+                # Completion-marking failed AFTER a successful delivery. Route it
+                # through _record_failure like a listener failure: otherwise the
+                # record stays at attempt_count == 0 forever, _backoff_elapsed
+                # treats it as immediately eligible on every sweep, and it can
+                # never dead-letter — unbounded duplicate listener invocations.
+                # The re-invocation this schedules is the documented at-least-once
+                # property #3; listeners must be idempotent.
+                logger.exception(
+                    "completion (%s) failed for publication %s after successful "
+                    "delivery — recording the attempt so backoff and dead-lettering "
+                    "still apply",
+                    _completion_mode,
+                    publication.id,
                 )
+                await _record_failure(publication, exc)
+        finally:
+            # Fires on every exit, a stop's cancel or a failing store write
+            # included, so the dispatch span always ends. It reports the
+            # listener's own outcome, not the completion write's.
+            if pm is not None:
                 pm.hook.modulith_on_listener_complete(
                     event=event,
                     listener_name=publication.listener,
                     publication=publication,
-                    exception=exc,
+                    exception=outcome,
                 )
-            return
-
-        try:
-            await _complete(publication)
-        except Exception as exc:
-            # Completion-marking failed AFTER a successful delivery. Route it
-            # through _record_failure like a listener failure: otherwise the
-            # record stays at attempt_count == 0 forever, _backoff_elapsed
-            # treats it as immediately eligible on every sweep, and it can
-            # never dead-letter — unbounded duplicate listener invocations.
-            # The re-invocation this schedules is the documented at-least-once
-            # property #3; listeners must be idempotent.
-            logger.exception(
-                "completion (%s) failed for publication %s after successful "
-                "delivery — recording the attempt so backoff and dead-lettering "
-                "still apply",
-                _completion_mode,
-                publication.id,
-            )
-            await _record_failure(publication, exc)
-        # The listener itself succeeded, so the dispatch/complete span pairing
-        # reports exception=None regardless of the completion write's outcome.
-        if pm is not None:
-            pm.hook.modulith_on_listener_complete(
-                event=event,
-                listener_name=publication.listener,
-                publication=publication,
-                exception=None,
-            )
     finally:
         with _inflight_lock:
             _inflight_ids.discard(publication.id)
