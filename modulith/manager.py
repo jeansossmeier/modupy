@@ -77,6 +77,13 @@ class _ObserveContractShield:
     abort. One raising hookimpl still short-circuits later-registered
     impls of the same hook for that call — pluggy stops the impl loop on
     the first exception — but the listener itself always proceeds.
+
+    The wrappers are ``tryfirst`` and the shield registers after every
+    plugin create_plugin_manager() loads, so it is the outermost wrapper:
+    it also swallows what a plugin's own wrapper hookimpl raises (and that
+    wrapper sees a raising hookimpl's exception before the shield does).
+    Only a ``tryfirst`` wrapper registered on the returned manager later
+    runs outside it.
     """
 
     @staticmethod
@@ -89,7 +96,7 @@ class _ObserveContractShield:
             exc_info=exc,
         )
 
-    @hookimpl(wrapper=True)
+    @hookimpl(wrapper=True, tryfirst=True)
     def modulith_on_listener_dispatch(
         self, listener_name: str
     ) -> Generator[None, list[object], list[object]]:
@@ -99,7 +106,7 @@ class _ObserveContractShield:
             self._swallow("modulith_on_listener_dispatch", listener_name, exc)
             return []
 
-    @hookimpl(wrapper=True)
+    @hookimpl(wrapper=True, tryfirst=True)
     def modulith_on_listener_complete(
         self, listener_name: str
     ) -> Generator[None, list[object], list[object]]:
@@ -109,7 +116,7 @@ class _ObserveContractShield:
             self._swallow("modulith_on_listener_complete", listener_name, exc)
             return []
 
-    @hookimpl(wrapper=True)
+    @hookimpl(wrapper=True, tryfirst=True)
     def modulith_on_listener_error(
         self, listener_name: str
     ) -> Generator[None, list[object], list[object]]:
@@ -119,7 +126,7 @@ class _ObserveContractShield:
             self._swallow("modulith_on_listener_error", listener_name, exc)
             return []
 
-    @hookimpl(wrapper=True)
+    @hookimpl(wrapper=True, tryfirst=True)
     def modulith_on_publish_error(self, event: Any) -> Generator[None, list[object], list[object]]:
         try:
             return (yield)
@@ -215,13 +222,6 @@ def create_plugin_manager(
     # as a plugin that silently never fires.
     pm.add_hookspecs(hooks)
 
-    # The observe-shield enforces the non-gating contract of the listener
-    # lifecycle hooks (see _ObserveContractShield). Registered first, as
-    # part of the manager's own wiring — but under a public name so
-    # ``disable`` can switch it off like any plugin.
-    if OBSERVE_SHIELD_NAME not in disable:
-        pm.register(_ObserveContractShield(), name=OBSERVE_SHIELD_NAME)
-
     # Load built-ins first so external plugins can extend or override
     # via tryfirst/trylast hook ordering.
     if load_builtins:
@@ -243,6 +243,13 @@ def create_plugin_manager(
     # over both built-ins and entry-point discoveries.
     for plugin in extra_plugins:
         pm.register(plugin)
+
+    # The observe-shield enforces the non-gating contract of the listener
+    # lifecycle hooks (see _ObserveContractShield). Registered after every
+    # other plugin, so its tryfirst wrappers are the outermost ones — under a
+    # public name so ``disable`` can switch it off like any plugin.
+    if OBSERVE_SHIELD_NAME not in disable:
+        pm.register(_ObserveContractShield(), name=OBSERVE_SHIELD_NAME)
 
     # Reject hookimpls whose names match no declared hookspec (typos).
     # Without this, pluggy accepts the registration and the misspelled
