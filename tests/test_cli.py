@@ -2835,8 +2835,11 @@ def test_outbox_status_counts_rows_whose_listener_no_module_registers(
 ):
     """A row naming a listener no module registers (renamed or removed) is
     never delivered or charged by a process-per-module worker. The CLI imports
-    every module, so it can tell such a row from a live listener's, and
-    counts it per listener id; broker-route rows belong to no listener."""
+    every module, so it can tell such a row from that of a listener registered
+    at import, and counts it per listener id; broker-route rows belong to no
+    listener. It never runs the app's lifespan, so a listener registered there
+    is counted too although the app delivers its rows: the output says so
+    rather than calling every counted row's listener gone."""
     from sqlalchemy.ext.asyncio import create_async_engine
 
     from modulith.adapters.postgres_outbox import Base, PostgresPublicationStore
@@ -2846,6 +2849,7 @@ def test_outbox_status_counts_rows_whose_listener_no_module_registers(
         "fakeapp.orders.on_ping",
         "fakeapp.orders.on_ping_v1",
         "fakeapp.orders.on_ping_v1",
+        "fakeapp.orders.on_ping_in_lifespan",
         outbox._BROKER_ROUTE_LISTENER_PREFIX + "redis:events",
     ]
 
@@ -2884,6 +2888,9 @@ def test_outbox_status_counts_rows_whose_listener_no_module_registers(
                 @listener
                 async def on_ping(evt: Ping) -> None:
                     pass
+
+                async def on_ping_in_lifespan(evt: Ping) -> None:
+                    pass
             """
         }
     )
@@ -2892,12 +2899,43 @@ def test_outbox_status_counts_rows_whose_listener_no_module_registers(
 
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == [
-        "incomplete:    4",
+        "incomplete:    5",
         "completed:     0",
         "dead-lettered: 0",
-        "no listener:   2",
+        "no listener:   3",
+        "  fakeapp.orders.on_ping_in_lifespan: 1",
         "  fakeapp.orders.on_ping_v1: 2",
+        "No module registers these listeners as it is imported. One registered later, "
+        "such as in the app's lifespan, is listed too: check that no running process "
+        "delivers a listener's rows before removing them.",
     ]
+
+
+def test_outbox_status_adds_no_note_when_every_listener_is_registered(
+    make_fake_app, monkeypatch, tmp_path
+):
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from modulith.adapters.postgres_outbox import Base
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'app.db'}"
+
+    async def create() -> None:
+        engine = create_async_engine(url)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await engine.dispose()
+
+    asyncio.run(create())
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["outbox", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[-1] == "no listener:   0"
 
 
 def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(outbox_url_app) -> None:

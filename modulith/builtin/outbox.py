@@ -1385,9 +1385,9 @@ async def _warn_unknown_listeners() -> None:
         logger.warning(
             "outbox: %d pending publication(s) name a listener of %s that this worker "
             "does not register and whose code is gone, so no worker delivers or charges "
-            "them: %s. Rows of a "
-            "renamed or removed listener stay until removed by hand; during a rolling "
-            "deploy a worker running newer code may still deliver them",
+            "them: %s. Rows of a renamed or removed listener stay until removed by hand; "
+            "first check that no process delivers them, such as a worker running newer "
+            "code during a rolling deploy",
             sum(unknown.values()),
             ", ".join(hosted),
             ", ".join(f"{lid} ({n})" for lid, n in sorted(unknown.items())),
@@ -2043,6 +2043,8 @@ async def unknown_listeners() -> dict[str, int] | None:
     (bootstrapped with ``auto_discover`` on and hosting no module, as the CLI
     is) and the store has ``count_unknown_listeners``; otherwise None.
     Incomplete publications include them; dead-lettered rows are left out.
+    A listener registered after import, such as in the app's lifespan, which
+    the CLI never runs, counts here too, although the app delivers its rows.
     """
     from .. import runtime as _rt
 
