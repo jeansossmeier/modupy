@@ -2258,6 +2258,26 @@ def test_an_ancestor_pyproject_another_user_may_write_through_an_acl_is_refused(
     assert load_configuration().package == "planted"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_root_is_not_told_to_take_a_file_over_when_its_directory_would_still_be_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """In a subdirectory of a project another user owns, a root-owned file
+    would still be refused for the directory that user owns, so the only
+    remedy offered is running modulith as that user."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    workdir = _planted_project(tmp_path)
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    assert "--user" in str(excinfo.value)
+    assert "make root own" not in str(excinfo.value)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_the_cli_refuses_an_untrusted_ancestor_naming_the_project(
     tmp_path: Path, monkeypatch

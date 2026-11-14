@@ -873,10 +873,10 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
         remedy = f"make the current user or root own {offender}"
     else:
         problem += ", not the current user (root)"
-        remedy = (
-            f"run modulith as its owner (in a container, --user {owner[0]}:{owner[1]}) "
-            f"or make root own {offender}"
-        )
+        remedy = f"run modulith as its owner (in a container, --user {owner[0]}:{owner[1]})"
+        if directory is None:
+            # Otherwise a root-owned file would still be refused for its directory.
+            remedy += f" or make root own {offender}"
     # No "run modulith from there": the working directory's own file is
     # trusted, so that would import this same file.
     raise ConfigurationError(
