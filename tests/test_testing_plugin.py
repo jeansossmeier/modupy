@@ -636,6 +636,39 @@ def test_isolated_tests_run_when_the_plugin_is_loaded_explicitly(
     result.stdout.fnmatch_lines(["SKIPPED*test_explicit.py:*: child outcome"])
 
 
+def test_isolated_child_receives_the_ini_addopts(pytester) -> None:
+    """An ini ``addopts`` option reaches an isolated test as it reaches an
+    inline one, after the same filter as the CLI's: ``--lf`` needs the cache
+    plugin the child disables and would make the child exit 4."""
+    pytester.makeconftest(
+        """
+        def pytest_addoption(parser):
+            parser.addoption("--flavor", default="plain")
+        """
+    )
+    pytester.makeini("[pytest]\naddopts = --flavor=spicy --lf -W error::UserWarning\n")
+    pytester.makepyfile(
+        test_addopts="""
+        import warnings
+
+        import pytest
+
+        def test_inline(request):
+            assert request.config.getoption("flavor") == "spicy"
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(request):
+            assert request.config.getoption("flavor") == "spicy"
+            with pytest.raises(UserWarning):
+                warnings.warn("an error under the ini -W", UserWarning)
+        """
+    )
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(passed=2)
+
+
 def test_isolated_outcomes_survive_a_user_junitxml(pytester) -> None:
     """The child's outcome travels on a channel of its own, not on a junit
     report; the user's report must still record the isolated skip and xfail."""
