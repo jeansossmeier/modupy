@@ -572,9 +572,11 @@ class _ImportCollector(ast.NodeVisitor):
         self.generic_visit(node)
         # Resolved last, so an import below the function that uses its name counts.
         imported = {record.target_module for record in self.records}
-        # A type-only import loads nothing, so it never stands in for a runtime use.
-        runtime_imported = {r.target_module for r in self.records if not r.type_only}
         named = {(r.target_module, name) for r in self.records for name in r.imported_names}
+        # A type-only import loads nothing, so it never stands in for a runtime use.
+        runtime = [record for record in self.records if not record.type_only]
+        runtime_imported = {record.target_module for record in runtime}
+        runtime_named = {(r.target_module, name) for r in runtime for name in r.imported_names}
         # Repeated uses merge into the first: a runtime use makes it runtime.
         uses: dict[tuple[str, ...], ImportRecord] = {}
         for line, parts, type_only, scope, shadowed, before_getattr in self._attribute_chains:
@@ -584,9 +586,11 @@ class _ImportCollector(ast.NodeVisitor):
             binding = self._module_binding(scope, parts[0], shadowed)
             if binding is None:
                 continue
-            counted = imported if type_only or binding[1] else runtime_imported
+            counted, counted_names = (
+                (imported, named) if type_only or binding[1] else (runtime_imported, runtime_named)
+            )
             for key, record in self._attribute_records(
-                line, parts, type_only, binding, imported, counted, named
+                line, parts, type_only, binding, imported, counted, counted_names
             ):
                 first = uses.setdefault(key, record)
                 first.type_only = first.type_only and record.type_only
@@ -812,9 +816,9 @@ class _ImportCollector(ast.NodeVisitor):
         module, once per import it goes through and name it starts from: a
         runtime use counts only the file's runtime imports, a type-only use
         every import (*imported*). A private or capitalized name the chain
-        reaches is one record per spelling, unless an import names it (*named*
-        ``(module, name)``); its ``via`` is the module itself, whose import is
-        already counted. *binding* is the module the chain's first name is
+        reaches is one record per spelling, unless one of the imports counted
+        the same way names it (*named* ``(module, name)``); its ``via`` is the
+        module itself, whose import is already counted. *binding* is the module the chain's first name is
         bound to.
         """
         bound, bound_type_only = binding

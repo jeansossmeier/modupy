@@ -503,6 +503,28 @@ def test_a_type_checking_import_does_not_hide_a_runtime_use(make_fake_app) -> No
     assert [v.rule for v in verifier.detect_cycles(mods)] == ["no-cyclic-dependency"]
 
 
+def test_a_type_checking_import_of_a_name_does_not_hide_its_runtime_use(make_fake_app) -> None:
+    """``if TYPE_CHECKING: from fakeapp.inventory.models import _hidden`` named
+    the private name, so the runtime reach ``fakeapp.inventory.models._hidden``
+    below it added no record: only the guarded import was reported."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from typing import TYPE_CHECKING
+
+        import fakeapp.inventory.models
+
+        if TYPE_CHECKING:
+            from fakeapp.inventory.models import _hidden
+
+        def place():
+            return fakeapp.inventory.models._hidden
+        """,
+    )
+
+    assert found == [("no-internal-imports", "10"), ("no-internal-imports", "7")]
+
+
 def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
