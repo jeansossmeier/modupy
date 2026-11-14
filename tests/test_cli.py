@@ -2326,6 +2326,76 @@ def test_outbox_status_uses_store_built_from_outbox_url(make_fake_app, monkeypat
     assert (result.exit_code, result.output.splitlines()[:1]) == (0, ["incomplete:    0"])
 
 
+def test_outbox_status_counts_rows_whose_listener_no_module_registers(
+    make_fake_app, monkeypatch, tmp_path
+):
+    """A row naming a listener no module registers (renamed or removed) is
+    never delivered or charged by a process-per-module worker. The CLI imports
+    every module, so it can tell such a row from a live listener's, and
+    counts it per listener id; broker-route rows belong to no listener."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from modulith.adapters.postgres_outbox import Base, PostgresPublicationStore
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'app.db'}"
+    listeners = [
+        "fakeapp.orders.on_ping",
+        "fakeapp.orders.on_ping_v1",
+        "fakeapp.orders.on_ping_v1",
+        outbox._BROKER_ROUTE_LISTENER_PREFIX + "redis:events",
+    ]
+
+    async def seed() -> None:
+        engine = create_async_engine(url)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        store = PostgresPublicationStore(engine=engine)
+        for listener in listeners:
+            await store.save(
+                EventPublication(
+                    id=uuid4(),
+                    payload=b'{"value": "x"}',
+                    event_type="fakeapp.orders.Ping",
+                    listener=listener,
+                    published_at=datetime.now(UTC),
+                )
+            )
+        await engine.dispose()
+
+    asyncio.run(seed())
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event, listener
+
+                @event
+                @dataclass(frozen=True)
+                class Ping:
+                    value: str
+
+                @listener
+                async def on_ping(evt: Ping) -> None:
+                    pass
+            """
+        }
+    )
+
+    result = runner.invoke(app, ["outbox", "status"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "incomplete:    4",
+        "completed:     0",
+        "dead-lettered: 0",
+        "no listener:   2",
+        "  fakeapp.orders.on_ping_v1: 2",
+    ]
+
+
 @pytest.fixture
 def outbox_url_app(make_fake_app, monkeypatch, tmp_path) -> None:
     """A fake app whose outbox store bootstrap builds from a SQLite ``outbox_url``."""

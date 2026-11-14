@@ -560,6 +560,87 @@ async def test_find_incomplete_narrows_to_the_given_listeners_and_broker_routes(
 
 
 # ---------------------------------------------------------------------------
+# Rows whose listener no worker registers are reported, never charged
+# ---------------------------------------------------------------------------
+
+
+def _unknown_listener_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "does not register" in r.getMessage()]
+
+
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_a_worker_reports_rows_of_its_modules_listeners_it_does_not_register(
+    engine: Any, caplog: pytest.LogCaptureFixture, strategy: str
+) -> None:
+    """A process-per-module worker's sweep asks only for its own listeners'
+    rows, so the rows of a listener renamed or removed were never delivered,
+    charged or reported. The worker names those of its own modules in one
+    rate-limited WARNING and leaves them uncharged (a worker on newer code may
+    still deliver them). It imports only its own modules, so a sibling
+    module's rows are not its to judge."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("fixestest.orders")
+    renamed = [_pub(i, listener="fixestest.orders.handlers.on_paid_v1") for i in (1, 2)]
+    instance = _pub(3, listener="fixestest.orders:fixestest.orders.Billing.on_paid")
+    sibling = _pub(4, listener="fixestest.billing.handlers.on_paid")
+    for pub in (*renamed, instance, sibling, _pub(5)):
+        await store.save(pub)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+        await outbox._sweep(timedelta(0))
+
+    assert received == [5]
+    [warning] = _unknown_listener_warnings(caplog)
+    assert "3 pending publication(s) name a listener of fixestest.orders" in warning
+    assert "fixestest.orders.handlers.on_paid_v1 (2)" in warning
+    assert "fixestest.orders:fixestest.orders.Billing.on_paid (1)" in warning
+    assert "fixestest.billing" not in warning
+    for pub in (*renamed, instance, sibling):
+        row = await store.find_by_id(pub.id)
+        assert row is not None and row.attempt_count == 0
+
+
+async def test_a_failing_count_of_unregistered_listeners_does_not_fail_the_sweep(
+    engine: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("fixestest.orders")
+
+    async def fails(known: Any) -> dict[str, int]:
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(store, "count_unknown_listeners", fails)
+    await store.save(_pub(1))
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+    assert "counting the rows of listeners this worker does not register failed" in caplog.text
+
+
+async def test_only_a_process_that_imported_every_module_counts_unknown_listeners(
+    engine: Any,
+) -> None:
+    """A process that skipped discovery registers only some listeners, so it
+    cannot tell an unknown listener from one it never imported."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)  # auto_discover=False
+    await store.save(_pub(1, listener="fixestest.orders.gone"))
+
+    assert await outbox.unknown_listeners() is None
+    assert await store.count_unknown_listeners({outbox._listener_id(record)}) == {
+        "fixestest.orders.gone": 1
+    }
+
+
+# ---------------------------------------------------------------------------
 # A row the store cannot fully read or write never blocks the sweep
 # ---------------------------------------------------------------------------
 

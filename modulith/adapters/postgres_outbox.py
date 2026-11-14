@@ -907,6 +907,22 @@ class PostgresPublicationStore:
             )
             return int((await s.execute(stmt)).scalar_one())
 
+    async def count_unknown_listeners(self, known: Collection[str]) -> dict[str, int]:
+        """Count the retryable incomplete publications of each listener id
+        outside ``known``, leaving out broker-route rows (any worker sends
+        those). See ``outbox.unknown_listeners``."""
+        async with self._open_session() as s:
+            stmt = (
+                select(EventPublicationRow.listener, func.count())
+                .where(
+                    EventPublicationRow.completed_at.is_(None),
+                    EventPublicationRow.is_dead_lettered.is_(False),
+                    ~_hosted_rows(known),
+                )
+                .group_by(EventPublicationRow.listener)
+            )
+            return {listener: int(count) for listener, count in (await s.execute(stmt)).all()}
+
     async def count_dead_lettered(self) -> int:
         """Count incomplete publications that have exhausted their retry budget."""
         async with self._open_session() as s:

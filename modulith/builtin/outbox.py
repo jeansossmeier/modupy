@@ -249,6 +249,11 @@ _STORE_FULL_WARNING_INTERVAL_S = 60.0
 _store_full_warned_at = -math.inf
 _store_full_suppressed = 0
 
+# A process-per-module worker counts the rows of its modules' listeners it does
+# not register at most once per interval (see _warn_unknown_listeners).
+_UNKNOWN_LISTENER_CHECK_INTERVAL_S = 60.0
+_unknown_listeners_checked_at = -math.inf
+
 # Guards check-then-set access to ``_retry_task``. The module slot is
 # process-global while event loops are not: the main loop and sync.py's
 # persistent daemon-thread loop can race _ensure_retry_loop() from two OS
@@ -1304,11 +1309,62 @@ async def _sweep(older_than: timedelta) -> bool:
 
     assert _store is not None
 
+    ready = _rt._runtime.event_bus is not None
     if _claim_strategy == "lease" and hasattr(_store, "claim_batch"):
-        return await _sweep_lease(older_than, runtime_ready=_rt._runtime.event_bus is not None)
-    if _claim_strategy == "advisory_lock" and hasattr(_store, "try_lock_publication"):
-        return await _sweep_advisory(older_than, runtime_ready=_rt._runtime.event_bus is not None)
-    return await _sweep_unclaimed(older_than, runtime_ready=_rt._runtime.event_bus is not None)
+        more = await _sweep_lease(older_than, runtime_ready=ready)
+    elif _claim_strategy == "advisory_lock" and hasattr(_store, "try_lock_publication"):
+        more = await _sweep_advisory(older_than, runtime_ready=ready)
+    else:
+        more = await _sweep_unclaimed(older_than, runtime_ready=ready)
+    if ready and not _stop_requested.is_set():
+        await _warn_unknown_listeners()
+    return more
+
+
+async def _warn_unknown_listeners() -> None:
+    """In a process-per-module worker, log at most once per interval the
+    pending rows that name a listener of a module it hosts but does not
+    register: one renamed or removed, or one only newer code has during a
+    rolling deploy. Its sweep asks only for its own listeners' rows, so
+    without this nothing delivers, charges or reports them. A worker imports
+    only its own modules, so a sibling's listeners are not judged here;
+    ``modulith outbox status`` counts every listener no module registers."""
+    from .. import runtime as _rt
+
+    global _unknown_listeners_checked_at
+    rt = _rt._runtime
+    counter = getattr(_store, "count_unknown_listeners", None)
+    now = time.monotonic()
+    if (
+        counter is None
+        or rt._hosted_module is None
+        or now - _unknown_listeners_checked_at < _UNKNOWN_LISTENER_CHECK_INTERVAL_S
+    ):
+        return
+    _unknown_listeners_checked_at = now
+    hosted = (rt._hosted_module, *rt._cohosted_modules)
+    prefixes = tuple(f"{package}{sep}" for package in hosted for sep in (".", ":"))
+    try:
+        counts = await counter(_local_listener_ids())
+    except Exception:
+        logger.warning(
+            "outbox sweep: counting the rows of listeners this worker does not register "
+            "failed; trying again in %gs",
+            _UNKNOWN_LISTENER_CHECK_INTERVAL_S,
+            exc_info=True,
+        )
+        return
+    unknown = {lid: n for lid, n in counts.items() if lid.startswith(prefixes)}
+    if unknown:
+        logger.warning(
+            "outbox: %d pending publication(s) name a listener of %s that this worker "
+            "does not register, so no worker delivers or charges them: %s. Rows of a "
+            "renamed or removed listener stay until removed by hand; during a rolling "
+            "deploy a worker running newer code may still deliver them",
+            sum(unknown.values()),
+            ", ".join(hosted),
+            ", ".join(f"{lid} ({n})" for lid, n in sorted(unknown.items())),
+        )
 
 
 async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> bool:
@@ -1949,6 +2005,33 @@ async def status() -> dict[str, int]:
     return {"incomplete": incomplete, "completed": completed, "dead_lettered": dead}
 
 
+async def unknown_listeners() -> dict[str, int] | None:
+    """Pending publications per listener id that no listener registered in
+    this process has; None when this process cannot tell.
+
+    A process-per-module worker's sweep asks only for its own listeners'
+    rows, so a row naming a listener no module registers any more (renamed,
+    removed, or of a dropped module) is never delivered or charged, and never
+    dead-letters. Counted only when this process imported every module
+    (bootstrapped with ``auto_discover`` on and hosting no module, as the CLI
+    is) and the store has ``count_unknown_listeners``; otherwise None.
+    Incomplete publications include them; dead-lettered rows are left out.
+    """
+    from .. import runtime as _rt
+
+    rt = _rt._runtime
+    counter = getattr(_store, "count_unknown_listeners", None)
+    if (
+        counter is None
+        or rt.event_bus is None
+        or rt._hosted_module is not None
+        or rt.config is None
+        or not rt.config.auto_discover
+    ):
+        return None
+    return dict(await counter(_local_listener_ids()))
+
+
 async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     """Immediately retry a specific publication, bypassing backoff.
 
@@ -2141,6 +2224,7 @@ def _reset_for_testing() -> None:
     global _max_retry_backoff_seconds, _retry_stale_seconds, _retry_loop_enabled
     global _claim_strategy, _claim_lease_seconds, _claim_batch_size, _claim_owner
     global _owned_resources, _shut_down, _store_full_warned_at, _store_full_suppressed
+    global _unknown_listeners_checked_at
     _cancel_retry_task()
     _stop_requested.clear()
     _shut_down = False
@@ -2159,6 +2243,7 @@ def _reset_for_testing() -> None:
     _claim_owner = ""
     _store_full_warned_at = -math.inf
     _store_full_suppressed = 0
+    _unknown_listeners_checked_at = -math.inf
     with _inflight_lock:
         _inflight_ids.clear()
     _swept_dead_letters.clear()
@@ -2181,4 +2266,5 @@ __all__ = [
     "start",
     "status",
     "unbind_session",
+    "unknown_listeners",
 ]

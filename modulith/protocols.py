@@ -80,8 +80,13 @@ class PublicationStore(Protocol):
     ``claim_strategy="none"`` with the delete or archive completion mode, a
     sweeper whose duplicate delivery failed inserts again a record its peer
     already delivered and removed; that record is then delivered again until
-    it dead-letters. ``find_incomplete`` takes optional keywords the same way
-    (see there); ``modulith._claims`` describes the claim capabilities.
+    it dead-letters. ``count_unknown_listeners(known) -> dict[str, int]``
+    counts the pending records of each listener id outside ``known``
+    (broker-route records aside), so ``modulith outbox status`` and a
+    process-per-module worker can report records whose listener no module
+    registers, which no worker delivers. ``find_incomplete`` takes optional
+    keywords the same way (see there); ``modulith._claims`` describes the
+    claim capabilities.
     """
 
     async def save(self, publication: EventPublication) -> None:
