@@ -802,9 +802,11 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
       writer); WAL + ``busy_timeout`` are installed per connection. Pass a
       SQLAlchemy ``URL`` object (not ``str(URL)``) when the path may contain
       ``?`` / ``#`` — stringifying and reparsing truncates at ``?``.
-    - In-memory SQLite: a one-connection queue pool, so the database lives as
-      long as the engine and callers use its one connection in turn;
-      ``pool_size`` / ``max_overflow`` do not apply.
+    - In-memory SQLite: a one-connection queue pool, so callers use its one
+      connection in turn; ``pool_size`` / ``max_overflow`` do not apply. The
+      database lives as long as the engine, even when the pool replaces its
+      connection, as it does after a cancelled call: see
+      ``_hold_memory_database``.
     """
     try:
         from sqlalchemy.ext.asyncio import create_async_engine
@@ -844,7 +846,8 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
             busy_timeout_ms = maximum_timeout_ms
 
     kwargs: dict[str, Any] = {}
-    if sqlite and not _is_sqlite_memory_url(url):
+    memory = sqlite and _is_sqlite_memory_url(url)
+    if sqlite and not memory:
         # File-backed SQLite has one writer. SQLAlchemy's default QueuePool
         # (5+10) only multiplies SQLITE_BUSY under concurrent dispatch.
         pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
@@ -868,7 +871,10 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         kwargs["poolclass"] = AsyncAdaptedQueuePool
         kwargs["pool_size"] = 1
         kwargs["max_overflow"] = 0
+        url = _shared_memory_url(url)
     engine = create_async_engine(url, **kwargs)
+    if memory:
+        _hold_memory_database(engine)
     if sqlite:
         assert busy_timeout_ms is not None
         synchronous = _option_or_default(
@@ -877,6 +883,37 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         )
         _install_sqlite_pragmas(engine, busy_timeout_ms, str(synchronous))
     return engine
+
+
+def _shared_memory_url(url: Any) -> Any:
+    """Name a private in-memory SQLite database, unique to this engine, so every
+    connection the pool opens reaches the same one. A URL that already asks for
+    a shared cache keeps the database it names."""
+    from sqlalchemy.engine import make_url
+
+    parsed = make_url(url)
+    if str(parsed.query.get("cache", "")).lower() == "shared":
+        return parsed
+    return parsed.set(database=f"file:modulith-broker-{uuid4().hex}").update_query_dict(
+        {"mode": "memory", "cache": "shared", "uri": "true"}
+    )
+
+
+def _hold_memory_database(engine: Any) -> None:
+    """Keep the engine's shared in-memory database open as long as the engine.
+
+    SQLite frees an in-memory database when its last connection closes, and
+    SQLAlchemy closes the pool's one connection whenever it invalidates it, as
+    it does when a call is cancelled mid-statement. The pool's next connection
+    would then open an empty database, losing every queued row and
+    subscription. This idle connection outside the pool keeps the database, so
+    a cancelled call only rolls back its own transaction, as on a file.
+    """
+    import sqlite3
+
+    args, connect_kwargs = engine.dialect.create_connect_args(engine.url)
+    holder = sqlite3.connect(*args, **{**connect_kwargs, "check_same_thread": False})
+    weakref.finalize(engine.sync_engine, holder.close)
 
 
 # ---------------------------------------------------------------------------

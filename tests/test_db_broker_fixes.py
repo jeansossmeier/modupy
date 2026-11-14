@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import event as sa_event
 from sqlalchemy import select
 
 import modulith.adapters.db_broker as db_broker_module
@@ -70,6 +72,56 @@ async def test_in_memory_broker_keeps_every_acknowledged_publish_beside_claims()
     assert len(acknowledged) == 200
     assert acknowledged - received - left == set()
     assert claim_errors == []
+
+
+async def test_cancelled_calls_never_drop_the_in_memory_database() -> None:
+    """A call cancelled mid-statement makes SQLAlchemy invalidate the pool's one
+    connection; the rows and subscription committed before it survive the
+    reconnect."""
+    broker = DatabaseBroker("sqlite+aiosqlite://")
+    invalidations = 0
+
+    def count_invalidation(*_args: Any) -> None:
+        nonlocal invalidations
+        invalidations += 1
+
+    sa_event.listen(broker.engine.sync_engine, "invalidate", count_invalidation)
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    for _ in range(3):
+        await broker.publish("orders.placed", b"x", {"event_type": "x.Y"})
+    published = 3
+    try:
+        for step in range(40):
+            publish = asyncio.ensure_future(
+                broker.publish("orders.placed", b"y", {"event_type": "x.Y"})
+            )
+            await asyncio.sleep(step * 0.0001)
+            publish.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await publish
+            # A cancel that lands during COMMIT cannot undo it, so a cancelled
+            # publish may still be stored.
+            rows = len(await _rows(broker))
+            assert rows in (published, published + 1)
+            published = rows
+
+            claim = asyncio.ensure_future(
+                broker.claim_batch(
+                    "modulith-billing",
+                    batch_size=5,
+                    consumer_name="c1",
+                    reclaim_stale_seconds=60,
+                )
+            )
+            await asyncio.sleep(step * 0.0001)
+            claim.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await claim
+            assert len(await _rows(broker)) == published
+    finally:
+        await broker.close()
+
+    assert invalidations > 0
 
 
 @event
