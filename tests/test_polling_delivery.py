@@ -33,7 +33,16 @@ class Ticket:
     name: str
 
 
+@event
+@dataclass(frozen=True)
+class Memo:
+    """A loaded event type no listener of the consumer under test handles."""
+
+    name: str
+
+
 EVENT_TYPE = f"{Ticket.__module__}.{Ticket.__qualname__}"
+MEMO_TYPE = f"{Memo.__module__}.{Memo.__qualname__}"
 TARGET = "tickets"
 GROUP = "modulith-agent"
 SERIALIZER = JsonEventSerializer(allowed_event_types=[Ticket])
@@ -341,6 +350,77 @@ async def test_a_consumer_never_runs_a_row_beside_itself_after_a_peer_charge(bro
         first_may_end.set()
         await consumer.stop()
     assert most_running == 1
+
+
+def _ticket(name: str) -> tuple[bytes, dict[str, str]]:
+    return SERIALIZER.serialize(Ticket(name)), {"event_type": EVENT_TYPE}
+
+
+@pytest.mark.parametrize(
+    ("blocked", "published", "delivered_before_stop"),
+    [
+        (None, [_ticket("hang"), _ticket("queued")], []),
+        ("renew_claims", [_ticket("t1")], []),
+        ("ack", [(b"{}", {"event_type": MEMO_TYPE})], []),
+        ("dead_letter", [(b"{}", {})], []),
+        ("dead_letter", [(b"not json", {"event_type": EVENT_TYPE})], []),
+        ("ack", [_ticket("t1")], ["t1"]),
+    ],
+    ids=[
+        "waiting-for-a-slot",
+        "start-of-dispatch-renewal",
+        "ack-of-a-foreign-event-type",
+        "dead-letter-of-a-row-without-event-type",
+        "dead-letter-of-an-undeserializable-row",
+        "ack-after-the-listener-returned",
+    ],
+)
+async def test_a_stop_hands_back_uncharged_every_row_no_listener_failed(
+    broker: Any,
+    blocked: str | None,
+    published: list[tuple[bytes, dict[str, str]]],
+    delivered_before_stop: list[str],
+) -> None:
+    """A stop cancelling a row at any wait before its listener could fail hands
+    the row back uncharged. Left claimed and marked started, the next reclaim
+    would charge it and run it alone as a crash suspect."""
+    reached = asyncio.Event()
+    delivered: list[str] = []
+
+    async def triage(ticket: Ticket) -> None:
+        if ticket.name == "hang":
+            reached.set()
+            await asyncio.Event().wait()
+        delivered.append(ticket.name)
+
+    if blocked is not None:
+        write = getattr(broker, blocked)
+
+        async def blocked_write(*args: Any, **kwargs: Any) -> Any:
+            if blocked != "renew_claims" or kwargs.get("start_dispatch"):
+                reached.set()
+                await asyncio.Event().wait()
+            return await write(*args, **kwargs)
+
+        setattr(broker, blocked, blocked_write)
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    for payload, headers in published:
+        await broker.publish(TARGET, payload, headers)
+    consumer = _consumer(broker, bus, "agent-1", dispatch_concurrency=1, reclaim_stale_seconds=30.0)
+    consumer._stop_drain_grace_s = 0.0
+    await consumer.start()
+    try:
+        await asyncio.wait_for(reached.wait(), 5.0)
+    finally:
+        await consumer.stop()
+
+    rows = await broker.claim_batch(
+        GROUP, batch_size=10, consumer_name="agent-2", reclaim_stale_seconds=30.0
+    )
+    assert [(row["attempts"], row["last_error"]) for row in rows] == [(0, None)] * len(published)
+    assert delivered == delivered_before_stop
 
 
 async def test_a_charged_reclaim_waits_out_the_failure_backoff(tmp_path: Path) -> None:

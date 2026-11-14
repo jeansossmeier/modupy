@@ -854,8 +854,11 @@ started), so a peer claims them on its next poll instead of after
 row back uncharged (`release_interrupted_claims`, database and SHM brokers) when
 the listener ran for less than `reclaim_stale_seconds * 10`; past that the row
 stays claimed and the reclaim charges it. A stop that lands during the renewal
-marking a row's dispatch started hands it back the same way, since its listener
-never ran.
+marking a row's dispatch started, or during the ack or dead-letter of a row no
+listener runs for (an event type the module has no listener for, or a poison
+row), hands it back the same way, since no listener ran. So does a stop that
+lands during the ack of a row whose listener returned; a consumer then delivers
+that row again.
 
 A charged reclaim does not hand the row out at once. Like `fail()`, it puts the
 row back to `pending` for the failure backoff, with the `last_error`
