@@ -1120,6 +1120,65 @@ def test_broker_options_naming_no_broker_are_checked_against_every_builtin_one(
 
 
 @pytest.mark.parametrize(
+    ("subtable", "env", "overrides"),
+    [
+        (  # SPEC §10.2: the options in [tool.modulith.broker], the name from MODULITH_BROKER
+            '[tool.modulith.broker]\nurl = "redis://r:6379"\nstream_prefix = "app"\n',
+            {"MODULITH_BROKER": "redis-streams"},
+            {},
+        ),
+        (  # the same, the name from configure(broker=...)
+            '[tool.modulith.broker]\nurl = "redis://r:6379"\nmax_stream_len = 50000\n',
+            {},
+            {"broker": "redis-streams"},
+        ),
+        (  # DEPLOYMENT.md "B. Redis Streams Broker": the URL and the name in the environment
+            "[tool.modulith.broker_options]\npoll_block_ms = 1000\nreclaim_min_idle_ms = 60000\n",
+            {"MODULITH_BROKER": "redis-streams", "REDIS_URL": "redis://r:6379"},
+            {},
+        ),
+    ],
+)
+def test_redis_options_load_when_pyproject_sets_processes_topology_but_no_broker(
+    tmp_path: Path, monkeypatch, subtable: str, env: dict[str, str], overrides: dict[str, str]
+) -> None:
+    """The keys were checked against the broker pyproject.toml's topology and URL
+    would infer, database or shm, so the documented Redis setups failed at
+    startup naming a broker nobody runs."""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\ntopology = "processes"\n\n{subtable}'
+    )
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    assert load_configuration(**overrides).broker == "redis-streams"
+
+
+def test_misspelled_option_fails_when_pyproject_sets_processes_topology_but_no_broker(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\ntopology = "processes"\n\n'
+        '[tool.modulith.broker]\nurl = "redis://r:6379"\nstream_prefx = "app"\n'
+    )
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+
+    with pytest.raises(ConfigurationError, match=r"stream_prefx.*Did you mean.*'stream_prefix'"):
+        load_configuration()
+
+
+def test_configure_broker_options_are_checked_against_the_broker_pyproject_names(
+    tmp_path: Path,
+) -> None:
+    """The same key in pyproject.toml's own broker_options fails, so passing it
+    through configure() must not slip it past the broker pyproject.toml names."""
+    (tmp_path / "pyproject.toml").write_text('[tool.modulith]\nbroker = "database"\n')
+
+    with pytest.raises(ConfigurationError, match=r"for broker='database': \['hint_path'\]"):
+        load_configuration(broker_options={"url": "sqlite+aiosqlite:///b.db", "hint_path": "/x"})
+
+
+@pytest.mark.parametrize(
     ("broker", "options"),
     [
         ("database", {"url": "sqlite+aiosqlite:///b.db", "schema": "m", "retention_count": 5}),

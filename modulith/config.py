@@ -243,7 +243,10 @@ def load_configuration(**overrides: Any) -> Configuration:
 
     # Validate before constructing — fail fast on typos and bad values.
     # broker_options has no environment variable: it comes whole from one source.
-    _validate(explicit, overrides if "broker_options" in overrides else pyproject)
+    _validate(
+        explicit,
+        {**pyproject, **overrides} if "broker_options" in overrides else {**overrides, **pyproject},
+    )
     for list_field in ("verify_disabled_rules", "own_process"):
         if list_field in explicit:
             explicit[list_field] = tuple(explicit[list_field])
@@ -310,11 +313,6 @@ def _configured_broker_url(broker_options: object) -> str | None:
     env_dsn = _env_str("MODULITH_BROKER_DSN")
     if env_dsn is not None:
         return env_dsn
-    return _options_broker_url(broker_options)
-
-
-def _options_broker_url(broker_options: object) -> str | None:
-    """The connection URL ``broker_options`` itself names, ignoring the environment."""
     if isinstance(broker_options, dict):
         url = broker_options.get("url")
         if isinstance(url, str) and url:
@@ -1101,21 +1099,20 @@ _ALL_BUILTIN_BROKER_OPTION_KEYS = frozenset().union(*_BUILTIN_BROKER_OPTION_KEYS
 def _validate_broker_option_keys(source: dict[str, Any], effective_broker: object) -> None:
     """Reject a ``broker_options`` key the broker it was written for does not read.
 
-    The keys are checked against the broker their own source (pyproject.toml or
-    ``configure()`` arguments) selects, by name or inferred from that source's
-    own topology and URL, so an environment variable that switches brokers at
-    deploy time does not fail options tuned for the configured one. Options
-    whose source selects no broker are checked against every built-in broker's
-    keys when a built-in broker runs. A third-party broker's are not checked.
+    ``source`` holds pyproject.toml and ``configure()`` arguments, the options'
+    own source winning, without environment variables. The keys are checked
+    against the broker it names, so an environment variable that switches
+    brokers at deploy time does not fail options tuned for the configured one.
+    When it names none, the broker may be named or inferred from the
+    environment alone (``MODULITH_BROKER``, a deploy URL), so the keys are
+    checked against every built-in broker's when a built-in broker runs. A
+    third-party broker's are not checked.
     """
     options = source.get("broker_options")
     if not isinstance(options, dict):
         return
     broker = source.get("broker")
-    if isinstance(broker, str):
-        broker = broker.strip()
-    elif source.get("topology") == "processes":
-        broker = "database" if _options_broker_url(options) is not None else "shm"
+    broker = broker.strip() if isinstance(broker, str) else None
     if broker in _BUILTIN_BROKER_OPTION_KEYS:
         label, known = (
             f"broker_options keys for broker={broker!r}",
@@ -1169,8 +1166,9 @@ def _unknown_keys_message(label: str, unknown: set[str], known: set[str] | froze
 def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None = None) -> None:
     """Validate config values, raising ConfigurationError with guidance.
 
-    ``broker_options_source`` is the source ``data["broker_options"]`` came
-    from, before environment variables applied; ``data`` itself by default.
+    ``broker_options_source`` holds the pyproject.toml and ``configure()``
+    values ``data["broker_options"]`` is checked against, before environment
+    variables applied; ``data`` itself by default.
     """
     # Catch typos — unknown keys would silently fail otherwise.
     known = {f.name for f in fields(Configuration)} - {"explicit_keys"}
