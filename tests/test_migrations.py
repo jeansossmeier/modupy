@@ -591,6 +591,28 @@ def test_upgrade_leaves_a_business_alembic_revision_untouched(tmp_path: Path) ->
     assert "event_publications" in _objects(db, "table")
 
 
+def test_upgrade_leaves_a_business_revision_named_like_a_modulith_one_untouched(
+    tmp_path: Path,
+) -> None:
+    """An application's own history may use the id ``0001_initial`` too. Without
+    modulith's tables beside it, the row is the application's: moving it deleted
+    the row, dropped ``alembic_version`` and then failed the upgrade."""
+    db = tmp_path / "business-0001.db"
+    _legacy_install(db, None, "0001_initial")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    command.upgrade(_cfg(db), "head")
+
+    assert _versions(db, "alembic_version") == {"0001_initial"}
+    assert _versions(db, "modulith_alembic_version") == {HEAD}
+    assert {"customers", "event_publications"} <= _objects(db, "table")
+
+
 def test_upgrade_moves_only_the_modulith_row_out_of_a_shared_alembic_version(
     tmp_path: Path,
 ) -> None:
