@@ -15,6 +15,7 @@ which defaults are active.
 from __future__ import annotations
 
 import difflib
+import errno
 import keyword
 import logging
 import math
@@ -765,32 +766,80 @@ def _read_pyproject_bytes(path: Path) -> bytes:
         return file.read()
 
 
+def _symlinks_followed(path: Path) -> list[Path]:
+    """Each symlink resolving ``path`` goes through, in order, each named by
+    its real location. Raises OSError for a symlink loop."""
+    links: list[Path] = []
+    resolved = Path(path.anchor)
+    pending = list(path.parts[1:])
+    while pending:
+        part = pending.pop(0)
+        if part == "..":
+            resolved = resolved.parent
+            continue
+        candidate = resolved / part
+        if not candidate.is_symlink():
+            resolved = candidate
+            continue
+        links.append(candidate)
+        if len(links) > 40:  # Linux's own limit
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+        target = Path(os.readlink(candidate))
+        if target.is_absolute():
+            resolved = Path(target.anchor)
+        pending[:0] = target.parts[1:] if target.is_absolute() else target.parts
+    return links
+
+
+def _replaceable_directory(directories: tuple[Path, ...]) -> Path | None:
+    """The first of ``directories`` whose owner or other writers could replace
+    what it holds, by the state directory's rules, or None."""
+    from .adapters._state_path import _reject_shared_writable_ancestors
+
+    for directory in dict.fromkeys(directories):
+        try:
+            _reject_shared_writable_ancestors((directory,), "pyproject.toml")
+        except ConfigurationError:
+            return directory
+    return None
+
+
 def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
     """Refuse a pyproject.toml above the cwd that another user could have placed.
 
     ``opened`` describes the file itself (a symlink's target). The rules are
     those of the broker state directory in ``modulith.adapters._state_path``:
-    the file, and a symlink to it, must belong to the current user or root,
-    and neither the file nor its directory may be writable by other users. A
-    group-writable one passes only in the user's own group (the umask 002
-    layout), and a directory with the sticky bit, like /tmp, passes. A
-    root-owned file is the usual container layout, an image copied in as root
-    and run as an unprivileged user; a root process gets no exemption, since
-    whoever owns the file could otherwise choose the code root runs.
+    the file, and every symlink on the way to it, must belong to the current
+    user or root, and no other user may write to the file nor to the directory
+    holding it or any of those symlinks. A group-writable one passes only in the user's own group (the
+    umask 002 layout), and a directory with the sticky bit, like /tmp,
+    passes. A root-owned file is the usual container layout, an image copied
+    in as root and run as an unprivileged user; a root process gets no
+    exemption, since whoever owns the file could otherwise choose the code
+    root runs.
     """
     if os.name != "posix":
         return
-    from .adapters._state_path import _reject_shared_writable_ancestors
-
     euid = os.geteuid()
-    link = path.lstat()
-    is_link = stat.S_ISLNK(link.st_mode)
-    target = Path(os.path.realpath(path)) if is_link else path
-    subject = f"its target {target}" if is_link else "it"
+    links = [(link, link.lstat()) for link in _symlinks_followed(path)]
+    target = Path(os.path.realpath(path)) if links else path
+    subject = f"its target {target}" if links else "it"
+    directory = _replaceable_directory(
+        (path.parent, *(link.parent for link, _ in links), target.parent)
+    )
+    foreign_link = next(
+        ((link, info) for link, info in links if info.st_uid not in {euid, 0}), None
+    )
     owner: tuple[int, int] | None = None
-    if is_link and link.st_uid not in {euid, 0}:
-        offender, owner = path, (link.st_uid, link.st_gid)
-        problem = f"it is a symlink owned by uid {link.st_uid}"
+    if foreign_link is not None:
+        offender, info = foreign_link
+        owner = (info.st_uid, info.st_gid)
+        which = (
+            "it is a symlink"
+            if offender == path
+            else f"the symlink {offender} it resolves through is"
+        )
+        problem = f"{which} owned by uid {info.st_uid}"
     elif opened.st_uid not in {euid, 0}:
         offender, owner = target, (opened.st_uid, opened.st_gid)
         problem = f"{subject} is owned by uid {opened.st_uid}"
@@ -798,17 +847,16 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
         offender, problem = target, f"{subject} is writable by every user"
     elif opened.st_mode & stat.S_IWGRP and opened.st_gid != os.getegid():
         offender, problem = target, f"{subject} is writable by the users of group {opened.st_gid}"
+    elif directory is not None:
+        info = directory.lstat()
+        offender = directory
+        which = "its directory" if directory == path.parent else "the directory"
+        problem = (
+            f"{which} {offender} lets other users replace it (mode "
+            f"{stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid})"
+        )
     else:
-        try:
-            _reject_shared_writable_ancestors((path.parent,), "pyproject.toml")
-            return
-        except ConfigurationError:
-            info = path.parent.lstat()
-            offender = path.parent
-            problem = (
-                f"its directory {offender} lets other users replace it (mode "
-                f"{stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid})"
-            )
+        return
     if owner is None:
         remedy = f"let only its owner write to it: chmod go-w {offender}"
     elif euid:

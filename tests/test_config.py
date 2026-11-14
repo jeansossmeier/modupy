@@ -2171,6 +2171,58 @@ def test_the_refusal_names_the_file_at_fault_and_no_way_around_the_check(
     assert "run modulith from" not in message
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_a_symlink_in_the_middle_of_the_chain_is_checked_like_the_first(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Whoever owns any link on the way to the file could point it at their own."""
+    from modulith.config import _reject_untrusted_pyproject
+
+    target = tmp_path / "mine.toml"
+    target.write_text(_PLANTED)
+    middle = tmp_path / "theirs.lnk"
+    middle.symlink_to(target)
+    link = tmp_path / "pyproject.toml"
+    link.symlink_to(middle)
+    foreign = os.getuid() + 1
+    real_lstat = Path.lstat
+
+    def lstat(path: Path) -> os.stat_result:
+        # The middle link as another account owns it; chown -h would need root.
+        info = real_lstat(path)
+        return os.stat_result((*info[:4], foreign, *info[5:10])) if path == middle else info
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _reject_untrusted_pyproject(link, os.stat(link))
+
+    assert f"the symlink {middle} it resolves through is owned by uid {foreign}" in str(
+        excinfo.value
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_a_symlink_on_the_way_in_a_directory_other_users_can_write_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Anyone who can write that directory can swap the link for their own."""
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").rename(tmp_path / "mine.toml")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "middle.lnk").symlink_to(tmp_path / "mine.toml")
+    shared.chmod(0o777)
+    (tmp_path / "pyproject.toml").symlink_to(shared / "middle.lnk")
+    monkeypatch.chdir(workdir)
+
+    with pytest.raises(ConfigurationError, match="lets other users replace") as excinfo:
+        load_configuration()
+
+    assert f"the directory {shared} " in str(excinfo.value)
+    assert not (tmp_path / "EXECUTED").exists()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_the_cli_refuses_an_untrusted_ancestor_naming_the_project(
     tmp_path: Path, monkeypatch
