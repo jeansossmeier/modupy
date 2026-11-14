@@ -864,7 +864,7 @@ async def _complete(publication: EventPublication) -> None:
     publication.completed_at = datetime.now(UTC)
 
 
-async def _record_failure(publication: EventPublication, exc: Exception) -> None:
+async def _record_failure(publication: EventPublication, exc: BaseException) -> None:
     """Persist one failed delivery attempt without hiding the publication.
 
     Lease mode: fence the failure write with ``fail_claim`` when a claim
@@ -874,7 +874,7 @@ async def _record_failure(publication: EventPublication, exc: Exception) -> None
     """
     assert _store is not None
     publication.attempt_count += 1
-    publication.last_error = str(exc)[:500]
+    publication.last_error = (str(exc) or type(exc).__name__)[:500]
     publication.last_attempt_at = datetime.now(UTC)
 
     if not await _persist_failure(publication):
@@ -1016,7 +1016,13 @@ async def _dispatch_publication(publication: EventPublication) -> None:
 
         try:
             await handler(event)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            current = asyncio.current_task()
+            if isinstance(exc, asyncio.CancelledError) and current and current.cancelling():
+                raise  # a stop cancelled this delivery
+            # Otherwise the listener raised CancelledError itself (it awaited a
+            # task cancelled elsewhere, say): it fails like any listener error,
+            # since escaping would end the sweep and the retry loop with it.
             await _record_failure(publication, exc)
             if pm is not None:
                 pm.hook.modulith_on_listener_error(
@@ -1584,8 +1590,8 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
             # A stop cancelled the listener mid-delivery. Release the row so a
             # peer takes it at once, and so its next claim does not count the
             # stop as an interrupted delivery (PostgresPublicationStore.claim_batch).
-            # A listener that raised CancelledError itself keeps its claim, so
-            # it is charged like any other interrupted delivery.
+            # A CancelledError the listener raised itself never gets here:
+            # _dispatch_publication records it as a failed attempt.
             stop.set()
             renew_task.cancel()
             store_any: Any = _store
@@ -1623,12 +1629,16 @@ async def _guarded_sweep(older_than: timedelta) -> None:
     one sweep it hit — without this containment it would kill the retry-loop
     task outright, permanently stalling retries for EVERY pending
     publication until the next transactional publish happened to restart it.
-    ``asyncio.CancelledError`` (a BaseException) still propagates for clean
-    shutdown.
+    ``asyncio.CancelledError`` propagates only when this task is being
+    cancelled, for clean shutdown; one nothing aimed at it (a driver awaiting
+    a future cancelled elsewhere) is contained like any other sweep error.
     """
     try:
         await _sweep(older_than)
-    except Exception:
+    except (Exception, asyncio.CancelledError) as exc:
+        current = asyncio.current_task()
+        if isinstance(exc, asyncio.CancelledError) and current and current.cancelling():
+            raise
         logger.exception("outbox sweep failed — retrying on the next interval")
 
 
