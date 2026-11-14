@@ -69,6 +69,50 @@ async def test_raising_dispatch_hookimpl_does_not_gate_listener(fake_app, monkey
     assert len(received) == 1, "listener never ran — dispatch hookimpl exception gated it"
 
 
+class _RaisingDispatchWrapper:
+    """A timing-style wrapper whose tracer backend is down: raises before yielding."""
+
+    @hookimpl(wrapper=True)
+    def modulith_on_listener_dispatch(self, event, listener_name, publication):
+        raise RuntimeError("tracer backend unreachable")
+        yield  # pragma: no cover
+
+
+class _RaisingTryfirstDispatchWrapper:
+    @hookimpl(wrapper=True, tryfirst=True)
+    def modulith_on_listener_dispatch(self, event, listener_name, publication):
+        raise RuntimeError("tracer backend unreachable")
+        yield  # pragma: no cover
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tryfirst", [False, True], ids=["wrapper", "tryfirst-wrapper"])
+async def test_raising_dispatch_wrapper_hookimpl_does_not_gate_listener(
+    fake_app, monkeypatch, tryfirst
+):
+    """A plugin's *wrapper* hookimpl that raises must not gate the listener either.
+
+    The observe-shield is itself a wrapper. Registered first and without
+    tryfirst, it was the innermost one, so a plugin's wrapper ran outside it
+    and its exception skipped the listener and failed publish().
+    """
+    if tryfirst:
+        # Plugins bootstrap loads itself (built-ins, entry points, extras) come
+        # in through create_plugin_manager, like this one.
+        monkeypatch.setattr(_runtime, "_extra_plugins", [_RaisingTryfirstDispatchWrapper()])
+    else:
+        _register_via_bootstrap(monkeypatch, _RaisingDispatchWrapper(), "raising-wrapper")
+    _runtime.configure(package="fakeapp")
+
+    from fakeapp.orders import OrderCreated  # type: ignore[import-not-found]
+
+    await _runtime.publish(OrderCreated(order_id="o1"))
+
+    from fakeapp.inventory import received  # type: ignore[import-not-found]
+
+    assert len(received) == 1, "listener never ran — a dispatch wrapper's exception gated it"
+
+
 @pytest.mark.asyncio
 async def test_raising_complete_hookimpl_does_not_mask_listener_error(make_fake_app, monkeypatch):
     """A modulith_on_listener_complete hookimpl that raises must

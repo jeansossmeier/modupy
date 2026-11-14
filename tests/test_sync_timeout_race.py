@@ -22,6 +22,8 @@ tests/test_scenario_timeout_error.py).
 
 NOTE: the faked dispatch never runs, so no runtime configuration or listener
 registration is needed here — these tests target the wait-site semantics only.
+publish_sync() still bootstraps the runtime before it dispatches, so each test
+resets it, or a later test's configure() would find it already bootstrapped.
 """
 
 from __future__ import annotations
@@ -30,11 +32,25 @@ import asyncio
 import concurrent.futures
 import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
 from modulith.sync import PublishSyncTimeout, _run_nested_dispatch, publish_sync
+
+
+@pytest.fixture(autouse=True)
+def _reset_runtime() -> Iterator[None]:
+    """Each test gets a clean runtime + manifest registry."""
+    from modulith import manifest as manifest_module
+    from modulith.runtime import _runtime
+
+    _runtime._reset_for_testing()
+    manifest_module._reset_for_testing()
+    yield
+    _runtime._reset_for_testing()
+    manifest_module._reset_for_testing()
 
 
 class _Ping:

@@ -64,7 +64,7 @@ classifiers = [
 # Core runtime dependencies. Kept minimal on purpose — every dep is an
 # adoption tax. pluggy is the only non-stdlib must-have.
 dependencies = [
-    "pluggy>=1.3,<2.0",
+    "pluggy>=1.4,<2.0",  # 1.4 added PluginManager.unblock()
 ]
 
 # Upper bounds on every optional dep: a future major-version bump in any

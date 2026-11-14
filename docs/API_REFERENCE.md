@@ -175,7 +175,8 @@ Detection strategy:
      own, so publish_sync() also works in the child.
 
 The timeout protects against listener deadlocks. None disables it.
-Default of 30s matches typical HTTP timeouts; tune via configuration.
+Default of 30s matches typical HTTP timeouts; pass ``timeout`` per call
+to change it (no configuration key sets it).
 On timeout, the submitted dispatch is cancelled (best-effort: the
 cancellation lands at the coroutine's next await point, so a sync
 listener already blocking inside an executor thread still runs to
@@ -198,6 +199,11 @@ Calling publish_sync() while modulith is bootstrapping on this same
 thread (module code imported by discovery) raises RuntimeError
 immediately instead of deadlocking against the bootstrap lock until the
 timeout expires.
+
+From an ``atexit`` handler, only async listeners run. Python shuts its
+thread pools down before atexit handlers run, so a plain-def listener,
+which runs in one, fails at once with RuntimeError ("cannot schedule new
+futures after interpreter shutdown").
 
 ### `PublishSyncTimeout`
 

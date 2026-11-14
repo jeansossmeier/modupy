@@ -394,6 +394,8 @@ def reserve_stock(event: OrderCreated) -> None:  # sync def, not async def
     ...
 ```
 Sync listeners run in the event loop's executor; async listeners run directly.
+An awaitable a sync listener returns (a decorator without `functools.wraps`
+over an async function) is awaited on the loop.
 
 The transactional outbox does not pick up a session on its own: a publish is recorded in it only inside a session bound with `bind_session()`, and dispatch happens after commit via SQLAlchemy's `after_commit` event. [§7.2](#72-sqlalchemy-integration) lists every step to turn the outbox on.
 

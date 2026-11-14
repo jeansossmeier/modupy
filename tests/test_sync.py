@@ -21,16 +21,20 @@ over a module's globals) cannot see them — real annotations keep these tests
 focused on sync behavior rather than annotation resolution.
 """
 
+import asyncio
 import contextvars
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+from textwrap import dedent
 from typing import Any
 
 import pytest
@@ -360,6 +364,151 @@ def test_publish_sync_works_in_a_forked_child(loop_lock_held: bool) -> None:
     assert report == {"result": ["parent", "child"]}
 
 
+def test_publish_sync_survives_a_listener_raising_system_exit() -> None:
+    """A listener's SystemExit reaches its publish_sync() caller; the loop keeps serving.
+
+    asyncio re-raises SystemExit out of run_forever(), which ended the daemon
+    loop's thread. The cached loop was still handed out, so that call and every
+    later publish_sync() waited out its timeout (forever under timeout=None).
+    """
+    configure(package="synctest", auto_discover=False)
+
+    @event
+    @dataclass(frozen=True)
+    class Job:
+        n: int
+
+    ran: list[int] = []
+
+    @listener
+    def run_job(evt: Job) -> None:
+        ran.append(evt.n)
+        if evt.n == 1:
+            sys.exit("bad job config")
+
+    with pytest.raises(SystemExit, match="bad job config"):
+        publish_sync(Job(n=1), timeout=5)
+    publish_sync(Job(n=2), timeout=5)
+
+    assert ran == [1, 2]
+
+
+def test_publish_sync_from_an_atexit_handler_registered_before_first_use(
+    tmp_path: Path,
+) -> None:
+    """publish_sync() works from an atexit handler the app registered first.
+
+    The first publish_sync() registers the daemon loop's stop with atexit, which
+    runs handlers last-registered-first: the loop was stopped before the app's
+    handler ran, and its publish_sync() queued on it and waited out the timeout.
+    """
+    script = tmp_path / "announce.py"
+    script.write_text(
+        dedent(
+            """
+            import atexit
+            from dataclasses import dataclass
+
+            from modulith import configure, event, listener, publish_sync
+
+            configure(package="exitdemo", auto_discover=False)
+
+
+            @event
+            @dataclass(frozen=True)
+            class Announced:
+                when: str
+
+
+            @listener
+            async def on_announced(evt: Announced) -> None:
+                print(evt.when, flush=True)
+
+
+            @atexit.register
+            def announce_shutdown() -> None:
+                publish_sync(Announced("stopping"), timeout=5)
+
+
+            publish_sync(Announced("started"), timeout=5)
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=tmp_path,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["started", "stopping"], result.stderr
+
+
+def test_publish_sync_from_an_atexit_handler_fails_a_plain_def_listener_at_once(
+    tmp_path: Path,
+) -> None:
+    """A plain-def listener cannot run from an atexit handler, as documented.
+
+    Python shuts its thread pools down before atexit handlers run, so the
+    executor the listener needs refuses the work: the listener fails at once
+    instead of the publish waiting out its timeout.
+    """
+    script = tmp_path / "announce_sync.py"
+    script.write_text(
+        dedent(
+            """
+            import atexit
+            import time
+            from dataclasses import dataclass
+
+            from modulith import configure, event, listener, publish_sync
+
+            configure(package="exitdemo", auto_discover=False)
+
+
+            @event
+            @dataclass(frozen=True)
+            class Announced:
+                when: str
+
+
+            @listener
+            def on_announced(evt: Announced) -> None:
+                print(evt.when, flush=True)
+
+
+            @atexit.register
+            def announce_shutdown() -> None:
+                started = time.monotonic()
+                try:
+                    publish_sync(Announced("stopping"), timeout=30)
+                except RuntimeError as exc:
+                    print(f"RuntimeError: {exc}", flush=True)
+                print(f"fast={time.monotonic() - started < 10}", flush=True)
+
+
+            publish_sync(Announced("started"), timeout=5)
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=tmp_path,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "started",
+        "RuntimeError: cannot schedule new futures after interpreter shutdown",
+        "fast=True",
+    ], result.stderr
+
+
 # ---------------------------------------------------------------------------
 # wrap_sync_listener() — executor dispatch + contextvars propagation
 # ---------------------------------------------------------------------------
@@ -415,3 +564,60 @@ async def test_sync_listener_runs_on_publish() -> None:
     await publish(E(n=3))
 
     assert calls == [3]
+
+
+async def test_plain_def_listener_returning_a_coroutine_has_it_awaited() -> None:
+    """A plain def that returns a coroutine has it awaited, not dropped.
+
+    That is what a decorator without functools.wraps over an async handler
+    registers. The executor ran the plain def, which only created the
+    coroutine; it was discarded, so publish() succeeded while the handler body
+    never ran (a "never awaited" RuntimeWarning was the only trace).
+    """
+    configure(package="synctest", auto_discover=False)
+
+    @event
+    @dataclass(frozen=True)
+    class E:
+        n: int
+
+    calls: list[int] = []
+
+    def audited(fn: Callable[[E], Any]) -> Callable[[E], Any]:
+        def wrapper(evt: E) -> Any:  # plain def, no functools.wraps
+            return fn(evt)
+
+        return wrapper
+
+    @listener
+    @audited
+    async def handle(evt: E) -> None:
+        calls.append(evt.n)
+
+    await publish(E(n=4))
+
+    assert calls == [4]
+
+
+async def test_sync_listener_stopiteration_fails_publish_instead_of_hanging() -> None:
+    """A plain-def listener that lets StopIteration escape fails publish().
+
+    asyncio cannot carry StopIteration across a Future: on Python 3.11 the
+    executor future it lands in never resolved, so publish() hung forever (and
+    a broker consumer wedged on the message); 3.12+ raised a RuntimeError that
+    named generators rather than the listener.
+    """
+    configure(package="synctest", auto_discover=False)
+
+    @event
+    @dataclass(frozen=True)
+    class OrderPlaced:
+        skus: tuple[str, ...]
+
+    @listener
+    def pick_gift(evt: OrderPlaced) -> None:
+        next(s for s in evt.skus if s.startswith("GIFT-"))  # no gift line
+
+    with pytest.raises(RuntimeError, match="pick_gift raised StopIteration") as excinfo:
+        await asyncio.wait_for(publish(OrderPlaced(skus=("A-1",))), timeout=5)
+    assert isinstance(excinfo.value.__cause__, StopIteration)
