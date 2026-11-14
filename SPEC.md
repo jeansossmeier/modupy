@@ -276,11 +276,15 @@ Fields decode by their annotations:
   carry no tag, as in 0.13.2, and decode like an untagged union value (below).
   A container of another kind than its field decodes as the field's: a
   `tuple` in a `Sequence` field (such as the default `()`) or a `list` field
-  decodes as a `list`, a `list` in a `tuple` field as a `tuple`. A stored
-  value whose elements do not decode by their annotation, such as a dataclass
-  subclass modulith 0.13.2 wrote untagged into a `Sequence[Base]`, reaches
-  the listener as its parsed JSON, as in 0.13.2, with one WARNING per
-  annotation.
+  decodes as a `list`, a `list` in a `tuple` field as a `tuple`. Where the
+  annotation names a class other than an Enum (one a dataclass, or a
+  dataclass subclass, can fill), a stored value whose elements do not decode
+  by their annotation, such as a dataclass subclass modulith 0.13.2 wrote
+  untagged into a `Sequence[Base]`, reaches the listener as its parsed JSON,
+  as in 0.13.2, with one WARNING per annotation. Any other abstract
+  collection decodes like its concrete form, so a value it cannot decode,
+  such as an Enum value the consumer does not know in a `Sequence[Status]`,
+  raises, as in a `list[Status]`.
 - Under `Any`, `object` or an unparameterized container (`list`, `dict`,
   `tuple`, `set`), decode has no type to coerce by: a value is sent in its
   JSON form and reaches the listener in that form, as in 0.13.2. A
@@ -347,11 +351,11 @@ Fields decode by their annotations:
   a dataclass or dict whose fields its declared dataclass does not take, a
   dict key its key type would not parse back), `serialize` raises
   `TypeError` instead, whatever error the decode would raise, naming the
-  event type and
-  the nearest field. That holds in an `Optional[X]` field too, where 0.13.2
-  sent such a value and its consumers delivered it unchanged (the upgrade
-  notes list these). Inside an abstract collection or a `TypedDict`, which
-  deliver such a value as parsed JSON, in an `Optional[int]` or
+  event type and the nearest field. That holds in an `Optional[X]` field and
+  in an abstract collection that names no class but Enums and plain types
+  too, where 0.13.2 sent such a value and its consumers delivered it (the
+  upgrade notes list these). Inside any other abstract collection or a
+  `TypedDict`, which deliver such a value as parsed JSON, in an `Optional[int]` or
   `Optional[float]` field, and under `Any`, `object` or no annotation (at any
   depth) or in a dict under an annotated class that is not a dataclass, which
   decode hands over as is, it is sent as before.

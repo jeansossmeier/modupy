@@ -338,6 +338,13 @@ case("A_collection", cabc.Collection[Item], [Item("a", 1, Decimal("2"))])
 case("A_typing_seq", typing.Sequence[int | str], [1, "a"])
 case("A_typing_list", typing.List[Decimal], [Decimal("1")])  # noqa: UP006
 case("A_typing_dict", typing.Dict[int, str], {1: "a"})  # noqa: UP006
+# An abstract collection naming no class a dataclass fills checks its items like a list.
+case("A_seq_color_bad", cabc.Sequence[Color], ["green"])
+case("A_seq_int_bad", cabc.Sequence[int], ["abc"])
+case("A_map_dec_bad", cabc.Mapping[str, Decimal], {"k": "n/a"})
+case("A_seq_int_color", cabc.Sequence[int | Color], [1, Color.RED], ["green"])
+case("A_list_seq_color_bad", list[cabc.Sequence[Color]], [["green"]])
+case("A_seq_labelled_bad", cabc.Sequence[Labelled], [Item("a", 1, Decimal("2"))])
 case(
     "A_defaultdict",
     typing.DefaultDict[str, Decimal],  # noqa: UP006
@@ -505,6 +512,8 @@ legacy("UT_str_dec", str | Decimal, "1.5")
 legacy("UT_int_dec", int | Decimal, 3, "1.5")
 legacy("UT_uuid_str", UUID | str, str(U1), "abc")
 legacy("UT_uuid_int", UUID | int, 5, [1])
+legacy("AT_seq_color_skew", cabc.Sequence[Color], ["red", "purple"])
+legacy("AT_seq_item_skew", cabc.Sequence[Item], [{"sku": "a", "qty": 1, "price": "2", "new": 1}])
 legacy("UT_date_dt", date | datetime, "2024-01-01", "2024-01-01T10:00:00")
 legacy("UT_dt_date", datetime | date, "2024-01-01", "2024-01-01T10:00:00")
 legacy("UT_li_ls", list[int] | list[str], [1], ["1"], ["a"])
@@ -827,6 +836,13 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'A_typing_seq[0]': (b'{"v":[1,"a"]}', '(\'A_typing_seq\', ((\'v\', (\'list\', ((\'int\', \'1\'), (\'str\', "\'a\'")))),))'),
     'A_typing_list[0]': (b'{"v":["1"]}', '(\'A_typing_list\', ((\'v\', (\'list\', ((\'Decimal\', "Decimal(\'1\')"),))),))'),
     'A_typing_dict[0]': (b'{"v":{"1":"a"}}', '(\'A_typing_dict\', ((\'v\', (\'dict\', (("(\'int\', \'1\')", (\'str\', "\'a\'")),))),))'),
+    'A_seq_color_bad[0]': (b'{"v":["green"]}', '(\'A_seq_color_bad\', ((\'v\', (\'list\', ((\'str\', "\'green\'"),))),))'),
+    'A_seq_int_bad[0]': (b'{"v":["abc"]}', '(\'A_seq_int_bad\', ((\'v\', (\'list\', ((\'str\', "\'abc\'"),))),))'),
+    'A_map_dec_bad[0]': (b'{"v":{"k":"n/a"}}', '(\'A_map_dec_bad\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'k\\\'")\', (\'str\', "\'n/a\'")),))),))'),
+    'A_seq_int_color[0]': (b'{"v":[1,"red"]}', '(\'A_seq_int_color\', ((\'v\', (\'list\', ((\'int\', \'1\'), (\'str\', "\'red\'")))),))'),
+    'A_seq_int_color[1]': (b'{"v":["green"]}', '(\'A_seq_int_color\', ((\'v\', (\'list\', ((\'str\', "\'green\'"),))),))'),
+    'A_list_seq_color_bad[0]': (b'{"v":[["green"]]}', '(\'A_list_seq_color_bad\', ((\'v\', (\'list\', ((\'list\', ((\'str\', "\'green\'"),)),))),))'),
+    'A_seq_labelled_bad[0]': (b'{"v":[{"price":"2","qty":1,"sku":"a"}]}', '(\'A_seq_labelled_bad\', ((\'v\', (\'list\', ((\'dict\', ((\'(\\\'str\\\', "\\\'price\\\'")\', (\'str\', "\'2\'")), (\'(\\\'str\\\', "\\\'qty\\\'")\', (\'int\', \'1\')), (\'(\\\'str\\\', "\\\'sku\\\'")\', (\'str\', "\'a\'")))),))),))'),
     'A_defaultdict[0]': (b'{"v":{"a":"1"}}', '(\'A_defaultdict\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'str\', "\'1\'")),))),))'),
     'A_ordered[0]': (b'{"v":{"a":"1"}}', '(\'A_ordered\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'str\', "\'1\'")),))),))'),
     'A_str_seq_union[0]': (b'{"v":{"k":[1,"a"]}}', '(\'A_str_seq_union\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'k\\\'")\', (\'list\', ((\'int\', \'1\'), (\'str\', "\'a\'")))),))),))'),
@@ -906,6 +922,8 @@ LEGACY_GOLDEN: dict[str, str] = {
     'UT_uuid_str[1]': '(\'UT_uuid_str\', ((\'v\', (\'str\', "\'abc\'")),))',
     'UT_uuid_int[0]': "'!AttributeError'",
     'UT_uuid_int[1]': "'!AttributeError'",
+    'AT_seq_color_skew[0]': '(\'AT_seq_color_skew\', ((\'v\', (\'list\', ((\'str\', "\'red\'"), (\'str\', "\'purple\'")))),))',
+    'AT_seq_item_skew[0]': '(\'AT_seq_item_skew\', ((\'v\', (\'list\', ((\'dict\', ((\'(\\\'str\\\', "\\\'new\\\'")\', (\'int\', \'1\')), (\'(\\\'str\\\', "\\\'price\\\'")\', (\'str\', "\'2\'")), (\'(\\\'str\\\', "\\\'qty\\\'")\', (\'int\', \'1\')), (\'(\\\'str\\\', "\\\'sku\\\'")\', (\'str\', "\'a\'")))),))),))',
     'UT_date_dt[0]': "('UT_date_dt', (('v', ('date', 'datetime.date(2024, 1, 1)')),))",
     'UT_date_dt[1]': "('UT_date_dt', (('v', ('datetime', 'datetime.datetime(2024, 1, 1, 10, 0)')),))",
     'UT_dt_date[0]': "('UT_dt_date', (('v', ('datetime', 'datetime.datetime(2024, 1, 1, 0, 0)')),))",
@@ -983,6 +1001,26 @@ class Change:
 # Cases whose bytes differ from 0.13.2's: label -> the bytes written now (or the
 # canon of the error serialize raises now).
 WIRE_CHANGES: dict[str, Change] = {
+    'A_list_seq_color_bad[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'A_map_dec_bad[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'A_seq_color_bad[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'A_seq_int_bad[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'A_seq_int_color[1]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
     'A_seq_special[0]': Change(
         b'{"v":[{"__modulith_union_type__":"test_serializer_wire_compat.SpecialItem","value":{"discount":"1","price":"2","qty":1,"sku":"a"}}]}',
         'a dataclass subclass value did not survive 0.13.2 (consumers got a plain dict); it now carries the subclass tag a nested dataclass field already used, so a 0.13.2 consumer gets the tagged dict instead of the field dict',
@@ -1140,9 +1178,17 @@ DECODE_CHANGES: dict[str, Change] = {
         '(\'A_iterable\', ((\'v\', (\'list\', ((\'Decimal\', "Decimal(\'1\')"),))),))',
         '0.13.2 handed an abstract collection (or TypedDict) over as parsed JSON; its elements now decode by their annotation',
     ),
+    'A_list_seq_color_bad[0]': Change(
+        "'!ValueError'",
+        'an abstract collection naming no class a dataclass fills decodes like its concrete form and raises on an item its type rejects, where 0.13.2 delivered the parsed JSON',
+    ),
     'A_map_dec[0]': Change(
         '(\'A_map_dec\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'Decimal\', "Decimal(\'1\')")),))),))',
         '0.13.2 handed an abstract collection (or TypedDict) over as parsed JSON; its elements now decode by their annotation',
+    ),
+    'A_map_dec_bad[0]': Change(
+        "'!InvalidOperation'",
+        'an abstract collection naming no class a dataclass fills decodes like its concrete form and raises on an item its type rejects, where 0.13.2 delivered the parsed JSON',
     ),
     'A_map_int_key[0]': Change(
         '(\'A_map_int_key\', ((\'v\', (\'dict\', (("(\'int\', \'1\')", (\'str\', "\'a\'")),))),))',
@@ -1159,6 +1205,22 @@ DECODE_CHANGES: dict[str, Change] = {
     'A_seq_color[0]': Change(
         "('A_seq_color', (('v', ('list', (('Color', 'RED'),))),))",
         '0.13.2 handed an abstract collection (or TypedDict) over as parsed JSON; its elements now decode by their annotation',
+    ),
+    'A_seq_color_bad[0]': Change(
+        "'!ValueError'",
+        'an abstract collection naming no class a dataclass fills decodes like its concrete form and raises on an item its type rejects, where 0.13.2 delivered the parsed JSON',
+    ),
+    'A_seq_int_bad[0]': Change(
+        "'!ValueError'",
+        'an abstract collection naming no class a dataclass fills decodes like its concrete form and raises on an item its type rejects, where 0.13.2 delivered the parsed JSON',
+    ),
+    'A_seq_int_color[0]': Change(
+        "('A_seq_int_color', (('v', ('list', (('int', '1'), ('Color', 'RED')))),))",
+        '0.13.2 handed an abstract collection (or TypedDict) over as parsed JSON; its elements now decode by their annotation',
+    ),
+    'A_seq_int_color[1]': Change(
+        "'!ValueError'",
+        'an abstract collection naming no class a dataclass fills decodes like its concrete form and raises on an item its type rejects, where 0.13.2 delivered the parsed JSON',
     ),
     'A_seq_item[0]': Change(
         '(\'A_seq_item\', ((\'v\', (\'list\', ((\'Item\', ((\'price\', (\'Decimal\', "Decimal(\'2\')")), (\'qty\', (\'int\', \'1\')), (\'sku\', (\'str\', "\'a\'")))),))),))',
@@ -1304,6 +1366,10 @@ DECODE_CHANGES: dict[str, Change] = {
 
 # Legacy rows the current decoder reads differently from 0.13.2.
 LEGACY_CHANGES: dict[str, Change] = {
+    'AT_seq_color_skew[0]': Change(
+        "'!ValueError'",
+        'an Enum value the consumer does not know in a Sequence[Enum] raises, as in a list[Enum]; 0.13.2 delivered the parsed JSON',
+    ),
     'K_optint[0]': Change(
         '(\'K_optint\', ((\'v\', (\'dict\', (("(\'NoneType\', \'None\')", (\'str\', "\'n\'")), ("(\'int\', \'1\')", (\'str\', "\'a\'"))))),))',
         "json.dumps writes a None key as 'null'; under Optional[int] it decodes back to None",
@@ -1368,7 +1434,12 @@ LEGACY_CHANGES: dict[str, Change] = {
 
 # Events serialize refuses, with the reason no consumer could rebuild them.
 REFUSED: dict[str, str] = {
+    'A_list_seq_color_bad[0]': 'a non-member in a list[Sequence[Enum]] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
+    'A_map_dec_bad[0]': 'a string that is not a number in a Mapping[str, Decimal] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
     'A_map_union_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
+    'A_seq_color_bad[0]': 'a non-member in a Sequence[Enum] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
+    'A_seq_int_bad[0]': 'a string int() rejects in a Sequence[int] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
+    'A_seq_int_color[1]': 'a string no member takes in a Sequence[int | Enum] field: 0.13.2 consumers delivered it as parsed JSON; this release decodes it like a list and raises',
     'C_bytes[0]': 'JSON cannot hold bytes; 0.13.2 refused it too',
     'C_color_bad[0]': 'a non-member in an Enum field: every 0.13.2 consumer raised',
     'C_decimal_dict[0]': 'a dict in a Decimal field: every 0.13.2 consumer raised',
@@ -1407,6 +1478,11 @@ REFUSED: dict[str, str] = {
 # Refused events that 0.13.2 sent and its consumers delivered: no consumer of this
 # release decodes them, so the upgrade note tells users to find them first.
 UPGRADE_REFUSALS: dict[str, str] = {
+    'A_list_seq_color_bad[0]': 'a non-member in a list[Sequence[Enum]] field',
+    'A_map_dec_bad[0]': 'a string that is not a number in a Mapping[str, Decimal] field',
+    'A_seq_color_bad[0]': 'a non-member in a Sequence[Enum] field',
+    'A_seq_int_bad[0]': 'a string int() rejects in a Sequence[int] field',
+    'A_seq_int_color[1]': 'a string no member takes in a Sequence[int | Enum] field',
     'C_opt_bad_color[0]': 'a non-member in an Optional[Enum] field',
     'C_opt_bad_date[0]': 'a string that is not an ISO date in an Optional[date] field',
     'C_opt_bad_dt[0]': 'a string that is not an ISO datetime in an Optional[datetime] field',
@@ -1430,6 +1506,7 @@ LOSSY: dict[str, str] = {
     'A_seq_dict_any[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'A_seq_int[1]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_seq_int[2]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
+    'A_seq_labelled_bad[0]': "an abstract collection of a dataclass keeps 0.13.2's fallback: an item its class does not take is sent and delivered as parsed JSON",
     'A_seq_union[1]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'C_bool[2]': "a value of another type than its annotation decodes as the annotation's type, as on 0.13.2",
     'C_color[1]': "a value of another type than its annotation decodes as the annotation's type, as on 0.13.2",

@@ -42,7 +42,8 @@ together such as ``1`` and ``"a"``), one its declared type's decode would
 reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
 field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
 fields its declared dataclass does not take, a dict key its key type would
-not parse back), also under ``Optional``, a virtual subclass, an
+not parse back), also under ``Optional`` or in an abstract collection that
+names no class but Enums and plain types, a virtual subclass, an
 ``InitVar`` without a default, or a non-dataclass event whose constructor
 rejects its attributes. A few of these 0.13.2 sent and delivered;
 MIGRATION_GUIDE.md lists them.
@@ -111,6 +112,41 @@ _ABSTRACT_CONTAINERS: dict[Any, type] = {
 # Declared types whose decode raises on a value it cannot rebuild (with Enum
 # subclasses and dataclasses): serialize refuses such a value up front.
 _DECODE_MAY_REJECT = frozenset({int, float, datetime, date, UUID, Decimal})
+
+# Modules whose classes no dataclass stands in for: builtins, containers, the
+# types decode parses from a string, and typing's special forms.
+_PLAIN_MODULES = frozenset(
+    {"builtins", "collections", "collections.abc", "datetime", "decimal", "types", "typing", "uuid"}
+)
+
+
+def _may_hold_dataclass(hint: Any) -> bool:
+    """Whether ``hint`` names a class a dataclass can fill: one other than an Enum or a plain type.
+
+    modulith 0.13.2 wrote a dataclass subclass untagged, so a stored abstract
+    collection of such a class may hold fields no decode takes.
+    """
+    seen: set[int] = set()
+    stack = [hint]
+    while stack:
+        part = _unwrap_alias(stack.pop())
+        if id(part) in seen:
+            continue
+        seen.add(id(part))
+        cls = typing.get_origin(part) or part
+        if typing.is_typeddict(cls):
+            stack.extend(_event_hints(cls).values())
+            continue
+        if (
+            isinstance(cls, type)
+            and not issubclass(cls, Enum)
+            and cls.__module__ not in _PLAIN_MODULES
+        ):
+            return True
+        if cls is not typing.Literal:
+            stack.extend(typing.get_args(part))
+    return False
+
 
 _kept_json_warned: set[str] = set()
 
@@ -479,8 +515,8 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
     abstract collection (``tag_unions`` false) union values carry no tag, the
     bytes modulith 0.13.2 wrote there. Where decode raises on a value it
     cannot rebuild (``checked``: not under ``Any`` or no annotation, nor
-    inside an abstract collection or a ``TypedDict``, which deliver such a
-    value as parsed JSON), a value of
+    inside a ``TypedDict`` or an abstract collection that may hold a
+    dataclass, which deliver such a value as parsed JSON), a value of
     another type than its annotation that decode would reject (``"abc"`` in
     an ``int`` field, a non-member in an Enum field, a dataclass whose fields
     its declared dataclass does not take) raises ``TypeError`` here instead.
@@ -519,8 +555,11 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 )
                 or members[0]
             )
-            if not tag_unions:
-                return _to_jsonable_typed(obj, member, tag_unions, checked)
+            if not tag_unions:  # untagged: decode tries every member, so check them all
+                encoded = _to_jsonable_typed(obj, member, tag_unions, False)
+                if checked:
+                    _check_decodes(obj, encoded, hint)
+                return encoded
             return {
                 _UNION_TAG: _hint_tag(member),
                 "value": _to_jsonable_typed(obj, member, tag_unions, checked),
@@ -531,7 +570,9 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
             return _to_jsonable_typed(obj, members[0], tag_unions, checked)
     if origin in _ABSTRACT_CONTAINERS:
         origin = _ABSTRACT_CONTAINERS[origin]
-        tag_unions = checked = False
+        tag_unions = False
+        # decode keeps the parsed JSON of one that may hold a dataclass, and raises otherwise
+        checked = checked and not _may_hold_dataclass(hint)
     if origin in (list, set, frozenset, tuple) and isinstance(obj, (list, tuple, set, frozenset)):
         args = typing.get_args(hint)
         if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
@@ -859,7 +900,8 @@ def _coerce_key(key: Any, hint: Any) -> Any:
 def _decode_or_keep(value: Any, hint: Any, decode: Callable[[], Any]) -> Any:
     """Decode a value modulith 0.13.2 delivered as parsed JSON, else keep that JSON.
 
-    An abstract collection or ``TypedDict`` value that does not decode by its
+    An abstract collection that may hold a dataclass (see
+    ``_may_hold_dataclass``), or a ``TypedDict``, value that does not decode by its
     annotations (a row 0.13.2 wrote with a subclass's fields, or with a field
     the consumer's class lacks) still reaches the listener as 0.13.2 handed it
     over, with one WARNING per annotation.
@@ -960,6 +1002,8 @@ def _coerce(value: Any, hint: Any) -> Any:
             return value
         args = typing.get_args(hint)
         concrete = types.GenericAlias(abstract, args) if args else abstract
+        if not _may_hold_dataclass(hint):  # 0.13.2 wrote nothing here its decode rejects
+            return _coerce(value, concrete)
         return _decode_or_keep(value, hint, lambda: _coerce(value, concrete))
     if origin is list:
         args = typing.get_args(hint)

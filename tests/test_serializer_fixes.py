@@ -926,6 +926,27 @@ def test_value_a_consumer_would_reject_inside_an_abstract_collection_is_still_se
     assert wire == b'{"items":[{"size":1}]}'
 
 
+@dataclass(frozen=True)
+class Statuses:
+    statuses: Sequence[Status]
+    codes: Sequence[int | Status] = ()
+
+
+def test_an_unknown_enum_value_in_an_abstract_collection_of_enums_fails_like_in_a_list() -> None:
+    stored = b'{"statuses":["paid","refunded"]}'
+
+    with pytest.raises(ValueError, match="'refunded' is not a valid Status"):
+        JsonEventSerializer(allowed_event_types=[Statuses]).deserialize(stored, _fqcn(Statuses))
+    with pytest.raises(TypeError, match="no consumer could decode it"):
+        JsonEventSerializer().serialize(Statuses(statuses=["refunded"]))  # type: ignore[list-item]
+
+
+def test_an_untagged_union_item_is_sent_when_any_member_decodes_it() -> None:
+    event = Statuses(statuses=[], codes=["paid"])  # type: ignore[list-item]
+
+    assert _round_trip(event) == Statuses(statuses=[], codes=[Status.PAID])
+
+
 # ---------------------------------------------------------------------------
 # Field hints are cached only once every annotation resolves
 # ---------------------------------------------------------------------------
