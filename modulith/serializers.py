@@ -64,6 +64,7 @@ import sys
 import types
 import typing
 import warnings
+import weakref
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from decimal import Decimal
@@ -666,6 +667,9 @@ def _event_type_name(event_type: str | type) -> str:
     return f"{event_type.__module__}.{event_type.__qualname__}"
 
 
+_resolved_hints: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
+
+
 def _safe_type_hints(obj: Any) -> dict[str, Any]:
     """Resolve type hints without one bad annotation blocking all the rest.
 
@@ -676,20 +680,32 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
     the eager pass fails, fall back to resolving each annotation on its own
     (the same eval-against-module-globals mechanism ``get_type_hints`` uses);
     names that don't resolve simply yield no coercion for that field.
+
+    Hints that all resolve are cached per class or function, and the returned
+    dict is then shared, so callers must not change it. A fallback result is
+    not cached, so a name defined later still resolves on the next call.
     """
+    with contextlib.suppress(TypeError):  # not weak-referenceable: no cache
+        cached = _resolved_hints.get(obj)
+        if cached is not None:
+            return cached
     try:
-        if sys.version_info >= (3, 14):
-            # Under deferred annotations a class has no ``__annotations__``
-            # entry in its dict, so the per-annotation fallback below finds
-            # nothing; FORWARDREF turns each unresolvable name into a
-            # ForwardRef (which ``_coerce`` leaves alone) and keeps the rest.
-            resolved = typing.get_type_hints(obj, format=annotationlib.Format.FORWARDREF)
-        else:
-            resolved = typing.get_type_hints(obj)
+        resolved = typing.get_type_hints(obj)
     except Exception:
-        resolved = None
-    if resolved is not None:
-        return {name: hint for name, hint in resolved.items() if name != "return"}
+        pass
+    else:
+        complete = {name: hint for name, hint in resolved.items() if name != "return"}
+        with contextlib.suppress(TypeError):
+            _resolved_hints[obj] = complete
+        return complete
+    if sys.version_info >= (3, 14):
+        # Under deferred annotations a class has no ``__annotations__`` entry
+        # in its dict, so the per-annotation fallback below finds nothing;
+        # FORWARDREF turns each unresolvable name into a ForwardRef (which
+        # ``_coerce`` leaves alone) and keeps the rest.
+        with contextlib.suppress(Exception):
+            partial = typing.get_type_hints(obj, format=annotationlib.Format.FORWARDREF)
+            return {name: hint for name, hint in partial.items() if name != "return"}
 
     if isinstance(obj, type):
         sources = [
@@ -735,9 +751,9 @@ def _event_hints(cls: type) -> dict[str, Any]:
         # cls is a plain `type` here, so __init__ access is sound; mypy's
         # instance-__init__ caveat doesn't apply to resolving annotations.
         init = cls.__init__  # type: ignore[misc]
-        for key, hint in _safe_type_hints(init).items():
-            if hint is not None:
-                hints[key] = hint
+        hints = hints | {
+            key: hint for key, hint in _safe_type_hints(init).items() if hint is not None
+        }
     return hints
 
 
@@ -1010,11 +1026,18 @@ def _instance_attrs(event: Any) -> dict[str, Any]:
     return {name: getattr(event, name) for name in names if hasattr(event, name)}
 
 
+@functools.lru_cache(maxsize=1024)
+def _constructor_signature(cls: type) -> inspect.Signature | None:
+    try:
+        return inspect.signature(cls)
+    except (TypeError, ValueError):  # no introspectable constructor to check against
+        return None
+
+
 def _check_rebuildable(cls: type, attrs: dict[str, Any]) -> None:
     """Refuse a non-dataclass event that ``deserialize``'s ``cls(**attrs)`` would reject."""
-    try:
-        signature = inspect.signature(cls)
-    except (TypeError, ValueError):  # no introspectable constructor to check against
+    signature = _constructor_signature(cls)
+    if signature is None:
         return
     try:
         signature.bind(**attrs)

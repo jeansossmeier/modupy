@@ -11,6 +11,7 @@ import json
 import logging
 import subprocess
 import sys
+import types
 from collections import OrderedDict, defaultdict
 from collections.abc import (
     Collection,
@@ -22,7 +23,7 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -862,3 +863,27 @@ def test_value_a_consumer_would_reject_inside_an_abstract_collection_is_still_se
     wire = JsonEventSerializer().serialize(Basket(items=[Box(1)]))  # type: ignore[list-item]
 
     assert wire == b'{"items":[{"size":1}]}'
+
+
+# ---------------------------------------------------------------------------
+# Field hints are cached only once every annotation resolves
+# ---------------------------------------------------------------------------
+
+
+def test_annotation_that_did_not_resolve_resolves_once_its_name_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = types.ModuleType("late_names")
+    monkeypatch.setitem(sys.modules, "late_names", module)
+    stamped = make_dataclass("Stamped", [("at", "Later")])
+    stamped.__module__ = "late_names"
+    module.Stamped = stamped  # type: ignore[attr-defined]
+    serializer = JsonEventSerializer(allowed_event_types=["late_names.Stamped"])
+    payload = b'{"at":"2024-01-01T00:00:00+00:00"}'
+
+    before = serializer.deserialize(payload, "late_names.Stamped")
+    module.Later = datetime  # type: ignore[attr-defined]
+    after = serializer.deserialize(payload, "late_names.Stamped")
+
+    assert before.at == "2024-01-01T00:00:00+00:00"
+    assert after.at == datetime(2024, 1, 1, tzinfo=UTC)
