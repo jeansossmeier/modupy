@@ -1,22 +1,39 @@
 """Round-trip guarantees of the JSON event serializer for annotation shapes
-beyond the basic field types: every value either decodes back equal to what
-was published, or ``serialize`` raises ``TypeError`` at publish time.
+beyond the basic field types: a value decodes back equal to what was
+published, or, for a shape that did not round-trip on modulith 0.13.2, it is
+still sent with 0.13.2's bytes and decodes to the documented form.
 """
 
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
+import json
+import logging
+import subprocess
+import sys
+import types
+from collections import OrderedDict, defaultdict
+from collections.abc import (
+    Collection,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+)
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Protocol, TypedDict
+from pathlib import Path
+from typing import Any, DefaultDict, Protocol, TypedDict  # noqa: UP035
 from uuid import UUID
 
 import pytest
 
+from modulith import serializers
 from modulith.serializers import JsonEventSerializer
 
 
@@ -97,6 +114,32 @@ def test_abstract_collection_wire_format_is_unchanged() -> None:
 
 
 @dataclass(frozen=True)
+class Basket:
+    items: Sequence[Item]
+
+
+def test_stored_row_with_an_untagged_subclass_in_an_abstract_collection_is_still_delivered(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    stored = b'{"items":[{"price":"1","sku":"a"},{"discount":"0.5","price":"2","sku":"b"}]}'
+    serializer = JsonEventSerializer(allowed_event_types=[Basket])
+
+    with caplog.at_level(logging.WARNING, logger="modulith.serializers"):
+        first = serializer.deserialize(stored, _fqcn(Basket))
+        second = serializer.deserialize(stored, _fqcn(Basket))
+
+    assert (
+        first
+        == second
+        == Basket(
+            items=[{"price": "1", "sku": "a"}, {"discount": "0.5", "price": "2", "sku": "b"}]  # type: ignore[list-item]
+        )
+    )
+    assert caplog.text.count("did not decode by its annotations") == 1
+
+
+@dataclass(frozen=True)
 class SequenceField:
     tags: Sequence[str]
 
@@ -112,17 +155,21 @@ class TupleField:
 
 
 @pytest.mark.parametrize(
-    "event",
+    ("event", "wire", "decoded"),
     [
-        SequenceField(tags=("a",)),
-        SequenceField(tags=()),
-        ListField(tags=("a",)),  # type: ignore[arg-type]
-        TupleField(tags=["a"]),  # type: ignore[arg-type]
+        (SequenceField(tags=("a",)), b'{"tags":["a"]}', ["a"]),
+        (SequenceField(tags=()), b'{"tags":[]}', []),
+        (ListField(tags=("a",)), b'{"tags":["a"]}', ["a"]),  # type: ignore[arg-type]
+        (TupleField(tags=["a"]), b'{"tags":["a"]}', ("a",)),  # type: ignore[arg-type]
     ],
 )
-def test_container_that_would_decode_as_another_type_fails_at_serialize(event: Any) -> None:
-    with pytest.raises(TypeError, match="would decode as a"):
-        JsonEventSerializer().serialize(event)
+def test_container_of_another_kind_publishes_as_before_and_decodes_as_the_annotation(
+    event: Any, wire: bytes, decoded: Any
+) -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[type(event)])
+
+    assert serializer.serialize(event) == wire
+    assert serializer.deserialize(wire, _fqcn(type(event))).tags == decoded
 
 
 @dataclass(frozen=True)
@@ -157,24 +204,38 @@ def test_untyped_positions_round_trip_json_values_with_unchanged_wire() -> None:
 
 
 @pytest.mark.parametrize(
-    "event",
+    ("event", "json_form"),
     [
-        Untyped(anything=datetime(2024, 1, 1, tzinfo=UTC)),
-        Untyped(obj=Decimal("1.5")),
-        Untyped(meta={"at": datetime(2024, 1, 1, tzinfo=UTC)}),
-        Untyped(meta={"item": Item("a", Decimal("1"))}),
-        Untyped(anything=(1, 2)),
-        Untyped(anything={1: "int key"}),
-        Untyped(bare_list=[UUID(int=1)]),
-        Untyped(bare_dict={"k": {1, 2}}),
-        Untyped(bare_tuple=((1, 2),)),
+        (
+            Untyped(anything=datetime(2024, 1, 1, tzinfo=UTC)),
+            Untyped(anything="2024-01-01T00:00:00+00:00"),
+        ),
+        (Untyped(obj=Decimal("1.5")), Untyped(obj="1.5")),
+        (
+            Untyped(meta={"at": datetime(2024, 1, 1, tzinfo=UTC)}),
+            Untyped(meta={"at": "2024-01-01T00:00:00+00:00"}),
+        ),
+        (
+            Untyped(meta={"item": Item("a", Decimal("1"))}),
+            Untyped(meta={"item": {"price": "1", "sku": "a"}}),
+        ),
+        (Untyped(anything=(1, 2)), Untyped(anything=[1, 2])),
+        (Untyped(anything={1: "int key"}), Untyped(anything={"1": "int key"})),
+        (
+            Untyped(bare_list=[UUID(int=1)]),
+            Untyped(bare_list=["00000000-0000-0000-0000-000000000001"]),
+        ),
+        (Untyped(bare_dict={"k": {1, 2}}), Untyped(bare_dict={"k": [1, 2]})),
+        (Untyped(bare_tuple=((1, 2),)), Untyped(bare_tuple=([1, 2],))),
     ],
 )
-def test_untyped_position_holding_a_value_json_cannot_rebuild_fails_at_serialize(
-    event: Untyped,
+def test_untyped_position_holding_a_rich_value_sends_and_decodes_its_json_form(
+    event: Untyped, json_form: Untyped
 ) -> None:
-    with pytest.raises(TypeError, match="gives the decoder no type"):
-        JsonEventSerializer().serialize(event)
+    serializer = JsonEventSerializer()
+
+    assert serializer.serialize(event) == serializer.serialize(json_form)
+    assert _round_trip(event) == json_form
 
 
 class Address(TypedDict):
@@ -257,12 +318,22 @@ class StrTyped:
     name: str
 
 
-@pytest.mark.parametrize("event", [ProtocolTyped(thing=Box(1)), StrTyped(name=Box(1))])  # type: ignore[arg-type]
-def test_dataclass_under_a_declared_type_it_does_not_inherit_fails_at_serialize(
-    event: Any,
+@pytest.mark.parametrize(
+    ("event", "wire"),
+    [
+        (ProtocolTyped(thing=Box(1)), b'{"thing":{"size":1}}'),  # type: ignore[arg-type]
+        (StrTyped(name=Box(1)), b'{"name":{"size":1}}'),  # type: ignore[arg-type]
+    ],
+)
+def test_dataclass_under_a_declared_type_it_does_not_inherit_reaches_the_listener_as_a_dict(
+    event: Any, wire: bytes
 ) -> None:
-    with pytest.raises(TypeError, match="Box"):
-        JsonEventSerializer().serialize(event)
+    serializer = JsonEventSerializer(allowed_event_types=[type(event)])
+
+    assert serializer.serialize(event) == wire
+    assert vars(serializer.deserialize(wire, _fqcn(type(event)))) == {
+        next(iter(vars(event))): {"size": 1}
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +468,8 @@ def test_non_dataclass_event_its_constructor_cannot_rebuild_fails_at_serialize(
 
 
 # ---------------------------------------------------------------------------
-# event_type must name a class
+# Without an allowlist, event_type must name a class outside the standard
+# library
 # ---------------------------------------------------------------------------
 
 
@@ -408,9 +480,7 @@ def recording_function(**kwargs: Any) -> None:
     recorded_calls.append(kwargs)
 
 
-@pytest.mark.parametrize(
-    "event_type", [f"{__name__}.recording_function", "os.getcwd", "subprocess.check_output"]
-)
+@pytest.mark.parametrize("event_type", [f"{__name__}.recording_function"])
 def test_unrestricted_deserialize_refuses_an_event_type_that_is_not_a_class(
     event_type: str,
 ) -> None:
@@ -420,6 +490,55 @@ def test_unrestricted_deserialize_refuses_an_event_type_that_is_not_a_class(
         JsonEventSerializer().deserialize(b'{"args":["echo","ran"]}', event_type)
 
     assert recorded_calls == []
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    ["os.getcwd", "subprocess.check_output", "subprocess.Popen", "io.FileIO", "this.Nope"],
+)
+def test_unrestricted_deserialize_refuses_the_standard_library_before_importing(
+    event_type: str, tmp_path: Path
+) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("kept")
+    payload = json.dumps(
+        {"args": ["touch", str(tmp_path / "ran")], "file": str(victim), "mode": "w"}
+    )
+    imported_this = "this" in sys.modules
+
+    with pytest.warns(RuntimeWarning), pytest.raises(TypeError, match="standard library"):
+        JsonEventSerializer().deserialize(payload.encode(), event_type)
+
+    assert victim.read_text() == "kept"
+    assert not (tmp_path / "ran").exists()
+    assert ("this" in sys.modules) == imported_this
+
+
+ReexportedPopen = subprocess.Popen
+
+
+def test_unrestricted_deserialize_refuses_a_standard_library_class_another_module_reexports(
+    tmp_path: Path,
+) -> None:
+    payload = json.dumps({"args": ["touch", str(tmp_path / "ran")]})
+
+    with pytest.warns(RuntimeWarning), pytest.raises(TypeError, match="standard library"):
+        JsonEventSerializer().deserialize(payload.encode(), f"{__name__}.ReexportedPopen")
+
+    assert not (tmp_path / "ran").exists()
+
+
+class PlainRecorded:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+
+def test_unrestricted_deserialize_still_builds_a_plain_class_event() -> None:
+    with pytest.warns(RuntimeWarning):
+        decoded = JsonEventSerializer().deserialize(b'{"n":"3"}', _fqcn(PlainRecorded))
+
+    assert type(decoded) is PlainRecorded
+    assert decoded.n == 3
 
 
 # ---------------------------------------------------------------------------
@@ -470,9 +589,13 @@ def test_stored_row_tagged_with_the_wrong_same_class_member_decodes_unchanged() 
     assert restored.xs == ["1", "a"]
 
 
-def test_tuple_item_past_its_declared_arity_json_cannot_rebuild_fails_at_serialize() -> None:
-    with pytest.raises(TypeError, match="gives the decoder no type"):
-        JsonEventSerializer().serialize(Mismatched(pair=(1, 2, datetime(2024, 1, 1))))  # type: ignore[arg-type]
+def test_tuple_item_past_its_declared_arity_is_sent_and_kept_in_its_json_form() -> None:
+    serializer = JsonEventSerializer()
+
+    wire = serializer.serialize(Mismatched(pair=(1, 2, datetime(2024, 1, 1))))  # type: ignore[arg-type]
+
+    assert b'"pair":[1,2,"2024-01-01T00:00:00"]' in wire
+    assert serializer.deserialize(wire, _fqcn(Mismatched)).pair == (1, 2, "2024-01-01T00:00:00")
 
 
 @dataclass(frozen=True)
@@ -507,3 +630,260 @@ def test_number_dict_keys_still_decode_from_their_json_strings() -> None:
     assert restored == original
     assert [type(k) for k in restored.int_or_str] == [int]
     assert [type(k) for k in restored.str_or_int] == [str]
+
+
+# ---------------------------------------------------------------------------
+# Scalars decode as in modulith 0.13.2: a string parses under int, float and
+# bool, and a Decimal published into a number field decodes as that number
+# ---------------------------------------------------------------------------
+
+
+class Grade(Enum):
+    LOW = 1
+    HIGH = 2
+
+
+@dataclass(frozen=True)
+class Numbers:
+    n: int = 0
+    x: float = 0.0
+    flag: bool = False
+    grade: Grade = Grade.LOW
+    maybe: int | None = None
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        (b'{"n":"7"}', Numbers(n=7)),
+        (b'{"n":" 8 "}', Numbers(n=8)),
+        (b'{"n":"5.00"}', Numbers(n=5)),
+        (b'{"n":2.0}', Numbers(n=2)),
+        (b'{"x":"1.5"}', Numbers(x=1.5)),
+        (b'{"x":"7"}', Numbers(x=7.0)),
+        (b'{"flag":"true"}', Numbers(flag=True)),
+        (b'{"grade":"2"}', Numbers(grade=Grade.HIGH)),
+        (b'{"maybe":"7"}', Numbers(maybe=7)),
+        (b'{"maybe":"abc"}', Numbers(maybe="abc")),  # type: ignore[arg-type]
+    ],
+)
+def test_stored_scalar_strings_decode_as_0_13_2_decoded_them(
+    stored: bytes, expected: Numbers
+) -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[Numbers])
+
+    restored = serializer.deserialize(stored, _fqcn(Numbers))
+
+    assert restored == expected
+    assert [type(v) for v in vars(restored).values()] == [type(v) for v in vars(expected).values()]
+
+
+def test_int_field_string_that_is_no_int_still_fails_to_decode() -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[Numbers])
+
+    with pytest.raises(ValueError, match="'abc'"):
+        serializer.deserialize(b'{"n":"abc"}', _fqcn(Numbers))
+
+
+@pytest.mark.parametrize(
+    ("event", "wire", "expected"),
+    [
+        (Numbers(x=Decimal("1.5")), b'"x":"1.5"', Numbers(x=1.5)),  # type: ignore[arg-type]
+        (Numbers(n=Decimal("5")), b'"n":"5"', Numbers(n=5)),  # type: ignore[arg-type]
+        (Numbers(n=Decimal("5.00")), b'"n":"5.00"', Numbers(n=5)),  # type: ignore[arg-type]
+    ],
+)
+def test_decimal_in_a_number_field_decodes_as_that_number(
+    event: Numbers, wire: bytes, expected: Numbers
+) -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[Numbers])
+
+    payload = serializer.serialize(event)
+    restored = serializer.deserialize(payload, _fqcn(Numbers))
+
+    assert wire in payload
+    assert restored == expected
+    assert (type(restored.n), type(restored.x)) == (int, float)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        Numbers(n=Decimal("1.5")),  # type: ignore[arg-type]
+        Numbers(n="abc"),  # type: ignore[arg-type]
+        Numbers(x="abc"),  # type: ignore[arg-type]
+    ],
+)
+def test_number_field_value_no_consumer_could_decode_fails_at_serialize(event: Numbers) -> None:
+    with pytest.raises(TypeError, match="no consumer could decode it"):
+        JsonEventSerializer().serialize(event)
+
+
+def test_optional_int_still_sends_a_string_it_cannot_parse_as_0_13_2_did() -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[Numbers])
+
+    payload = serializer.serialize(Numbers(maybe="abc"))  # type: ignore[arg-type]
+
+    assert b'"maybe":"abc"' in payload
+    assert serializer.deserialize(payload, _fqcn(Numbers)).maybe == "abc"
+
+
+@dataclass(frozen=True)
+class LegacyScalarUnions:
+    int_or_str: int | str = 0
+    int_or_when: int | datetime = 0
+    flag_or_int: bool | int = 0
+    whole_or_part: int | float = 0
+    tagged: int | str = 0
+
+
+def test_union_row_parses_a_string_only_when_no_member_takes_it_unchanged() -> None:
+    stored = (
+        b'{"flag_or_int":"true","int_or_str":"7","int_or_when":"7","whole_or_part":1.5,'
+        b'"tagged":{"__modulith_union_type__":"builtins.int","value":"5"}}'
+    )
+    serializer = JsonEventSerializer(allowed_event_types=[LegacyScalarUnions])
+
+    restored = serializer.deserialize(stored, _fqcn(LegacyScalarUnions))
+
+    assert vars(restored) == {
+        "int_or_str": "7",
+        "int_or_when": 7,
+        "flag_or_int": True,
+        "whole_or_part": 1.5,
+        "tagged": 5,
+    }
+    assert [type(v) for v in vars(restored).values()] == [str, int, bool, float, int]
+
+
+def test_row_0_13_2_tagged_with_the_first_same_class_member_decodes_as_the_one_it_fits() -> None:
+    stored = b'{"xs":{"__modulith_union_type__":"list[int]","value":["1","2"]}}'
+    serializer = JsonEventSerializer(allowed_event_types=[Mismatched])
+
+    assert serializer.deserialize(stored, _fqcn(Mismatched)).xs == ["1", "2"]
+
+
+# ---------------------------------------------------------------------------
+# A None dict key, which json.dumps writes as "null"
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OptionalKeys:
+    by_maybe_int: dict[int | None, str] = field(default_factory=dict)
+    by_maybe_str: dict[str | None, str] = field(default_factory=dict)
+
+
+def test_none_key_of_an_optional_number_key_type_round_trips() -> None:
+    original = OptionalKeys(by_maybe_int={None: "n"})
+
+    restored = _round_trip(original)
+
+    assert restored == original
+    assert list(restored.by_maybe_int) == [None]
+
+
+def test_none_key_of_an_optional_str_key_type_still_decodes_as_the_string_null() -> None:
+    restored = _round_trip(OptionalKeys(by_maybe_str={None: "n"}))
+
+    assert restored.by_maybe_str == {"null": "n"}
+
+
+# ---------------------------------------------------------------------------
+# More abstract collection hints, and values every consumer would reject
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MoreCollections:
+    iterable: Iterable[Decimal] = ()
+    collection: Collection[Item] = ()
+    by_default: DefaultDict[str, Decimal] = field(  # noqa: UP006
+        default_factory=lambda: defaultdict(Decimal)
+    )
+    ordered: OrderedDict[str, Decimal] = field(default_factory=OrderedDict)
+
+
+def test_iterable_collection_and_dict_subclass_hints_decode_by_element_type() -> None:
+    original = MoreCollections(
+        iterable=[Decimal("1")],
+        collection=[Item("a", Decimal("2"))],
+        by_default=defaultdict(Decimal, {"a": Decimal("1")}),
+        ordered=OrderedDict(a=Decimal("3")),
+    )
+
+    wire = JsonEventSerializer().serialize(original)
+    restored = _round_trip(original)
+
+    assert wire == (
+        b'{"by_default":{"a":"1"},"collection":[{"price":"2","sku":"a"}],'
+        b'"iterable":["1"],"ordered":{"a":"3"}}'
+    )
+    assert restored == original
+    assert [type(restored.iterable), type(next(iter(restored.iterable)))] == [list, Decimal]
+    assert [type(i) for i in restored.collection] == [Item]
+    assert type(restored.by_default["a"]) is Decimal
+    assert type(restored.ordered["a"]) is Decimal
+
+
+@dataclass(frozen=True)
+class Declared:
+    status: Status = Status.PAID
+    item: Item = field(default_factory=lambda: Item("a", Decimal("1")))
+    at: datetime = datetime(2024, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        Declared(status="refunded"),  # type: ignore[arg-type]
+        Declared(item=Box(1)),  # type: ignore[arg-type]
+        Declared(at="soon"),  # type: ignore[arg-type]
+    ],
+)
+def test_value_its_declared_type_would_reject_fails_at_serialize(event: Declared) -> None:
+    with pytest.raises(TypeError, match="no consumer could decode it"):
+        JsonEventSerializer().serialize(event)
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        (Declared(status="paid"), Declared(status=Status.PAID)),  # type: ignore[arg-type]
+        (Declared(at=date(2024, 1, 1)), Declared(at=datetime(2024, 1, 1))),  # type: ignore[arg-type]
+    ],
+)
+def test_value_its_declared_type_converts_is_sent_and_decodes_as_that_type(
+    event: Declared, expected: Declared
+) -> None:
+    assert _round_trip(event) == expected
+
+
+def test_value_a_consumer_would_reject_inside_an_abstract_collection_is_still_sent() -> None:
+    wire = JsonEventSerializer().serialize(Basket(items=[Box(1)]))  # type: ignore[list-item]
+
+    assert wire == b'{"items":[{"size":1}]}'
+
+
+# ---------------------------------------------------------------------------
+# Field hints are cached only once every annotation resolves
+# ---------------------------------------------------------------------------
+
+
+def test_annotation_that_did_not_resolve_resolves_once_its_name_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = types.ModuleType("late_names")
+    monkeypatch.setitem(sys.modules, "late_names", module)
+    stamped = make_dataclass("Stamped", [("at", "Later")])
+    stamped.__module__ = "late_names"
+    module.Stamped = stamped  # type: ignore[attr-defined]
+    serializer = JsonEventSerializer(allowed_event_types=["late_names.Stamped"])
+    payload = b'{"at":"2024-01-01T00:00:00+00:00"}'
+
+    before = serializer.deserialize(payload, "late_names.Stamped")
+    module.Later = datetime  # type: ignore[attr-defined]
+    after = serializer.deserialize(payload, "late_names.Stamped")
+
+    assert before.at == "2024-01-01T00:00:00+00:00"
+    assert after.at == datetime(2024, 1, 1, tzinfo=UTC)

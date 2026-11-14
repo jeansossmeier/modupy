@@ -9,9 +9,39 @@ the overwhelming majority of applications.
 JSON cannot natively represent ``datetime``, ``date``, ``UUID``, or
 ``Decimal``. We encode those as strings on the way out and coerce them
 back to their declared types on the way in, using the event class's own
-type annotations as the schema. The round-trip preserves dataclass
-equality — the property the outbox retry loop depends on — and a value the
-annotations could not rebuild equal makes ``serialize`` raise ``TypeError``.
+type annotations as the schema.
+
+What is guaranteed: a value whose type is the one its annotation names (or
+a dataclass subclass of the declared class, imported in the consuming
+process) decodes back equal, with that type —
+the property the outbox retry loop depends on. That covers nested
+dataclasses, ``NewType`` and type aliases, unions and ``Optional``,
+``list``/``tuple``/``set``/``frozenset``/``dict``, ``TypedDict``, Enums,
+``datetime``/``date``/``UUID``/``Decimal``, and abstract collections, which
+decode as ``list`` (``Sequence``, ``Iterable``, ``Collection``), ``frozenset``
+(``Set``), ``set`` (``MutableSet``) or ``dict`` (``Mapping``,
+``defaultdict``, ``OrderedDict``).
+
+What is not: everything else is sent in its JSON form, as modulith 0.13.2
+sent it, and decodes as SPEC.md lists. A value under ``Any``, ``object``, a
+bare container or a ``TypeVar`` arrives in its JSON form (a ``datetime`` as
+its string, a dataclass as a dict); a parameterized generic dataclass as a
+dict; a value of another type than its annotation as that annotation's
+type where decode can convert it (a ``tuple`` in a ``list`` field as a list,
+``Decimal("1.5")`` in a ``float`` field as ``1.5``, a ``date`` in a
+``datetime`` field as midnight) and unchanged otherwise (a ``UUID`` in a
+``str`` field as its string); union items inside an abstract collection,
+which carry no tag, as the first member that takes their JSON value
+unchanged, else the first that decodes it; a
+``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
+
+``serialize`` raises ``TypeError`` only for an event no consumer could
+decode: a value JSON cannot hold (a ``time``, ``bytes``, a dict whose keys
+do not sort together such as ``1`` and ``"a"``), one its declared
+type's decode would reject (``Decimal("1.5")`` in an ``int`` field, a
+non-member in an Enum field, a dataclass whose fields its declared
+dataclass does not take), a virtual subclass, an ``InitVar`` without a
+default, or a non-dataclass event whose constructor rejects its attributes.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -21,6 +51,7 @@ pass an instance to ``outbox.configure(serializer=...)``.
 from __future__ import annotations
 
 import collections.abc
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -33,7 +64,8 @@ import sys
 import types
 import typing
 import warnings
-from collections.abc import Iterable
+import weakref
+from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -56,7 +88,10 @@ logger = logging.getLogger("modulith.serializers")
 
 _UNION_TAG = "__modulith_union_type__"
 
-# Abstract collection hints decode as these concrete containers.
+# Abstract collection hints (and the dict subclasses decode cannot rebuild)
+# decode as these concrete containers. modulith 0.13.2 wrote them with no type
+# tags and handed them over as parsed JSON, so they keep that wire format and
+# a decoded value that already fits stays as is.
 _ABSTRACT_CONTAINERS: dict[Any, type] = {
     collections.abc.Sequence: list,
     collections.abc.MutableSequence: list,
@@ -64,15 +99,17 @@ _ABSTRACT_CONTAINERS: dict[Any, type] = {
     collections.abc.MutableSet: set,
     collections.abc.Mapping: dict,
     collections.abc.MutableMapping: dict,
+    collections.abc.Iterable: list,
+    collections.abc.Collection: list,
+    collections.defaultdict: dict,
+    collections.OrderedDict: dict,
 }
 
-# The runtime types that compare equal to what each container decodes as.
-_DECODES_EQUAL: dict[type, tuple[type, ...]] = {
-    list: (list,),
-    tuple: (tuple,),
-    set: (set, frozenset),
-    frozenset: (set, frozenset),
-}
+# Declared types whose decode raises on a value it cannot rebuild (with Enum
+# subclasses and dataclasses): serialize refuses such a value up front.
+_DECODE_MAY_REJECT = frozenset({int, float, datetime, date, UUID, Decimal})
+
+_kept_json_warned: set[str] = set()
 
 
 def _stored_fields(obj: Any) -> tuple[dataclasses.Field[Any], ...]:
@@ -173,26 +210,6 @@ def _encode_dict_key(key: Any) -> Any:
     raise TypeError(f"cannot JSON-serialize dict key of type {type(key).__name__} in event payload")
 
 
-def _plain_json(obj: Any) -> Any:
-    """Pass through a value decode returns exactly as JSON parsed it.
-
-    Under ``Any``, ``object`` or an unparameterized container, decode has no
-    type to coerce by, so only JSON's own values come back equal: ``None``,
-    ``bool``, ``int``, ``float``, ``str``, lists and str-keyed dicts of them.
-    """
-    if obj is None or isinstance(obj, (bool, int, float, str)):
-        return obj
-    if isinstance(obj, list):
-        return [_plain_json(v) for v in obj]
-    if isinstance(obj, dict) and all(isinstance(k, str) for k in obj):
-        return {k: _plain_json(v) for k, v in obj.items()}
-    raise TypeError(
-        f"cannot JSON-serialize {type(obj).__name__} where its annotation gives the decoder "
-        "no type to rebuild it from (Any, object or an unparameterized container); "
-        "annotate it with its type"
-    )
-
-
 def _hint_tag(hint: Any) -> str:
     """Return a stable wire tag for a union member annotation."""
     if isinstance(hint, type):
@@ -247,16 +264,20 @@ def _fits(obj: Any, hint: Any) -> bool:
     """Whether ``obj`` and, for a parameterized container, its items match ``hint``.
 
     Picks between union members of one class (``list[int] | list[str]``);
-    a hint it cannot check (``Any``, ``Literal``, a forward reference) fits.
+    a hint it cannot check (``Any``, ``Literal``, a forward reference) fits,
+    and so does an ``int`` where ``float`` is declared.
     """
     hint = _unwrap_alias(hint)
     args = typing.get_args(hint)
     if typing.get_origin(hint) in (Union, types.UnionType):
         return any(_fits(obj, member) for member in args)
+    if typing.is_typeddict(hint):
+        hints = _event_hints(hint)
+        return isinstance(obj, dict) and all(_fits(v, hints.get(k)) for k, v in obj.items())
     cls = None if hint is Any else _member_class(hint)
     if cls is None:
         return True
-    if not _isinstance(obj, cls):
+    if not _isinstance(obj, cls) and not (cls is float and isinstance(obj, int)):
         return False
     if not args:
         return True
@@ -323,6 +344,65 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     return found
 
 
+# True while decode tells union members apart by the type a value already has
+# (see _coerce_fitting): a string then stays a string under int, float and bool.
+_strict_scalars: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_strict_scalars", default=False
+)
+
+
+def _coerce_fitting(value: Any, members: list[Any]) -> tuple[bool, Any]:
+    """``(True, decoded)`` for the first of ``members`` that decodes ``value``
+    to its own type with no string parsed into a number or ``bool``, else
+    ``(False, None)``.
+    """
+    token = _strict_scalars.set(True)
+    try:
+        for member in members:
+            try:
+                result = _coerce(value, member)
+            except (ValueError, TypeError, ArithmeticError):
+                continue
+            if _fits(result, member):
+                return True, result
+        return False, None
+    finally:
+        _strict_scalars.reset(token)
+
+
+def _coerce_int(value: Any) -> Any:
+    """Decode an ``int`` field's value as modulith 0.13.2 did, except that a
+    fractional float stays a float instead of being truncated.
+
+    A string parses as an int, or as a decimal equal to one (``"5.00"``, a
+    ``Decimal`` published into the field); anything else raises.
+    """
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else value
+    if _strict_scalars.get():
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            try:
+                number: Decimal | None = Decimal(value)
+            except ArithmeticError:
+                number = None
+            # 4300 digits: the limit int() itself puts on a string
+            if (
+                number is None
+                or not number.is_finite()
+                or number != number.to_integral_value()
+                or number.adjusted() > 4300
+            ):
+                raise
+            return int(number)
+    return int(value)  # a list or dict raises TypeError, as in 0.13.2
+
+
 @functools.lru_cache(maxsize=1024)
 def _warn_unknown_subclass_tag(tag: str, base_tag: str) -> None:
     """Log once per tag (while cached) that a value decoded as its base class."""
@@ -357,25 +437,35 @@ class _VirtualSubclassError(TypeError):
         self.field = field
 
 
-def _encode_field(name: str, value: Any, hint: Any) -> Any:
+def _encode_field(
+    name: str, value: Any, hint: Any, tag_unions: bool = True, checked: bool = True
+) -> Any:
     try:
-        return _to_jsonable_typed(value, hint)
+        return _to_jsonable_typed(value, hint, tag_unions, checked)
     except _VirtualSubclassError as exc:
         if exc.field is not None:
             raise
         raise _VirtualSubclassError(exc.cls, exc.base, name) from None
 
 
-def _to_jsonable_typed(obj: Any, hint: Any) -> Any:
+def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bool = True) -> Any:
     """Encode values using their annotations where JSON loses type identity.
 
     Union members and subclass instances in a field declared as their base
-    class are wrapped as ``{_UNION_TAG: <tag>, "value": ...}``. A value decode
-    could not rebuild equal from ``hint`` raises ``TypeError``.
+    class are wrapped as ``{_UNION_TAG: <tag>, "value": ...}``. Inside an
+    abstract collection (``tag_unions`` false) union values carry no tag, the
+    bytes modulith 0.13.2 wrote there. Where decode raises on a value it
+    cannot rebuild (``checked``: not inside an abstract collection or a
+    ``TypedDict``, which deliver such a value as parsed JSON), a value of
+    another type than its annotation that decode would reject (``"abc"`` in
+    an ``int`` field, a non-member in an Enum field, a dataclass whose fields
+    its declared dataclass does not take) raises ``TypeError`` here instead.
     """
     hint = _unwrap_alias(hint)
     if hint is Any or hint is object:
-        return _plain_json(obj)
+        if isinstance(obj, dict):  # 0.13.2's bytes: each value encoded by its own type
+            return {key: _encode_field(key, value, None) for key, value in obj.items()}
+        hint = None
     origin = typing.get_origin(hint)
     if origin is Union or origin is types.UnionType:
         members = [member for member in typing.get_args(hint) if member is not type(None)]
@@ -401,49 +491,41 @@ def _to_jsonable_typed(obj: Any, hint: Any) -> Any:
                 )
                 or members[0]
             )
+            if not tag_unions:
+                return _to_jsonable_typed(obj, member, tag_unions, checked)
             return {
                 _UNION_TAG: _hint_tag(member),
-                "value": _to_jsonable_typed(obj, member),
+                "value": _to_jsonable_typed(obj, member, tag_unions, checked),
             }
         if members:
-            return _to_jsonable_typed(obj, members[0])
-    origin = _ABSTRACT_CONTAINERS.get(origin, origin)
-    container = hint if origin is None else origin  # a bare ``list`` has no origin
-    if (
-        isinstance(container, type)
-        and container in _DECODES_EQUAL
-        and isinstance(obj, (list, tuple, set, frozenset))
-    ):
-        if not isinstance(obj, _DECODES_EQUAL[container]):
-            raise TypeError(
-                f"cannot JSON-serialize {type(obj).__name__} in a field declared {hint!r}: "
-                f"it would decode as a {container.__name__}"
-            )
+            # Optional[int] and Optional[float] deliver what they cannot parse (see _coerce)
+            checked = checked and _unwrap_alias(members[0]) not in (int, float)
+            return _to_jsonable_typed(obj, members[0], tag_unions, checked)
+    if origin in _ABSTRACT_CONTAINERS:
+        origin = _ABSTRACT_CONTAINERS[origin]
+        tag_unions = checked = False
+    if origin in (list, set, frozenset, tuple) and isinstance(obj, (list, tuple, set, frozenset)):
         args = typing.get_args(hint)
-        if not args:
-            if container in (set, frozenset):
-                # Decode turns a list element of a bare set back into a tuple.
-                return [
-                    [_plain_json(i) for i in v] if isinstance(v, tuple) else _plain_json(v)
-                    for v in obj
-                ]
-            return [_plain_json(value) for value in obj]
-        if container is tuple and not (len(args) == 2 and args[1] is Ellipsis):
+        if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
             return [
-                _to_jsonable_typed(value, args[i] if i < len(args) else Any)
+                _to_jsonable_typed(value, args[i] if i < len(args) else None, tag_unions, checked)
                 for i, value in enumerate(obj)
             ]
-        return [_to_jsonable_typed(value, args[0]) for value in obj]
-    if container is dict and isinstance(obj, dict):
-        args = typing.get_args(hint)
-        if len(args) != 2:
-            return _plain_json(obj)
+        item_hint = args[0] if args else None
+        return [_to_jsonable_typed(value, item_hint, tag_unions, checked) for value in obj]
+    if origin is dict and isinstance(obj, dict) and len(typing.get_args(hint)) == 2:
+        value_hint = typing.get_args(hint)[1]
         return {
-            _encode_dict_key(key): _to_jsonable_typed(value, args[1]) for key, value in obj.items()
+            _encode_dict_key(key): _to_jsonable_typed(value, value_hint, tag_unions, checked)
+            for key, value in obj.items()
         }
     if isinstance(hint, type) and isinstance(obj, dict):
         hints = _event_hints(hint)
-        return {key: _encode_field(key, value, hints.get(key)) for key, value in obj.items()}
+        checked = checked and not typing.is_typeddict(hint)
+        return {
+            key: _encode_field(key, value, hints.get(key), tag_unions, checked)
+            for key, value in obj.items()
+        }
     if (
         dataclasses.is_dataclass(hint)
         and isinstance(hint, type)
@@ -452,28 +534,49 @@ def _to_jsonable_typed(obj: Any, hint: Any) -> Any:
     ):
         if hint not in type(obj).__mro__:
             raise _VirtualSubclassError(type(obj), hint)
-        return {_UNION_TAG: _hint_tag(type(obj)), "value": _to_jsonable_typed(obj, type(obj))}
+        return {
+            _UNION_TAG: _hint_tag(type(obj)),
+            "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
+        }
     if (
         isinstance(hint, type)
+        and hint is not object
         and not dataclasses.is_dataclass(hint)
+        and hint in type(obj).__mro__
         and dataclasses.is_dataclass(obj)
-        and not isinstance(obj, type)
     ):
-        # A dataclass under a non-dataclass declared class (an ABC, a plain
-        # base): only its subclass tag tells decode which class to build.
-        if hint in type(obj).__mro__:
-            return {_UNION_TAG: _hint_tag(type(obj)), "value": _to_jsonable_typed(obj, type(obj))}
-        if _isinstance(obj, hint):
-            raise _VirtualSubclassError(type(obj), hint)
-        raise TypeError(
-            f"cannot JSON-serialize {type(obj).__qualname__} in a field declared "
-            f"{hint.__qualname__}: it does not inherit from it, so a decoder could never "
-            "rebuild it"
+        # A dataclass under a non-dataclass declared class it inherits (an ABC,
+        # a plain base): only its subclass tag tells decode which class to build.
+        return {
+            _UNION_TAG: _hint_tag(type(obj)),
+            "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
+        }
+    if (
+        checked
+        and type(obj) is not hint
+        and isinstance(hint, type)
+        and (hint in _DECODE_MAY_REJECT or issubclass(hint, Enum) or dataclasses.is_dataclass(hint))
+        and not _isinstance(obj, hint)
+    ):
+        encoded = (
+            _to_jsonable_typed(obj, type(obj), tag_unions, checked)
+            if dataclasses.is_dataclass(obj)
+            else _to_jsonable(obj)
         )
+        try:
+            _coerce(encoded, hint)
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            raise TypeError(
+                f"cannot JSON-serialize {type(obj).__qualname__} {obj!r} in a field "
+                f"declared {hint.__qualname__}: no consumer could decode it ({exc})"
+            ) from None
+        return encoded
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         hints = _safe_type_hints(type(obj))
         return {
-            field.name: _encode_field(field.name, getattr(obj, field.name), hints.get(field.name))
+            field.name: _encode_field(
+                field.name, getattr(obj, field.name), hints.get(field.name), tag_unions, checked
+            )
             for field in _stored_fields(obj)
         }
     return _to_jsonable(obj)
@@ -532,11 +635,39 @@ def _resolve_class(fqcn: str) -> type:
     raise ImportError(f"could not resolve event type {fqcn!r}")
 
 
+def _resolve_unlisted_class(event_type: str) -> type:
+    """Resolve an event type no allowlist vouches for, refusing the standard
+    library's classes with ``TypeError``.
+
+    The standard library defines no event. A name in it (``subprocess.Popen``,
+    ``io.FileIO``, ``this``) is refused before anything is imported, and a
+    class it defines that another module re-exports is refused before it is
+    called. Any other module is still imported to look the class up, which
+    runs its import-time code; only ``allowed_event_types`` prevents that.
+    """
+    if event_type.split(".", 1)[0] in sys.stdlib_module_names:
+        raise TypeError(
+            f"event type {event_type!r} is in the standard library, which defines no "
+            "event; pass allowed_event_types=[...] to name the events to decode"
+        )
+    cls = _resolve_class(event_type)
+    if cls.__module__.split(".", 1)[0] in sys.stdlib_module_names:
+        raise TypeError(
+            f"event type {event_type!r} names {cls.__module__}.{cls.__qualname__}, which "
+            "is in the standard library, which defines no event; pass "
+            "allowed_event_types=[...] to name the events to decode"
+        )
+    return cls
+
+
 def _event_type_name(event_type: str | type) -> str:
     """Normalize a class or fully-qualified name to the stored event_type."""
     if isinstance(event_type, str):
         return event_type
     return f"{event_type.__module__}.{event_type.__qualname__}"
+
+
+_resolved_hints: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
 
 
 def _safe_type_hints(obj: Any) -> dict[str, Any]:
@@ -549,20 +680,32 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
     the eager pass fails, fall back to resolving each annotation on its own
     (the same eval-against-module-globals mechanism ``get_type_hints`` uses);
     names that don't resolve simply yield no coercion for that field.
+
+    Hints that all resolve are cached per class or function, and the returned
+    dict is then shared, so callers must not change it. A fallback result is
+    not cached, so a name defined later still resolves on the next call.
     """
+    with contextlib.suppress(TypeError):  # not weak-referenceable: no cache
+        cached = _resolved_hints.get(obj)
+        if cached is not None:
+            return cached
     try:
-        if sys.version_info >= (3, 14):
-            # Under deferred annotations a class has no ``__annotations__``
-            # entry in its dict, so the per-annotation fallback below finds
-            # nothing; FORWARDREF turns each unresolvable name into a
-            # ForwardRef (which ``_coerce`` leaves alone) and keeps the rest.
-            resolved = typing.get_type_hints(obj, format=annotationlib.Format.FORWARDREF)
-        else:
-            resolved = typing.get_type_hints(obj)
+        resolved = typing.get_type_hints(obj)
     except Exception:
-        resolved = None
-    if resolved is not None:
-        return {name: hint for name, hint in resolved.items() if name != "return"}
+        pass
+    else:
+        complete = {name: hint for name, hint in resolved.items() if name != "return"}
+        with contextlib.suppress(TypeError):
+            _resolved_hints[obj] = complete
+        return complete
+    if sys.version_info >= (3, 14):
+        # Under deferred annotations a class has no ``__annotations__`` entry
+        # in its dict, so the per-annotation fallback below finds nothing;
+        # FORWARDREF turns each unresolvable name into a ForwardRef (which
+        # ``_coerce`` leaves alone) and keeps the rest.
+        with contextlib.suppress(Exception):
+            partial = typing.get_type_hints(obj, format=annotationlib.Format.FORWARDREF)
+            return {name: hint for name, hint in partial.items() if name != "return"}
 
     if isinstance(obj, type):
         sources = [
@@ -608,9 +751,9 @@ def _event_hints(cls: type) -> dict[str, Any]:
         # cls is a plain `type` here, so __init__ access is sound; mypy's
         # instance-__init__ caveat doesn't apply to resolving annotations.
         init = cls.__init__  # type: ignore[misc]
-        for key, hint in _safe_type_hints(init).items():
-            if hint is not None:
-                hints[key] = hint
+        hints = hints | {
+            key: hint for key, hint in _safe_type_hints(init).items() if hint is not None
+        }
     return hints
 
 
@@ -618,17 +761,24 @@ def _coerce_key(key: Any, hint: Any) -> Any:
     """Decode a dict key: ``json.dumps`` wrote int, float and bool keys as strings.
 
     Keys carry no union tag, so a union key takes the first member that
-    decodes it.
+    decodes it. ``json.dumps`` writes a ``None`` key as ``"null"``, which
+    decodes back to ``None`` when the key type is optional and no other
+    member takes it (an ``Optional[str]`` key keeps the string ``"null"``).
     """
     hint = _unwrap_alias(hint)
     if typing.get_origin(hint) in (Union, types.UnionType):
-        members = [m for m in typing.get_args(hint) if m is not type(None)]
-        for member in members[:-1]:
+        args = typing.get_args(hint)
+        members = [m for m in args if m is not type(None)]
+        for i, member in enumerate(members):
             try:
                 return _coerce_key(key, member)
             except (ValueError, TypeError):
-                continue
-        return _coerce_key(key, members[-1]) if members else key
+                if i < len(members) - 1:
+                    continue
+                if key == "null" and len(members) < len(args):
+                    return None
+                raise
+        return key
     if hint is bool:
         return {"true": True, "false": False}.get(key, key)
     if hint is int:
@@ -642,14 +792,39 @@ def _coerce_key(key: Any, hint: Any) -> Any:
     return _coerce(key, hint)
 
 
+def _decode_or_keep(value: Any, hint: Any, decode: Callable[[], Any]) -> Any:
+    """Decode a value modulith 0.13.2 delivered as parsed JSON, else keep that JSON.
+
+    An abstract collection or ``TypedDict`` value that does not decode by its
+    annotations (a row 0.13.2 wrote with a subclass's fields, or with a field
+    the consumer's class lacks) still reaches the listener as 0.13.2 handed it
+    over, with one WARNING per annotation.
+    """
+    try:
+        return decode()
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        where = repr(hint)
+        if where not in _kept_json_warned:
+            _kept_json_warned.add(where)
+            logger.warning(
+                "a %s value did not decode by its annotations (%s: %s), so the listener "
+                "gets it as parsed JSON, as modulith 0.13.2 delivered it",
+                where,
+                type(exc).__name__,
+                exc,
+            )
+        return value
+
+
 def _coerce(value: Any, hint: Any) -> Any:
     """Coerce a JSON-decoded value back to its declared field type.
 
     Driven by the event class's annotations: a field typed ``Decimal``
     parses the stored string back into a ``Decimal``, a ``datetime`` field
     parses the ISO string, etc. A tagged union value decodes as its tagged
-    member, an untagged one as the first member that decodes it; a value no
-    member decodes raises. Unknown or plain types pass through.
+    member, an untagged one as the first member it decodes to with no string
+    parsed into a number or ``bool``, else the first member that decodes it;
+    a value no member decodes raises. Unknown or plain types pass through.
     """
     if value is None or hint is None:
         return value
@@ -664,6 +839,18 @@ def _coerce(value: Any, hint: Any) -> Any:
             tag = value[_UNION_TAG]
             tagged_member = next((member for member in members if _hint_tag(member) == tag), None)
             if tagged_member is not None:
+                cls = _member_class(tagged_member)
+                siblings = [
+                    m
+                    for m in members
+                    if m is not tagged_member and cls is not None and _member_class(m) is cls
+                ]
+                if siblings:
+                    # 0.13.2 tagged the first member of one class, so a list[str]
+                    # value may carry list[int]: take the member its items have.
+                    found, result = _coerce_fitting(value["value"], [tagged_member, *siblings])
+                    if found:
+                        return result
                 return _coerce(value["value"], tagged_member)
             # A subclass of a class member: that member's branch reconstructs
             # it and any failure propagates, never a raw tagged dict.
@@ -676,30 +863,40 @@ def _coerce(value: Any, hint: Any) -> Any:
                 raise ValueError(f"union type tag {tag!r} names no member of {hint!r}")
             return _coerce(value, owner)
         if len(members) == 1:  # Optional[X] decodes exactly like X
+            if _unwrap_alias(members[0]) in (int, float):
+                # except a string int() or float() cannot parse, which is never
+                # version skew: 0.13.2 delivered it unchanged
+                try:
+                    return _coerce(value, members[0])
+                except (ValueError, TypeError):
+                    return value
             return _coerce(value, members[0])
         # An untagged value (stored before union tags) takes the first member
-        # whose decoding matches it (a JSON string stays a string under int,
-        # so int | datetime must still reach datetime), else the first that
-        # decodes it; a value no member decodes raises, never reaching the
-        # listener raw.
-        decoded: list[Any] = []
-        for i, member in enumerate(members):
+        # it decodes to with no string parsed into a number or bool, so
+        # int | str keeps "7" a string; else, as in 0.13.2, the first member
+        # that decodes it. A value no member decodes raises, never reaching
+        # the listener raw.
+        found, result = _coerce_fitting(value, members)
+        if found:
+            return result
+        for member in members[:-1]:
             try:
-                result = _coerce(value, member)
+                return _coerce(value, member)
             except (ValueError, TypeError):
-                if i == len(members) - 1 and not decoded:
-                    raise
                 continue
-            if _fits(result, member):
-                return result
-            decoded.append(result)
-        return decoded[0] if decoded else value
+        return _coerce(value, members[-1])
 
     # Parameterized containers: recurse into element/value types so rich inner
     # types survive the round-trip (list[datetime], dict[str, Decimal],
     # set[UUID], tuple[date, ...]). Without this, decoded inner elements would
     # stay raw JSON strings, silently breaking equality.
-    origin = _ABSTRACT_CONTAINERS.get(origin, origin)
+    abstract = _ABSTRACT_CONTAINERS.get(origin)
+    if abstract is not None:
+        if _fits(value, hint):
+            return value
+        args = typing.get_args(hint)
+        concrete = types.GenericAlias(abstract, args) if args else abstract
+        return _decode_or_keep(value, hint, lambda: _coerce(value, concrete))
     if origin is list:
         args = typing.get_args(hint)
         return [_coerce(v, args[0]) for v in value] if args and isinstance(value, list) else value
@@ -738,15 +935,32 @@ def _coerce(value: Any, hint: Any) -> Any:
         return UUID(value)
     if hint is Decimal:
         return Decimal(value)
-    # bool/int/str values round-trip natively and are never converted (only
-    # dict keys arrive stringified, see _coerce_key), so a value that does not
-    # match its annotation decodes exactly as it was published.
-    if hint is float and isinstance(value, int) and not isinstance(value, bool):
-        return float(value)
+    # Scalars parse a string as 0.13.2 did ("7", "1.5", "true"), unless
+    # _coerce_fitting is telling union members apart.
+    if hint is bool:
+        if isinstance(value, bool) or _strict_scalars.get():
+            return value
+        return True if value == "true" else False if value == "false" else value
+    if hint is int and not isinstance(value, bool):
+        return _coerce_int(value)
+    if hint is float:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return float(value)
+        return value if _strict_scalars.get() else float(value)
     if isinstance(hint, type) and issubclass(hint, Enum):
         try:
             return hint(value)
         except ValueError:
+            values = [m.value for m in hint]
+            if (
+                isinstance(value, str)
+                and values
+                and type(values[0]) is int
+                and not _strict_scalars.get()
+            ):
+                # 0.13.2 parsed an int-valued Enum's member value from a string
+                with contextlib.suppress(ValueError):
+                    return hint(int(value))
             # A member value JSON lacks (a tuple, a Decimal) is stored in its JSON form.
             member = next((m for m in hint if _to_jsonable(m.value) == value), None)
             if member is None:
@@ -765,8 +979,12 @@ def _coerce(value: Any, hint: Any) -> Any:
         sub_hints = _safe_type_hints(hint)
         return _build(hint, {k: _coerce(v, sub_hints.get(k)) for k, v in value.items()})
     if typing.is_typeddict(hint) and isinstance(value, dict):
+        if _fits(value, hint):
+            return value
         sub_hints = _event_hints(hint)
-        return {k: _coerce(v, sub_hints.get(k)) for k, v in value.items()}
+        return _decode_or_keep(
+            value, hint, lambda: {k: _coerce(v, sub_hints.get(k)) for k, v in value.items()}
+        )
     if isinstance(hint, type) and _is_tagged(value):
         # A dataclass stored under a non-dataclass declared class: the base
         # cannot be built itself, so the tag must name an imported subclass.
@@ -808,11 +1026,18 @@ def _instance_attrs(event: Any) -> dict[str, Any]:
     return {name: getattr(event, name) for name in names if hasattr(event, name)}
 
 
+@functools.lru_cache(maxsize=1024)
+def _constructor_signature(cls: type) -> inspect.Signature | None:
+    try:
+        return inspect.signature(cls)
+    except (TypeError, ValueError):  # no introspectable constructor to check against
+        return None
+
+
 def _check_rebuildable(cls: type, attrs: dict[str, Any]) -> None:
     """Refuse a non-dataclass event that ``deserialize``'s ``cls(**attrs)`` would reject."""
-    try:
-        signature = inspect.signature(cls)
-    except (TypeError, ValueError):  # no introspectable constructor to check against
+    signature = _constructor_signature(cls)
+    if signature is None:
         return
     try:
         signature.bind(**attrs)
@@ -837,9 +1062,12 @@ class JsonEventSerializer:
     class is resolved. Set it in production whenever payloads can originate
     outside the trusted process boundary (a shared outbox table, a broker):
     ``deserialize`` imports the module named in ``event_type``, so without an
-    allowlist a forged record can trigger arbitrary-module import and
-    instantiation of any importable class (an ``event_type`` naming anything
-    but a class raises ``TypeError``).
+    allowlist a forged record can import any module outside the standard
+    library (running its import-time code) and instantiate any class in it
+    with the payload's keys. Without the allowlist, an ``event_type`` in the
+    standard library raises ``TypeError`` before anything is imported, and
+    one naming anything but a class, or a class the standard library defines
+    (re-exported by another module), raises ``TypeError`` before it is called.
 
     Omitting it stays legal because pure *encoding* has no attack surface —
     ``serialize`` never resolves a class, and the framework's own encode-only
@@ -893,9 +1121,11 @@ class JsonEventSerializer:
         Reads dataclass fields when the event is a dataclass (the
         documented ``@event @dataclass`` pattern), falling back to the
         instance attributes (``__dict__`` or ``__slots__``) otherwise, which
-        its constructor must accept by name. A value ``deserialize`` could not
-        rebuild equal raises ``TypeError``. Keys are sorted for stable,
-        diffable output in the outbox table.
+        its constructor must accept by name. A value of the type its
+        annotation names decodes back equal; any other value is sent in its
+        JSON form, as modulith 0.13.2 sent it, and ``TypeError`` means no
+        consumer could decode the event (the module docstring lists both).
+        Keys are sorted for stable, diffable output in the outbox table.
         """
         if dataclasses.is_dataclass(event) and not isinstance(event, type):
             raw = {f.name: getattr(event, f.name) for f in _stored_fields(event)}
@@ -966,7 +1196,11 @@ class JsonEventSerializer:
             )
             warnings.warn(message, RuntimeWarning, stacklevel=2)
             logger.warning("%s", message)
-        cls = _resolve_class(event_type)
+        cls = (
+            _resolve_unlisted_class(event_type)
+            if self._allowed_event_types is None
+            else _resolve_class(event_type)
+        )
         raw = json.loads(data.decode("utf-8"))
         hints = _event_hints(cls)
         token = _subclass_memo.set({})
