@@ -840,7 +840,9 @@ hook whose scheme or destination is empty.
 - Each is a uvicorn invocation pointing at `modulith._worker:create_app`
 - Stdout/stderr stream back with module-name prefixes
 - SIGTERM cascades; crashed workers restart with exponential backoff
-  (crash detection is process exit — there is no periodic health-check polling)
+  (crash detection is process exit; with `worker_liveness_timeout_seconds` set,
+  the supervisor also polls each worker's `/health` and kills one that stops
+  answering, which then restarts like a crashed one)
 - Topology changes (worker count, module isolation) without app code changes
 
 Usage:
@@ -880,7 +882,7 @@ default = 1
 reports = 4
 ```
 
-There is no `[tool.modulith.supervisor]` subtable; the subtables configuration resolution reads are listed in [§6.3](#63-configuration-resolution). The supervisor's restart policy is built in, not configurable via pyproject (`modulith/supervisor.py`): per-instance exponential backoff starting at 1s, doubling to a 60s cap, with a crash-loop circuit breaker that stops respawning an instance after more than 5 crashes in a row with no healthy run in between (the spacing between crashes is irrelevant — a module crashing every few minutes trips it just the same), and a backoff reset once an instance has stayed up past the healthy-uptime threshold (defaults to the 60s cap), which also clears the crash streak. Crash detection is process-exit-based — the supervisor awaits each worker process; there is no periodic health-check polling.
+There is no `[tool.modulith.supervisor]` subtable; the subtables configuration resolution reads are listed in [§6.3](#63-configuration-resolution). The supervisor's restart policy is built in, not configurable via pyproject (`modulith/supervisor.py`): per-instance exponential backoff starting at 1s, doubling to a 60s cap, with a crash-loop circuit breaker that stops respawning an instance after more than 5 crashes in a row with no healthy run in between, and a backoff reset once an instance has stayed up past the healthy-uptime threshold (defaults to the 60s cap), which also clears the crash streak — so a module that crashes after every run of a few minutes is respawned every time and never trips the breaker. Crash detection is process-exit-based — the supervisor awaits each worker process; with `worker_liveness_timeout_seconds` set it also polls each worker's `/health` and kills a worker that stops answering, which then goes through the same restart policy.
 
 Startup failure modes for the cross-process broker are deliberately loud:
 

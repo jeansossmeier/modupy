@@ -60,6 +60,8 @@ from ._worker import (
 )
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from .proxy import RoutingRule
 
 logger = logging.getLogger("modulith.supervisor")
@@ -122,7 +124,9 @@ async def _health_answer(host: str, port: int, timeout: float) -> bool | None:
             writer.close()
 
     try:
-        return (await asyncio.wait_for(status_line(), timeout)).startswith(b"HTTP/")
+        # Not wait_for: on Python 3.11 it drops a cancel landing as the poll ends.
+        async with asyncio.timeout(timeout):
+            return (await status_line()).startswith(b"HTTP/")
     except TimeoutError:  # an OSError too, so caught first
         return False
     except OSError:
@@ -398,7 +402,8 @@ class _RestartPolicy:
         roughly max_restarts/window would keep a window's in-window count at
         or below max_restarts forever, so it would be respawned indefinitely
         without ever tripping. Consecutive counting catches any steady
-        crash loop regardless of how far apart the crashes are.
+        crash loop whose runs stay shorter than ``healthy_uptime``, however
+        far apart its crashes are.
     """
 
     def __init__(
@@ -797,8 +802,8 @@ class Supervisor:
         It is armed once the worker's port first accepts a connection, which
         uvicorn does only after the app's startup, so a slow start is never
         taken for a hang while a worker that blocks before it ever answers is
-        still caught. It never kills during ``stop()``, which gives workers
-        their own time to exit.
+        still caught. It never kills once shutdown has begun (see
+        ``_begin_stopping``), which gives workers their own time to exit.
         """
         timeout = self._liveness_timeout
         assert timeout is not None
@@ -933,6 +938,19 @@ class Supervisor:
         text = raw.decode(errors="replace").rstrip()
         logger.log(_line_level(text, default_level), "[%s] %s", prefix, text)
 
+    def _begin_stopping(self) -> None:
+        """Respawn no worker from now on, and leave exiting workers to exit.
+
+        ``stop()`` starts with this. ``run_supervised`` calls it as soon as a
+        shutdown signal arrives, because the proxy drains its in-flight
+        requests before ``stop()`` runs, and a signal sent to the whole process
+        group (a terminal's Ctrl+C, systemd's control-group kill) is meanwhile
+        stopping the workers too: neither their exits nor the closed ports of
+        their graceful shutdowns are failures.
+        """
+        self._stopping = True
+        self._stop_event.set()  # wakes any monitor mid-restart-backoff
+
     async def stop(self) -> None:
         """Shut down every worker; graceful only where the platform allows it.
 
@@ -955,8 +973,7 @@ class Supervisor:
         shutdown. A process whose pipes a surviving descendant still holds
         counts as exited: stop() neither waits for nor kills that descendant.
         """
-        self._stopping = True
-        self._stop_event.set()  # wakes any monitor mid-restart-backoff
+        self._begin_stopping()
 
         for proc in self._processes.values():
             if proc.returncode is None:
@@ -1336,20 +1353,38 @@ async def run_supervised(
     # callbacks fire on one signal. Cancelling the task then throws straight
     # into ``Server.main_loop``, and ``Server.shutdown()`` never runs:
     # listening sockets stay open, in-flight requests die mid-response with a
-    # 500, and the app's lifespan shutdown is skipped. So compare the current
-    # disposition against the one asyncio installed for us and stand down when
-    # they differ — whoever replaced it owns the shutdown from that point.
-    # Nobody replacing it (a serve_fn that installs no handlers) still gets the
-    # cancel, which is what keeps the spawn window covered.
+    # 500, and the app's lifespan shutdown is skipped. So the Python-level
+    # disposition here is ``_note_arrival``, which runs only for a signal that
+    # arrives before anything replaces it, and the callback stands down for
+    # any other signal: whoever replaced it saw that one and owns the
+    # shutdown. The callback runs at a later loop turn, by which time serve_fn
+    # may have taken the signal over without seeing a signal _note_arrival
+    # took; that one is raised again for serve_fn's handler. Nobody replacing
+    # it (a serve_fn that installs no handlers) still gets the cancel, which
+    # is what keeps the spawn window covered. Either way the supervisor
+    # learns at once that shutdown has begun.
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
     shutdown_signalled = False
     installed_signals: list[signal.Signals] = []
-    own_dispositions: dict[signal.Signals, Any] = {}
+    # Signals _note_arrival took that the callback has not acted on yet.
+    unseen: list[int] = []
+
+    def _note_arrival(signum: int, frame: FrameType | None) -> None:
+        # Called by a replacement handler that chains to this one, the signal
+        # was seen by that handler; raising it again would loop.
+        if signal.getsignal(signum) is _note_arrival:
+            unseen.append(signum)
 
     def _handle_shutdown_signal(sig: signal.Signals) -> None:
         nonlocal shutdown_signalled
-        if signal.getsignal(sig) is not own_dispositions[sig]:
+        sup._begin_stopping()
+        if sig not in unseen:
+            return
+        unseen.remove(sig)
+        handler = signal.getsignal(sig)
+        if handler is not _note_arrival and callable(handler):
+            signal.raise_signal(sig)
             return
         shutdown_signalled = True
         if main_task is not None:
@@ -1363,7 +1398,7 @@ async def run_supervised(
             # the spawn window can still orphan the workers there.
             continue
         installed_signals.append(sig)
-        own_dispositions[sig] = signal.getsignal(sig)
+        signal.signal(sig, _note_arrival)
 
     # start() sits INSIDE the try: Supervisor.start() has no mid-loop
     # rollback, so a partial-spawn failure (e.g. the 3rd of 5 workers fails

@@ -1405,7 +1405,7 @@ curl -H "Authorization: Bearer $MODULITH_ACTUATOR_TOKEN" http://localhost:8000/_
 # health, so a degraded worker never gets the healthy proxy restarted.
 ```
 
-Under `modulith run`, the workers listen on 127.0.0.1 inside the container, so no probe reaches one of them, and a failed container liveness probe restarts all of them with the proxy. Set `worker_liveness_timeout_seconds` to have the supervisor restart a worker that stops answering its `/health`. The supervisor polls each worker every third of that timeout, 10 s apart at most, with a `GET /health?liveness` that the worker leaves out of its access log. Any HTTP answer, a 503 included, counts as alive. A worker that has answered nothing for that many seconds since it last answered, or since its port first accepted a connection, is killed with an ERROR log, within a third more than the timeout, and the crash backoff and crash-loop breaker then apply. A worker still starting is left alone, because uvicorn opens its port only once the app's startup has finished. It is off by default.
+Under `modulith run`, the workers listen on 127.0.0.1 inside the container, so no probe reaches one of them, and a failed container liveness probe restarts all of them with the proxy. Set `worker_liveness_timeout_seconds` to have the supervisor restart a worker that stops answering its `/health`. The supervisor polls each worker every third of that timeout, 10 s apart at most, with a `GET /health?liveness` that the worker leaves out of its access log. Any HTTP answer, a 503 included, counts as alive. A worker that has answered nothing for that many seconds since it last answered, or since its port first accepted a connection, is killed with an ERROR log, within a third more than the timeout, and the crash backoff and crash-loop breaker then apply. A worker still starting is left alone, because uvicorn opens its port only once the app's startup has finished, and, on POSIX, so is every worker once `modulith run` has received SIGTERM or SIGINT (see [Graceful Shutdown](#graceful-shutdown)). It is off by default.
 
 ### Readiness Probe (Are the Workers Up?)
 
@@ -1825,6 +1825,7 @@ sequenceDiagram
 ```
 
 The proxy gives its in-flight requests 30 s to finish and then cancels the rest, so a request waiting on a worker that never answers cannot hold up the stop. The supervisor then sends SIGTERM to every worker at once, and SIGKILL to any still running 30 s later.
+From the moment the signal arrives, the supervisor restarts no worker and its liveness watchdog kills none, so when the signal reaches the workers too (a terminal's Ctrl+C, systemd's default `KillMode=control-group`), they finish their requests and exit while the proxy drains.
 Within that window, in-flight requests and after-commit outbox deliveries run to completion, but a listener that a broker consumer is running when its worker stops is cancelled, and its message is delivered again later. A plain `def` listener is the exception: it runs on an executor thread, so the stop cancels only the wait for it, the thread keeps running until the listener returns, and the worker does not exit before then unless SIGKILL ends it. Its message is delivered again later as well.
 A pod from the generated Kubernetes manifests runs a worker alone, so it gets SIGTERM directly and skips the supervisor's steps.
 
