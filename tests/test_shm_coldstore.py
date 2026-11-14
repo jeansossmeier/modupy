@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -298,6 +299,58 @@ async def test_close_worker_failure_can_be_retried(
     await store.close()
 
     assert attempts == 2
+
+
+async def test_a_call_from_another_loop_queued_behind_close_never_reopens_the_store(
+    store: ShmColdStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sync.publish_sync reaches the store from its own daemon-thread loop."""
+    await store.subscribe(["orders.Created"], "billing")
+    closing = threading.Event()
+    queued = threading.Event()
+    reopened: list[SqliteQueueStore] = []
+    original_init = SqliteQueueStore.__init__
+    original_close = SqliteQueueStore.close
+
+    def counting_init(self: SqliteQueueStore, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        reopened.append(self)
+
+    def delayed_close(self: SqliteQueueStore) -> None:
+        closing.set()
+        if not queued.wait(2.0):
+            raise TimeoutError("the other loop's call never queued")
+        original_close(self)
+
+    monkeypatch.setattr(SqliteQueueStore, "__init__", counting_init)
+    monkeypatch.setattr(SqliteQueueStore, "close", delayed_close)
+    outcome: list[BaseException | None] = []
+
+    async def late_publish() -> None:
+        call = asyncio.ensure_future(store.publish("orders.Created", b"late"))
+        # One step runs the call up to awaiting its SQLite work, queued behind the close.
+        await asyncio.sleep(0)
+        queued.set()
+        try:
+            await call
+        except RuntimeError as error:
+            outcome.append(error)
+        else:
+            outcome.append(None)
+
+    def other_loop() -> None:
+        assert closing.wait(2.0)
+        asyncio.run(late_publish())
+
+    thread = threading.Thread(target=other_loop)
+    thread.start()
+    await store.close()
+    await asyncio.to_thread(thread.join, 5.0)
+
+    assert reopened == []
+    assert len(outcome) == 1
+    assert "closed" in str(outcome[0])
 
 
 async def test_subscription_rows_are_exact_and_idempotent(
