@@ -146,7 +146,9 @@ def _resolve_notifier_path(shm_name: str, db_path: str) -> Path:
     candidate = Path(shm_name).expanduser()
     has_separator = os.sep in shm_name or (os.altsep is not None and os.altsep in shm_name)
     if candidate.is_absolute() or has_separator:
-        return candidate
+        # Absolute, as db_path is: the caller resolves it as path= inside
+        # state_dir=its parent, which would apply a relative directory twice.
+        return Path(os.path.abspath(candidate))
     return Path(os.path.abspath(os.path.expanduser(db_path))).parent / candidate
 
 

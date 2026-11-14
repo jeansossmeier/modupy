@@ -273,6 +273,17 @@ async def test_constructor_preserves_protocol_paths_and_store_options(tmp_path: 
 
     # close() releases handles but never removes a shared notifier.
     assert notifier_path.exists()
+
+
+async def test_a_relative_shm_name_with_a_directory_is_relative_to_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    instance = ShmBroker(shm_name="sub/hints", capacity=4, db_path="store.db")
+    try:
+        assert instance._ring.path == tmp_path / "sub" / "hints"
+    finally:
+        await instance.close()
     instance._ring.unlink()
 
     explicit_path = tmp_path / "explicit.hints"
