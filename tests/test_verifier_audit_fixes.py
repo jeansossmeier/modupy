@@ -525,6 +525,30 @@ def test_a_type_checking_import_of_a_name_does_not_hide_its_runtime_use(make_fak
     assert found == [("no-internal-imports", "10"), ("no-internal-imports", "7")]
 
 
+def test_a_type_checking_import_of_a_private_module_does_not_hide_its_runtime_use(
+    make_fake_app,
+) -> None:
+    """``if TYPE_CHECKING: import fakeapp.inventory._internal`` made the
+    runtime chain ``fakeapp.inventory._internal.secret`` read as a use of that
+    module, whose import was already reported, so the chain added no record."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from typing import TYPE_CHECKING
+
+        import fakeapp
+
+        if TYPE_CHECKING:
+            import fakeapp.inventory._internal
+
+        def place():
+            return fakeapp.inventory._internal.secret()
+        """,
+    )
+
+    assert found == [("no-internal-imports", "10"), ("no-internal-imports", "7")]
+
+
 def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
@@ -956,6 +980,37 @@ def test_only_fastapi_depends_is_the_class_shortcut(make_fake_app) -> None:
         ("use-contracts", "fakeapp/orders/__init__.py:6")
     ]
     assert "imports type(s) Item from inventory" in violations[0].message
+
+
+def test_fastapis_own_modules_spell_the_class_shortcut_too(make_fake_app) -> None:
+    """``fastapi.params`` defines the ``Depends`` class FastAPI checks for and
+    ``fastapi.param_functions`` the function ``fastapi`` re-exports; only the
+    package's spelling was exempt."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        import fastapi
+        import fastapi.params as p
+        from fastapi import param_functions
+        from fastapi.params import Depends
+        from fastapi.param_functions import Security as Guard
+        from mylib.params import Depends as Other
+        from fakeapp.inventory.models import Gadget, Item, Note, Stock, Tool, Widget
+
+        def one(stock: Annotated[Stock, p.Security()], item: Item = Depends()) -> None: ...
+
+        def two(note: Note = fastapi.params.Depends(), tool: Tool = Guard()) -> None: ...
+
+        def three(gadget: Gadget = param_functions.Depends(), widget: Widget = Other()): ...
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("use-contracts", "fakeapp/orders/__init__.py:10")
+    ]
+    assert "imports type(s) Widget from inventory" in violations[0].message
 
 
 def test_a_local_getattr_is_not_the_builtin(make_fake_app) -> None:

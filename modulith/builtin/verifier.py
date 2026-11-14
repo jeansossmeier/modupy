@@ -590,7 +590,7 @@ class _ImportCollector(ast.NodeVisitor):
                 (imported, named) if type_only or binding[1] else (runtime_imported, runtime_named)
             )
             for key, record in self._attribute_records(
-                line, parts, type_only, binding, imported, counted, counted_names
+                line, parts, type_only, binding, counted, counted_names
             ):
                 first = uses.setdefault(key, record)
                 first.type_only = first.type_only and record.type_only
@@ -805,7 +805,6 @@ class _ImportCollector(ast.NodeVisitor):
         parts: list[str],
         type_only: bool,
         binding: tuple[str, bool],
-        imported: set[str],
         counted: set[str],
         named: set[tuple[str, str]],
     ) -> list[tuple[tuple[str, ...], ImportRecord]]:
@@ -815,16 +814,16 @@ class _ImportCollector(ast.NodeVisitor):
         A module that no import in *counted* names is an import of that
         module, once per import it goes through and name it starts from: a
         runtime use counts only the file's runtime imports, a type-only use
-        every import (*imported*). A private or capitalized name the chain
-        reaches is one record per spelling, unless one of the imports counted
-        the same way names it (*named* ``(module, name)``); its ``via`` is the
-        module itself, whose import is already counted. *binding* is the module the chain's first name is
-        bound to.
+        every import. A private or capitalized name the chain reaches is one
+        record per spelling, unless one of the imports counted the same way
+        names it (*named* ``(module, name)``); its ``via`` is the module
+        itself, whose import is already counted. *binding* is the module the
+        chain's first name is bound to.
         """
         bound, bound_type_only = binding
         target, rest = bound, parts[1:]
-        # An imported module counts too: ``_internal`` is never taken for a submodule.
-        while rest and (self._is_submodule(target, rest[0]) or f"{target}.{rest[0]}" in imported):
+        # A counted import's module is one too: ``_internal`` is never taken for a submodule.
+        while rest and (self._is_submodule(target, rest[0]) or f"{target}.{rest[0]}" in counted):
             target, rest = f"{target}.{rest[0]}", rest[1:]
         via = max(
             (p for p in (*counted, bound) if target == p or target.startswith(f"{p}.")), key=len
@@ -1527,24 +1526,32 @@ def _before_getattr(node: ast.expr, length: int) -> int | None:
     return found
 
 
-_CLASS_SHORTCUTS = ("Depends", "Security")
+_CLASS_SHORTCUTS = tuple(
+    f"{module}.{name}"
+    for module in ("fastapi", "fastapi.params", "fastapi.param_functions")
+    for name in ("Depends", "Security")
+)
 
 
 def _fastapi_class_shortcuts(tree: ast.Module) -> set[str]:
-    """How *tree* spells FastAPI's ``Depends`` and ``Security``: the names
-    ``from fastapi import`` binds, and ``<name>.Depends`` for each name bound
-    to the ``fastapi`` package."""
-    found: set[str] = set()
+    """How *tree* spells FastAPI's ``Depends`` and ``Security``, from the
+    package or the ``params`` and ``param_functions`` modules that define
+    them, through each name its imports bind. A re-export by another module
+    is not seen."""
+    bound: list[tuple[str, str]] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "fastapi" and not node.level:
-            found.update(a.asname or a.name for a in node.names if a.name in _CLASS_SHORTCUTS)
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            bound += [(a.asname or a.name, f"{node.module}.{a.name}") for a in node.names]
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "fastapi" or (
-                    alias.name.startswith("fastapi.") and not alias.asname
-                ):
-                    found.update(f"{alias.asname or 'fastapi'}.{s}" for s in _CLASS_SHORTCUTS)
-    return found
+                top = alias.name.partition(".")[0]
+                bound.append((alias.asname, alias.name) if alias.asname else (top, top))
+    return {
+        name + shortcut[len(target) :]
+        for name, target in bound
+        for shortcut in _CLASS_SHORTCUTS
+        if shortcut == target or shortcut.startswith(f"{target}.")
+    }
 
 
 def _is_class_shortcut(node: ast.expr | None, shortcuts: Collection[str]) -> bool:
