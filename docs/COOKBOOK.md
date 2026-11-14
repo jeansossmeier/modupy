@@ -1126,7 +1126,9 @@ target's key if the group is the only one listed for it (an empty list is
 rejected) and otherwise remove the group from that key's list; a publish to a
 target with no key raises `ConfigurationError`.
 
-A consumer restart replays the retained messages 500 at a time, each page in
+A consumer start replays the retained messages its group has not received
+yet, so under `ttl_all_groups` a restart skips the ones it already got. It
+replays them 500 at a time, each page in
 its own transaction, so a publish to that target waits for at most one page
 rather than the whole replay, and a message published meanwhile can be
 claimed before older retained ones that are still waiting for their page. If

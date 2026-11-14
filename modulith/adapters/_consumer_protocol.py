@@ -96,8 +96,11 @@ class PollingBroker(Protocol):
         targets: list[str] | tuple[str, ...] | None = None,
         exclude_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Claim due rows and stale claims, except the stale claims in ``exclude_ids``:
-        rows whose listener the caller is still running past their renew deadline.
+        """Claim due rows and stale claims, never a row in ``exclude_ids``.
+
+        Those are rows whose listener the caller is still running: past its
+        renew deadline the claim lapses, and a peer's charged reclaim may then
+        put the row back to pending. Either way it is not claimed.
         """
         ...
 
