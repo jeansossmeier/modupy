@@ -734,7 +734,7 @@ Failed dispatches stay incomplete with `attempt_count` incremented and `last_err
 
 Exposed via the CLI and as plugin-callable APIs:
 
-- `modulith outbox status` — counts of incomplete, completed, dead-lettered; with the SQL store and `auto_discover` on, also the incomplete records whose listener no module registers (`no listener`, per listener id). A process-per-module worker never delivers, charges or dead-letters those, and logs a WARNING (at most once a minute) for the ones naming a listener of a module it hosts but does not register
+- `modulith outbox status` — counts of incomplete, completed, dead-lettered; with the SQL store and `auto_discover` on, also the incomplete records whose listener no module registers as it is imported (`no listener`, per listener id; the command never runs the app's lifespan, so a listener registered there is listed too, with a note). A process-per-module worker never delivers, charges or dead-letters those, and logs a WARNING (at most once a minute) for the ones naming a listener of a module it hosts whose code is gone; a function its package still defines may be registered by another module, which then delivers it, so only `status` counts that one
 - `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it (exit code 1)
 - `modulith outbox purge --older-than=30d` — clean up completed records
 - `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them

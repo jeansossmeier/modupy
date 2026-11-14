@@ -561,7 +561,7 @@ it dead-letters. ``count_unknown_listeners(known) -> dict[str, int]``
 counts the pending records of each listener id outside ``known``
 (broker-route records aside), so ``modulith outbox status`` and a
 process-per-module worker can report records whose listener no module
-registers, which no worker delivers. ``find_incomplete`` takes optional
+registers as it is imported. ``find_incomplete`` takes optional
 keywords the same way (see there); ``modulith._claims`` describes the
 claim capabilities.
 

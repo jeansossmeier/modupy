@@ -2245,9 +2245,11 @@ def outbox_status() -> None:
     """Show outbox counts: incomplete, completed, dead-lettered.
 
     With the built-in store and auto_discover on, it also counts the
-    incomplete publications whose listener no module registers (renamed or
-    removed), per listener: a process-per-module worker never delivers,
-    charges or dead-letters them.
+    incomplete publications whose listener no module registers as it is
+    imported (renamed or removed), per listener: a process-per-module worker
+    never delivers, charges or dead-letters them. The command never runs the
+    app's lifespan, so a listener registered there is counted too, although
+    the app delivers its rows.
     """
     _bootstrap_or_exit()
     _require_outbox_store()
@@ -2263,6 +2265,12 @@ def outbox_status() -> None:
         typer.echo(f"no listener:   {sum(unknown.values())}")
         for listener_id, count in sorted(unknown.items()):
             typer.echo(f"  {listener_id}: {count}")
+        if unknown:
+            typer.echo(
+                "No module registers these listeners as it is imported. One registered "
+                "later, such as in the app's lifespan, is listed too: check that no running "
+                "process delivers a listener's rows before removing them."
+            )
 
 
 @outbox_app.command("retry")

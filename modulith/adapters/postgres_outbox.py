@@ -77,6 +77,7 @@ try:
     from sqlalchemy import event as sa_event
     from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
     from sqlalchemy.dialects.mysql import LONGBLOB as MySQLLongBlob
+    from sqlalchemy.dialects.sqlite import DATETIME as SQLiteDateTime
     from sqlalchemy.engine import Engine
     from sqlalchemy.exc import DBAPIError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -122,11 +123,35 @@ class Base(DeclarativeBase):
 # variant is inert there. The migrations mirror this exactly.
 _PAYLOAD = LargeBinary().with_variant(MySQLLongBlob(), "mysql", "mariadb")
 
+
+class _SQLiteTimestamp(SQLiteDateTime):
+    """SQLite's DATETIME, except that a stored value that does not parse (text
+    or a number another writer stored) reads back as itself, and ``_aware``
+    reads it as unset. Parsing it raised inside the fetch, failing every
+    sweep's read of the batch the row sorts into."""
+
+    def result_processor(self, dialect: Any, coltype: object) -> Any:
+        parse = super().result_processor(dialect, coltype)
+        assert parse is not None
+
+        def process(value: Any) -> Any:
+            try:
+                return parse(value)
+            except (TypeError, ValueError):
+                return value
+
+        return process
+
+
 # A bare MySQL/MariaDB DATETIME keeps whole seconds and rounds the fraction,
 # which shifts a lease or backoff stamp by up to half a second. The broker
 # tables use the same variant; migration 0009 alters outbox tables created
 # without it.
-_TIMESTAMP = DateTime(timezone=True).with_variant(MySQLDateTime(fsp=6), "mysql", "mariadb")
+_TIMESTAMP = (
+    DateTime(timezone=True)
+    .with_variant(MySQLDateTime(fsp=6), "mysql", "mariadb")
+    .with_variant(_SQLiteTimestamp(timezone=True), "sqlite")  # type: ignore[no-untyped-call]
+)
 
 
 class EventPublicationRow(Base):
@@ -376,11 +401,25 @@ async def _discard_connection(conn: Any) -> None:
         await conn.close()
 
 
-def _aware(value: datetime | None) -> datetime | None:
-    """Normalize a possibly-naive timestamp (SQLite loses tz) to UTC-aware."""
-    if value is not None and value.tzinfo is None:
+def _aware(value: Any) -> datetime | None:
+    """Normalize a possibly-naive timestamp (SQLite loses tz) to UTC-aware.
+
+    A value that is not a datetime reads as None, so the row is retried as if
+    never attempted rather than raising in every sweep that reads it: MySQL
+    hands back a zero date (stored under a relaxed ``sql_mode``) as text, and
+    ``_SQLiteTimestamp`` passes unparseable values through."""
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value
+
+
+def _stored_count(value: Any) -> int:
+    """A stored attempt count as an int; 0 when it is not one (text another
+    writer stored on SQLite), as ``_aware`` reads an unparseable timestamp.
+    The row's next failure stores a real count."""
+    return value if isinstance(value, int) else 0
 
 
 def _to_utc(value: datetime | None) -> datetime | None:
@@ -426,7 +465,7 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
         listener=_stored_text(row.listener),
         published_at=_aware(row.published_at),
         completed_at=_aware(row.completed_at),
-        attempt_count=row.attempt_count,
+        attempt_count=_stored_count(row.attempt_count),
         last_error=_stored_text(row.last_error),
         last_attempt_at=_aware(row.last_attempt_at),
         trace_context=_stored_trace_context(row.trace_context),
@@ -504,7 +543,7 @@ async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
                 completed_at=datetime.now(UTC),
                 attempt_count=row.attempt_count,
                 last_error=row.last_error,
-                last_attempt_at=row.last_attempt_at,
+                last_attempt_at=_aware(row.last_attempt_at),
                 trace_context=row.trace_context,
             )
         )
@@ -867,11 +906,16 @@ class PostgresPublicationStore:
             await s.commit()
 
     async def delete(self, publication_id: UUID) -> None:
+        """Delete the row by id in one statement, matching nothing when it is
+        gone. A peer deleting the same row at the same moment (two
+        ``claim_strategy="none"`` sweepers) made the ORM delete of a row read
+        first warn that it matched no row, which failed the completion where
+        warnings are errors."""
         async with self._open_session() as s:
-            row = await s.get(EventPublicationRow, publication_id)
-            if row is not None:
-                await s.delete(row)
-                await s.commit()
+            await s.execute(
+                delete(EventPublicationRow).where(EventPublicationRow.id == publication_id)
+            )
+            await s.commit()
 
     # ----- Duck-typed maintenance extensions used by the outbox plugin -----
 
@@ -1153,7 +1197,7 @@ class PostgresPublicationStore:
         """The failure record of a delivery whose claim lapsed, as
         ``fail_claim`` would have written it, dead-lettering at the same
         threshold."""
-        attempts = attempt_count + 1
+        attempts = _stored_count(attempt_count) + 1
         return {
             "attempt_count": attempts,
             "last_error": _INTERRUPTED_DELIVERY,

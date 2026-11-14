@@ -78,9 +78,11 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import importlib.util
 import inspect
 import logging
 import math
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -1309,13 +1311,45 @@ async def _sweep(older_than: timedelta) -> bool:
     return more
 
 
+_MISSING = object()
+
+
+def _names_existing_code(listener_id: str) -> bool:
+    """Whether a function's listener id (``module.qualname``) names code that
+    exists: an attribute path from a module this process imported, or a
+    submodule on disk it never imported. Imports nothing and runs no
+    attribute hooks; the id comes from a stored row."""
+    parts = listener_id.split(".")
+    imported = [i for i in range(1, len(parts)) if ".".join(parts[:i]) in sys.modules]
+    if not imported:
+        return False
+    found: Any = sys.modules[".".join(parts[: imported[-1]])]
+    for i in range(imported[-1], len(parts)):
+        found = inspect.getattr_static(found, parts[i], _MISSING)
+        if found is _MISSING:
+            parent = sys.modules.get(".".join(parts[:i]))
+            try:
+                return hasattr(parent, "__path__") and (
+                    importlib.util.find_spec(".".join(parts[: i + 1])) is not None
+                )
+            except (ImportError, ValueError):
+                return False
+    return True
+
+
 async def _warn_unknown_listeners() -> None:
     """In a process-per-module worker, log at most once per interval the
     pending rows that name a listener of a module it hosts but does not
-    register: one renamed or removed, or one only newer code has during a
-    rolling deploy. Its sweep asks only for its own listeners' rows, so
-    without this nothing delivers, charges or reports them. A worker imports
-    only its own modules, so a sibling's listeners are not judged here;
+    register and whose code it no longer has: one renamed or removed, or one
+    only newer code has during a rolling deploy. Its sweep asks only for its
+    own listeners' rows, so without this nothing delivers, charges or reports
+    them.
+
+    A listener belongs to the module whose import registered it, which for a
+    function can be another module that imported it, and a worker imports
+    only its own modules. So a function of its package that still exists is
+    not judged here, nor are a sibling's listeners; an instance listener's id
+    names its registering package, so those of a hosted package are.
     ``modulith outbox status`` counts every listener no module registers."""
     from .. import runtime as _rt
 
@@ -1342,13 +1376,18 @@ async def _warn_unknown_listeners() -> None:
             exc_info=True,
         )
         return
-    unknown = {lid: n for lid, n in counts.items() if lid.startswith(prefixes)}
+    unknown = {
+        lid: n
+        for lid, n in counts.items()
+        if lid.startswith(prefixes) and (":" in lid or not _names_existing_code(lid))
+    }
     if unknown:
         logger.warning(
             "outbox: %d pending publication(s) name a listener of %s that this worker "
-            "does not register, so no worker delivers or charges them: %s. Rows of a "
-            "renamed or removed listener stay until removed by hand; during a rolling "
-            "deploy a worker running newer code may still deliver them",
+            "does not register and whose code is gone, so no worker delivers or charges "
+            "them: %s. Rows of a renamed or removed listener stay until removed by hand; "
+            "first check that no process delivers them, such as a worker running newer "
+            "code during a rolling deploy",
             sum(unknown.values()),
             ", ".join(hosted),
             ", ".join(f"{lid} ({n})" for lid, n in sorted(unknown.items())),
@@ -2004,6 +2043,8 @@ async def unknown_listeners() -> dict[str, int] | None:
     (bootstrapped with ``auto_discover`` on and hosting no module, as the CLI
     is) and the store has ``count_unknown_listeners``; otherwise None.
     Incomplete publications include them; dead-lettered rows are left out.
+    A listener registered after import, such as in the app's lifespan, which
+    the CLI never runs, counts here too, although the app delivers its rows.
     """
     from .. import runtime as _rt
 

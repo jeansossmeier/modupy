@@ -338,6 +338,52 @@ async def test_broker_consumer_health_reports_unexpected_task_exit() -> None:
     await consumer.stop()
 
 
+class _UnprintableError(Exception):
+    """An exception whose ``__str__`` raises, as a third-party one that skips
+    ``super().__init__`` and formats a missing attribute does."""
+
+    def __str__(self) -> str:
+        return str(self.message)  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_broker_consumer_health_reports_a_startup_failure_whose_text_cannot_be_produced() -> (
+    None
+):
+    """Formatting the health detail raised instead, replacing the broker's
+    error and leaving the health at "starting"."""
+
+    class FailingGroupBroker(FakeConsumerBroker):
+        async def ensure_group(self, target: str, group: str | None = None) -> None:
+            raise _UnprintableError(7)
+
+    consumer = _make_consumer(FailingGroupBroker(), InMemoryEventBus(), targets=["t"])
+
+    with pytest.raises(_UnprintableError):
+        await consumer.start()
+
+    assert consumer.health() == ConsumerHealth(
+        ready=False, status="failed", detail="_UnprintableError(7)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_broker_consumer_health_reports_a_task_exit_whose_text_cannot_be_produced() -> None:
+    """Formatting the health detail raised inside the task's done callback,
+    so the health stayed "ready" after the poll loop died."""
+    consumer = _make_consumer(FakeConsumerBroker(), InMemoryEventBus(), targets=["t"])
+
+    async def crash() -> None:
+        raise _UnprintableError(7)
+
+    consumer._run = crash  # type: ignore[method-assign]
+    await consumer.start()
+    await _until(lambda: consumer.health().status == "failed")
+
+    assert consumer.health().detail == "_UnprintableError(7)"
+    await consumer.stop()
+
+
 @pytest.mark.asyncio
 async def test_broker_consumer_completion_failures_recover_independently() -> None:
     class CompletionFlakyBroker(FakeConsumerBroker):
@@ -2335,6 +2381,29 @@ async def test_stop_removes_the_identity_on_every_target_even_when_one_fails() -
     await consumer.stop()
 
     assert broker.removed == [("b", "orders:1", "modulith-orders")]
+
+
+async def test_a_removal_failure_whose_text_cannot_be_produced_is_still_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Logging formatted the error lazily, so the warning line was dropped."""
+
+    class UnprintableRemovalBroker(FakeConsumerBroker):
+        async def remove_consumer(
+            self, target: str, *, consumer: str, group: str | None = None
+        ) -> bool:
+            raise _UnprintableError(7)
+
+    consumer = _make_consumer(UnprintableRemovalBroker(), InMemoryEventBus(), targets=["t"])
+    await consumer.start()
+
+    with caplog.at_level(logging.WARNING, logger="modulith.consumer"):
+        await consumer.stop()
+
+    assert [r.getMessage() for r in caplog.records if "could not remove" in r.msg] == [
+        "could not remove consumer 'orders:1' from group 'modulith-orders' on t: "
+        "_UnprintableError(7)"
+    ]
 
 
 async def test_stop_gives_up_on_a_hung_removal_within_its_shutdown_budget(

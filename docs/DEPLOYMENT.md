@@ -339,13 +339,22 @@ is left to the next sweep. Run it again once the holder has finished or the
 sweep has taken the row.
 
 `status` also prints `no listener:` with the SQL store and `auto_discover` on:
-pending rows whose listener no module registers, per listener id. A
+pending rows whose listener no module registers as it is imported, per listener
+id. The command imports every module but never runs the app's lifespan, so a
+listener registered there, or anywhere else after import, is listed too
+although the app delivers its rows; the command then prints a note saying so. A
 process-per-module worker's sweep asks only for its own listeners' rows, so a
 listener renamed or removed leaves its rows undelivered, uncharged and never
 dead-lettered. Each worker also logs a WARNING, at most once a minute, naming
-such rows for a listener of a module it hosts. During a rolling deploy a worker
-still on the old code reports a new listener's rows this way until the new
-worker delivers them; rows of a listener that is gone stay until removed by hand.
+such rows for a listener of a module it hosts whose code is gone: no such
+function in a module the worker imported, and no such module file. A listener
+belongs to the module whose import registered it, which can be another module
+that imported the function, and a worker imports only its own modules, so it
+leaves a function its package still defines to `status`. During a rolling
+deploy a worker still on the old code reports a new listener's rows this way
+until the new worker delivers them. Rows of a listener that is gone stay until
+removed by hand: before removing a listener's rows, check that no running
+process delivers them, since nothing dead-letters them for you.
 
 `failing` lists undelivered rows that have failed at least once and are not yet
 dead-lettered. Its next-retry time is the last attempt plus the retry backoff
