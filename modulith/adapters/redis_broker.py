@@ -823,61 +823,59 @@ class RedisStreamsBroker:
         ``stream``, oldest first; return how many moved and whether some were
         left for want of room.
 
-        Each re-add trims ``stream`` to ``max_stream_len``, oldest first, so it
-        stops before a trim could reach an entry some consumer group has not yet
-        read and acknowledged. With no group every entry counts as unread, since
-        a group created later starts from the beginning of the stream. Each batch
-        runs as one script, so the room it measures still holds when it re-adds,
-        and a dead letter is deleted only after its re-add succeeded.
+        A trim removes the oldest entries first, so it reaches an entry some
+        consumer group has not yet read and acknowledged only after every entry
+        older than it: the group's backlog is that entry and every later one. A
+        run re-adds only while the largest group's backlog, its re-adds
+        included, stays at most half of ``max_stream_len``, so its own re-adds
+        never trim that backlog and the other half stays free for the events
+        published after it. With no group every entry counts, since a group
+        created later starts from the beginning of the stream. Each batch runs
+        as one script, so the room it measures still holds when it re-adds, and
+        a dead letter is deleted only after its re-add succeeded.
         """
         newest = await self._client.xrevrange(dead_stream, count=1)
         if not newest:
             return 0, False
         start, moved = "-", 0
         while True:
-            # shortcut: the script reads up to `need` live entries to count them, about a
-            # batch plus a radix node; a stream far above a just-lowered max_stream_len makes
-            # that large. Cap the count (refusing more) if that case shows up.
+            # shortcut: the script copies up to max_stream_len // 2 backlog entries to count
+            # them, which blocks Redis for long on a large cap; bound it if that shows up.
             count, stopped, last = await self._client.eval(
                 """
                 local entries = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[2], 'COUNT', 100)
-                local maxlen = tonumber(ARGV[3])
-                local length = redis.call('XLEN', KEYS[2])
-                -- How many of the oldest entries the re-adds would trim.
-                local need = length + #entries - maxlen
-                local room = #entries
-                if need > 0 then
-                  local safe = 0
-                  local groups = redis.pcall('XINFO', 'GROUPS', KEYS[2])
-                  if not groups.err and #groups > 0 then
-                    safe = need
-                    for _, reply in ipairs(groups) do
-                      local group = {}
-                      for i = 1, #reply, 2 do group[reply[i]] = reply[i + 1] end
-                      local read = redis.call('XRANGE', KEYS[2], '-', group['last-delivered-id'],
-                                              'COUNT', need)
-                      safe = math.min(safe, #read)
-                      local pending = redis.call('XPENDING', KEYS[2], group['name'])[2]
-                      if pending then
-                        local acked = redis.call('XRANGE', KEYS[2], '-', '(' .. pending,
-                                                 'COUNT', need)
-                        safe = math.min(safe, #acked)
-                      end
-                    end
-                  end
-                  room = #entries - need + safe
+                local limit = tonumber(ARGV[4])
+                -- The entries from id on, counted up to the limit only.
+                local function from(id)
+                  return #redis.call('XRANGE', KEYS[2], id, '+', 'COUNT', limit)
                 end
+                -- A backlog starts at the oldest unread or pending entry, whichever comes
+                -- first: the larger of the two counts.
+                local backlog = 0
+                local groups = redis.pcall('XINFO', 'GROUPS', KEYS[2])
+                if groups.err or #groups == 0 then
+                  backlog = from('-')
+                else
+                  for _, reply in ipairs(groups) do
+                    local group = {}
+                    for i = 1, #reply, 2 do group[reply[i]] = reply[i + 1] end
+                    backlog = math.max(backlog, from('(' .. group['last-delivered-id']))
+                    local pending = redis.call('XPENDING', KEYS[2], group['name'])[2]
+                    if pending then backlog = math.max(backlog, from(pending)) end
+                  end
+                end
+                local room = limit - backlog
                 local dead_only = {}
-                for i = 5, #ARGV do dead_only[ARGV[i]] = true end
+                for i = 6, #ARGV do dead_only[ARGV[i]] = true end
                 local moved = 0
                 for _, entry in ipairs(entries) do
                   local fields, prefix = entry[2], nil
                   for i = 1, #fields, 2 do
                     if fields[i] == 'h:source_prefix' then prefix = fields[i + 1] end
                   end
-                  if prefix == nil or prefix == ARGV[4] then
+                  if prefix == nil or prefix == ARGV[5] then
                     if moved >= room then return {moved, 1, ''} end
-                    local command = {KEYS[2], 'MAXLEN', '~', maxlen, '*'}
+                    local command = {KEYS[2], 'MAXLEN', '~', ARGV[3], '*'}
                     for i = 1, #fields, 2 do
                       if not dead_only[fields[i]] then
                         table.insert(command, fields[i])
@@ -897,6 +895,7 @@ class RedisStreamsBroker:
                 start,
                 newest[0][0],
                 self._max_stream_len,
+                self._max_stream_len // 2,
                 self._stream_prefix,
                 *_DEAD_ONLY_FIELDS,
             )
@@ -914,10 +913,12 @@ class RedisStreamsBroker:
         most one consumer group. Targets with several groups are left
         untouched; once every other target has been resubmitted, a
         ``DeadLetterRetryRefused`` names them and their groups. Entries are
-        re-added oldest first, and only while the stream has room for them under
-        ``max_stream_len`` without trimming an entry its group has not read and
-        acknowledged; the same error names a target whose entries it left for
-        want of room. The re-added
+        re-added oldest first, and only while the entries the stream's group
+        has not read and acknowledged, re-adds included, stay at most half of
+        ``max_stream_len`` (see ``_resubmit``); the same error names a target
+        whose entries it left for want of room. Events published after the run
+        trim re-added entries the group has not read yet once they fill the
+        other half, as for any backlog. The re-added
         entry gets a new id, so a later dead-lettering of it is not suppressed
         by the dedup key of the first one.
         """
@@ -944,10 +945,11 @@ class RedisStreamsBroker:
                 )
             if partial:
                 message += (
-                    f" Stopped early for want of room: {'; '.join(partial)}. Each re-add trims "
-                    f"the stream to max_stream_len={self._max_stream_len}, oldest first, so a "
-                    "run stops before that would drop an entry a consumer group has not read "
-                    "and acknowledged yet; run it again once the consumers have caught up."
+                    f" Stopped early for want of room: {'; '.join(partial)}. A run re-adds only "
+                    "while the entries the consumer group has not read and acknowledged stay at "
+                    f"most {self._max_stream_len // 2}, half of max_stream_len="
+                    f"{self._max_stream_len}, so new events fill the other half before a trim "
+                    "reaches them; run it again once the consumers have caught up."
                 )
             raise DeadLetterRetryRefused(message)
         return resubmitted

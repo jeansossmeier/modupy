@@ -1786,15 +1786,18 @@ a target is resubmitted only when its stream has **one** consumer group. For a
 target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
 Each re-add trims the stream to `MODULITH_STREAM_MAXLEN` entries, oldest first,
-so a run re-adds entries, oldest first, only while the stream has room for them
-without trimming an entry its group has not yet read and acknowledged. Entries
-a stopped worker has not read, a pending entry, and the run's own re-adds all
-take up that room; on a stream with no group every entry counts as unread. When
-the room runs out, the rest stay in the dead stream, and the command names the
-target in the same error and exits 1. Run it again once the consumers have
-caught up. Events published after the run still trim the oldest entries once
-the stream is full, re-added ones included, as for any backlog (see the Redis
-durability caveat above), so run it while the consumers are running.
+so a run re-adds entries, oldest first, only while the group's backlog stays at
+most half of that cap: the oldest entry the group has not yet read and
+acknowledged, and every entry after it. Entries a stopped worker has not read, a
+pending entry, and the run's own re-adds all count; on a stream with no group
+every entry counts. When the backlog reaches half the cap, the rest stay in the
+dead stream, and the command names the target in the same error and exits 1.
+Run it again once the consumers have caught up. The other half is left for the
+events published after the run: once they fill it, they trim the oldest
+entries, unread re-adds included, as for any backlog (see the Redis durability
+caveat above). So run it while the consumers are running, and with the workers'
+`MODULITH_STREAM_MAXLEN`: a larger value here lets the run leave more than half
+of the workers' cap unread.
 
 **Consuming (every broker):**
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again

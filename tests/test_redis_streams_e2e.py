@@ -900,13 +900,14 @@ async def test_retry_resubmits_resolvable_targets_before_refusing_the_ambiguous_
     assert "1 dead-lettered message(s) were resubmitted" in str(refused.value)
 
 
-async def test_retry_re_adds_at_most_max_stream_len_and_leaves_the_rest_dead(
+async def test_retry_re_adds_at_most_half_max_stream_len_and_leaves_the_rest_dead(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
     """The dead stream's cap defaults to ten times the stream's, and each
     re-add trims the stream with ``MAXLEN ~ max_stream_len``. Re-adding more
     entries than that trimmed the first ones out again, gone from both streams
-    while the count claimed them resubmitted."""
+    while the count claimed them resubmitted. The run stops at half, so the
+    events published after it have the other half."""
     broker = _broker(redis_url, redis_key_prefix, max_stream_len=100)
     values = [str(value).encode() for value in range(350)]
     try:
@@ -930,9 +931,9 @@ async def test_retry_re_adds_at_most_max_stream_len_and_leaves_the_rest_dead(
         ]
     finally:
         await broker.close()
-    assert live == values[:100]
-    assert dead == values[100:]
-    assert "100 dead-lettered message(s) were resubmitted" in str(refused.value)
+    assert live == values[:50]
+    assert dead == values[50:]
+    assert "50 dead-lettered message(s) were resubmitted" in str(refused.value)
     assert _TARGET in str(refused.value)
 
 
@@ -990,17 +991,55 @@ async def test_retry_never_trims_entries_the_group_has_not_read(
     assert "run it again once the consumers have caught up" in refused
 
 
-async def test_retry_fills_only_the_room_the_read_and_acknowledged_entries_leave(
+async def test_retry_fills_half_the_stream_with_the_unread_entries_and_its_re_adds(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
+    """40 unread entries of a stream capped at 100: the run re-adds 10."""
     live, dead, refused = await _retry_beside_a_backlog(
         redis_url, redis_client, redis_key_prefix, read=60, acked=range(60)
     )
 
     assert set(_LIVE[60:]) <= set(live)
-    assert [value for value in live if value.startswith(b"dead-")] == _DEAD[:60]
-    assert dead == _DEAD[60:]
-    assert "60 dead-lettered message(s) were resubmitted" in refused
+    assert [value for value in live if value.startswith(b"dead-")] == _DEAD[:10]
+    assert dead == _DEAD[10:]
+    assert "10 dead-lettered message(s) were resubmitted" in refused
+
+
+async def test_retry_leaves_half_the_stream_for_the_events_published_after_it(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Workers stopped for a deploy: 50 events wait unread in a stream capped at
+    200 while the web tier keeps publishing. A run that filled the stream up to
+    the cap left nothing else for those publishes to trim, so the next 100
+    trimmed the 50 events and 50 re-added dead letters, and logged nothing."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=200)
+    stream, dlq = _stream(redis_key_prefix), _dlq(redis_key_prefix)
+    unread = [f"live-{value}".encode() for value in range(50)]
+    dead_letters = [f"dead-{value}".encode() for value in range(150)]
+    later = [f"new-{value}".encode() for value in range(100)]
+    try:
+        await broker.ensure_group(_TARGET, "modulith-mod")
+        for value in unread:
+            await broker.publish(_TARGET, value, {"event_type": _TARGET})
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for value in dead_letters:
+                pipe.xadd(dlq, {b"data": value, b"h:event_type": _TARGET.encode()})
+            await pipe.execute()
+
+        with pytest.raises(DeadLetterRetryRefused) as refused:
+            await broker.retry_dead_letters()
+        for value in later:
+            await broker.publish(_TARGET, value, {"event_type": _TARGET})
+
+        live = [fields[b"data"] for _id, fields in await redis_client.xrange(stream)]
+        dead = [fields[b"data"] for _id, fields in await redis_client.xrange(dlq)]
+    finally:
+        await broker.close()
+    re_added = [value for value in live if value.startswith(b"dead-")]
+    assert live == unread + re_added + later
+    assert re_added + dead == dead_letters
+    assert "50 dead-lettered message(s) were resubmitted" in str(refused.value)
+    assert "run it again once the consumers have caught up" in str(refused.value)
 
 
 async def test_retry_never_trims_an_entry_still_pending_behind_acknowledged_ones(
