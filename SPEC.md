@@ -230,7 +230,10 @@ trusted process boundary (a shared outbox table, a broker): the default
 `allowed_event_types` allowlist (classes or fully-qualified names) and
 rejects any other `event_type` with `ValueError` before resolving the
 class. The cross-process worker applies this automatically, allowlisting
-exactly the event types its listeners consume.
+exactly the event types its listeners consume. An `event_type` that resolves
+to anything but a class (a function such as `os.system`) raises `TypeError`
+before it is called; without the allowlist, any importable class is still
+instantiated with the payload's keys.
 
 Fields decode by their annotations:
 
@@ -256,10 +259,28 @@ Fields decode by their annotations:
   failure surfaces at publish time rather than in the consuming process. An
   `InitVar` with a default is accepted and takes that default on decode. This
   applies to nested dataclasses too.
+- An abstract collection decodes as a concrete one, each element coerced by
+  its own annotation: `Sequence` and `MutableSequence` as `list`, `Set`
+  (`AbstractSet`) as `frozenset`, `MutableSet` as `set`, and `Mapping` and
+  `MutableMapping` as `dict`. A container that would not compare equal to what
+  its field decodes as, such as a `tuple` in a `Sequence` or `list` field or a
+  `list` in a `tuple` field, makes `serialize` raise `TypeError`.
+- Under `Any`, `object` or an unparameterized container (`list`, `dict`,
+  `tuple`, `set`), decode has no type to coerce by, so such a position takes
+  only JSON values: `None`, `bool`, `int`, `float`, `str`, and lists and
+  `str`-keyed dicts of them (an unparameterized `set` also takes flat tuples).
+  Anything else, such as a `datetime` in a `dict[str, Any]`, makes `serialize`
+  raise `TypeError`.
+- A `TypedDict` field decodes its values by the `TypedDict`'s annotations.
 - Two field shapes carry a type tag,
   `{"__modulith_union_type__": "<module>.<qualname>", "value": ...}`: a
-  multi-member union, and a nested dataclass holding an instance of a subclass
-  of its declared class. A value of exactly the declared class stays untagged.
+  multi-member union, and a field declared as a class holding a dataclass
+  instance of a subclass of it. A value of exactly the declared class stays
+  untagged. Under a declared class that is not itself a dataclass (an ABC, a
+  plain base class), the tag is the only way to rebuild the value: decoding
+  raises `ValueError` when it names no imported dataclass subclass, and
+  serializing a dataclass that does not inherit from such a class (a
+  `Protocol` it satisfies, a `str` field) raises `TypeError`.
 - A subclass tag is matched only against subclasses of the declared class
   already imported in the consuming process, never imported by name. A tag
   that matches no imported subclass decodes as the declared class when its
@@ -276,6 +297,27 @@ Fields decode by their annotations:
   with no dataclass member, or more than one, it raises `ValueError`. A tagged
   value in a union never reaches the listener as the raw tagged dict: its
   reconstruction errors propagate.
+- An `Optional[X]` field decodes exactly like an `X` field: a value that does
+  not decode, such as an Enum value or a nested field the consumer's version
+  of the class does not know, raises instead of reaching the listener in its
+  JSON form. An untagged value in a multi-member union (a row stored before
+  union tags) decodes as the first member whose type its decoded value has
+  (else the first member that decodes it), and raises when none does.
+- A `date` field holding a `datetime` (a `datetime` is a `date`) decodes as
+  that `datetime`. An Enum member whose value JSON lacks (a tuple, a
+  `Decimal`) is stored in that value's JSON form and decodes back to the
+  member.
+- An event that is not a dataclass is stored as its instance attributes and
+  rebuilt as `cls(**attributes)`, so `serialize` raises `TypeError` when its
+  constructor would not accept them by name: an attribute `__init__` does not
+  take, or a required parameter it does not store.
+- Decode never alters a value its annotation does not describe: an `int`
+  field holding `1.5` decodes as `1.5`, a `str` in an `int` position stays a
+  `str` (only dict keys, which JSON writes as strings, are parsed back to
+  `int`, `float` or `bool`), and a fixed-length tuple keeps items past its
+  declared length, which take only JSON values like `Any`. In a union of
+  members of one class, such as `list[int] | list[str]`, the tag names the
+  first member whose items the value matches.
 
 **`Broker`** — external message broker (producer side):
 ```
