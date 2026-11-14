@@ -17,7 +17,7 @@ import json
 import warnings
 from collections.abc import MutableMapping
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 import pytest
@@ -596,6 +596,34 @@ def test_proxy_leaves_an_external_redirect_alone(proxy_app) -> None:
 
     assert resp.status_code == 302
     assert resp.headers["location"] == "https://auth.example.com/login"
+
+
+@pytest.mark.parametrize("path", ["//evil.example/phish", "/\\evil.example/phish"])
+def test_proxy_keeps_a_relativized_redirect_on_the_clients_own_host(path: str) -> None:
+    """Stripping the worker's authority off ``http://127.0.0.1:9001//evil.example``
+    used to leave ``//evil.example``, a scheme-relative URL a browser follows to
+    evil.example; browsers read ``/\\`` the same way. Served directly, such a
+    redirect stays on the application's own host."""
+
+    def worker(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            307,
+            headers={"location": f"http://orders-worker{path}"},
+            stream=httpx.ByteStream(b""),
+        )
+
+    app = create_proxy_app(
+        [RoutingRule("/orders", "http://orders-worker")],
+        client=httpx.AsyncClient(transport=httpx.MockTransport(worker)),
+    )
+    with TestClient(app) as client:
+        resp = client.get("/orders/back", follow_redirects=False)
+
+    location = resp.headers["location"]
+    as_a_browser_reads_it = location.replace("\\", "/")
+    followed = urljoin("http://shop.example/orders/back", as_a_browser_reads_it)
+    assert urlsplit(followed).netloc == "shop.example"
+    assert location == "/." + path
 
 
 class _FailingClient:

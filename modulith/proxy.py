@@ -950,14 +950,25 @@ def _relativize_location(headers: list[tuple[str, str]], backend_url: str) -> li
     scheme+authority yields a relative Location the client resolves against
     the authority it actually asked for. A redirect to anywhere else (an
     external site) is left alone.
+
+    A path a browser would read as scheme-relative (``//host/...``, or
+    ``/\\host/...`` since browsers treat ``\\`` as ``/``) gets a ``/.`` prefix,
+    which resolves to that same path on the client's authority, as it would
+    served directly, instead of to ``host``.
     """
     prefix = backend_url.rstrip("/")
     return [
-        (name, value[len(prefix) :] or "/")
+        (name, _same_authority_path(value[len(prefix) :]))
         if name.lower() == "location" and (value == prefix or value.startswith(prefix + "/"))
         else (name, value)
         for name, value in headers
     ]
+
+
+def _same_authority_path(path: str) -> str:
+    if path[1:2] in ("/", "\\"):
+        return "/." + path
+    return path or "/"
 
 
 def _body_too_large(request: Request, limit: int | None) -> JSONResponse | None:
