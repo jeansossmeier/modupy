@@ -452,6 +452,22 @@ def test_a_full_prune_batch_fits_sqlite_s_old_999_variable_limit(
         store.close()
 
 
+@pytest.mark.parametrize("payload", ["text", 5])
+def test_publish_refuses_a_payload_that_is_not_bytes_like(tmp_path: Path, payload: object) -> None:
+    store = _bounded_store(tmp_path / "typed.db", 4 * 1024 * 1024)
+    try:
+        store.subscribe(["events.Created"], "orders")
+        with pytest.raises(TypeError, match="bytes"):
+            store.publish("events.Created", cast(bytes, payload), None, None)
+        store.publish("events.Created", cast(bytes, bytearray(b"ba")), None, None)
+        store.publish("events.Created", cast(bytes, memoryview(b"mv")), None, None)
+
+        rows = store.claim("orders", 10, "c", 30.0)
+        assert [row["payload"] for row in rows] == [b"ba", b"mv"]
+    finally:
+        store.close()
+
+
 _FULL_DISK = "BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
 
 

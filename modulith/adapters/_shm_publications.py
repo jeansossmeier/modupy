@@ -112,6 +112,9 @@ def publish(
     A due prune commits in its own transaction first, so the pages it frees stay
     freed when the publish itself is then refused for lack of room.
     """
+    # SQLite would store a str as TEXT, which every claim of its batch then fails on.
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise TypeError(f"SHM payload must be bytes, got {type(payload).__name__}")
     _ensure_payload_size(payload, max_payload_bytes)
     try:
         if prune_due:
