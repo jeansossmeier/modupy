@@ -129,7 +129,9 @@ def modulith_app() -> Iterator[ModulithTestApp]:
     plugin, and yields a handle exposing what was published and dispatched.
     On teardown the runtime is reset again and every module of the
     application package first imported during the test is dropped from
-    ``sys.modules`` so import-time state can't leak into the next test. The
+    ``sys.modules``, and from its parent package's attributes, which ``from
+    pkg import mod`` reads first, so import-time state can't leak into the
+    next test. The
     package is the one the test configured or bootstrapped (``configure(package=...)``
     or the resolved ``Configuration.package``). For a test that did neither,
     it is the package bootstrap would resolve from ``[tool.modulith] package``,
@@ -163,7 +165,11 @@ def modulith_app() -> Iterator[ModulithTestApp]:
         if package:
             for name in set(sys.modules) - snapshot:
                 if name == package or name.startswith(package + "."):
-                    del sys.modules[name]
+                    module = sys.modules.pop(name)
+                    parent_name, _, attr = name.rpartition(".")
+                    parent = sys.modules.get(parent_name)
+                    if parent is not None and vars(parent).get(attr) is module:
+                        delattr(parent, attr)
 
 
 # ---------------------------------------------------------------------------

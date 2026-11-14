@@ -147,6 +147,45 @@ def test_modulith_app_purges_the_project_package_when_the_test_never_bootstrappe
     result.assert_outcomes(passed=2)
 
 
+_STALE_ATTRIBUTE_TESTS = """
+import sys
+
+import staleapp  # imported at collection time, so in every test's snapshot
+
+from modulith.decorators import configure
+
+
+def test_first_imports_and_changes_an_app_module(modulith_app):
+    configure(package="staleapp", auto_discover=False)
+    from staleapp import orders
+
+    orders.HANDLED.append("first")
+
+
+def test_second_imports_a_fresh_copy(modulith_app):
+    configure(package="staleapp", auto_discover=False)
+    from staleapp import orders
+
+    assert orders.HANDLED == []
+    assert sys.modules["staleapp.orders"] is orders
+"""
+
+
+def test_modulith_app_purges_app_modules_from_their_parent_package(pytester) -> None:
+    """``from pkg import mod`` reads the attribute the first import set on the
+    retained parent package before it looks at ``sys.modules``. Left in place, a
+    later test gets the earlier test's module and its state, while bootstrap
+    imports a second copy that the listeners write to."""
+    pytester.mkpydir("staleapp")
+    pytester.mkpydir("staleapp/orders")
+    pytester.makepyfile(**{"staleapp/orders/__init__": "HANDLED: list[str] = []\n"})
+    pytester.makepyfile(test_stale=_STALE_ATTRIBUTE_TESTS)
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(passed=2)
+
+
 # ---------------------------------------------------------------------------
 # scenario — fluent event-flow assertions
 # ---------------------------------------------------------------------------
