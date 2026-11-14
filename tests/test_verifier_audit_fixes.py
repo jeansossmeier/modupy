@@ -656,6 +656,44 @@ def test_annotation_through_a_module_alias_is_a_type_import(make_fake_app) -> No
     assert found == [("use-contracts", "5"), ("use-contracts", "7")]
 
 
+def test_string_annotation_through_a_module_is_a_type_import(make_fake_app) -> None:
+    """A quoted annotation is the same type import as the unquoted one, but
+    only the unquoted form was read. ``Literal`` values and ``Annotated``
+    metadata are not types."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from typing import Annotated, Literal
+        from fakeapp.inventory import models
+
+        def one(item: "models.Item") -> None: ...
+
+        def two() -> "list[models.Stock]": ...
+
+        note: "models._Hidden"
+
+        def three(kind: Literal["models.Kind"], meta: Annotated[int, "models.Meta"]) -> None: ...
+        """,
+    )
+
+    assert found == [("no-internal-imports", "9"), ("use-contracts", "5"), ("use-contracts", "7")]
+
+
+def test_string_annotation_is_not_a_cycle(make_fake_app) -> None:
+    make_fake_app(
+        {
+            "orders": "from fakeapp import inventory\n\ndef f(x: 'inventory.Stock') -> None: ...\n",
+            "inventory": "class Stock: ...\n",
+        }
+    )
+    records = verifier._collect_imports(_module("orders"))
+
+    assert [(r.target_module, r.imported_names, r.type_only) for r in records] == [
+        ("fakeapp.inventory", [], False),
+        ("fakeapp.inventory", ["Stock"], True),
+    ]
+
+
 def test_annotated_metadata_is_a_runtime_use(make_fake_app) -> None:
     """``Annotated[T, Depends(T)]`` calls ``Depends(T)``: ``T`` is a runtime
     value there, as in ``svc = Depends(T)``. Only a name that appears solely as

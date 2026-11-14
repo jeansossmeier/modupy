@@ -491,7 +491,9 @@ class _ImportCollector(ast.NodeVisitor):
     repeats: a public lowercase name of a module the file already imports adds
     no record. Names are resolved by scope, as Python does: a parameter, a
     loop or comprehension variable, an assignment or an ``as`` target that
-    reuses an imported module's name is not the module (see ``_Scope``).
+    reuses an imported module's name is not the module (see ``_Scope``). A
+    quoted annotation (``item: "models.Item"``) is read like the unquoted
+    one, as type-only code.
     """
 
     def __init__(
@@ -629,17 +631,41 @@ class _ImportCollector(ast.NodeVisitor):
         args = node.args
         params = [*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg]
         outside: list[ast.expr | None] = [*args.defaults, *args.kw_defaults]
-        outside += [param.annotation for param in params if param is not None]
+        annotations = [param.annotation for param in params if param is not None]
         if not isinstance(node, ast.Lambda):
             self._scope.others.add(node.name)
-            outside += [*node.decorator_list, node.returns, *getattr(node, "type_params", ())]
+            outside += [*node.decorator_list, *getattr(node, "type_params", ())]
+            annotations.append(node.returns)
         for expr in outside:
             if expr is not None:
                 self.visit(expr)
+        for annotation in annotations:
+            self._visit_annotation(annotation)
         scope = _Scope(self._scope, others={param.arg for param in params if param is not None})
         self._visit_in_scope(node.body if isinstance(node.body, list) else [node.body], scope)
 
     visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _visit_function
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._visit_annotation(node.annotation)
+        self.visit(node.target)
+        if node.value is not None:
+            self.visit(node.value)
+
+    def _visit_annotation(self, annotation: ast.expr | None) -> None:
+        """Visit *annotation*, and each forward reference in it as type-only code."""
+        if annotation is None:
+            return
+        self.visit(annotation)
+        self._type_only_depth += 1
+        for text, line in _forward_references(annotation):
+            try:
+                tree = ast.parse(text, mode="eval")
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                continue  # not a type expression; a type checker rejects it too
+            ast.increment_lineno(tree, line - 1)
+            self._visit_annotation(tree.body)
+        self._type_only_depth -= 1
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self._scope.others.add(node.name)
@@ -1345,6 +1371,24 @@ def _chain_parts(node: ast.expr) -> list[str] | None:
         prefix = _chain_parts(node.args[0])
         return [*prefix, name.value] if prefix is not None else None
     return _dotted_ast_name(node)
+
+
+def _forward_references(annotation: ast.expr) -> list[tuple[str, int]]:
+    """``(text, line)`` of each string literal in *annotation* a type checker
+    reads as a type: not the values of ``Literal[...]`` nor the metadata of
+    ``Annotated[...]``."""
+    if isinstance(annotation, ast.Constant):
+        value = annotation.value
+        return [(value, annotation.lineno)] if isinstance(value, str) else []
+    children: list[ast.expr] = [
+        c for c in ast.iter_child_nodes(annotation) if isinstance(c, ast.expr)
+    ]
+    if isinstance(annotation, ast.Subscript):
+        name = (_dotted_ast_name(annotation.value) or [""])[-1]
+        items = annotation.slice
+        arguments = items.elts if isinstance(items, ast.Tuple) else [items]
+        children = [] if name == "Literal" else arguments[:1] if name == "Annotated" else arguments
+    return [text for child in children for text in _forward_references(child)]
 
 
 def _literal_strings(node: ast.expr | None) -> list[str]:
