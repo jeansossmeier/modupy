@@ -58,7 +58,13 @@ except ImportError:
     sys.exit(1)
 
 from .builtin import outbox, verifier
-from .config import ConfigurationError, _find_pyproject, _redact_urls, load_configuration
+from .config import (
+    ConfigurationError,
+    _find_pyproject,
+    _read_pyproject_bytes,
+    _redact_urls,
+    load_configuration,
+)
 from .discovery import _detect_from_pyproject_name
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
@@ -1703,8 +1709,7 @@ def _project_version() -> str | None:
     if pyproject is None:
         return None
     try:
-        with pyproject.open("rb") as f:
-            data = tomllib.load(f)
+        data = tomllib.loads(_read_pyproject_bytes(pyproject).decode())
     except (OSError, tomllib.TOMLDecodeError):
         return None
     version = data.get("project", {}).get("version")

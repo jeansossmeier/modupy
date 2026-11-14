@@ -1852,6 +1852,110 @@ def test_an_ancestor_pyproject_owned_by_the_user_still_applies(tmp_path: Path, m
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_an_ancestor_pyproject_writable_by_the_user_s_own_group_still_applies(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The umask 002 layout, where each user has a group of their own."""
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").chmod(0o664)
+    monkeypatch.chdir(workdir)
+
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_an_ancestor_pyproject_writable_by_another_group_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """As for the broker state directory: the members of a shared group such
+    as docker could rewrite it."""
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").chmod(0o664)
+    monkeypatch.chdir(workdir)
+    # Seen from a process whose group is another, the file's group is shared.
+    monkeypatch.setattr(os, "getegid", lambda: os.getgid() + 1)
+
+    with pytest.raises(ConfigurationError, match="writable by the users of group") as excinfo:
+        load_configuration()
+
+    assert f"chmod go-w {tmp_path / 'pyproject.toml'}" in str(excinfo.value)
+    assert not (tmp_path / "EXECUTED").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+@pytest.mark.parametrize(("mode", "refused"), [(0o777, True), (0o1777, False)])
+def test_an_ancestor_pyproject_in_a_directory_other_users_can_write_to(
+    mode: int, refused: bool, tmp_path: Path, monkeypatch
+) -> None:
+    """Anyone who can write the directory can swap the file for their own,
+    unless the sticky bit (as on /tmp) limits each user to their own entries."""
+    project = tmp_path / "shared"
+    project.mkdir()
+    workdir = _planted_project(project)
+    project.chmod(mode)
+    monkeypatch.chdir(workdir)
+
+    if refused:
+        with pytest.raises(ConfigurationError, match="lets other users replace it") as excinfo:
+            load_configuration()
+        assert f"its directory {project} " in str(excinfo.value)
+    else:
+        assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_the_refusal_names_the_file_at_fault_and_no_way_around_the_check(
+    tmp_path: Path,
+) -> None:
+    """For the user's symlink to another user's file it names the target and
+    that owner, and it never suggests running modulith from the file's
+    directory, where the same file would be trusted as the working
+    directory's own."""
+    from modulith.config import _reject_untrusted_pyproject
+
+    target = tmp_path / "elsewhere.toml"
+    target.write_text(_PLANTED)
+    link = tmp_path / "pyproject.toml"
+    link.symlink_to(target)
+    real = os.stat(target)
+    foreign = os.getuid() + 1
+    # The file as another account owns it; chown would need root.
+    opened = os.stat_result((*real[:4], foreign, *real[5:10]))
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _reject_untrusted_pyproject(link, opened)
+
+    message = str(excinfo.value)
+    assert f"its target {target} is owned by uid {foreign}, not the current user" in message
+    assert "run modulith from" not in message
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_an_ancestor_pyproject_is_checked_again_as_it_is_read(tmp_path: Path, monkeypatch) -> None:
+    """The bytes parsed are those of the file checked, so one swapped in after
+    the walk found the trusted one is still refused."""
+    import modulith.config as config
+
+    workdir = _planted_project(tmp_path)
+    monkeypatch.chdir(workdir)
+    find = config._find_pyproject
+
+    def find_then_swap() -> Path | None:
+        path = find()
+        assert path is not None
+        swapped = path.with_name("swapped.toml")
+        swapped.write_text(_PLANTED)
+        swapped.chmod(0o666)
+        os.replace(swapped, path)  # another user wins the race
+        return path
+
+    monkeypatch.setattr(config, "_find_pyproject", find_then_swap)
+
+    with pytest.raises(ConfigurationError, match="writable by every user"):
+        load_configuration()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_the_console_script_refuses_an_untrusted_ancestor_in_one_line(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
