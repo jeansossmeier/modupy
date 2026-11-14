@@ -345,6 +345,14 @@ class RedisStreamsBroker:
         messages = await self._client.xreadgroup(
             group_name, consumer, {stream: ">"}, count=count, block=block_ms
         )
+        if isinstance(messages, dict):
+            # RESP3 (``protocol=3`` in the URL) answers with a map, which
+            # redis-py's default parser gives each stream's entries wrapped in
+            # a one-item list (bare with ``legacy_responses=false``).
+            messages = [
+                (key, entries[0] if entries and isinstance(entries[0], list) else entries)
+                for key, entries in messages.items()
+            ]
         for _stream, entries in messages or ():
             if not entries:
                 continue

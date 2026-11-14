@@ -124,6 +124,28 @@ async def test_running_consumer_receives_event_published_after_start(
         await broker.close()
 
 
+async def test_running_consumer_receives_events_over_resp3(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """``protocol=3`` in the URL makes redis-py answer XREADGROUP with a map.
+    The read must still deliver: the reclaim (60 s idle here) is not a path."""
+    separator = "&" if "?" in redis_url else "?"
+    broker = _broker(f"{redis_url}{separator}protocol=3", redis_key_prefix)
+    received: list[int] = []
+    consumer = _consumer(
+        broker, group="modulith-mod", name="c:1", sink=received, reclaim_min_idle_ms=60_000
+    )
+    try:
+        await consumer.start()
+        await _publish(broker, 42)
+        await _publish(broker, 43)
+        await _until(lambda: received == [42, 43])
+        assert consumer.health().status == "ready"
+    finally:
+        await consumer.stop()
+        await broker.close()
+
+
 # ---------------------------------------------------------------------------
 # Backlog: a message published before the group exists is still delivered
 # ---------------------------------------------------------------------------
@@ -349,6 +371,53 @@ async def test_repeated_dispatch_failures_dead_letter_on_real_redis(
     finally:
         await consumer.stop()
         await broker.close()
+
+
+async def test_reclaim_dead_letter_and_retry_work_over_resp3(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Every reply the consumer and the dead-letter commands parse, over RESP3."""
+    separator = "&" if "?" in redis_url else "?"
+    broker = _broker(f"{redis_url}{separator}protocol=3", redis_key_prefix)
+    dlq = _dlq(redis_key_prefix)
+    bus = InMemoryEventBus()
+    attempts: list[int] = []
+
+    async def boom(evt: StreamEvent) -> None:
+        attempts.append(evt.value)
+        raise RuntimeError("listener always fails")
+
+    bus.register(StreamEvent, boom)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET],
+        poll_block_ms=50,
+        reclaim_min_idle_ms=0,
+        max_delivery_attempts=2,
+    )
+
+    async def dlq_ready() -> bool:
+        return await redis_client.xlen(dlq) == 1
+
+    try:
+        await consumer.start()
+        await _publish(broker, 1)
+        await _until_async(dlq_ready)
+        await consumer.stop()
+        [dead] = await broker.list_dead_letters()
+        assert (dead.consumer_group, dead.attempts) == ("modulith-mod", 2)
+        assert await broker.retry_dead_letters() == 1
+        assert await redis_client.xlen(dlq) == 0
+        consumers = await redis_client.xinfo_consumers(_stream(redis_key_prefix), "modulith-mod")
+    finally:
+        await consumer.stop()
+        await broker.close()
+    assert attempts == [1, 1]
+    assert consumers == [], "stop() removed the consumer identity"
 
 
 # ---------------------------------------------------------------------------
