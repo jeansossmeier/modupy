@@ -35,6 +35,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -43,7 +44,6 @@ import traceback
 from collections import defaultdict
 from collections.abc import Coroutine
 from datetime import UTC, datetime, timedelta
-from itertools import pairwise
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 from uuid import UUID
@@ -207,12 +207,24 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
         # inside the adapter's engine construction: an environment error. The
         # same error from a plugin's or the application's own code keeps the
         # traceback that names its file.
-        if not _raised_by_sqlalchemy_for_modulith(exc):
+        if not _raised_by_library_for_modulith(exc):
             raise
         typer.echo(
             f"error: could not bootstrap the application: {type(exc).__name__}: "
             f"{_redact_urls(str(exc))}. Check the configured broker and outbox URLs "
             "and that the packages they need are installed.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+    except ValueError as exc:
+        # redis-py's error for a URL it cannot parse quotes the text it took
+        # for the port, which may be part of a raw password, so it is not shown.
+        if not _raised_by_library_for_modulith(exc, ("redis.", "urllib.")):
+            raise
+        typer.echo(
+            f"error: could not bootstrap the application: {type(exc).__name__}: the Redis "
+            "broker URL cannot be parsed. Check its host and port, and percent-encode "
+            'a "/", "?", "#" or "@" in its password.',
             err=True,
         )
         raise typer.Exit(code=1) from None
@@ -264,28 +276,42 @@ def _is_modulith_module(name: str) -> bool:
     return name == "modulith" or name.startswith("modulith.")
 
 
-def _raised_by_sqlalchemy_for_modulith(exc: BaseException) -> bool:
-    """Whether SQLAlchemy raised ``exc`` in a call straight from modulith's own
-    code, as when an adapter builds an engine from a configured URL."""
+def _raised_by_library_for_modulith(
+    exc: BaseException, libraries: tuple[str, ...] = ("sqlalchemy.", "importlib.")
+) -> bool:
+    """Whether ``libraries`` raised ``exc`` in a call straight from modulith's
+    own code, as when an adapter builds an engine from a configured URL."""
     library_frames = 0
     for module, _ in reversed(_traceback_frames(exc)):
         if _is_modulith_module(module):
             return library_frames > 0
-        if not module.startswith(("sqlalchemy.", "importlib.")):
+        if not module.startswith(libraries):
             return False
         library_frames += 1
     return False
 
 
-def _runs_an_application_listener(frames: list[tuple[str, str]]) -> bool:
-    """Whether SQLAlchemy's event dispatch called code that is neither
-    SQLAlchemy's nor modulith's, such as the application's ``connect`` hook."""
-    return any(
-        caller.startswith("sqlalchemy.event.")
-        and not callee.startswith("sqlalchemy.")
-        and not _is_modulith_module(callee)
-        for (caller, _), (callee, _) in pairwise(frames)
-    )
+# The packages whose frames make up opening a connection: the standard library,
+# SQLAlchemy, the database drivers the extras install, Redis and modulith.
+_CONNECTING_PACKAGES = sys.stdlib_module_names | {
+    "sqlalchemy",
+    "asyncpg",
+    "aiomysql",
+    "asyncmy",
+    "pymysql",
+    "cryptography",
+    "aiosqlite",
+    "psycopg",
+    "redis",
+    "modulith",
+}
+
+
+def _runs_application_code(frames: list[tuple[str, str]]) -> bool:
+    """Whether a frame belongs to none of ``_CONNECTING_PACKAGES``, such as
+    the application's ``connect`` or ``do_connect`` listener, however
+    SQLAlchemy calls it (``once=True`` wraps it in a helper of its own)."""
+    return any(module.partition(".")[0] not in _CONNECTING_PACKAGES for module, _ in frames)
 
 
 def _store_failure(exc: Exception) -> str | None:
@@ -296,8 +322,9 @@ def _store_failure(exc: Exception) -> str | None:
     Reaching the server means opening a connection, so only an error raised
     by a library while one is being opened counts: a refused or failed
     connect, a URL query option the driver rejects (asyncpg raises
-    TypeError), or a failure in the dialect's first queries. An error from
-    an application listener SQLAlchemy runs on connect is the application's.
+    TypeError), or a failure in the dialect's first queries. An error with
+    the application's own code on the stack, such as a ``connect`` or
+    ``do_connect`` listener SQLAlchemy runs, is the application's.
     A SQLite lock held past the busy wait is an operational condition too.
     """
     from .adapters.db_broker import _is_sqlite_locked
@@ -310,7 +337,10 @@ def _store_failure(exc: Exception) -> str | None:
             f"the database is missing a table: {detail}. Create the tables with "
             "`modulith migrate` (pass --url when this is not the outbox_url database)."
         )
-    if isinstance(exc, _with_sqlalchemy_errors()) and _is_sqlite_locked(exc):
+    # The SHM broker's store raises sqlite3's own error, the others SQLAlchemy's.
+    if (isinstance(exc, sqlite3.OperationalError) and "is locked" in str(exc)) or (
+        isinstance(exc, _with_sqlalchemy_errors()) and _is_sqlite_locked(exc)
+    ):
         return (
             f"the database is locked: {detail}. Another process holds its write lock "
             "past the busy wait; retry once it is done, or stop that process."
@@ -320,7 +350,7 @@ def _store_failure(exc: Exception) -> str | None:
     if (
         connecting is None
         or _is_modulith_module(frames[-1][0])
-        or _runs_an_application_listener(frames[connecting:])
+        or _runs_application_code(frames[connecting:])
     ):
         return None
     modules = [module for module, _ in frames]
