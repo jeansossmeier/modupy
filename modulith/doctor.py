@@ -240,6 +240,7 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
         _collect_imports,
         _collect_table_refs,
         _configured_contracts_module,
+        _named_by_its_import,
         _owning_module,
         _table_owners,
     )
@@ -258,7 +259,13 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
             # survives a process split — importing it is the prescribed pattern,
             # not coupling. Mirror the verifier's rule-4 exemption so the
             # readiness score doesn't penalize the recommended structure.
-            if owner is not None and owner.name != module.name and owner.name != contracts_module:
+            # A use of a module the file's import already counted adds no import.
+            if (
+                owner is not None
+                and owner.name != module.name
+                and owner.name != contracts_module
+                and not _named_by_its_import(record, owner, modules)
+            ):
                 direct += 1
         direct_by_module[module.name] = direct
         direct_total += direct

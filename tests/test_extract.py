@@ -1117,6 +1117,37 @@ def test_extract_ignores_sibling_import_under_constant_false_if(
     assert "imports declared module(s)" not in (out_dir / "README.md").read_text()
 
 
+def test_extract_ignores_a_sibling_used_through_a_type_checking_import(
+    make_fake_app, monkeypatch, tmp_path
+):
+    """An annotation through a module name only ``if TYPE_CHECKING:`` binds
+    was counted as a runtime import of the sibling and blocked extraction."""
+    make_fake_app(
+        {
+            "orders": (
+                "from __future__ import annotations\n"
+                "from typing import TYPE_CHECKING\n"
+                "if TYPE_CHECKING:\n"
+                "    from fakeapp import inventory\n"
+                "def describe(stock: inventory.Stock) -> str:\n"
+                "    return str(stock)\n"
+            ),
+            "inventory": "class Stock: ...\n",
+        },
+        extra_files={"contracts/__init__.py": ""},
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\n\n'
+        '[tool.modulith.verify]\ndisabled_rules = ["use-contracts"]\n'
+    )
+    out_dir = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+
+    assert result.exit_code == 0, result.output
+    assert not (out_dir / "fakeapp" / "inventory").exists()
+
+
 def test_extract_still_blocks_sibling_import_under_version_guard_and_force_overrides(
     make_fake_app, monkeypatch, tmp_path
 ):

@@ -123,6 +123,25 @@ def test_audit_scans_test_directories_inside_a_module(tmp_path: Path) -> None:
     assert "tests" not in result.proposed_modules
 
 
+def test_audit_counts_a_tests_package_in_the_application_as_verify_does(tmp_path: Path) -> None:
+    """Discovery makes every public subpackage a module, ``myapp/tests/`` with
+    an ``__init__.py`` included, so ``modulith verify`` failed on its reach
+    into a private helper while the audit skipped it and scored 100/100."""
+    root = tmp_path / "myapp"
+    _write(root, "__init__.py", "")
+    _write(root, "orders/__init__.py", "def _private_helper(): ...\n")
+    _write(root, "inventory/__init__.py", "")
+    _write(root, "tests/__init__.py", "")
+    _write(root, "tests/test_app.py", "from myapp.orders import _private_helper\n")
+
+    result = audit_codebase(root)
+
+    assert "tests" in result.proposed_modules
+    assert [(src, tgt, count) for src, tgt, count, _s in result.cross_module_imports] == [
+        ("tests", "orders", 1)
+    ]
+
+
 def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None:
     """With root files in no module, a package of loose files has no module
     candidate at all; the CLI says why the score is withheld."""
@@ -412,6 +431,33 @@ def test_attribute_walk_from_the_root_package_is_a_dependency_edge(make_fake_app
     assert [v.rule for v in violations] == ["no-cyclic-dependency"]
 
 
+def test_use_of_a_type_checking_module_import_is_not_a_cycle(make_fake_app) -> None:
+    """A name only an ``if TYPE_CHECKING:`` import binds does not exist at
+    runtime, so an annotation through it is type-only too. Its use took
+    ``type_only`` from where the chain sat, outside the guard, and made a
+    runtime edge: the sanctioned cycle-breaking idiom became a cycle."""
+    make_fake_app(
+        {
+            "orders": """
+            from __future__ import annotations
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                import fakeapp.inventory.models
+                from fakeapp import inventory
+
+            def describe(stock: inventory.Stock) -> str: ...
+
+            def label(item: fakeapp.inventory.models.Item) -> str: ...
+            """,
+            "inventory": "from fakeapp.orders import describe\n\nclass Stock: ...\n",
+        },
+        extra_files=_INVENTORY_FILES,
+    )
+
+    assert verifier.detect_cycles([_module("orders"), _module("inventory")]) == []
+
+
 def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
@@ -428,33 +474,178 @@ def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake
     assert found == [("no-internal-imports", "5"), ("no-internal-imports", "6")]
 
 
+def test_a_dunder_name_is_not_private(make_fake_app) -> None:
+    """``__version__`` follows the dunder convention, not the private one, but
+    any ``_``-prefixed imported name or path segment counted as private."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from fakeapp.inventory import __version__
+        import fakeapp.inventory.__main__
+        from fakeapp.inventory import __author__, _hidden
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("no-internal-imports", "fakeapp/orders/__init__.py:4")
+    ]
+    assert "imports _hidden from inventory" in violations[0].message
+
+
 def test_attribute_uses_do_not_repeat_the_import_violation(make_fake_app) -> None:
-    """Each use of a name the import already reported adds nothing: one
-    undeclared dependency, not one per call."""
+    """A use reports only what its file's imports do not, and once: one
+    undeclared dependency per import, not one per call; one private reach and
+    one annotation-only type per name, not one per use; and nothing for a use
+    of the private module an import already reported."""
     found = _verify_orders(
         make_fake_app,
         """
         import fakeapp.inventory
+        import fakeapp.inventory._internal
         from fakeapp.inventory import models
 
         fakeapp.inventory.reserve()
         fakeapp.inventory.reserve()
+        fakeapp.inventory._internal.secret()
         item = models.Item()
+        a = models._hidden
+        b = models._hidden
+
+        def one(x: models.Stock) -> models.Stock: ...
+
+        def two(y: models.Stock) -> None: ...
         """,
         deny_all=True,
     )
 
-    assert found == [("undeclared-dependency", "2"), ("undeclared-dependency", "3")]
+    assert found == [
+        ("no-internal-imports", "10"),
+        ("no-internal-imports", "3"),
+        ("undeclared-dependency", "2"),
+        ("undeclared-dependency", "3"),
+        ("undeclared-dependency", "4"),
+        ("use-contracts", "13"),
+    ]
+
+
+def test_a_local_name_that_reuses_an_imported_module_name_is_not_the_module(
+    make_fake_app,
+) -> None:
+    """Names were resolved per file, so a parameter, comprehension or loop
+    variable, assignment, lambda argument or ``as`` target that reuses an
+    imported module's name was read as the module: ``inventory._cache`` on a
+    ``dict`` parameter became a reach into a sibling's private package."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp.inventory.models as m
+        from fakeapp import inventory
+
+        keys = [m._key for m in []]
+
+
+        def param(inventory: dict):
+            return inventory._cache
+
+
+        def assigned(get):
+            inventory = get()
+            return inventory._cache, (lambda m: m._key)
+
+
+        def loop(rows):
+            for m in rows:
+                m._key
+
+
+        def with_as():
+            with open("x") as inventory:
+                return inventory._buffer
+
+
+        def except_as():
+            try:
+                pass
+            except Exception as inventory:
+                return inventory._traceback
+
+
+        def still_the_module():
+            def inner():
+                return inventory._internal.secret()
+
+            return inner
+        """,
+    )
+
+    assert found == [("no-internal-imports", "36")]
+
+
+def test_a_module_alias_or_getattr_reaches_the_module(make_fake_app) -> None:
+    """``stock = fakeapp.inventory`` then ``stock._internal`` reached the
+    private package unseen, and ``getattr(fakeapp, "inventory")`` hid the
+    whole chain. An alias of anything but a module is not one."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+
+        stock = fakeapp.inventory
+
+
+        def module_alias():
+            return stock._internal.secret()
+
+
+        def local_alias():
+            inv = fakeapp.inventory
+            return inv._internal.secret()
+
+
+        def dynamic():
+            return getattr(fakeapp, "inventory")._internal.secret()
+
+
+        def not_a_module():
+            reserve = fakeapp.inventory.reserve
+            return reserve._cache
+        """,
+        deny_all=True,
+    )
+
+    assert found == [
+        ("no-internal-imports", "13"),
+        ("no-internal-imports", "17"),
+        ("no-internal-imports", "8"),
+        ("undeclared-dependency", "4"),
+    ]
+
+
+def test_a_class_getattr_loads_at_runtime_is_not_a_type_import(make_fake_app) -> None:
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from fakeapp.inventory import models
+
+        item = getattr(models, "Item")()
+
+        def f(stock: models.Stock) -> None: ...
+        """,
+    )
+
+    assert found == [("use-contracts", "6")]
 
 
 def test_audit_counts_an_attribute_walk_once(tmp_path: Path) -> None:
     """A chain from the root package reaches a module the import never named,
-    so it is a pattern; uses of a module the file imports are not new ones."""
+    so it is a pattern, once per file as ``from myapp.billing import ...``
+    would be, however many calls go through it; uses of a module the file
+    imports are not new ones."""
     root = tmp_path / "myapp"
     _write(root, "__init__.py", "")
     _write(root, "inventory/__init__.py", "")
     _write(root, "inventory/models.py", "class Item: ...\n")
-    _write(root, "billing/__init__.py", "def charge(): ...\n")
+    _write(root, "billing/__init__.py", "def charge(): ...\ndef refund(): ...\n")
     _write(root, "orders/__init__.py", "")
     _write(
         root,
@@ -465,6 +656,8 @@ def test_audit_counts_an_attribute_walk_once(tmp_path: Path) -> None:
 
         def place(item: m.Item) -> m.Item:
             myapp.billing.charge()
+            myapp.billing.charge()
+            myapp.billing.refund()
             return m.Item()
         """,
     )
@@ -500,6 +693,44 @@ def test_annotation_through_a_module_alias_is_a_type_import(make_fake_app) -> No
     assert found == [("use-contracts", "5"), ("use-contracts", "7")]
 
 
+def test_string_annotation_through_a_module_is_a_type_import(make_fake_app) -> None:
+    """A quoted annotation is the same type import as the unquoted one, but
+    only the unquoted form was read. ``Literal`` values and ``Annotated``
+    metadata are not types."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from typing import Annotated, Literal
+        from fakeapp.inventory import models
+
+        def one(item: "models.Item") -> None: ...
+
+        def two() -> "list[models.Stock]": ...
+
+        note: "models._Hidden"
+
+        def three(kind: Literal["models.Kind"], meta: Annotated[int, "models.Meta"]) -> None: ...
+        """,
+    )
+
+    assert found == [("no-internal-imports", "9"), ("use-contracts", "5"), ("use-contracts", "7")]
+
+
+def test_string_annotation_is_not_a_cycle(make_fake_app) -> None:
+    make_fake_app(
+        {
+            "orders": "from fakeapp import inventory\n\ndef f(x: 'inventory.Stock') -> None: ...\n",
+            "inventory": "class Stock: ...\n",
+        }
+    )
+    records = verifier._collect_imports(_module("orders"))
+
+    assert [(r.target_module, r.imported_names, r.type_only) for r in records] == [
+        ("fakeapp.inventory", [], False),
+        ("fakeapp.inventory", ["Stock"], True),
+    ]
+
+
 def test_annotated_metadata_is_a_runtime_use(make_fake_app) -> None:
     """``Annotated[T, Depends(T)]`` calls ``Depends(T)``: ``T`` is a runtime
     value there, as in ``svc = Depends(T)``. Only a name that appears solely as
@@ -522,6 +753,31 @@ def test_annotated_metadata_is_a_runtime_use(make_fake_app) -> None:
         ("use-contracts", "fakeapp/orders/__init__.py:3")
     ]
     assert "imports type(s) Stock from inventory" in violations[0].message
+
+
+def test_fastapi_class_shortcut_is_a_runtime_use(make_fake_app) -> None:
+    """With no dependency, ``Depends()`` makes FastAPI call the annotated class,
+    as ``Depends(Item)`` does, but only the explicit form was exempt."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+        from fakeapp.inventory.models import Gadget, Item, Note, Stock
+
+        def Depends(dependency=None, *, use_cache=True): ...
+
+        def annotated(item: Annotated[Item, Depends()]) -> None: ...
+
+        def default(stock: Stock = Depends(), *, gadget: Gadget = Depends(use_cache=False)): ...
+
+        def other(note: Annotated[Note, Depends(lambda: None)]) -> None: ...
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("use-contracts", "fakeapp/orders/__init__.py:3")
+    ]
+    assert "imports type(s) Note from inventory" in violations[0].message
 
 
 # ---------------------------------------------------------------------------

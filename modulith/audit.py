@@ -61,7 +61,9 @@ _SKIP_DIRS = frozenset(
 # directory becomes a proposed module and every ``from myapp.orders import ...``
 # inside it is reported as a cross-module import that would become a boundary
 # violation. A test directory inside a module is part of that module and is
-# scanned, as the verifier scans it.
+# scanned, as the verifier scans it. A test *package* (``__init__.py``)
+# directly in an audited package is kept: discovery makes it a module, so
+# ``modulith verify`` checks it like any other.
 _TEST_DIRS = frozenset({"tests", "test"})
 
 # Top-level directories that hold Python but are never the application package.
@@ -246,13 +248,13 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     """
     root = root.resolve()
     files = _iter_py_files(root)
-    parsed, failures = _split_by_parseability(root, files)
-    proposed = _propose_module_structure(root, parsed)
-    cross = _find_cross_module_imports(root, parsed, proposed, contracts_module)
-    shared = _find_shared_tables(root, parsed, contracts_module)
-    listeners = _find_listener_candidates(parsed)
+    scans, failures = _scan_files(root, files)
+    proposed = _propose_module_structure(root, list(scans))
+    cross = _find_cross_module_imports(root, scans, proposed, contracts_module)
+    shared = _find_shared_tables(root, scans, contracts_module)
+    listeners = sorted(path for path, scan in scans.items() if scan.listener_shaped)
     score = _compute_readiness_score(cross, listeners)
-    unresolved = _find_unresolved_packages(root, parsed, set(proposed))
+    unresolved = _find_unresolved_packages(root, scans, set(proposed))
     return AuditResult(
         unresolved_packages=unresolved,
         readiness_score=score,
@@ -260,36 +262,42 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
         cross_module_imports=cross,
         shared_tables=shared,
         listener_candidates=listeners,
-        files_scanned=len(parsed),
+        files_scanned=len(scans),
         parse_failures=failures,
         audited_root=root,
     )
 
 
-def _split_by_parseability(root: Path, files: list[Path]) -> tuple[list[Path], list[Path]]:
-    """Partition files into (successfully parseable, failed).
+@dataclass
+class _FileScan:
+    """What the analysis stages read from one parsed file."""
 
-    Computed once up front so ``files_scanned``/``parse_failures`` reflect
-    reality — every downstream stage already skips unparseable files on its
-    own independent parse attempt, but silently, with no accounting. A file
-    that parses but nests an expression past the recursion limit cannot be
-    walked by those stages, so it fails here too.
+    imports: list[ImportRecord]
+    tables: set[str]
+    listener_shaped: bool  # holds a function that looks like an event handler
+
+
+def _scan_files(root: Path, files: list[Path]) -> tuple[dict[Path, _FileScan], list[Path]]:
+    """Parse and walk each file once: ``(scans of the parsed files, failures)``.
+
+    Every stage reads these scans, so ``files_scanned``/``parse_failures``
+    reflect what was analyzed. A file that parses but nests an expression
+    past the recursion limit cannot be walked, so it fails here too.
     """
-    parsed: list[Path] = []
+    scans: dict[Path, _FileScan] = {}
     failures: list[Path] = []
     for path in files:
         tree = _parse(path)
         try:
             if tree is not None:
-                _imports(root, path, tree)
-                _table_refs_from_tree(tree)
+                scans[path] = _FileScan(
+                    _imports(root, path, tree), _string_table_refs(tree), _has_listener_shape(tree)
+                )
+                continue
         except RecursionError:
-            tree = None
-        if tree is None:
-            failures.append(path)
-        else:
-            parsed.append(path)
-    return parsed, failures
+            pass
+        failures.append(path)
+    return scans, failures
 
 
 # ---------------------------------------------------------------------------
@@ -299,11 +307,16 @@ def _split_by_parseability(root: Path, files: list[Path]) -> tuple[list[Path], l
 
 def _iter_py_files(root: Path) -> list[Path]:
     """All ``.py`` files under ``root``, skipping vendored/build dirs and
-    test directories directly under ``root``."""
+    test directories directly under ``root`` that are not a package in a
+    package ``root``."""
+    root_is_package = (root / "__init__.py").exists()
     files: list[Path] = []
     for path in sorted(root.rglob("*.py")):
         parts = path.relative_to(root).parts
-        if parts[0] in _TEST_DIRS or any(part in _SKIP_DIRS for part in parts) or path.is_dir():
+        skipped_tests = parts[0] in _TEST_DIRS and not (
+            root_is_package and (root / parts[0] / "__init__.py").exists()
+        )
+        if skipped_tests or any(part in _SKIP_DIRS for part in parts) or path.is_dir():
             continue
         files.append(path)
     return files
@@ -395,21 +408,20 @@ def _target_module(
     return candidate if candidate in module_names else None
 
 
-def _find_unresolved_packages(root: Path, files: list[Path], module_names: set[str]) -> list[str]:
+def _find_unresolved_packages(
+    root: Path, scans: dict[Path, _FileScan], module_names: set[str]
+) -> list[str]:
     """Directories below a non-package ``root`` that absolute imports name
     but that are not module candidates, so ``_target_module`` drops them."""
     if (root / "__init__.py").exists():
         return []
-    nested = {part for path in files for part in path.relative_to(root).parts[:-1]}
+    nested = {part for path in scans for part in path.relative_to(root).parts[:-1]}
     nested -= module_names
     found: set[str] = set()
-    for path in files:
-        tree = _parse(path)
-        if tree is None:
-            continue
+    for scan in scans.values():
         found.update(
             head
-            for record in _imports(root, path, tree)
+            for record in scan.imports
             if (head := record.target_module.split(".")[0]) in nested
         )
     return sorted(found)
@@ -417,7 +429,7 @@ def _find_unresolved_packages(root: Path, files: list[Path], module_names: set[s
 
 def _find_cross_module_imports(
     root: Path,
-    files: list[Path],
+    scans: dict[Path, _FileScan],
     modules: dict[str, list[Path]],
     contracts_module: str = CONTRACTS_MODULE,
 ) -> list[tuple[str, str, int, Path]]:
@@ -431,12 +443,11 @@ def _find_cross_module_imports(
     samples: dict[tuple[str, str], Path] = {}
     root_is_package = (root / "__init__.py").exists()
 
-    for path in files:
+    for path, scan in scans.items():
         source_module = _module_of(root, path)
-        tree = _parse(path)
-        if source_module is None or tree is None:
+        if source_module is None:
             continue
-        for record in _imports(root, path, tree):
+        for record in scan.imports:
             target = _target_module(record.target_module, root.name, module_names, root_is_package)
             if target is None or target == source_module:
                 continue
@@ -467,7 +478,7 @@ def _string_table_refs(tree: ast.Module) -> set[str]:
 
 
 def _find_shared_tables(
-    root: Path, files: list[Path], contracts_module: str = CONTRACTS_MODULE
+    root: Path, scans: dict[Path, _FileScan], contracts_module: str = CONTRACTS_MODULE
 ) -> list[str]:
     """Tables referenced from more than one proposed module.
 
@@ -478,14 +489,11 @@ def _find_shared_tables(
     defined/referenced only in contracts is never actually left behind.
     """
     table_modules: dict[str, set[str]] = defaultdict(set)
-    for path in files:
+    for path, scan in scans.items():
         module = _module_of(root, path)
         if module is None or module == contracts_module:
             continue
-        tree = _parse(path)
-        if tree is None:
-            continue
-        for table in _string_table_refs(tree):
+        for table in scan.tables:
             table_modules[table].add(module)
     return sorted(t for t, mods in table_modules.items() if len(mods) > 1)
 
@@ -512,20 +520,12 @@ def _decorator_name(decorator: ast.expr) -> str:
     return ""
 
 
-def _find_listener_candidates(files: list[Path]) -> list[Path]:
-    """Files containing at least one listener-shaped function."""
-    matches: set[Path] = set()
-    for path in files:
-        tree = _parse(path)
-        if tree is None:
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _is_listener_shaped(
-                node
-            ):
-                matches.add(path)
-                break
-    return sorted(matches)
+def _has_listener_shape(tree: ast.Module) -> bool:
+    """Whether a file contains at least one listener-shaped function."""
+    return any(
+        isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _is_listener_shaped(node)
+        for node in ast.walk(tree)
+    )
 
 
 def _compute_readiness_score(

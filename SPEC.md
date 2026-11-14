@@ -706,7 +706,7 @@ Exposed via the CLI and as plugin-callable APIs:
 
 The built-in verifier in `modulith/builtin/verifier.py` ships these rules:
 
-1. **No cross-module internal imports** — `myapp.orders` cannot import from `myapp.inventory._internal.*`
+1. **No cross-module internal imports** — `myapp.orders` cannot import from `myapp.inventory._internal.*`, nor any other `_`-prefixed name of another module; a `__dunder__` name such as `__version__` is not private
 2. **No cyclic dependencies** — the module dependency graph must be a DAG
 3. **Declared dependencies match observed** — if a manifest declares `declared_dependencies=["payments"]`, only those modules may be imported (when manifest is present)
 4. **Events flow through contracts module** — cross-module type imports must come from `myapp.contracts.*`, not from another module's package
@@ -718,7 +718,7 @@ The built-in verifier in `modulith/builtin/verifier.py` ships these rules:
 
 ### 8.2 The AST-Based Verifier
 
-Implementation: walk every `.py` file under the application package with `ast.parse()`. Collect all `Import` and `ImportFrom` nodes, and each attribute chain on a name an import binds to a module, as the import it amounts to (`import myapp` then `myapp.inventory._internal.x()` reaches what `from myapp.inventory import _internal` does). For each, check:
+Implementation: walk every `.py` file under the application package with `ast.parse()`. Collect all `Import` and `ImportFrom` nodes, and each attribute chain on a name an import binds to a module, as the import it amounts to (`import myapp` then `myapp.inventory._internal.x()` reaches what `from myapp.inventory import _internal` does). A use counts only what the file's own imports do not already name, and once per file however often it repeats, so `models.Item` used three times is one import of `Item`, as `from ... models import Item` would be. Names are resolved by scope, as Python resolves them: a parameter, loop or comprehension variable, assignment or `as` target that reuses an imported module's name is not the module, while a name assigned a chain that names a module (`stock = myapp.inventory`) is that module, and `getattr(myapp, "inventory")` with a literal name reads as `myapp.inventory`. A name assigned more than one way, or a module reached through a call result, is not followed. A chain on a name that only `if TYPE_CHECKING:` imports bind is type-only, as those imports are, so it adds no edge to cycle detection, and so is a chain in a quoted annotation (`item: "models.Item"`), which is read like the unquoted form; `Literal[...]` values and `Annotated[...]` metadata are not read as types. For each, check:
 
 - Is the source inside an application module?
 - Is the target inside a different module's `_internal` package?
@@ -753,7 +753,7 @@ Same pattern as `mypy --strict` rolling out gradually. The baseline diff in git 
 
 `modulith audit` analyzes an existing codebase non-destructively:
 
-- Proposed module structure based on folder layout: each top-level subdirectory of the audited root is a module candidate. As for the verifier, files directly in the audited root belong to no module and their imports are not counted, and a `tests`/`test` directory inside a candidate is part of it; one directly in the audited root is skipped. At a project root whose only application directory is one package, or `src/` holding one package, the audited root is that package; tests, docs, scripts, examples, migrations, virtualenvs, hidden and build directories are ignored when deciding. The command prints the root it chose.
+- Proposed module structure based on folder layout: each top-level subdirectory of the audited root is a module candidate. As for the verifier, files directly in the audited root belong to no module and their imports are not counted, and a `tests`/`test` directory inside a candidate is part of it. One directly in the audited root is skipped, unless it is a package (`__init__.py`) and the audited root is one too: discovery makes such a `myapp/tests/` a module that the verifier checks, so the audit counts it as a candidate. At a project root whose only application directory is one package, or `src/` holding one package, the audited root is that package; tests, docs, scripts, examples, migrations, virtualenvs, hidden and build directories are ignored when deciding. The command prints the root it chose.
 - List of cross-module imports that would become violations
 - List of shared database tables that need ownership decisions
 - modupy-readiness score (0-100): percentage of cross-module interactions that go through events vs direct calls. With fewer than two module candidates the score is reported as not applicable, with a warning. It is also not applicable, with a warning naming the packages, when no import crosses candidates but some imports name packages below the audited folder that are not module candidates.
