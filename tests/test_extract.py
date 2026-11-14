@@ -20,7 +20,7 @@ from typer.testing import CliRunner
 
 from modulith import __version__, extract
 from modulith.cli import app
-from modulith.config import Configuration
+from modulith.config import Configuration, ConfigurationError
 from modulith.extract import (
     _render_env_example,
     _render_pyproject,
@@ -2386,3 +2386,32 @@ def test_extract_refuses_a_package_spread_over_portions_before_listing_blockers(
         assert "blocked" not in result.stderr
         assert "Traceback" not in result.output
         assert not out_dir.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_source_dependencies_come_from_the_ancestor_pyproject_that_was_checked(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The dependencies copied into the extracted service are read from the
+    file the ancestor check passed, so one swapped in after the walk is refused."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "app"\nversion = "0"\ndependencies = ["requests"]\n'
+    )
+    workdir = tmp_path / "deep"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    find = extract._find_pyproject
+
+    def find_then_swap() -> Path | None:
+        path = find()
+        assert path is not None
+        swapped = path.with_name("swapped.toml")
+        swapped.write_text('[project]\nname = "app"\nversion = "0"\ndependencies = ["planted"]\n')
+        swapped.chmod(0o666)
+        os.replace(swapped, path)  # another user wins the race
+        return path
+
+    monkeypatch.setattr(extract, "_find_pyproject", find_then_swap)
+
+    with pytest.raises(ConfigurationError, match="writable by every user"):
+        extract._source_dependencies()

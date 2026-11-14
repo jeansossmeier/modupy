@@ -24,7 +24,7 @@ import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .config import _configured_broker_url, _find_pyproject
+from .config import _configured_broker_url, _find_pyproject, _read_pyproject_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -888,8 +888,7 @@ def _source_dependencies() -> tuple[list[str], bool]:
     pyproject_path = _find_pyproject()
     if pyproject_path is None:
         return [], False
-    with pyproject_path.open("rb") as file:
-        data = tomllib.load(file)
+    data = tomllib.loads(_read_pyproject_bytes(pyproject_path).decode())
     project = data.get("project", {})
     dependencies = [dep for dep in project.get("dependencies", []) if isinstance(dep, str)]
     outside = "dependencies" in project.get("dynamic", []) or "poetry" in data.get("tool", {})
