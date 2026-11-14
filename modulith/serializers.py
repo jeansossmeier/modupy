@@ -673,17 +673,24 @@ def _coerce_key(key: Any, hint: Any) -> Any:
     """Decode a dict key: ``json.dumps`` wrote int, float and bool keys as strings.
 
     Keys carry no union tag, so a union key takes the first member that
-    decodes it.
+    decodes it. ``json.dumps`` writes a ``None`` key as ``"null"``, which
+    decodes back to ``None`` when the key type is optional and no other
+    member takes it (an ``Optional[str]`` key keeps the string ``"null"``).
     """
     hint = _unwrap_alias(hint)
     if typing.get_origin(hint) in (Union, types.UnionType):
-        members = [m for m in typing.get_args(hint) if m is not type(None)]
-        for member in members[:-1]:
+        args = typing.get_args(hint)
+        members = [m for m in args if m is not type(None)]
+        for i, member in enumerate(members):
             try:
                 return _coerce_key(key, member)
             except (ValueError, TypeError):
-                continue
-        return _coerce_key(key, members[-1]) if members else key
+                if i < len(members) - 1:
+                    continue
+                if key == "null" and len(members) < len(args):
+                    return None
+                raise
+        return key
     if hint is bool:
         return {"true": True, "false": False}.get(key, key)
     if hint is int:

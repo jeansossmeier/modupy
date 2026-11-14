@@ -493,6 +493,8 @@ Rows already stored decode as before, except:
   (it always named the first member of one class) decodes as `["1", "2"]`
   instead of `[1, 2]`. An untagged value no member decodes raises instead of
   reaching the listener raw.
+- The `"null"` key of a `dict[Optional[int], X]` (a `None` key, as JSON
+  writes it) decodes as `None`, where 0.13.2 delivered the string `"null"`.
 - An `Optional[X]` field decodes like an `X` field, so a value the consumer
   cannot decode, such as an Enum value or a nested field it does not know
   yet, fails to decode, so the consumer dead-letters it, instead of reaching

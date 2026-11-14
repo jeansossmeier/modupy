@@ -699,3 +699,29 @@ def test_row_0_13_2_tagged_with_the_first_same_class_member_decodes_as_the_one_i
     serializer = JsonEventSerializer(allowed_event_types=[Mismatched])
 
     assert serializer.deserialize(stored, _fqcn(Mismatched)).xs == ["1", "2"]
+
+
+# ---------------------------------------------------------------------------
+# A None dict key, which json.dumps writes as "null"
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OptionalKeys:
+    by_maybe_int: dict[int | None, str] = field(default_factory=dict)
+    by_maybe_str: dict[str | None, str] = field(default_factory=dict)
+
+
+def test_none_key_of_an_optional_number_key_type_round_trips() -> None:
+    original = OptionalKeys(by_maybe_int={None: "n"})
+
+    restored = _round_trip(original)
+
+    assert restored == original
+    assert list(restored.by_maybe_int) == [None]
+
+
+def test_none_key_of_an_optional_str_key_type_still_decodes_as_the_string_null() -> None:
+    restored = _round_trip(OptionalKeys(by_maybe_str={None: "n"}))
+
+    assert restored.by_maybe_str == {"null": "n"}

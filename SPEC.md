@@ -332,6 +332,12 @@ Fields decode by their annotations:
   `serialize` raises `TypeError` instead; inside an abstract collection or a
   `TypedDict`, which deliver such a value as parsed JSON, and in an
   `Optional[int]` or `Optional[float]` field, it is sent as before.
+- A dict key, which JSON always writes as a string, decodes by the key
+  annotation: `int`, `float` and `bool` keys parse back, a union key takes
+  the first member that decodes it, and the `"null"` a `None` key becomes
+  decodes back to `None` when the key type is optional and no other member
+  takes it. An `Optional[str]` key cannot tell the two apart and keeps the
+  string `"null"`.
 - Decode never truncates or drops a value: an `int` field holding `1.5`
   decodes as `1.5`, and a fixed-length tuple keeps items past its declared
   length, in their JSON form like `Any`. In a union of members of one class,
