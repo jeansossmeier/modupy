@@ -99,12 +99,27 @@ class ShmRing:
             # previous valid pair or a mismatch that it safely discards.
             struct.pack_into("<Q", mapping, offset + 8, durable_sequence ^ _SEQUENCE_MASK)
             struct.pack_into("<Q", mapping, offset, durable_sequence)
-            peak = struct.unpack_from("<Q", mapping, _MAX_SEQ_OFFSET)[0]
-            if durable_sequence > peak:
-                struct.pack_into("<Q", mapping, _MAX_SEQ_OFFSET, durable_sequence)
+            self._raise_peak(mapping, durable_sequence)
             return True
         except (BufferError, OSError, ValueError, struct.error):
             return False
+
+    def _raise_peak(self, mapping: mmap.mmap, sequence: int) -> None:
+        """Raise the header's peak to ``sequence``, then past any hint right above it.
+
+        The read-compare-write is not atomic across processes: a notify of a
+        lower sequence can write after a higher one did and move the peak back.
+        Every notify writes its slot before the peak, so the notify whose write
+        moved it back finds the hints it hid in the slots above and raises the
+        peak over them. Only a hint above a sequence nobody notified stays below
+        the peak, until the next notify or the consumers' safety poll.
+        """
+        while sequence > self._peak(mapping):
+            struct.pack_into("<Q", mapping, _MAX_SEQ_OFFSET, sequence)
+            sequence += 1
+            offset = _HEADER_SIZE + (sequence % self._capacity) * _SLOT_SIZE
+            if struct.unpack_from("<QQ", mapping, offset) != (sequence, sequence ^ _SEQUENCE_MASK):
+                return
 
     def read_hints(self, after_sequence: int = -1) -> list[int]:
         """Return every intact hint newer than the caller's cursor, ascending."""
@@ -171,9 +186,10 @@ class ShmRing:
         length of its safety poll. A per-slot (or even a per-slot-word) pass
         costs O(capacity) each time — enough to keep a worker process busy
         doing nothing at the default capacity, and enough to stall its event
-        loop at the largest accepted one. ``notify`` keeps a monotonically
-        increasing high-water mark in the header, so no slot can hold anything
-        newer than ``after_sequence`` if that single word does not either;
+        loop at the largest accepted one. ``notify`` keeps a high-water mark in
+        the header (see ``_raise_peak`` for how racing notifies keep it there),
+        so no slot can hold anything newer than ``after_sequence`` if that
+        single word does not either;
         when it might, this falls through to the per-slot pass, which remains
         authoritative (including for a never-notified, all-zero ring).
         """
@@ -213,6 +229,7 @@ class ShmRing:
             if hasattr(os, "fchmod"):
                 os.fchmod(file_descriptor, 0o600)
             os.ftruncate(file_descriptor, total_size)
+            _allocate(file_descriptor, total_size)
             with mmap.mmap(file_descriptor, total_size) as mapping:
                 mapping[:_HEADER_SIZE] = _HEADER_STRUCT.pack(
                     _MAGIC, _VERSION, _HEADER_SIZE, self._capacity, _SLOT_SIZE
@@ -266,6 +283,8 @@ class ShmRing:
                 mapping: mmap.mmap | None = None
                 try:
                     if os.fstat(file_handle.fileno()).st_size == expected_size:
+                        # Also covers a file an older release created sparse.
+                        _allocate(file_handle.fileno(), expected_size)
                         mapping = mmap.mmap(file_handle.fileno(), expected_size)
                         header = _HEADER_STRUCT.unpack(mapping[:_HEADER_SIZE])
                         if header == (
@@ -285,3 +304,14 @@ class ShmRing:
                 file_handle.close()
             if attempt + 1 < _ATTACH_ATTEMPTS:
                 time.sleep(_ATTACH_DELAY_SECONDS)
+
+
+def _allocate(file_descriptor: int, size: int) -> None:
+    """Give every page disk blocks, so a full disk fails here as an OSError.
+
+    A write through the mapping into a hole of a sparse file allocates its block
+    in the page fault, and on a full disk that fault is a SIGBUS that no
+    ``except`` can catch. Platforms without posix_fallocate keep the sparse file.
+    """
+    if hasattr(os, "posix_fallocate"):
+        os.posix_fallocate(file_descriptor, 0, size)

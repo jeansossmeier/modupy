@@ -273,6 +273,17 @@ async def test_constructor_preserves_protocol_paths_and_store_options(tmp_path: 
 
     # close() releases handles but never removes a shared notifier.
     assert notifier_path.exists()
+
+
+async def test_a_relative_shm_name_with_a_directory_is_relative_to_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    instance = ShmBroker(shm_name="sub/hints", capacity=4, db_path="store.db")
+    try:
+        assert instance._ring.path == tmp_path / "sub" / "hints"
+    finally:
+        await instance.close()
     instance._ring.unlink()
 
     explicit_path = tmp_path / "explicit.hints"
@@ -1648,8 +1659,8 @@ def test_state_directory_owned_by_another_user_is_rejected_naming_path_and_owner
 ) -> None:
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
-    owner_uid = state.stat().st_uid
-    monkeypatch.setattr(os, "geteuid", lambda: owner_uid + 1)
+    owner_uid = os.geteuid() + 1
+    monkeypatch.setattr(Path, "lstat", _owned_by_someone_else(state))
 
     with pytest.raises(ConfigurationError) as excinfo:
         ShmBroker(shm_name=str(state / "hints"), db_path=str(state / "q.db"))
@@ -1760,6 +1771,19 @@ def test_group_writable_ancestor_owned_by_a_third_user_is_rejected_even_in_the_o
     monkeypatch.setattr(Path, "lstat", _ancestor_stat_reports(loose, uid=loose.stat().st_uid + 1))
 
     _assert_ancestor_rejected(loose, state, state_exists=False)
+
+
+@posix_only
+@pytest.mark.parametrize("mode", [0o755, 0o1777])
+@pytest.mark.parametrize("state_exists", [False, True])
+def test_an_ancestor_owned_by_a_third_user_is_rejected_whatever_its_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, state_exists: bool
+) -> None:
+    """Its owner can rename any entry in it, sticky bit or not, and chmod it."""
+    loose, state = _loose_ancestor(tmp_path, mode, state_exists)
+    monkeypatch.setattr(Path, "lstat", _ancestor_stat_reports(loose, uid=loose.stat().st_uid + 1))
+
+    _assert_ancestor_rejected(loose, state, state_exists)
 
 
 @posix_only

@@ -106,16 +106,17 @@ def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str)
     """Reject an ancestor another user could use to replace the state directory.
 
     Anyone with write access to a directory can rename the private directory
-    below it away and substitute their own. A sticky directory such as ``/tmp``
-    only lets owners rename their own entries, so it is accepted. Otherwise:
+    below it away and substitute their own, and a directory's owner can grant
+    themselves that access, so one owned by anyone but the effective user or
+    root is always rejected. A sticky directory such as ``/tmp`` only lets
+    owners rename their own entries, so it is accepted. Otherwise:
 
     - other-writable is always rejected;
     - group-writable is accepted only when the directory belongs to the
-      effective user's own group and is owned by that user or root. That is the
-      umask 002 / user-private-group layout (Ubuntu, Fedora), where the group
-      holds only the user (the same trade-off as OpenSSH ``StrictModes``).
-      Any other group-writable directory, or one owned by a third user, is
-      rejected.
+      effective user's own group. That is the umask 002 / user-private-group
+      layout (Ubuntu, Fedora), where the group holds only the user (the same
+      trade-off as OpenSSH ``StrictModes``). Any other group-writable
+      directory is rejected.
     """
     if os.name != "posix":
         return
@@ -124,10 +125,16 @@ def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str)
             info = directory.lstat()
         except FileNotFoundError:
             continue
+        if info.st_uid not in {os.geteuid(), 0}:
+            raise ConfigurationError(
+                f"{label} ancestor directory {directory} is owned by uid {info.st_uid}, "
+                f"neither the current user (uid {os.geteuid()}) nor root, so its owner "
+                "could replace the private directory below it; choose another path."
+            )
         mode = info.st_mode
         if mode & stat.S_ISVTX:
             continue
-        own_group = info.st_gid == os.getegid() and info.st_uid in {os.geteuid(), 0}
+        own_group = info.st_gid == os.getegid()
         if mode & stat.S_IWOTH or (mode & stat.S_IWGRP and not own_group):
             raise ConfigurationError(
                 f"{label} ancestor directory {directory} is writable by other users "

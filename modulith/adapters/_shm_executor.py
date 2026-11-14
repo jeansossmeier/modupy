@@ -62,6 +62,8 @@ class SerialStoreExecutor:
 
     def _invoke(self, method: str, args: tuple[Any, ...]) -> Any:
         self._worker_thread_id = threading.get_ident()
+        if self._closed:
+            raise RuntimeError("SHM cold store is closed")
         if self._store is None:
             self._store = self._factory()
         return getattr(self._store, method)(*args)
@@ -88,13 +90,15 @@ class SerialStoreExecutor:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(self._executor, self._close_worker)
             self._executor.shutdown(wait=True)
-            self._closed = True
 
     def _close_worker(self) -> None:
         self._worker_thread_id = threading.get_ident()
         if self._store is not None:
             self._store.close()
             self._store = None
+        # Set on the worker thread, so a call another loop queued behind this
+        # one finds the store closed in _invoke instead of opening a new one.
+        self._closed = True
 
 
 async def _await_settled(future: asyncio.Future[Any]) -> Any:
