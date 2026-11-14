@@ -157,11 +157,11 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
     if not _runtime._bootstrapped:
         try:
             resolved = load_configuration(**_runtime._config_overrides)
+            pkg = resolved.package or _detect_from_pyproject_name()
         except ConfigurationError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(code=1) from None
         if resolved.package is None:
-            pkg = _detect_from_pyproject_name()
             if pkg is None:
                 typer.echo(
                     "error: could not determine the application package. Set "
@@ -1821,11 +1821,11 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
     """
     try:
         resolved = load_configuration(**_runtime._config_overrides)
+        package = resolved.package or _detect_from_pyproject_name()
     except ConfigurationError:
         return  # _bootstrap_or_exit reports it
     if resolved.broker not in ("shm", "database"):
         return
-    package = resolved.package or _detect_from_pyproject_name()
     options = dict(resolved.broker_options or {})
     try:
         if resolved.broker == "shm":

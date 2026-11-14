@@ -9,6 +9,7 @@ walker out and exercise pyproject.toml resolution in isolation.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -90,6 +91,24 @@ def test_pyproject_without_project_section_falls_through(
     """A pyproject without [project].name doesn't help — error raises."""
     (tmp_path / "pyproject.toml").write_text('[tool.modulith]\noutbox = "postgres"\n')
     with pytest.raises(ConfigurationError):
+        detect_application_package()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_walking_past_a_nameless_pyproject_still_refuses_an_untrusted_one(
+    tmp_path: Path, monkeypatch, _no_caller_detection
+) -> None:
+    """The name comes from the same guarded walk as the configuration: past
+    the working directory's pyproject.toml, which names no project, one that
+    every user can write never names the package."""
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "json"\n')
+    (tmp_path / "pyproject.toml").chmod(0o666)
+    inner = tmp_path / "inner"
+    inner.mkdir()
+    (inner / "pyproject.toml").write_text("[tool.modulith]\nauto_discover = true\n")
+    monkeypatch.chdir(inner)
+
+    with pytest.raises(ConfigurationError, match="writable by every user"):
         detect_application_package()
 
 

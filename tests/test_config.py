@@ -1931,6 +1931,27 @@ def test_the_refusal_names_the_file_at_fault_and_no_way_around_the_check(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_the_cli_refuses_an_untrusted_ancestor_naming_the_project(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Past the working directory's pyproject.toml, which names no package,
+    the package name falls back to [project].name walking up, under the same
+    guard, and its refusal is a one-line exit 1."""
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "planted"\n')
+    (tmp_path / "pyproject.toml").chmod(0o666)
+    (workdir / "pyproject.toml").write_text("[tool.modulith]\nauto_discover = true\n")
+    monkeypatch.chdir(workdir)
+
+    result = runner.invoke(app, ["verify"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert f"refusing {tmp_path / 'pyproject.toml'}" in result.stderr
+    assert not (tmp_path / "EXECUTED").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_an_ancestor_pyproject_is_checked_again_as_it_is_read(tmp_path: Path, monkeypatch) -> None:
     """The bytes parsed are those of the file checked, so one swapped in after
     the walk found the trusted one is still refused."""
