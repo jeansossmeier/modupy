@@ -1530,7 +1530,7 @@ modupy configures no exporter. Set up an OpenTelemetry tracer provider in your a
 
 1. Create the subpackage: `myapp/my_module/__init__.py`
 2. Optionally add a manifest: `myapp/my_module/_manifest.py`
-3. Restart: in single-process, restart the app; in topology mode, restart `modulith run`, because it derives its workers and proxy routes once at startup, so a module added later has no worker to restart (under Kubernetes, regenerate the manifests with `modulith k8s-manifest` and roll them out)
+3. Restart: in single-process, restart the app; in topology mode, restart `modulith run`, because it derives its workers and proxy routes once at startup, so a module added later has no worker to restart (under Kubernetes, regenerate the manifests with `modulith k8s-manifest --force`, which replaces the earlier file, and roll them out)
 
 ### Retiring a Module
 
