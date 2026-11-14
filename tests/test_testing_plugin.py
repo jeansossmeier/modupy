@@ -646,7 +646,13 @@ def test_isolated_child_receives_the_ini_addopts(pytester) -> None:
             parser.addoption("--flavor", default="plain")
         """
     )
-    pytester.makeini("[pytest]\naddopts = --flavor=spicy --lf -W error::UserWarning\n")
+    # pytest-asyncio warns in pytest_configure when the loop scope is unset,
+    # and since pytest 9.2 an ini -W error filter already applies there.
+    pytester.makeini(
+        "[pytest]\n"
+        "addopts = --flavor=spicy --lf -W error::UserWarning\n"
+        "asyncio_default_fixture_loop_scope = function\n"
+    )
     pytester.makepyfile(
         test_addopts="""
         import warnings
