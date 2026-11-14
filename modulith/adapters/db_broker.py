@@ -629,9 +629,11 @@ def _on_owning_loop(
 
     The owning loop must stay running and unblocked: a submitted call waits on
     it. An owner that stops before serving the call fails the caller with a
-    ``RuntimeError``; an owner that stays running but does not serve it within
+    ``RuntimeError``; an owner that stays running but does not start it within
     ``_CROSS_LOOP_WAIT_SECONDS`` fails it with a ``TimeoutError``. Either way
-    the submitted call is cancelled.
+    the submitted call is cancelled. A started call is not timed: it runs as
+    long as it would on the owning loop, such as a publish under the ``wait``
+    no-subscriber policy.
     """
 
     @functools.wraps(method)
@@ -644,8 +646,8 @@ def _on_owning_loop(
     return run
 
 
-# Longest a call waits for the loop that owns the engine before failing; far
-# above any legitimate call, since a stopped owner never resumes.
+# Longest a call waits for the loop that owns the engine to start it before
+# failing; far above any legitimate delay, since a stopped owner never resumes.
 _CROSS_LOOP_WAIT_SECONDS = 30.0
 # How often a waiting call re-checks that the owning loop still runs.
 _OWNER_POLL_SECONDS = 0.1
@@ -658,7 +660,10 @@ async def _run_on_loop(
     stopped = RuntimeError(
         f"The event loop that owns the DatabaseBroker engine stopped before it served {name}."
     )
+    # Queued ahead of the call, so it is set once the owner gets to the call.
+    picked_up = threading.Event()
     try:
+        owner.call_soon_threadsafe(picked_up.set)
         future = asyncio.run_coroutine_threadsafe(coro, owner)
     except RuntimeError:
         coro.close()
@@ -668,7 +673,8 @@ async def _run_on_loop(
     deadline = clock.time() + _CROSS_LOOP_WAIT_SECONDS
     try:
         while True:
-            remaining = deadline - clock.time()
+            # A call the owner has started runs as long as it would there.
+            remaining = math.inf if picked_up.is_set() else deadline - clock.time()
             done, _ = await asyncio.wait(
                 {wrapped}, timeout=max(0.0, min(_OWNER_POLL_SECONDS, remaining))
             )
@@ -796,12 +802,13 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
       writer); WAL + ``busy_timeout`` are installed per connection. Pass a
       SQLAlchemy ``URL`` object (not ``str(URL)``) when the path may contain
       ``?`` / ``#`` — stringifying and reparsing truncates at ``?``.
-    - In-memory SQLite: ``StaticPool``, one shared connection, so the database
-      lives as long as the engine.
+    - In-memory SQLite: a one-connection queue pool, so the database lives as
+      long as the engine and callers use its one connection in turn;
+      ``pool_size`` / ``max_overflow`` do not apply.
     """
     try:
         from sqlalchemy.ext.asyncio import create_async_engine
-        from sqlalchemy.pool import StaticPool
+        from sqlalchemy.pool import AsyncAdaptedQueuePool
     except ImportError as exc:  # pragma: no cover — exercised via an import shim
         # The adapter is a BUILTIN plugin (lazy imports, module docstring), so a
         # missing extra only surfaces here — when an app actually selects
@@ -852,10 +859,15 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         if max_overflow is not None:
             kwargs["max_overflow"] = max_overflow
     else:
-        # SQLAlchemy 2.1 deprecates inferring StaticPool from a mode=memory URL;
-        # a later release would hand out separate connections, each seeing an
-        # empty database.
-        kwargs["poolclass"] = StaticPool
+        # One connection holds the whole database, so it must never be handed
+        # to two callers at once (StaticPool does: a claim's BEGIN IMMEDIATE
+        # then fails mid-publish and its rollback discards the publish). A
+        # one-slot queue pool makes callers take turns, as file SQLite does.
+        # The explicit pool class also avoids SQLAlchemy 2.1's deprecated
+        # inference from a mode=memory URL.
+        kwargs["poolclass"] = AsyncAdaptedQueuePool
+        kwargs["pool_size"] = 1
+        kwargs["max_overflow"] = 0
     engine = create_async_engine(url, **kwargs)
     if sqlite:
         assert busy_timeout_ms is not None
@@ -1847,7 +1859,7 @@ class DatabaseBroker:
         await self._ensure_schema()
         _require_skip_locked(self._engine, await self._mysql_server_version())
         _, subscription, _ = broker_schema()
-        retained, _ = _retained_tables()
+        retained, delivery = _retained_tables()
         ordered_targets = sorted(set(targets))
 
         async def register(conn: Any) -> dict[str, list[str]]:
@@ -1867,7 +1879,7 @@ class DatabaseBroker:
                 await self._prune_expired_retained(conn, now, target)
                 if self._orphan_replay_policy not in {"ttl_all_groups", "first_groups"}:
                     continue
-                id_result = await conn.execute(
+                ids = (
                     select(retained.c.id)
                     .where(
                         retained.c.target == target,
@@ -1875,7 +1887,18 @@ class DatabaseBroker:
                     )
                     .order_by(retained.c.created_at, retained.c.id)
                 )
-                backlog[target] = [row[0] for row in id_result]
+                if self._orphan_replay_policy == "ttl_all_groups":
+                    # The replay fans out to this group alone, so a source it
+                    # already received would only be re-read for nothing.
+                    ids = ids.where(
+                        ~select(delivery.c.retained_message_id)
+                        .where(
+                            delivery.c.retained_message_id == retained.c.id,
+                            delivery.c.consumer_group == group,
+                        )
+                        .exists()
+                    )
+                backlog[target] = [row[0] for row in await conn.execute(ids)]
             return backlog
 
         # The registration commits first: a publish after it fans out to this
@@ -1898,7 +1921,7 @@ class DatabaseBroker:
         Paging by id keeps the backlog's payload volume from being resident at
         once (SQLAlchemy's async ``execute()`` prebuffers a whole result): under
         ``ttl_all_groups`` the retained table holds every publish of the
-        retention window and this runs on every consumer start.
+        retention window, and a group new to it replays all of it.
         """
         from sqlalchemy import select
 
@@ -1979,8 +2002,10 @@ class DatabaseBroker:
         latter are orphans left by a consumer that crashed between claim and
         ack, so reclaiming them is what preserves at-least-once delivery across
         a consumer crash (the DB analogue of the Redis adapter's XAUTOCLAIM
-        reclaim). A stale claim of a row in ``exclude_ids`` is left alone: the
-        caller is still running its listener. The order is dialect-specific. Postgres and SQLite run one
+        reclaim). A row in ``exclude_ids`` is never claimed, stale or
+        ``pending``: the caller is still running its listener, and a peer's
+        charged reclaim may have put the row back to ``pending`` meanwhile.
+        The order is dialect-specific. Postgres and SQLite run one
         select over both kinds, ordered by ``available_at``, so an orphaned
         claim is reclaimed ahead of newer pending rows. MySQL and MariaDB claim
         pending rows first and let stale claims fill only what is left of
@@ -2042,13 +2067,13 @@ class DatabaseBroker:
                 )
                 if targets is not None:
                     stmt = stmt.where(message.c.target.in_(list(targets)))
+                if exclude_ids:
+                    stmt = stmt.where(message.c.id.not_in(exclude_ids))
                 if _supports_skip_locked(self._engine, server_version):
                     stmt = stmt.with_for_update(skip_locked=True)
                 return [dict(row._mapping) for row in await conn.execute(stmt)]
 
             stale = and_(message.c.status == "claimed", message.c.claimed_at <= stale_cutoff)
-            if exclude_ids:
-                stale = and_(stale, message.c.id.not_in(exclude_ids))
             dialect = getattr(getattr(self._engine, "dialect", None), "name", "sqlite")
             if dialect in _MYSQL_FAMILY_DIALECTS:
                 # Two selects rather than one OR: InnoDB locks every row an

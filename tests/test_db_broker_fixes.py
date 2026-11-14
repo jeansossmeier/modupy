@@ -1,0 +1,338 @@
+"""Regression tests for database broker and polling consumer defects."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+
+import modulith.adapters.db_broker as db_broker_module
+from modulith import event
+from modulith.adapters.db_broker import (
+    DatabaseBroker,
+    DatabaseConsumer,
+    NoSubscribersError,
+    broker_schema,
+)
+from modulith.event_bus import InMemoryEventBus
+from modulith.serializers import JsonEventSerializer
+
+
+async def test_in_memory_broker_keeps_every_acknowledged_publish_beside_claims() -> None:
+    broker = DatabaseBroker("sqlite+aiosqlite://")
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    acknowledged: set[str] = set()
+    received: set[str] = set()
+    claim_errors: list[Exception] = []
+    publishing = True
+
+    async def publisher(n: int) -> None:
+        for i in range(50):
+            body = f"{n}-{i}"
+            await broker.publish("orders.placed", body.encode(), {"event_type": "x.Y"})
+            acknowledged.add(body)
+            await asyncio.sleep(0)
+
+    async def consumer() -> None:
+        while publishing:
+            try:
+                rows = await broker.claim_batch(
+                    "modulith-billing",
+                    batch_size=20,
+                    consumer_name="c1",
+                    targets=["orders.placed"],
+                    reclaim_stale_seconds=60,
+                )
+            except Exception as exc:
+                claim_errors.append(exc)
+                rows = []
+            for row in rows:
+                received.add(bytes(row["payload"]).decode())
+                await broker.ack(row["id"], consumer_name="c1")
+            await asyncio.sleep(0)
+
+    consume = asyncio.create_task(consumer())
+    try:
+        await asyncio.gather(*(publisher(n) for n in range(4)))
+    finally:
+        publishing = False
+        await consume
+    _, _, message = broker_schema()
+    async with broker.engine.connect() as conn:
+        left = {bytes(p).decode() for (p,) in await conn.execute(select(message.c.payload))}
+    await broker.close()
+
+    assert len(acknowledged) == 200
+    assert acknowledged - received - left == set()
+    assert claim_errors == []
+
+
+@event
+@dataclass(frozen=True)
+class Placed:
+    value: int
+
+
+_PLACED = f"{Placed.__module__}.{Placed.__qualname__}"
+
+
+async def _rows(broker: DatabaseBroker) -> list[tuple[Any, ...]]:
+    _, _, message = broker_schema()
+    async with broker.engine.connect() as conn:
+        result = await conn.execute(
+            select(message.c.status, message.c.attempts, message.c.claimed_by)
+        )
+        return [tuple(row) for row in result]
+
+
+async def test_consumer_never_reclaims_a_row_its_listener_still_runs_after_a_peer_charge(
+    tmp_path: Path,
+) -> None:
+    stale_s = 0.1  # the renew deadline is ten times this
+    broker = DatabaseBroker(
+        f"sqlite+aiosqlite:///{tmp_path / 'b.db'}", retry_backoff_base_seconds=0.05
+    )
+    calls = 0
+    running = 0
+    max_running = 0
+    first_may_end = asyncio.Event()
+
+    async def listener(evt: Placed) -> None:
+        nonlocal calls, running, max_running
+        calls += 1
+        me = calls
+        running += 1
+        max_running = max(max_running, running)
+        try:
+            if me == 1:
+                await first_may_end.wait()
+                raise RuntimeError("first call failed late")
+        finally:
+            running -= 1
+
+    claim = broker.claim_batch
+    consumer_claims = 0
+
+    async def counted_claim(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal consumer_claims
+        rows = await claim(*args, **kwargs)
+        consumer_claims += 1
+        return rows
+
+    broker.claim_batch = counted_claim  # type: ignore[method-assign]
+    bus = InMemoryEventBus()
+    bus.register(Placed, listener)
+    consumer = DatabaseConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(allowed_event_types=[Placed]),
+        consumer_name="orders:A",
+        group="g",
+        targets=["t"],
+        poll_interval_s=0.02,
+        batch_size=10,
+        dispatch_concurrency=4,
+        max_attempts=5,
+        reclaim_stale_seconds=stale_s,
+    )
+    await consumer.start()
+    try:
+        await broker.publish(
+            "t", JsonEventSerializer().serialize(Placed(1)), {"event_type": _PLACED}
+        )
+        while calls < 1:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(12 * stale_s)  # past the renew deadline: the claim lapses
+        peer = await claim(
+            "g",
+            batch_size=10,
+            consumer_name="orders:B",
+            reclaim_stale_seconds=stale_s,
+            max_attempts=5,
+            targets=["t"],
+        )
+        assert peer == []
+        assert await _rows(broker) == [("pending", 1, None)]
+
+        await asyncio.sleep(0.1)  # past the failure backoff: the row is due again
+        polled_before = consumer_claims
+        deadline = asyncio.get_running_loop().time() + 5
+        while consumer_claims < polled_before + 3 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert consumer_claims >= polled_before + 3
+        assert (calls, await _rows(broker)) == (1, [("pending", 1, None)])
+
+        first_may_end.set()  # its late fail() finds the row no longer its own
+        deadline = asyncio.get_running_loop().time() + 5
+        while await _rows(broker) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert await _rows(broker) == []
+    finally:
+        await consumer.stop()
+        await broker.close()
+
+    assert (calls, max_running) == (2, 1)
+
+
+def _owner_loop(broker: DatabaseBroker) -> tuple[asyncio.AbstractEventLoop, threading.Thread]:
+    """A thread whose loop uses the broker first, so it owns the engine."""
+    ready = threading.Event()
+    box: list[asyncio.AbstractEventLoop] = []
+
+    def run() -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(broker.subscribed_groups())
+            box.append(loop)
+            ready.set()
+            loop.run_forever()
+            leftover = asyncio.all_tasks(loop)
+            for task in leftover:
+                task.cancel()
+            if leftover:
+                loop.run_until_complete(asyncio.gather(*leftover, return_exceptions=True))
+        finally:
+            ready.set()
+            loop.close()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert ready.wait(10) and box
+    return box[0], thread
+
+
+async def test_cross_loop_publish_keeps_its_wait_policy_past_the_hand_off_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(db_broker_module, "_CROSS_LOOP_WAIT_SECONDS", 0.3)
+    broker = DatabaseBroker(
+        f"sqlite+aiosqlite:///{tmp_path / 'b.db'}",
+        no_subscriber_policy="wait",
+        no_subscriber_wait_timeout_seconds=1.0,
+    )
+    owner, thread = _owner_loop(broker)
+    clock = asyncio.get_running_loop()
+    try:
+        started = clock.time()
+        with pytest.raises(NoSubscribersError):
+            await broker.publish("orders.placed", b"{}", {"event_type": "x.Y"})
+        assert clock.time() - started >= 1.0
+
+        async def subscribe_later() -> None:
+            await asyncio.sleep(0.6)
+            await broker.subscribe(["orders.placed"], "modulith-billing")
+
+        await asyncio.gather(
+            broker.publish("orders.placed", b"{}", {"event_type": "x.Y"}), subscribe_later()
+        )
+        rows = await broker.claim_batch(
+            "modulith-billing", batch_size=10, consumer_name="c", targets=["orders.placed"]
+        )
+        assert len(rows) == 1
+        await broker.close()
+    finally:
+        owner.call_soon_threadsafe(owner.stop)
+        await asyncio.to_thread(thread.join, 10)
+
+
+async def test_store_replay_on_restart_reads_only_sources_the_group_lacks(tmp_path: Path) -> None:
+    from sqlalchemy import event as sa_event
+    from sqlalchemy import func
+
+    broker = DatabaseBroker(
+        f"sqlite+aiosqlite:///{tmp_path / 'b.db'}", no_subscriber_policy="store"
+    )
+    _, _, message = broker_schema()
+    await broker.subscribe(["orders.placed"], "g1")
+    for i in range(5):
+        await broker.publish("orders.placed", f"{i}".encode(), {"event_type": "x.Y"})
+    payload_reads: list[str] = []
+
+    @sa_event.listens_for(broker.engine.sync_engine, "before_cursor_execute")
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if "broker_retained_message.payload" in statement:
+            payload_reads.append(statement)
+
+    async def queued(group: str) -> int:
+        async with broker.engine.connect() as conn:
+            count = await conn.execute(
+                select(func.count()).select_from(message).where(message.c.consumer_group == group)
+            )
+            return int(count.scalar_one())
+
+    await broker.subscribe(["orders.placed"], "g2")  # a new group gets the backlog
+    assert (await queued("g2"), len(payload_reads) > 0) == (5, True)
+
+    payload_reads.clear()
+    await broker.subscribe(["orders.placed"], "g1")  # g1 restarts holding everything
+    await broker.subscribe(["orders.placed"], "g2")
+    assert payload_reads == []
+    assert (await queued("g1"), await queued("g2")) == (5, 5)
+    await broker.close()
+
+
+async def test_stop_during_start_of_dispatch_renewal_releases_the_row_uncharged(
+    tmp_path: Path,
+) -> None:
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{tmp_path / 'b.db'}")
+    renew = broker.renew_claims
+    marked = asyncio.Event()
+
+    async def slow_start_renewal(row_ids: list[str], **kwargs: Any) -> int:
+        renewed = await renew(row_ids, **kwargs)
+        if kwargs.get("start_dispatch"):
+            marked.set()  # the mark is written; the round trip back is slow
+            await asyncio.sleep(3600)
+        return renewed
+
+    broker.renew_claims = slow_start_renewal  # type: ignore[method-assign]
+    ran: list[int] = []
+
+    async def listener(evt: Placed) -> None:
+        ran.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(Placed, listener)
+    consumer = DatabaseConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(allowed_event_types=[Placed]),
+        consumer_name="orders:A",
+        group="g",
+        targets=["t"],
+        poll_interval_s=0.02,
+        batch_size=10,
+        dispatch_concurrency=1,
+        max_attempts=5,
+        reclaim_stale_seconds=30.0,
+    )
+    consumer._stop_drain_grace_s = 0.1
+    await consumer.start()
+    try:
+        await broker.publish(
+            "t", JsonEventSerializer().serialize(Placed(1)), {"event_type": _PLACED}
+        )
+        await asyncio.wait_for(marked.wait(), 5)
+    finally:
+        await consumer.stop()
+    _, _, message = broker_schema()
+    async with broker.engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                select(
+                    message.c.status,
+                    message.c.attempts,
+                    message.c.claimed_by,
+                    message.c.dispatch_started,
+                )
+            )
+        ).all()
+    await broker.close()
+
+    assert ran == []
+    assert [tuple(row) for row in rows] == [("pending", 0, None, False)]

@@ -749,6 +749,54 @@ async def test_release_claims_hands_back_only_unstarted_claims_on_the_real_diale
     assert [(row["id"], row["attempts"]) for row in peer] == [(unstarted, 0)]
 
 
+async def test_claim_skips_excluded_rows_pending_or_stale_on_the_real_dialect(
+    broker_engine: Any,
+) -> None:
+    broker = DatabaseBroker(engine=broker_engine)
+    await broker.subscribe([_TARGET], "g")
+    serializer = JsonEventSerializer()
+    for name in ("w1", "w2", "w3"):
+        await broker.publish(
+            _TARGET, serializer.serialize(WidgetCreated(name=name)), {"event_type": _TARGET}
+        )
+    [stale] = [row["id"] for row in await broker.claim_batch("g", batch_size=1, consumer_name="c1")]
+    excluded_pending, free = sorted(await _all_ids(broker_engine) - {stale})
+    await asyncio.sleep(0.2)
+
+    rows = await broker.claim_batch(
+        "g",
+        batch_size=10,
+        consumer_name="c1",
+        reclaim_stale_seconds=0.05,
+        exclude_ids=[stale, excluded_pending],
+    )
+
+    assert [row["id"] for row in rows] == [free]
+
+
+async def test_store_restart_replays_only_what_each_group_lacks_on_the_real_dialect(
+    broker_engine: Any,
+) -> None:
+    from sqlalchemy import func, select
+
+    broker = DatabaseBroker(engine=broker_engine, no_subscriber_policy="store")
+    _, _, message = broker_schema()
+    await broker.subscribe([_TARGET], "g1")
+    serializer = JsonEventSerializer()
+    for name in ("w1", "w2"):
+        await broker.publish(
+            _TARGET, serializer.serialize(WidgetCreated(name=name)), {"event_type": _TARGET}
+        )
+    for group in ("g2", "g1", "g2"):
+        await broker.subscribe([_TARGET], group)
+
+    async with broker_engine.connect() as conn:
+        result = await conn.execute(
+            select(message.c.consumer_group, func.count()).group_by(message.c.consumer_group)
+        )
+        assert sorted(tuple(row) for row in result) == [("g1", 2), ("g2", 2)]
+
+
 # ---------------------------------------------------------------------------
 # HIGH-8: the subscription upsert's DO UPDATE refreshes updated_at (real DDL)
 # ---------------------------------------------------------------------------
