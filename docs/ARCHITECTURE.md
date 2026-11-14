@@ -128,9 +128,9 @@ silently guess:
   parsed strictly (`1/true/yes` · `0/false/no`) — any other value raises rather
   than coercing garbage to `False`. Broker adapters additionally layer their
   own `MODULITH_BROKER_<KEY>` environment contract over `broker_options`.
-  While a built-in broker runs, such a name spelled close to one of their
-  options (`MODULITH_BROKER_URLL`) raises with a "did you mean" hint; a name
-  close to none is left alone, as an unknown subtable is.
+  While a built-in broker runs, such a name spelled close to an option it
+  reads there (`MODULITH_BROKER_URLL`) raises with a "did you mean" hint; any
+  other name is left alone, as an unknown subtable is.
 - **Subtable spellings are policed.** `[tool.modulith.outbox_options]` is the
   *only* outbox-options subtable; a `[tool.modulith.outbox]` subtable raises,
   pointing at `outbox_options` (`outbox` is the scalar adapter name).

@@ -1223,6 +1223,8 @@ def test_misspelled_builtin_broker_env_var_is_rejected_with_a_hint(
         ({"broker": "database"}, "MODULITH_BROKER_HINT_PATH", "/srv/b.hints"),
         # a name close to no option stays free, as an unknown subtable does
         ({"broker": "database"}, "MODULITH_BROKER_KAFKA_TOPIC", "events"),
+        # Redis reads poll_block_ms from broker_options only, under any spelling
+        ({"broker": "redis-streams"}, "MODULITH_BROKER_POLL_BLOCK_MSS", "50"),
         # blank counts as unset
         ({"broker": "database"}, "MODULITH_BROKER_URLL", " "),
     ],
@@ -1233,6 +1235,48 @@ def test_broker_env_vars_that_are_no_builtin_typo_load(
     monkeypatch.setenv(name, value)
 
     assert load_configuration(**overrides).broker == overrides["broker"]
+
+
+@pytest.mark.parametrize("broker", ["database", "shm", "redis-streams"])
+def test_consumer_group_env_var_is_rejected_as_removed(monkeypatch, broker: str) -> None:
+    """The hint pointed to MODULITH_BROKER_EXPECTED_CONSUMER_GROUPS, a
+    database-only option with another meaning, instead of saying that 0.11.0
+    removed consumer_group."""
+    monkeypatch.setenv("MODULITH_BROKER_CONSUMER_GROUP", "workers")
+
+    with pytest.raises(ConfigurationError, match=r"CONSUMER_GROUP.*removed in 0\.11\.0") as caught:
+        load_configuration(broker=broker)
+    assert "EXPECTED_CONSUMER_GROUPS" not in str(caught.value)
+
+
+def test_consumer_group_broker_option_is_rejected_as_removed(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\nbroker = "database"\n\n'
+        '[tool.modulith.broker_options]\nconsumer_group = "workers"\n'
+    )
+
+    with pytest.raises(
+        ConfigurationError, match=r"consumer_group was removed in 0\.11\.0"
+    ) as caught:
+        load_configuration()
+    assert "Did you mean" not in str(caught.value)
+
+
+def test_hint_for_options_naming_no_broker_says_which_brokers_read_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The broker those options were written for is unknown, so a hint may name
+    an option the running broker ignores; it says whose option it is."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\ntopology = "processes"\n\n'
+        "[tool.modulith.broker_options]\npoll_intervl_ms = 50\n"
+    )
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+
+    with pytest.raises(
+        ConfigurationError, match=r"'poll_intervl_ms' -> 'poll_interval_ms' \(database, shm\)"
+    ):
+        load_configuration()
 
 
 @pytest.mark.parametrize(

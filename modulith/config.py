@@ -1094,6 +1094,34 @@ _BUILTIN_BROKER_OPTION_KEYS = {
     },
 }
 _ALL_BUILTIN_BROKER_OPTION_KEYS = frozenset().union(*_BUILTIN_BROKER_OPTION_KEYS.values())
+# The built-in brokers reading each key, for a hint when the broker is unknown.
+_BROKER_OPTION_OWNERS = {
+    key: ", ".join(broker for broker, keys in _BUILTIN_BROKER_OPTION_KEYS.items() if key in keys)
+    for key in _ALL_BUILTIN_BROKER_OPTION_KEYS
+}
+# The keys each built-in broker also reads from MODULITH_BROKER_<KEY>: Redis
+# reads its consumer settings from broker_options only (redis_broker.py).
+_BUILTIN_BROKER_ENV_OPTION_KEYS = {
+    **_BUILTIN_BROKER_OPTION_KEYS,
+    "redis-streams": frozenset(
+        {
+            "url",
+            "stream_prefix",
+            "max_stream_len",
+            "dlq_max_stream_len",
+            "max_payload_bytes",
+            "retry_backoff_base_seconds",
+            "retry_backoff_cap_seconds",
+        }
+    ),
+}
+# Keys a release removed, explained instead of answered with a close name.
+_REMOVED_BROKER_OPTIONS = {
+    "consumer_group": (
+        "consumer_group was removed in 0.11.0: each module's workers join their own "
+        "group, modulith-<module>, and stream_prefix separates deployments sharing one Redis"
+    ),
+}
 
 
 def _validate_broker_option_keys(source: dict[str, Any], effective_broker: object) -> None:
@@ -1105,14 +1133,16 @@ def _validate_broker_option_keys(source: dict[str, Any], effective_broker: objec
     brokers at deploy time does not fail options tuned for the configured one.
     When it names none, the broker may be named or inferred from the
     environment alone (``MODULITH_BROKER``, a deploy URL), so the keys are
-    checked against every built-in broker's when a built-in broker runs. A
-    third-party broker's are not checked.
+    checked against every built-in broker's when a built-in broker runs, and a
+    hint says which brokers read the key it names. A third-party broker's are
+    not checked.
     """
     options = source.get("broker_options")
     if not isinstance(options, dict):
         return
     broker = source.get("broker")
     broker = broker.strip() if isinstance(broker, str) else None
+    owners = None
     if broker in _BUILTIN_BROKER_OPTION_KEYS:
         label, known = (
             f"broker_options keys for broker={broker!r}",
@@ -1120,21 +1150,27 @@ def _validate_broker_option_keys(source: dict[str, Any], effective_broker: objec
         )
     elif broker is None and effective_broker in _BUILTIN_BROKER_OPTION_KEYS:
         label, known = "broker_options keys", _ALL_BUILTIN_BROKER_OPTION_KEYS
+        owners = _BROKER_OPTION_OWNERS
     else:
         return
     unknown = {str(key) for key in options} - known
     if unknown:
-        raise ConfigurationError(_unknown_keys_message(label, unknown, known))
+        raise ConfigurationError(
+            _unknown_keys_message(
+                label, unknown, known, owners=owners, removed=_REMOVED_BROKER_OPTIONS
+            )
+        )
 
 
-def _validate_broker_env_names() -> None:
-    """Reject a ``MODULITH_BROKER_<NAME>`` spelled close to a built-in broker option.
+def _validate_broker_env_names(broker: str) -> None:
+    """Reject a ``MODULITH_BROKER_<NAME>`` spelled close to an option ``broker`` reads there.
 
-    A built-in broker reads each option from ``MODULITH_BROKER_<OPTION>``, so a
-    misspelled name would leave it on its default. Names are checked against
-    every built-in broker's options, since the CLI forwards a configuration's
-    options to its workers under these names. A name close to none stays free,
-    as an unknown subtable does: the environment is shared with other tools.
+    A built-in broker reads its options from ``MODULITH_BROKER_<OPTION>``
+    (Redis only some of them), so a misspelled name would leave it on its
+    default. The name of any built-in broker's option is accepted, since the
+    CLI forwards a configuration's options under these names, and so is a name
+    close to none that ``broker`` reads there, as an unknown subtable is: either
+    has no effect on it, and the environment is shared with other tools.
 
     A worker ``modulith run`` supervises skips the check: it inherits the
     environment its supervisor checked, plus a ``MODULITH_BROKER_<KEY>`` the
@@ -1142,31 +1178,51 @@ def _validate_broker_env_names() -> None:
     """
     if os.environ.get("MODULITH_SUPERVISOR_PID"):
         return
-    options = sorted(_ALL_BUILTIN_BROKER_OPTION_KEYS)
-    known = {option.upper() for option in options}
-    suggestions = []
+    options = sorted(_BUILTIN_BROKER_ENV_OPTION_KEYS[broker])
+    known = {option.upper() for option in _ALL_BUILTIN_BROKER_OPTION_KEYS}
+    suggestions, removed = [], []
     for name, value in os.environ.items():
         suffix = name.removeprefix("MODULITH_BROKER_")
         if suffix == name or suffix in known or not value.strip():
             continue
+        if suffix.lower() in _REMOVED_BROKER_OPTIONS:
+            removed.append(f" {name!r}: {_REMOVED_BROKER_OPTIONS[suffix.lower()]}.")
+            continue
         close = difflib.get_close_matches(suffix.lower(), options, n=1)
         if close:
             suggestions.append(f"{name!r} -> 'MODULITH_BROKER_{close[0].upper()}'")
-    if suggestions:
+    if suggestions or removed:
+        guidance = (
+            f" Did you mean: {', '.join(sorted(suggestions))}? broker={broker!r} reads "
+            "each of these options from MODULITH_BROKER_<KEY>."
+            if suggestions
+            else ""
+        )
         raise ConfigurationError(
-            f"Unknown broker environment variables. Did you mean: {', '.join(sorted(suggestions))}? "
-            "A built-in broker reads each broker_options key from MODULITH_BROKER_<KEY>."
+            f"Unknown broker environment variables.{guidance}{''.join(sorted(removed))}"
         )
 
 
-def _unknown_keys_message(label: str, unknown: set[str], known: set[str] | frozenset[str]) -> str:
+def _unknown_keys_message(
+    label: str,
+    unknown: set[str],
+    known: set[str] | frozenset[str],
+    *,
+    owners: dict[str, str] | None = None,
+    removed: dict[str, str] | None = None,
+) -> str:
+    """``owners`` labels a suggested key with who reads it; ``removed`` explains
+    a key a release removed instead of suggesting a close one."""
+    removed = removed or {}
     suggestions = []
-    for key in sorted(unknown):
+    for key in sorted(unknown - removed.keys()):
         close = difflib.get_close_matches(key, sorted(known), n=1)
         if close:
-            suggestions.append(f"{key!r} -> {close[0]!r}")
+            owner = f" ({owners[close[0]]})" if owners else ""
+            suggestions.append(f"{key!r} -> {close[0]!r}{owner}")
     guidance = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
-    return f"Unknown {label}: {sorted(unknown)}. Valid keys: {sorted(known)}.{guidance}"
+    notes = "".join(f" {removed[key]}." for key in sorted(unknown & removed.keys()))
+    return f"Unknown {label}: {sorted(unknown)}. Valid keys: {sorted(known)}.{guidance}{notes}"
 
 
 def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None = None) -> None:
@@ -1251,7 +1307,7 @@ def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None
         data if broker_options_source is None else broker_options_source, selected_broker
     )
     if selected_broker in _BUILTIN_BROKER_OPTION_KEYS:
-        _validate_broker_env_names()
+        _validate_broker_env_names(selected_broker)
     payload_cap_maximum = _SHM_MAX_PAYLOAD_BYTES if selected_broker == "shm" else MAX_PAYLOAD_BYTES
     _validate_max_payload_bytes(
         os.environ.get(_MAX_PAYLOAD_BYTES_ENV),

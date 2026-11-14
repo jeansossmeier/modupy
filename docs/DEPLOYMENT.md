@@ -1957,10 +1957,10 @@ A process a dead worker started (a fork-started pool child, say) can outlive it 
 Broker and outbox settings are covered in the topology sections above
 (`MODULITH_BROKER`, `MODULITH_BROKER_<KEY>`, `MODULITH_OUTBOX`,
 `MODULITH_OUTBOX_URL`). While a built-in broker runs, a `MODULITH_BROKER_<KEY>`
-spelled close to a real option, such as `MODULITH_BROKER_URLL`, stops startup,
-under `modulith run` before any worker starts, with a "did you mean" hint
-instead of leaving the broker on its default; a name
-close to no option is left alone. `MODULITH_DB_URL` is not a runtime variable: it is the
+spelled close to an option that broker reads from the environment, such as
+`MODULITH_BROKER_URLL`, stops startup, under `modulith run` before any worker
+starts, with a "did you mean" hint instead of leaving the broker on its
+default; any other name is left alone. `MODULITH_DB_URL` is not a runtime variable: it is the
 sync-driver URL the raw Alembic command reads, and `modulith migrate` reads
 `outbox_url` instead. These are the remaining process-level knobs:
 
