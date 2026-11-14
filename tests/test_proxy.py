@@ -1759,11 +1759,9 @@ async def _gated_worker(
     gate: asyncio.Event,
     seen: list[str],
     module: str = "orders",
-    delay: float = 0.0,
 ) -> tuple[asyncio.Server, str]:
     """Loopback worker that accepts every connection but answers nothing until
-    ``gate`` is set and ``delay`` seconds have passed since the request was
-    read, then answers any path with this deployment's ``/health``."""
+    ``gate`` is set, then answers any path with this deployment's ``/health``."""
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -1784,7 +1782,6 @@ async def _gated_worker(
                 b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n"
                 b"content-length: %d\r\n\r\n%s" % (len(body), body)
             )
-            await asyncio.sleep(delay)
             await gate.wait()
             writer.write(answer)
             await writer.drain()
@@ -1927,9 +1924,11 @@ async def test_concurrent_readiness_polls_share_one_probe_per_worker() -> None:
 
 
 async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued() -> None:
+    """The workers answer only once every replica's probe has arrived, which
+    happens only if no probe waits behind another for a pooled connection: a
+    queued probe never arrives, and the poll's 2 s deadline fails them all."""
     gate, seen = asyncio.Event(), list[str]()
-    gate.set()
-    workers = [await _gated_worker("tok", gate, seen, delay=1.2) for _ in range(120)]
+    workers = [await _gated_worker("tok", gate, seen) for _ in range(120)]
     rule = RoutingRule("/orders", workers[0][1], backend_urls=tuple(url for _, url in workers))
     proxy_app = create_proxy_app([rule], deployment_token="tok")
     try:
@@ -1937,7 +1936,10 @@ async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued() -
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy", timeout=30
             ) as c:
-                readiness = await c.get("/_modulith/health")
+                polling = asyncio.create_task(c.get("/_modulith/health"))
+                await _wait_for(lambda: len(seen) == len(workers) or polling.done(), 30.0)
+                gate.set()
+                readiness = await polling
     finally:
         gate.set()
         await _close_workers(*(server for server, _ in workers))
