@@ -422,15 +422,23 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
     return EventPublication(
         id=row.id,
         payload=row.payload,
-        event_type=row.event_type,
-        listener=row.listener,
+        event_type=_stored_text(row.event_type),
+        listener=_stored_text(row.listener),
         published_at=_aware(row.published_at),
         completed_at=_aware(row.completed_at),
         attempt_count=row.attempt_count,
-        last_error=row.last_error,
+        last_error=_stored_text(row.last_error),
         last_attempt_at=_aware(row.last_attempt_at),
         trace_context=_stored_trace_context(row.trace_context),
     )
+
+
+def _stored_text(value: Any) -> Any:
+    """A text column's value as ``str``. SQLite keeps bytes another writer
+    stored (a BLOB) as bytes, which raised inside the sweep and blocked every
+    row; they are decoded with undecodable bytes escaped, so the row reads as
+    an unknown listener or event type and fails like any other."""
+    return value.decode("utf-8", "backslashreplace") if isinstance(value, bytes) else value
 
 
 def _stored_trace_context(text: str | None) -> dict[str, str] | None:
@@ -921,7 +929,10 @@ class PostgresPublicationStore:
                 )
                 .group_by(EventPublicationRow.listener)
             )
-            return {listener: int(count) for listener, count in (await s.execute(stmt)).all()}
+            return {
+                _stored_text(listener): int(count)
+                for listener, count in (await s.execute(stmt)).all()
+            }
 
     async def count_dead_lettered(self) -> int:
         """Count incomplete publications that have exhausted their retry budget."""

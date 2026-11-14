@@ -22,7 +22,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -671,6 +671,42 @@ async def test_a_row_with_an_unreadable_trace_context_does_not_block_the_sweep(
     assert sorted(received) == [1, 666]
     row = await store.find_by_id(bad.id)
     assert row is not None and row.trace_context is None
+
+
+@pytest.mark.parametrize("spells_the_listener", [False, True])
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_a_listener_stored_as_bytes_does_not_block_the_sweep(
+    engine: Any, strategy: str, spells_the_listener: bool
+) -> None:
+    """On SQLite another writer can store the listener as a BLOB. It read back
+    as bytes and raised inside the sweep, so no row was delivered again. The
+    bytes are decoded, undecodable ones escaped: a row naming no listener then
+    fails and is charged like any other, and one naming a listener is
+    delivered."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record)
+    bad = _pub(666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(bad)
+    await store.save(_pub(1))
+    stored = outbox._listener_id(record).encode() if spells_the_listener else b"\x80\xff"
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE event_publications SET listener = :listener WHERE id = :id"),
+            {"listener": stored, "id": bad.id.hex},
+        )
+
+    await outbox._sweep(timedelta(0))
+
+    if spells_the_listener:
+        assert sorted(received) == [1, 666]
+        return
+    assert received == [1]
+    row = await store.find_by_id(bad.id)
+    assert row is not None
+    assert (row.listener, row.attempt_count) == (r"\x80\xff", 1)
+    assert row.last_error is not None and "no registered listener" in row.last_error
+    assert await store.count_unknown_listeners({outbox._listener_id(record)}) == {r"\x80\xff": 1}
 
 
 @pytest.mark.parametrize("strategy", ["lease", "none"])
