@@ -1189,7 +1189,7 @@ MODULITH_OUTBOX=postgres uvicorn myapp.main:app --workers 4 --port 8002 &
 MODULITH_OUTBOX=postgres uvicorn myapp.main:app --workers 4 --port 8003 &
 ```
 
-For **process-per-module**, increase worker counts via `--workers` JSON flag or `pyproject.toml` configuration. The two `--workers` differ: `uvicorn --workers 4` above is a process count, while `modulith run --workers` takes a JSON object of per-module counts:
+For **process-per-module**, increase worker counts via `--workers` JSON flag or `pyproject.toml` configuration. The two `--workers` differ: `uvicorn --workers 4` above is a process count, while `modulith run --workers` takes a JSON object of per-module counts. Under the single topology `modulith run` still rejects invalid `--workers` JSON, and warns that `--workers` and `--worker-port-base` are ignored:
 
 ```bash
 # Run more inventory workers (the JSON replaces the pyproject table, so every other module gets one worker):

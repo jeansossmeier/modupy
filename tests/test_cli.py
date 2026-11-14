@@ -2170,6 +2170,59 @@ def test_run_workers_json_bad_count_is_clean_error(count, make_fake_app, monkeyp
     assert "positive integer counts" in result.stderr
 
 
+def test_run_rejects_invalid_workers_json_under_the_single_topology(
+    make_fake_app, monkeypatch
+) -> None:
+    """--workers only shapes the process topology, but a bad value is still
+    rejected loudly rather than launching as if it had never been passed."""
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+
+    result = runner.invoke(
+        app, ["run", "fakeapp:app", "--topology", "single", "--workers", "this is not json"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "invalid --workers JSON" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "flags"),
+    [
+        ("run", ["--workers", '{"orders": 2}']),
+        ("run", ["--worker-port-base", "9500"]),
+        ("dev", ["--worker-port-base", "9500", "--no-reload"]),
+    ],
+)
+def test_process_only_flags_warn_that_the_single_topology_ignores_them(
+    command: str, flags: list[str], make_fake_app, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    launched = _capture_launched_topology(monkeypatch)
+
+    result = runner.invoke(app, [command, "fakeapp:app", "--topology", "single", *flags])
+
+    assert result.exit_code == 0, result.output
+    assert launched == ["single"]
+    assert f"warning: {flags[0]} is ignored outside --topology processes" in result.stderr
+
+
+def test_run_single_topology_without_process_flags_does_not_warn(
+    make_fake_app, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    launched = _capture_launched_topology(monkeypatch)
+
+    result = runner.invoke(app, ["run", "fakeapp:app", "--topology", "single"])
+
+    assert result.exit_code == 0, result.output
+    assert launched == ["single"]
+    assert "ignored outside" not in result.stderr
+
+
 def test_run_process_topology_config_error_exits_one(make_fake_app, monkeypatch) -> None:
     """A ConfigurationError raised inside run_supervised used to escape to
     main()'s catch-all: a raw traceback and exit 2, which CI reads as a

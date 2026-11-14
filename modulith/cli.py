@@ -379,6 +379,13 @@ def _validate_topology(topology: str) -> None:
         raise typer.Exit(code=1)
 
 
+def _warn_process_only_flags(flags: dict[str, object]) -> None:
+    """Warn about each flag set that only the process topology reads."""
+    for flag, value in flags.items():
+        if value is not None:
+            typer.echo(f"warning: {flag} is ignored outside --topology processes", err=True)
+
+
 _LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
 
 
@@ -1070,6 +1077,7 @@ def dev(
         )
         return
 
+    _warn_process_only_flags({"--worker-port-base": worker_port_base})
     # Keep the marker across uvicorn's reload child for single-process dev.
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
     # The exec'd app resolves its own configuration; without this a
@@ -1127,7 +1135,9 @@ def run(
     \[tool.modulith.workers] table entirely — a full override, not a
     per-module patch. Each key must name a discovered module (or be
     `default`); an unknown name exits 1 listing the valid ones. The
-    single-process path execs a plain uvicorn.
+    single-process path execs a plain uvicorn; it still rejects invalid
+    `--workers` JSON, and warns that `--workers` and `--worker-port-base`
+    are ignored.
 
     `--log-level` sets this process's root log level and is passed on to
     uvicorn (and, under the process topology, to every worker subprocess), so
@@ -1159,6 +1169,9 @@ def run(
         )
         return
 
+    if workers:
+        _parse_workers_json(workers)
+    _warn_process_only_flags({"--workers": workers, "--worker-port-base": worker_port_base})
     # As in dev: the exec'd app must run the topology this launcher chose.
     os.environ["MODULITH_TOPOLOGY"] = "single"
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
