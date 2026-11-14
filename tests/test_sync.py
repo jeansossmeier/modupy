@@ -503,6 +503,39 @@ async def test_sync_listener_runs_on_publish() -> None:
     assert calls == [3]
 
 
+async def test_plain_def_listener_returning_a_coroutine_has_it_awaited() -> None:
+    """A plain def that returns a coroutine has it awaited, not dropped.
+
+    That is what a decorator without functools.wraps over an async handler
+    registers. The executor ran the plain def, which only created the
+    coroutine; it was discarded, so publish() succeeded while the handler body
+    never ran (a "never awaited" RuntimeWarning was the only trace).
+    """
+    configure(package="synctest", auto_discover=False)
+
+    @event
+    @dataclass(frozen=True)
+    class E:
+        n: int
+
+    calls: list[int] = []
+
+    def audited(fn: Callable[[E], Any]) -> Callable[[E], Any]:
+        def wrapper(evt: E) -> Any:  # plain def, no functools.wraps
+            return fn(evt)
+
+        return wrapper
+
+    @listener
+    @audited
+    async def handle(evt: E) -> None:
+        calls.append(evt.n)
+
+    await publish(E(n=4))
+
+    assert calls == [4]
+
+
 async def test_sync_listener_stopiteration_fails_publish_instead_of_hanging() -> None:
     """A plain-def listener that lets StopIteration escape fails publish().
 

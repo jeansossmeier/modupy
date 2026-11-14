@@ -20,6 +20,7 @@ import asyncio
 import atexit
 import contextvars
 import functools
+import inspect
 import logging
 import os
 import threading
@@ -383,7 +384,7 @@ def _run_nested_dispatch(
 # detected as sync.
 
 
-def _run_in_listener_context(func: Callable[..., None], event: Any) -> None:
+def _run_in_listener_context(func: Callable[..., Any], event: Any) -> Any:
     """Executor-thread shim: run the sync handler with the nesting flag set.
 
     Runs inside the copied context (see wrap_sync_listener), so the flag is
@@ -392,7 +393,7 @@ def _run_in_listener_context(func: Callable[..., None], event: Any) -> None:
     """
     token = _in_sync_listener.set(True)
     try:
-        func(event)
+        return func(event)
     except StopIteration as exc:
         # asyncio cannot pass StopIteration through a Future: on Python 3.11
         # the awaiting dispatch would stay pending forever.
@@ -403,13 +404,15 @@ def _run_in_listener_context(func: Callable[..., None], event: Any) -> None:
         _in_sync_listener.reset(token)
 
 
-def wrap_sync_listener(func: Callable[..., None]) -> Callable[..., Any]:
+def wrap_sync_listener(func: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap a sync listener so it runs in the event loop's executor.
 
     The bus expects async handlers. We adapt sync ones by submitting them
     to loop.run_in_executor(None, ...), which runs them in the default
     thread-pool executor. The returned wrapper has the same name and
-    annotations so listener registration sees the right event type.
+    annotations so listener registration sees the right event type. An
+    awaitable the handler returns (a plain def wrapping an async handler
+    without functools.wraps) is awaited on the loop, not dropped.
 
     contextvars.copy_context() propagates caller context (values bound in
     ContextVars) into the executor thread. Two sharp edges around the
@@ -433,7 +436,9 @@ def wrap_sync_listener(func: Callable[..., None]) -> Callable[..., Any]:
     async def wrapper(event: Any) -> None:
         loop = asyncio.get_running_loop()
         ctx = contextvars.copy_context()
-        await loop.run_in_executor(None, ctx.run, _run_in_listener_context, func, event)
+        result = await loop.run_in_executor(None, ctx.run, _run_in_listener_context, func, event)
+        if inspect.isawaitable(result):
+            await result
 
     # Introspection marker: lets tools and tests identify wrapped sync handlers.
     wrapper.__modulith_sync_wrapped__ = func  # type: ignore[attr-defined]
