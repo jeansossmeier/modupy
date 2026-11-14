@@ -67,6 +67,7 @@ from .config import (
     load_configuration,
 )
 from .discovery import _detect_from_pyproject_name
+from .doctor import _is_missing_table
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
 from .types import Violation, ViolationSeverity
@@ -331,18 +332,6 @@ def _store_failure(exc: Exception) -> str | None:
         detail += " (asyncpg takes ssl=require in the URL, not sslmode=require)"
     server = "Redis" if any(m.startswith("redis.") for m in modules) else "the database"
     return f"could not reach {server}: {detail}"
-
-
-def _is_missing_table(exc: Exception) -> bool:
-    """Whether the database answered that a table does not exist."""
-    if not isinstance(exc, _with_sqlalchemy_errors()):
-        return False
-    driver_error = getattr(exc, "orig", None)  # set on SQLAlchemy's DBAPIError
-    return (
-        getattr(driver_error, "sqlstate", None) == "42P01"  # Postgres undefined_table
-        or getattr(driver_error, "args", ())[:1] == (1146,)  # MySQL ER_NO_SUCH_TABLE
-        or str(driver_error).startswith("no such table")  # SQLite
-    )
 
 
 def _package_from_app_module(app_module: str) -> str:
