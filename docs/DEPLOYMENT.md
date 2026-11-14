@@ -579,7 +579,7 @@ MODULITH_BROKER_STATE_DIR=/var/lib/myapp/modulith \
   modulith run myapp.main:app --topology processes
 ```
 
-modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). Windows has no such checks.
+modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). On Linux, an ancestor with a POSIX ACL entry giving another user or group write access is refused too (`getfacl` lists the entries); other ACL systems are not read. Windows has no such checks.
 
 **Set `state_dir` for the SHM broker in production.** Without it, the `shm`
 store lives in a per-user directory named after a digest of the package's
@@ -954,10 +954,12 @@ drop privileges.
 
 Run `modulith` commands in the directory that holds `pyproject.toml`, the
 `WORKDIR` below. From a subdirectory, the CLI uses a `pyproject.toml` above it
-only when the current user or root owns it and no other user can write to it
-or its directory. A source tree bind-mounted from the host belongs to your
-host user, so a root container refuses it there: keep the working directory at
-the project root, or run the container as that user (`--user 1000:1000`).
+only when the current user or root owns it and every symlink on the way to it,
+and no other user can write to it or to the directories holding it and those
+symlinks, by mode bits or a Linux POSIX ACL entry. A source tree bind-mounted
+from the host belongs to your host user, so a root container refuses it there:
+keep the working directory at the project root, or run the container as that
+user (`--user 1000:1000`).
 
 ### Single-Process
 

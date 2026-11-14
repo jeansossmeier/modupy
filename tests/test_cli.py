@@ -2626,7 +2626,10 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
             "outbox_url",
         ),
         (
-            {**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "postgresql://alice:TOPSECRET@db:5432/app"},
+            {
+                **_OUTBOX_ENV,
+                "MODULITH_OUTBOX_URL": "postgresql+psycopg2://alice:TOPSECRET@db:5432/app",
+            },
             "outbox_url",
         ),
         ({**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "localhost:5432/app"}, "outbox_url"),
@@ -2635,7 +2638,10 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
             "NoSuchModuleError",
         ),
         (
-            {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgresql://alice:TOPSECRET@db/app"},
+            {
+                **_DATABASE_BROKER_ENV,
+                "MODULITH_BROKER_URL": "postgresql+psycopg2://alice:TOPSECRET@db/app",
+            },
             "psycopg2",
         ),
     ],
@@ -2892,6 +2898,47 @@ def test_outbox_status_counts_rows_whose_listener_no_module_registers(
         "no listener:   2",
         "  fakeapp.orders.on_ping_v1: 2",
     ]
+
+
+def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(outbox_url_app) -> None:
+    """The application's own ``connect`` listener (the usual SQLite PRAGMA
+    hook) runs while a connection opens, but its error is the application's
+    bug, not a database that could not be reached."""
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    def set_pragmas(dbapi_connection: object, record: object) -> None:
+        raise NameError("name 'undefined_helper' is not defined")
+
+    event.listen(Engine, "connect", set_pragmas)
+    try:
+        result = runner.invoke(app, ["outbox", "status"])
+    finally:
+        event.remove(Engine, "connect", set_pragmas)
+
+    assert isinstance(result.exception, NameError), result.output
+    assert "could not reach" not in result.output
+
+
+def test_a_locked_sqlite_store_is_a_one_line_error(outbox_url_app, monkeypatch, tmp_path) -> None:
+    """Another process holding the write lock past the busy wait is an
+    operational condition, not a bug: one line saying so, exit 1."""
+    import sqlite3
+
+    db = tmp_path / "app.db"
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{db}?timeout=0.1")
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        result = runner.invoke(app, ["outbox", "status"])
+    finally:
+        holder.close()
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "database is locked" in result.stderr
+    assert "Another process holds its write lock" in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
 
 
 @pytest.fixture

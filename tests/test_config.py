@@ -624,6 +624,15 @@ def test_broker_url_redaction_fails_closed_for_unparseable_input(url: str) -> No
         ("url='redis://:TOPSECRET@cache:6379/0'", "url='redis://***@cache:6379/0'"),
         ("mysql+aiomysql://alice:TOP@SECRET@db/app", "<redacted broker URL>"),
         ("see https://sqlalche.me/e/20/e3q8 for details", None),
+        ("connect to redis://:TOP SECRET@cache failed", "connect to redis://***@cache failed"),
+        (
+            "connect to redis://:TOP SECRET@cache:6379 failed",
+            "connect to redis://***@cache:6379 failed",
+        ),
+        (
+            "connect to postgresql+asyncpg://alice:1234 5678@db/app failed",
+            "connect to postgresql+asyncpg://***@db/app failed",
+        ),
     ],
 )
 def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
@@ -631,6 +640,37 @@ def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
 ) -> None:
     """The userinfo runs to the last ``@`` before the host, so a raw password
     holding a quote, a space or an ``@`` is masked whole."""
+    from modulith.config import _redact_urls
+
+    assert _redact_urls(text) == (text if redacted is None else redacted)
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        ("could not connect to redis://cache:6379 ; ask ops@example.com", None),
+        # A port with ";" glued on does not parse, so the URL fails closed.
+        (
+            "could not connect to redis://cache:6379; ask ops@example.com",
+            "could not connect to <redacted broker URL> ask ops@example.com",
+        ),
+        ("broker_url redis://cache:6379 rejected (see @REDIS_URL docs)", None),
+        ("connect to redis://cache refused; mail ops@example.com", None),
+        (
+            "replica redis://primary:6379 user admin@corp failover redis://:pw@standby:6379/1",
+            "replica redis://primary:6379 user admin@corp failover redis://***@standby:6379/1",
+        ),
+        (
+            "redis://alice@cache is down, ping admin@corp",
+            "redis://***@cache is down, ping admin@corp",
+        ),
+    ],
+)
+def test_an_at_sign_in_the_words_after_a_url_is_not_read_as_its_userinfo(
+    text: str, redacted: str | None
+) -> None:
+    """Reading ``host:port ; ask ops@example.com`` as a userinfo would show
+    the wrong host, ``redis://***@example.com``."""
     from modulith.config import _redact_urls
 
     assert _redact_urls(text) == (text if redacted is None else redacted)
@@ -2272,6 +2312,113 @@ def test_the_refusal_names_the_file_at_fault_and_no_way_around_the_check(
     message = str(excinfo.value)
     assert f"its target {target} is owned by uid {foreign}, not the current user" in message
     assert "run modulith from" not in message
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_a_symlink_in_the_middle_of_the_chain_is_checked_like_the_first(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Whoever owns any link on the way to the file could point it at their own."""
+    from modulith.config import _reject_untrusted_pyproject
+
+    target = tmp_path / "mine.toml"
+    target.write_text(_PLANTED)
+    middle = tmp_path / "theirs.lnk"
+    middle.symlink_to(target)
+    link = tmp_path / "pyproject.toml"
+    link.symlink_to(middle)
+    foreign = os.getuid() + 1
+    real_lstat = Path.lstat
+
+    def lstat(path: Path) -> os.stat_result:
+        # The middle link as another account owns it; chown -h would need root.
+        info = real_lstat(path)
+        return os.stat_result((*info[:4], foreign, *info[5:10])) if path == middle else info
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _reject_untrusted_pyproject(link, os.stat(link))
+
+    assert f"the symlink {middle} it resolves through is owned by uid {foreign}" in str(
+        excinfo.value
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_a_symlink_on_the_way_in_a_directory_other_users_can_write_is_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Anyone who can write that directory can swap the link for their own."""
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").rename(tmp_path / "mine.toml")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "middle.lnk").symlink_to(tmp_path / "mine.toml")
+    shared.chmod(0o777)
+    (tmp_path / "pyproject.toml").symlink_to(shared / "middle.lnk")
+    monkeypatch.chdir(workdir)
+
+    with pytest.raises(ConfigurationError, match="lets other users replace") as excinfo:
+        load_configuration()
+
+    assert f"the directory {shared} " in str(excinfo.value)
+    assert not (tmp_path / "EXECUTED").exists()
+
+
+def _grant_write_by_acl(path: Path, uid: int) -> None:
+    """Give ``uid`` write access to ``path`` through a POSIX ACL entry."""
+    try:
+        result = subprocess.run(
+            ["setfacl", "-m", f"u:{uid}:rwx", str(path)], capture_output=True, text=True
+        )
+    except FileNotFoundError:
+        pytest.skip("setfacl is not installed")
+    if result.returncode:
+        pytest.skip(f"no POSIX ACL support here: {result.stderr.strip()}")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ACLs")
+@pytest.mark.parametrize("where", ["file", "directory"])
+def test_an_ancestor_pyproject_another_user_may_write_through_an_acl_is_refused(
+    where: str, tmp_path: Path, monkeypatch
+) -> None:
+    """The mode bits look private, but an ACL entry lets that user rewrite the
+    file or swap it out; the suggested chmod takes the grant away."""
+    project = tmp_path / "project"
+    project.mkdir()
+    workdir = _planted_project(project)
+    offender = project / "pyproject.toml" if where == "file" else project
+    _grant_write_by_acl(offender, os.getuid() + 1)
+    monkeypatch.chdir(workdir)
+
+    with pytest.raises(ConfigurationError, match="ACL") as excinfo:
+        load_configuration()
+
+    assert f"chmod go-w {offender}" in str(excinfo.value)
+    assert not (project / "EXECUTED").exists()
+    offender.chmod(offender.stat().st_mode & ~0o022)
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_root_is_not_told_to_take_a_file_over_when_its_directory_would_still_be_refused(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """In a subdirectory of a project another user owns, a root-owned file
+    would still be refused for the directory that user owns, so the only
+    remedy offered is running modulith as that user."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    workdir = _planted_project(tmp_path)
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    assert "--user" in str(excinfo.value)
+    assert "make root own" not in str(excinfo.value)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")

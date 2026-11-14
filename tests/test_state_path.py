@@ -9,7 +9,6 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -375,7 +374,8 @@ def test_state_file_rejects_path_races(
             changed_kind == "file" and stat.S_ISREG(info.st_mode)
         )
         if is_selected_kind:
-            return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1)
+            # A whole stat_result: pytest's own fstat calls read its other fields.
+            return os.stat_result((info[0], info.st_ino + 1, *info[2:10]))
         return info
 
     monkeypatch.setattr(os, "fstat", changed_fstat)
@@ -468,6 +468,29 @@ def test_windows_default_state_home_falls_back_below_user_home(
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
     assert _state_path._default_state_home() == tmp_path / "AppData" / "Local"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ACLs")
+def test_an_ancestor_another_user_may_write_through_an_acl_is_rejected(tmp_path: Path) -> None:
+    """Its mode bits pass, but the ACL entry lets that user swap out the
+    private directory below it."""
+    ancestor = tmp_path / "acl"
+    ancestor.mkdir()
+    try:
+        result = subprocess.run(
+            ["setfacl", "-m", f"u:{os.getuid() + 1}:rwx", str(ancestor)],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        pytest.skip("setfacl is not installed")
+    if result.returncode:
+        pytest.skip(f"no POSIX ACL support here: {result.stderr.strip()}")
+
+    with pytest.raises(ConfigurationError, match=rf"{re.escape(str(ancestor))} has an ACL entry"):
+        resolve_state_directory("acme.orders", state_dir=ancestor / "state")
+
+    assert not (ancestor / "state").exists()
 
 
 def test_state_directory_rejects_regular_file_parent_with_configuration_error(

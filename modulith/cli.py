@@ -43,6 +43,7 @@ import traceback
 from collections import defaultdict
 from collections.abc import Coroutine
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 from uuid import UUID
@@ -275,6 +276,17 @@ def _raised_by_sqlalchemy_for_modulith(exc: BaseException) -> bool:
     return False
 
 
+def _runs_an_application_listener(frames: list[tuple[str, str]]) -> bool:
+    """Whether SQLAlchemy's event dispatch called code that is neither
+    SQLAlchemy's nor modulith's, such as the application's ``connect`` hook."""
+    return any(
+        caller.startswith("sqlalchemy.event.")
+        and not callee.startswith("sqlalchemy.")
+        and not _is_modulith_module(callee)
+        for (caller, _), (callee, _) in pairwise(frames)
+    )
+
+
 def _store_failure(exc: Exception) -> str | None:
     """One line for a store whose tables were never created or whose server
     could not be reached, or None for any other error, such as a modulith
@@ -283,8 +295,12 @@ def _store_failure(exc: Exception) -> str | None:
     Reaching the server means opening a connection, so only an error raised
     by a library while one is being opened counts: a refused or failed
     connect, a URL query option the driver rejects (asyncpg raises
-    TypeError), or a failure in the dialect's first queries.
+    TypeError), or a failure in the dialect's first queries. An error from
+    an application listener SQLAlchemy runs on connect is the application's.
+    A SQLite lock held past the busy wait is an operational condition too.
     """
+    from .adapters.db_broker import _is_sqlite_locked
+
     # SQLAlchemy appends the statement and a link on lines of their own.
     message = _redact_urls(str(exc)).partition("\n")[0]
     detail = f"{type(exc).__name__}: {message}"
@@ -293,8 +309,18 @@ def _store_failure(exc: Exception) -> str | None:
             f"the database is missing a table: {detail}. Create the tables with "
             "`modulith migrate` (pass --url when this is not the outbox_url database)."
         )
+    if isinstance(exc, _with_sqlalchemy_errors()) and _is_sqlite_locked(exc):
+        return (
+            f"the database is locked: {detail}. Another process holds its write lock "
+            "past the busy wait; retry once it is done, or stop that process."
+        )
     frames = _traceback_frames(exc)
-    if not frames or _is_modulith_module(frames[-1][0]) or _CONNECTING_FRAMES.isdisjoint(frames):
+    connecting = next((i for i, frame in enumerate(frames) if frame in _CONNECTING_FRAMES), None)
+    if (
+        connecting is None
+        or _is_modulith_module(frames[-1][0])
+        or _runs_an_application_listener(frames[connecting:])
+    ):
         return None
     modules = [module for module, _ in frames]
     if (
@@ -1701,6 +1727,10 @@ def doctor(
         Path(".modulith-baseline.json"),
         help="Ratchet baseline file that boundary health compares violations against.",
     ),
+    log_level: str | None = typer.Option(
+        None,
+        help="debug | info | warning | error | critical (debug logs a failing check's traceback)",
+    ),
 ) -> None:
     """Report architectural and operational health.
 
@@ -1710,9 +1740,13 @@ def doctor(
     Boundary health reads the baseline file `verify --baseline` writes.
     Exits 1 if any check reports an error, so it doubles as a CI gate
     (warnings are reported but pass); 2 on unexpected internal errors.
+    A check that raises reports its error and where it was raised;
+    `--log-level debug` also logs its traceback.
     """
     from .doctor import render_report, run_doctor
 
+    if log_level is not None:
+        _configure_cli_logging(log_level)
     _warn_if_no_modules(_bootstrap_or_exit(inspection=True))
     report = run_doctor(baseline)
     typer.echo(render_report(report))
