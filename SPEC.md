@@ -1124,6 +1124,8 @@ For non-isolated tests, the fixtures handle state reset, but only for the tests 
 
 Activated via `@pytest.mark.modulith_isolated`. The plugin re-invokes pytest on that single test in a child process (an env-var guard prevents recursion) and synthesizes the test report from the child's exit code and the outcome the child records: a skipped or xfailed child stays skipped or xfailed, and a child that runs no test fails. Under pytest-rerunfailures the retries run inside the child, and the child's last attempt decides the outcome. A test in its own process shares no in-process state with the others (the runtime singleton, `sys.modules`, the manifest registry); state outside the interpreter, such as a database, files and ports, is still shared. Cost: a full interpreter + pytest startup per test — fine for integration tests, not for unit tests on save.
 
+The child inherits the parent's options from the ini `addopts`, `PYTEST_ADDOPTS` and the command line, except those that select tests from the cache (`--lf`, `--ff`, `--nf`, `--sw` and their variants), share the parent's `--basetemp`, or write the run's reports (`--junitxml`, `--report-log`, `--html`, `--alluredir`, `--clean-alluredir`): the parent's reports record the child's outcome. Under pytest-xdist the child runs its test in-process (`-n 0`).
+
 Each isolated subprocess is bounded by the `modulith_isolated_timeout` ini option (seconds, default `300`): a hung child is killed and reported as a failure of that one test — with its captured stdout/stderr — instead of blocking the suite forever. Tune it in pytest configuration, e.g.:
 
 ```toml

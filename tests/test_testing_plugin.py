@@ -747,6 +747,153 @@ def test_isolated_child_writes_no_junit_report_under_the_rootdir(
     assert [case.get("name") for case in cases] == ["test_isolated"]
 
 
+def _report_option_source(pytester, monkeypatch, source: str, option: str) -> list[str]:
+    """Put *option* (``--name=value``) in the ini addopts, ``PYTEST_ADDOPTS``
+    (as two tokens) or the returned CLI args, as *source* says."""
+    pytester.makeini("[pytest]\n" + (f"addopts = {option}\n" if source == "ini" else ""))
+    if source == "env":
+        monkeypatch.setenv("PYTEST_ADDOPTS", option.replace("=", " ", 1))
+    return [option] if source == "cli" else []
+
+
+@pytest.mark.parametrize("source", ["ini", "env", "cli"])
+@pytest.mark.parametrize(
+    ("option", "report", "plugin"),
+    [
+        pytest.param("--junitxml", "report.xml", None, id="junitxml"),
+        pytest.param("--html", "report.html", "pytest_html", id="html"),
+    ],
+)
+def test_isolated_child_writes_no_report_wherever_the_option_comes_from(
+    pytester, monkeypatch, source: str, option: str, report: str, plugin: str | None
+) -> None:
+    """A report option reaches the parent from the ini, ``PYTEST_ADDOPTS`` or
+    the CLI; none of them may make the child, run from the rootdir, write a
+    report of its own there."""
+    if plugin is not None:
+        pytest.importorskip(plugin)
+    cli_args = _report_option_source(pytester, monkeypatch, source, f"{option}={report}")
+    pytester.makepyfile(
+        test_report_dir="""
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated():
+            pass
+        """
+    )
+    sub = pytester.mkdir("sub")
+    monkeypatch.chdir(sub)
+
+    result = pytester.runpytest("../test_report_dir.py", *cli_args)
+
+    result.assert_outcomes(passed=1)
+    assert (sub / report).exists()
+    assert not (pytester.path / report).exists()
+
+
+@pytest.mark.parametrize("source", ["ini", "env", "cli"])
+def test_isolated_child_leaves_the_parents_report_log_whole(
+    pytester, monkeypatch, source: str
+) -> None:
+    """pytest-reportlog writes its file as the run goes; a child given the same
+    ``--report-log`` would truncate it and lose the tests reported before."""
+    import json
+
+    pytest.importorskip("pytest_reportlog")
+    cli_args = _report_option_source(pytester, monkeypatch, source, "--report-log=log.jsonl")
+    pytester.makepyfile(
+        test_report_log="""
+        import pytest
+
+        def test_a_before():
+            pass
+
+        @pytest.mark.modulith_isolated
+        def test_b_isolated():
+            pass
+
+        def test_c_after():
+            pass
+        """
+    )
+
+    result = pytester.runpytest(*cli_args)
+
+    result.assert_outcomes(passed=3)
+    lines = (pytester.path / "log.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in lines]
+    calls = [
+        r["nodeid"].split("::")[1]
+        for r in records
+        if r.get("$report_type") == "TestReport" and r["when"] == "call"
+    ]
+    assert calls == ["test_a_before", "test_b_isolated", "test_c_after"]
+
+
+@pytest.mark.parametrize("source", ["ini", "env"])
+def test_isolated_child_runs_in_process_under_an_inherited_xdist_option(
+    pytester, monkeypatch, source: str
+) -> None:
+    """An inherited ``-n`` would make every isolated test start an xdist
+    session of its own; the child runs its one test in-process instead."""
+    pytest.importorskip("xdist")
+    pytester.makeini("[pytest]\n" + ("addopts = -n 2\n" if source == "ini" else ""))
+    if source == "env":
+        monkeypatch.setenv("PYTEST_ADDOPTS", "-n 2")
+    pytester.makepyfile(
+        test_xdist="""
+        import pytest
+
+        def test_inline():
+            pass
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(request):
+            assert not hasattr(request.config, "workerinput"), "ran in an xdist worker"
+        """
+    )
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(passed=2)
+
+
+def test_isolated_child_runs_its_test_under_selection_options_in_pytest_addopts(
+    pytester, monkeypatch
+) -> None:
+    """``PYTEST_ADDOPTS`` reaches the child through the same filter as the ini
+    ``addopts``: inherited as is, ``--lf`` and the other cache-backed selection
+    options make the child exit 4. Its other options still apply."""
+    pytester.makeconftest(
+        """
+        def pytest_addoption(parser):
+            parser.addoption("--flavor", default="plain")
+        """
+    )
+    pytester.makepyfile(
+        test_env_addopts="""
+        import pytest
+
+        def test_deselected():
+            pass
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(request):
+            assert request.config.getoption("flavor") == "spicy"
+        """
+    )
+    monkeypatch.setenv(
+        "PYTEST_ADDOPTS",
+        "--lf --ff --nf --sw --flavor spicy -m 'not slow' "
+        "--deselect test_env_addopts.py::test_deselected",
+    )
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(passed=1, deselected=1)
+
+
 def test_isolated_result_survives_a_test_that_patches_builtins_open(pytester) -> None:
     """The child writes its result while the test's own patches are still
     active, so a test replacing ``builtins.open`` must not break that write."""

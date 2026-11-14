@@ -42,6 +42,7 @@ import inspect
 import json
 import math
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -620,30 +621,37 @@ _CHILD_UNSAFE_FLAGS = {
     "--sw",
     "--sw-reset",
     "--sw-skip",
+    "--clean-alluredir",  # would empty the parent's allure results mid-run
 }
-# Unsafe options that take a value (possibly as a separate argv token). The
-# child runs from the rootdir, so a relative junit path would leave a stray
-# report there; its outcomes reach the parent's report through the result file.
+# Unsafe options that take a value (possibly as a separate argv token). Report
+# options: the child's outcome reaches the parent's reports through the result
+# file, while the child itself, run from the rootdir, would leave a stray report
+# there or truncate one the parent streams to (``--report-log``).
+# shortcut: pytest's own and the common report plugins' output options only;
+# add another plugin's here when it writes a file per run.
 _CHILD_UNSAFE_VALUE_OPTS = {
     "--basetemp",
     "--lfnf",
     "--last-failed-no-failures",
     "--junitxml",
     "--junit-xml",
+    "--report-log",
+    "--html",
+    "--alluredir",
 }
 
 
 def _forwarded_parent_args(config: pytest.Config) -> list[str]:
-    """The parent's ini ``addopts`` and CLI args, in that order (pytest's own),
-    minus positional test targets and options that are meaningless or
-    destructive in the isolated child.
+    """The parent's ini ``addopts``, ``PYTEST_ADDOPTS`` and CLI args, in that
+    order (pytest's own), minus positional test targets and options that are
+    meaningless or destructive in the isolated child.
 
     The child re-runs a single nodeid, so everything else about the parent
     invocation — custom ``pytest_addoption`` flags, ``-m``/``-k`` filters,
     verbosity — must carry over; dropping them would silently revert isolated
     tests to option defaults. The child clears its own ini ``addopts``
-    (``-o addopts=``) so it receives them only through this filter.
-    ``--cov*`` options are forwarded verbatim too
+    (``-o addopts=``) and runs without ``PYTEST_ADDOPTS``, so it receives them
+    only through this filter. ``--cov*`` options are forwarded verbatim too
     but neutralized by the trailing ``--no-cov`` the caller appends: they
     cannot be filtered out here because ``--cov`` takes an optional value
     (``--cov myapp`` is two tokens), so dropping the flag alone would leave a
@@ -655,7 +663,11 @@ def _forwarded_parent_args(config: pytest.Config) -> list[str]:
     positionals = set(config.option.file_or_dir or [])
     forwarded: list[str] = []
     skip_next = False
-    for arg in [*config.getini("addopts"), *config.invocation_params.args]:
+    for arg in [
+        *config.getini("addopts"),
+        *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
+        *config.invocation_params.args,
+    ]:
         if skip_next:
             skip_next = False
             continue
@@ -727,8 +739,9 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     every other case hands control straight back to pytest's default
     protocol, so unmarked tests are completely unaffected.
 
-    The child inherits the parent invocation's CLI arguments (see
-    ``_forwarded_parent_args``) and loads this plugin under the parent's name
+    The child inherits the parent invocation's options (see
+    ``_forwarded_parent_args``), runs in-process under pytest-xdist, and
+    loads this plugin under the parent's name
     (see ``_child_plugin_args``), runs from pytest's rootdir so the nodeid
     resolves regardless of the parent's cwd, and is killed after
     ``modulith_isolated_timeout`` seconds (ini option, default 300) so one
@@ -748,6 +761,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
 
     env = dict(os.environ)
     env[_ISOLATION_GUARD] = "1"
+    env.pop("PYTEST_ADDOPTS", None)  # forwarded, filtered, in argv instead
     argv = [
         sys.executable,
         "-m",
@@ -767,6 +781,9 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # the option does not exist otherwise and pytest would exit the child 4.
     if item.config.pluginmanager.hasplugin("_cov"):
         argv.append("--no-cov")
+    # An inherited -n would start a whole xdist session per isolated test.
+    if item.config.pluginmanager.hasplugin("xdist"):
+        argv.append("--numprocesses=0")
 
     def _outcome() -> dict[str, Any] | None:
         """Run the child; return its skip/xfail/xpass record, or None for a pass."""
