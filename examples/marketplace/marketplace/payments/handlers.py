@@ -23,7 +23,9 @@ async def on_payment_requested(event: PaymentRequested) -> None:
         if first_delivery.first() is None:
             return
 
-        charge = gateway.charge(event.card_token, event.amount_cents)
+        # A failure past this point rolls back the payment row above, and the
+        # redelivery charges again; the order's key makes that a replay.
+        charge = gateway.charge(event.card_token, event.amount_cents, event.order_id)
         await session.execute(
             update(payment)
             .where(payment.c.order_id == event.order_id)

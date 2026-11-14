@@ -1,12 +1,11 @@
-from sqlalchemy import Column, Integer, String, Table
+from sqlalchemy import Column, String, Table
 
 from marketplace.db import metadata
 
 notification = Table(
     "notifications_notification",
     metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("order_id", String, nullable=False, index=True),
-    Column("kind", String, nullable=False),
+    Column("order_id", String, primary_key=True),
+    Column("kind", String, primary_key=True),
     Column("message", String, nullable=False),
 )

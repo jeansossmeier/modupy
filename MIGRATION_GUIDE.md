@@ -360,9 +360,10 @@ store from `outbox_url`: `claim_strategy`, `claim_lease_seconds`,
 alternatives). `sqlite_wal = true` switches a SQLite `outbox_url` database to
 WAL journal mode, so readers no longer block a commit. It is off by default, is
 ignored for other databases, persists in the database file, and cannot be used
-on network filesystems. Any other key in the table is accepted and ignored. An
-application that binds its own store, as the manual wiring below does, passes
-these settings to `outbox.configure()` as keyword arguments.
+on network filesystems. Any other key in the table is rejected at startup with
+a `ConfigurationError` that suggests the closest valid key. An application that
+binds its own store, as the manual wiring below does, passes these settings to
+`outbox.configure()` as keyword arguments.
 
 The raw Alembic command remains the alternative to `modulith migrate`. modupy
 ships its alembic config *inside* the installed package (your project needs no
@@ -527,9 +528,12 @@ listener shapes behave differently:
 Keep listeners inside module packages, and mark an event `@externalized`
 when modules in other workers handle it.
 
-If you have direct cross-module function calls remaining, they will
-break here — that's the cliff that `modulith doctor` was warning about.
-Fix them by migrating to events first.
+Direct cross-module function calls you have left still run, but not where
+they did. A worker imports the module it calls, so the callee runs inside the
+caller's worker, not in the callee module's own worker, and it sees that
+process's copy of the callee's in-memory state: a cache or a setting that the
+callee's own routes change in its worker never reaches the caller. That is the
+cliff `modulith doctor` was warning about. Migrate such calls to events first.
 
 ### Local SHM state and durability
 

@@ -36,7 +36,7 @@ under the ``redis-streams`` scheme (``modulith.adapters.redis_broker``),
 so this example registers ``redis-streams-example`` instead. A
 third-party adapter that intentionally wants to REPLACE a built-in
 scheme must ship under the same scheme name and have the application
-disable the built-in first (``create_plugin_manager(disable=
+disable the built-in before bootstrap (``modulith.configure(disable_plugins=
 ["modulith.adapters.redis_broker"])``); otherwise pick a unique scheme.
 """
 

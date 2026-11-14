@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 
 from marketplace.orders import place_order, status_of
@@ -11,7 +11,7 @@ class NewOrder(BaseModel):
     order_id: str
     customer_id: str
     sku: str
-    quantity: int
+    quantity: int = Field(gt=0)
     card_token: str
     country: str
 
