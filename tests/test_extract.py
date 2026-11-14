@@ -1148,6 +1148,36 @@ def test_extract_ignores_a_sibling_used_through_a_type_checking_import(
     assert not (out_dir / "fakeapp" / "inventory").exists()
 
 
+def test_extract_blocks_a_runtime_use_a_type_checking_import_also_names(
+    make_fake_app, monkeypatch, tmp_path
+):
+    """``fakeapp.inventory.reserve()`` after ``import fakeapp`` runs the sibling,
+    but an ``if TYPE_CHECKING:`` import of it hid that use: extraction passed
+    and the copy failed with ``module 'fakeapp' has no attribute 'inventory'``."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app(
+        {
+            "orders": (
+                "from typing import TYPE_CHECKING\n"
+                "import fakeapp\n"
+                "if TYPE_CHECKING:\n"
+                "    from fakeapp import inventory\n"
+                "def place():\n"
+                "    return fakeapp.inventory.reserve()\n"
+            ),
+            "inventory": "def reserve():\n    return 1\n",
+        },
+        extra_files={"contracts/__init__.py": ""},
+    )
+    out_dir = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+
+    assert result.exit_code == 1, result.output
+    assert "imports declared module(s): inventory (fakeapp/orders/__init__.py:6)" in result.output
+    assert not out_dir.exists()
+
+
 def test_extract_still_blocks_sibling_import_under_version_guard_and_force_overrides(
     make_fake_app, monkeypatch, tmp_path
 ):

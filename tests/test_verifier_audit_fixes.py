@@ -458,6 +458,51 @@ def test_use_of_a_type_checking_module_import_is_not_a_cycle(make_fake_app) -> N
     assert verifier.detect_cycles([_module("orders"), _module("inventory")]) == []
 
 
+def test_a_type_checking_import_does_not_hide_a_runtime_use(make_fake_app) -> None:
+    """A use adds only what the file's imports do not name, and that counted
+    ``if TYPE_CHECKING:`` imports too: under the guard, ``from fakeapp import
+    inventory`` (or ``import fakeapp.inventory.models``) left the runtime
+    ``fakeapp.inventory.reserve()`` without a runtime record, so the cycle and
+    the own-process import went unseen and extract left ``inventory`` out."""
+    from modulith.runtime import _runtime
+
+    make_fake_app(
+        {
+            "orders": """
+            from typing import TYPE_CHECKING
+
+            import fakeapp
+
+            if TYPE_CHECKING:
+                import fakeapp.inventory.models
+                from fakeapp import inventory
+
+            def place():
+                fakeapp.inventory.reserve()
+                return fakeapp.inventory.models.Item()
+            """,
+            "inventory": "from fakeapp.orders import place\n\ndef reserve(): ...\n",
+        },
+        extra_files=_INVENTORY_FILES,
+    )
+    _runtime.configure(package="fakeapp", own_process=["inventory"], auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    mods = [_module("orders"), _module("inventory")]
+
+    runtime = {
+        (r.target_module, r.line) for r in verifier._collect_imports(mods[0]) if not r.type_only
+    }
+    warned = [
+        v.location
+        for v in verifier.modulith_verify_module(mods[0], mods)
+        if v.rule == "own-process-import"
+    ]
+
+    assert {("fakeapp.inventory", 11), ("fakeapp.inventory.models", 12)} <= runtime
+    assert warned == ["fakeapp/orders/__init__.py:11", "fakeapp/orders/__init__.py:12"]
+    assert [v.rule for v in verifier.detect_cycles(mods)] == ["no-cyclic-dependency"]
+
+
 def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,

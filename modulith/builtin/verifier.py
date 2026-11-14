@@ -490,7 +490,8 @@ class _ImportCollector(ast.NodeVisitor):
     modules the file imports; its first other name is the imported name. A
     use adds only what the file's imports do not name, once however often it
     repeats: a public lowercase name of a module the file already imports adds
-    no record. Names are resolved by scope, as Python does: a parameter, a
+    no record. A runtime use counts only runtime imports as naming it, so a
+    type-only import never hides it. Names are resolved by scope, as Python does: a parameter, a
     loop or comprehension variable, an assignment or an ``as`` target that
     reuses an imported module's name is not the module (see ``_Scope``). A
     quoted annotation (``item: "models.Item"``) is read like the unquoted
@@ -540,6 +541,8 @@ class _ImportCollector(ast.NodeVisitor):
         self.generic_visit(node)
         # Resolved last, so an import below the function that uses its name counts.
         imported = {record.target_module for record in self.records}
+        # A type-only import loads nothing, so it never stands in for a runtime use.
+        runtime_imported = {r.target_module for r in self.records if not r.type_only}
         named = {(r.target_module, name) for r in self.records for name in r.imported_names}
         # Repeated uses merge into the first: a runtime use makes it runtime.
         uses: dict[tuple[str, ...], ImportRecord] = {}
@@ -547,8 +550,9 @@ class _ImportCollector(ast.NodeVisitor):
             binding = self._module_binding(scope, parts[0])
             if binding is None:
                 continue
+            counted = imported if type_only or binding[1] else runtime_imported
             for key, record in self._attribute_records(
-                line, parts, type_only, binding, imported, named
+                line, parts, type_only, binding, imported, counted, named
             ):
                 first = uses.setdefault(key, record)
                 first.type_only = first.type_only and record.type_only
@@ -695,17 +699,20 @@ class _ImportCollector(ast.NodeVisitor):
         type_only: bool,
         binding: tuple[str, bool],
         imported: set[str],
+        counted: set[str],
         named: set[tuple[str, str]],
     ) -> list[tuple[tuple[str, ...], ImportRecord]]:
         """The imports an attribute chain on a module name amounts to, keyed
         so that repeated uses share one record.
 
-        A module the file's imports do not name (*imported*) is an import of
-        that module, once per import it goes through and name it starts from.
-        A private or capitalized name the chain reaches is one record per
-        spelling, unless an import names it (*named* ``(module, name)``); its
-        ``via`` is the module itself, whose import is already counted.
-        *binding* is the module the chain's first name is bound to.
+        A module that no import in *counted* names is an import of that
+        module, once per import it goes through and name it starts from: a
+        runtime use counts only the file's runtime imports, a type-only use
+        every import (*imported*). A private or capitalized name the chain
+        reaches is one record per spelling, unless an import names it (*named*
+        ``(module, name)``); its ``via`` is the module itself, whose import is
+        already counted. *binding* is the module the chain's first name is
+        bound to.
         """
         bound, bound_type_only = binding
         target, rest = bound, parts[1:]
@@ -713,7 +720,7 @@ class _ImportCollector(ast.NodeVisitor):
         while rest and (self._is_submodule(target, rest[0]) or f"{target}.{rest[0]}" in imported):
             target, rest = f"{target}.{rest[0]}", rest[1:]
         via = max(
-            (p for p in (*imported, bound) if target == p or target.startswith(f"{p}.")), key=len
+            (p for p in (*counted, bound) if target == p or target.startswith(f"{p}.")), key=len
         )
         # A name only type-only imports bind is absent at runtime: every use is type-only.
         type_only = type_only or bound_type_only
