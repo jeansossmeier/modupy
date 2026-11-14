@@ -173,9 +173,10 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
   existed, modupy kept its revision in `alembic_version`; the next migration
   run moves it over and leaves your revisions there. A revision of yours named
   like one of modupy's (`0001_initial`, `0002_broker_message`) counts as
-  modupy's, and is moved, only if `event_publications` exists without its
-  `claim_owner` column, the state modupy's own install at that revision is in;
-  enabling a named schema reads `public` the same way. After upgrading
+  modupy's, and is moved, only if `event_publications` exists without one of
+  the claim columns `0003` adds (`claim_owner`, `claim_token`, `claim_until`),
+  the state modupy's own install at that revision is in, or one whose `0003`
+  stopped halfway; enabling a named schema reads `public` the same way. After upgrading
   modupy, run `modulith migrate` again before the new version starts: the
   store maps each of its columns on every save, so against a table that lacks
   one each publish fails, and with a bound session that takes the business

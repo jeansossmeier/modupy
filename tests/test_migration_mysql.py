@@ -286,6 +286,23 @@ def test_upgrade_moves_a_legacy_revision_on_real_mysql(clean_mysql, revision: st
     assert _versions(engine, "modulith_alembic_version") == {"0009_outbox_ts_microseconds"}
 
 
+def test_upgrade_moves_a_legacy_0002_whose_0003_stopped_halfway_on_real_mysql(
+    clean_mysql,
+) -> None:
+    """MySQL commits each ALTER, so an interrupted 0003 can leave claim_owner
+    beside 0002_broker_message, which then stayed in alembic_version for good."""
+    url, engine = clean_mysql
+    command.upgrade(_cfg(url), "0002_broker_message")
+    _legacy_alembic_version(engine, "0002_broker_message")
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE event_publications ADD COLUMN claim_owner VARCHAR(255)"))
+
+    command.upgrade(_cfg(url), "head")
+
+    assert "alembic_version" not in inspect(engine).get_table_names()
+    assert _versions(engine, "modulith_alembic_version") == {"0009_outbox_ts_microseconds"}
+
+
 def test_upgrade_from_0002_matches_upgrade_from_base_on_real_mysql(clean_mysql) -> None:
     """0003_outbox_claim_leases.py exists to converge an "existing deployment"
     (one that already ran 0001/0002) onto the identical schema a fresh

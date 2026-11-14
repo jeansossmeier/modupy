@@ -40,6 +40,7 @@ def _version_table(name: str, schema: str | None) -> Table:
 # wrote it, since the chain then runs from base and 0001-0004 skip what exists;
 # a later id is too specific to be an application's own.
 _BEFORE_LEASE_COLUMNS = frozenset({"0001_initial", "0002_broker_message"})
+_LEASE_COLUMNS = frozenset({"claim_owner", "claim_token", "claim_until"})
 
 
 def _chain_written(
@@ -49,15 +50,19 @@ def _chain_written(
 
     Only beside the ``event_publications`` table every chain revision creates,
     and an id before ``0003_outbox_claim_leases`` only while that table lacks
-    the ``claim_owner`` column 0003 adds. Otherwise the table came from
-    ``create_all`` or the application's own migration, and an id such as
-    ``0001_initial`` belongs to the application's own history.
+    one of the claim columns 0003 adds: it adds them last, one by one, so a
+    0003 that stopped halfway on MySQL, which commits each ALTER, leaves some.
+    With all three the table came from ``create_all`` or the application's own
+    migration, and an id such as ``0001_initial`` belongs to the application's
+    own history.
     """
     inspector = inspect(connection)
     if not inspector.has_table("event_publications", schema=schema):
         return frozenset()
-    columns = inspector.get_columns("event_publications", schema=schema)
-    if any(column["name"] == "claim_owner" for column in columns):
+    columns = {
+        column["name"] for column in inspector.get_columns("event_publications", schema=schema)
+    }
+    if _LEASE_COLUMNS <= columns:
         return revisions - _BEFORE_LEASE_COLUMNS
     return revisions
 

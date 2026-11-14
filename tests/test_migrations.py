@@ -732,6 +732,29 @@ def test_upgrade_moves_a_legacy_revision_from_either_side_of_the_lease_columns(
     assert _versions(db, "modulith_alembic_version") == {HEAD}
 
 
+@pytest.mark.parametrize("added", [["claim_owner"], ["claim_owner", "claim_token"]])
+def test_upgrade_moves_a_legacy_0002_whose_0003_stopped_halfway(
+    tmp_path: Path, added: list[str]
+) -> None:
+    """MySQL commits each ALTER, so an interrupted 0003 leaves some of its claim
+    columns beside 0002_broker_message. Keeping that id as the application's
+    left it in alembic_version for good."""
+    db = tmp_path / "half-0003.db"
+    _legacy_install(db, "0002_broker_message", "0002_broker_message")
+    conn = sqlite3.connect(db)
+    try:
+        for column in added:
+            conn.execute(f"ALTER TABLE event_publications ADD COLUMN {column} VARCHAR(64)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    command.upgrade(_cfg(db), "head")
+
+    assert "alembic_version" not in _objects(db, "table")
+    assert _versions(db, "modulith_alembic_version") == {HEAD}
+
+
 def test_upgrade_moves_only_the_modulith_row_out_of_a_shared_alembic_version(
     tmp_path: Path,
 ) -> None:
