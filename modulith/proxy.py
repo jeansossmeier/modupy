@@ -52,6 +52,8 @@ DEFAULT_MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_CONNECTIONS = 1000
 _DOWN_RETRY_SECONDS = 5.0
 DEFAULT_IDENTITY_PROBE_TIMEOUT = 30.0
+# How long a readiness poll waits on each worker's /health.
+_READINESS_PROBE_TIMEOUT = 2.0
 _MAX_HEALTH_BODY_BYTES = 64 * 1024
 _PROBE_MAX_CONNECTIONS = 100
 # Under the 5 s keep-alive uvicorn gives a server by default, and well under the
@@ -360,7 +362,7 @@ def create_proxy_app(
         client
         if client is not None
         else httpx.AsyncClient(
-            timeout=2.0,
+            timeout=_READINESS_PROBE_TIMEOUT,
             limits=httpx.Limits(
                 max_connections=probe_max_connections, keepalive_expiry=_KEEPALIVE_EXPIRY
             ),
@@ -599,7 +601,7 @@ def create_proxy_app(
                 nonce = new_challenge()
                 epoch = rule.identity_epoch(url)
                 try:
-                    resp = await asyncio.wait_for(read_health(url, nonce), 2.0)
+                    resp = await asyncio.wait_for(read_health(url, nonce), _READINESS_PROBE_TIMEOUT)
                 except Exception:
                     rule.mark_down(url)
                     return "unreachable"
