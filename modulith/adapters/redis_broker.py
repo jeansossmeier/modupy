@@ -129,9 +129,12 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SOCKET_TIMEOUT_MARGIN_S = 5.0
 # Most of one consumer's pending entries examined per purge_trimmed_pending call.
 _PURGE_SCAN_LIMIT = 1000
-# Most backlog entries a dead-letter retry leaves. Its script copies up to twice
-# as many per consumer group to count them, so this bounds how long it blocks Redis.
+# Most backlog entries a dead-letter retry leaves.
 _RETRY_MAX_BACKLOG = 1000
+# Most bytes of entries one dead-letter retry script copies, plus one entry: it
+# copies an entry to count it or to re-add it, so this bounds how long the script
+# blocks Redis however large the payloads and however long the backlog.
+_RETRY_SCRIPT_BYTES = 4 * 1024 * 1024
 
 
 def _env(name: str) -> str | None:
@@ -837,42 +840,68 @@ class RedisStreamsBroker:
         stream. Each batch runs as one script, so the room it measures still
         holds when it re-adds, and a dead letter is deleted only after its
         re-add succeeded.
+
+        A script copies every entry it reads, to count it or to re-add it. So
+        it reads one at a time and stops at ``_RETRY_SCRIPT_BYTES``: a count
+        that would copy more counts the backlog as full, and a batch of up to
+        100 dead letters ends early and the next script carries on. Redis 7
+        reports the entries a group has not read as its lag, so only the count
+        from its oldest pending entry, and every count on Redis 6.2, copies.
         """
         newest = await self._client.xrevrange(dead_stream, count=1)
         if not newest:
             return 0, False
         start, moved = "-", 0
         while True:
-            # shortcut: the count copies whole entries, so a backlog of large payloads makes
-            # each script slower; count ids only (XINFO GROUPS lag, Redis 7) if that shows up.
             count, stopped, last = await self._client.eval(
                 """
-                local entries = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[2], 'COUNT', 100)
-                local limit = tonumber(ARGV[4])
-                -- The entries from id on, counted up to the limit only.
+                local limit, budget = tonumber(ARGV[4]), tonumber(ARGV[6])
+                local copied = 0
+                -- The first entry from id to last, or nil; XRANGE copies all of it.
+                local function first(key, id, last)
+                  local entry = redis.call('XRANGE', key, id, last, 'COUNT', 1)[1]
+                  if entry then
+                    for _, value in ipairs(entry[2]) do copied = copied + #value end
+                  end
+                  return entry
+                end
+                -- The entries from id on, counted up to the limit only, or the
+                -- limit once counting them copies more than the budget.
                 local function from(id)
-                  return #redis.call('XRANGE', KEYS[2], id, '+', 'COUNT', limit)
+                  local n = 0
+                  while n < limit do
+                    local entry = first(KEYS[2], id, '+')
+                    if not entry then return n end
+                    if copied > budget then return limit end
+                    n, id = n + 1, '(' .. entry[1]
+                  end
+                  return n
                 end
                 -- A backlog starts at the oldest unread or pending entry, whichever comes
-                -- first: the larger of the two counts.
+                -- first: the larger of the two counts. Redis 7 reports the unread ones as
+                -- the group's lag (false when it cannot tell, absent on 6.2).
                 local backlog = 0
                 local groups = redis.pcall('XINFO', 'GROUPS', KEYS[2])
                 if groups.err or #groups == 0 then
-                  backlog = from('-')
+                  backlog = redis.call('XLEN', KEYS[2])
                 else
                   for _, reply in ipairs(groups) do
                     local group = {}
                     for i = 1, #reply, 2 do group[reply[i]] = reply[i + 1] end
-                    backlog = math.max(backlog, from('(' .. group['last-delivered-id']))
+                    backlog = math.max(
+                      backlog, group['lag'] or from('(' .. group['last-delivered-id']))
                     local pending = redis.call('XPENDING', KEYS[2], group['name'])[2]
                     if pending then backlog = math.max(backlog, from(pending)) end
                   end
                 end
                 local room = limit - backlog
                 local dead_only = {}
-                for i = 6, #ARGV do dead_only[ARGV[i]] = true end
-                local moved = 0
-                for _, entry in ipairs(entries) do
+                for i = 7, #ARGV do dead_only[ARGV[i]] = true end
+                local moved, id, last = 0, ARGV[1], ''
+                for _ = 1, 100 do
+                  if last ~= '' and copied > budget then return {moved, 0, last} end
+                  local entry = first(KEYS[1], id, ARGV[2])
+                  if not entry then return {moved, 0, ''} end
                   local fields, prefix = entry[2], nil
                   for i = 1, #fields, 2 do
                     if fields[i] == 'h:source_prefix' then prefix = fields[i + 1] end
@@ -890,8 +919,9 @@ class RedisStreamsBroker:
                     redis.call('XDEL', KEYS[1], entry[1])
                     moved = moved + 1
                   end
+                  last, id = entry[1], '(' .. entry[1]
                 end
-                return {moved, 0, #entries > 0 and entries[#entries][1] or ''}
+                return {moved, 0, last}
                 """,
                 2,
                 dead_stream,
@@ -901,6 +931,7 @@ class RedisStreamsBroker:
                 self._max_stream_len,
                 limit,
                 self._stream_prefix,
+                _RETRY_SCRIPT_BYTES,
                 *_DEAD_ONLY_FIELDS,
             )
             moved += int(count)
@@ -919,8 +950,9 @@ class RedisStreamsBroker:
         ``DeadLetterRetryRefused`` names them and their groups. Entries are
         re-added oldest first, and only while the entries the stream's group
         has not read and acknowledged, re-adds included, stay at most half of
-        ``max_stream_len`` and at most 1000 (see ``_resubmit``); the same error
-        names a target whose entries it left for want of room. Events published
+        ``max_stream_len``, at most 1000 and, where Redis must copy them to
+        count them, at most 4 MiB (see ``_resubmit``); the same error names a
+        target whose entries it left for want of room. Events published
         after the run trim re-added entries the group has not read yet once
         they fill the rest, as for any backlog. The re-added entry gets a new
         id, so a later dead-lettering of it is not suppressed by the dedup key
@@ -953,8 +985,9 @@ class RedisStreamsBroker:
                     f" Stopped early for want of room: {'; '.join(partial)}. A run re-adds only "
                     "while the entries the consumer group has not read and acknowledged stay at "
                     f"most {limit} (half of max_stream_len={self._max_stream_len}, at most "
-                    f"{_RETRY_MAX_BACKLOG}), so new events fill the rest before a trim reaches "
-                    "them; run it again once the consumers have caught up."
+                    f"{_RETRY_MAX_BACKLOG}) and, where Redis must copy them to count them, at "
+                    f"most {_RETRY_SCRIPT_BYTES // 2**20} MiB, so new events fill the rest before "
+                    "a trim reaches them; run it again once the consumers have caught up."
                 )
             raise DeadLetterRetryRefused(message)
         return resubmitted

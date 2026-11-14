@@ -2159,7 +2159,8 @@ def broker_dead_letter(
     brokers. On redis-streams, `--retry-all` resubmits a target only when
     its stream has one consumer group, and only while the entries its
     consumers have not read and acknowledged, re-adds included, stay at most
-    half of max_stream_len and at most 1000. It exits 1 naming any target it
+    half of max_stream_len, at most 1000 and, where Redis must copy them to
+    count them, at most 4 MiB. It exits 1 naming any target it
     left entries of: run it again once the consumers have caught up. New events
     fill the rest of the stream before a trim reaches those entries; a larger
     burst still trims them, as for any backlog. Run it with the workers'

@@ -23,6 +23,7 @@ import pytest
 
 from modulith import event
 from modulith._consumer import _MAX_DELIVERY_ATTEMPTS, BrokerConsumer
+from modulith.adapters import redis_broker
 from modulith.adapters._dead_letter import DeadLetterRetryRefused
 from modulith.adapters.redis_broker import RedisStreamsBroker
 from modulith.event_bus import InMemoryEventBus
@@ -1119,6 +1120,96 @@ async def test_retry_never_trims_an_entry_still_pending_behind_acknowledged_ones
     assert live == _LIVE
     assert dead == _DEAD
     assert "0 dead-lettered message(s) were resubmitted" in refused
+
+
+_100_KB = b"x" * 100_000
+
+
+async def _large_backlog(redis_client, redis_key_prefix: str, *, pending: bool) -> None:
+    """50 entries of 100 KB in the stream of the one group, all read but
+    unacknowledged when ``pending``, else unread; then one dead letter."""
+    stream = _stream(redis_key_prefix)
+    await redis_client.xgroup_create(stream, "modulith-mod", id="0", mkstream=True)
+    async with redis_client.pipeline(transaction=False) as pipe:
+        for _ in range(50):
+            pipe.xadd(stream, {b"data": _100_KB})
+        pipe.xadd(_dlq(redis_key_prefix), {b"data": b"dead", b"h:event_type": _TARGET.encode()})
+        await pipe.execute()
+    if pending:
+        await redis_client.xreadgroup("modulith-mod", "c:1", {stream: ">"}, count=50)
+
+
+async def test_retry_stops_once_counting_the_backlog_would_copy_more_than_4_mib(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Counting a backlog copies each of its entries inside Redis. 50 pending
+    entries of 100 KB are under the limit of 500, so the script copied all 5 MB
+    to count them, and with 1000 such entries it blocked every other client of
+    Redis for over a second."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=1000)
+    try:
+        await _large_backlog(redis_client, redis_key_prefix, pending=True)
+
+        with pytest.raises(DeadLetterRetryRefused) as refused:
+            await broker.retry_dead_letters()
+
+        assert await redis_client.xlen(_stream(redis_key_prefix)) == 50
+        assert await redis_client.xlen(_dlq(redis_key_prefix)) == 1
+    finally:
+        await broker.close()
+    assert "0 dead-lettered message(s) were resubmitted" in str(refused.value)
+    assert "4 MiB" in str(refused.value)
+
+
+async def test_retry_counts_unread_entries_without_copying_them_on_redis_7(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Redis 7 reports a group's unread entries as its lag, so 5 MB of them
+    leave room for the dead letter; Redis 6.2 copies them to count them."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=1000)
+    try:
+        await _large_backlog(redis_client, redis_key_prefix, pending=False)
+        version = (await redis_client.info("server"))["redis_version"]
+
+        if int(str(version).split(".")[0]) >= 7:
+            assert await broker.retry_dead_letters() == 1
+        else:
+            with pytest.raises(DeadLetterRetryRefused, match="4 MiB"):
+                await broker.retry_dead_letters()
+            assert await redis_client.xlen(_dlq(redis_key_prefix)) == 1
+    finally:
+        await broker.close()
+
+
+async def test_retry_re_adds_large_dead_letters_a_few_per_script_and_every_one(
+    redis_url, redis_client, redis_key_prefix, monkeypatch
+) -> None:
+    """A script copies the dead letters it re-adds too: past the byte budget
+    it ends its batch, and the next script carries on after it."""
+    monkeypatch.setattr(redis_broker, "_RETRY_SCRIPT_BYTES", 10_000)
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=1000)
+    values = [str(value).encode() * (4000 // len(str(value))) for value in range(1, 31)]
+    try:
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for value in values:
+                pipe.xadd(
+                    _dlq(redis_key_prefix), {b"data": value, b"h:event_type": _TARGET.encode()}
+                )
+            await pipe.execute()
+        evals_before = (await redis_client.info("commandstats"))["cmdstat_eval"]["calls"]
+
+        assert await broker.retry_dead_letters() == 30
+
+        evals = (await redis_client.info("commandstats"))["cmdstat_eval"]["calls"] - evals_before
+        live = [
+            fields[b"data"] for _id, fields in await redis_client.xrange(_stream(redis_key_prefix))
+        ]
+        assert await redis_client.xlen(_dlq(redis_key_prefix)) == 0
+    finally:
+        await broker.close()
+    assert live == values
+    # About 4 KB each: three fill a 10 KB batch.
+    assert evals >= 10
 
 
 async def test_retry_with_nothing_dead_returns_zero(

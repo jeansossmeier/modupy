@@ -1839,9 +1839,16 @@ the stream is left for the events published after the run: once they fill it,
 they trim the oldest entries, unread re-adds included, as for any backlog (see
 the Redis durability caveat above). So run it while the consumers are running,
 and with the workers' `MODULITH_STREAM_MAXLEN`: a larger value here lets the
-run leave more than half of the workers' cap unread. The 1000-entry limit keeps
-each of the command's Redis scripts short (a few milliseconds) however long the
-stream is. If Redis does not answer within the client's socket timeout, the
+run leave more than half of the workers' cap unread. Redis copies every entry
+the command counts or re-adds, so each of its Redis scripts copies at most
+4 MiB of entries plus one entry, and how long a script blocks Redis does not
+grow with the stream's length or its payload sizes (measured with 100 KB and
+500 KB payloads: under 35 ms per script on Redis 7.4 and 6.2). Redis 7 reports
+the entries a group has not read as its lag, so it copies only the entries from
+the oldest pending one on to count them; Redis 6.2 copies them all. A backlog it
+would have to copy more than 4 MiB of to count counts as full, so with large
+payloads a run stops sooner: on Redis 6.2 with no consumer reading, about 40
+re-adds of 100 KB. If Redis does not answer within the client's socket timeout, the
 command prints `error: the broker did not answer in time` and exits 1; the
 batch it was waiting on may have finished anyway, so list the dead letters to
 see what is left.
