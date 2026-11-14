@@ -148,7 +148,8 @@ from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Concatenate, ParamSpec, TypeVar, cast
+from typing import Any, Concatenate, NoReturn, ParamSpec, TypeVar, cast
+from urllib.parse import parse_qsl, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from modulith import (
@@ -728,7 +729,7 @@ def _parse_url(url: Any) -> Any:
     try:
         return make_url(url)
     except (ValueError, SQLAlchemyError) as exc:
-        raise _unusable_url_error(url, exc) from exc
+        _raise_unusable_url(url, exc)
 
 
 def _is_sqlite_memory_url(url: Any) -> bool:
@@ -908,7 +909,7 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         engine = create_async_engine(url, **kwargs)
     except (ImportError, ValueError, SQLAlchemyError) as exc:
         # An unknown dialect, or a driver that is not installed or not async.
-        raise _unusable_url_error(url, exc) from exc
+        _raise_unusable_url(url, exc)
     if memory:
         _hold_memory_database(engine)
     if sqlite:
@@ -921,18 +922,30 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
     return engine
 
 
-def _unusable_url_error(url: Any, exc: Exception) -> ConfigurationError:
-    """Report a broker URL no engine can be built for, credentials masked."""
+def _raise_unusable_url(url: Any, exc: Exception) -> NoReturn:
+    """Report a broker URL no engine can be built for, credentials masked, as a
+    ConfigurationError caused by ``exc``.
+
+    A query value can hold a secret, so an ``exc`` that repeats one is named by
+    its parameter instead, and left out of the chain.
+    """
     from sqlalchemy.engine import URL
 
     raw = url.render_as_string(hide_password=True) if isinstance(url, URL) else url
     shown = _redact_broker_url(raw)
     detail = str(exc).replace(raw, shown) if isinstance(raw, str) else str(exc)
-    return ConfigurationError(
+    try:
+        query = parse_qsl(urlsplit(raw).query, keep_blank_values=True)
+    except (TypeError, ValueError):
+        query = []
+    echoed = sorted({key for key, value in query if value and value in detail})
+    if echoed:
+        detail = f"query parameter {', '.join(echoed)} has a value it cannot use"
+    raise ConfigurationError(
         f"broker URL {shown} cannot be used ({type(exc).__name__}: {detail}). Set an async "
         "SQLAlchemy URL such as postgresql+asyncpg://... (broker_options url / "
         "MODULITH_BROKER_URL) and install its driver."
-    )
+    ) from (None if echoed else exc)
 
 
 def _shared_memory_url(url: Any) -> Any:

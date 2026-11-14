@@ -8,6 +8,7 @@ import gc
 import logging
 import sqlite3
 import threading
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -356,6 +357,23 @@ def test_a_broker_url_no_engine_can_be_built_for_names_its_setting_without_the_p
     ) as caught:
         DatabaseBroker(url)
     assert "s3cret" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "parameter"),
+    [
+        ("sqlite+aiosqlite:///b.db?timeout=s3cret", "timeout"),
+        ("sqlite+aiosqlite:///file:b?mode=memory&uri=s3cret", "uri"),
+        ("postgresql+asyncpg://db/app?password=pw&port=s3cret", "port"),
+    ],
+)
+def test_a_broker_url_error_names_the_query_parameter_it_cannot_use_not_its_value(
+    url: str, parameter: str
+) -> None:
+    with pytest.raises(ConfigurationError, match=rf"query parameter {parameter} ") as caught:
+        DatabaseBroker(url)
+    printed = "".join(traceback.format_exception(caught.value))
+    assert "s3cret" not in printed
 
 
 @event
