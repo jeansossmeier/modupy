@@ -977,7 +977,10 @@ the scheme name, SQLite is authoritative: each successful publish commits the
 publication and current delivery rows before a best-effort mmap sequence hint
 is written. The mmap ring contains no payload, subscription, claim, retry, or
 completion state. Torn, missing, stale, wrapped, or incompatible hints only
-delay consumers until their periodic SQLite safety poll.
+delay consumers until their periodic SQLite safety poll. The hint file is
+preallocated where the platform and filesystem allow it, so a full disk
+disables the ring at attach instead of raising `SIGBUS` on a later write;
+copy-on-write filesystems (btrfs, ZFS) can still raise it on a full disk.
 
 Subscriptions are persisted. Every publication is retained for
 `orphan_retention_seconds` (default one hour), so

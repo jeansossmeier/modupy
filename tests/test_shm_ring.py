@@ -274,6 +274,48 @@ def test_every_slot_of_the_hint_file_has_disk_blocks_behind_it(tmp_path: Path) -
         attached.close()
 
 
+@pytest.mark.parametrize("code", ["EOPNOTSUPP", "ENOSYS", "EINVAL"])
+def test_a_filesystem_that_cannot_preallocate_keeps_the_sparse_hint_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    """musl's posix_fallocate fails with EOPNOTSUPP on a filesystem without
+    fallocate (NFSv3, ZFS before 2.2, 9p, many FUSE mounts). The ring stayed
+    unavailable for good there, where the sparse file worked before."""
+    import errno
+
+    def unsupported(fd: int, offset: int, length: int) -> None:
+        raise OSError(getattr(errno, code), os.strerror(getattr(errno, code)))
+
+    monkeypatch.setattr(os, "posix_fallocate", unsupported, raising=False)
+    created = ShmRing(tmp_path / "hints", capacity=8, create=True)
+    attached = ShmRing(tmp_path / "hints", capacity=8)
+    try:
+        assert (created.available, attached.available) == (True, True)
+        assert created.notify(5)
+        assert attached.read_hints() == [5]
+    finally:
+        created.close()
+        attached.close()
+
+
+def test_a_disk_too_full_for_the_hint_file_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    def full(fd: int, offset: int, length: int) -> None:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(os, "posix_fallocate", full, raising=False)
+    ring = ShmRing(tmp_path / "hints", capacity=8, create=True)
+    try:
+        assert not ring.available
+        assert ring.unavailable_reason is not None
+        assert os.strerror(errno.ENOSPC) in ring.unavailable_reason
+    finally:
+        ring.close()
+
+
 def test_close_is_idempotent_and_disables_operations(notifier: ShmRing) -> None:
     notifier.close()
     notifier.close()

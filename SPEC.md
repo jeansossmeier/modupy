@@ -769,7 +769,7 @@ Output is Markdown, written to `MIGRATION.md` or the file `--output` names. An e
 - **Schema drift**: events whose field definitions (name, annotation, default — fingerprinted via AST) changed since the last doctor run. The check is an unconditional fingerprint diff against a cache file (`.modulith-schemas.json`): it flags *every* definition change as the cue to version consciously — it does not read or compare any `schema_version` attribute
 - **Outbox health**: incomplete, completed, and dead-lettered counts
 - **Listener registration coverage**: declared listeners vs actually-registered listeners
-- **SHM notifier**: whether each SHM broker's hint ring actually attached (a `shm_capacity` change on an existing hint file leaves the notifier dead — delivery still works, only slower)
+- **SHM notifier**: whether each SHM broker's hint ring actually attached (a `shm_capacity` change on an existing hint file, or a disk too full to allocate it, leaves the notifier dead — delivery still works, only slower; the warning names the reason)
 - **Actuator token**: under `topology = "processes"`, whether the actuator would start unmounted (`auto` mode, no `MODULITH_ACTUATOR_TOKEN`, non-loopback bind) or refuse to start (`token` mode, no token, reported as an error)
 - **Single-host broker**: a per-host broker (`shm`, or `database` on embedded SQLite) configured under a detected container runtime — a warning under Docker, an error under Kubernetes when `production = true`
 - **Redis retention**: a `redis-streams` `max_stream_len` below the safe minimum, tightened by a live pending+lag backlog query when a client is reachable
@@ -1034,7 +1034,13 @@ authoritative for publications, subscriptions, claims, retries, and completion.
 Every successful publish commits SQLite before writing a best-effort sequence
 hint to the file-backed mmap ring. The ring never contains payload or delivery
 state; missing, torn, stale, wrapped, or incompatible hints fall back to a
-periodic SQLite safety poll.
+periodic SQLite safety poll. The hint file is preallocated with
+`posix_fallocate`, so a disk too full to hold it leaves the notifier
+unavailable (consumers poll) instead of killing a process with `SIGBUS` on a
+later write. A filesystem that cannot preallocate keeps the file sparse, as do
+platforms without `posix_fallocate`. Copy-on-write filesystems (btrfs, ZFS)
+allocate new blocks on every write even after preallocation, so on a full disk
+they can still raise `SIGBUS`; keep the state directory off a full volume.
 
 Publications are retained for `orphan_retention_seconds` (default one hour),
 even after every group has acknowledged them. A consumer group that subscribes
