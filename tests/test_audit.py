@@ -98,8 +98,8 @@ def test_test_directories_are_not_module_candidates(tmp_path: Path) -> None:
 
     A top-level ``tests/`` used to be proposed as a module, so every
     ``from myapp.orders import ...`` in it counted as a cross-module import
-    heading for a boundary violation — punishing a codebase for the one place
-    where reaching across modules is legitimate.
+    heading for a boundary violation. (A ``tests/`` inside a module is part of
+    that module, which the verifier checks.)
     """
     root = tmp_path / "myapp"
     _write(root, "__init__.py", "")
@@ -108,7 +108,6 @@ def test_test_directories_are_not_module_candidates(tmp_path: Path) -> None:
     _write(root, "inventory/__init__.py", "")
     _write(root, "inventory/stock.py", "def reserve(): ...\n")
     _write(root, "tests/test_orders.py", "from myapp.inventory.stock import reserve\n")
-    _write(root, "orders/tests/test_service.py", "from myapp.inventory.stock import reserve\n")
 
     result = audit_codebase(root)
 
@@ -118,7 +117,6 @@ def test_test_directories_are_not_module_candidates(tmp_path: Path) -> None:
     # Test files are excluded from the scan entirely, not merely unattributed.
     scanned = {p.name for files in result.proposed_modules.values() for p in files}
     assert "test_orders.py" not in scanned
-    assert "test_service.py" not in scanned
 
 
 def test_relative_cross_module_import_is_detected(tmp_path: Path) -> None:
@@ -669,8 +667,9 @@ def test_single_module_candidate_report_withholds_the_score(tmp_path: Path) -> N
 def test_audit_cli_warns_on_single_module_candidate(tmp_path: Path) -> None:
     root = tmp_path / "solo"
     _write(root, "__init__.py", "")
-    _write(root, "a.py", "from solo.b import thing\n")
-    _write(root, "b.py", "thing = 1\n")
+    _write(root, "core/__init__.py", "")
+    _write(root, "core/a.py", "from solo.core.b import thing\n")
+    _write(root, "core/b.py", "thing = 1\n")
 
     result = runner.invoke(app, ["audit", str(root), "--output", str(tmp_path / "M.md")])
 
@@ -848,7 +847,8 @@ def test_explicit_path_is_audited_as_given(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert f"audited {services.resolve()}\n" in result.stdout
     report = (tmp_path / "M.md").read_text(encoding="utf-8")
-    assert "- `services` (2 files)" in report
+    # Files directly in the audited directory belong to no module.
+    assert "- `services`" not in report
     assert "- `core` (1 file)" in report
 
 
