@@ -111,6 +111,38 @@ jobs:
             exit 1
           fi
 
+  pytest-floor:
+    name: pytest plugin on pytest ${{ matrix.pytest-version }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The `test` extra's pytest floor, and the last pytest that does not
+        # read @file arguments: every other job resolves the newest pytest.
+        pytest-version: ["7.4", "8.1"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install project on the old pytest
+        run: uv pip install --system -e ".[test-suite]" "pytest==${{ matrix.pytest-version }}.*"
+
+      - name: Run the pytest plugin's tests
+        run: >-
+          pytest -m "not integration" -v --tb=short
+          tests/test_testing_plugin.py
+          tests/test_testing_scenario.py
+          tests/test_example_adapters.py
+
   shm:
     name: focused SHM (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}

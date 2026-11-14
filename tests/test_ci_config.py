@@ -321,6 +321,28 @@ def test_plugin_job_runs_the_plugin_tests_and_fails_on_a_skip(tmp_path: Path) ->
         assert (result.returncode == 0) is green, f"{label}:\n{result.stdout}\n{result.stderr}"
 
 
+def test_pytest_floor_job_runs_the_plugin_tests_on_the_test_extras_floor() -> None:
+    """Every other job resolves the newest pytest, so only this one runs the
+    pytest plugin on the oldest pytest the ``test`` extra accepts."""
+    (pytest_requirement,) = (
+        Requirement(r) for r in _optional_dependencies()["test"] if Requirement(r).name == "pytest"
+    )
+    (floor,) = (s.version for s in pytest_requirement.specifier if s.operator == ">=")
+    job = _jobs()["pytest-floor"]
+    assert job["strategy"]["matrix"]["pytest-version"][0] == floor
+    runs = [step["run"] for step in _job_steps("pytest-floor") if isinstance(step.get("run"), str)]
+    pin = "pytest==${{ matrix.pytest-version }}.*"
+    assert any(
+        _has_shell_command(run, ["uv", "pip", "install", "--system", "-e", ".[test-suite]", pin])
+        for run in runs
+    ), "pytest-floor job must install the suite extra on the matrix's pytest"
+    assert any(
+        _has_shell_command(run, ["pytest", "-m", "not integration", "-v", "--tb=short"])
+        and "tests/test_testing_plugin.py" in run
+        for run in runs
+    ), "pytest-floor job must run tests/test_testing_plugin.py"
+
+
 def test_standalone_tool_pins_mirror_pyproject() -> None:
     """No constraint drift between ci.yml and pyproject.
 
