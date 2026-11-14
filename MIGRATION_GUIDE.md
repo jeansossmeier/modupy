@@ -528,9 +528,12 @@ listener shapes behave differently:
 Keep listeners inside module packages, and mark an event `@externalized`
 when modules in other workers handle it.
 
-If you have direct cross-module function calls remaining, they will
-break here — that's the cliff that `modulith doctor` was warning about.
-Fix them by migrating to events first.
+Direct cross-module function calls you have left still run, but not where
+they did. A worker imports the module it calls, so the callee runs inside the
+caller's worker, not in the callee module's own worker, and it sees that
+process's copy of the callee's in-memory state: a cache or a setting that the
+callee's own routes change in its worker never reaches the caller. That is the
+cliff `modulith doctor` was warning about. Migrate such calls to events first.
 
 ### Local SHM state and durability
 
