@@ -629,9 +629,11 @@ def _on_owning_loop(
 
     The owning loop must stay running and unblocked: a submitted call waits on
     it. An owner that stops before serving the call fails the caller with a
-    ``RuntimeError``; an owner that stays running but does not serve it within
+    ``RuntimeError``; an owner that stays running but does not start it within
     ``_CROSS_LOOP_WAIT_SECONDS`` fails it with a ``TimeoutError``. Either way
-    the submitted call is cancelled.
+    the submitted call is cancelled. A started call is not timed: it runs as
+    long as it would on the owning loop, such as a publish under the ``wait``
+    no-subscriber policy.
     """
 
     @functools.wraps(method)
@@ -644,8 +646,8 @@ def _on_owning_loop(
     return run
 
 
-# Longest a call waits for the loop that owns the engine before failing; far
-# above any legitimate call, since a stopped owner never resumes.
+# Longest a call waits for the loop that owns the engine to start it before
+# failing; far above any legitimate delay, since a stopped owner never resumes.
 _CROSS_LOOP_WAIT_SECONDS = 30.0
 # How often a waiting call re-checks that the owning loop still runs.
 _OWNER_POLL_SECONDS = 0.1
@@ -658,7 +660,10 @@ async def _run_on_loop(
     stopped = RuntimeError(
         f"The event loop that owns the DatabaseBroker engine stopped before it served {name}."
     )
+    # Queued ahead of the call, so it is set once the owner gets to the call.
+    picked_up = threading.Event()
     try:
+        owner.call_soon_threadsafe(picked_up.set)
         future = asyncio.run_coroutine_threadsafe(coro, owner)
     except RuntimeError:
         coro.close()
@@ -668,7 +673,8 @@ async def _run_on_loop(
     deadline = clock.time() + _CROSS_LOOP_WAIT_SECONDS
     try:
         while True:
-            remaining = deadline - clock.time()
+            # A call the owner has started runs as long as it would there.
+            remaining = math.inf if picked_up.is_set() else deadline - clock.time()
             done, _ = await asyncio.wait(
                 {wrapped}, timeout=max(0.0, min(_OWNER_POLL_SECONDS, remaining))
             )

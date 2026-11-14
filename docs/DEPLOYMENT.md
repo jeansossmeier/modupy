@@ -628,8 +628,10 @@ This has two consequences:
   ownership and drops the old connection pool without closing its connections,
   which belong to the stopped loop. A call submitted to a running owner that
   stops before serving it fails with a `RuntimeError`. A call to an owner that
-  keeps running but does not serve it within 30 seconds fails with a
-  `TimeoutError`. Neither wait is configurable.
+  keeps running but does not start it within 30 seconds fails with a
+  `TimeoutError`. Neither wait is configurable. Once the owner starts a call,
+  it runs as long as it would there, so a publish under the `wait`
+  no-subscriber policy keeps its full `no_subscriber_wait_timeout_seconds`.
 
 modupy logs one warning the first time a call arrives from a second loop.
 

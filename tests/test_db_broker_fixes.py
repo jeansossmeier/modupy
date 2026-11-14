@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pytest
 from sqlalchemy import select
 
+import modulith.adapters.db_broker as db_broker_module
 from modulith import event
-from modulith.adapters.db_broker import DatabaseBroker, DatabaseConsumer, broker_schema
+from modulith.adapters.db_broker import (
+    DatabaseBroker,
+    DatabaseConsumer,
+    NoSubscribersError,
+    broker_schema,
+)
 from modulith.event_bus import InMemoryEventBus
 from modulith.serializers import JsonEventSerializer
 
@@ -169,3 +177,64 @@ async def test_consumer_never_reclaims_a_row_its_listener_still_runs_after_a_pee
         await broker.close()
 
     assert (calls, max_running) == (2, 1)
+
+
+def _owner_loop(broker: DatabaseBroker) -> tuple[asyncio.AbstractEventLoop, threading.Thread]:
+    """A thread whose loop uses the broker first, so it owns the engine."""
+    ready = threading.Event()
+    box: list[asyncio.AbstractEventLoop] = []
+
+    def run() -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(broker.subscribed_groups())
+            box.append(loop)
+            ready.set()
+            loop.run_forever()
+            leftover = asyncio.all_tasks(loop)
+            for task in leftover:
+                task.cancel()
+            if leftover:
+                loop.run_until_complete(asyncio.gather(*leftover, return_exceptions=True))
+        finally:
+            ready.set()
+            loop.close()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert ready.wait(10) and box
+    return box[0], thread
+
+
+async def test_cross_loop_publish_keeps_its_wait_policy_past_the_hand_off_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(db_broker_module, "_CROSS_LOOP_WAIT_SECONDS", 0.3)
+    broker = DatabaseBroker(
+        f"sqlite+aiosqlite:///{tmp_path / 'b.db'}",
+        no_subscriber_policy="wait",
+        no_subscriber_wait_timeout_seconds=1.0,
+    )
+    owner, thread = _owner_loop(broker)
+    clock = asyncio.get_running_loop()
+    try:
+        started = clock.time()
+        with pytest.raises(NoSubscribersError):
+            await broker.publish("orders.placed", b"{}", {"event_type": "x.Y"})
+        assert clock.time() - started >= 1.0
+
+        async def subscribe_later() -> None:
+            await asyncio.sleep(0.6)
+            await broker.subscribe(["orders.placed"], "modulith-billing")
+
+        await asyncio.gather(
+            broker.publish("orders.placed", b"{}", {"event_type": "x.Y"}), subscribe_later()
+        )
+        rows = await broker.claim_batch(
+            "modulith-billing", batch_size=10, consumer_name="c", targets=["orders.placed"]
+        )
+        assert len(rows) == 1
+        await broker.close()
+    finally:
+        owner.call_soon_threadsafe(owner.stop)
+        await asyncio.to_thread(thread.join, 10)
