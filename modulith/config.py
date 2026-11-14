@@ -1135,7 +1135,13 @@ def _validate_broker_env_names() -> None:
     every built-in broker's options, since the CLI forwards a configuration's
     options to its workers under these names. A name close to none stays free,
     as an unknown subtable does: the environment is shared with other tools.
+
+    A worker ``modulith run`` supervises skips the check: it inherits the
+    environment its supervisor checked, plus a ``MODULITH_BROKER_<KEY>`` the
+    CLI made from every broker_options key, a third-party broker's included.
     """
+    if os.environ.get("MODULITH_SUPERVISOR_PID"):
+        return
     options = sorted(_ALL_BUILTIN_BROKER_OPTION_KEYS)
     known = {option.upper() for option in options}
     suggestions = []
