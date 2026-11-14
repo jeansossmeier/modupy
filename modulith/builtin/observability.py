@@ -310,12 +310,15 @@ def _detect_calling_module() -> str:
     """Best-effort: which application module called ``publish()``.
 
     Walks the call stack for the first frame whose module is under the
-    configured application package and isn't modulith itself. Returns
+    configured application package and isn't modulith itself, then the
+    stack of the thread that called ``publish_sync()``, whose dispatch runs
+    on another thread. Returns
     ``"unknown"`` if detection fails — observability must never block or
     perturb business logic over best-effort metadata.
     """
     try:
         from ..runtime import _runtime
+        from ..sync import _module_names, _publish_sync_callers
 
         cfg = _runtime.config
         app_package = cfg.package if cfg is not None else None
@@ -324,19 +327,13 @@ def _detect_calling_module() -> str:
 
         import sys
 
-        depth = 1
-        while True:
-            try:
-                frame = sys._getframe(depth)
-            except ValueError:
-                break
-            name = str(frame.f_globals.get("__name__", ""))
-            is_modulith_internal = name == "modulith" or name.startswith("modulith.")
-            if (
-                name == app_package or name.startswith(app_package + ".")
-            ) and not is_modulith_internal:
-                return name
-            depth += 1
+        for names in (_module_names(sys._getframe(1)), _publish_sync_callers.get()):
+            for name in names:
+                is_modulith_internal = name == "modulith" or name.startswith("modulith.")
+                if (
+                    name == app_package or name.startswith(app_package + ".")
+                ) and not is_modulith_internal:
+                    return name
     except Exception:  # pragma: no cover - detection is best-effort only
         logger.debug("calling-module detection failed", exc_info=True)
     return "unknown"

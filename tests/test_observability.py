@@ -515,6 +515,53 @@ async def test_publish_span_carries_calling_module(make_fake_app, span_exporter)
     assert publish_span.attributes["event.module"] == "fakeapp.orders"
 
 
+def test_publish_sync_span_carries_calling_module(make_fake_app, span_exporter) -> None:
+    """publish_sync() names its calling module too, although it dispatches on
+    another thread whose stack holds none of the caller's frames (the
+    attribute was ``"unknown"`` for every publish_sync()). The nested path —
+    a sync listener's own publish_sync() — names the listener's module."""
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event, publish_sync
+
+                @event
+                @dataclass(frozen=True)
+                class SyncModPing:
+                    n: int
+
+                def go() -> None:
+                    publish_sync(SyncModPing(n=1))
+            """,
+            "inventory": """
+                from dataclasses import dataclass
+                from modulith import event, listener, publish_sync
+                from fakeapp.orders import SyncModPing
+
+                @event
+                @dataclass(frozen=True)
+                class SyncModReserved:
+                    n: int
+
+                @listener
+                def reserve(evt: SyncModPing) -> None:
+                    publish_sync(SyncModReserved(n=evt.n))
+            """,
+        }
+    )
+    configure(package="fakeapp")
+    import fakeapp.orders as orders
+
+    orders.go()
+
+    modules = {
+        span.attributes["event.type"].rsplit(".", 1)[-1]: span.attributes["event.module"]
+        for span in _spans_by_name(span_exporter, "modulith.event.publish")
+    }
+    assert modules == {"SyncModPing": "fakeapp.orders", "SyncModReserved": "fakeapp.inventory"}
+
+
 async def test_publish_span_carries_calling_module_for_modulith_prefixed_app_package(
     make_fake_app, span_exporter
 ) -> None:

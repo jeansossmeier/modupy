@@ -23,8 +23,10 @@ import functools
 import inspect
 import logging
 import os
+import sys
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
+from types import FrameType
 from typing import Any
 
 logger = logging.getLogger("modulith.sync")
@@ -148,6 +150,22 @@ _in_sync_listener: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_modulith_in_sync_listener", default=False
 )
 
+# The modules on publish_sync()'s caller's stack, innermost first, set in the
+# context its dispatch copies. The dispatch runs on another thread, whose
+# stack holds none of the caller's frames, so observability's calling-module
+# detection reads these. Names, not the frame: a task a listener starts keeps
+# a copy of the context, and with it the frame's locals, for as long as it runs.
+_publish_sync_callers: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "_modulith_publish_sync_callers", default=()
+)
+
+
+def _module_names(frame: FrameType | None) -> Iterator[str]:
+    """The module of each frame from ``frame`` outwards."""
+    while frame is not None:
+        yield str(frame.f_globals.get("__name__", ""))
+        frame = frame.f_back
+
 
 def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
     """Publish an event from synchronous code.
@@ -228,11 +246,14 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
 
     coro = _runtime.publish(event)
 
-    if _in_sync_listener.get():
-        _run_nested_dispatch(coro, event, timeout)
-        return
-
-    future = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
+    token = _publish_sync_callers.set(tuple(_module_names(sys._getframe(1))))
+    try:
+        if _in_sync_listener.get():
+            _run_nested_dispatch(coro, event, timeout)
+            return
+        future = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
+    finally:
+        _publish_sync_callers.reset(token)
 
     try:
         future.result(timeout=timeout)
