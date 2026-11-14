@@ -50,12 +50,13 @@ be an infinite loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import math
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from ._health_failures import HealthFailures
@@ -169,6 +170,34 @@ def listened_event_type_name(event_type: str, bus: Any) -> str | None:
     return f"{resolved.__module__}.{resolved.__qualname__}"
 
 
+class StartLock:
+    """Runs a consumer's overlapping start() calls one after another, and tells
+    each whether a stop() came after it was called.
+
+    An asyncio.Lock binds to the first event loop it waits on, so each running
+    loop gets its own: a consumer can be started again under a new loop.
+    """
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stops = 0
+
+    def stopped(self) -> None:
+        """Record a stop(): no start() called before it may launch anything."""
+        self._stops += 1
+
+    @contextlib.asynccontextmanager
+    async def held(self) -> AsyncIterator[Callable[[], bool]]:
+        """Hold the lock; yield a check of whether a stop() came after this call."""
+        stops = self._stops
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._lock, self._loop = asyncio.Lock(), loop
+        async with self._lock:
+            yield lambda: self._stops != stops
+
+
 class BrokerConsumer:
     """Drives one worker's subscribed broker streams into its local bus."""
 
@@ -208,7 +237,7 @@ class BrokerConsumer:
         self._retry_backoff_base_s = retry_backoff_base_seconds
         self._retry_backoff_cap_s = retry_backoff_cap_seconds
         self._task: asyncio.Task[None] | None = None
-        self._start_lock = asyncio.Lock()
+        self._start_lock = StartLock()
         self._stopping = False
         self._health = ConsumerHealth(ready=False, status="stopped")
         self._read_started_at: float | None = None
@@ -230,12 +259,14 @@ class BrokerConsumer:
         No-op (no background task) when the worker consumes nothing — a leaf
         module with no @listener has no streams to read — and while the loop
         is already running. Overlapping calls run one after another, so the
-        later one finds the loop the first started.
+        later one finds the loop the first started, and one that a stop() came
+        after starts nothing.
         """
-        async with self._start_lock:
-            await self._start()
+        async with self._start_lock.held() as stopped_since:
+            if not stopped_since():
+                await self._start(stopped_since)
 
-    async def _start(self) -> None:
+    async def _start(self, stopped_since: Callable[[], bool]) -> None:
         if self._task is not None and not self._task.done():
             logger.debug("consumer %r already started — ignoring re-start", self._consumer_name)
             return
@@ -254,10 +285,13 @@ class BrokerConsumer:
             for target in self._targets:
                 await self._broker.ensure_group(target, self._group)
                 await self._reclaim(target)
+            if stopped_since():
+                return
             self._task = asyncio.create_task(self._run())
             self._task.add_done_callback(self._on_task_done)
         except Exception as exc:
-            self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
+            if not stopped_since():
+                self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
             raise
         if self._health.status == "starting":
             self._health = ConsumerHealth(ready=True, status="ready")
@@ -285,6 +319,7 @@ class BrokerConsumer:
         running one could read again and recreate the identity), and a failure
         is logged without failing the stop.
         """
+        self._start_lock.stopped()
         self._stopping = True
         if self._task is not None:
             task = self._task

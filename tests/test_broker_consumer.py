@@ -438,6 +438,43 @@ async def test_overlapping_starts_launch_one_poll_loop_that_stop_ends() -> None:
     assert broker.inflight == 0
 
 
+class _SlowGroupBroker(InjectableBroker):
+    async def ensure_group(self, target: str, group: str | None = None) -> None:
+        await asyncio.sleep(0.02)
+        await super().ensure_group(target, group)
+
+
+async def test_a_stop_during_overlapping_starts_leaves_no_poll_loop() -> None:
+    """start(), start(), then stop() while the first awaits the consumer group:
+    the second start, held behind the first, launched a loop after stop()
+    returned, and health said "failed"."""
+    consumer = _make_consumer(_SlowGroupBroker(), targets=["t"])
+
+    starts = [asyncio.create_task(consumer.start()) for _ in range(2)]
+    await asyncio.sleep(0.005)
+    await consumer.stop()
+    await asyncio.gather(*starts)
+    await asyncio.sleep(0.05)
+
+    assert consumer._task is None
+    assert consumer.health().status == "stopped"
+
+
+def test_overlapping_starts_work_again_under_a_new_event_loop() -> None:
+    """The start lock bound itself to the first loop it waited on, so
+    overlapping starts under a second ``asyncio.run`` raised RuntimeError."""
+    consumer = _make_consumer(_SlowGroupBroker(), targets=["t"])
+
+    async def overlapping_starts_then_stop() -> None:
+        await asyncio.gather(consumer.start(), consumer.start())
+        await consumer.stop()
+
+    asyncio.run(overlapping_starts_then_stop())
+    asyncio.run(overlapping_starts_then_stop())
+
+    assert consumer.health().status == "stopped"
+
+
 # ---------------------------------------------------------------------------
 # NOGROUP must trigger group re-creation, not a permanent stall
 # ---------------------------------------------------------------------------
@@ -756,6 +793,47 @@ async def test_overlapping_polling_starts_launch_one_poll_loop_that_stop_ends() 
 
     assert broker.max_inflight == 1
     assert broker.inflight == 0
+
+
+class _SlowSubscribeBroker(FakePollingBroker):
+    async def subscribe(self, targets: list[str], group: str) -> None:
+        await asyncio.sleep(0.02)
+
+
+async def _short_idle_wait(delay: float) -> None:
+    await asyncio.sleep(0.001)
+
+
+async def test_a_stop_during_overlapping_polling_starts_leaves_no_poll_loop() -> None:
+    """As for BrokerConsumer: a stop() while the first of two starts awaited
+    the subscription left the second one's loop running."""
+    consumer = _make_polling_consumer(
+        _SlowSubscribeBroker(), poll_interval_s=0.01, max_attempts=3, idle_wait=_short_idle_wait
+    )
+
+    starts = [asyncio.create_task(consumer.start()) for _ in range(2)]
+    await asyncio.sleep(0.005)
+    await consumer.stop()
+    await asyncio.gather(*starts)
+    await asyncio.sleep(0.05)
+
+    assert consumer._task is None
+    assert consumer.health().status == "stopped"
+
+
+def test_overlapping_polling_starts_work_again_under_a_new_event_loop() -> None:
+    consumer = _make_polling_consumer(
+        _SlowSubscribeBroker(), poll_interval_s=0.01, max_attempts=3, idle_wait=_short_idle_wait
+    )
+
+    async def overlapping_starts_then_stop() -> None:
+        await asyncio.gather(consumer.start(), consumer.start())
+        await consumer.stop()
+
+    asyncio.run(overlapping_starts_then_stop())
+    asyncio.run(overlapping_starts_then_stop())
+
+    assert consumer.health().status == "stopped"
 
 
 # ---------------------------------------------------------------------------
