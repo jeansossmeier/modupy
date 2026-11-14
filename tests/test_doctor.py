@@ -843,6 +843,26 @@ def test_split_readiness_does_not_penalize_contracts_imports(make_fake_app) -> N
     assert "no cross-module interactions" in check.summary
 
 
+def test_split_readiness_counts_an_import_once_however_often_it_is_used(make_fake_app) -> None:
+    """Each ``payments.Gateway()`` after ``from fakeapp import payments`` was
+    counted as one more direct import: 4 instead of 1."""
+    make_fake_app(
+        {
+            "payments": "class Gateway: ...\n",
+            "orders": """
+                from fakeapp import payments
+
+                def charge_all():
+                    return [payments.Gateway(), payments.Gateway(), payments.Gateway()]
+            """,
+        }
+    )
+    configure(package="fakeapp")
+
+    check = _check(run_doctor(), "process-split readiness")
+    assert check.details == ["orders: 1 direct cross-module import(s)"]
+
+
 def test_schema_drift_detects_default_value_change(make_fake_app, tmp_path) -> None:
     # Adding a default (required → optional) is a wire-compatibility change even
     # though the annotation text is unchanged — the fingerprint must catch it.
