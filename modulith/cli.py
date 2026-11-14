@@ -58,7 +58,13 @@ except ImportError:
     sys.exit(1)
 
 from .builtin import outbox, verifier
-from .config import ConfigurationError, _find_pyproject, _redact_urls, load_configuration
+from .config import (
+    ConfigurationError,
+    _find_pyproject,
+    _read_pyproject_bytes,
+    _redact_urls,
+    load_configuration,
+)
 from .discovery import _detect_from_pyproject_name
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
@@ -117,8 +123,15 @@ def _add_project_root_to_syspath() -> None:
     Idempotent, and deliberately at the front: a root already on ``sys.path``
     is left where it is, so ``python -m modulith.cli`` and an application
     installed into site-packages both keep the resolution order they had.
+
+    An untrusted pyproject.toml above the working directory adds nothing:
+    each command that reads the configuration reports the refusal, and
+    ``--help`` or ``--version`` still work.
     """
-    pyproject = _find_pyproject()
+    try:
+        pyproject = _find_pyproject()
+    except ConfigurationError:
+        return
     if pyproject is None:
         return
     root = str(pyproject.parent)
@@ -151,11 +164,11 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
     if not _runtime._bootstrapped:
         try:
             resolved = load_configuration(**_runtime._config_overrides)
+            pkg = resolved.package or _detect_from_pyproject_name()
         except ConfigurationError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(code=1) from None
         if resolved.package is None:
-            pkg = _detect_from_pyproject_name()
             if pkg is None:
                 typer.echo(
                     "error: could not determine the application package. Set "
@@ -189,7 +202,11 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
         raise typer.Exit(code=1) from None
     except _with_sqlalchemy_errors(ImportError) as exc:
         # A broker URL naming an unknown dialect or an uninstalled driver fails
-        # inside the adapter's engine construction: an environment error.
+        # inside the adapter's engine construction: an environment error. The
+        # same error from a plugin's or the application's own code keeps the
+        # traceback that names its file.
+        if not _raised_by_sqlalchemy_for_modulith(exc):
+            raise
         typer.echo(
             f"error: could not bootstrap the application: {type(exc).__name__}: "
             f"{_redact_urls(str(exc))}. Check the configured broker and outbox URLs "
@@ -211,15 +228,95 @@ def _with_sqlalchemy_errors(*errors: type[Exception]) -> tuple[type[Exception], 
 
 def _run_against_database(coro: Coroutine[Any, Any, _T]) -> _T:
     """``asyncio.run`` for a command that reads or writes a broker or outbox
-    database, exiting 1 when that database cannot be reached."""
+    store, exiting 1 when that store's server cannot be reached."""
     try:
         return asyncio.run(coro)
-    except _with_sqlalchemy_errors(OSError) as exc:
-        typer.echo(
-            f"error: could not reach the database: {type(exc).__name__}: {_redact_urls(str(exc))}",
-            err=True,
-        )
+    except Exception as exc:
+        failure = _store_failure(exc)
+        if failure is None:
+            raise
+        typer.echo(f"error: {failure}", err=True)
         raise typer.Exit(code=1) from None
+
+
+# Frames on the stack only while a connection is being opened: SQLAlchemy's
+# pool runs the driver's connect and the dialect's first queries in __connect.
+_CONNECTING_FRAMES = frozenset(
+    {
+        ("sqlalchemy.pool.base", "__connect"),
+        ("redis.asyncio.connection", "connect"),
+        ("redis.asyncio.connection", "make_connection"),
+    }
+)
+
+
+def _traceback_frames(exc: BaseException) -> list[tuple[str, str]]:
+    """The ``(module, function)`` of each frame ``exc`` unwound, outermost first."""
+    return [
+        (str(frame.f_globals.get("__name__", "")), frame.f_code.co_name)
+        for frame, _ in traceback.walk_tb(exc.__traceback__)
+    ]
+
+
+def _is_modulith_module(name: str) -> bool:
+    return name == "modulith" or name.startswith("modulith.")
+
+
+def _raised_by_sqlalchemy_for_modulith(exc: BaseException) -> bool:
+    """Whether SQLAlchemy raised ``exc`` in a call straight from modulith's own
+    code, as when an adapter builds an engine from a configured URL."""
+    library_frames = 0
+    for module, _ in reversed(_traceback_frames(exc)):
+        if _is_modulith_module(module):
+            return library_frames > 0
+        if not module.startswith(("sqlalchemy.", "importlib.")):
+            return False
+        library_frames += 1
+    return False
+
+
+def _store_failure(exc: Exception) -> str | None:
+    """One line for a store whose tables were never created or whose server
+    could not be reached, or None for any other error, such as a modulith
+    bug, whose traceback stays.
+
+    Reaching the server means opening a connection, so only an error raised
+    by a library while one is being opened counts: a refused or failed
+    connect, a URL query option the driver rejects (asyncpg raises
+    TypeError), or a failure in the dialect's first queries.
+    """
+    # SQLAlchemy appends the statement and a link on lines of their own.
+    message = _redact_urls(str(exc)).partition("\n")[0]
+    detail = f"{type(exc).__name__}: {message}"
+    if _is_missing_table(exc):
+        return (
+            f"the database is missing a table: {detail}. Create the tables with "
+            "`modulith migrate` (pass --url when this is not the outbox_url database)."
+        )
+    frames = _traceback_frames(exc)
+    if not frames or _is_modulith_module(frames[-1][0]) or _CONNECTING_FRAMES.isdisjoint(frames):
+        return None
+    modules = [module for module, _ in frames]
+    if (
+        isinstance(exc, TypeError)
+        and "'sslmode'" in str(exc)
+        and any("asyncpg" in m for m in modules)
+    ):
+        detail += " (asyncpg takes ssl=require in the URL, not sslmode=require)"
+    server = "Redis" if any(m.startswith("redis.") for m in modules) else "the database"
+    return f"could not reach {server}: {detail}"
+
+
+def _is_missing_table(exc: Exception) -> bool:
+    """Whether the database answered that a table does not exist."""
+    if not isinstance(exc, _with_sqlalchemy_errors()):
+        return False
+    driver_error = getattr(exc, "orig", None)  # set on SQLAlchemy's DBAPIError
+    return (
+        getattr(driver_error, "sqlstate", None) == "42P01"  # Postgres undefined_table
+        or getattr(driver_error, "args", ())[:1] == (1146,)  # MySQL ER_NO_SUCH_TABLE
+        or str(driver_error).startswith("no such table")  # SQLite
+    )
 
 
 def _package_from_app_module(app_module: str) -> str:
@@ -385,6 +482,15 @@ def _validate_topology(topology: str) -> None:
             err=True,
         )
         raise typer.Exit(code=1)
+
+
+def _validate_ports(port: int, worker_port_base: int | None) -> None:
+    """Exit 1 unless ``--port`` is a TCP port or 0 (any free port, which
+    uvicorn logs) and ``--worker-port-base``, when given, a TCP port."""
+    for flag, value, lowest in (("--port", port, 0), ("--worker-port-base", worker_port_base, 1)):
+        if value is not None and not lowest <= value <= 65535:
+            typer.echo(f"{flag} must be from {lowest} to 65535, got {value}", err=True)
+            raise typer.Exit(code=1)
 
 
 def _warn_process_only_flags(flags: dict[str, object]) -> None:
@@ -1029,14 +1135,12 @@ def dev(
     ),
     reload: bool = typer.Option(True, help="Reload on file changes"),
     host: str = typer.Option("127.0.0.1"),
-    port: int = typer.Option(8000, min=0, max=65535),
+    port: int = typer.Option(8000),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
     worker_port_base: int | None = typer.Option(
         None,
-        min=1,
-        max=65535,
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
     ),
@@ -1062,6 +1166,7 @@ def dev(
     the command), 1 on invalid arguments or configuration errors, 2 on
     unexpected internal errors.
     """
+    _validate_ports(port, worker_port_base)
     if topology is None:
         try:
             topology = load_configuration().topology
@@ -1122,14 +1227,12 @@ def run(
         "each key must name a discovered module, or be `default`",
     ),
     host: str = typer.Option("0.0.0.0"),
-    port: int = typer.Option(8000, min=0, max=65535),
+    port: int = typer.Option(8000),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
     worker_port_base: int | None = typer.Option(
         None,
-        min=1,
-        max=65535,
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
     ),
@@ -1154,6 +1257,7 @@ def run(
     Exit codes: 0 on a clean launch, 1 on invalid arguments or configuration
     errors, 2 on unexpected internal errors.
     """
+    _validate_ports(port, worker_port_base)
     if topology is None:
         try:
             topology = load_configuration().topology
@@ -1627,8 +1731,7 @@ def _project_version() -> str | None:
     if pyproject is None:
         return None
     try:
-        with pyproject.open("rb") as f:
-            data = tomllib.load(f)
+        data = tomllib.loads(_read_pyproject_bytes(pyproject).decode())
     except (OSError, tomllib.TOMLDecodeError):
         return None
     version = data.get("project", {}).get("version")
@@ -1740,11 +1843,11 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
     """
     try:
         resolved = load_configuration(**_runtime._config_overrides)
+        package = resolved.package or _detect_from_pyproject_name()
     except ConfigurationError:
         return  # _bootstrap_or_exit reports it
     if resolved.broker not in ("shm", "database"):
         return
-    package = resolved.package or _detect_from_pyproject_name()
     options = dict(resolved.broker_options or {})
     try:
         if resolved.broker == "shm":

@@ -26,7 +26,7 @@ import tomllib
 from pathlib import Path
 from types import FrameType
 
-from .config import ConfigurationError
+from .config import ConfigurationError, _pyproject_candidates, _read_pyproject_bytes
 
 # Resolved at module load so detection doesn't pay the cost on every call.
 # Used to identify and skip frames inside the modulith package itself.
@@ -105,15 +105,14 @@ def _detect_from_caller_stack() -> str | None:
 
 
 def _detect_from_pyproject_name() -> str | None:
-    """Read [project].name from pyproject.toml. Returns None if absent."""
-    current = Path.cwd()
-    for parent in (current, *current.parents):
-        candidate = parent / "pyproject.toml"
-        if not candidate.is_file():
-            continue
+    """Read [project].name from pyproject.toml. Returns None if absent.
+
+    Raises ConfigurationError for an untrusted pyproject.toml above the cwd,
+    as configuration loading does.
+    """
+    for candidate in _pyproject_candidates():
         try:
-            with candidate.open("rb") as f:
-                data = tomllib.load(f)
+            data = tomllib.loads(_read_pyproject_bytes(candidate).decode())
         except (OSError, tomllib.TOMLDecodeError):
             # Unreadable/malformed pyproject — keep walking up the parent chain
             # rather than abandoning detection at the first bad file.

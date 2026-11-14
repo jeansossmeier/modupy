@@ -129,6 +129,10 @@ as `[tool.modulith.workers]` says. It carries no connection strings. Each pod
 reads the broker URL from a `marketplace-broker` Secret and the rest of its
 environment from a `marketplace-env` Secret, and you create both.
 
+`openapi` and `k8s-manifest` never replace an existing output file: run either
+again and it exits 1 without writing. Add `--force` to regenerate
+`build/openapi.json` or `build/k8s.yaml`.
+
 ## Run the platform, then extract a service
 
 This section needs Docker. Postgres holds everything: the business tables, the

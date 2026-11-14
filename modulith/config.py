@@ -22,6 +22,7 @@ import os
 import re
 import stat
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -309,7 +310,9 @@ def _redact_broker_url(url: object) -> str:
         return "<redacted broker URL>"
 
 
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
+# The userinfo runs to the last "@" before the path, so a raw password that
+# holds a quote, a space or an "@" is masked whole; the rest stops at either.
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#\n]*@)?[^\s'\"]*")
 
 
 def _redact_urls(text: str) -> str:
@@ -623,8 +626,7 @@ def _read_pyproject() -> dict[str, Any]:
     if path is None:
         return {}
     try:
-        with path.open("rb") as f:
-            data = tomllib.load(f)
+        data = tomllib.loads(_read_pyproject_bytes(path).decode())
     except tomllib.TOMLDecodeError as exc:
         raise ConfigurationError(
             f"failed to parse {path}: {exc}. Note that TOML forbids one key "
@@ -735,38 +737,95 @@ def _find_pyproject() -> Path | None:
     ``_reject_untrusted_pyproject``). The cwd's own file is trusted: running a
     command in a directory is the choice to trust it.
     """
+    candidate = next(_pyproject_candidates(), None)
+    if candidate is not None and candidate.parent != Path.cwd():
+        _reject_untrusted_pyproject(candidate, candidate.stat())
+    return candidate
+
+
+def _pyproject_candidates() -> Iterator[Path]:
+    """Each pyproject.toml from the cwd up, nearest first; read one with
+    ``_read_pyproject_bytes``, which refuses an untrusted one."""
     current = Path.cwd()
     for parent in (current, *current.parents):
         candidate = parent / "pyproject.toml"
         if candidate.is_file():
-            if parent != current:
-                _reject_untrusted_pyproject(candidate)
-            return candidate
-    return None
+            yield candidate
 
 
-def _reject_untrusted_pyproject(path: Path) -> None:
-    """Refuse a pyproject.toml owned by another user, or writable by everyone.
+def _read_pyproject_bytes(path: Path) -> bytes:
+    """Read a pyproject.toml found walking up from the cwd.
 
-    On a shared host anyone can leave a pyproject.toml in a common ancestor
-    such as /tmp. Root-owned files pass, as in the state-directory checks of
-    ``modulith.adapters._state_path``: a container image copied in as root
-    and run as an unprivileged user is the usual layout.
+    One above the cwd is checked as the file actually opened, so it cannot be
+    swapped between the check and the read. Raises OSError.
+    """
+    with path.open("rb") as file:
+        if path.parent != Path.cwd():
+            _reject_untrusted_pyproject(path, os.fstat(file.fileno()))
+        return file.read()
+
+
+def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
+    """Refuse a pyproject.toml above the cwd that another user could have placed.
+
+    ``opened`` describes the file itself (a symlink's target). The rules are
+    those of the broker state directory in ``modulith.adapters._state_path``:
+    the file, and a symlink to it, must belong to the current user or root,
+    and neither the file nor its directory may be writable by other users. A
+    group-writable one passes only in the user's own group (the umask 002
+    layout), and a directory with the sticky bit, like /tmp, passes. A
+    root-owned file is the usual container layout, an image copied in as root
+    and run as an unprivileged user; a root process gets no exemption, since
+    whoever owns the file could otherwise choose the code root runs.
     """
     if os.name != "posix":
         return
-    # lstat too: a symlink planted by another user may point at a root file.
-    owners = {path.lstat().st_uid, path.stat().st_uid}
-    if not owners <= {os.geteuid(), 0}:
-        problem = f"owned by uid {max(owners)}, not the current user (uid {os.geteuid()})"
-    elif path.stat().st_mode & stat.S_IWOTH:
-        problem = "writable by every user"
+    from .adapters._state_path import _reject_shared_writable_ancestors
+
+    euid = os.geteuid()
+    link = path.lstat()
+    is_link = stat.S_ISLNK(link.st_mode)
+    target = Path(os.path.realpath(path)) if is_link else path
+    subject = f"its target {target}" if is_link else "it"
+    owner: tuple[int, int] | None = None
+    if is_link and link.st_uid not in {euid, 0}:
+        offender, owner = path, (link.st_uid, link.st_gid)
+        problem = f"it is a symlink owned by uid {link.st_uid}"
+    elif opened.st_uid not in {euid, 0}:
+        offender, owner = target, (opened.st_uid, opened.st_gid)
+        problem = f"{subject} is owned by uid {opened.st_uid}"
+    elif opened.st_mode & stat.S_IWOTH:
+        offender, problem = target, f"{subject} is writable by every user"
+    elif opened.st_mode & stat.S_IWGRP and opened.st_gid != os.getegid():
+        offender, problem = target, f"{subject} is writable by the users of group {opened.st_gid}"
     else:
-        return
+        try:
+            _reject_shared_writable_ancestors((path.parent,), "pyproject.toml")
+            return
+        except ConfigurationError:
+            info = path.parent.lstat()
+            offender = path.parent
+            problem = (
+                f"its directory {offender} lets other users replace it (mode "
+                f"{stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid})"
+            )
+    if owner is None:
+        remedy = f"let only its owner write to it: chmod go-w {offender}"
+    elif euid:
+        problem += f", not the current user (uid {euid}) or root"
+        remedy = f"make the current user or root own {offender}"
+    else:
+        problem += ", not the current user (root)"
+        remedy = (
+            f"run modulith as its owner (in a container, --user {owner[0]}:{owner[1]}) "
+            f"or make root own {offender}"
+        )
+    # No "run modulith from there": the working directory's own file is
+    # trusted, so that would import this same file.
     raise ConfigurationError(
         f"refusing {path}: it is above the current directory and {problem}, so "
         "another user could have placed it to choose the package modulith imports. "
-        f"Fix its ownership or permissions, or run modulith from {path.parent}."
+        f"If you did not create it, delete it; otherwise {remedy}."
     )
 
 

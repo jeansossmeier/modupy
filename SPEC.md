@@ -551,7 +551,7 @@ In `modulith/config.py`. Resolution order (highest priority first):
 3. `[tool.modulith]` section in pyproject.toml
 4. Hardcoded defaults
 
-The pyproject.toml read is the nearest one walking up from the working directory; the CLI also puts its directory on `sys.path`. Because that file names the package to import, one found above the working directory must be owned by the current user or root and not writable by every user, or loading raises `ConfigurationError` (on POSIX). The working directory's own file is always trusted.
+The pyproject.toml read is the nearest one walking up from the working directory; the CLI also puts its directory on `sys.path`. Because that file names the package to import, one found above the working directory must pass the checks the SHM broker's state directory gets ([§10.2a](#102a-durable-local-shm-broker)), or loading raises `ConfigurationError` (on POSIX): the file, and a symlink to it, must be owned by the current user or root; neither the file nor its directory may be writable by other users, though group-writable passes when the group is the user's own and a directory with the sticky bit (like `/tmp`) passes. The bytes parsed are those of the file checked. A root process gets no exemption, since the file's owner would otherwise choose the code root runs: as root, a subdirectory of a project another user owns, such as a source tree bind-mounted into a container, is refused, and the message says to run modulith as that owner or make root own the file. The working directory's own file is always trusted. `--help` and `--version` work under an untrusted file, whose directory never goes on `sys.path`.
 
 Every *scalar* `Configuration` field has a `MODULITH_<KEY>` env var equivalent: `MODULITH_PACKAGE`, `MODULITH_CONTRACTS_MODULE`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_ACTUATOR_MODE`, `MODULITH_WORKER_PORT_BASE` (an integer), `MODULITH_WORKER_LIVENESS_TIMEOUT_SECONDS` (a number of seconds), `MODULITH_PRODUCTION`, `MODULITH_AUTO_DISCOVER`, `MODULITH_OBSERVABILITY`, `MODULITH_VERIFY_MANIFESTS`, `MODULITH_STRICT_BOUNDARIES`. Booleans accept `1`/`true`/`yes` and `0`/`false`/`no` (case-insensitive); any other non-empty value raises `ConfigurationError`. The dict-typed fields (`outbox_options`, `broker_options`, `workers`, `subscriptions`) have **no generic** env var — they come from the `[tool.modulith.*]` subtables in pyproject.toml, listed below. Adapter-specific env vars are separate contracts: SHM and database options use `MODULITH_BROKER_<KEY>`, Redis Streams reads `REDIS_URL`, `MODULITH_STREAM_PREFIX`, `MODULITH_STREAM_MAXLEN`, `MODULITH_BROKER_DLQ_MAX_STREAM_LEN`, and `MODULITH_BROKER_MAX_PAYLOAD_BYTES`, and the packaged alembic runner reads `MODULITH_DB_URL`.
 
@@ -577,7 +577,7 @@ In `modulith/discovery.py`. Two strategies:
 
 1. **Call-stack walking** (`_detect_from_caller_stack`): use `sys._getframe()` to walk back from the modupy bootstrap call. Skip frames inside the `modulith` package, the stdlib and `__main__`, but not site-packages: an installed application lives there. Return the top-level package of the first frame left. A third-party library that bootstraps modupy for the application can therefore be detected as the application, so installed deployments set the package explicitly.
 
-2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.)
+2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) A file without that name is skipped; one above the cwd must pass the same ownership and permission checks as configuration loading ([§6.3](#63-configuration-resolution)), or detection raises `ConfigurationError`.
 
 If both fail, raise `ConfigurationError` with all three escape hatches in the message.
 
@@ -936,7 +936,11 @@ Startup failure modes for the cross-process broker are deliberately loud:
   URL/DSN instead selects `database`, except that a `redis://` or `rediss://`
   URL raises and asks for `broker = "redis-streams"`. A database URL naming an
   unknown dialect or a driver that is not installed raises at bootstrap; the
-  CLI reports it, and a database it cannot reach, in one line with exit 1.
+  CLI reports it in one line with exit 1. So do the commands that open a
+  broker or outbox store when they cannot connect to its database or Redis
+  server (a refused or failed connection, or a URL query option the driver
+  rejects, such as libpq's `sslmode`, which asyncpg spells `ssl`), and when a
+  table they read does not exist, which points at `modulith migrate`.
   Explicit `broker = "memory"` raises
   because an in-memory broker cannot carry events between processes.
 - Explicit `broker = "shm"` rejects DSNs and SQLAlchemy/network URLs; use its
@@ -1220,7 +1224,7 @@ modulith broker drop-group GROUP [--target=TARGET] [--force] [--yes]
 modulith info  # show detected config, modules, plugins
 ```
 
-`dev` and `run` take a required positional `APP_MODULE` (the ASGI app, e.g. `myapp.main:app`); `audit` takes an optional positional `PATH` (the codebase root, default `.`; a project root resolves to its single application package, see [§8.4](#84-the-audit-tool)).
+`dev` and `run` take a required positional `APP_MODULE` (the ASGI app, e.g. `myapp.main:app`), a `--port` from 0 to 65535 (0 lets uvicorn pick a free port and log it) and a `--worker-port-base` from 1 to 65535, exiting 1 on any other value; `audit` takes an optional positional `PATH` (the codebase root, default `.`; a project root resolves to its single application package, see [§8.4](#84-the-audit-tool)).
 
 `migrate` applies the packaged outbox and broker migrations and `REVISION` defaults to `head` ([§10.1](#101-postgres-outbox-store)). `outbox failing` lists publications that are failing but not yet dead-lettered ([§7.5](#75-maintenance-operations)). `broker dead-letter` lists dead-lettered broker deliveries, or resubmits them with `--retry-all`, on the database, shm and redis-streams brokers. `broker drop-group` removes a retired module's consumer group, with its subscriptions and undelivered work, from the shm or database broker; `--target` limits it to one target (repeatable), it refuses a group a current module or a recent consumer still uses unless `--force`, and it asks for confirmation unless `--yes`, checking again after the answer that the group did not become live while the prompt waited.
 
