@@ -2783,6 +2783,27 @@ def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(outbox_
     assert "could not reach" not in result.output
 
 
+def test_a_locked_sqlite_store_is_a_one_line_error(outbox_url_app, monkeypatch, tmp_path) -> None:
+    """Another process holding the write lock past the busy wait is an
+    operational condition, not a bug: one line saying so, exit 1."""
+    import sqlite3
+
+    db = tmp_path / "app.db"
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{db}?timeout=0.1")
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        result = runner.invoke(app, ["outbox", "status"])
+    finally:
+        holder.close()
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "database is locked" in result.stderr
+    assert "Another process holds its write lock" in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+
+
 @pytest.fixture
 def outbox_url_app(make_fake_app, monkeypatch, tmp_path) -> None:
     """A fake app whose outbox store bootstrap builds from a SQLite ``outbox_url``."""

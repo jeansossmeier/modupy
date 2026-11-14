@@ -297,7 +297,10 @@ def _store_failure(exc: Exception) -> str | None:
     connect, a URL query option the driver rejects (asyncpg raises
     TypeError), or a failure in the dialect's first queries. An error from
     an application listener SQLAlchemy runs on connect is the application's.
+    A SQLite lock held past the busy wait is an operational condition too.
     """
+    from .adapters.db_broker import _is_sqlite_locked
+
     # SQLAlchemy appends the statement and a link on lines of their own.
     message = _redact_urls(str(exc)).partition("\n")[0]
     detail = f"{type(exc).__name__}: {message}"
@@ -305,6 +308,11 @@ def _store_failure(exc: Exception) -> str | None:
         return (
             f"the database is missing a table: {detail}. Create the tables with "
             "`modulith migrate` (pass --url when this is not the outbox_url database)."
+        )
+    if isinstance(exc, _with_sqlalchemy_errors()) and _is_sqlite_locked(exc):
+        return (
+            f"the database is locked: {detail}. Another process holds its write lock "
+            "past the busy wait; retry once it is done, or stop that process."
         )
     frames = _traceback_frames(exc)
     connecting = next((i for i, frame in enumerate(frames) if frame in _CONNECTING_FRAMES), None)
