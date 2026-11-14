@@ -517,6 +517,17 @@ def pytest_configure(config: pytest.Config) -> None:
     )
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_cmdline_main(config: pytest.Config) -> None:
+    """Keep pytest-xdist's looponfail off in an isolated child.
+
+    An inherited ``-f`` in any spelling (``-vf``, ``--looponfail``) would rerun
+    the child's test on every file change until the timeout killed it.
+    """
+    if os.environ.get(_ISOLATION_GUARD) == "1" and getattr(config.option, "looponfail", False):
+        config.option.looponfail = False
+
+
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Apply per-test marker behavior before the test body runs."""
     if item.get_closest_marker("modulith_no_outbox") is None:
@@ -680,20 +691,17 @@ _CHILD_UNSAFE_FLAGS = {
     # them (--json-report-omit) takes several values, so it cannot be dropped.
     "--json-report",
     "--benchmark-autosave",
-    # pytest-xdist's looponfail would rerun the child's test on every file
-    # change until the timeout kills it.
-    "-f",
-    "--looponfail",
 }
 # Unsafe options that take a value (possibly as a separate argv token). Report
 # options: the child's outcome reaches the parent's reports through the result
 # file, while the child itself, run where the parent was started, would write
 # the same report again, truncating the parent's.
 # shortcut: pytest's options and those of junitxml, report-log, html, allure,
-# json-report, benchmark and xdist only, matched as whole tokens (a short flag
-# in a cluster such as -vf passes); add another plugin's when it writes a file
-# per run. pytest-benchmark still makes its storage directory, empty, in the
-# child, as in every run; --benchmark-storage stays for --benchmark-compare.
+# json-report, benchmark and xdist only, all long options, matched as whole
+# tokens; add another plugin's when it writes a file per run (a short one would
+# need argparse's clustering rules: -vX is -v -X). pytest-benchmark still makes
+# its storage directory, empty, in the child, as in every run;
+# --benchmark-storage stays for --benchmark-compare.
 _CHILD_UNSAFE_VALUE_OPTS = {
     "--basetemp",
     "--lfnf",

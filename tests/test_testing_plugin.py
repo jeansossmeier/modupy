@@ -1217,12 +1217,14 @@ def test_isolated_child_loads_xdist_registered_as_a_plugin_object(pytester, monk
     result.assert_outcomes(passed=1)
 
 
-def test_isolated_child_does_not_loop_on_an_inherited_looponfail(pytester) -> None:
+@pytest.mark.parametrize("looponfail", ["-f", "-vf", "-xfv"])
+def test_isolated_child_does_not_loop_on_an_inherited_looponfail(pytester, looponfail: str) -> None:
     """In pytest-xdist's looponfail worker the option is off, but an ini or
-    ``PYTEST_ADDOPTS`` ``-f`` still reaches the options the child inherits; the
-    child would then loop waiting for file changes until it is killed."""
+    ``PYTEST_ADDOPTS`` ``-f``, alone or among other short flags, still reaches
+    the options the child inherits; the child would then loop waiting for file
+    changes until it is killed."""
     pytest.importorskip("xdist")
-    pytester.makeini("[pytest]\naddopts = -f\nmodulith_isolated_timeout = 30\n")
+    pytester.makeini(f"[pytest]\naddopts = {looponfail}\nmodulith_isolated_timeout = 30\n")
     # Runs this session once, as the looponfail worker does.
     pytester.makeconftest(
         """
