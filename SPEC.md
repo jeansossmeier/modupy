@@ -256,10 +256,28 @@ Fields decode by their annotations:
   failure surfaces at publish time rather than in the consuming process. An
   `InitVar` with a default is accepted and takes that default on decode. This
   applies to nested dataclasses too.
+- An abstract collection decodes as a concrete one, each element coerced by
+  its own annotation: `Sequence` and `MutableSequence` as `list`, `Set`
+  (`AbstractSet`) as `frozenset`, `MutableSet` as `set`, and `Mapping` and
+  `MutableMapping` as `dict`. A container that would not compare equal to what
+  its field decodes as, such as a `tuple` in a `Sequence` or `list` field or a
+  `list` in a `tuple` field, makes `serialize` raise `TypeError`.
+- Under `Any`, `object` or an unparameterized container (`list`, `dict`,
+  `tuple`, `set`), decode has no type to coerce by, so such a position takes
+  only JSON values: `None`, `bool`, `int`, `float`, `str`, and lists and
+  `str`-keyed dicts of them (an unparameterized `set` also takes flat tuples).
+  Anything else, such as a `datetime` in a `dict[str, Any]`, makes `serialize`
+  raise `TypeError`.
+- A `TypedDict` field decodes its values by the `TypedDict`'s annotations.
 - Two field shapes carry a type tag,
   `{"__modulith_union_type__": "<module>.<qualname>", "value": ...}`: a
-  multi-member union, and a nested dataclass holding an instance of a subclass
-  of its declared class. A value of exactly the declared class stays untagged.
+  multi-member union, and a field declared as a class holding a dataclass
+  instance of a subclass of it. A value of exactly the declared class stays
+  untagged. Under a declared class that is not itself a dataclass (an ABC, a
+  plain base class), the tag is the only way to rebuild the value: decoding
+  raises `ValueError` when it names no imported dataclass subclass, and
+  serializing a dataclass that does not inherit from such a class (a
+  `Protocol` it satisfies, a `str` field) raises `TypeError`.
 - A subclass tag is matched only against subclasses of the declared class
   already imported in the consuming process, never imported by name. A tag
   that matches no imported subclass decodes as the declared class when its

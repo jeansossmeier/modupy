@@ -10,7 +10,8 @@ JSON cannot natively represent ``datetime``, ``date``, ``UUID``, or
 ``Decimal``. We encode those as strings on the way out and coerce them
 back to their declared types on the way in, using the event class's own
 type annotations as the schema. The round-trip preserves dataclass
-equality — the property the outbox retry loop depends on.
+equality — the property the outbox retry loop depends on — and a value the
+annotations could not rebuild equal makes ``serialize`` raise ``TypeError``.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -19,6 +20,7 @@ pass an instance to ``outbox.configure(serializer=...)``.
 
 from __future__ import annotations
 
+import collections.abc
 import contextvars
 import dataclasses
 import functools
@@ -52,6 +54,24 @@ __all__ = ["JsonEventSerializer"]
 logger = logging.getLogger("modulith.serializers")
 
 _UNION_TAG = "__modulith_union_type__"
+
+# Abstract collection hints decode as these concrete containers.
+_ABSTRACT_CONTAINERS: dict[Any, type] = {
+    collections.abc.Sequence: list,
+    collections.abc.MutableSequence: list,
+    collections.abc.Set: frozenset,
+    collections.abc.MutableSet: set,
+    collections.abc.Mapping: dict,
+    collections.abc.MutableMapping: dict,
+}
+
+# The runtime types that compare equal to what each container decodes as.
+_DECODES_EQUAL: dict[type, tuple[type, ...]] = {
+    list: (list,),
+    tuple: (tuple,),
+    set: (set, frozenset),
+    frozenset: (set, frozenset),
+}
 
 
 def _stored_fields(obj: Any) -> tuple[dataclasses.Field[Any], ...]:
@@ -150,6 +170,26 @@ def _encode_dict_key(key: Any) -> Any:
     if isinstance(key, Enum):
         return _encode_dict_key(key.value)
     raise TypeError(f"cannot JSON-serialize dict key of type {type(key).__name__} in event payload")
+
+
+def _plain_json(obj: Any) -> Any:
+    """Pass through a value decode returns exactly as JSON parsed it.
+
+    Under ``Any``, ``object`` or an unparameterized container, decode has no
+    type to coerce by, so only JSON's own values come back equal: ``None``,
+    ``bool``, ``int``, ``float``, ``str``, lists and str-keyed dicts of them.
+    """
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, list):
+        return [_plain_json(v) for v in obj]
+    if isinstance(obj, dict) and all(isinstance(k, str) for k in obj):
+        return {k: _plain_json(v) for k, v in obj.items()}
+    raise TypeError(
+        f"cannot JSON-serialize {type(obj).__name__} where its annotation gives the decoder "
+        "no type to rebuild it from (Any, object or an unparameterized container); "
+        "annotate it with its type"
+    )
 
 
 def _hint_tag(hint: Any) -> str:
@@ -301,9 +341,12 @@ def _to_jsonable_typed(obj: Any, hint: Any) -> Any:
     """Encode values using their annotations where JSON loses type identity.
 
     Union members and subclass instances in a field declared as their base
-    dataclass are wrapped as ``{_UNION_TAG: <tag>, "value": ...}``.
+    class are wrapped as ``{_UNION_TAG: <tag>, "value": ...}``. A value decode
+    could not rebuild equal from ``hint`` raises ``TypeError``.
     """
     hint = _unwrap_alias(hint)
+    if hint is Any or hint is object:
+        return _plain_json(obj)
     origin = typing.get_origin(hint)
     if origin is Union or origin is types.UnionType:
         members = [member for member in typing.get_args(hint) if member is not type(None)]
@@ -332,23 +375,36 @@ def _to_jsonable_typed(obj: Any, hint: Any) -> Any:
             }
         if members:
             return _to_jsonable_typed(obj, members[0])
-    if origin in (list, set, frozenset, tuple):
+    origin = _ABSTRACT_CONTAINERS.get(origin, origin)
+    container = hint if origin is None else origin  # a bare ``list`` has no origin
+    if container in _DECODES_EQUAL and isinstance(obj, (list, tuple, set, frozenset)):
+        if not isinstance(obj, _DECODES_EQUAL[container]):
+            raise TypeError(
+                f"cannot JSON-serialize {type(obj).__name__} in a field declared {hint!r}: "
+                f"it would decode as a {container.__name__}"
+            )
         args = typing.get_args(hint)
-        if isinstance(obj, (list, tuple, set, frozenset)):
-            if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
+        if not args:
+            if container in (set, frozenset):
+                # Decode turns a list element of a bare set back into a tuple.
                 return [
-                    _to_jsonable_typed(value, args[i] if i < len(args) else None)
-                    for i, value in enumerate(obj)
+                    [_plain_json(i) for i in v] if isinstance(v, tuple) else _plain_json(v)
+                    for v in obj
                 ]
-            item_hint = args[0] if args else None
-            return [_to_jsonable_typed(value, item_hint) for value in obj]
-    if origin is dict:
+            return [_plain_json(value) for value in obj]
+        if container is tuple and not (len(args) == 2 and args[1] is Ellipsis):
+            return [
+                _to_jsonable_typed(value, args[i] if i < len(args) else None)
+                for i, value in enumerate(obj)
+            ]
+        return [_to_jsonable_typed(value, args[0]) for value in obj]
+    if container is dict and isinstance(obj, dict):
         args = typing.get_args(hint)
-        if len(args) == 2 and isinstance(obj, dict):
-            return {
-                _encode_dict_key(key): _to_jsonable_typed(value, args[1])
-                for key, value in obj.items()
-            }
+        if len(args) != 2:
+            return _plain_json(obj)
+        return {
+            _encode_dict_key(key): _to_jsonable_typed(value, args[1]) for key, value in obj.items()
+        }
     if isinstance(hint, type) and isinstance(obj, dict):
         hints = _event_hints(hint)
         return {key: _encode_field(key, value, hints.get(key)) for key, value in obj.items()}
@@ -361,6 +417,23 @@ def _to_jsonable_typed(obj: Any, hint: Any) -> Any:
         if hint not in type(obj).__mro__:
             raise _VirtualSubclassError(type(obj), hint)
         return {_UNION_TAG: _hint_tag(type(obj)), "value": _to_jsonable_typed(obj, type(obj))}
+    if (
+        isinstance(hint, type)
+        and not dataclasses.is_dataclass(hint)
+        and dataclasses.is_dataclass(obj)
+        and not isinstance(obj, type)
+    ):
+        # A dataclass under a non-dataclass declared class (an ABC, a plain
+        # base): only its subclass tag tells decode which class to build.
+        if hint in type(obj).__mro__:
+            return {_UNION_TAG: _hint_tag(type(obj)), "value": _to_jsonable_typed(obj, type(obj))}
+        if _isinstance(obj, hint):
+            raise _VirtualSubclassError(type(obj), hint)
+        raise TypeError(
+            f"cannot JSON-serialize {type(obj).__qualname__} in a field declared "
+            f"{hint.__qualname__}: it does not inherit from it, so a decoder could never "
+            "rebuild it"
+        )
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         hints = _safe_type_hints(type(obj))
         return {
@@ -513,6 +586,8 @@ def _coerce(value: Any, hint: Any) -> Any:
         return value
 
     hint = _unwrap_alias(hint)
+    if hint is Any or hint is object:
+        return value
     origin = typing.get_origin(hint)
     if origin is Union or origin is types.UnionType:
         members = [a for a in typing.get_args(hint) if a is not type(None)]
@@ -521,10 +596,11 @@ def _coerce(value: Any, hint: Any) -> Any:
             tagged_member = next((member for member in members if _hint_tag(member) == tag), None)
             if tagged_member is not None:
                 return _coerce(value["value"], tagged_member)
-            # A subclass of a dataclass member: that member's branch reconstructs
+            # A subclass of a class member: that member's branch reconstructs
             # it and any failure propagates, never a raw tagged dict.
-            bases = [m for m in members if dataclasses.is_dataclass(m) and isinstance(m, type)]
-            owner = next((b for b in bases if _subclass_for_tag(b, tag) is not None), None)
+            classes = [m for m in members if isinstance(m, type) and m is not object]
+            owner = next((c for c in classes if _subclass_for_tag(c, tag) is not None), None)
+            bases = [c for c in classes if dataclasses.is_dataclass(c)]
             if owner is None and len(bases) == 1:
                 owner = bases[0]
             if owner is None:
@@ -541,6 +617,7 @@ def _coerce(value: Any, hint: Any) -> Any:
     # types survive the round-trip (list[datetime], dict[str, Decimal],
     # set[UUID], tuple[date, ...]). Without this, decoded inner elements would
     # stay raw JSON strings, silently breaking equality.
+    origin = _ABSTRACT_CONTAINERS.get(origin, origin)
     if origin is list:
         args = typing.get_args(hint)
         return [_coerce(v, args[0]) for v in value] if args and isinstance(value, list) else value
@@ -610,6 +687,20 @@ def _coerce(value: Any, hint: Any) -> Any:
             return decoded
         sub_hints = _safe_type_hints(hint)
         return _build(hint, {k: _coerce(v, sub_hints.get(k)) for k, v in value.items()})
+    if typing.is_typeddict(hint) and isinstance(value, dict):
+        sub_hints = _event_hints(hint)
+        return {k: _coerce(v, sub_hints.get(k)) for k, v in value.items()}
+    if isinstance(hint, type) and _is_tagged(value):
+        # A dataclass stored under a non-dataclass declared class: the base
+        # cannot be built itself, so the tag must name an imported subclass.
+        tag = value[_UNION_TAG]
+        subclass = _subclass_for_tag(hint, tag)
+        if subclass is None or not dataclasses.is_dataclass(subclass):
+            raise ValueError(
+                f"nested type tag {tag!r} names no imported dataclass subclass of "
+                f"{_hint_tag(hint)}; import the module defining it in this process"
+            )
+        return _coerce(value["value"], subclass)
     return value
 
 

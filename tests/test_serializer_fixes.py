@@ -1,0 +1,264 @@
+"""Round-trip guarantees of the JSON event serializer for annotation shapes
+beyond the basic field types: every value either decodes back equal to what
+was published, or ``serialize`` raises ``TypeError`` at publish time.
+"""
+
+from __future__ import annotations
+
+import abc
+from collections.abc import Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Any, Protocol, TypedDict
+from uuid import UUID
+
+import pytest
+
+from modulith.serializers import JsonEventSerializer
+
+
+def _fqcn(cls: type) -> str:
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _round_trip(event: Any) -> Any:
+    serializer = JsonEventSerializer(allowed_event_types=[type(event)])
+    return serializer.deserialize(serializer.serialize(event), _fqcn(type(event)))
+
+
+# ---------------------------------------------------------------------------
+# Abstract collection hints, Any/object, bare containers, TypedDict, and a
+# non-dataclass declared base
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Item:
+    sku: str
+    price: Decimal
+
+
+@dataclass(frozen=True)
+class SpecialItem(Item):
+    discount: Decimal
+
+
+@dataclass(frozen=True)
+class AbstractContainers:
+    items: Sequence[Item]
+    totals: Mapping[str, Decimal]
+    stamps: MutableSequence[datetime]
+    ids: AbstractSet[UUID]
+    days: MutableSet[date]
+    seen: MutableMapping[UUID, datetime]
+
+
+def test_abstract_collection_hints_round_trip_with_element_types() -> None:
+    original = AbstractContainers(
+        items=[Item("a", Decimal("1.10")), SpecialItem("b", Decimal("2"), Decimal("0.5"))],
+        totals={"EUR": Decimal("1.10")},
+        stamps=[datetime(2024, 1, 1, tzinfo=UTC)],
+        ids=frozenset({UUID(int=1)}),
+        days={date(2024, 1, 2)},
+        seen={UUID(int=2): datetime(2024, 1, 3, tzinfo=UTC)},
+    )
+
+    restored = _round_trip(original)
+
+    assert restored == original
+    assert [type(i) for i in restored.items] == [Item, SpecialItem]
+    assert type(restored.totals["EUR"]) is Decimal
+    assert type(restored.stamps[0]) is datetime
+    assert type(restored.ids) is frozenset
+    assert type(restored.days) is set
+    assert [type(k) for k in restored.seen] == [UUID]
+
+
+def test_abstract_collection_wire_format_is_unchanged() -> None:
+    serializer = JsonEventSerializer()
+    wire = serializer.serialize(
+        AbstractContainers(
+            items=[Item("a", Decimal("1"))],
+            totals={"EUR": Decimal("1")},
+            stamps=[],
+            ids=frozenset(),
+            days=set(),
+            seen={},
+        )
+    )
+
+    assert wire == (
+        b'{"days":[],"ids":[],"items":[{"price":"1","sku":"a"}],"seen":{},'
+        b'"stamps":[],"totals":{"EUR":"1"}}'
+    )
+
+
+@dataclass(frozen=True)
+class SequenceField:
+    tags: Sequence[str]
+
+
+@dataclass(frozen=True)
+class ListField:
+    tags: list[str]
+
+
+@dataclass(frozen=True)
+class TupleField:
+    tags: tuple[str, ...]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        SequenceField(tags=("a",)),
+        SequenceField(tags=()),
+        ListField(tags=("a",)),  # type: ignore[arg-type]
+        TupleField(tags=["a"]),  # type: ignore[arg-type]
+    ],
+)
+def test_container_that_would_decode_as_another_type_fails_at_serialize(event: Any) -> None:
+    with pytest.raises(TypeError, match="would decode as a"):
+        JsonEventSerializer().serialize(event)
+
+
+@dataclass(frozen=True)
+class Untyped:
+    anything: Any = None
+    obj: object = None
+    meta: dict[str, Any] | None = None
+    bare_list: list = None  # type: ignore[assignment]
+    bare_dict: dict = None  # type: ignore[assignment]
+    bare_tuple: tuple = ()
+
+
+def test_untyped_positions_round_trip_json_values_with_unchanged_wire() -> None:
+    original = Untyped(
+        anything={"a": [1, 2.5, None, True, "x"]},
+        obj="text",
+        meta={"n": 1, "nested": {"k": ["v"]}},
+        bare_list=[1, "a", [2]],
+        bare_dict={"k": {"j": 1}},
+        bare_tuple=(1, "a", [2]),
+    )
+    serializer = JsonEventSerializer()
+
+    wire = serializer.serialize(original)
+
+    assert wire == (
+        b'{"anything":{"a":[1,2.5,null,true,"x"]},"bare_dict":{"k":{"j":1}},'
+        b'"bare_list":[1,"a",[2]],"bare_tuple":[1,"a",[2]],'
+        b'"meta":{"n":1,"nested":{"k":["v"]}},"obj":"text"}'
+    )
+    assert _round_trip(original) == original
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        Untyped(anything=datetime(2024, 1, 1, tzinfo=UTC)),
+        Untyped(obj=Decimal("1.5")),
+        Untyped(meta={"at": datetime(2024, 1, 1, tzinfo=UTC)}),
+        Untyped(meta={"item": Item("a", Decimal("1"))}),
+        Untyped(anything=(1, 2)),
+        Untyped(anything={1: "int key"}),
+        Untyped(bare_list=[UUID(int=1)]),
+        Untyped(bare_dict={"k": {1, 2}}),
+        Untyped(bare_tuple=((1, 2),)),
+    ],
+)
+def test_untyped_position_holding_a_value_json_cannot_rebuild_fails_at_serialize(
+    event: Untyped,
+) -> None:
+    with pytest.raises(TypeError, match="gives the decoder no type"):
+        JsonEventSerializer().serialize(event)
+
+
+class Address(TypedDict):
+    street: str
+    since: datetime
+
+
+@dataclass(frozen=True)
+class WithTypedDict:
+    addr: Address
+
+
+def test_typed_dict_values_decode_by_its_annotations() -> None:
+    original = WithTypedDict(addr={"street": "s", "since": datetime(2024, 1, 1, tzinfo=UTC)})
+
+    restored = _round_trip(original)
+
+    assert restored == original
+    assert type(restored.addr["since"]) is datetime
+
+
+class Shape(abc.ABC):  # noqa: B024 - a plain marker base
+    pass
+
+
+@dataclass(frozen=True)
+class Circle(Shape):
+    r: Decimal
+
+
+@dataclass(frozen=True)
+class Drawing:
+    shape: Shape
+    backup: Shape | None = None
+    either: Shape | str = ""
+
+
+def test_dataclass_under_a_non_dataclass_base_round_trips_its_class() -> None:
+    original = Drawing(
+        shape=Circle(Decimal("2.5")), backup=Circle(Decimal("1")), either=Circle(Decimal("3"))
+    )
+
+    restored = _round_trip(original)
+
+    assert restored == original
+    assert type(restored.shape) is Circle
+    assert type(restored.backup) is Circle
+    assert type(restored.either) is Circle
+
+
+def test_untagged_row_under_a_non_dataclass_base_still_decodes() -> None:
+    restored = JsonEventSerializer().deserialize(b'{"shape":{"r":"2.5"}}', _fqcn(Drawing))
+
+    assert restored.shape == {"r": "2.5"}
+
+
+def test_unknown_subclass_tag_under_a_non_dataclass_base_raises() -> None:
+    payload = b'{"shape":{"__modulith_union_type__":"elsewhere.Square","value":{"side":1}}}'
+
+    with pytest.raises(ValueError, match=r"elsewhere\.Square"):
+        JsonEventSerializer().deserialize(payload, _fqcn(Drawing))
+
+
+class Sized(Protocol):
+    size: int
+
+
+@dataclass(frozen=True)
+class Box:
+    size: int
+
+
+@dataclass(frozen=True)
+class ProtocolTyped:
+    thing: Sized
+
+
+@dataclass(frozen=True)
+class StrTyped:
+    name: str
+
+
+@pytest.mark.parametrize("event", [ProtocolTyped(thing=Box(1)), StrTyped(name=Box(1))])  # type: ignore[arg-type]
+def test_dataclass_under_a_declared_type_it_does_not_inherit_fails_at_serialize(
+    event: Any,
+) -> None:
+    with pytest.raises(TypeError, match="Box"):
+        JsonEventSerializer().serialize(event)
