@@ -2288,7 +2288,12 @@ def info() -> None:
 # ---------------------------------------------------------------------------
 
 
-_SYNC_DRIVER_SUFFIXES = (("+asyncpg", "+psycopg"), ("+aiosqlite", ""), ("+aiomysql", "+pymysql"))
+_SYNC_DRIVER_SUFFIXES = (
+    ("+asyncpg", "+psycopg"),
+    ("+aiosqlite", ""),
+    ("+aiomysql", "+pymysql"),
+    ("+asyncmy", "+pymysql"),
+)
 
 
 def _migration_url(url: str) -> str:
@@ -2375,8 +2380,10 @@ def migrate(
     config = Config(str(ini), cmd_opts=argparse.Namespace(x=x_args))
     try:
         command.upgrade(config, revision)
-    except (CommandError, SQLAlchemyError, ConfigurationError) as exc:
-        typer.echo(f"error: migration failed: {exc}", err=True)
+    # ImportError: the URL names a driver that is not installed; ValueError:
+    # SQLAlchemy could not parse its port.
+    except (CommandError, SQLAlchemyError, ConfigurationError, ImportError, ValueError) as exc:
+        typer.echo(f"error: migration failed: {_redact_urls(str(exc))}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"migrated {_masked_url(target)} to {revision}")
 

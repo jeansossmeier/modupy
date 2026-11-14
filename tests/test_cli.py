@@ -4884,6 +4884,7 @@ def test_migrate_without_a_url_names_both_accepted_forms(tmp_path, monkeypatch) 
         ("sqlite+aiosqlite:///rel.db", "sqlite:///rel.db"),
         ("sqlite+aiosqlite:////abs/x.db", "sqlite:////abs/x.db"),
         ("mysql+aiomysql://u:p@h/db?charset=utf8mb4", "mysql+pymysql://u:p@h/db?charset=utf8mb4"),
+        ("mysql+asyncmy://u:p@h/db", "mysql+pymysql://u:p@h/db"),
         ("postgresql+psycopg://u:p@h/db", "postgresql+psycopg://u:p@h/db"),
         ("sqlite:///plain.db", "sqlite:///plain.db"),
     ],
@@ -5012,6 +5013,32 @@ def test_migrate_failure_reports_an_error_without_leaking_the_password(
 
     assert result.exit_code == 1, result.output
     assert result.output.startswith("error: migration failed")
+    assert "s3cret" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("url", "named"),
+    [
+        ("postgresql+pg8000://alice:s3cret@127.0.0.1:1/db", "pg8000"),
+        ("postgresql://alice:s3cret@127.0.0.1:notaport/db", "notaport"),
+    ],
+    ids=["missing-driver", "bad-port"],
+)
+def test_migrate_reports_a_missing_driver_or_a_bad_port_in_one_line(
+    url: str, named: str, tmp_path, monkeypatch
+) -> None:
+    import importlib.util
+
+    if importlib.util.find_spec("pg8000") is not None:
+        pytest.skip("pg8000 is installed; the missing-driver case needs it absent")
+    _migrate_project(tmp_path, monkeypatch)
+
+    result = runner.invoke(app, ["migrate", "--url", url])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.output.startswith("error: migration failed")
+    assert named in result.output
     assert "s3cret" not in result.output
 
 

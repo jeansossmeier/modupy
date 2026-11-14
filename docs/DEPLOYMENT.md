@@ -149,7 +149,9 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
   your business tables. `modulith migrate` creates it. It migrates `outbox_url`
   by default, swapping the async driver for the sync one Alembic runs on
   (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`, `+aiomysql`
-  `+pymysql`), and prints the target with the password masked. The same
+  and `+asyncmy` `+pymysql`), and prints the target with the password masked.
+  A driver that is not installed or an unparsable URL fails in one line with
+  exit 1. The same
   migration chain also creates the `broker_*` tables of the database broker,
   which stay unused unless you select that broker.
 
