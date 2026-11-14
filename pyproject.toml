@@ -163,7 +163,9 @@ cli = [
 # pytest-asyncio. Everything modupy's own suite needs lives in `test-suite`.
 test = [
     "pytest>=7.4,<10.0",
-    "pytest-asyncio>=0.23,<2.0",
+    # 0.23.0-0.23.3 install beside pytest 8 and 9 but crash collecting a
+    # package there; 0.23.4 needs pytest < 8, 0.23.5 supports pytest 8.
+    "pytest-asyncio>=0.23.4,<2.0",
 ]
 
 # Everything modupy's default (non-integration) test suite imports at

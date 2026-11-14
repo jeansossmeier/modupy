@@ -1212,7 +1212,7 @@ requires-dist = [
     { name = "pymysql", marker = "extra == 'database'", specifier = ">=1.1,<1.2.1" },
     { name = "pymysql", marker = "extra == 'integration'", specifier = ">=1.1,<1.2.1" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.4,<10.0" },
-    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=0.23,<2.0" },
+    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=0.23.4,<2.0" },
     { name = "pytest-benchmark", marker = "extra == 'test-plugins'", specifier = ">=5.0,<6.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.1,<8.0" },
     { name = "pytest-cov", marker = "extra == 'test-suite'", specifier = ">=4.1,<8.0" },
