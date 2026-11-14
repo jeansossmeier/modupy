@@ -1021,7 +1021,7 @@ def dev(
     ),
     reload: bool = typer.Option(True, help="Reload on file changes"),
     host: str = typer.Option("127.0.0.1"),
-    port: int = typer.Option(8000),
+    port: int = typer.Option(8000, min=0, max=65535),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
@@ -1114,7 +1114,7 @@ def run(
         "each key must name a discovered module, or be `default`",
     ),
     host: str = typer.Option("0.0.0.0"),
-    port: int = typer.Option(8000),
+    port: int = typer.Option(8000, min=0, max=65535),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),

@@ -435,6 +435,31 @@ def test_dev_processes_topology_accepts_worker_port_base(
     assert [s.port for s in captured["specs"]] == expected
 
 
+@pytest.mark.parametrize("port", ["99999", "-5"])
+@pytest.mark.parametrize("command", ["run", "dev"])
+def test_port_outside_the_tcp_range_is_rejected_before_anything_starts(
+    command: str, port: str, make_fake_app, monkeypatch
+) -> None:
+    """Like --worker-port-base: the process topology used to spawn every
+    worker before the proxy's bind() failed with an OverflowError."""
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        pytest.fail("must not spawn workers")
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+
+    result = runner.invoke(
+        app, [command, "fakeapp:app", "--topology", "processes", f"--port={port}"]
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "--port" in result.stderr
+
+
 def test_single_process_run_banner_has_a_space_after_the_arrow(monkeypatch):
     monkeypatch.setattr(os, "execvp", lambda file, args: None)
 
