@@ -54,8 +54,9 @@ _DOWN_RETRY_SECONDS = 5.0
 DEFAULT_IDENTITY_PROBE_TIMEOUT = 30.0
 _MAX_HEALTH_BODY_BYTES = 64 * 1024
 _PROBE_MAX_CONNECTIONS = 100
-# Under the 5 s keep-alive uvicorn gives a worker by default, so the proxy never
-# reuses an idle connection just as its worker closes it.
+# Under the 5 s keep-alive uvicorn gives a server by default, and well under the
+# 30 s the supervisor gives its workers, so the proxy does not reuse an idle
+# connection just as its worker closes it.
 _KEEPALIVE_EXPIRY = 4.0
 _T = TypeVar("_T")
 
@@ -248,8 +249,9 @@ def create_proxy_app(
     backend is not marked down.
     Both clients ignore ``HTTP_PROXY``/``ALL_PROXY`` and related environment
     variables and always connect to the worker directly, and close a connection
-    left idle for 4 s, before a worker's own 5 s keep-alive timeout (uvicorn's
-    default) can close it just as it is reused.
+    left idle for 4 s, before a worker's own keep-alive timeout can close it
+    just as it is reused: uvicorn's default is 5 s, and the workers
+    ``modulith run`` starts get 30 s whatever ``UVICORN_TIMEOUT_KEEP_ALIVE`` says.
 
     ``timeout`` configures the httpx client's request timeout. Defaults to
     ``httpx.Timeout(5.0, read=None)`` — finite connect/write/pool timeouts
@@ -648,8 +650,8 @@ def create_proxy_app(
             return body
 
     # ``methods=[]``: a route with no methods matches every one, so PROPFIND,
-    # QUERY or any other method reaches the worker, whose own route decides;
-    # ``operation_id`` spares FastAPI deriving one, which needs a method.
+    # QUERY or any other method but CONNECT reaches the worker, whose own route
+    # decides; ``operation_id`` spares FastAPI deriving one, which needs a method.
     # ``include_in_schema=False``: a catch-all that forwards opaque bytes has
     # nothing to describe.
     @app.api_route(
@@ -659,6 +661,10 @@ def create_proxy_app(
         include_in_schema=False,
     )
     async def proxy(request: Request, path: str) -> Response:
+        if request.method == "CONNECT":
+            # A tunnel the proxy cannot open: a worker route's 2xx would leave
+            # the client an empty response.
+            return JSONResponse({"detail": "Method Not Allowed"}, status_code=405)
         # scope["raw_path"]/["query_string"] carry the exact bytes the client
         # sent, still percent-encoded. request.url.path/.query are built from
         # scope["path"] — already percent-*decoded* per the ASGI spec — so an

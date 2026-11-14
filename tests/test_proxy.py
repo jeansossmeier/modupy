@@ -158,6 +158,29 @@ def test_proxy_forwards_any_method_a_worker_route_accepts(method: str) -> None:
     assert (resp.status_code, resp.json()) == (200, {"method": method})
 
 
+def test_proxy_refuses_connect_without_contacting_the_worker() -> None:
+    """A tunnel request is not one a worker route can answer through the proxy:
+    a worker route that accepted CONNECT left the client an empty 200 and the
+    proxy logged a traceback. The proxy answers 405, as before it forwarded
+    every other method."""
+    hits: list[str] = []
+    up = FastAPI()
+
+    @up.api_route("/orders/tunnel", methods=["CONNECT"])
+    async def tunnel(request: Request) -> dict[str, str]:
+        hits.append(request.method)
+        return {"method": request.method}
+
+    app = create_proxy_app(
+        [RoutingRule("/orders", "http://orders-worker")],
+        client=httpx.AsyncClient(transport=httpx.ASGITransport(app=up)),
+    )
+    with TestClient(app) as client:
+        resp = client.request("CONNECT", "/orders/tunnel")
+
+    assert (resp.status_code, hits) == (405, [])
+
+
 def test_proxy_returns_404_for_unmatched_path(proxy_app) -> None:
     with TestClient(proxy_app) as client:
         resp = client.get("/inventory/thing")

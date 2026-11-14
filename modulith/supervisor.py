@@ -167,6 +167,10 @@ async def _exited(proc: asyncio.subprocess.Process) -> int:
 _REUSE_ADDRESS = os.name == "posix" and sys.platform != "cygwin"
 # The address every worker binds (see _default_command) and the proxy routes to.
 _WORKER_HOST = "127.0.0.1"
+# Well past the proxy's 4 s idle expiry (proxy._KEEPALIVE_EXPIRY), so the proxy
+# does not reuse a connection its worker is closing. A command-line flag, so an
+# inherited UVICORN_TIMEOUT_KEEP_ALIVE cannot shorten it.
+_WORKER_KEEPALIVE_SECONDS = 30
 # How often a respawn waiting for its port re-probes it.
 _PORT_POLL_INTERVAL = 0.1
 
@@ -358,6 +362,8 @@ def _default_command(spec: WorkerSpec, port: int) -> list[str]:
         _WORKER_HOST,
         "--port",
         str(port),
+        "--timeout-keep-alive",
+        str(_WORKER_KEEPALIVE_SECONDS),
     ]
 
 

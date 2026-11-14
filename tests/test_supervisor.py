@@ -268,6 +268,20 @@ def test_a_worker_never_inherits_a_remote_event_list_from_the_supervisor(monkeyp
     assert given["MODULITH_REMOTE_EVENT_TYPES"] == ""
 
 
+def test_worker_keep_alive_outlasts_the_proxy_idle_expiry_on_the_command_line() -> None:
+    """A worker inherits the environment, so ``UVICORN_TIMEOUT_KEEP_ALIVE=3``
+    gave it a keep-alive shorter than the proxy's idle expiry, and the proxy
+    reused connections the worker was closing (spurious 502s). A flag on the
+    command line beats uvicorn's environment variable."""
+    from modulith.proxy import _KEEPALIVE_EXPIRY
+    from modulith.supervisor import _default_command
+
+    command = _default_command(WorkerSpec("orders", "fakeapp", 9001), 9001)
+
+    flag = command.index("--timeout-keep-alive")
+    assert float(command[flag + 1]) > _KEEPALIVE_EXPIRY + 5
+
+
 def test_rules_from_specs_carry_the_own_process_mark_to_each_prefix() -> None:
     specs = [
         WorkerSpec("agent", "app", 9001, own_process=True),
