@@ -2134,10 +2134,14 @@ def broker_dead_letter(
     `--retry-all`. A resubmitted delivery reaches only the consumer group
     whose delivery died. Supported by the database, shm and redis-streams
     brokers. On redis-streams, `--retry-all` resubmits a target only when
-    its stream has one consumer group, and only as many entries as fit in the
-    stream without trimming one its consumers have not read and acknowledged.
-    It exits 1 naming any target it left entries of: run it again once the
-    consumers have caught up.
+    its stream has one consumer group, and only while the entries its
+    consumers have not read and acknowledged, re-adds included, stay at most
+    half of max_stream_len and at most 1000. It exits 1 naming any target it
+    left entries of: run it again once the consumers have caught up. New events
+    fill the rest of the stream before a trim reaches those entries; a larger
+    burst still trims them, as for any backlog. Run it with the workers'
+    MODULITH_STREAM_MAXLEN. A broker that does not answer in time ends it with
+    exit 1.
     """
     # The flag conflict is an argument error: report it before any environment check.
     if retry_all and list_dead:
@@ -2184,7 +2188,20 @@ def broker_dead_letter(
                 return dead
             after = page[-1].cursor
 
-    outcome = _run_against_database(run())
+    try:
+        outcome = _run_against_database(run())
+    except Exception as exc:
+        # Matched by name: redis.exceptions.TimeoutError is no builtin TimeoutError.
+        if type(exc).__name__ != "TimeoutError":
+            raise
+        done = (
+            " Some may have been resubmitted: list them to see what is left." if retry_all else ""
+        )
+        typer.echo(
+            f"error: the broker did not answer in time ({_redact_urls(str(exc))}).{done}",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
     if isinstance(outcome, int):
         typer.echo(f"resubmitted {outcome} dead-lettered message(s)")
         return

@@ -9,6 +9,7 @@ import random
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, runtime_checkable
 
+from .._consumer import StartLock
 from .._health_failures import HealthFailures
 from .._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
 from ..protocols import ConsumerHealth
@@ -82,7 +83,7 @@ class PollingConsumer(DeliveryDispatch):
         self._subscribe_when_empty = subscribe_when_empty
         self._task: asyncio.Task[None] | None = None
         self._prune_task: asyncio.Task[None] | None = None
-        self._start_lock = asyncio.Lock()
+        self._start_lock = StartLock()
         self._stopping = False
         self._sleeping = False
         self._health = ConsumerHealth(ready=False, status="stopped")
@@ -95,12 +96,13 @@ class PollingConsumer(DeliveryDispatch):
         """Subscribe once and launch the poll and optional prune loops.
 
         Overlapping calls run one after another, so the later one finds the
-        loop the first started.
+        loop the first started, and one that a stop() came after starts nothing.
         """
-        async with self._start_lock:
-            await self._start()
+        async with self._start_lock.held() as stopped_since:
+            if not stopped_since():
+                await self._start(stopped_since)
 
-    async def _start(self) -> None:
+    async def _start(self, stopped_since: Callable[[], bool]) -> None:
         if self._task is not None and not self._task.done():
             self._logger.debug(
                 "%s consumer %r already started -- ignoring re-start",
@@ -119,6 +121,8 @@ class PollingConsumer(DeliveryDispatch):
                 stale_task.exception()
             await self._cancel(stale_prune_task, "prune")
         await self._warn_stale_targets()
+        if stopped_since():
+            return
         if not self._targets and not self._subscribe_when_empty:
             self._stopping = False
             self._health_failures.clear()
@@ -129,13 +133,16 @@ class PollingConsumer(DeliveryDispatch):
         self._health = ConsumerHealth(ready=False, status="starting")
         try:
             await self._broker.subscribe(self._targets, self._group)
+            if stopped_since():
+                return
             if self._targets:
                 self._task = asyncio.create_task(self._run())
                 self._task.add_done_callback(self._on_task_done)
                 if self._prune_enabled():
                     self._prune_task = asyncio.create_task(self._prune_loop())
         except Exception as exc:
-            self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
+            if not stopped_since():
+                self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
             raise
         if self._health.status == "starting":
             self._health = ConsumerHealth(ready=True, status="ready")
@@ -186,6 +193,7 @@ class PollingConsumer(DeliveryDispatch):
 
     async def stop(self) -> None:
         """Cancel all background work; safe before start and on repeated calls."""
+        self._start_lock.stopped()
         self._stopping = True
         try:
             try:

@@ -50,12 +50,13 @@ be an infinite loop.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import math
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from ._health_failures import HealthFailures
@@ -169,6 +170,34 @@ def listened_event_type_name(event_type: str, bus: Any) -> str | None:
     return f"{resolved.__module__}.{resolved.__qualname__}"
 
 
+class StartLock:
+    """Runs a consumer's overlapping start() calls one after another, and tells
+    each whether a stop() came after it was called.
+
+    An asyncio.Lock binds to the first event loop it waits on, so each running
+    loop gets its own: a consumer can be started again under a new loop.
+    """
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stops = 0
+
+    def stopped(self) -> None:
+        """Record a stop(): no start() called before it may launch anything."""
+        self._stops += 1
+
+    @contextlib.asynccontextmanager
+    async def held(self) -> AsyncIterator[Callable[[], bool]]:
+        """Hold the lock; yield a check of whether a stop() came after this call."""
+        stops = self._stops
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._lock, self._loop = asyncio.Lock(), loop
+        async with self._lock:
+            yield lambda: self._stops != stops
+
+
 class BrokerConsumer:
     """Drives one worker's subscribed broker streams into its local bus."""
 
@@ -208,7 +237,7 @@ class BrokerConsumer:
         self._retry_backoff_base_s = retry_backoff_base_seconds
         self._retry_backoff_cap_s = retry_backoff_cap_seconds
         self._task: asyncio.Task[None] | None = None
-        self._start_lock = asyncio.Lock()
+        self._start_lock = StartLock()
         self._stopping = False
         self._health = ConsumerHealth(ready=False, status="stopped")
         self._read_started_at: float | None = None
@@ -230,12 +259,14 @@ class BrokerConsumer:
         No-op (no background task) when the worker consumes nothing — a leaf
         module with no @listener has no streams to read — and while the loop
         is already running. Overlapping calls run one after another, so the
-        later one finds the loop the first started.
+        later one finds the loop the first started, and one that a stop() came
+        after starts nothing.
         """
-        async with self._start_lock:
-            await self._start()
+        async with self._start_lock.held() as stopped_since:
+            if not stopped_since():
+                await self._start(stopped_since)
 
-    async def _start(self) -> None:
+    async def _start(self, stopped_since: Callable[[], bool]) -> None:
         if self._task is not None and not self._task.done():
             logger.debug("consumer %r already started — ignoring re-start", self._consumer_name)
             return
@@ -254,10 +285,13 @@ class BrokerConsumer:
             for target in self._targets:
                 await self._broker.ensure_group(target, self._group)
                 await self._reclaim(target)
+            if stopped_since():
+                return
             self._task = asyncio.create_task(self._run())
             self._task.add_done_callback(self._on_task_done)
         except Exception as exc:
-            self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
+            if not stopped_since():
+                self._health = ConsumerHealth(ready=False, status="failed", detail=str(exc))
             raise
         if self._health.status == "starting":
             self._health = ConsumerHealth(ready=True, status="ready")
@@ -285,6 +319,7 @@ class BrokerConsumer:
         running one could read again and recreate the identity), and a failure
         is logged without failing the stop.
         """
+        self._start_lock.stopped()
         self._stopping = True
         if self._task is not None:
             task = self._task
@@ -451,8 +486,10 @@ class BrokerConsumer:
 
         A broker offering ``read_streams`` (Redis Streams) reads them all in one
         call, which returns as soon as any stream has entries, so an event never
-        waits for another stream's block to run out. Otherwise every stream gets
-        its own read, all CONCURRENTLY. Each read blocks server-side for up to
+        waits for another stream's block to run out. One broken stream (a key
+        that is no longer a stream, a lost consumer group) fails that whole
+        call, so then, as for any other broker, every stream gets its own read,
+        all CONCURRENTLY, and only the broken one fails. Each read blocks server-side for up to
         poll_block_ms, so awaiting them one after another would make an idle
         worker's delivery latency scale with its stream count — an event landing
         just after its own stream was polled would wait (N-1) * poll_block_ms for
@@ -462,31 +499,33 @@ class BrokerConsumer:
         holding one broker connection per stream for the duration of the block.
         """
         read_streams = getattr(self._broker, "read_streams", None)
-        if not callable(read_streams):
-            return list(
-                await asyncio.gather(*(self._read(target, block_ms) for target in self._targets))
-            )
-        try:
-            batches = list(
-                await read_streams(
-                    self._targets,
-                    consumer=self._consumer_name,
-                    group=self._group,
-                    block_ms=block_ms,
+        if callable(read_streams):
+            try:
+                batches = list(
+                    await read_streams(
+                        self._targets,
+                        consumer=self._consumer_name,
+                        group=self._group,
+                        block_ms=block_ms,
+                    )
                 )
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            for target in self._targets:
-                self._mark_broker_failure("read", target, exc)
-            logger.exception("broker read failed for %s", ", ".join(self._targets))
-            await self._recover_after_broker_failure(self._targets, exc)
-            return [None] * len(self._targets)
-        self._consecutive_failures = 0
-        for target in self._targets:
-            self._mark_broker_recovered("read", target)
-        return batches
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # The per-stream reads below record and log the failure that matters.
+                logger.debug(
+                    "one read of %s failed; reading each stream on its own",
+                    ", ".join(self._targets),
+                    exc_info=True,
+                )
+            else:
+                self._consecutive_failures = 0
+                for target in self._targets:
+                    self._mark_broker_recovered("read", target)
+                return batches
+        return list(
+            await asyncio.gather(*(self._read(target, block_ms) for target in self._targets))
+        )
 
     async def _read(self, target: str, block_ms: int) -> Any:
         """One blocking read, or None when the broker failed (already handled).

@@ -756,7 +756,7 @@ retry_backoff_base_seconds = 0.05  # extra wait past the threshold after one del
 retry_backoff_cap_seconds = 5      # longest extra wait
 ```
 
-A worker reads every stream its module consumes with one `XREADGROUP`, which returns as soon as any of them has an entry, so `poll_block_ms` is how long an idle read waits, not how long an event waits.
+A worker reads every stream its module consumes with one `XREADGROUP`, which returns as soon as any of them has an entry, so `poll_block_ms` is how long an idle read waits, not how long an event waits. When that read fails, for example because one subscribed key is no longer a stream, the worker reads each stream on its own for that round, so only the broken stream stops delivering and `/health` reports it as `degraded`.
 
 The Redis client gets `socket_timeout = poll_block_ms / 1000 + 5` seconds (6 s by default) and `socket_keepalive = true`. `XREADGROUP BLOCK` is only a server-side timeout, so without these a hung server or a half-open connection would stall reads forever. Query options in `REDIS_URL` win over these defaults, for example `redis://cache:6379?socket_timeout=30&socket_keepalive=false`. Keep any `socket_timeout` you set above the block time, or every idle poll times out. With the timeout, a slow direct `publish()` raises `TimeoutError` instead of hanging.
 
@@ -1824,15 +1824,23 @@ a target is resubmitted only when its stream has **one** consumer group. For a
 target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
 Each re-add trims the stream to `MODULITH_STREAM_MAXLEN` entries, oldest first,
-so a run re-adds entries, oldest first, only while the stream has room for them
-without trimming an entry its group has not yet read and acknowledged. Entries
-a stopped worker has not read, a pending entry, and the run's own re-adds all
-take up that room; on a stream with no group every entry counts as unread. When
-the room runs out, the rest stay in the dead stream, and the command names the
-target in the same error and exits 1. Run it again once the consumers have
-caught up. Events published after the run still trim the oldest entries once
-the stream is full, re-added ones included, as for any backlog (see the Redis
-durability caveat above), so run it while the consumers are running.
+so a run re-adds entries, oldest first, only while the group's backlog stays at
+most half of that cap, and at most 1000 entries: the oldest entry the group has
+not yet read and acknowledged, and every entry after it. Entries a stopped
+worker has not read, a pending entry, and the run's own re-adds all count; on a
+stream with no group every entry counts. When the backlog reaches that limit,
+the rest stay in the dead stream, and the command names the target in the same
+error and exits 1. Run it again once the consumers have caught up. The rest of
+the stream is left for the events published after the run: once they fill it,
+they trim the oldest entries, unread re-adds included, as for any backlog (see
+the Redis durability caveat above). So run it while the consumers are running,
+and with the workers' `MODULITH_STREAM_MAXLEN`: a larger value here lets the
+run leave more than half of the workers' cap unread. The 1000-entry limit keeps
+each of the command's Redis scripts short (a few milliseconds) however long the
+stream is. If Redis does not answer within the client's socket timeout, the
+command prints `error: the broker did not answer in time` and exits 1; the
+batch it was waiting on may have finished anyway, so list the dead letters to
+see what is left.
 
 **Consuming (every broker):**
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
