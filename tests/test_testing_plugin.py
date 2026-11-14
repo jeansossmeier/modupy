@@ -837,6 +837,85 @@ def test_isolated_child_leaves_the_parents_report_log_whole(
     assert calls == ["test_a_before", "test_b_isolated", "test_c_after"]
 
 
+_LOGGING_TESTS = """
+import logging
+
+import pytest
+
+log = logging.getLogger("probe")
+
+def test_a_before():
+    for i in range(50):
+        log.warning("before %d", i)
+
+@pytest.mark.modulith_isolated
+def test_b_isolated():
+    log.warning("isolated")
+
+def test_c_after():
+    log.warning("after")
+"""
+
+
+@pytest.mark.parametrize("source", ["ini", "env", "cli", "ini-key"])
+def test_isolated_child_leaves_the_parents_log_file_whole(
+    pytester, monkeypatch, source: str
+) -> None:
+    """pytest opens its log file for writing at startup; a child given the same
+    file, by an option or the ``log_file`` ini key, would truncate it and lose
+    the records the parent wrote before."""
+    if source == "ini-key":
+        pytester.makeini("[pytest]\nlog_file = run.log\n")
+        cli_args: list[str] = []
+    else:
+        cli_args = _report_option_source(pytester, monkeypatch, source, "--log-file=run.log")
+    pytester.makepyfile(test_log_file=_LOGGING_TESTS)
+
+    result = pytester.runpytest(*cli_args)
+
+    result.assert_outcomes(passed=3)
+    text = (pytester.path / "run.log").read_text()
+    assert "\0" not in text
+    assert (text.count("before "), text.count("after")) == (50, 1)
+
+
+@pytest.mark.parametrize("source", ["ini", "env", "cli"])
+def test_isolated_child_leaves_the_parents_debug_trace_whole(
+    pytester, monkeypatch, source: str
+) -> None:
+    """``--debug`` traces the run into a file opened for writing at startup,
+    which a child given the same option would truncate."""
+    cli_args = _report_option_source(pytester, monkeypatch, source, "--debug=trace.log")
+    pytester.makepyfile(test_log_file=_LOGGING_TESTS)
+
+    result = pytester.runpytest_subprocess(*cli_args)
+
+    result.assert_outcomes(passed=3)
+    text = (pytester.path / "trace.log").read_text()
+    assert "\0" not in text
+    assert "test_a_before" in text
+
+
+def test_isolated_child_does_not_paste_the_session(pytester) -> None:
+    """``--pastebin`` uploads the session log; the child's session is part of
+    the parent's, so it must not upload one of its own."""
+    pytester.makepyfile(
+        test_pastebin="""
+        import sys
+
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated():
+            assert not [a for a in sys.argv if a.startswith("--pastebin")], sys.argv
+        """
+    )
+
+    result = pytester.runpytest("--pastebin", "failed")
+
+    result.assert_outcomes(passed=1)
+
+
 def test_isolated_tests_appear_once_in_the_parents_json_report(pytester, monkeypatch) -> None:
     """pytest-json-report keeps per-phase state that its setup, call and
     teardown hooks create and its makereport hook reads, so an isolated test

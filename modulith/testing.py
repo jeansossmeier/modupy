@@ -668,10 +668,12 @@ _CHILD_UNSAFE_VALUE_OPTS = {
     "--alluredir",
     "--benchmark-json",
     "--benchmark-save",
+    "--pastebin",  # the child's session is part of the parent's paste
 }
 # Unsafe options whose value is optional: as in the parent's own parse, the
 # next token is their value unless it is an option.
 _CHILD_UNSAFE_OPTIONAL_VALUE_OPTS = {
+    "--debug",  # its trace file is opened for writing at startup, like a log file
     "--benchmark-histogram",
     "--benchmark-cprofile-dump",
 }
@@ -823,6 +825,12 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # the option does not exist otherwise and pytest would exit the child 4.
     if item.config.pluginmanager.hasplugin("_cov"):
         argv.append("--no-cov")
+    # pytest opens its log file for writing at startup, so a child sharing the
+    # parent's would truncate it. The last --log-file wins over every other
+    # spelling, the log_file ini key included; the option exists unless the
+    # logging plugin is blocked, for the child too.
+    if hasattr(item.config.option, "log_file"):
+        argv.append(f"--log-file={os.devnull}")
     # An inherited -n would start a whole xdist session per isolated test. The
     # option, not the plugin name, tells: xdist may be loaded as xdist.plugin.
     if hasattr(item.config.option, "numprocesses"):
