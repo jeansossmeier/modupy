@@ -815,6 +815,41 @@ def test_isolated_child_writes_no_junit_report_under_the_rootdir(
     assert [case.get("name") for case in cases] == ["test_isolated"]
 
 
+@pytest.mark.parametrize(
+    "path_args",
+    [
+        pytest.param(["-c", "../alt.ini"], id="config-file"),
+        pytest.param(["--rootdir=.."], id="rootdir"),
+    ],
+)
+def test_isolated_child_resolves_relative_paths_where_pytest_was_started(
+    pytester, monkeypatch, path_args: list[str]
+) -> None:
+    """Pytest reads a relative path option against the directory it was started
+    in, and an inline test runs there; so do the isolated child and its test."""
+    pytester.makefile(".ini", alt="[pytest]\nmodulith_isolated_timeout = 77\n")
+    pytester.makeini("[pytest]\nmodulith_isolated_timeout = 77\n")
+    pytester.makepyfile(
+        test_paths="""
+        import pathlib
+
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(request):
+            assert request.config.getini("modulith_isolated_timeout") == "77"
+            pathlib.Path("ran-here").touch()
+        """
+    )
+    sub = pytester.mkdir("sub")
+    monkeypatch.chdir(sub)
+
+    result = pytester.runpytest("../test_paths.py", *path_args)
+
+    result.assert_outcomes(passed=1)
+    assert (sub / "ran-here").exists()
+
+
 def _report_option_source(pytester, monkeypatch, source: str, option: str) -> list[str]:
     """Put *option* (``--name=value``) in the ini addopts, ``PYTEST_ADDOPTS``
     (as two tokens) or the returned CLI args, as *source* says."""

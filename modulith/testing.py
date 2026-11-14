@@ -661,8 +661,8 @@ _CHILD_UNSAFE_FLAGS = {
 }
 # Unsafe options that take a value (possibly as a separate argv token). Report
 # options: the child's outcome reaches the parent's reports through the result
-# file, while the child itself, run from the rootdir, would leave a stray report
-# there or truncate one the parent streams to (``--report-log``).
+# file, while the child itself, run where the parent was started, would write
+# the same report again, truncating the parent's.
 # shortcut: pytest's options and those of junitxml, report-log, html, allure,
 # json-report, benchmark and xdist only, matched as whole tokens (a short flag
 # in a cluster such as -vf passes); add another plugin's when it writes a file
@@ -797,8 +797,8 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     The child inherits the parent invocation's options (see
     ``_forwarded_parent_args``), loads this plugin and pytest-xdist under the
     parent's names and runs in-process under xdist
-    (see ``_child_plugin_args``), runs from pytest's rootdir so the nodeid
-    resolves regardless of the parent's cwd, and is killed after
+    (see ``_child_plugin_args``), runs in the directory the parent was
+    started in, as an inline test does, and is killed after
     ``modulith_isolated_timeout`` seconds (ini option, default 300) so one
     hung test can't block the suite forever. The launch itself happens
     inside the reported call, so any failure — fork/exec error, timeout,
@@ -818,12 +818,16 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     env = dict(os.environ)
     env[_ISOLATION_GUARD] = "1"
     env.pop("PYTEST_ADDOPTS", None)  # forwarded, filtered, in argv instead
+    # The child runs where the parent was started, so the relative paths it
+    # inherits (-c, --rootdir, --confcutdir, --ignore, ...) and its test's own
+    # resolve as in the parent; the nodeid is rootdir-relative, hence absolute.
+    path, sep, rest = item.nodeid.partition("::")
     argv = [
         sys.executable,
         "-m",
         "pytest",
         *_forwarded_parent_args(item.config),
-        item.nodeid,
+        f"{item.config.rootpath / path}{sep}{rest}",
         *_child_plugin_args(item.config),
         "-p",
         "no:cacheprovider",
@@ -863,9 +867,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
                 returncode, stdout, stderr = _run_to_files(
                     argv,
                     env=env,
-                    # Nodeids are rootdir-relative; the parent's incidental cwd
-                    # need not be (and often isn't) the rootdir.
-                    cwd=str(item.config.rootpath),
+                    cwd=str(item.config.invocation_params.dir),
                     timeout=timeout,
                 )
             except subprocess.TimeoutExpired as exc:
