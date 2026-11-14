@@ -467,7 +467,10 @@ reads them differently:
   `[1, 2]`, and `["a"]` instead of failing.
 - A non-dataclass event whose constructor does not accept its stored
   attributes by name makes `serialize` raise `TypeError`, where 0.13.2 wrote
-  a row every consumer failed to decode.
+  a row every consumer failed to decode. So does a value an `int` or `float`
+  field cannot parse, such as `Decimal("1.5")` or `"abc"` in an `int` field;
+  inside an abstract collection, a `TypedDict`, or an `Optional[int]` or
+  `Optional[float]` field, which deliver it unchanged, it is still sent.
 
 Rows already stored decode as before, except:
 
@@ -483,6 +486,13 @@ Rows already stored decode as before, except:
 - An `int` field holding `1.5` decodes as `1.5`, where 0.13.2 truncated it to
   `1`, and a fixed-length tuple keeps items past its declared length, where
   0.13.2 dropped them.
+- An untagged union value (a row stored before union tags) decodes as a
+  member that takes it unchanged before one that would parse it: `int | str`
+  keeps `"7"` a string and `list[int] | list[str]` keeps `["1"]`, where 0.13.2
+  made them `7` and `[1]`. A `list[str]` value that 0.13.2 tagged `list[int]`
+  (it always named the first member of one class) decodes as `["1", "2"]`
+  instead of `[1, 2]`. An untagged value no member decodes raises instead of
+  reaching the listener raw.
 - An `Optional[X]` field decodes like an `X` field, so a value the consumer
   cannot decode, such as an Enum value or a nested field it does not know
   yet, fails to decode, so the consumer dead-letters it, instead of reaching

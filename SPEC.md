@@ -307,9 +307,12 @@ Fields decode by their annotations:
 - An `Optional[X]` field decodes exactly like an `X` field: a value that does
   not decode, such as an Enum value or a nested field the consumer's version
   of the class does not know, raises instead of reaching the listener in its
-  JSON form. An untagged value in a multi-member union (a row stored before
-  union tags) decodes as the first member whose type its decoded value has
-  (else the first member that decodes it), and raises when none does.
+  JSON form. The one exception, kept from 0.13.2, is a string an
+  `Optional[int]` or `Optional[float]` field cannot parse: it reaches the
+  listener unchanged. An untagged value in a multi-member union (a row stored
+  before union tags) decodes as the first member it decodes to with no string
+  parsed into a number or `bool` (so `int | str` keeps `"7"` a string), else
+  as the first member that decodes it, and raises when none does.
 - A `date` field holding a `datetime` (a `datetime` is a `date`) decodes as
   that `datetime`. An Enum member whose value JSON lacks (a tuple, a
   `Decimal`) is stored in that value's JSON form and decodes back to the
@@ -318,13 +321,24 @@ Fields decode by their annotations:
   rebuilt as `cls(**attributes)`, so `serialize` raises `TypeError` when its
   constructor would not accept them by name: an attribute `__init__` does not
   take, or a required parameter it does not store.
-- Decode never alters a value its annotation does not describe: an `int`
-  field holding `1.5` decodes as `1.5`, a `str` in an `int` position stays a
-  `str` (only dict keys, which JSON writes as strings, are parsed back to
-  `int`, `float` or `bool`), and a fixed-length tuple keeps items past its
-  declared length, in their JSON form like `Any`. In a union of
-  members of one class, such as `list[int] | list[str]`, the tag names the
-  first member whose items the value matches.
+- Scalar fields decode as in 0.13.2: an `int`, `float` or `bool` field
+  parses a string (`"7"`, `"1.5"`, `"true"`), an `int` field takes a float or
+  decimal string equal to an int (`2.0`, `"5.00"`, from a `Decimal`
+  published into it), and an int-valued Enum field parses its member's value
+  from a string. A `Decimal` in a `float` field therefore decodes as that
+  `float`, and one equal to an int in an `int` field as that `int`. Where a
+  value its `int` or `float` field could not parse would fail every
+  consumer, such as `Decimal("1.5")` or `"abc"` in an `int` field,
+  `serialize` raises `TypeError` instead; inside an abstract collection or a
+  `TypedDict`, which deliver such a value as parsed JSON, and in an
+  `Optional[int]` or `Optional[float]` field, it is sent as before.
+- Decode never truncates or drops a value: an `int` field holding `1.5`
+  decodes as `1.5`, and a fixed-length tuple keeps items past its declared
+  length, in their JSON form like `Any`. In a union of members of one class,
+  such as `list[int] | list[str]`, the tag names the first member whose items
+  the value matches, and a stored value 0.13.2 tagged with another member of
+  that class (it always named the first) decodes as the member whose items
+  it has without parsing them.
 
 **`Broker`** — external message broker (producer side):
 ```

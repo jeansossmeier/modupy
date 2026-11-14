@@ -568,3 +568,134 @@ def test_number_dict_keys_still_decode_from_their_json_strings() -> None:
     assert restored == original
     assert [type(k) for k in restored.int_or_str] == [int]
     assert [type(k) for k in restored.str_or_int] == [str]
+
+
+# ---------------------------------------------------------------------------
+# Scalars decode as in modulith 0.13.2: a string parses under int, float and
+# bool, and a Decimal published into a number field decodes as that number
+# ---------------------------------------------------------------------------
+
+
+class Grade(Enum):
+    LOW = 1
+    HIGH = 2
+
+
+@dataclass(frozen=True)
+class Numbers:
+    n: int = 0
+    x: float = 0.0
+    flag: bool = False
+    grade: Grade = Grade.LOW
+    maybe: int | None = None
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        (b'{"n":"7"}', Numbers(n=7)),
+        (b'{"n":" 8 "}', Numbers(n=8)),
+        (b'{"n":"5.00"}', Numbers(n=5)),
+        (b'{"n":2.0}', Numbers(n=2)),
+        (b'{"x":"1.5"}', Numbers(x=1.5)),
+        (b'{"x":"7"}', Numbers(x=7.0)),
+        (b'{"flag":"true"}', Numbers(flag=True)),
+        (b'{"grade":"2"}', Numbers(grade=Grade.HIGH)),
+        (b'{"maybe":"7"}', Numbers(maybe=7)),
+        (b'{"maybe":"abc"}', Numbers(maybe="abc")),  # type: ignore[arg-type]
+    ],
+)
+def test_stored_scalar_strings_decode_as_0_13_2_decoded_them(
+    stored: bytes, expected: Numbers
+) -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[Numbers])
+
+    restored = serializer.deserialize(stored, _fqcn(Numbers))
+
+    assert restored == expected
+    assert [type(v) for v in vars(restored).values()] == [type(v) for v in vars(expected).values()]
+
+
+def test_int_field_string_that_is_no_int_still_fails_to_decode() -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[Numbers])
+
+    with pytest.raises(ValueError, match="'abc'"):
+        serializer.deserialize(b'{"n":"abc"}', _fqcn(Numbers))
+
+
+@pytest.mark.parametrize(
+    ("event", "wire", "expected"),
+    [
+        (Numbers(x=Decimal("1.5")), b'"x":"1.5"', Numbers(x=1.5)),  # type: ignore[arg-type]
+        (Numbers(n=Decimal("5")), b'"n":"5"', Numbers(n=5)),  # type: ignore[arg-type]
+        (Numbers(n=Decimal("5.00")), b'"n":"5.00"', Numbers(n=5)),  # type: ignore[arg-type]
+    ],
+)
+def test_decimal_in_a_number_field_decodes_as_that_number(
+    event: Numbers, wire: bytes, expected: Numbers
+) -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[Numbers])
+
+    payload = serializer.serialize(event)
+    restored = serializer.deserialize(payload, _fqcn(Numbers))
+
+    assert wire in payload
+    assert restored == expected
+    assert (type(restored.n), type(restored.x)) == (int, float)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        Numbers(n=Decimal("1.5")),  # type: ignore[arg-type]
+        Numbers(n="abc"),  # type: ignore[arg-type]
+        Numbers(x="abc"),  # type: ignore[arg-type]
+    ],
+)
+def test_number_field_value_no_consumer_could_decode_fails_at_serialize(event: Numbers) -> None:
+    with pytest.raises(TypeError, match="no consumer could decode it"):
+        JsonEventSerializer().serialize(event)
+
+
+def test_optional_int_still_sends_a_string_it_cannot_parse_as_0_13_2_did() -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[Numbers])
+
+    payload = serializer.serialize(Numbers(maybe="abc"))  # type: ignore[arg-type]
+
+    assert b'"maybe":"abc"' in payload
+    assert serializer.deserialize(payload, _fqcn(Numbers)).maybe == "abc"
+
+
+@dataclass(frozen=True)
+class LegacyScalarUnions:
+    int_or_str: int | str = 0
+    int_or_when: int | datetime = 0
+    flag_or_int: bool | int = 0
+    whole_or_part: int | float = 0
+    tagged: int | str = 0
+
+
+def test_union_row_parses_a_string_only_when_no_member_takes_it_unchanged() -> None:
+    stored = (
+        b'{"flag_or_int":"true","int_or_str":"7","int_or_when":"7","whole_or_part":1.5,'
+        b'"tagged":{"__modulith_union_type__":"builtins.int","value":"5"}}'
+    )
+    serializer = JsonEventSerializer(allowed_event_types=[LegacyScalarUnions])
+
+    restored = serializer.deserialize(stored, _fqcn(LegacyScalarUnions))
+
+    assert vars(restored) == {
+        "int_or_str": "7",
+        "int_or_when": 7,
+        "flag_or_int": True,
+        "whole_or_part": 1.5,
+        "tagged": 5,
+    }
+    assert [type(v) for v in vars(restored).values()] == [str, int, bool, float, int]
+
+
+def test_row_0_13_2_tagged_with_the_first_same_class_member_decodes_as_the_one_it_fits() -> None:
+    stored = b'{"xs":{"__modulith_union_type__":"list[int]","value":["1","2"]}}'
+    serializer = JsonEventSerializer(allowed_event_types=[Mismatched])
+
+    assert serializer.deserialize(stored, _fqcn(Mismatched)).xs == ["1", "2"]

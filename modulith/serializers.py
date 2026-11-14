@@ -25,6 +25,7 @@ pass an instance to ``outbox.configure(serializer=...)``.
 from __future__ import annotations
 
 import collections.abc
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -307,6 +308,65 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     return found
 
 
+# True while decode tells union members apart by the type a value already has
+# (see _coerce_fitting): a string then stays a string under int, float and bool.
+_strict_scalars: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_strict_scalars", default=False
+)
+
+
+def _coerce_fitting(value: Any, members: list[Any]) -> tuple[bool, Any]:
+    """``(True, decoded)`` for the first of ``members`` that decodes ``value``
+    to its own type with no string parsed into a number or ``bool``, else
+    ``(False, None)``.
+    """
+    token = _strict_scalars.set(True)
+    try:
+        for member in members:
+            try:
+                result = _coerce(value, member)
+            except (ValueError, TypeError, ArithmeticError):
+                continue
+            if _fits(result, member):
+                return True, result
+        return False, None
+    finally:
+        _strict_scalars.reset(token)
+
+
+def _coerce_int(value: Any) -> Any:
+    """Decode an ``int`` field's value as modulith 0.13.2 did, except that a
+    fractional float stays a float instead of being truncated.
+
+    A string parses as an int, or as a decimal equal to one (``"5.00"``, a
+    ``Decimal`` published into the field); anything else raises.
+    """
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else value
+    if _strict_scalars.get():
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            try:
+                number: Decimal | None = Decimal(value)
+            except ArithmeticError:
+                number = None
+            # 4300 digits: the limit int() itself puts on a string
+            if (
+                number is None
+                or not number.is_finite()
+                or number != number.to_integral_value()
+                or number.adjusted() > 4300
+            ):
+                raise
+            return int(number)
+    return int(value)  # a list or dict raises TypeError, as in 0.13.2
+
+
 @functools.lru_cache(maxsize=1024)
 def _warn_unknown_subclass_tag(tag: str, base_tag: str) -> None:
     """Log once per tag (while cached) that a value decoded as its base class."""
@@ -341,22 +401,27 @@ class _VirtualSubclassError(TypeError):
         self.field = field
 
 
-def _encode_field(name: str, value: Any, hint: Any, tag_unions: bool = True) -> Any:
+def _encode_field(
+    name: str, value: Any, hint: Any, tag_unions: bool = True, checked: bool = True
+) -> Any:
     try:
-        return _to_jsonable_typed(value, hint, tag_unions)
+        return _to_jsonable_typed(value, hint, tag_unions, checked)
     except _VirtualSubclassError as exc:
         if exc.field is not None:
             raise
         raise _VirtualSubclassError(exc.cls, exc.base, name) from None
 
 
-def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True) -> Any:
+def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bool = True) -> Any:
     """Encode values using their annotations where JSON loses type identity.
 
     Union members and subclass instances in a field declared as their base
     class are wrapped as ``{_UNION_TAG: <tag>, "value": ...}``. Inside an
     abstract collection (``tag_unions`` false) union values carry no tag, the
-    bytes modulith 0.13.2 wrote there.
+    bytes modulith 0.13.2 wrote there. Where decode raises on a value it
+    cannot rebuild (``checked``: not inside an abstract collection or a
+    ``TypedDict``, which deliver such a value as parsed JSON), an ``int`` or
+    ``float`` value it could not parse raises ``TypeError`` here instead.
     """
     hint = _unwrap_alias(hint)
     if hint is Any or hint is object:
@@ -389,35 +454,39 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True) -> Any:
                 or members[0]
             )
             if not tag_unions:
-                return _to_jsonable_typed(obj, member, tag_unions)
+                return _to_jsonable_typed(obj, member, tag_unions, checked)
             return {
                 _UNION_TAG: _hint_tag(member),
-                "value": _to_jsonable_typed(obj, member),
+                "value": _to_jsonable_typed(obj, member, tag_unions, checked),
             }
         if members:
-            return _to_jsonable_typed(obj, members[0], tag_unions)
+            # Optional[int] and Optional[float] deliver what they cannot parse (see _coerce)
+            checked = checked and _unwrap_alias(members[0]) not in (int, float)
+            return _to_jsonable_typed(obj, members[0], tag_unions, checked)
     if origin in _ABSTRACT_CONTAINERS:
         origin = _ABSTRACT_CONTAINERS[origin]
-        tag_unions = False
+        tag_unions = checked = False
     if origin in (list, set, frozenset, tuple) and isinstance(obj, (list, tuple, set, frozenset)):
         args = typing.get_args(hint)
         if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
             return [
-                _to_jsonable_typed(value, args[i] if i < len(args) else None, tag_unions)
+                _to_jsonable_typed(value, args[i] if i < len(args) else None, tag_unions, checked)
                 for i, value in enumerate(obj)
             ]
         item_hint = args[0] if args else None
-        return [_to_jsonable_typed(value, item_hint, tag_unions) for value in obj]
+        return [_to_jsonable_typed(value, item_hint, tag_unions, checked) for value in obj]
     if origin is dict and isinstance(obj, dict) and len(typing.get_args(hint)) == 2:
         value_hint = typing.get_args(hint)[1]
         return {
-            _encode_dict_key(key): _to_jsonable_typed(value, value_hint, tag_unions)
+            _encode_dict_key(key): _to_jsonable_typed(value, value_hint, tag_unions, checked)
             for key, value in obj.items()
         }
     if isinstance(hint, type) and isinstance(obj, dict):
         hints = _event_hints(hint)
+        checked = checked and not typing.is_typeddict(hint)
         return {
-            key: _encode_field(key, value, hints.get(key), tag_unions) for key, value in obj.items()
+            key: _encode_field(key, value, hints.get(key), tag_unions, checked)
+            for key, value in obj.items()
         }
     if (
         dataclasses.is_dataclass(hint)
@@ -429,7 +498,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True) -> Any:
             raise _VirtualSubclassError(type(obj), hint)
         return {
             _UNION_TAG: _hint_tag(type(obj)),
-            "value": _to_jsonable_typed(obj, type(obj), tag_unions),
+            "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
         }
     if (
         isinstance(hint, type)
@@ -442,16 +511,26 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True) -> Any:
         # a plain base): only its subclass tag tells decode which class to build.
         return {
             _UNION_TAG: _hint_tag(type(obj)),
-            "value": _to_jsonable_typed(obj, type(obj), tag_unions),
+            "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
         }
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         hints = _safe_type_hints(type(obj))
         return {
             field.name: _encode_field(
-                field.name, getattr(obj, field.name), hints.get(field.name), tag_unions
+                field.name, getattr(obj, field.name), hints.get(field.name), tag_unions, checked
             )
             for field in _stored_fields(obj)
         }
+    if checked and (hint is int or hint is float) and not isinstance(obj, (int, float)):
+        encoded = _to_jsonable(obj)
+        try:
+            _coerce(encoded, hint)
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            raise TypeError(
+                f"cannot JSON-serialize {obj!r} in a field declared {hint.__name__}: "
+                f"no consumer could decode it ({exc})"
+            ) from None
+        return encoded
     return _to_jsonable(obj)
 
 
@@ -648,8 +727,9 @@ def _coerce(value: Any, hint: Any) -> Any:
     Driven by the event class's annotations: a field typed ``Decimal``
     parses the stored string back into a ``Decimal``, a ``datetime`` field
     parses the ISO string, etc. A tagged union value decodes as its tagged
-    member, an untagged one as the first member that decodes it; a value no
-    member decodes raises. Unknown or plain types pass through.
+    member, an untagged one as the first member it decodes to with no string
+    parsed into a number or ``bool``, else the first member that decodes it;
+    a value no member decodes raises. Unknown or plain types pass through.
     """
     if value is None or hint is None:
         return value
@@ -664,6 +744,18 @@ def _coerce(value: Any, hint: Any) -> Any:
             tag = value[_UNION_TAG]
             tagged_member = next((member for member in members if _hint_tag(member) == tag), None)
             if tagged_member is not None:
+                cls = _member_class(tagged_member)
+                siblings = [
+                    m
+                    for m in members
+                    if m is not tagged_member and cls is not None and _member_class(m) is cls
+                ]
+                if siblings:
+                    # 0.13.2 tagged the first member of one class, so a list[str]
+                    # value may carry list[int]: take the member its items have.
+                    found, result = _coerce_fitting(value["value"], [tagged_member, *siblings])
+                    if found:
+                        return result
                 return _coerce(value["value"], tagged_member)
             # A subclass of a class member: that member's branch reconstructs
             # it and any failure propagates, never a raw tagged dict.
@@ -676,24 +768,28 @@ def _coerce(value: Any, hint: Any) -> Any:
                 raise ValueError(f"union type tag {tag!r} names no member of {hint!r}")
             return _coerce(value, owner)
         if len(members) == 1:  # Optional[X] decodes exactly like X
+            if _unwrap_alias(members[0]) in (int, float):
+                # except a string int() or float() cannot parse, which is never
+                # version skew: 0.13.2 delivered it unchanged
+                try:
+                    return _coerce(value, members[0])
+                except (ValueError, TypeError):
+                    return value
             return _coerce(value, members[0])
         # An untagged value (stored before union tags) takes the first member
-        # whose decoding matches it (a JSON string stays a string under int,
-        # so int | datetime must still reach datetime), else the first that
-        # decodes it; a value no member decodes raises, never reaching the
-        # listener raw.
-        decoded: list[Any] = []
-        for i, member in enumerate(members):
+        # it decodes to with no string parsed into a number or bool, so
+        # int | str keeps "7" a string; else, as in 0.13.2, the first member
+        # that decodes it. A value no member decodes raises, never reaching
+        # the listener raw.
+        found, result = _coerce_fitting(value, members)
+        if found:
+            return result
+        for member in members[:-1]:
             try:
-                result = _coerce(value, member)
+                return _coerce(value, member)
             except (ValueError, TypeError):
-                if i == len(members) - 1 and not decoded:
-                    raise
                 continue
-            if _fits(result, member):
-                return result
-            decoded.append(result)
-        return decoded[0] if decoded else value
+        return _coerce(value, members[-1])
 
     # Parameterized containers: recurse into element/value types so rich inner
     # types survive the round-trip (list[datetime], dict[str, Decimal],
@@ -744,15 +840,32 @@ def _coerce(value: Any, hint: Any) -> Any:
         return UUID(value)
     if hint is Decimal:
         return Decimal(value)
-    # bool/int/str values round-trip natively and are never converted (only
-    # dict keys arrive stringified, see _coerce_key), so a value that does not
-    # match its annotation decodes exactly as it was published.
-    if hint is float and isinstance(value, int) and not isinstance(value, bool):
-        return float(value)
+    # Scalars parse a string as 0.13.2 did ("7", "1.5", "true"), unless
+    # _coerce_fitting is telling union members apart.
+    if hint is bool:
+        if isinstance(value, bool) or _strict_scalars.get():
+            return value
+        return True if value == "true" else False if value == "false" else value
+    if hint is int and not isinstance(value, bool):
+        return _coerce_int(value)
+    if hint is float:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return float(value)
+        return value if _strict_scalars.get() else float(value)
     if isinstance(hint, type) and issubclass(hint, Enum):
         try:
             return hint(value)
         except ValueError:
+            values = [m.value for m in hint]
+            if (
+                isinstance(value, str)
+                and values
+                and type(values[0]) is int
+                and not _strict_scalars.get()
+            ):
+                # 0.13.2 parsed an int-valued Enum's member value from a string
+                with contextlib.suppress(ValueError):
+                    return hint(int(value))
             # A member value JSON lacks (a tuple, a Decimal) is stored in its JSON form.
             member = next((m for m in hint if _to_jsonable(m.value) == value), None)
             if member is None:
