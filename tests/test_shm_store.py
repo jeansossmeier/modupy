@@ -431,6 +431,27 @@ def test_a_full_prune_batch_commits_in_a_full_store(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.parametrize("subscribed", [True, False], ids=["deliveries", "publications"])
+def test_a_full_prune_batch_fits_sqlite_s_old_999_variable_limit(
+    tmp_path: Path, subscribed: bool
+) -> None:
+    store = _bounded_store(tmp_path / "old.db", 64 * 1024 * 1024, completion_mode="mark")
+    try:
+        if subscribed:
+            store.subscribe(["events.Created"], "orders")
+        for _ in range(1000):
+            store.publish("events.Created", b"{}", None, None)
+        while rows := store.claim("orders", 500, "c", 30.0):
+            for row in rows:
+                assert store.ack(row["claim_token"], "c", None)
+        store._conn.execute("UPDATE shm_publication SET retained_until=0")
+        # SQLite before 3.32 defaults to 999 bound variables per statement.
+        store._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        assert store.prune(0.0, 1000) == 1000
+    finally:
+        store.close()
+
+
 _FULL_DISK = "BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
 
 

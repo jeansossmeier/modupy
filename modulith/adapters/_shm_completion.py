@@ -243,11 +243,8 @@ def prune(
                     for row in terminal_rows
                 ),
             )
-            placeholders = ",".join("?" for _ in ids)
-            conn.execute(
-                f"DELETE FROM shm_delivery WHERE id IN ({placeholders})",
-                ids,
-            )
+            # One bound value per statement: SQLite caps the variables one statement binds.
+            conn.executemany("DELETE FROM shm_delivery WHERE id=?", ((id_,) for id_ in ids))
         remaining = limit - len(ids)
         empty = prune_expired_empty_publications(conn, now, remaining) if remaining else 0
     return len(ids) + empty

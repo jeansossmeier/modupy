@@ -709,7 +709,8 @@ def prune_expired_empty_publications(
     # A walk left mid-result would pin the read snapshot if the DELETE failed (see publish).
     for walk in walks:
         walk.close()
-    if prunable:
-        placeholders = ",".join("?" for _ in prunable)
-        conn.execute(f"DELETE FROM shm_publication WHERE sequence IN ({placeholders})", prunable)
+    # One bound value per statement: SQLite caps the variables one statement binds.
+    conn.executemany(
+        "DELETE FROM shm_publication WHERE sequence=?", ((sequence,) for sequence in prunable)
+    )
     return len(prunable)
