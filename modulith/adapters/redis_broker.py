@@ -767,13 +767,20 @@ class RedisStreamsBroker:
         return sorted(_cursor_str(group["name"]) for group in groups)
 
     async def _resubmit(self, dead_stream: str, stream: str) -> int:
-        """Move every entry present now from ``dead_stream`` back to ``stream``."""
+        """Move entries present now from ``dead_stream`` back to ``stream``, oldest
+        first and at most ``max_stream_len`` of them: each re-add trims ``stream``
+        to that length, so more would trim the first ones out before a consumer
+        reads them."""
         newest = await self._client.xrevrange(dead_stream, count=1)
         if not newest:
             return 0
         upper = newest[0][0]
         moved = 0
-        while entries := await self._client.xrange(dead_stream, min="-", max=upper, count=100):
+        while moved < self._max_stream_len and (
+            entries := await self._client.xrange(
+                dead_stream, min="-", max=upper, count=min(100, self._max_stream_len - moved)
+            )
+        ):
             for entry_id, fields in entries:
                 original = {k: v for k, v in fields.items() if k not in _DEAD_ONLY_FIELDS}
                 await self._client.xadd(
@@ -790,26 +797,43 @@ class RedisStreamsBroker:
         address one, so a target is resubmitted only when its stream has at
         most one consumer group. Targets with several groups are left
         untouched; once every other target has been resubmitted, a
-        ``DeadLetterRetryRefused`` names them and their groups. The re-added
+        ``DeadLetterRetryRefused`` names them and their groups. A call re-adds
+        at most ``max_stream_len`` entries per target, oldest first, and the
+        same error names a target it left entries of. The re-added
         entry gets a new id, so a later dead-lettering of it is not suppressed
         by the dedup key of the first one.
         """
         resubmitted = 0
         refused: list[str] = []
+        partial: list[str] = []
         for dead_stream in await self._dead_streams():
             stream = dead_stream.removesuffix(_DEAD_SUFFIX)
             groups = await self._consumer_groups(stream)
             if len(groups) > 1:
                 refused.append(f"{self._dead_target(dead_stream)} (groups: {', '.join(groups)})")
                 continue
-            resubmitted += await self._resubmit(dead_stream, stream)
-        if refused:
-            raise DeadLetterRetryRefused(
-                f"{resubmitted} dead-lettered message(s) were resubmitted. Left in their dead "
-                f"streams: {'; '.join(refused)}. Redis cannot resubmit to one consumer group, "
-                "and re-adding to a stream with several groups would deliver the message to "
-                "all of them."
-            )
+            moved = await self._resubmit(dead_stream, stream)
+            resubmitted += moved
+            if moved == self._max_stream_len and await self._client.xrange(
+                dead_stream, min="-", max="+", count=1
+            ):
+                partial.append(self._dead_target(dead_stream))
+        if refused or partial:
+            message = f"{resubmitted} dead-lettered message(s) were resubmitted."
+            if refused:
+                message += (
+                    f" Left in their dead streams: {'; '.join(refused)}. Redis cannot resubmit "
+                    "to one consumer group, and re-adding to a stream with several groups would "
+                    "deliver the message to all of them."
+                )
+            if partial:
+                message += (
+                    f" Partly resubmitted: {'; '.join(partial)}. A run re-adds at most "
+                    f"max_stream_len={self._max_stream_len} entries per target, since more would "
+                    "trim one another out of the stream before a consumer reads them; run it "
+                    "again once the consumers have caught up."
+                )
+            raise DeadLetterRetryRefused(message)
         return resubmitted
 
     async def close(self) -> None:

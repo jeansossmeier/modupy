@@ -632,6 +632,42 @@ async def test_retry_resubmits_resolvable_targets_before_refusing_the_ambiguous_
     assert "1 dead-lettered message(s) were resubmitted" in str(refused.value)
 
 
+async def test_retry_re_adds_at_most_max_stream_len_and_leaves_the_rest_dead(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """The dead stream's cap defaults to ten times the stream's, and each
+    re-add trims the stream with ``MAXLEN ~ max_stream_len``. Re-adding more
+    entries than that trimmed the first ones out again, gone from both streams
+    while the count claimed them resubmitted."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=100)
+    values = [str(value).encode() for value in range(350)]
+    try:
+        await broker.ensure_group(_TARGET, "modulith-mod")
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for value in values:
+                pipe.xadd(
+                    _dlq(redis_key_prefix),
+                    {b"data": value, b"h:event_type": _TARGET.encode()},
+                )
+            await pipe.execute()
+
+        with pytest.raises(DeadLetterRetryRefused) as refused:
+            await broker.retry_dead_letters()
+
+        live = [
+            fields[b"data"] for _id, fields in await redis_client.xrange(_stream(redis_key_prefix))
+        ]
+        dead = [
+            fields[b"data"] for _id, fields in await redis_client.xrange(_dlq(redis_key_prefix))
+        ]
+    finally:
+        await broker.close()
+    assert live == values[:100]
+    assert dead == values[100:]
+    assert "100 dead-lettered message(s) were resubmitted" in str(refused.value)
+    assert _TARGET in str(refused.value)
+
+
 async def test_retry_with_nothing_dead_returns_zero(
     redis_url, redis_client, redis_key_prefix
 ) -> None:

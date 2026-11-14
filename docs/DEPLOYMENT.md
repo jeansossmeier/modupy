@@ -1772,6 +1772,11 @@ one consumer group, so a re-added message reaches every group on that stream:
 a target is resubmitted only when its stream has **one** consumer group. For a
 target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
+One run re-adds at most `MODULITH_STREAM_MAXLEN` entries per target, oldest
+first: each re-add trims the stream to that length, so more would push the
+first ones out before a consumer reads them. The rest stay in the dead stream,
+and the command names the target in the same error and exits 1. Run it again
+once the consumers have caught up.
 
 **Consuming (every broker):**
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
