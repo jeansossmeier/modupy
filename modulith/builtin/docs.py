@@ -450,9 +450,10 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
 def _parsed_sources(root: Path) -> Iterator[ast.Module]:
     """The parsed ``.py`` files under *root*, test directories and virtualenvs skipped."""
     for path in _iter_py_files(root):
-        # The audit keeps a tests *package* as a module of the application;
-        # a module's own tests publish only to drive other modules' listeners.
-        if path.relative_to(root).parts[0] in _TEST_DIRS:
+        # The audit keeps a tests *package* as a module of the application and
+        # scans test directories inside a module; a module's own tests, at any
+        # depth, publish only to drive other modules' listeners.
+        if _TEST_DIRS.intersection(path.relative_to(root).parts[:-1]):
             continue
         try:
             yield _parse_source(path)

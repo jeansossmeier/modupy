@@ -407,6 +407,14 @@ def test_event_flow_ignores_publish_calls_in_a_modules_tests(make_fake_app) -> N
                 def test_shipping_reacts():
                     publish_sync(PaymentFailed("1"))
             """,
+            "billing/payments/__init__.py": "",
+            "billing/payments/tests/test_payments.py": """
+                from modulith.sync import publish_sync
+                from fakeapp.contracts import PaymentFailed
+
+                def test_shipping_reacts_to_a_payment():
+                    publish_sync(PaymentFailed("2"))
+            """,
         },
     )
     modules = [_module(name) for name in ("billing", "contracts", "shipping")]
