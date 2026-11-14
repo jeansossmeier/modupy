@@ -336,6 +336,15 @@ prints that and exits 1, like an unknown id, and a row whose lease has lapsed
 is left to the next sweep. Run it again once the holder has finished or the
 sweep has taken the row.
 
+`status` also prints `no listener:` with the SQL store and `auto_discover` on:
+pending rows whose listener no module registers, per listener id. A
+process-per-module worker's sweep asks only for its own listeners' rows, so a
+listener renamed or removed leaves its rows undelivered, uncharged and never
+dead-lettered. Each worker also logs a WARNING, at most once a minute, naming
+such rows for a listener of a module it hosts. During a rolling deploy a worker
+still on the old code reports a new listener's rows this way until the new
+worker delivers them; rows of a listener that is gone stay until removed by hand.
+
 `failing` lists undelivered rows that have failed at least once and are not yet
 dead-lettered. Its next-retry time is the last attempt plus the retry backoff
 (doubling per attempt, capped by `max_retry_backoff_seconds`); a time in the

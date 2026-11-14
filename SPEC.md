@@ -209,7 +209,9 @@ async archive(publication_id: UUID) -> None
 async delete(publication_id: UUID) -> None
 ```
 
-`save` inserts or updates by id. It saves a new record inside the business transaction. The outbox calls it again, outside that transaction, to record a failed attempt (`attempt_count`, `last_error`, `last_attempt_at`) or to reopen a dead-lettered record. A re-save never reopens a completed record.
+`save` inserts or updates by id. It saves a new record inside the business transaction. The outbox calls it again, outside that transaction, to reopen a dead-lettered record, and to record a failed attempt (`attempt_count`, `last_error`, `last_attempt_at`) when the store has no optional `record_attempt`. A re-save never reopens a completed record.
+
+The outbox checks for optional store methods and keywords and works without them. `record_attempt(publication) -> bool` writes a failed attempt only to a stored, incomplete record and never inserts one. Without it, under `claim_strategy = "none"` with the `delete` or `archive` completion mode, a failed duplicate delivery inserts again a record a peer already delivered and removed, and `outbox.configure()` logs a WARNING for that setup. `find_incomplete` may take `listeners`, `limit` and `backoff_seconds`, and `claim_batch` may take `backoff_seconds`; the outbox passes each only to a store whose method names it as a parameter. The docstrings in `modulith/protocols.py` and `modulith/_claims.py` say what each one gives.
 
 **`EventSerializer`** — event encoding:
 ```
@@ -729,7 +731,7 @@ Failed dispatches stay incomplete with `attempt_count` incremented and `last_err
 
 Exposed via the CLI and as plugin-callable APIs:
 
-- `modulith outbox status` — counts of incomplete, completed, dead-lettered
+- `modulith outbox status` — counts of incomplete, completed, dead-lettered; with the SQL store and `auto_discover` on, also the incomplete records whose listener no module registers (`no listener`, per listener id). A process-per-module worker never delivers, charges or dead-letters those, and logs a WARNING (at most once a minute) for the ones naming a listener of a module it hosts but does not register
 - `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it (exit code 1)
 - `modulith outbox purge --older-than=30d` — clean up completed records
 - `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them

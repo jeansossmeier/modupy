@@ -422,15 +422,23 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
     return EventPublication(
         id=row.id,
         payload=row.payload,
-        event_type=row.event_type,
-        listener=row.listener,
+        event_type=_stored_text(row.event_type),
+        listener=_stored_text(row.listener),
         published_at=_aware(row.published_at),
         completed_at=_aware(row.completed_at),
         attempt_count=row.attempt_count,
-        last_error=row.last_error,
+        last_error=_stored_text(row.last_error),
         last_attempt_at=_aware(row.last_attempt_at),
         trace_context=_stored_trace_context(row.trace_context),
     )
+
+
+def _stored_text(value: Any) -> Any:
+    """A text column's value as ``str``. SQLite keeps bytes another writer
+    stored (a BLOB) as bytes, which raised inside the sweep and blocked every
+    row; they are decoded with undecodable bytes escaped, so the row reads as
+    an unknown listener or event type and fails like any other."""
+    return value.decode("utf-8", "backslashreplace") if isinstance(value, bytes) else value
 
 
 def _stored_trace_context(text: str | None) -> dict[str, str] | None:
@@ -475,10 +483,16 @@ def _due_rows(backoff_seconds: Sequence[float], now: datetime) -> Any:
 
 
 async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
-    """Copy a delivered row to the archive table and delete it; the caller
-    commits. An id already archived keeps its first record, so a row brought
-    back after it was archived still completes instead of failing on the
-    archive's primary key and being redelivered."""
+    """Delete a delivered row and copy it to the archive table; the caller
+    commits. The delete runs first and gates the copy: a peer archiving the
+    same row at the same moment (two ``claim_strategy="none"`` sweepers)
+    waits on it, then deletes nothing and copies nothing, instead of failing
+    on the archive's primary key. An id already archived keeps its first
+    record, so a row brought back after it was archived still completes
+    instead of failing there and being redelivered."""
+    deleted = await s.execute(delete(EventPublicationRow).where(EventPublicationRow.id == row.id))
+    if not cast(CursorResult[Any], deleted).rowcount:
+        return
     if await s.get(EventPublicationArchiveRow, row.id) is None:
         s.add(
             EventPublicationArchiveRow(
@@ -494,7 +508,6 @@ async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
                 trace_context=row.trace_context,
             )
         )
-    await s.delete(row)
 
 
 _INTERRUPTED_DELIVERY = "delivery interrupted: its claim lapsed before the listener finished"
@@ -782,7 +795,7 @@ class PostgresPublicationStore:
         limit: int = 100,
         backoff_seconds: Sequence[float] | None = None,
     ) -> list[EventPublication]:
-        """Return up to ``limit`` (100) *retryable* incomplete publications,
+        """Return up to ``limit`` (default 100) *retryable* incomplete publications,
         least-recently-attempted first (never-attempted rows sort by
         ``published_at``). The outbox passes its ``claim_batch_size``.
 
@@ -791,15 +804,15 @@ class PostgresPublicationStore:
         ids it hosts, so a sibling worker's backlog never fills the window and
         hides its own rows. ``None`` returns every row.
 
-        Dead-lettered rows are excluded at the SQL level so the LIMIT 100 window
+        Dead-lettered rows are excluded at the SQL level so the ``limit`` window
         is never starved by exhausted records that the sweep would only skip —
         a backlog of dead-letters could otherwise hide live retryable rows past
-        row 100. Operational counts come from the unbounded ``count_*`` helpers,
+        its end. Operational counts come from the unbounded ``count_*`` helpers,
         not this capped query.
 
         The ordering key is ``coalesce(last_attempt_at, published_at)``, not raw
         ``published_at``: retries update ``last_attempt_at`` but never
-        ``published_at``, so a >100-row backlog of legitimately-retrying rows
+        ``published_at``, so a backlog of legitimately-retrying rows larger than ``limit``
         would otherwise occupy the capped window on every sweep and starve newer
         publications indefinitely. Sorting by the last attempt rotates each
         attempted row to the back of the queue, bounding how long any row —
@@ -887,7 +900,7 @@ class PostgresPublicationStore:
     async def count_open(self) -> int:
         """Count incomplete, *retryable* publications (not dead-lettered).
 
-        Unbounded — unlike ``find_incomplete`` (LIMIT 100), this is the source
+        Unbounded — unlike ``find_incomplete`` (``limit`` rows), this is the source
         of truth for operational dashboards/doctor, which must see the real
         backlog (e.g. 50k stuck rows) rather than a capped sample.
         """
@@ -901,6 +914,25 @@ class PostgresPublicationStore:
                 )
             )
             return int((await s.execute(stmt)).scalar_one())
+
+    async def count_unknown_listeners(self, known: Collection[str]) -> dict[str, int]:
+        """Count the retryable incomplete publications of each listener id
+        outside ``known``, leaving out broker-route rows (any worker sends
+        those). See ``outbox.unknown_listeners``."""
+        async with self._open_session() as s:
+            stmt = (
+                select(EventPublicationRow.listener, func.count())
+                .where(
+                    EventPublicationRow.completed_at.is_(None),
+                    EventPublicationRow.is_dead_lettered.is_(False),
+                    ~_hosted_rows(known),
+                )
+                .group_by(EventPublicationRow.listener)
+            )
+            return {
+                _stored_text(listener): int(count)
+                for listener, count in (await s.execute(stmt)).all()
+            }
 
     async def count_dead_lettered(self) -> int:
         """Count incomplete publications that have exhausted their retry budget."""

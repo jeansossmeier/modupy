@@ -548,7 +548,7 @@ outbox.configure(
     serializer=serializer,
     claim_strategy="lease",     # default
     claim_lease_seconds=60.0,   # must exceed the longest loop stall
-    claim_batch_size=100,       # rows claimed per sweep
+    claim_batch_size=100,       # rows one sweep takes, under every strategy
 )
 ```
 

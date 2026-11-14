@@ -98,6 +98,11 @@ class ClaimingStore(Protocol):
           whose listener is in it, plus broker-route rows (any worker may send
           those), are claimed; a sibling worker's rows are left uncharged for
           it. Omitted means every row is claimable.
+        * ``backoff_seconds`` (a sequence of floats) — claim only rows past
+          their retry backoff, selected as ``PublicationStore.find_incomplete``
+          selects them for its keyword of that name. Without it, rows still
+          waiting take batch slots: the sweep hands them back uncharged, but
+          a batch full of them holds back a row that is due.
         """
         ...
 

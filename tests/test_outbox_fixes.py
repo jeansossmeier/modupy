@@ -22,7 +22,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -437,6 +437,61 @@ async def test_a_claimed_archive_of_an_id_already_archived_completes(engine: Any
     assert await _count(engine, EventPublicationArchiveRow) == 1
 
 
+class _StoreWithoutRecordAttempt(PostgresPublicationStore):
+    record_attempt = None  # type: ignore[assignment]
+
+
+class _CoreOnlyStore:
+    """The five required PublicationStore methods and nothing else."""
+
+    async def save(self, publication: EventPublication) -> None: ...
+
+    async def mark_complete(self, publication_id: Any) -> None: ...
+
+    async def find_incomplete(self, older_than: timedelta) -> list[EventPublication]:
+        return []
+
+    async def archive(self, publication_id: Any) -> None: ...
+
+    async def delete(self, publication_id: Any) -> None: ...
+
+
+@pytest.mark.parametrize(
+    ("store_class", "mode", "strategy", "warns"),
+    [
+        (_StoreWithoutRecordAttempt, "delete", "none", True),
+        (_StoreWithoutRecordAttempt, "archive", "none", True),
+        (_CoreOnlyStore, "archive", "lease", True),
+        (_StoreWithoutRecordAttempt, "update", "none", False),
+        (_StoreWithoutRecordAttempt, "archive", "lease", False),
+        (PostgresPublicationStore, "archive", "none", False),
+    ],
+)
+def test_configure_warns_when_a_failed_duplicate_can_bring_back_a_removed_row(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    store_class: Any,
+    mode: str,
+    strategy: str,
+    warns: bool,
+) -> None:
+    """A store without record_attempt records failures with save, which
+    re-inserts a row a peer removed. That needs two unfenced deliveries of
+    one row and a completion mode that removes it, so only then is it said."""
+    store = store_class() if store_class is _CoreOnlyStore else store_class(engine=engine)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        outbox.configure(
+            store,
+            JsonEventSerializer(),
+            completion_mode=mode,
+            claim_strategy=strategy,
+            start_loop=False,
+        )
+
+    assert ("has no record_attempt" in caplog.text) is warns
+
+
 # ---------------------------------------------------------------------------
 # A sibling worker's backlog never fills this worker's sweep
 # ---------------------------------------------------------------------------
@@ -505,6 +560,87 @@ async def test_find_incomplete_narrows_to_the_given_listeners_and_broker_routes(
 
 
 # ---------------------------------------------------------------------------
+# Rows whose listener no worker registers are reported, never charged
+# ---------------------------------------------------------------------------
+
+
+def _unknown_listener_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "does not register" in r.getMessage()]
+
+
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_a_worker_reports_rows_of_its_modules_listeners_it_does_not_register(
+    engine: Any, caplog: pytest.LogCaptureFixture, strategy: str
+) -> None:
+    """A process-per-module worker's sweep asks only for its own listeners'
+    rows, so the rows of a listener renamed or removed were never delivered,
+    charged or reported. The worker names those of its own modules in one
+    rate-limited WARNING and leaves them uncharged (a worker on newer code may
+    still deliver them). It imports only its own modules, so a sibling
+    module's rows are not its to judge."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("fixestest.orders")
+    renamed = [_pub(i, listener="fixestest.orders.handlers.on_paid_v1") for i in (1, 2)]
+    instance = _pub(3, listener="fixestest.orders:fixestest.orders.Billing.on_paid")
+    sibling = _pub(4, listener="fixestest.billing.handlers.on_paid")
+    for pub in (*renamed, instance, sibling, _pub(5)):
+        await store.save(pub)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+        await outbox._sweep(timedelta(0))
+
+    assert received == [5]
+    [warning] = _unknown_listener_warnings(caplog)
+    assert "3 pending publication(s) name a listener of fixestest.orders" in warning
+    assert "fixestest.orders.handlers.on_paid_v1 (2)" in warning
+    assert "fixestest.orders:fixestest.orders.Billing.on_paid (1)" in warning
+    assert "fixestest.billing" not in warning
+    for pub in (*renamed, instance, sibling):
+        row = await store.find_by_id(pub.id)
+        assert row is not None and row.attempt_count == 0
+
+
+async def test_a_failing_count_of_unregistered_listeners_does_not_fail_the_sweep(
+    engine: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("fixestest.orders")
+
+    async def fails(known: Any) -> dict[str, int]:
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(store, "count_unknown_listeners", fails)
+    await store.save(_pub(1))
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+    assert "counting the rows of listeners this worker does not register failed" in caplog.text
+
+
+async def test_only_a_process_that_imported_every_module_counts_unknown_listeners(
+    engine: Any,
+) -> None:
+    """A process that skipped discovery registers only some listeners, so it
+    cannot tell an unknown listener from one it never imported."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)  # auto_discover=False
+    await store.save(_pub(1, listener="fixestest.orders.gone"))
+
+    assert await outbox.unknown_listeners() is None
+    assert await store.count_unknown_listeners({outbox._listener_id(record)}) == {
+        "fixestest.orders.gone": 1
+    }
+
+
+# ---------------------------------------------------------------------------
 # A row the store cannot fully read or write never blocks the sweep
 # ---------------------------------------------------------------------------
 
@@ -537,6 +673,42 @@ async def test_a_row_with_an_unreadable_trace_context_does_not_block_the_sweep(
     assert row is not None and row.trace_context is None
 
 
+@pytest.mark.parametrize("spells_the_listener", [False, True])
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_a_listener_stored_as_bytes_does_not_block_the_sweep(
+    engine: Any, strategy: str, spells_the_listener: bool
+) -> None:
+    """On SQLite another writer can store the listener as a BLOB. It read back
+    as bytes and raised inside the sweep, so no row was delivered again. The
+    bytes are decoded, undecodable ones escaped: a row naming no listener then
+    fails and is charged like any other, and one naming a listener is
+    delivered."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record)
+    bad = _pub(666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(bad)
+    await store.save(_pub(1))
+    stored = outbox._listener_id(record).encode() if spells_the_listener else b"\x80\xff"
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE event_publications SET listener = :listener WHERE id = :id"),
+            {"listener": stored, "id": bad.id.hex},
+        )
+
+    await outbox._sweep(timedelta(0))
+
+    if spells_the_listener:
+        assert sorted(received) == [1, 666]
+        return
+    assert received == [1]
+    row = await store.find_by_id(bad.id)
+    assert row is not None
+    assert (row.listener, row.attempt_count) == (r"\x80\xff", 1)
+    assert row.last_error is not None and "no registered listener" in row.last_error
+    assert await store.count_unknown_listeners({outbox._listener_id(record)}) == {r"\x80\xff": 1}
+
+
 @pytest.mark.parametrize("strategy", ["lease", "none"])
 async def test_a_listener_error_the_database_cannot_store_is_still_recorded(
     engine: Any, strategy: str
@@ -565,6 +737,87 @@ async def test_a_listener_error_the_database_cannot_store_is_still_recorded(
     row = await store.find_by_id(bad.id)
     assert row is not None
     assert (row.attempt_count, row.last_error) == (1, r"no such file: report-\udcff.csv\x00")
+
+
+class _UnprintableError(Exception):
+    """An exception whose ``__str__`` raises, as a third-party one that skips
+    ``super().__init__`` and formats a missing attribute does."""
+
+    def __str__(self) -> str:
+        return str(self.message)  # type: ignore[attr-defined]
+
+
+class _UnprintableAndUnreprableError(_UnprintableError):
+    def __repr__(self) -> str:
+        return str(self.message)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("error", "stored"),
+    [
+        (_UnprintableError(7), "_UnprintableError(7)"),
+        (_UnprintableAndUnreprableError(7), "_UnprintableAndUnreprableError"),
+    ],
+)
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_listener_error_whose_text_cannot_be_produced_is_still_recorded(
+    engine: Any, strategy: str, error: Exception, stored: str
+) -> None:
+    """A listener raising an exception whose ``str()`` raises used to fail the
+    failure write before the attempt was charged, so the row stayed at zero
+    attempts and every sweep stopped at it. Its ``repr``, else its class name,
+    is recorded instead."""
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock":
+        _stub_advisory_lock(store)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+
+    async def fails_on_666(event: FixEvent) -> None:
+        if event.value == 666:
+            raise error
+        received.append(event.value)
+
+    _bootstrap_with_listener(fails_on_666)
+    bad = _pub(666, fails_on_666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(bad)
+    await store.save(_pub(1, fails_on_666))
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+    row = await store.find_by_id(bad.id)
+    assert row is not None
+    assert (row.attempt_count, row.last_error) == (1, stored)
+
+
+async def test_a_broker_error_whose_text_cannot_be_produced_is_logged_and_recorded(
+    engine: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The broker-route path logs and records the same fallback text."""
+
+    class FailingBroker:
+        async def publish(self, target: str, payload: bytes, headers: Any = None) -> None:
+            raise _UnprintableError(7)
+
+        async def close(self) -> None:
+            pass
+
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    assert _runtime.broker_registry is not None
+    _runtime.broker_registry.register("test", FailingBroker())
+    route = _pub(1, listener=outbox._BROKER_ROUTE_LISTENER_PREFIX + "test:events")
+    await store.save(route)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    row = await store.find_by_id(route.id)
+    assert row is not None
+    assert (row.attempt_count, row.last_error) == (1, "_UnprintableError(7)")
+    assert "test:events failed for publication" in caplog.text
+    assert "_UnprintableError(7)" in caplog.text
 
 
 # ---------------------------------------------------------------------------

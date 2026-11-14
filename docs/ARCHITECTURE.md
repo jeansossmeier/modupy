@@ -635,7 +635,7 @@ Tuning knobs: `claim_lease_seconds` (default 60 — the lease renews every
 third of it while a listener runs, so it must exceed the longest event-loop
 stall, not your slowest listener; a lease that lapses lets a peer legitimately
 reclaim the row; it also bounds how long a crashed process's in-flight rows
-wait for recovery, see §7.2) and `claim_batch_size` (default 100 rows per claim). A
+wait for recovery, see §7.2) and `claim_batch_size` (default 100 rows per sweep, under every strategy). A
 renewal that raises (a database blip) is logged and retried until the lease
 expires; it never fails the delivery. Renewal stops 10 leases after dispatch
 began (600 s by default, the bound the brokers put on claim renewal), with an

@@ -2202,13 +2202,27 @@ def broker_dead_letter(
 
 @outbox_app.command("status")
 def outbox_status() -> None:
-    """Show outbox counts: incomplete, completed, dead-lettered."""
+    """Show outbox counts: incomplete, completed, dead-lettered.
+
+    With the built-in store and auto_discover on, it also counts the
+    incomplete publications whose listener no module registers (renamed or
+    removed), per listener: a process-per-module worker never delivers,
+    charges or dead-letters them.
+    """
     _bootstrap_or_exit()
     _require_outbox_store()
-    counts = _run_outbox_command(outbox.status())
-    typer.echo(f"incomplete:    {counts['incomplete']}")
-    typer.echo(f"completed:     {counts['completed']}")
-    typer.echo(f"dead-lettered: {counts['dead_lettered']}")
+
+    async def counts() -> tuple[dict[str, int], dict[str, int] | None]:
+        return await outbox.status(), await outbox.unknown_listeners()
+
+    totals, unknown = _run_outbox_command(counts())
+    typer.echo(f"incomplete:    {totals['incomplete']}")
+    typer.echo(f"completed:     {totals['completed']}")
+    typer.echo(f"dead-lettered: {totals['dead_lettered']}")
+    if unknown is not None:
+        typer.echo(f"no listener:   {sum(unknown.values())}")
+        for listener_id, count in sorted(unknown.items()):
+            typer.echo(f"  {listener_id}: {count}")
 
 
 @outbox_app.command("retry")
