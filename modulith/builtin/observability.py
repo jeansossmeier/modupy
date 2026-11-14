@@ -318,7 +318,12 @@ def _detect_calling_module() -> str:
     """
     try:
         from ..runtime import _runtime
-        from ..sync import _module_names, _publish_sync_callers
+        from ..sync import _first_app_module, _publish_sync_caller
+
+        # Read once per publish, then cleared: the listener tasks this publish
+        # starts copy the context, and their own follow-ups are not this caller's.
+        sync_caller = _publish_sync_caller.get()
+        _publish_sync_caller.set(None)
 
         cfg = _runtime.config
         app_package = cfg.package if cfg is not None else None
@@ -327,13 +332,7 @@ def _detect_calling_module() -> str:
 
         import sys
 
-        for names in (_module_names(sys._getframe(1)), _publish_sync_callers.get()):
-            for name in names:
-                is_modulith_internal = name == "modulith" or name.startswith("modulith.")
-                if (
-                    name == app_package or name.startswith(app_package + ".")
-                ) and not is_modulith_internal:
-                    return name
+        return _first_app_module(sys._getframe(1), app_package) or sync_caller or "unknown"
     except Exception:  # pragma: no cover - detection is best-effort only
         logger.debug("calling-module detection failed", exc_info=True)
     return "unknown"

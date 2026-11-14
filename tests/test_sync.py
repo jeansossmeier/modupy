@@ -446,6 +446,69 @@ def test_publish_sync_from_an_atexit_handler_registered_before_first_use(
     assert result.stdout.splitlines() == ["started", "stopping"], result.stderr
 
 
+def test_publish_sync_from_an_atexit_handler_fails_a_plain_def_listener_at_once(
+    tmp_path: Path,
+) -> None:
+    """A plain-def listener cannot run from an atexit handler, as documented.
+
+    Python shuts its thread pools down before atexit handlers run, so the
+    executor the listener needs refuses the work: the listener fails at once
+    instead of the publish waiting out its timeout.
+    """
+    script = tmp_path / "announce_sync.py"
+    script.write_text(
+        dedent(
+            """
+            import atexit
+            import time
+            from dataclasses import dataclass
+
+            from modulith import configure, event, listener, publish_sync
+
+            configure(package="exitdemo", auto_discover=False)
+
+
+            @event
+            @dataclass(frozen=True)
+            class Announced:
+                when: str
+
+
+            @listener
+            def on_announced(evt: Announced) -> None:
+                print(evt.when, flush=True)
+
+
+            @atexit.register
+            def announce_shutdown() -> None:
+                started = time.monotonic()
+                try:
+                    publish_sync(Announced("stopping"), timeout=30)
+                except RuntimeError as exc:
+                    print(f"RuntimeError: {exc}", flush=True)
+                print(f"fast={time.monotonic() - started < 10}", flush=True)
+
+
+            publish_sync(Announced("started"), timeout=5)
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=tmp_path,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "started",
+        "RuntimeError: cannot schedule new futures after interpreter shutdown",
+        "fast=True",
+    ], result.stderr
+
+
 # ---------------------------------------------------------------------------
 # wrap_sync_listener() — executor dispatch + contextvars propagation
 # ---------------------------------------------------------------------------

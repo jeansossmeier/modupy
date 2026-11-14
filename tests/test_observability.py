@@ -562,6 +562,61 @@ def test_publish_sync_span_carries_calling_module(make_fake_app, span_exporter) 
     assert modules == {"SyncModPing": "fakeapp.orders", "SyncModReserved": "fakeapp.inventory"}
 
 
+def test_follow_up_published_outside_the_app_is_not_credited_to_the_publish_sync_caller(
+    make_fake_app, span_exporter
+) -> None:
+    """publish_sync()'s caller rides into its dispatch's context, which the
+    listener tasks copy. A listener outside the application package that
+    published a follow-up was credited to the publish_sync() caller's module,
+    where the same flow under ``await publish()`` gives ``"unknown"``."""
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event, publish_sync
+
+                @event
+                @dataclass(frozen=True)
+                class SyncPlaced:
+                    n: int
+
+                def go() -> None:
+                    publish_sync(SyncPlaced(n=1))
+            """
+        }
+    )
+    make_fake_app(
+        {
+            "audit": """
+                from dataclasses import dataclass
+                from modulith import event, listener, publish
+                from fakeapp.orders import SyncPlaced
+
+                @event
+                @dataclass(frozen=True)
+                class SyncAudited:
+                    n: int
+
+                @listener
+                async def audit(evt: SyncPlaced) -> None:
+                    await publish(SyncAudited(n=evt.n))
+            """
+        },
+        package_name="extlib",
+    )
+    configure(package="fakeapp", auto_discover=False)
+    import extlib.audit  # noqa: F401
+    import fakeapp.orders as orders
+
+    orders.go()
+
+    modules = {
+        span.attributes["event.type"].rsplit(".", 1)[-1]: span.attributes["event.module"]
+        for span in _spans_by_name(span_exporter, "modulith.event.publish")
+    }
+    assert modules == {"SyncPlaced": "fakeapp.orders", "SyncAudited": "unknown"}
+
+
 async def test_publish_span_carries_calling_module_for_modulith_prefixed_app_package(
     make_fake_app, span_exporter
 ) -> None:

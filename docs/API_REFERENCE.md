@@ -200,6 +200,11 @@ thread (module code imported by discovery) raises RuntimeError
 immediately instead of deadlocking against the bootstrap lock until the
 timeout expires.
 
+From an ``atexit`` handler, only async listeners run. Python shuts its
+thread pools down before atexit handlers run, so a plain-def listener,
+which runs in one, fails at once with RuntimeError ("cannot schedule new
+futures after interpreter shutdown").
+
 ### `PublishSyncTimeout`
 
 *Exception — subclasses `TimeoutError`.*
