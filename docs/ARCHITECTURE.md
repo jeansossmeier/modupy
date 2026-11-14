@@ -116,7 +116,10 @@ env vars runs. The design bias is *fail loud on misconfiguration* rather than
 silently guess:
 
 - **Unknown scalar keys raise**, listing the valid keys — a typo can't silently
-  no-op.
+  no-op. So does a `broker_options` key the built-in broker it was written for
+  does not read: the broker its own source names or infers, not one an
+  environment variable switches to at deploy time. A third-party broker's
+  options are not checked.
 - **Only scalar fields have env vars.** The table-valued fields
   (`outbox_options`, `broker_options`, `workers`) come from
   `[tool.modulith.*]` subtables only. An empty-string env var is treated as

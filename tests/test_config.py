@@ -1064,6 +1064,62 @@ def test_third_party_broker_options_are_not_checked() -> None:
 
 
 @pytest.mark.parametrize(
+    ("pyproject", "env", "broker"),
+    [
+        (  # shm tuning, inferred shm; the deploy names the database broker
+            'topology = "processes"\n\n[tool.modulith.broker_options]\n'
+            'hint_path = "b.hints"\nshm_capacity = 64\nmax_store_bytes = 1048576\n',
+            {"MODULITH_BROKER": "database", "MODULITH_BROKER_URL": "sqlite+aiosqlite:///b.db"},
+            "database",
+        ),
+        (  # the same tuning; a deploy URL alone infers the database broker
+            'topology = "processes"\n\n[tool.modulith.broker_options]\n'
+            'hint_path = "b.hints"\nshm_capacity = 64\n',
+            {"MODULITH_BROKER_URL": "postgresql+asyncpg://u:p@db/app"},
+            "database",
+        ),
+        (  # redis tuning; the deploy switches to the database broker
+            'broker = "redis-streams"\n\n[tool.modulith.broker_options]\n'
+            'url = "redis://r:6379"\nstream_prefix = "app"\nreclaim_min_idle_ms = 5000\n',
+            {"MODULITH_BROKER": "database", "MODULITH_BROKER_URL": "sqlite+aiosqlite:///b.db"},
+            "database",
+        ),
+        (  # a third-party broker's options; a developer runs the shm broker
+            'broker = "kafka"\n\n[tool.modulith.broker_options]\nbootstrap_servers = "k:9092"\n',
+            {"MODULITH_BROKER": "shm", "MODULITH_TOPOLOGY": "processes"},
+            "shm",
+        ),
+    ],
+)
+def test_broker_options_tuned_for_the_configured_broker_load_when_env_switches_it(
+    tmp_path: Path, monkeypatch, pyproject: str, env: dict[str, str], broker: str
+) -> None:
+    """The keys were checked against the broker selected after environment
+    variables apply, so a deploy that switches brokers by environment variable,
+    as DEPLOYMENT.md shows, failed at startup on options tuned for the one
+    pyproject.toml configures."""
+    (tmp_path / "pyproject.toml").write_text(f"[tool.modulith]\n{pyproject}")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    assert load_configuration().broker == broker
+
+
+def test_broker_options_naming_no_broker_are_checked_against_every_builtin_one(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Options whose own source selects no broker cannot be checked against the
+    broker they were written for, so a key no built-in broker reads fails."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith.broker_options]\nhint_path = "b.hints"\nstate_dirr = "/tmp/s"\n'
+    )
+    monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
+
+    with pytest.raises(ConfigurationError, match=r"state_dirr.*Did you mean.*'state_dir'"):
+        load_configuration()
+
+
+@pytest.mark.parametrize(
     ("broker", "options"),
     [
         ("database", {"url": "sqlite+aiosqlite:///b.db", "schema": "m", "retention_count": 5}),
