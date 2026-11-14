@@ -802,7 +802,8 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     ``modulith_isolated_timeout`` seconds (ini option, default 300) so one
     hung test can't block the suite forever. The launch itself happens
     inside the reported call, so any failure — fork/exec error, timeout,
-    nonzero exit — fails only this test item, never the whole session.
+    nonzero exit — fails only this test item, never the whole session. Ctrl-C
+    kills the child and ends the session, as during an inline test.
     """
     if item.get_closest_marker("modulith_isolated") is None:
         return None
@@ -912,12 +913,14 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
             None,
         )
 
+    # As in pytest's runner: Ctrl-C ends the session, after subprocess.run has
+    # killed the child, instead of failing only the test it interrupted.
+    reraise = (pytest.exit.Exception, KeyboardInterrupt)
+
     def _report_phase(
         when: typing.Literal["setup", "teardown"], func: Callable[[], None]
     ) -> pytest.TestReport:
-        phase = CallInfo.from_call(
-            func, when=when, reraise=(pytest.exit.Exception, KeyboardInterrupt)
-        )
+        phase = CallInfo.from_call(func, when=when, reraise=reraise)
         phase_report: pytest.TestReport = ihook.pytest_runtest_makereport(item=item, call=phase)
         ihook.pytest_runtest_logreport(report=phase_report)
         return phase_report
@@ -927,7 +930,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # the next (pytest-rerunfailures starts its per-attempt state on the setup
     # report, pytest-json-report reads in makereport what its phase hook made).
     if _report_phase("setup", lambda: _phase_hook(item, "pytest_runtest_setup")(item=item)).passed:
-        call = CallInfo.from_call(_outcome, when="call")
+        call = CallInfo.from_call(_outcome, when="call", reraise=reraise)
         report = ihook.pytest_runtest_makereport(item=item, call=call)
         # skip/xfail marks are evaluated in the child only, so its record decides
         # the outcome; the parent-side report alone would read every one as passed.

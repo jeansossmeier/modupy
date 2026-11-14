@@ -12,6 +12,7 @@ event classes), matching how application code is typically written.
 """
 
 import os
+import sys
 from dataclasses import dataclass
 
 import pytest
@@ -503,6 +504,67 @@ def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_pare
     result = pytester.runpytest()
 
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT")
+def test_ctrl_c_during_an_isolated_test_stops_the_child_and_the_session(pytester) -> None:
+    """Ctrl-C while the parent waits for an isolated child ends the session as
+    it does during an inline test, exit 2 and nothing after it run, and kills
+    the child even when only the parent got the signal."""
+    import signal
+    import subprocess
+    import time
+
+    pytester.makeini("[pytest]\n")
+    pytester.makepyfile(
+        test_interrupt="""
+        import os
+        import pathlib
+        import time
+
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_a_waits():
+            pathlib.Path("child.pid.tmp").write_text(str(os.getpid()))
+            pathlib.Path("child.pid.tmp").rename("child.pid")
+            time.sleep(60)
+
+        def test_b_after():
+            pathlib.Path("after-ran").touch()
+        """
+    )
+    pid_file = pytester.path / "child.pid"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "pytest", "test_interrupt.py"],
+        cwd=pytester.path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not pid_file.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists(), "the isolated child never started"
+        proc.send_signal(signal.SIGINT)
+        output, _ = proc.communicate(timeout=60)
+    finally:
+        proc.kill()
+
+    assert proc.returncode == pytest.ExitCode.INTERRUPTED, output
+    assert not (pytester.path / "after-ran").exists()
+    child = int(pid_file.read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(child, signal.SIGKILL)
+        raise AssertionError("the isolated child outlived the interrupted session")
 
 
 def test_isolated_child_that_runs_no_test_fails_the_parent(pytester) -> None:
