@@ -942,7 +942,7 @@ async def test_retry_re_adds_at_most_half_max_stream_len_and_leaves_the_rest_dea
     redis_url, redis_client, redis_key_prefix
 ) -> None:
     """The dead stream's cap defaults to ten times the stream's, and each
-    re-add trims the stream with ``MAXLEN ~ max_stream_len``. Re-adding more
+    re-add trimmed the stream with ``MAXLEN ~ max_stream_len``. Re-adding more
     entries than that trimmed the first ones out again, gone from both streams
     while the count claimed them resubmitted. The run stops at half, so the
     events published after it have the other half."""
@@ -1230,6 +1230,39 @@ async def test_retry_with_a_max_stream_len_of_1_refuses_and_keeps_the_dead_lette
     assert "0 dead-lettered message(s) were resubmitted" in str(refused.value)
     assert "max_stream_len=1 leaves no room" in str(refused.value)
     assert "run it again" not in str(refused.value)
+
+
+async def test_retry_with_a_smaller_max_stream_len_than_the_workers_trims_nothing(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Each re-add trimmed the stream to the command's own cap: run with 100
+    beside workers that keep 10000, it removed 4900 of their 5000 read
+    entries, the history a group created later would read, and exited 0."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=100)
+    stream = _stream(redis_key_prefix)
+    history = [f"live-{value}".encode() for value in range(300)]
+    dead_letters = [f"dead-{value}".encode() for value in range(10)]
+    try:
+        await redis_client.xgroup_create(stream, "modulith-mod", id="0", mkstream=True)
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for value in history:
+                pipe.xadd(stream, {b"data": value})
+            for value in dead_letters:
+                pipe.xadd(
+                    _dlq(redis_key_prefix), {b"data": value, b"h:event_type": _TARGET.encode()}
+                )
+            await pipe.execute()
+        [(_key, entries)] = await redis_client.xreadgroup(
+            "modulith-mod", "c:1", {stream: ">"}, count=300
+        )
+        await redis_client.xack(stream, "modulith-mod", *(entry_id for entry_id, _f in entries))
+
+        assert await broker.retry_dead_letters() == 10
+
+        live = [fields[b"data"] for _id, fields in await redis_client.xrange(stream)]
+    finally:
+        await broker.close()
+    assert live == history + dead_letters
 
 
 async def test_retry_with_nothing_dead_returns_zero(

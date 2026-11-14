@@ -829,13 +829,16 @@ class RedisStreamsBroker:
         ``stream``, oldest first; return how many moved and whether some were
         left for want of room.
 
-        A trim removes the oldest entries first, so it reaches an entry some
-        consumer group has not yet read and acknowledged only after every entry
-        older than it: the group's backlog is that entry and every later one. A
-        run re-adds only while the largest group's backlog, its re-adds
-        included, stays at most ``limit``, at most half of ``max_stream_len``,
-        so its own re-adds never trim that backlog and the other half stays
-        free for the events published after it. With no group every entry
+        A re-add trims nothing, since the run's ``max_stream_len`` may be
+        smaller than the workers' and a trim to it would remove history they
+        keep (Redis stores no cap to check it against). The events published
+        after the run trim the stream back to the workers' cap, oldest first,
+        so a trim reaches an entry some consumer group has not yet read and
+        acknowledged only after every entry older than it: the group's backlog
+        is that entry and every later one. A run re-adds only while the largest
+        group's backlog, its re-adds included, stays at most ``limit``, at most
+        half of ``max_stream_len``, so the other half stays free for the events
+        published after it. With no group every entry
         counts, since a group created later starts from the beginning of the
         stream. Each batch runs as one script, so the room it measures still
         holds when it re-adds, and a dead letter is deleted only after its
@@ -855,7 +858,7 @@ class RedisStreamsBroker:
         while True:
             count, stopped, last = await self._client.eval(
                 """
-                local limit, budget = tonumber(ARGV[4]), tonumber(ARGV[6])
+                local limit, budget = tonumber(ARGV[3]), tonumber(ARGV[5])
                 local copied = 0
                 -- The first entry from id to last, or nil; XRANGE copies all of it.
                 local function first(key, id, last)
@@ -896,7 +899,7 @@ class RedisStreamsBroker:
                 end
                 local room = limit - backlog
                 local dead_only = {}
-                for i = 7, #ARGV do dead_only[ARGV[i]] = true end
+                for i = 6, #ARGV do dead_only[ARGV[i]] = true end
                 local moved, id, last = 0, ARGV[1], ''
                 for _ = 1, 100 do
                   if last ~= '' and copied > budget then return {moved, 0, last} end
@@ -906,9 +909,9 @@ class RedisStreamsBroker:
                   for i = 1, #fields, 2 do
                     if fields[i] == 'h:source_prefix' then prefix = fields[i + 1] end
                   end
-                  if prefix == nil or prefix == ARGV[5] then
+                  if prefix == nil or prefix == ARGV[4] then
                     if moved >= room then return {moved, 1, ''} end
-                    local command = {KEYS[2], 'MAXLEN', '~', ARGV[3], '*'}
+                    local command = {KEYS[2], '*'}
                     for i = 1, #fields, 2 do
                       if not dead_only[fields[i]] then
                         table.insert(command, fields[i])
@@ -928,7 +931,6 @@ class RedisStreamsBroker:
                 stream,
                 start,
                 newest[0][0],
-                self._max_stream_len,
                 limit,
                 self._stream_prefix,
                 _RETRY_SCRIPT_BYTES,
@@ -952,9 +954,9 @@ class RedisStreamsBroker:
         has not read and acknowledged, re-adds included, stay at most half of
         ``max_stream_len``, at most 1000 and, where Redis must copy them to
         count them, at most 4 MiB (see ``_resubmit``); the same error names a
-        target whose entries it left for want of room. Events published
-        after the run trim re-added entries the group has not read yet once
-        they fill the rest, as for any backlog. The re-added entry gets a new
+        target whose entries it left for want of room. The run trims nothing;
+        events published after it trim re-added entries the group has not read
+        yet once they fill the rest, as for any backlog. The re-added entry gets a new
         id, so a later dead-lettering of it is not suppressed by the dedup key
         of the first one.
         """

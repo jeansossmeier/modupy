@@ -1827,9 +1827,10 @@ one consumer group, so a re-added message reaches every group on that stream:
 a target is resubmitted only when its stream has **one** consumer group. For a
 target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
-Each re-add trims the stream to `MODULITH_STREAM_MAXLEN` entries, oldest first,
-so a run re-adds entries, oldest first, only while the group's backlog stays at
-most half of that cap, and at most 1000 entries: the oldest entry the group has
+A re-add trims nothing, but the events published after the run trim the stream
+to the workers' `MODULITH_STREAM_MAXLEN` entries, oldest first, so a run
+re-adds entries, oldest first, only while the group's backlog stays at most
+half of that cap, and at most 1000 entries: the oldest entry the group has
 not yet read and acknowledged, and every entry after it. Entries a stopped
 worker has not read, a pending entry, and the run's own re-adds all count; on a
 stream with no group every entry counts. When the backlog reaches that limit,
@@ -1841,7 +1842,9 @@ the stream is left for the events published after the run: once they fill it,
 they trim the oldest entries, unread re-adds included, as for any backlog (see
 the Redis durability caveat above). So run it while the consumers are running,
 and with the workers' `MODULITH_STREAM_MAXLEN`: a larger value here lets the
-run leave more than half of the workers' cap unread. Redis copies every entry
+run leave more than half of the workers' cap unread, and Redis stores no cap,
+so the command cannot tell. A smaller value only re-adds fewer per run: since
+the run trims nothing, it keeps the history the workers keep. Redis copies every entry
 the command counts or re-adds, so each of its Redis scripts copies at most
 4 MiB of entries plus one entry, and how long a script blocks Redis does not
 grow with the stream's length or its payload sizes (measured with 100 KB and
