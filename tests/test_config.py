@@ -595,6 +595,36 @@ def test_broker_url_redaction_fails_closed_for_unparseable_input(url: str) -> No
 
 
 @pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        (
+            "connect to postgresql+asyncpg://alice:TOP'SECRET@db/app failed",
+            "connect to postgresql+asyncpg://***@db/app failed",
+        ),
+        (
+            'connect to postgresql+asyncpg://alice:TOP"SECRET@db/app failed',
+            "connect to postgresql+asyncpg://***@db/app failed",
+        ),
+        (
+            "connect to postgresql+asyncpg://alice:TOP SECRET@db/app failed",
+            "connect to postgresql+asyncpg://***@db/app failed",
+        ),
+        ("url='redis://:TOPSECRET@cache:6379/0'", "url='redis://***@cache:6379/0'"),
+        ("mysql+aiomysql://alice:TOP@SECRET@db/app", "<redacted broker URL>"),
+        ("see https://sqlalche.me/e/20/e3q8 for details", None),
+    ],
+)
+def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
+    text: str, redacted: str | None
+) -> None:
+    """The userinfo runs to the last ``@`` before the host, so a raw password
+    holding a quote, a space or an ``@`` is masked whole."""
+    from modulith.config import _redact_urls
+
+    assert _redact_urls(text) == (text if redacted is None else redacted)
+
+
+@pytest.mark.parametrize(
     ("options", "option_name"),
     [
         ({"sqlite_synchronous": "OFF"}, "sqlite_synchronous"),

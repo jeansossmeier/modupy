@@ -308,7 +308,9 @@ def _redact_broker_url(url: object) -> str:
         return "<redacted broker URL>"
 
 
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
+# The userinfo runs to the last "@" before the path, so a raw password that
+# holds a quote, a space or an "@" is masked whole; the rest stops at either.
+_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#\n]*@)?[^\s'\"]*")
 
 
 def _redact_urls(text: str) -> str:
