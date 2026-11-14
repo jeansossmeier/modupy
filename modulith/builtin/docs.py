@@ -542,9 +542,12 @@ def _constructed_event(func: ast.expr, events: set[str], aliases: dict[str, str]
 
 
 def _bound_name(expr: ast.expr | None, aliases: dict[str, str]) -> str | None:
-    """The rightmost identifier of *expr*, a bare name read through *aliases*."""
+    """The rightmost identifier of *expr*, a bare name (or a forward-ref string
+    of one) read through *aliases*."""
     if isinstance(expr, ast.Name):
         return aliases.get(expr.id, expr.id)
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str) and expr.value.isidentifier():
+        return aliases.get(expr.value, expr.value)
     return _annotation_name(expr)
 
 

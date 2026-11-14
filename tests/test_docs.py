@@ -480,6 +480,32 @@ def test_introspection_reads_a_listener_of_an_aliased_event_under_its_own_name(
     assert consumed == ["OrderPaid", "OrderShipped"]
 
 
+def test_introspection_reads_a_quoted_alias_of_an_event_under_its_own_name(
+    make_fake_app,
+) -> None:
+    """A forward-reference string of an ``as`` name is read through the import too."""
+    make_fake_app(
+        {
+            "contracts": _defines_event("OrderPaid") + _defines_event("OrderShipped"),
+            "shipping": """
+                from modulith import listener
+                from fakeapp import contracts
+                from fakeapp.contracts import OrderPaid as OP
+
+                @listener
+                async def on_paid(event: "OP") -> None: ...
+
+                @listener
+                async def on_shipped(event: "contracts.OrderShipped") -> None: ...
+            """,
+        },
+    )
+
+    _, consumed = docs._introspect_events(_module("shipping"))
+
+    assert consumed == ["OrderPaid", "OrderShipped"]
+
+
 def test_render_parses_an_unparseable_contracts_file_once(
     make_fake_app, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
