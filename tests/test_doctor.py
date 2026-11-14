@@ -16,6 +16,7 @@ clears the thread's current loop — restored on teardown, mirroring test_cli.py
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -211,6 +212,29 @@ def test_a_check_raising_an_os_error_keeps_the_file_name_in_its_summary(
     check = _check(run_doctor(), "actuator token")
 
     assert check.summary == "check raised: [Errno 13] Permission denied: '.modulith-schemas.json'"
+
+
+def test_doctor_reports_an_unreachable_database_in_one_line(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The failed check's line in the report says it; its traceback, some 140
+    lines of driver frames, is only for debug logging."""
+    from conftest import _free_port
+
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv(
+        "MODULITH_OUTBOX_URL", f"postgresql+asyncpg://alice:TOPSECRET@127.0.0.1:{_free_port()}/app"
+    )
+    make_fake_app({"orders": ""})
+
+    with caplog.at_level(logging.DEBUG, logger="modulith.doctor"):
+        result = CliRunner().invoke(app, ["doctor"])
+
+    assert result.exit_code == 1, result.output
+    assert "outbox health — check raised: " in result.stdout
+    logged = [r for r in caplog.records if r.name == "modulith.doctor" and r.exc_info]
+    assert [r.levelno for r in logged] == [logging.DEBUG], logged
 
 
 def test_boundary_health_honors_disabled_rules_for_a_plugin_rule(make_fake_app) -> None:

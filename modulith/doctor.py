@@ -127,7 +127,9 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
         try:
             checks.append(check(_runtime))
         except Exception as exc:  # one broken check must not abort the rest
-            logger.exception("doctor check %r failed", name)
+            # The report's line for the check carries the error; a traceback
+            # (140 lines for an unreachable database) would bury the report.
+            logger.debug("doctor check %r failed", name, exc_info=True)
             checks.append(
                 HealthCheck(
                     name=name, status="error", summary=f"check raised: {str(exc) or repr(exc)}"
