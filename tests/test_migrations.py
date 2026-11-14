@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -666,6 +667,69 @@ def test_upgrade_leaves_a_business_revision_named_like_a_modulith_one_untouched(
     assert _versions(db, "alembic_version") == {"0001_initial"}
     assert _versions(db, "modulith_alembic_version") == {HEAD}
     assert {"customers", "event_publications"} <= _objects(db, "table")
+
+
+def _create_all_outbox(db_path: Path) -> None:
+    from sqlalchemy import create_engine
+
+    from modulith.adapters.postgres_outbox import Base
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        Base.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("revision", ["0001_initial", "0002_broker_message"])
+def test_upgrade_leaves_a_business_revision_named_like_a_modulith_one_beside_create_all_tables(
+    tmp_path: Path, revision: str
+) -> None:
+    """Outbox tables made by ``create_all`` (or the application's own migration)
+    carry ``claim_owner``, which a modulith install before 0003 never has, so the
+    id beside them is the application's. Moving it dropped ``alembic_version``,
+    and for 0002 then failed the upgrade on a missing ``broker_message``."""
+    db = tmp_path / "business-create-all.db"
+    _create_all_outbox(db)
+    _legacy_install(db, None, revision)
+
+    command.upgrade(_cfg(db), "head")
+
+    assert _versions(db, "alembic_version") == {revision}
+    assert _versions(db, "modulith_alembic_version") == {HEAD}
+
+
+def test_upgrade_moves_a_legacy_head_but_leaves_a_business_0001_initial_beside_it(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "shared-0001.db"
+    _legacy_install(db, HEAD, HEAD, "0001_initial")
+
+    command.upgrade(_cfg(db), "head")
+
+    assert _versions(db, "alembic_version") == {"0001_initial"}
+    assert _versions(db, "modulith_alembic_version") == {HEAD}
+
+
+@pytest.mark.parametrize(
+    "revision", ["0001_initial", "0002_broker_message", "0003_outbox_claim_leases"]
+)
+def test_upgrade_moves_a_legacy_revision_from_either_side_of_the_lease_columns(
+    tmp_path: Path, caplog: Any, revision: str
+) -> None:
+    from modulith.adapters.migrations.version_table import chain_revisions
+
+    chain = sorted(chain_revisions())
+    rest = chain[chain.index(revision) :]
+    db = tmp_path / "legacy-early.db"
+    _legacy_install(db, revision, revision)
+
+    with caplog.at_level(logging.INFO, logger="alembic.runtime.migration"):
+        command.upgrade(_cfg(db), "head")
+
+    assert _upgrade_steps(caplog) == [f"{a} -> {b}" for a, b in pairwise(rest)]
+    assert "alembic_version" not in _objects(db, "table")
+    assert _versions(db, "modulith_alembic_version") == {HEAD}
 
 
 def test_upgrade_moves_only_the_modulith_row_out_of_a_shared_alembic_version(

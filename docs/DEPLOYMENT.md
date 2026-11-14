@@ -169,7 +169,12 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 
   The chain records its revision in its own table, `modulith_alembic_version`
   (in the migration schema when one is set), so it can share a database with
-  your application's Alembic history in `alembic_version`. After upgrading
+  your application's Alembic history in `alembic_version`. Before that table
+  existed, modupy kept its revision in `alembic_version`; the next migration
+  run moves it over and leaves your revisions there. A revision of yours named
+  like one of modupy's (`0001_initial`, `0002_broker_message`) is moved too
+  only if `event_publications` exists without its `claim_owner` column, the
+  state modupy's own install at that revision is in. After upgrading
   modupy, run `modulith migrate` again before the new version starts: the
   store maps each of its columns on every save, so against a table that lacks
   one each publish fails, and with a bound session that takes the business
