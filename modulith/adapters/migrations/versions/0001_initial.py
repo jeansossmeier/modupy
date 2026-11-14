@@ -30,47 +30,62 @@ depends_on: str | Sequence[str] | None = None
 _PAYLOAD = sa.LargeBinary().with_variant(MySQLLongBlob(), "mysql", "mariadb")
 
 
-def upgrade() -> None:
-    op.create_table(
-        "event_publications",
-        sa.Column("id", sa.Uuid(), nullable=False),
-        # Text, not an unbounded String — MySQL's VARCHAR requires an explicit
-        # length, so this column type must render as TEXT/LONGTEXT there (a
-        # no-op on Postgres/SQLite, which treat Text and unbounded String
-        # identically). Mirrors postgres_outbox.EventPublicationRow.
-        sa.Column("event_type", sa.Text(), nullable=False),
-        sa.Column("payload", _PAYLOAD, nullable=False),
-        sa.Column("listener", sa.Text(), nullable=False),
-        sa.Column("published_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("attempt_count", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("last_error", sa.Text(), nullable=True),
-        sa.Column("last_attempt_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("is_dead_lettered", sa.Boolean(), nullable=False, server_default=sa.false()),
-        sa.PrimaryKeyConstraint("id"),
-    )
-    # Partial index on Postgres (small even with millions of completed rows);
-    # a plain index on other dialects.
-    op.create_index(
-        "idx_pending",
-        "event_publications",
-        ["published_at"],
-        postgresql_where=sa.text("completed_at IS NULL"),
-    )
+def _table_exists(name: str) -> bool:
+    """Whether the table is already there, or False offline (``--sql``).
 
-    op.create_table(
-        "event_publications_archive",
-        sa.Column("id", sa.Uuid(), nullable=False),
-        sa.Column("event_type", sa.Text(), nullable=False),
-        sa.Column("payload", _PAYLOAD, nullable=False),
-        sa.Column("listener", sa.Text(), nullable=False),
-        sa.Column("published_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("attempt_count", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("last_error", sa.Text(), nullable=True),
-        sa.Column("last_attempt_at", sa.DateTime(timezone=True), nullable=True),
-        sa.PrimaryKeyConstraint("id"),
-    )
+    Tables created from the ORM metadata (``Base.metadata.create_all``)
+    already exist when an application adopts the migrations later, so this
+    revision must skip them rather than abort the chain.
+    """
+    context = op.get_context()
+    if context.as_sql:
+        return False
+    return sa.inspect(op.get_bind()).has_table(name, schema=context.version_table_schema)
+
+
+def upgrade() -> None:
+    if not _table_exists("event_publications"):
+        op.create_table(
+            "event_publications",
+            sa.Column("id", sa.Uuid(), nullable=False),
+            # Text, not an unbounded String — MySQL's VARCHAR requires an explicit
+            # length, so this column type must render as TEXT/LONGTEXT there (a
+            # no-op on Postgres/SQLite, which treat Text and unbounded String
+            # identically). Mirrors postgres_outbox.EventPublicationRow.
+            sa.Column("event_type", sa.Text(), nullable=False),
+            sa.Column("payload", _PAYLOAD, nullable=False),
+            sa.Column("listener", sa.Text(), nullable=False),
+            sa.Column("published_at", sa.DateTime(timezone=True), nullable=False),
+            sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("attempt_count", sa.Integer(), nullable=False, server_default="0"),
+            sa.Column("last_error", sa.Text(), nullable=True),
+            sa.Column("last_attempt_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("is_dead_lettered", sa.Boolean(), nullable=False, server_default=sa.false()),
+            sa.PrimaryKeyConstraint("id"),
+        )
+        # Partial index on Postgres (small even with millions of completed rows);
+        # a plain index on other dialects.
+        op.create_index(
+            "idx_pending",
+            "event_publications",
+            ["published_at"],
+            postgresql_where=sa.text("completed_at IS NULL"),
+        )
+
+    if not _table_exists("event_publications_archive"):
+        op.create_table(
+            "event_publications_archive",
+            sa.Column("id", sa.Uuid(), nullable=False),
+            sa.Column("event_type", sa.Text(), nullable=False),
+            sa.Column("payload", _PAYLOAD, nullable=False),
+            sa.Column("listener", sa.Text(), nullable=False),
+            sa.Column("published_at", sa.DateTime(timezone=True), nullable=False),
+            sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
+            sa.Column("attempt_count", sa.Integer(), nullable=False, server_default="0"),
+            sa.Column("last_error", sa.Text(), nullable=True),
+            sa.Column("last_attempt_at", sa.DateTime(timezone=True), nullable=True),
+            sa.PrimaryKeyConstraint("id"),
+        )
 
 
 def downgrade() -> None:

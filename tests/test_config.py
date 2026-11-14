@@ -152,6 +152,18 @@ def test_contracts_module_from_env_rejects_keyword(monkeypatch) -> None:
 # ----- Environment variables -------------------------------------------------
 
 
+def test_readme_env_var_promise_excepts_own_process(monkeypatch) -> None:
+    """own_process is a list and, like every non-scalar setting, has no env var,
+    so the README must not promise one for it."""
+    monkeypatch.setenv("MODULITH_OWN_PROCESS", "agent")
+    assert load_configuration().own_process == ()
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    promise = next(
+        line for line in readme.splitlines() if "can also come from an environment variable" in line
+    )
+    assert "own_process" in promise
+
+
 def test_env_vars_override_pyproject(tmp_path: Path, monkeypatch) -> None:
     """MODULITH_* env vars take priority over pyproject.toml."""
     (tmp_path / "pyproject.toml").write_text('[tool.modulith]\noutbox = "postgres"\n')
@@ -668,21 +680,14 @@ def test_retry_backoff_options_leave_the_base_and_cap_comparison_to_the_broker(
     assert cfg.broker_options == options
 
 
-def test_shm_slot_size_is_silently_ignored_as_unknown_option(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """shm_slot_size is no longer recognized and is silently ignored like any other unknown option."""
-    import logging
-
-    with caplog.at_level(logging.WARNING, logger="modulith.config"):
-        cfg = load_configuration(
+def test_shm_slot_size_is_rejected_like_any_unknown_option() -> None:
+    """No release ever read shm_slot_size, so it is an unknown key like any other."""
+    with pytest.raises(ConfigurationError, match="shm_slot_size"):
+        load_configuration(
             topology="processes",
             broker="shm",
             broker_options={"shm_slot_size": "any-value"},
         )
-
-    assert not any("shm_slot_size" in record.getMessage() for record in caplog.records)
-    assert cfg.broker == "shm"
 
 
 def test_local_broker_artifacts_are_excluded_generically() -> None:
@@ -1024,6 +1029,50 @@ def test_redis_stream_caps_are_bounded_by_redis_integer_range(option: str) -> No
     ).broker_options == {option: limit}
     with pytest.raises(ConfigurationError, match=rf"{option}.*at most {limit}"):
         load_configuration(broker="redis-streams", broker_options={option: limit + 1})
+
+
+@pytest.mark.parametrize(
+    ("broker", "typo", "suggestion"),
+    [
+        ("database", "no_subscriber_polcy", "no_subscriber_policy"),
+        ("database", "urll", "url"),
+        ("shm", "state_dirr", "state_dir"),
+        ("shm", "max_store_byts", "max_store_bytes"),
+        ("redis-streams", "max_stream_length", "max_stream_len"),
+    ],
+)
+def test_misspelled_builtin_broker_option_is_rejected_with_a_hint(
+    tmp_path: Path, broker: str, typo: str, suggestion: str
+) -> None:
+    """A misspelled key would otherwise be dropped and the broker would run on
+    its default, as outbox_options already guards against."""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\nbroker = "{broker}"\n\n[tool.modulith.broker_options]\n{typo} = "x"\n'
+    )
+    with pytest.raises(ConfigurationError, match=rf"{typo}.*Did you mean.*'{suggestion}'"):
+        load_configuration()
+
+
+def test_inferred_shm_broker_rejects_a_misspelled_option() -> None:
+    with pytest.raises(ConfigurationError, match="state_dirr"):
+        load_configuration(topology="processes", broker_options={"state_dirr": "/tmp/x"})
+
+
+def test_third_party_broker_options_are_not_checked() -> None:
+    cfg = load_configuration(broker="nats", broker_options={"servers": ["nats://n1"]})
+    assert cfg.broker_options == {"servers": ["nats://n1"]}
+
+
+@pytest.mark.parametrize(
+    ("broker", "options"),
+    [
+        ("database", {"url": "sqlite+aiosqlite:///b.db", "schema": "m", "retention_count": 5}),
+        ("shm", {"state_dir": "/tmp/s", "shm_capacity": 1024, "prune_interval_seconds": 0}),
+        ("redis-streams", {"url": "redis://r:6379", "stream_prefix": "p", "poll_block_ms": 5}),
+    ],
+)
+def test_documented_builtin_broker_options_load(broker: str, options: dict[str, object]) -> None:
+    assert load_configuration(broker=broker, broker_options=options).broker_options == options
 
 
 @pytest.mark.parametrize(

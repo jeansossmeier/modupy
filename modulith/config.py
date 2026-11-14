@@ -1023,6 +1023,73 @@ def _validate_database_broker_options(options: dict[str, Any]) -> None:
             )
 
 
+# Every key each built-in broker reads from [tool.modulith.broker_options]
+# (mirroring db_broker.py, shm_broker.py's _SHM_OPTION_ENV_SUFFIXES and
+# redis_broker.py), so a misspelled key fails at load instead of leaving the
+# broker on its default. Third-party brokers take arbitrary options.
+_SHARED_BROKER_OPTION_KEYS = frozenset(
+    {
+        "url",
+        "max_payload_bytes",
+        "max_delivery_attempts",
+        "retry_backoff_base_seconds",
+        "retry_backoff_cap_seconds",
+    }
+)
+_BUILTIN_BROKER_OPTION_KEYS = {
+    "database": _SHARED_BROKER_OPTION_KEYS
+    | {
+        "dsn",
+        "state_dir",
+        "schema",
+        "completion_mode",
+        "pool_size",
+        "max_overflow",
+        "busy_timeout_ms",
+        "sqlite_synchronous",
+        "no_subscriber_policy",
+        "no_subscriber_wait_timeout_seconds",
+        "no_subscriber_wait_poll_interval_ms",
+        "orphan_replay_policy",
+        "orphan_retention_seconds",
+        "expected_consumer_groups",
+        "poll_interval_ms",
+        "batch_size",
+        "dispatch_concurrency",
+        "reclaim_stale_seconds",
+        "retention_age_seconds",
+        "retention_count",
+        "prune_interval_seconds",
+    },
+    "shm": _SHARED_BROKER_OPTION_KEYS
+    | {
+        "state_dir",
+        "sqlite_path",
+        "hint_path",
+        "shm_name",
+        "shm_capacity",
+        "completion_mode",
+        "sqlite_synchronous",
+        "max_store_bytes",
+        "orphan_retention_seconds",
+        "poll_interval_ms",
+        "batch_size",
+        "dispatch_concurrency",
+        "reclaim_stale_seconds",
+        "retention_age_seconds",
+        "prune_interval_seconds",
+    },
+    "redis-streams": _SHARED_BROKER_OPTION_KEYS
+    | {
+        "stream_prefix",
+        "max_stream_len",
+        "dlq_max_stream_len",
+        "poll_block_ms",
+        "reclaim_min_idle_ms",
+    },
+}
+
+
 def _unknown_keys_message(label: str, unknown: set[str], known: set[str] | frozenset[str]) -> str:
     suggestions = []
     for key in sorted(unknown):
@@ -1106,6 +1173,17 @@ def _validate(data: dict[str, Any]) -> None:
         _validate_shm_broker_options(broker_options or {})
     if selected_broker == "database" and broker_options is not None:
         _validate_database_broker_options(broker_options)
+    if selected_broker in _BUILTIN_BROKER_OPTION_KEYS and broker_options is not None:
+        known_broker_keys = _BUILTIN_BROKER_OPTION_KEYS[selected_broker]
+        unknown = {str(key) for key in broker_options} - known_broker_keys
+        if unknown:
+            raise ConfigurationError(
+                _unknown_keys_message(
+                    f"broker_options keys for broker={selected_broker!r}",
+                    unknown,
+                    known_broker_keys,
+                )
+            )
     payload_cap_maximum = _SHM_MAX_PAYLOAD_BYTES if selected_broker == "shm" else MAX_PAYLOAD_BYTES
     _validate_max_payload_bytes(
         os.environ.get(_MAX_PAYLOAD_BYTES_ENV),

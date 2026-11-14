@@ -174,6 +174,12 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
   store maps each of its columns on every save, so against a table that lacks
   one each publish fails, and with a bound session that takes the business
   transaction down with it.
+
+  Outbox tables created from the store's ORM metadata
+  (`Base.metadata.create_all`) instead of the migrations can adopt them later:
+  migrations `0001`, `0003`, `0005`, `0007` and `0008` skip each table,
+  column and index that is already there, so the rows stay. Offline `--sql`
+  output has no connection to inspect and skips nothing.
 - In a single-process app, call `modulith.bootstrap()` and then
   `outbox.start()` in the lifespan's startup half. Bootstrap binds the store,
   and it is lazy: without the explicit call it first runs at the first

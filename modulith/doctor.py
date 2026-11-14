@@ -391,14 +391,21 @@ def _check_schema_drift(rt: Runtime) -> HealthCheck:
     current = _event_fingerprints(rt)
 
     if not _SCHEMA_CACHE_PATH.exists():
-        _SCHEMA_CACHE_PATH.write_text(
-            json.dumps(current, indent=2, sort_keys=True), encoding="utf-8"
-        )
+        if (write_error := _write_schema_cache(current)) is not None:
+            return HealthCheck(
+                "schema drift",
+                "warn",
+                f"cache at {_SCHEMA_CACHE_PATH} could not be written, so schema "
+                "changes are not tracked",
+                [str(write_error)],
+            )
         return HealthCheck("schema drift", "ok", f"recorded {len(current)} event schema(s)")
 
     try:
         cached = json.loads(_SCHEMA_CACHE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        if not isinstance(cached, dict):
+            raise ValueError(f"expected a JSON object, got {type(cached).__name__}")
+    except (OSError, ValueError) as exc:
         # A corrupt cache is itself a finding, not silent noise — surface it
         # and leave the file untouched so it can be inspected. Overwriting it
         # here would destroy the evidence of whatever corrupted it.
@@ -411,10 +418,16 @@ def _check_schema_drift(rt: Runtime) -> HealthCheck:
 
     drifted = sorted(k for k, digest in current.items() if k in cached and cached[k] != digest)
     removed = sorted(k for k in cached if k not in current)
-    _SCHEMA_CACHE_PATH.write_text(json.dumps(current, indent=2, sort_keys=True), encoding="utf-8")
+    write_error = _write_schema_cache(current)
+    not_refreshed = (
+        []
+        if write_error is None
+        else [f"cache at {_SCHEMA_CACHE_PATH} not refreshed: {write_error}"]
+    )
 
     if drifted or removed:
         details = [f"{k} changed" for k in drifted[:5]] + [f"{k} removed" for k in removed[:5]]
+        details.extend(not_refreshed)
         summary_parts = []
         if drifted:
             summary_parts.append(f"{len(drifted)} event schema(s) changed")
@@ -426,7 +439,28 @@ def _check_schema_drift(rt: Runtime) -> HealthCheck:
             " and ".join(summary_parts) + " since last check",
             details,
         )
+    if write_error is not None:
+        return HealthCheck(
+            "schema drift",
+            "warn",
+            f"{len(current)} event schema(s) stable, but the cache at "
+            f"{_SCHEMA_CACHE_PATH} could not be refreshed",
+            [str(write_error)],
+        )
     return HealthCheck("schema drift", "ok", f"{len(current)} event schema(s) stable")
+
+
+def _write_schema_cache(fingerprints: dict[str, str]) -> OSError | None:
+    """Store ``fingerprints``, returning the error instead of raising it: a
+    working directory the user cannot write is no fault of the app, so the
+    check warns rather than failing the doctor."""
+    try:
+        _SCHEMA_CACHE_PATH.write_text(
+            json.dumps(fingerprints, indent=2, sort_keys=True), encoding="utf-8"
+        )
+    except OSError as exc:
+        return exc
+    return None
 
 
 def _check_outbox_health(rt: Runtime) -> HealthCheck:

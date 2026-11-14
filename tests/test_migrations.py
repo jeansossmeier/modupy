@@ -118,6 +118,61 @@ async def test_alembic_upgrade_head_after_broker_self_bootstrap(tmp_path: Path) 
     assert "ix_broker_retained_message_target_expiry" in indexes
 
 
+def test_upgrade_head_adopts_outbox_tables_made_by_create_all(tmp_path: Path) -> None:
+    """Outbox tables made by ``Base.metadata.create_all`` already have every
+    column 0007 and 0008 skip, but 0001 aborted the chain before them on 'table
+    event_publications already exists'. Rows written before the adoption keep
+    the columns of later revisions too."""
+    from sqlalchemy import create_engine
+
+    from modulith.adapters.postgres_outbox import Base
+
+    db = tmp_path / "create-all.db"
+    engine = create_engine(f"sqlite:///{db}")
+    try:
+        Base.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+    row = ("0123456789abcdef0123456789abcdef", "w1", 1, '{"traceparent": "t"}')
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute(
+            "INSERT INTO event_publications (id, event_type, payload, listener, published_at, "
+            "claim_owner, dispatch_started, trace_context) "
+            "VALUES (?, 'a.B', x'00', 'l', '2026-01-01 00:00:00.000000', ?, ?, ?)",
+            row,
+        )
+        conn.execute(
+            "INSERT INTO event_publications_archive (id, event_type, payload, listener, "
+            "published_at, trace_context) "
+            "VALUES (?, 'a.B', x'00', 'l', '2026-01-01 00:00:00.000000', ?)",
+            (row[0], row[3]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    indexes_before = _objects(db, "index")
+
+    command.upgrade(_cfg(db), "head")
+
+    assert _versions(db, "modulith_alembic_version") == {HEAD}
+    assert indexes_before <= _objects(db, "index")
+    migrated = tmp_path / "migrated.db"
+    command.upgrade(_cfg(migrated), "head")
+    for table in ("event_publications", "event_publications_archive"):
+        assert _columns(db, table) == _columns(migrated, table)
+    conn = sqlite3.connect(db)
+    try:
+        kept = conn.execute(
+            "SELECT id, claim_owner, dispatch_started, trace_context FROM event_publications"
+        ).fetchall()
+        archived = conn.execute("SELECT trace_context FROM event_publications_archive").fetchall()
+    finally:
+        conn.close()
+    assert kept == [row]
+    assert archived == [(row[3],)]
+
+
 def test_outbox_claim_lease_columns_exist_in_migration_and_model(tmp_path: Path) -> None:
     from modulith.adapters.postgres_outbox import EventPublicationRow
 
@@ -589,6 +644,28 @@ def test_upgrade_leaves_a_business_alembic_revision_untouched(tmp_path: Path) ->
     assert _versions(db, "alembic_version") == {BUSINESS_REVISION}
     assert _versions(db, "modulith_alembic_version") == {HEAD}
     assert "event_publications" in _objects(db, "table")
+
+
+def test_upgrade_leaves_a_business_revision_named_like_a_modulith_one_untouched(
+    tmp_path: Path,
+) -> None:
+    """An application's own history may use the id ``0001_initial`` too. Without
+    modulith's tables beside it, the row is the application's: moving it deleted
+    the row, dropped ``alembic_version`` and then failed the upgrade."""
+    db = tmp_path / "business-0001.db"
+    _legacy_install(db, None, "0001_initial")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+
+    command.upgrade(_cfg(db), "head")
+
+    assert _versions(db, "alembic_version") == {"0001_initial"}
+    assert _versions(db, "modulith_alembic_version") == {HEAD}
+    assert {"customers", "event_publications"} <= _objects(db, "table")
 
 
 def test_upgrade_moves_only_the_modulith_row_out_of_a_shared_alembic_version(

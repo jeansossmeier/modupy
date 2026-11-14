@@ -64,12 +64,21 @@ def move_legacy_revision(migration_context: MigrationContext, schema: str | None
 
     Runs inside the migration transaction when the dialect has transactional
     DDL; otherwise it commits its own transaction before the upgrade starts.
+
+    A chain revision id there is moved only beside the ``event_publications``
+    table every chain revision creates: without it, an id such as
+    ``0001_initial`` belongs to the application's own history.
     """
     connection = migration_context.connection
     assert connection is not None
     inside_migration_transaction = connection.in_transaction()
     found = read_revision_table(connection, schema)
-    if found is not None and found[0] == LEGACY_VERSION_TABLE and found[1]:
+    if (
+        found is not None
+        and found[0] == LEGACY_VERSION_TABLE
+        and found[1]
+        and inspect(connection).has_table("event_publications", schema=schema)
+    ):
         for revision in sorted(found[1]):
             migration_context.stamp(_script_directory(), revision)
         legacy = _version_table(LEGACY_VERSION_TABLE, schema)

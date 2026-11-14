@@ -16,6 +16,7 @@ clears the thread's current loop — restored on teardown, mirroring test_cli.py
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1051,6 +1052,65 @@ def test_corrupt_schema_cache_is_detected_and_not_overwritten(make_fake_app) -> 
     check = _check(report, "schema drift")
     assert check.status != "ok"
     assert cache_path.read_text(encoding="utf-8") == "{not valid json"
+
+
+_ONE_EVENT_APP = {
+    "orders": """
+        from dataclasses import dataclass
+        from modulith import event
+
+        @event
+        @dataclass(frozen=True)
+        class OrderPlaced:
+            order_id: str
+    """
+}
+
+
+@pytest.mark.parametrize("cached", ["null", "[]", '"text"'])
+def test_non_object_schema_cache_is_reported_as_corrupt(make_fake_app, cached: str) -> None:
+    """Valid JSON that is not an object raised a TypeError that named neither the
+    cache nor the problem."""
+    make_fake_app(_ONE_EVENT_APP)
+    configure(package="fakeapp")
+    cache_path = Path(".modulith-schemas.json")
+    cache_path.write_text(cached, encoding="utf-8")
+
+    check = _check(run_doctor(), "schema drift")
+
+    assert check.status == "error"
+    assert ".modulith-schemas.json" in check.summary
+    assert "corrupt" in check.summary
+    assert cache_path.read_text(encoding="utf-8") == cached
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("cache_exists", [False, True])
+def test_unwritable_schema_cache_warns_instead_of_failing_doctor(
+    make_fake_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_exists: bool
+) -> None:
+    """A working directory the user cannot write is no fault of the app, so it must
+    not turn the doctor's verdict into an error."""
+    make_fake_app(_ONE_EVENT_APP)
+    configure(package="fakeapp")
+    read_only = tmp_path / "read-only"
+    read_only.mkdir()
+    cache_path = read_only / ".modulith-schemas.json"
+    if cache_exists:
+        cache_path.write_text("{}", encoding="utf-8")
+        cache_path.chmod(0o444)
+    read_only.chmod(0o555)
+    monkeypatch.setattr("modulith.doctor._SCHEMA_CACHE_PATH", cache_path)
+    try:
+        report = run_doctor()
+    finally:
+        read_only.chmod(0o755)
+
+    check = _check(report, "schema drift")
+    assert check.status == "warn"
+    assert str(cache_path) in check.summary
+    assert any("Permission denied" in detail for detail in check.details)
+    assert report.overall_status != "error"
 
 
 def test_removed_event_is_flagged_by_schema_drift(make_fake_app, tmp_path) -> None:
