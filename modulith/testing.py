@@ -579,8 +579,9 @@ _open = open
 # Must match the ``pytest11`` entry-point name in pyproject.toml.
 _ENTRY_POINT_NAME = "modulith"
 # The skip, xfail or xpass record of the isolated child whose call report the
-# parent is making; see pytest_runtest_makereport.
+# parent is making; see _ChildOutcome.
 _CHILD_RECORD: pytest.StashKey[dict[str, Any] | None] = pytest.StashKey()
+_CHILD_OUTCOME_PLUGIN = "modulith-child-outcome"
 
 
 def _child_plugin_args(config: pytest.Config) -> list[str]:
@@ -611,26 +612,38 @@ def _child_plugin_args(config: pytest.Config) -> list[str]:
     return args
 
 
-@pytest.hookimpl(wrapper=True, trylast=True)
-def pytest_runtest_makereport(
-    item: pytest.Item, call: pytest.CallInfo[Any]
-) -> Generator[None, pytest.TestReport, pytest.TestReport]:
-    """The call report of an isolated test, with the outcome its child recorded.
+class _ChildOutcome:
+    """Puts the outcome an isolated test's child recorded in its call report.
 
     Skip and xfail marks are evaluated in the child only, so the parent's own
     report would read every such test as passed. Edited in the innermost
     makereport wrapper, so other plugins' plain implementations still run and
-    their wrappers (allure-pytest) read the child's outcome.
+    their wrappers (allure-pytest) read the child's outcome: pluggy runs a
+    ``trylast`` wrapper registered later inside earlier ones, so this one is
+    registered once collection has loaded every conftest (see
+    ``pytest_collection_finish``).
     """
-    report = yield
-    child = item.stash.get(_CHILD_RECORD, None) if call.when == "call" else None
-    if child is not None:
-        report.outcome = child["outcome"]
-        longrepr = child["longrepr"]
-        report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
-        if child["wasxfail"] is not None:
-            report.wasxfail = child["wasxfail"]
-    return report
+
+    @pytest.hookimpl(wrapper=True, trylast=True)
+    def pytest_runtest_makereport(
+        self, item: pytest.Item, call: pytest.CallInfo[Any]
+    ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+        report = yield
+        child = item.stash.get(_CHILD_RECORD, None) if call.when == "call" else None
+        if child is not None:
+            report.outcome = child["outcome"]
+            longrepr = child["longrepr"]
+            report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
+            if child["wasxfail"] is not None:
+                report.wasxfail = child["wasxfail"]
+        return report
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Register ``_ChildOutcome`` after every plugin and conftest collection loads."""
+    pm = session.config.pluginmanager
+    if not pm.has_plugin(_CHILD_OUTCOME_PLUGIN):
+        pm.register(_ChildOutcome(), _CHILD_OUTCOME_PLUGIN)
 
 
 def _phase_hook(item: pytest.Item, name: str) -> Any:

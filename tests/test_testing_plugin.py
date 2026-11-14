@@ -488,28 +488,56 @@ _CHILD_OUTCOMES_IN_THE_REPORT = {
 }
 
 
-def test_makereport_wrappers_see_the_childs_outcome(pytester) -> None:
+_RECORD_CALL_REPORT = """
+import json
+
+import pytest
+
+def record(item, report):
+    if report.when == "call":
+        with open("seen.jsonl", "a") as fh:
+            seen = [item.name, report.outcome, getattr(report, "wasxfail", None)]
+            fh.write(json.dumps(seen) + "\\n")
+"""
+
+_CONFTEST_WRAPPER = """
+@pytest.hookimpl({options})
+def pytest_runtest_makereport(item, call):
+    report = yield
+    record(item, report)
+    return report
+"""
+
+_PLUGIN_WRAPPER = """
+class Recorder:
+    @pytest.hookimpl(wrapper=True, trylast=True)
+    def pytest_runtest_makereport(self, item, call):
+        report = yield
+        record(item, report)
+        return report
+
+def pytest_configure(config):
+    config.pluginmanager.register(Recorder())
+"""
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        _CONFTEST_WRAPPER.format(options="wrapper=True"),
+        _CONFTEST_WRAPPER.format(options="wrapper=True, trylast=True"),
+        _PLUGIN_WRAPPER,
+    ],
+    ids=["conftest", "conftest-trylast", "trylast-plugin-registered-in-configure"],
+)
+def test_makereport_wrappers_see_the_childs_outcome(pytester, wrapper: str) -> None:
     """A plugin that reads the call report in its makereport wrapper, as
     allure-pytest does, gets the child's skip, xfail or xpass, not the
-    parent's pass."""
+    parent's pass, even from a ``trylast`` wrapper registered after
+    modulith's, which pluggy runs inside it."""
     import json
 
-    pytester.makeconftest(
-        """
-        import json
-
-        import pytest
-
-        @pytest.hookimpl(wrapper=True)
-        def pytest_runtest_makereport(item, call):
-            report = yield
-            if report.when == "call":
-                with open("seen.jsonl", "a") as fh:
-                    seen = [item.name, report.outcome, getattr(report, "wasxfail", None)]
-                    fh.write(json.dumps(seen) + "\\n")
-            return report
-        """
-    )
+    pytester.makeconftest(_RECORD_CALL_REPORT + wrapper)
     pytester.makepyfile(test_outcomes=_ISOLATED_OUTCOMES)
 
     result = pytester.runpytest()
