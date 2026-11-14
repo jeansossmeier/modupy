@@ -14,7 +14,7 @@ from textwrap import dedent
 import pytest
 from typer.testing import CliRunner, Result
 
-from modulith import ModuleInfo
+from modulith import ModuleInfo, Violation
 from modulith.audit import audit_codebase
 from modulith.builtin import verifier
 from modulith.cli import app
@@ -303,3 +303,160 @@ def test_single_file_contracts_importing_nothing_verifies_clean(
     result = _verify(monkeypatch)
 
     assert result.exit_code == 0, result.output
+
+
+# ---------------------------------------------------------------------------
+# Reaching a sibling through an attribute chain is the import it amounts to
+# ---------------------------------------------------------------------------
+
+_INVENTORY_FILES = {
+    "inventory/_internal/__init__.py": "def secret(): ...\n",
+    "inventory/models.py": "class Item: ...\n_hidden = 1\n",
+}
+
+
+def _orders_violations(make_fake_app, orders: str, *, deny_all: bool = False) -> list[Violation]:
+    """The violations in ``orders``; *deny_all* declares
+    ``declared_dependencies=()`` for it."""
+    from modulith import manifest as manifest_module
+    from modulith.manifest import Manifest
+
+    manifest_module._reset_for_testing()
+    make_fake_app(
+        {"orders": orders, "inventory": "def reserve(): ...\n"}, extra_files=_INVENTORY_FILES
+    )
+    if deny_all:
+        manifest_module._manifests["fakeapp.orders"] = Manifest(
+            package="fakeapp.orders", declared_dependencies=()
+        )
+    try:
+        mods = [_module("orders"), _module("inventory")]
+        violations = verifier.modulith_verify_module(mods[0], mods)
+    finally:
+        manifest_module._reset_for_testing()
+    return violations
+
+
+def _verify_orders(make_fake_app, orders: str, *, deny_all: bool = False) -> list[tuple[str, str]]:
+    """``(rule, line)`` of each violation in ``orders``."""
+    violations = _orders_violations(make_fake_app, orders, deny_all=deny_all)
+    return sorted((v.rule, (v.location or "").rsplit(":", 1)[-1]) for v in violations)
+
+
+def test_attribute_walk_from_the_root_package_breaks_the_rules(make_fake_app) -> None:
+    """``import fakeapp`` names no module, and the chain below it was never
+    read: reaching ``fakeapp.inventory._internal`` that way passed every rule
+    the ``import fakeapp.inventory._internal`` spelling breaks."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+
+        def place():
+            return fakeapp.inventory._internal.secret()
+        """,
+        deny_all=True,
+    )
+
+    assert found == [("no-internal-imports", "5"), ("undeclared-dependency", "5")]
+
+
+def test_attribute_walk_from_the_root_package_is_a_dependency_edge(make_fake_app) -> None:
+    make_fake_app(
+        {
+            "orders": "import fakeapp\n\ndef place():\n    return fakeapp.inventory.reserve()\n",
+            "inventory": "from fakeapp.orders import place\n\ndef reserve(): ...\n",
+        }
+    )
+
+    violations = verifier.detect_cycles([_module("orders"), _module("inventory")])
+
+    assert [v.rule for v in violations] == ["no-cyclic-dependency"]
+
+
+def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
+    found = _verify_orders(
+        make_fake_app,
+        """
+        from fakeapp.inventory import models
+        from fakeapp import inventory
+
+        a = models._hidden
+        b = inventory._internal.secret
+        c = models.__name__
+        """,
+    )
+
+    assert found == [("no-internal-imports", "5"), ("no-internal-imports", "6")]
+
+
+def test_attribute_uses_do_not_repeat_the_import_violation(make_fake_app) -> None:
+    """Each use of a name the import already reported adds nothing: one
+    undeclared dependency, not one per call."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp.inventory
+        from fakeapp.inventory import models
+
+        fakeapp.inventory.reserve()
+        fakeapp.inventory.reserve()
+        item = models.Item()
+        """,
+        deny_all=True,
+    )
+
+    assert found == [("undeclared-dependency", "2"), ("undeclared-dependency", "3")]
+
+
+def test_audit_counts_an_attribute_walk_once(tmp_path: Path) -> None:
+    """A chain from the root package reaches a module the import never named,
+    so it is a pattern; uses of a module the file imports are not new ones."""
+    root = tmp_path / "myapp"
+    _write(root, "__init__.py", "")
+    _write(root, "inventory/__init__.py", "")
+    _write(root, "inventory/models.py", "class Item: ...\n")
+    _write(root, "billing/__init__.py", "def charge(): ...\n")
+    _write(root, "orders/__init__.py", "")
+    _write(
+        root,
+        "orders/service.py",
+        """
+        import myapp
+        import myapp.inventory.models as m
+
+        def place(item: m.Item) -> m.Item:
+            myapp.billing.charge()
+            return m.Item()
+        """,
+    )
+
+    result = audit_codebase(root)
+
+    assert [(src, tgt, count) for src, tgt, count, _s in result.cross_module_imports] == [
+        ("orders", "billing", 1),
+        ("orders", "inventory", 1),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# use-contracts reads the type positions an attribute chain or Annotated uses
+# ---------------------------------------------------------------------------
+
+
+def test_annotation_through_a_module_alias_is_a_type_import(make_fake_app) -> None:
+    """``m.Item`` in an annotation is the annotation-only type import rule 4
+    exists for, but only ``from ... import Item`` was ever checked."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp.inventory.models as m
+        from fakeapp.inventory import models
+
+        def one(item: m.Item) -> None: ...
+
+        def two(item: models.Item) -> None: ...
+        """,
+    )
+
+    assert found == [("use-contracts", "5"), ("use-contracts", "7")]

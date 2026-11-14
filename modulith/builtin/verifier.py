@@ -8,7 +8,10 @@ are collected alongside static imports. ``from <pkg> import <name>`` (and
 the relative ``from .. import <name>``) counts as an import of ``<pkg>.<name>``
 when that is a module or package on disk, so ``from myapp import orders``
 breaks the same rules ``import myapp.orders`` does; a plain attribute
-stays an import of ``<pkg>``. A dynamically computed target
+stays an import of ``<pkg>``. An attribute chain on a name an import binds
+to a module counts as the import it amounts to: after ``import myapp``,
+``myapp.inventory._internal.x()`` breaks the rules
+``from myapp.inventory import _internal`` does. A dynamically computed target
 (a variable, a call result) cannot be resolved statically and is an
 undetected residual limitation, not a guarantee.
 
@@ -257,6 +260,13 @@ class ImportRecord:
     # the sanctioned idiom for breaking a runtime cycle.
     type_only: bool = False
 
+    # Set for an attribute chain on an imported module name (``models._x``
+    # after ``from pkg.inventory import models``): the import in the same file
+    # the chain goes through. Owner-based rules skip the record when that
+    # import already names the same module, so a use never repeats its
+    # import's violation.
+    via: str | None = None
+
 
 _unresolved_reported: set[str] = set()
 
@@ -427,6 +437,15 @@ class _ImportCollector(ast.NodeVisitor):
     *package_dir* finds a package's directory to tell submodules from
     attributes (see ``_is_submodule``); a caller scanning a tree that is not
     on ``sys.path`` passes a lookup into that tree.
+
+    An attribute chain on a name an import binds to a module is recorded as
+    the import it amounts to: after ``import myapp``, the chain
+    ``myapp.inventory._internal.x`` reaches what ``from myapp.inventory import
+    _internal`` does. The chain is followed through submodules on disk; its
+    first other name is the imported name. A chain that reaches nothing new —
+    a public lowercase name of a module the file already imports — adds no
+    record. Names are file-scoped: a local variable that shadows an imported
+    module name is not told apart.
     """
 
     def __init__(
@@ -444,6 +463,16 @@ class _ImportCollector(ast.NodeVisitor):
         self._type_only_depth = 0
         self._importlib_aliases: set[str] = set()
         self._import_module_aliases: set[str] = set()
+        self._module_names: dict[str, str] = {}  # local name -> the module it is bound to
+        self._attribute_chains: list[tuple[int, list[str], bool]] = []
+        self._submodules: dict[tuple[str, str], bool] = {}
+
+    def _is_submodule(self, package: str, name: str) -> bool:
+        # Memoized: a file repeats the same chains (``ast.Name``) many times.
+        key = (package, name)
+        if key not in self._submodules:
+            self._submodules[key] = _is_submodule(package, name, self.package_dir)
+        return self._submodules[key]
 
     def visit_If(self, node: ast.If) -> None:
         if _is_type_checking(node.test, self._tc_aliases) or (
@@ -458,10 +487,57 @@ class _ImportCollector(ast.NodeVisitor):
             return
         self.generic_visit(node)
 
+    def visit_Module(self, node: ast.Module) -> None:
+        self.generic_visit(node)
+        # Resolved last, so an import below the function that uses its name counts.
+        imported = {record.target_module for record in self.records}
+        for line, parts, type_only in self._attribute_chains:
+            record = self._attribute_record(line, parts, type_only, imported)
+            if record is not None:
+                self.records.append(record)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        parts = _dotted_ast_name(node)
+        if parts is None:
+            self.generic_visit(node)
+        else:
+            self._attribute_chains.append((node.lineno, parts, self._type_only_depth > 0))
+
+    def _attribute_record(
+        self, line: int, parts: list[str], type_only: bool, imported: set[str]
+    ) -> ImportRecord | None:
+        """The import an attribute chain on a module name amounts to, or None."""
+        bound = self._module_names.get(parts[0])
+        if bound is None:
+            return None
+        target, rest = bound, parts[1:]
+        while rest and self._is_submodule(target, rest[0]):
+            target, rest = f"{target}.{rest[0]}", rest[1:]
+        via = max(
+            (p for p in (*imported, bound) if target == p or target.startswith(f"{p}.")), key=len
+        )
+        name = rest[0] if rest else None
+        dunder = name is not None and name.startswith("__") and name.endswith("__")
+        if dunder or (
+            target == via and (name is None or not (name[:1] == "_" or name[:1].isupper()))
+        ):
+            return None
+        return ImportRecord(
+            self.source_file,
+            line,
+            target,
+            [name] if name else [],
+            local_names=[".".join(parts[: len(parts) - len(rest) + 1])] if name else [],
+            type_only=type_only,
+            via=via,
+        )
+
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
+            head = alias.name.split(".", 1)[0]
+            self._module_names[alias.asname or head] = alias.name if alias.asname else head
             if alias.name == "importlib" or alias.name.startswith("importlib."):
-                self._importlib_aliases.add(alias.asname or alias.name.split(".", 1)[0])
+                self._importlib_aliases.add(alias.asname or head)
             self.records.append(
                 ImportRecord(
                     self.source_file,
@@ -483,7 +559,8 @@ class _ImportCollector(ast.NodeVisitor):
         type_only = self._type_only_depth > 0
         remaining = []
         for alias in node.names:
-            if _is_submodule(target, alias.name, self.package_dir):
+            if self._is_submodule(target, alias.name):
+                self._module_names[alias.asname or alias.name] = f"{target}.{alias.name}"
                 self.records.append(
                     ImportRecord(
                         self.source_file,
@@ -684,6 +761,13 @@ def _owning_module(target: str, all_modules: list[ModuleInfo]) -> ModuleInfo | N
     return best
 
 
+def _named_by_its_import(
+    record: ImportRecord, owner: ModuleInfo, all_modules: list[ModuleInfo]
+) -> bool:
+    """Whether an attribute record reaches the module its file's import names."""
+    return record.via is not None and _owning_module(record.via, all_modules) == owner
+
+
 def _project_root(module: ModuleInfo) -> Path | None:
     """The directory containing the top-level application package.
 
@@ -737,8 +821,10 @@ def _check_no_internal_imports(
         remainder = record.target_module[len(owner.package) + 1 :]
         # Any ``_``-prefixed segment makes the whole path private, not just
         # the first: ``owner.models._priv`` reaches into a private subpackage
-        # exactly as ``owner._internal`` does.
-        if any(seg.startswith("_") for seg in remainder.split(".") if seg):
+        # exactly as ``owner._internal`` does. An attribute record's path
+        # adds only public submodules to the import it goes through, which
+        # is checked on its own.
+        if record.via is None and any(seg.startswith("_") for seg in remainder.split(".") if seg):
             violations.append(
                 Violation(
                     rule="no-internal-imports",
@@ -827,6 +913,13 @@ class _NameUsageCollector(ast.NodeVisitor):
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
             self.runtime_names.add(node.id)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        # ``models.Item`` too, the local name of an attribute record.
+        parts = _dotted_ast_name(node)
+        if parts is not None and isinstance(node.ctx, ast.Load):
+            self.runtime_names.add(".".join(parts))
+        self.generic_visit(node)
 
 
 def _runtime_loaded_names_by_file(module: ModuleInfo) -> dict[Path, set[str]]:
@@ -948,7 +1041,11 @@ def _check_declared_dependencies(
     violations: list[Violation] = []
     for record in imports:
         owner = _owning_module(record.target_module, all_modules)
-        if owner is None or owner.package == module.package:
+        if (
+            owner is None
+            or owner.package == module.package
+            or _named_by_its_import(record, owner, all_modules)
+        ):
             continue
         if owner.name not in allowed:
             violations.append(
@@ -987,6 +1084,7 @@ def _check_own_process_imports(
             or owner is None
             or owner.package == module.package
             or owner.name not in own_process
+            or _named_by_its_import(record, owner, all_modules)
         ):
             continue
         violations.append(
@@ -1264,7 +1362,11 @@ def _check_contracts_is_sink(
     violations: list[Violation] = []
     for record in imports:
         owner = _owning_module(record.target_module, all_modules)
-        if owner is None or owner.package == module.package:
+        if (
+            owner is None
+            or owner.package == module.package
+            or _named_by_its_import(record, owner, all_modules)
+        ):
             continue
         violations.append(
             Violation(

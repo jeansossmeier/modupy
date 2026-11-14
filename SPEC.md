@@ -672,7 +672,7 @@ The built-in verifier in `modulith/builtin/verifier.py` ships these rules:
 
 ### 8.2 The AST-Based Verifier
 
-Implementation: walk every `.py` file under the application package with `ast.parse()`. Collect all `Import` and `ImportFrom` nodes. For each, check:
+Implementation: walk every `.py` file under the application package with `ast.parse()`. Collect all `Import` and `ImportFrom` nodes, and each attribute chain on a name an import binds to a module, as the import it amounts to (`import myapp` then `myapp.inventory._internal.x()` reaches what `from myapp.inventory import _internal` does). For each, check:
 
 - Is the source inside an application module?
 - Is the target inside a different module's `_internal` package?

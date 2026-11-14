@@ -440,6 +440,11 @@ def _find_cross_module_imports(
             target = _target_module(record.target_module, root.name, module_names, root_is_package)
             if target is None or target == source_module:
                 continue
+            # An attribute use of a module this file's import already counted.
+            if record.via is not None and target == _target_module(
+                record.via, root.name, module_names, root_is_package
+            ):
+                continue
             # The conventional contracts module is the sanctioned shared
             # dependency that survives a process split — importing it is the
             # prescribed pattern, so it must not count as coupling (mirrors the
