@@ -447,6 +447,15 @@ def _is_sqlite_locked(exc: BaseException) -> bool:
     return "database is locked" in message or "database table is locked" in message
 
 
+def _is_sqlite_table_locked(exc: BaseException) -> bool:
+    """True for a shared-cache table lock ('database table is locked',
+    SQLITE_LOCKED), which SQLite reports at once instead of waiting out
+    ``busy_timeout`` as it does for SQLITE_BUSY."""
+    orig = getattr(exc, "orig", None)
+    message = (str(orig) if orig is not None else str(exc)).lower()
+    return _is_sqlite_locked(exc) and "database table is locked" in message
+
+
 def _is_already_exists(exc: BaseException) -> bool:
     """True for a 'relation/table already exists' DDL error across the three
     supported dialects — the benign loser of a cross-process CREATE TABLE race.
@@ -1508,6 +1517,9 @@ class DatabaseBroker:
         which of the two happens depends on when the driver defers ``BEGIN``,
         and the caller should not see the outcome change with it. Exhausting
         ``_SQLITE_BUSY_MAX_RETRIES`` first keeps raising the driver's own error.
+        A shared-cache table lock never reaches that cap: SQLite reports it
+        without waiting ``busy_timeout``, so its retries would spend the cap in
+        milliseconds, and only the wall budget ends them.
         """
         if not self._is_sqlite:
             committing = False
@@ -1564,13 +1576,14 @@ class DatabaseBroker:
                     raise
                 if loop.time() >= deadline:
                     raise TimeoutError(lock_timeout) from exc
-                if attempt >= _SQLITE_BUSY_MAX_RETRIES:
+                if attempt < _SQLITE_BUSY_MAX_RETRIES:
+                    logger.warning(
+                        "SQLite busy on write (attempt %d/%d) — retrying",
+                        attempt,
+                        _SQLITE_BUSY_MAX_RETRIES,
+                    )
+                elif not _is_sqlite_table_locked(exc):
                     raise
-                logger.warning(
-                    "SQLite busy on write (attempt %d/%d) — retrying",
-                    attempt,
-                    _SQLITE_BUSY_MAX_RETRIES,
-                )
                 try:
                     async with asyncio.timeout_at(deadline):
                         await asyncio.sleep(_sqlite_busy_delay(attempt))

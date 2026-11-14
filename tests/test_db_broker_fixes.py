@@ -300,6 +300,44 @@ async def test_a_write_that_never_gets_the_lock_says_which_budget_ran_out(
         await broker.close()
 
 
+async def test_a_write_blocked_by_a_shared_cache_table_lock_waits_out_the_lock_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SQLite reports a shared-cache table lock at once, without the busy_timeout
+    wait, so the retries must last the same wall budget as a busy file's."""
+    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 1.0)
+    url = f"sqlite+aiosqlite:///file:modulith-test-{uuid4().hex}?mode=memory&cache=shared&uri=true"
+    holder, writer = DatabaseBroker(url), DatabaseBroker(url)
+    _, subscription, _ = broker_schema()
+    await holder.subscribe(["orders.placed"], "modulith-billing")
+    loop = asyncio.get_running_loop()
+
+    async def publish_while_locked(hold_s: float) -> float:
+        async with holder.engine.begin() as conn:
+            await conn.execute(update(subscription).values(target=subscription.c.target))
+            publish = asyncio.ensure_future(
+                writer.publish("orders.placed", b"x", {"event_type": "x.Y"})
+            )
+            started = loop.time()
+            await asyncio.wait({publish}, timeout=hold_s)
+        await publish
+        return loop.time() - started
+
+    try:
+        await publish_while_locked(0.4)
+        started = loop.time()
+        with pytest.raises(TimeoutError, match=r"did not get its lock within 1s"):
+            await publish_while_locked(5)
+        waited = loop.time() - started
+        rows = await _rows(holder)
+    finally:
+        await writer.close()
+        await holder.close()
+
+    assert waited >= 1.0
+    assert len(rows) == 1
+
+
 @pytest.mark.parametrize(
     "url",
     [
