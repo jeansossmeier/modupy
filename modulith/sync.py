@@ -72,12 +72,43 @@ if hasattr(os, "register_at_fork"):  # absent on Windows
     os.register_at_fork(after_in_child=_forget_loop_in_child)
 
 
+def _serve_forever(loop: asyncio.AbstractEventLoop) -> None:
+    """Run ``loop`` on its daemon thread until something stops it on purpose.
+
+    asyncio re-raises a listener's SystemExit or KeyboardInterrupt out of
+    run_forever(). The dispatch that raised it already holds it as its
+    outcome, so running on hands it to that publish_sync() caller, and later
+    calls still find a running loop.
+    """
+    while True:
+        try:
+            loop.run_forever()
+            return
+        except (SystemExit, KeyboardInterrupt):
+            pass
+
+
+def _stop_at_exit(loop: asyncio.AbstractEventLoop) -> None:
+    """Stop ``loop`` and forget it, so a later publish_sync() starts a fresh one.
+
+    atexit runs handlers last-registered-first, so this runs before any
+    handler the application registered ahead of the first publish_sync().
+    """
+    global _loop
+    with _loop_lock:
+        if _loop is loop:
+            _loop = None
+    loop.call_soon_threadsafe(loop.stop)
+
+
 def _get_or_create_loop() -> asyncio.AbstractEventLoop:
     """Return a long-lived event loop running on a daemon thread.
 
     First call: starts a thread, creates a loop, runs it forever.
     Subsequent calls: returns the same loop, except in a process forked after
-    the first call, whose own first call starts a new loop and thread.
+    the first call, whose own first call starts a new loop and thread, and
+    after interpreter shutdown stopped the loop (a publish_sync() from an
+    atexit handler).
     Thread-safe via _loop_lock.
     """
     global _loop
@@ -88,7 +119,8 @@ def _get_or_create_loop() -> asyncio.AbstractEventLoop:
             return _loop  # type: ignore[unreachable]
         loop = asyncio.new_event_loop()
         thread = threading.Thread(
-            target=loop.run_forever,
+            target=_serve_forever,
+            args=(loop,),
             name="modulith-sync-loop",
             daemon=True,  # dies with the main thread; no shutdown needed
         )
@@ -96,7 +128,7 @@ def _get_or_create_loop() -> asyncio.AbstractEventLoop:
         _loop = loop
         # Soft-stop on interpreter shutdown: gives in-flight tasks a chance
         # to finish before the daemon thread is killed, reducing stderr noise.
-        atexit.register(loop.call_soon_threadsafe, loop.stop)
+        atexit.register(_stop_at_exit, loop)
         return _loop
 
 

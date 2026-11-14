@@ -26,12 +26,15 @@ import contextvars
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+from textwrap import dedent
 from typing import Any
 
 import pytest
@@ -359,6 +362,88 @@ def test_publish_sync_works_in_a_forked_child(loop_lock_held: bool) -> None:
 
     assert report is not None, "the forked child did not finish within 20s and was killed"
     assert report == {"result": ["parent", "child"]}
+
+
+def test_publish_sync_survives_a_listener_raising_system_exit() -> None:
+    """A listener's SystemExit reaches its publish_sync() caller; the loop keeps serving.
+
+    asyncio re-raises SystemExit out of run_forever(), which ended the daemon
+    loop's thread. The cached loop was still handed out, so that call and every
+    later publish_sync() waited out its timeout (forever under timeout=None).
+    """
+    configure(package="synctest", auto_discover=False)
+
+    @event
+    @dataclass(frozen=True)
+    class Job:
+        n: int
+
+    ran: list[int] = []
+
+    @listener
+    def run_job(evt: Job) -> None:
+        ran.append(evt.n)
+        if evt.n == 1:
+            sys.exit("bad job config")
+
+    with pytest.raises(SystemExit, match="bad job config"):
+        publish_sync(Job(n=1), timeout=5)
+    publish_sync(Job(n=2), timeout=5)
+
+    assert ran == [1, 2]
+
+
+def test_publish_sync_from_an_atexit_handler_registered_before_first_use(
+    tmp_path: Path,
+) -> None:
+    """publish_sync() works from an atexit handler the app registered first.
+
+    The first publish_sync() registers the daemon loop's stop with atexit, which
+    runs handlers last-registered-first: the loop was stopped before the app's
+    handler ran, and its publish_sync() queued on it and waited out the timeout.
+    """
+    script = tmp_path / "announce.py"
+    script.write_text(
+        dedent(
+            """
+            import atexit
+            from dataclasses import dataclass
+
+            from modulith import configure, event, listener, publish_sync
+
+            configure(package="exitdemo", auto_discover=False)
+
+
+            @event
+            @dataclass(frozen=True)
+            class Announced:
+                when: str
+
+
+            @listener
+            async def on_announced(evt: Announced) -> None:
+                print(evt.when, flush=True)
+
+
+            @atexit.register
+            def announce_shutdown() -> None:
+                publish_sync(Announced("stopping"), timeout=5)
+
+
+            publish_sync(Announced("started"), timeout=5)
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=tmp_path,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["started", "stopping"], result.stderr
 
 
 # ---------------------------------------------------------------------------
