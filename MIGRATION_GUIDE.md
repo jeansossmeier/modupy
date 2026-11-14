@@ -506,6 +506,14 @@ Rows already stored decode as before, except:
   the listener as a `str` or `dict`. Deploy consumers that know a new
   Enum member or field before producers that send it.
 
+A `JsonEventSerializer` without `allowed_event_types` now refuses, with
+`TypeError`, an `event_type` in a standard-library module before importing
+it, and a class the standard library defines that another module
+re-exports. An event in a top-level package named like a standard-library
+module (see `sys.stdlib_module_names`) must be listed in
+`allowed_event_types`, which production deployments should set anyway; the
+framework's own outbox and process-per-module worker always set it.
+
 ---
 
 ## Step 6 (optional) — Process-per-module (when one module needs more CPU)

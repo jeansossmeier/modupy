@@ -230,10 +230,14 @@ trusted process boundary (a shared outbox table, a broker): the default
 `allowed_event_types` allowlist (classes or fully-qualified names) and
 rejects any other `event_type` with `ValueError` before resolving the
 class. The cross-process worker applies this automatically, allowlisting
-exactly the event types its listeners consume. An `event_type` that resolves
-to anything but a class (a function such as `os.system`) raises `TypeError`
-before it is called; without the allowlist, any importable class is still
-instantiated with the payload's keys.
+exactly the event types its listeners consume. Without the allowlist, an
+`event_type` in a standard-library module (`subprocess.Popen`, `io.FileIO`)
+raises `TypeError` before anything is imported, and one that resolves to
+anything but a class (a function), or to a class the standard library
+defines that another module re-exports, raises `TypeError` before it is
+called. Any other module named by `event_type` is still imported, running
+its import-time code, and any class in it is instantiated with the
+payload's keys: the allowlist is the guard for untrusted payloads.
 
 Fields decode by their annotations:
 

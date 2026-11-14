@@ -7,7 +7,10 @@ still sent with 0.13.2's bytes and decodes to the documented form.
 from __future__ import annotations
 
 import abc
+import json
 import logging
+import subprocess
+import sys
 from collections import OrderedDict, defaultdict
 from collections.abc import (
     Collection,
@@ -23,6 +26,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
+from pathlib import Path
 from typing import Any, DefaultDict, Protocol, TypedDict  # noqa: UP035
 from uuid import UUID
 
@@ -463,7 +467,8 @@ def test_non_dataclass_event_its_constructor_cannot_rebuild_fails_at_serialize(
 
 
 # ---------------------------------------------------------------------------
-# event_type must name a class
+# Without an allowlist, event_type must name a class outside the standard
+# library
 # ---------------------------------------------------------------------------
 
 
@@ -474,9 +479,7 @@ def recording_function(**kwargs: Any) -> None:
     recorded_calls.append(kwargs)
 
 
-@pytest.mark.parametrize(
-    "event_type", [f"{__name__}.recording_function", "os.getcwd", "subprocess.check_output"]
-)
+@pytest.mark.parametrize("event_type", [f"{__name__}.recording_function"])
 def test_unrestricted_deserialize_refuses_an_event_type_that_is_not_a_class(
     event_type: str,
 ) -> None:
@@ -486,6 +489,55 @@ def test_unrestricted_deserialize_refuses_an_event_type_that_is_not_a_class(
         JsonEventSerializer().deserialize(b'{"args":["echo","ran"]}', event_type)
 
     assert recorded_calls == []
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    ["os.getcwd", "subprocess.check_output", "subprocess.Popen", "io.FileIO", "this.Nope"],
+)
+def test_unrestricted_deserialize_refuses_the_standard_library_before_importing(
+    event_type: str, tmp_path: Path
+) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("kept")
+    payload = json.dumps(
+        {"args": ["touch", str(tmp_path / "ran")], "file": str(victim), "mode": "w"}
+    )
+    imported_this = "this" in sys.modules
+
+    with pytest.warns(RuntimeWarning), pytest.raises(TypeError, match="standard library"):
+        JsonEventSerializer().deserialize(payload.encode(), event_type)
+
+    assert victim.read_text() == "kept"
+    assert not (tmp_path / "ran").exists()
+    assert ("this" in sys.modules) == imported_this
+
+
+ReexportedPopen = subprocess.Popen
+
+
+def test_unrestricted_deserialize_refuses_a_standard_library_class_another_module_reexports(
+    tmp_path: Path,
+) -> None:
+    payload = json.dumps({"args": ["touch", str(tmp_path / "ran")]})
+
+    with pytest.warns(RuntimeWarning), pytest.raises(TypeError, match="standard library"):
+        JsonEventSerializer().deserialize(payload.encode(), f"{__name__}.ReexportedPopen")
+
+    assert not (tmp_path / "ran").exists()
+
+
+class PlainRecorded:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+
+def test_unrestricted_deserialize_still_builds_a_plain_class_event() -> None:
+    with pytest.warns(RuntimeWarning):
+        decoded = JsonEventSerializer().deserialize(b'{"n":"3"}', _fqcn(PlainRecorded))
+
+    assert type(decoded) is PlainRecorded
+    assert decoded.n == 3
 
 
 # ---------------------------------------------------------------------------

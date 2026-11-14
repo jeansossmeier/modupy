@@ -634,6 +634,31 @@ def _resolve_class(fqcn: str) -> type:
     raise ImportError(f"could not resolve event type {fqcn!r}")
 
 
+def _resolve_unlisted_class(event_type: str) -> type:
+    """Resolve an event type no allowlist vouches for, refusing the standard
+    library's classes with ``TypeError``.
+
+    The standard library defines no event. A name in it (``subprocess.Popen``,
+    ``io.FileIO``, ``this``) is refused before anything is imported, and a
+    class it defines that another module re-exports is refused before it is
+    called. Any other module is still imported to look the class up, which
+    runs its import-time code; only ``allowed_event_types`` prevents that.
+    """
+    if event_type.split(".", 1)[0] in sys.stdlib_module_names:
+        raise TypeError(
+            f"event type {event_type!r} is in the standard library, which defines no "
+            "event; pass allowed_event_types=[...] to name the events to decode"
+        )
+    cls = _resolve_class(event_type)
+    if cls.__module__.split(".", 1)[0] in sys.stdlib_module_names:
+        raise TypeError(
+            f"event type {event_type!r} names {cls.__module__}.{cls.__qualname__}, which "
+            "is in the standard library, which defines no event; pass "
+            "allowed_event_types=[...] to name the events to decode"
+        )
+    return cls
+
+
 def _event_type_name(event_type: str | type) -> str:
     """Normalize a class or fully-qualified name to the stored event_type."""
     if isinstance(event_type, str):
@@ -1014,9 +1039,12 @@ class JsonEventSerializer:
     class is resolved. Set it in production whenever payloads can originate
     outside the trusted process boundary (a shared outbox table, a broker):
     ``deserialize`` imports the module named in ``event_type``, so without an
-    allowlist a forged record can trigger arbitrary-module import and
-    instantiation of any importable class (an ``event_type`` naming anything
-    but a class raises ``TypeError``).
+    allowlist a forged record can import any module outside the standard
+    library (running its import-time code) and instantiate any class in it
+    with the payload's keys. Without the allowlist, an ``event_type`` in the
+    standard library raises ``TypeError`` before anything is imported, and
+    one naming anything but a class, or a class the standard library defines
+    (re-exported by another module), raises ``TypeError`` before it is called.
 
     Omitting it stays legal because pure *encoding* has no attack surface —
     ``serialize`` never resolves a class, and the framework's own encode-only
@@ -1145,7 +1173,11 @@ class JsonEventSerializer:
             )
             warnings.warn(message, RuntimeWarning, stacklevel=2)
             logger.warning("%s", message)
-        cls = _resolve_class(event_type)
+        cls = (
+            _resolve_unlisted_class(event_type)
+            if self._allowed_event_types is None
+            else _resolve_class(event_type)
+        )
         raw = json.loads(data.decode("utf-8"))
         hints = _event_hints(cls)
         token = _subclass_memo.set({})
