@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,6 +123,61 @@ async def test_cancelled_calls_never_drop_the_in_memory_database() -> None:
         await broker.close()
 
     assert invalidations > 0
+
+
+@pytest.mark.parametrize("on_file", [False, True], ids=["memory", "file"])
+async def test_a_burst_of_writes_waits_for_the_connection_outside_the_lock_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_file: bool
+) -> None:
+    """Concurrent writes take turns on SQLite's one pooled connection. Waiting
+    for that turn is no lock contention, so it does not use up the budget."""
+    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.05)
+    url = f"sqlite+aiosqlite:///{tmp_path / 'b.db'}" if on_file else "sqlite+aiosqlite://"
+    broker = DatabaseBroker(url)
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    try:
+        results = await asyncio.gather(
+            *(broker.publish("orders.placed", b"x", {"event_type": "x.Y"}) for _ in range(300)),
+            return_exceptions=True,
+        )
+        rows = await _rows(broker)
+    finally:
+        await broker.close()
+
+    assert [repr(r) for r in results if isinstance(r, BaseException)] == []
+    assert len(rows) == 300
+
+
+async def test_a_write_that_gets_no_connection_says_which_wait_ran_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(db_broker_module, "_SQLITE_CONNECTION_WAIT_S", 0.05)
+    broker = DatabaseBroker("sqlite+aiosqlite://")
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    try:
+        async with broker.engine.connect():
+            with pytest.raises(TimeoutError, match=r"no connection from the broker's pool"):
+                await broker.publish("orders.placed", b"x", {"event_type": "x.Y"})
+    finally:
+        await broker.close()
+
+
+async def test_a_write_that_never_gets_the_lock_says_which_budget_ran_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.1)
+    path = tmp_path / "b.db"
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{path}", engine_options={"busy_timeout_ms": 10})
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    lock = sqlite3.connect(path, isolation_level=None)
+    lock.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(TimeoutError, match=r"did not get its lock within .*busy_timeout_ms"):
+            await broker.publish("orders.placed", b"x", {"event_type": "x.Y"})
+    finally:
+        lock.rollback()
+        lock.close()
+        await broker.close()
 
 
 @event

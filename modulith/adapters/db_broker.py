@@ -262,6 +262,9 @@ _DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 250
 # contended fleet cannot stall a single write for 8 x busy_timeout.
 _SQLITE_BUSY_MAX_RETRIES = 8
 _SQLITE_BUSY_TOTAL_BUDGET_S = 2.0
+# Longest a SQLite write waits for a connection from the broker's pool, kept
+# apart from the lock budget above (see _write); SQLAlchemy's own pool_timeout.
+_SQLITE_CONNECTION_WAIT_S = 30.0
 # Schema create is startup-only and may wait on a peer's create_all; allow a
 # longer wall budget / retry count than the hot-path write retries.
 _SQLITE_SCHEMA_BUSY_BUDGET_S = 15.0
@@ -1436,9 +1439,13 @@ class DatabaseBroker:
         On Postgres / MySQL ``_is_sqlite_locked`` never matches, so this is a
         plain single-attempt transaction there.
 
-        The wall budget covers waiting — acquiring the connection/transaction
-        and the geometric backoff sleeps — but NOT ``operation`` itself. An
-        attempt that has started doing work runs to completion: capping the
+        The wall budget covers waiting for the lock — on the transaction or a
+        statement inside it — and the geometric backoff sleeps, but NOT the
+        wait for a connection from the pool, nor ``operation`` itself. Callers
+        queue for the pool's connections (an in-memory database has one), so a
+        burst of concurrent writes would spend the budget before reaching the
+        database; that wait has its own bound, ``_SQLITE_CONNECTION_WAIT_S``.
+        An attempt that has started doing work runs to completion: capping the
         work would abort legitimately long writes (a bulk ``prune`` delete over
         a few hundred thousand rows) with a ``TimeoutError`` that
         ``_is_sqlite_locked`` cannot match, so it would never retry, and could
@@ -1454,15 +1461,31 @@ class DatabaseBroker:
             async with self._engine.begin() as conn:
                 return await operation(conn)
 
+        from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
         attempt = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _SQLITE_BUSY_TOTAL_BUDGET_S
+        lock_timeout = (
+            f"SQLite write did not get its lock within {_SQLITE_BUSY_TOTAL_BUDGET_S:g}s, a "
+            "fixed budget (busy_timeout_ms sets how long each attempt waits within it)"
+        )
         while True:
             attempt += 1
             try:
                 async with AsyncExitStack() as stack:
-                    async with asyncio.timeout_at(deadline):
-                        conn = await stack.enter_async_context(self._engine.begin())
+                    queued_at = loop.time()
+                    try:
+                        async with asyncio.timeout(_SQLITE_CONNECTION_WAIT_S):
+                            conn = await stack.enter_async_context(self._engine.begin())
+                    except (TimeoutError, PoolTimeoutError) as exc:
+                        raise TimeoutError(
+                            "SQLite write got no connection from the broker's pool within "
+                            f"{_SQLITE_CONNECTION_WAIT_S:g}s, a fixed wait: every connection "
+                            "stayed in use (pool_size / max_overflow size the pool of a "
+                            "SQLite file; an in-memory database has exactly one)"
+                        ) from exc
+                    deadline += loop.time() - queued_at
                     return await operation(conn)
             except asyncio.CancelledError:
                 raise
@@ -1470,9 +1493,7 @@ class DatabaseBroker:
                 if not _is_sqlite_locked(exc):
                     raise
                 if loop.time() >= deadline:
-                    raise TimeoutError(
-                        f"SQLite write did not get its lock within {_SQLITE_BUSY_TOTAL_BUDGET_S}s"
-                    ) from exc
+                    raise TimeoutError(lock_timeout) from exc
                 if attempt >= _SQLITE_BUSY_MAX_RETRIES:
                     raise
                 logger.warning(
@@ -1480,8 +1501,11 @@ class DatabaseBroker:
                     attempt,
                     _SQLITE_BUSY_MAX_RETRIES,
                 )
-                async with asyncio.timeout_at(deadline):
-                    await asyncio.sleep(_sqlite_busy_delay(attempt))
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await asyncio.sleep(_sqlite_busy_delay(attempt))
+                except TimeoutError:
+                    raise TimeoutError(lock_timeout) from exc
 
     async def _write_target_locked(
         self,

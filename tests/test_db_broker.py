@@ -4244,9 +4244,11 @@ async def _settled(coro: Any, what: str) -> asyncio.Task[Any]:
 
 
 async def test_write_deadline_bounds_a_blocked_operation(monkeypatch: Any) -> None:
+    """A write that never gets its connection is bounded by the connection
+    wait, which is kept apart from the lock budget."""
     import modulith.adapters.db_broker as db_broker_module
 
-    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.05)
+    monkeypatch.setattr(db_broker_module, "_SQLITE_CONNECTION_WAIT_S", 0.05)
     broker = DatabaseBroker(engine=_BlockedEngine())
 
     async def op(_conn: Any) -> None:
@@ -4254,7 +4256,7 @@ async def test_write_deadline_bounds_a_blocked_operation(monkeypatch: Any) -> No
 
     task = await _settled(broker._write(op), "a write blocked on begin()")
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError, match="no connection from the broker's pool"):
         task.result()
 
 
