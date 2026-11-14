@@ -263,10 +263,10 @@ class ImportRecord:
     type_only: bool = False
 
     # Set for an attribute chain on an imported module name (``models._x``
-    # after ``from pkg.inventory import models``): the import in the same file
-    # the chain goes through. Owner-based rules skip the record when that
-    # import already names the same module, so a use never repeats its
-    # import's violation.
+    # after ``from pkg.inventory import models``): the imported module the
+    # chain goes through, or for a name the chain reaches, the module itself.
+    # Owner-based rules skip the record when that module belongs to the same
+    # owner, so a use never repeats its import's violation.
     via: str | None = None
 
 
@@ -454,11 +454,12 @@ class _ImportCollector(ast.NodeVisitor):
     An attribute chain on a name an import binds to a module is recorded as
     the import it amounts to: after ``import myapp``, the chain
     ``myapp.inventory._internal.x`` reaches what ``from myapp.inventory import
-    _internal`` does. The chain is followed through submodules on disk; its
-    first other name is the imported name. A chain that reaches nothing new —
-    a public lowercase name of a module the file already imports — adds no
-    record. Names are file-scoped: a local variable that shadows an imported
-    module name is not told apart.
+    _internal`` does. The chain is followed through submodules on disk and
+    modules the file imports; its first other name is the imported name. A
+    use adds only what the file's imports do not name, once however often it
+    repeats: a public lowercase name of a module the file already imports adds
+    no record. Names are file-scoped: a local variable that shadows an
+    imported module name is not told apart.
     """
 
     def __init__(
@@ -505,10 +506,14 @@ class _ImportCollector(ast.NodeVisitor):
         self.generic_visit(node)
         # Resolved last, so an import below the function that uses its name counts.
         imported = {record.target_module for record in self.records}
+        named = {(r.target_module, name) for r in self.records for name in r.imported_names}
+        # Repeated uses merge into the first: a runtime use makes it runtime.
+        uses: dict[tuple[str, ...], ImportRecord] = {}
         for line, parts, type_only in self._attribute_chains:
-            record = self._attribute_record(line, parts, type_only, imported)
-            if record is not None:
-                self.records.append(record)
+            for key, record in self._attribute_records(line, parts, type_only, imported, named):
+                first = uses.setdefault(key, record)
+                first.type_only = first.type_only and record.type_only
+        self.records.extend(uses.values())
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         parts = _dotted_ast_name(node)
@@ -517,36 +522,49 @@ class _ImportCollector(ast.NodeVisitor):
         else:
             self._attribute_chains.append((node.lineno, parts, self._type_only_depth > 0))
 
-    def _attribute_record(
-        self, line: int, parts: list[str], type_only: bool, imported: set[str]
-    ) -> ImportRecord | None:
-        """The import an attribute chain on a module name amounts to, or None."""
+    def _attribute_records(
+        self,
+        line: int,
+        parts: list[str],
+        type_only: bool,
+        imported: set[str],
+        named: set[tuple[str, str]],
+    ) -> list[tuple[tuple[str, ...], ImportRecord]]:
+        """The imports an attribute chain on a module name amounts to, keyed
+        so that repeated uses share one record.
+
+        A module the file's imports do not name (*imported*) is an import of
+        that module, once per import it goes through and name it starts from.
+        A private or capitalized name the chain reaches is one record per
+        spelling, unless an import names it (*named* ``(module, name)``); its
+        ``via`` is the module itself, whose import is already counted.
+        """
         binding = self._module_names.get(parts[0])
         if binding is None:
-            return None
+            return []
         bound, bound_type_only = binding
         target, rest = bound, parts[1:]
-        while rest and self._is_submodule(target, rest[0]):
+        # An imported module counts too: ``_internal`` is never taken for a submodule.
+        while rest and (self._is_submodule(target, rest[0]) or f"{target}.{rest[0]}" in imported):
             target, rest = f"{target}.{rest[0]}", rest[1:]
         via = max(
             (p for p in (*imported, bound) if target == p or target.startswith(f"{p}.")), key=len
         )
-        name = rest[0] if rest else None
-        dunder = name is not None and name.startswith("__") and name.endswith("__")
-        if dunder or (
-            target == via and (name is None or not (name[:1] == "_" or name[:1].isupper()))
-        ):
-            return None
-        return ImportRecord(
-            self.source_file,
-            line,
-            target,
-            [name] if name else [],
-            local_names=[".".join(parts[: len(parts) - len(rest) + 1])] if name else [],
-            # A name only type-only imports bind is absent at runtime: every use is type-only.
-            type_only=type_only or bound_type_only,
-            via=via,
-        )
+        # A name only type-only imports bind is absent at runtime: every use is type-only.
+        type_only = type_only or bound_type_only
+        found: list[tuple[tuple[str, ...], ImportRecord]] = []
+        if target != via:
+            record = ImportRecord(self.source_file, line, target, [], type_only=type_only, via=via)
+            found.append(((target, via, parts[0]), record))
+        name = rest[0] if rest else ""
+        dunder = name.startswith("__") and name.endswith("__")
+        if (name[:1] == "_" or name[:1].isupper()) and not dunder and (target, name) not in named:
+            local = ".".join(parts[: len(parts) - len(rest) + 1])
+            record = ImportRecord(
+                self.source_file, line, target, [name], [local], type_only=type_only, via=target
+            )
+            found.append(((target, local), record))
+        return found
 
     def _bind_module(self, name: str, module: str) -> None:
         previous = self._module_names.get(name)

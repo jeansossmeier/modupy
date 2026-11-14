@@ -456,32 +456,51 @@ def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake
 
 
 def test_attribute_uses_do_not_repeat_the_import_violation(make_fake_app) -> None:
-    """Each use of a name the import already reported adds nothing: one
-    undeclared dependency, not one per call."""
+    """A use reports only what its file's imports do not, and once: one
+    undeclared dependency per import, not one per call; one private reach and
+    one annotation-only type per name, not one per use; and nothing for a use
+    of the private module an import already reported."""
     found = _verify_orders(
         make_fake_app,
         """
         import fakeapp.inventory
+        import fakeapp.inventory._internal
         from fakeapp.inventory import models
 
         fakeapp.inventory.reserve()
         fakeapp.inventory.reserve()
+        fakeapp.inventory._internal.secret()
         item = models.Item()
+        a = models._hidden
+        b = models._hidden
+
+        def one(x: models.Stock) -> models.Stock: ...
+
+        def two(y: models.Stock) -> None: ...
         """,
         deny_all=True,
     )
 
-    assert found == [("undeclared-dependency", "2"), ("undeclared-dependency", "3")]
+    assert found == [
+        ("no-internal-imports", "10"),
+        ("no-internal-imports", "3"),
+        ("undeclared-dependency", "2"),
+        ("undeclared-dependency", "3"),
+        ("undeclared-dependency", "4"),
+        ("use-contracts", "13"),
+    ]
 
 
 def test_audit_counts_an_attribute_walk_once(tmp_path: Path) -> None:
     """A chain from the root package reaches a module the import never named,
-    so it is a pattern; uses of a module the file imports are not new ones."""
+    so it is a pattern, once per file as ``from myapp.billing import ...``
+    would be, however many calls go through it; uses of a module the file
+    imports are not new ones."""
     root = tmp_path / "myapp"
     _write(root, "__init__.py", "")
     _write(root, "inventory/__init__.py", "")
     _write(root, "inventory/models.py", "class Item: ...\n")
-    _write(root, "billing/__init__.py", "def charge(): ...\n")
+    _write(root, "billing/__init__.py", "def charge(): ...\ndef refund(): ...\n")
     _write(root, "orders/__init__.py", "")
     _write(
         root,
@@ -492,6 +511,8 @@ def test_audit_counts_an_attribute_walk_once(tmp_path: Path) -> None:
 
         def place(item: m.Item) -> m.Item:
             myapp.billing.charge()
+            myapp.billing.charge()
+            myapp.billing.refund()
             return m.Item()
         """,
     )
