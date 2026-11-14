@@ -475,10 +475,16 @@ def _due_rows(backoff_seconds: Sequence[float], now: datetime) -> Any:
 
 
 async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
-    """Copy a delivered row to the archive table and delete it; the caller
-    commits. An id already archived keeps its first record, so a row brought
-    back after it was archived still completes instead of failing on the
-    archive's primary key and being redelivered."""
+    """Delete a delivered row and copy it to the archive table; the caller
+    commits. The delete runs first and gates the copy: a peer archiving the
+    same row at the same moment (two ``claim_strategy="none"`` sweepers)
+    waits on it, then deletes nothing and copies nothing, instead of failing
+    on the archive's primary key. An id already archived keeps its first
+    record, so a row brought back after it was archived still completes
+    instead of failing there and being redelivered."""
+    deleted = await s.execute(delete(EventPublicationRow).where(EventPublicationRow.id == row.id))
+    if not cast(CursorResult[Any], deleted).rowcount:
+        return
     if await s.get(EventPublicationArchiveRow, row.id) is None:
         s.add(
             EventPublicationArchiveRow(
@@ -494,7 +500,6 @@ async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
                 trace_context=row.trace_context,
             )
         )
-    await s.delete(row)
 
 
 _INTERRUPTED_DELIVERY = "delivery interrupted: its claim lapsed before the listener finished"
