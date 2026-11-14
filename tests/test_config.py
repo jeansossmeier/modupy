@@ -1132,6 +1132,51 @@ def test_documented_builtin_broker_options_load(broker: str, options: dict[str, 
 
 
 @pytest.mark.parametrize(
+    ("overrides", "typo", "suggestion"),
+    [
+        ({"broker": "database"}, "MODULITH_BROKER_URLL", "MODULITH_BROKER_URL"),
+        ({"topology": "processes"}, "MODULITH_BROKER_STATE_DIRR", "MODULITH_BROKER_STATE_DIR"),
+        (
+            {"broker": "redis-streams"},
+            "MODULITH_BROKER_STREAM_PREFX",
+            "MODULITH_BROKER_STREAM_PREFIX",
+        ),
+        ({"broker": "database"}, "MODULITH_BROKER_url", "MODULITH_BROKER_URL"),
+    ],
+)
+def test_misspelled_builtin_broker_env_var_is_rejected_with_a_hint(
+    monkeypatch, overrides: dict[str, str], typo: str, suggestion: str
+) -> None:
+    """Built-in brokers read each option from MODULITH_BROKER_<OPTION>, so a
+    misspelled name was dropped and the broker ran on its default."""
+    monkeypatch.setenv(typo, "sqlite+aiosqlite:///b.db")
+
+    with pytest.raises(ConfigurationError, match=rf"'{typo}' -> '{suggestion}'"):
+        load_configuration(**overrides)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "name", "value"),
+    [
+        # a third-party broker may read its own options from these names
+        ({"broker": "nats"}, "MODULITH_BROKER_URLL", "nats://n1"),
+        # workers receive every built-in broker's options under these names
+        ({"broker": "database"}, "MODULITH_BROKER_HINT_PATH", "/srv/b.hints"),
+        # a name close to no option stays free, as an unknown subtable does
+        ({"broker": "database"}, "MODULITH_BROKER_KAFKA_TOPIC", "events"),
+        # blank counts as unset
+        ({"broker": "database"}, "MODULITH_BROKER_URLL", " "),
+    ],
+)
+def test_broker_env_vars_that_are_no_builtin_typo_load(
+    monkeypatch, overrides: dict[str, str], name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+
+    assert load_configuration(**overrides).broker == overrides["broker"]
+
+
+@pytest.mark.parametrize(
     ("option", "value"),
     [
         ("sqlite_synchronous", "OFF"),
