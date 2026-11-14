@@ -837,6 +837,82 @@ def test_isolated_child_leaves_the_parents_report_log_whole(
     assert calls == ["test_a_before", "test_b_isolated", "test_c_after"]
 
 
+def test_isolated_tests_appear_once_in_the_parents_json_report(pytester, monkeypatch) -> None:
+    """pytest-json-report keeps per-phase state that its setup, call and
+    teardown hooks create and its makereport hook reads, so an isolated test
+    reported without those hooks crashed the whole session. The parent's report
+    records each isolated test once with the child's outcome, and the child,
+    run from the rootdir, writes no report of its own there."""
+    import json
+
+    pytest.importorskip("pytest_jsonreport")
+    pytester.makeini("[pytest]\n")
+    pytester.makepyfile(
+        test_json_report="""
+        import pytest
+
+        def test_inline():
+            pass
+
+        @pytest.mark.modulith_isolated
+        def test_isolated_passes():
+            pass
+
+        @pytest.mark.modulith_isolated
+        def test_isolated_skips():
+            pytest.skip("child outcome")
+
+        @pytest.mark.modulith_isolated
+        def test_isolated_fails():
+            assert False
+        """
+    )
+    sub = pytester.mkdir("sub")
+    monkeypatch.chdir(sub)
+
+    result = pytester.runpytest(
+        "../test_json_report.py", "--json-report", "--json-report-file=report.json"
+    )
+
+    result.assert_outcomes(passed=2, skipped=1, failed=1)
+    assert not (pytester.path / "report.json").exists()
+    tests = json.loads((sub / "report.json").read_text())["tests"]
+    assert [(t["nodeid"].split("::")[1], t["outcome"]) for t in tests] == [
+        ("test_inline", "passed"),
+        ("test_isolated_passes", "passed"),
+        ("test_isolated_skips", "skipped"),
+        ("test_isolated_fails", "failed"),
+    ]
+
+
+def test_isolated_test_errors_without_a_child_when_a_setup_hook_fails(pytester) -> None:
+    """Other plugins' setup hooks run in the parent, as for an inline test; one
+    that raises is the test's setup error, and the child never starts."""
+    pytester.makeconftest(
+        """
+        def pytest_runtest_setup(item):
+            raise RuntimeError("plugin setup failed")
+        """
+    )
+    pytester.makepyfile(
+        test_setup_hook="""
+        import pathlib
+
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated():
+            pathlib.Path("child-ran").touch()
+        """
+    )
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(errors=1)
+    result.stdout.fnmatch_lines(["*RuntimeError: plugin setup failed*"])
+    assert not (pytester.path / "child-ran").exists()
+
+
 @pytest.mark.parametrize(
     ("ini_addopts", "env_addopts", "autoload"),
     [
