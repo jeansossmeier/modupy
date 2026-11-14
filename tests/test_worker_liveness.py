@@ -24,7 +24,7 @@ import pytest
 
 from modulith import ConfigurationError
 from modulith.config import load_configuration
-from modulith.supervisor import Supervisor, WorkerSpec, run_supervised
+from modulith.supervisor import Supervisor, WorkerSpec, _health_answer, run_supervised
 
 from conftest import _free_port
 
@@ -225,6 +225,24 @@ async def test_the_liveness_watchdog_leaves_a_stopping_worker_alone(
 
     assert proc.returncode == 0
     assert "has not answered" not in caplog.text
+
+
+async def test_a_health_poll_never_swallows_the_cancel_that_ends_the_watchdog() -> None:
+    """The monitor cancels a dead worker's watchdog and waits for it before the
+    respawn. On Python 3.11, ``asyncio.wait_for`` drops a cancel that lands in
+    the loop turn its poll finishes in (a refused connection, as at a dead
+    worker's port), so the watchdog polled on and the worker was never
+    respawned. The cancel is tried at each turn of one poll."""
+    port = _free_port()
+    for turns in range(12):
+        poll = asyncio.create_task(_health_answer("127.0.0.1", port, 5.0))
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        if poll.cancel():
+            with pytest.raises(asyncio.CancelledError):
+                await poll
+        else:
+            assert poll.result() is None
 
 
 @pytest.mark.real_process

@@ -122,7 +122,9 @@ async def _health_answer(host: str, port: int, timeout: float) -> bool | None:
             writer.close()
 
     try:
-        return (await asyncio.wait_for(status_line(), timeout)).startswith(b"HTTP/")
+        # Not wait_for: on Python 3.11 it drops a cancel landing as the poll ends.
+        async with asyncio.timeout(timeout):
+            return (await status_line()).startswith(b"HTTP/")
     except TimeoutError:  # an OSError too, so caught first
         return False
     except OSError:
