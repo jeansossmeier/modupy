@@ -301,8 +301,8 @@ Fields decode by their annotations:
   not decode, such as an Enum value or a nested field the consumer's version
   of the class does not know, raises instead of reaching the listener in its
   JSON form. An untagged value in a multi-member union (a row stored before
-  union tags) decodes as the first member that accepts it, and raises when
-  none does.
+  union tags) decodes as the first member whose type its decoded value has
+  (else the first member that decodes it), and raises when none does.
 - A `date` field holding a `datetime` (a `datetime` is a `date`) decodes as
   that `datetime`. An Enum member whose value JSON lacks (a tuple, a
   `Decimal`) is stored in that value's JSON form and decodes back to the
@@ -311,6 +311,13 @@ Fields decode by their annotations:
   rebuilt as `cls(**attributes)`, so `serialize` raises `TypeError` when its
   constructor would not accept them by name: an attribute `__init__` does not
   take, or a required parameter it does not store.
+- Decode never alters a value its annotation does not describe: an `int`
+  field holding `1.5` decodes as `1.5`, a `str` in an `int` position stays a
+  `str` (only dict keys, which JSON writes as strings, are parsed back to
+  `int`, `float` or `bool`), and a fixed-length tuple keeps items past its
+  declared length, which take only JSON values like `Any`. In a union of
+  members of one class, such as `list[int] | list[str]`, the tag names the
+  first member whose items the value matches.
 
 **`Broker`** — external message broker (producer side):
 ```

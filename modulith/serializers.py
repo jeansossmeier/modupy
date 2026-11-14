@@ -243,6 +243,34 @@ def _isinstance(obj: Any, cls: type) -> bool:
         return False
 
 
+def _fits(obj: Any, hint: Any) -> bool:
+    """Whether ``obj`` and, for a parameterized container, its items match ``hint``.
+
+    Picks between union members of one class (``list[int] | list[str]``);
+    a hint it cannot check (``Any``, ``Literal``, a forward reference) fits.
+    """
+    hint = _unwrap_alias(hint)
+    args = typing.get_args(hint)
+    if typing.get_origin(hint) in (Union, types.UnionType):
+        return any(_fits(obj, member) for member in args)
+    cls = None if hint is Any else _member_class(hint)
+    if cls is None:
+        return True
+    if not _isinstance(obj, cls):
+        return False
+    if not args:
+        return True
+    if isinstance(obj, dict):
+        return len(args) != 2 or all(
+            _fits(k, args[0]) and _fits(v, args[1]) for k, v in obj.items()
+        )
+    if isinstance(obj, tuple) and not (len(args) == 2 and args[1] is Ellipsis):
+        return len(obj) == len(args) and all(map(_fits, obj, args))
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return all(_fits(v, args[0]) for v in obj)
+    return True
+
+
 def _is_tagged(value: Any) -> bool:
     return (
         isinstance(value, dict)
@@ -353,8 +381,11 @@ def _to_jsonable_typed(obj: Any, hint: Any) -> Any:
         members = [member for member in typing.get_args(hint) if member is not type(None)]
         if len(members) > 1:
             classes = [(candidate, _member_class(candidate)) for candidate in members]
+            same = [m for m, cls in classes if cls is type(obj)]
+            if len(same) > 1:  # e.g. list[int] | list[str]: tell them apart by elements
+                same = [m for m in same if _fits(obj, m)] or same
             member = (
-                next((m for m, cls in classes if cls is type(obj)), None)
+                next(iter(same), None)
                 or next(
                     (
                         m
@@ -378,7 +409,11 @@ def _to_jsonable_typed(obj: Any, hint: Any) -> Any:
             return _to_jsonable_typed(obj, members[0])
     origin = _ABSTRACT_CONTAINERS.get(origin, origin)
     container = hint if origin is None else origin  # a bare ``list`` has no origin
-    if container in _DECODES_EQUAL and isinstance(obj, (list, tuple, set, frozenset)):
+    if (
+        isinstance(container, type)
+        and container in _DECODES_EQUAL
+        and isinstance(obj, (list, tuple, set, frozenset))
+    ):
         if not isinstance(obj, _DECODES_EQUAL[container]):
             raise TypeError(
                 f"cannot JSON-serialize {type(obj).__name__} in a field declared {hint!r}: "
@@ -395,7 +430,7 @@ def _to_jsonable_typed(obj: Any, hint: Any) -> Any:
             return [_plain_json(value) for value in obj]
         if container is tuple and not (len(args) == 2 and args[1] is Ellipsis):
             return [
-                _to_jsonable_typed(value, args[i] if i < len(args) else None)
+                _to_jsonable_typed(value, args[i] if i < len(args) else Any)
                 for i, value in enumerate(obj)
             ]
         return [_to_jsonable_typed(value, args[0]) for value in obj]
@@ -579,6 +614,34 @@ def _event_hints(cls: type) -> dict[str, Any]:
     return hints
 
 
+def _coerce_key(key: Any, hint: Any) -> Any:
+    """Decode a dict key: ``json.dumps`` wrote int, float and bool keys as strings.
+
+    Keys carry no union tag, so a union key takes the first member that
+    decodes it.
+    """
+    hint = _unwrap_alias(hint)
+    if typing.get_origin(hint) in (Union, types.UnionType):
+        members = [m for m in typing.get_args(hint) if m is not type(None)]
+        for member in members[:-1]:
+            try:
+                return _coerce_key(key, member)
+            except (ValueError, TypeError):
+                continue
+        return _coerce_key(key, members[-1]) if members else key
+    if hint is bool:
+        return {"true": True, "false": False}.get(key, key)
+    if hint is int:
+        return int(key)
+    if hint is float:
+        return float(key)
+    if isinstance(hint, type) and issubclass(hint, Enum) and isinstance(key, str):
+        values = [member.value for member in hint]
+        if values and type(values[0]) is int:
+            return hint(int(key))
+    return _coerce(key, hint)
+
+
 def _coerce(value: Any, hint: Any) -> Any:
     """Coerce a JSON-decoded value back to its declared field type.
 
@@ -612,16 +675,25 @@ def _coerce(value: Any, hint: Any) -> Any:
             if owner is None:
                 raise ValueError(f"union type tag {tag!r} names no member of {hint!r}")
             return _coerce(value, owner)
+        if len(members) == 1:  # Optional[X] decodes exactly like X
+            return _coerce(value, members[0])
         # An untagged value (stored before union tags) takes the first member
-        # that decodes it, and the last member's error propagates: a value no
-        # member decodes never reaches the listener raw. Optional[X] decodes
-        # exactly like X.
-        for member in members[:-1]:
+        # whose decoding matches it (a JSON string stays a string under int,
+        # so int | datetime must still reach datetime), else the first that
+        # decodes it; a value no member decodes raises, never reaching the
+        # listener raw.
+        decoded: list[Any] = []
+        for i, member in enumerate(members):
             try:
-                return _coerce(value, member)
+                result = _coerce(value, member)
             except (ValueError, TypeError):
+                if i == len(members) - 1 and not decoded:
+                    raise
                 continue
-        return _coerce(value, members[-1]) if members else value
+            if _fits(result, member):
+                return result
+            decoded.append(result)
+        return decoded[0] if decoded else value
 
     # Parameterized containers: recurse into element/value types so rich inner
     # types survive the round-trip (list[datetime], dict[str, Decimal],
@@ -645,13 +717,14 @@ def _coerce(value: Any, hint: Any) -> Any:
             return container(_coerce(v, args[0]) for v in value)
         if len(args) == 2 and args[1] is Ellipsis:
             return tuple(_coerce(v, args[0]) for v in value)
-        return tuple(_coerce(v, a) for v, a in zip(value, args, strict=False))
+        # Items past the declared arity were stored as plain JSON; keep them.
+        return tuple(_coerce(v, args[i] if i < len(args) else None) for i, v in enumerate(value))
     if container in (set, frozenset, tuple):
         return value
     if origin is dict:
         args = typing.get_args(hint)
         if len(args) == 2 and isinstance(value, dict):
-            return {_coerce(k, args[0]): _coerce(v, args[1]) for k, v in value.items()}
+            return {_coerce_key(k, args[0]): _coerce(v, args[1]) for k, v in value.items()}
         return value
 
     if hint is datetime:
@@ -665,28 +738,12 @@ def _coerce(value: Any, hint: Any) -> Any:
         return UUID(value)
     if hint is Decimal:
         return Decimal(value)
-    if hint is bool:
-        # bool VALUES round-trip natively, but json.dumps stringifies bool
-        # dict KEYS to "true"/"false" without consulting the default hook —
-        # so dict[bool, ...] keys need decoding back, like int keys below.
-        if isinstance(value, bool):
-            return value
-        if value == "true":
-            return True
-        if value == "false":
-            return False
-        return value
-    if hint is int and not isinstance(value, bool):
-        # JSON round-trips int values natively, but dict keys decode as strings
-        # (json.dumps stringifies non-string keys), so dict[int, ...] needs this.
-        return int(value)
-    if hint is float:
+    # bool/int/str values round-trip natively and are never converted (only
+    # dict keys arrive stringified, see _coerce_key), so a value that does not
+    # match its annotation decodes exactly as it was published.
+    if hint is float and isinstance(value, int) and not isinstance(value, bool):
         return float(value)
     if isinstance(hint, type) and issubclass(hint, Enum):
-        if isinstance(value, str):
-            values = [member.value for member in hint]
-            if values and type(values[0]) is int:
-                value = int(value)
         try:
             return hint(value)
         except ValueError:

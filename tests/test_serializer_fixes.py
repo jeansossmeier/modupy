@@ -8,7 +8,7 @@ from __future__ import annotations
 import abc
 from collections.abc import Mapping, MutableMapping, MutableSequence, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -420,3 +420,90 @@ def test_unrestricted_deserialize_refuses_an_event_type_that_is_not_a_class(
         JsonEventSerializer().deserialize(b'{"args":["echo","ran"]}', event_type)
 
     assert recorded_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Decode never changes a value that does not match its annotation
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Mismatched:
+    n: int = 0
+    pair: tuple[int, int] = (0, 0)
+    xs: list[int] | list[str] = field(default_factory=list)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        Mismatched(n=1.5),  # type: ignore[arg-type]
+        Mismatched(pair=(1, 2, 3)),  # type: ignore[arg-type]
+        Mismatched(xs=["1", "2"]),
+        Mismatched(xs=["a"]),
+        Mismatched(xs=[1, 2]),
+    ],
+)
+def test_decode_keeps_values_that_do_not_match_their_annotation(event: Mismatched) -> None:
+    restored = _round_trip(event)
+
+    assert restored == event
+    assert [type(v) for v in restored.xs] == [type(v) for v in event.xs]
+
+
+def test_same_class_union_members_are_told_apart_by_their_elements() -> None:
+    serializer = JsonEventSerializer()
+
+    assert b'"xs":{"__modulith_union_type__":"list[int]"' in serializer.serialize(
+        Mismatched(xs=[1, 2])
+    )
+    assert b'"xs":{"__modulith_union_type__":"list[str]"' in serializer.serialize(
+        Mismatched(xs=["1", "2"])
+    )
+
+
+def test_stored_row_tagged_with_the_wrong_same_class_member_decodes_unchanged() -> None:
+    stored = b'{"xs":{"__modulith_union_type__":"list[int]","value":["1","a"]}}'
+
+    restored = JsonEventSerializer().deserialize(stored, _fqcn(Mismatched))
+
+    assert restored.xs == ["1", "a"]
+
+
+def test_tuple_item_past_its_declared_arity_json_cannot_rebuild_fails_at_serialize() -> None:
+    with pytest.raises(TypeError, match="gives the decoder no type"):
+        JsonEventSerializer().serialize(Mismatched(pair=(1, 2, datetime(2024, 1, 1))))  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True)
+class LegacyUnions:
+    stamp: int | datetime
+    label: int | str
+
+
+def test_untagged_union_row_decodes_as_the_member_its_value_matches() -> None:
+    stored = b'{"label":"7","stamp":"2024-01-01T00:00:00+00:00"}'
+
+    restored = JsonEventSerializer().deserialize(stored, _fqcn(LegacyUnions))
+
+    assert restored == LegacyUnions(stamp=datetime(2024, 1, 1, tzinfo=UTC), label="7")
+
+
+@dataclass(frozen=True)
+class NumberKeyed:
+    by_int: dict[int, str]
+    by_float: dict[float, str]
+    int_or_str: dict[int | str, str]
+    str_or_int: dict[int | str, str]
+
+
+def test_number_dict_keys_still_decode_from_their_json_strings() -> None:
+    original = NumberKeyed(
+        by_int={1: "a"}, by_float={1.5: "b"}, int_or_str={2: "int"}, str_or_int={"x": "str"}
+    )
+
+    restored = _round_trip(original)
+
+    assert restored == original
+    assert [type(k) for k in restored.int_or_str] == [int]
+    assert [type(k) for k in restored.str_or_int] == [str]
