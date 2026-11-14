@@ -645,6 +645,73 @@ def test_dev_processes_topology_forwards_broker_options_to_workers(
     }
 
 
+def test_run_processes_workers_accept_the_broker_variables_it_generated(
+    make_fake_app, monkeypatch, tmp_path
+):
+    """Every broker_options key reaches the workers as MODULITH_BROKER_<KEY>,
+    and a worker running a built-in broker took those names for typos: a
+    third-party broker's ca_path became 'MODULITH_BROKER_CA_PATH' ->
+    'MODULITH_BROKER_HINT_PATH', so every worker exited and restarted forever
+    while the parent stayed up."""
+    make_fake_app(
+        {"orders": ""},
+        extra_files={"main.py": "from fastapi import FastAPI\napp = FastAPI()\n"},
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\nbroker = "kafka"\n\n[tool.modulith.broker_options]\n'
+        'bootstrap_servers = "k:9092"\nca_path = "/etc/ssl/kafka-ca.pem"\n'
+    )
+    monkeypatch.setenv("MODULITH_BROKER", "shm")
+    monkeypatch.setenv("MODULITH_BROKER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+    captured: dict[str, object] = {}
+
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        captured["specs"] = specs
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+
+    result = runner.invoke(app, ["run", "fakeapp.main:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    from modulith.config import load_configuration
+    from modulith.supervisor import _build_worker_env
+
+    (spec,) = captured["specs"]
+    worker_env = _build_worker_env(spec)
+    assert worker_env["MODULITH_BROKER_CA_PATH"] == "/etc/ssl/kafka-ca.pem"
+    for name, value in worker_env.items():
+        monkeypatch.setenv(name, value)
+    # What modulith/_worker.py passes to configure().
+    cfg = load_configuration(package="fakeapp", auto_discover=False, topology="processes")
+    assert cfg.broker == "shm"
+
+
+def test_run_processes_rejects_a_misspelled_broker_variable_before_starting_workers(
+    make_fake_app, monkeypatch, tmp_path
+):
+    make_fake_app(
+        {"orders": ""},
+        extra_files={"main.py": "from fastapi import FastAPI\napp = FastAPI()\n"},
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\nbroker = "database"\n\n[tool.modulith.broker_options]\n'
+        'url = "sqlite+aiosqlite:///b.db"\n'
+    )
+    monkeypatch.setenv("MODULITH_BROKER_URLL", "sqlite+aiosqlite:///other.db")
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        pytest.fail("workers must not start")
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+
+    result = runner.invoke(app, ["run", "fakeapp.main:app", "--topology", "processes"])
+
+    assert result.exit_code == 1, result.output
+    assert "'MODULITH_BROKER_URLL' -> 'MODULITH_BROKER_URL'" in result.output
+
+
 def test_process_topology_resolves_shm_paths_once_before_worker_cwd_changes(
     make_fake_app, monkeypatch, tmp_path
 ):
