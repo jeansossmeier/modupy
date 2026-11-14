@@ -890,7 +890,11 @@ Startup failure modes for the cross-process broker are deliberately loud:
   URL/DSN instead selects `database`, except that a `redis://` or `rediss://`
   URL raises and asks for `broker = "redis-streams"`. A database URL naming an
   unknown dialect or a driver that is not installed raises at bootstrap; the
-  CLI reports it, and a database it cannot reach, in one line with exit 1.
+  CLI reports it in one line with exit 1. So do the commands that open a
+  broker or outbox store when they cannot connect to its database or Redis
+  server (a refused or failed connection, or a URL query option the driver
+  rejects, such as libpq's `sslmode`, which asyncpg spells `ssl`), and when a
+  table they read does not exist, which points at `modulith migrate`.
   Explicit `broker = "memory"` raises
   because an in-memory broker cannot carry events between processes.
 - Explicit `broker = "shm"` rejects DSNs and SQLAlchemy/network URLs; use its

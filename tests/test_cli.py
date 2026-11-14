@@ -2531,12 +2531,9 @@ def test_a_database_that_refuses_connections_is_a_one_line_error(
 ) -> None:
     from conftest import _free_port
 
-    url = f"postgresql+asyncpg://alice:TOPSECRET@127.0.0.1:{_free_port()}/app"
-    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
-    for key, value in {**_OUTBOX_ENV, **_DATABASE_BROKER_ENV}.items():
-        monkeypatch.setenv(key, value)
-    monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
-    monkeypatch.setenv("MODULITH_BROKER_URL", url)
+    _point_both_stores_at(
+        f"postgresql+asyncpg://alice:TOPSECRET@127.0.0.1:{_free_port()}/app", monkeypatch
+    )
     make_fake_app({"orders": ""})
 
     result = runner.invoke(app, command)
@@ -2545,6 +2542,95 @@ def test_a_database_that_refuses_connections_is_a_one_line_error(
     assert isinstance(result.exception, SystemExit), result.exception
     assert "could not reach the database" in result.stderr
     assert "TOPSECRET" not in result.output
+
+
+def _point_both_stores_at(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configure fakeapp's outbox and database broker on ``url``."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    for key, value in {**_OUTBOX_ENV, **_DATABASE_BROKER_ENV}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
+    monkeypatch.setenv("MODULITH_BROKER_URL", url)
+
+
+@pytest.mark.parametrize(
+    "command", [["outbox", "status"], ["outbox", "failing"], ["broker", "dead-letter"]]
+)
+def test_an_asyncpg_url_with_sslmode_is_a_one_line_error_naming_ssl(
+    command: list[str], make_fake_app, monkeypatch
+) -> None:
+    """Managed Postgres hosts hand out libpq's ``?sslmode=require``, which
+    asyncpg's connect() rejects with a TypeError before it opens a socket."""
+    _point_both_stores_at(
+        "postgresql+asyncpg://alice:TOPSECRET@127.0.0.1:5432/app?sslmode=require", monkeypatch
+    )
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, command)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "could not reach the database: TypeError:" in result.stderr
+    assert "asyncpg takes ssl=require" in result.stderr
+    assert "TOPSECRET" not in result.output
+
+
+def test_a_redis_server_that_refuses_connections_is_a_one_line_error(
+    make_fake_app, monkeypatch
+) -> None:
+    from conftest import _free_port
+
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+    monkeypatch.setenv("REDIS_URL", f"redis://:TOPSECRET@127.0.0.1:{_free_port()}/0")
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "could not reach Redis: ConnectionError:" in result.stderr
+    assert "TOPSECRET" not in result.output
+
+
+@pytest.mark.parametrize("command", [["outbox", "status"], ["outbox", "failing"]])
+def test_an_outbox_that_was_never_migrated_says_to_run_migrate(
+    command: list[str], make_fake_app, monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{tmp_path / 'empty.db'}")
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, command)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "no such table: event_publications" in result.stderr
+    assert "modulith migrate" in result.stderr
+    assert "could not reach" not in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+
+
+def test_an_error_in_a_store_command_s_own_code_keeps_its_traceback(
+    outbox_url_app, monkeypatch
+) -> None:
+    """Only a failure to connect is the user's to fix: a TypeError raised by
+    modulith once the database answered is a bug, so it stays an exception."""
+    from modulith.adapters.postgres_outbox import PostgresPublicationStore
+
+    count_open = PostgresPublicationStore.count_open
+
+    async def count_open_then_raise(self, *args, **kwargs):
+        await count_open(self, *args, **kwargs)  # the database was reached
+        raise TypeError("a bug in modulith")
+
+    monkeypatch.setattr(PostgresPublicationStore, "count_open", count_open_then_raise)
+
+    result = runner.invoke(app, ["outbox", "status"])
+
+    assert isinstance(result.exception, TypeError), result.output
 
 
 @pytest.fixture

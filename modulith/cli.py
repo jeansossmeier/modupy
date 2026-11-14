@@ -211,15 +211,82 @@ def _with_sqlalchemy_errors(*errors: type[Exception]) -> tuple[type[Exception], 
 
 def _run_against_database(coro: Coroutine[Any, Any, _T]) -> _T:
     """``asyncio.run`` for a command that reads or writes a broker or outbox
-    database, exiting 1 when that database cannot be reached."""
+    store, exiting 1 when that store's server cannot be reached."""
     try:
         return asyncio.run(coro)
-    except _with_sqlalchemy_errors(OSError) as exc:
-        typer.echo(
-            f"error: could not reach the database: {type(exc).__name__}: {_redact_urls(str(exc))}",
-            err=True,
-        )
+    except Exception as exc:
+        failure = _store_failure(exc)
+        if failure is None:
+            raise
+        typer.echo(f"error: {failure}", err=True)
         raise typer.Exit(code=1) from None
+
+
+# Frames on the stack only while a connection is being opened: SQLAlchemy's
+# pool runs the driver's connect and the dialect's first queries in __connect.
+_CONNECTING_FRAMES = frozenset(
+    {
+        ("sqlalchemy.pool.base", "__connect"),
+        ("redis.asyncio.connection", "connect"),
+        ("redis.asyncio.connection", "make_connection"),
+    }
+)
+
+
+def _traceback_frames(exc: BaseException) -> list[tuple[str, str]]:
+    """The ``(module, function)`` of each frame ``exc`` unwound, outermost first."""
+    return [
+        (str(frame.f_globals.get("__name__", "")), frame.f_code.co_name)
+        for frame, _ in traceback.walk_tb(exc.__traceback__)
+    ]
+
+
+def _is_modulith_module(name: str) -> bool:
+    return name == "modulith" or name.startswith("modulith.")
+
+
+def _store_failure(exc: Exception) -> str | None:
+    """One line for a store whose tables were never created or whose server
+    could not be reached, or None for any other error, such as a modulith
+    bug, whose traceback stays.
+
+    Reaching the server means opening a connection, so only an error raised
+    by a library while one is being opened counts: a refused or failed
+    connect, a URL query option the driver rejects (asyncpg raises
+    TypeError), or a failure in the dialect's first queries.
+    """
+    # SQLAlchemy appends the statement and a link on lines of their own.
+    message = _redact_urls(str(exc)).partition("\n")[0]
+    detail = f"{type(exc).__name__}: {message}"
+    if _is_missing_table(exc):
+        return (
+            f"the database is missing a table: {detail}. Create the tables with "
+            "`modulith migrate` (pass --url when this is not the outbox_url database)."
+        )
+    frames = _traceback_frames(exc)
+    if not frames or _is_modulith_module(frames[-1][0]) or _CONNECTING_FRAMES.isdisjoint(frames):
+        return None
+    modules = [module for module, _ in frames]
+    if (
+        isinstance(exc, TypeError)
+        and "'sslmode'" in str(exc)
+        and any("asyncpg" in m for m in modules)
+    ):
+        detail += " (asyncpg takes ssl=require in the URL, not sslmode=require)"
+    server = "Redis" if any(m.startswith("redis.") for m in modules) else "the database"
+    return f"could not reach {server}: {detail}"
+
+
+def _is_missing_table(exc: Exception) -> bool:
+    """Whether the database answered that a table does not exist."""
+    if not isinstance(exc, _with_sqlalchemy_errors()):
+        return False
+    driver_error = getattr(exc, "orig", None)  # set on SQLAlchemy's DBAPIError
+    return (
+        getattr(driver_error, "sqlstate", None) == "42P01"  # Postgres undefined_table
+        or getattr(driver_error, "args", ())[:1] == (1146,)  # MySQL ER_NO_SUCH_TABLE
+        or str(driver_error).startswith("no such table")  # SQLite
+    )
 
 
 def _package_from_app_module(app_module: str) -> str:
