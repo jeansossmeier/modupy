@@ -1307,6 +1307,24 @@ def test_misspelled_builtin_broker_env_var_is_rejected_with_a_hint(
         load_configuration(**overrides)
 
 
+@pytest.mark.parametrize("marker", ["1", "0", " ", "not-a-pid", "parent"])
+def test_a_broker_env_typo_is_rejected_unless_the_supervisor_is_the_parent(
+    monkeypatch, marker: str
+) -> None:
+    """Only a worker that ``modulith run`` started skips the check; the marker
+    leaking into another process (one a worker spawns, a shell opened from it)
+    must not silence a typo there."""
+    monkeypatch.setenv("MODULITH_BROKER_URLL", "sqlite+aiosqlite:///b.db")
+    parent = str(os.getppid())
+    monkeypatch.setenv("MODULITH_SUPERVISOR_PID", parent if marker == "parent" else marker)
+
+    if marker == "parent":
+        assert load_configuration(broker="database").broker == "database"
+    else:
+        with pytest.raises(ConfigurationError, match="'MODULITH_BROKER_URLL'"):
+            load_configuration(broker="database")
+
+
 @pytest.mark.parametrize(
     ("overrides", "name", "value"),
     [

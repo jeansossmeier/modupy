@@ -1360,8 +1360,11 @@ def _validate_broker_env_names(broker: str) -> None:
     A worker ``modulith run`` supervises skips the check: it inherits the
     environment its supervisor checked, plus a ``MODULITH_BROKER_<KEY>`` the
     CLI made from every broker_options key, a third-party broker's included.
+    Only the supervisor's own child is such a worker, as for its parent
+    watchdog: the marker can leak into a process the worker starts.
     """
-    if os.environ.get("MODULITH_SUPERVISOR_PID"):
+    supervisor = os.environ.get("MODULITH_SUPERVISOR_PID", "")
+    if supervisor.isdigit() and int(supervisor) == os.getppid():
         return
     options = sorted(_BUILTIN_BROKER_ENV_OPTION_KEYS[broker])
     known = {option.upper() for option in _ALL_BUILTIN_BROKER_OPTION_KEYS}

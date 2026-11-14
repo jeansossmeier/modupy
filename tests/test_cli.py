@@ -682,6 +682,8 @@ def test_run_processes_workers_accept_the_broker_variables_it_generated(
     assert worker_env["MODULITH_BROKER_CA_PATH"] == "/etc/ssl/kafka-ca.pem"
     for name, value in worker_env.items():
         monkeypatch.setenv(name, value)
+    # Load as the worker would: a child of the process the marker names.
+    monkeypatch.setattr(os, "getppid", lambda: int(worker_env["MODULITH_SUPERVISOR_PID"]))
     # What modulith/_worker.py passes to configure().
     cfg = load_configuration(package="fakeapp", auto_discover=False, topology="processes")
     assert cfg.broker == "shm"
