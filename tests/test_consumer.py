@@ -2253,6 +2253,23 @@ async def test_stop_removes_the_idle_consumer_identity_from_the_group() -> None:
     assert _listed(fake) == set()
 
 
+@pytest.mark.timeout(10)
+async def test_the_poll_loop_yields_when_every_read_returns_at_once() -> None:
+    """The fake's XREADGROUP answers without waiting, as a read that finds no
+    entries or a broker that ignores the block can. The poll loop must still
+    give the event loop a turn every round, or nothing else ever runs."""
+    fake = StatefulFakeRedis()
+    consumer = _redis_consumer(fake, "orders:1", InMemoryEventBus())
+    await consumer.start()
+    task = consumer._task
+    assert task is not None
+
+    await asyncio.sleep(0.2)
+
+    assert not task.done()
+    await consumer.stop()
+
+
 async def test_restarting_under_a_new_name_each_time_leaves_no_identities_behind() -> None:
     fake = StatefulFakeRedis()
     for run in range(3):

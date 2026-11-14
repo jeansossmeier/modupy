@@ -413,6 +413,9 @@ class BrokerConsumer:
             # No per-target _stopping check: stop() also cancels this task, so
             # the in-flight reads below raise CancelledError and unwind
             # immediately — the top-of-loop check handles the rest.
+            # A read that answers without waiting (no entries, or a broker that
+            # ignores the block) never suspends, so give the loop a turn here.
+            await asyncio.sleep(0)
             await self._drop_resolved_completion_failures()
             for target in self._targets:
                 await self._reclaim(target)
