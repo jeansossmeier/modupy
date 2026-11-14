@@ -20,7 +20,7 @@ from typer.testing import CliRunner
 
 from modulith import __version__, extract
 from modulith.cli import app
-from modulith.config import Configuration, ConfigurationError
+from modulith.config import Configuration, ConfigurationError, _find_pyproject
 from modulith.extract import (
     _render_env_example,
     _render_pyproject,
@@ -2430,10 +2430,9 @@ def test_source_dependencies_come_from_the_ancestor_pyproject_that_was_checked(
     workdir = tmp_path / "deep"
     workdir.mkdir()
     monkeypatch.chdir(workdir)
-    find = extract._find_pyproject
 
     def find_then_swap() -> Path | None:
-        path = find()
+        path = _find_pyproject()
         assert path is not None
         swapped = path.with_name("swapped.toml")
         swapped.write_text('[project]\nname = "app"\nversion = "0"\ndependencies = ["planted"]\n')

@@ -651,7 +651,7 @@ def test_follow_up_published_outside_the_app_is_not_credited_to_the_publish_sync
         package_name="extlib",
     )
     configure(package="fakeapp", auto_discover=False)
-    import extlib.audit  # noqa: F401
+    import extlib.audit  # type: ignore[import-not-found]  # noqa: F401
     import fakeapp.orders as orders
 
     orders.go()
