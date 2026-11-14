@@ -19,9 +19,10 @@ generator writes exactly where the CLI points.
 from __future__ import annotations
 
 import ast
+import contextvars
 import logging
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from modulith import ModuleInfo, hookimpl
@@ -30,6 +31,7 @@ from modulith.builtin.verifier import (
     _collect_imports,
     _configured_contracts_module,
     _find_package_dir,
+    _module_file,
     _owning_module,
     _package_dir,
     _parse_source,
@@ -38,6 +40,13 @@ from modulith.config import ConfigurationError
 from modulith.manifest import all_manifests, get_manifest
 
 logger = logging.getLogger("modulith.docs")
+
+# The files the render in progress parsed, by path (None: unreadable), so the
+# contracts every module's introspection reads are parsed, and a failure
+# logged, once per render.
+_render_parses: contextvars.ContextVar[dict[Path, ast.Module | None] | None] = (
+    contextvars.ContextVar("_render_parses", default=None)
+)
 
 # Mermaid reserved words (flowchart + sequenceDiagram grammars) that break
 # parsing when used as bare node ids or participant names — e.g. a module
@@ -180,24 +189,27 @@ def modulith_render_documentation(
     out.mkdir(parents=True, exist_ok=True)
 
     produced: list[str] = []
+    token = _render_parses.set({})
+    try:
+        # Architecture overview
+        arch_path = out / "architecture.mmd"
+        arch_path.write_text(_render_architecture_diagram(modules), encoding="utf-8")
+        produced.append("architecture.mmd")
 
-    # Architecture overview
-    arch_path = out / "architecture.mmd"
-    arch_path.write_text(_render_architecture_diagram(modules), encoding="utf-8")
-    produced.append("architecture.mmd")
+        # Per-module canvases
+        canvases_dir = out / "modules"
+        canvases_dir.mkdir(exist_ok=True)
+        for module in modules:
+            canvas_path = canvases_dir / f"{module.name}.md"
+            canvas_path.write_text(_render_module_canvas(module), encoding="utf-8")
+            produced.append(f"modules/{module.name}.md")
 
-    # Per-module canvases
-    canvases_dir = out / "modules"
-    canvases_dir.mkdir(exist_ok=True)
-    for module in modules:
-        canvas_path = canvases_dir / f"{module.name}.md"
-        canvas_path.write_text(_render_module_canvas(module), encoding="utf-8")
-        produced.append(f"modules/{module.name}.md")
-
-    # Event flow diagram
-    events_path = out / "events.mmd"
-    events_path.write_text(_render_event_flow_diagram(modules), encoding="utf-8")
-    produced.append("events.mmd")
+        # Event flow diagram
+        events_path = out / "events.mmd"
+        events_path.write_text(_render_event_flow_diagram(modules), encoding="utf-8")
+        produced.append("events.mmd")
+    finally:
+        _render_parses.reset(token)
 
     return produced
 
@@ -400,10 +412,11 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     """Best-effort ``(published, consumed)`` event names via AST, no manifest.
 
     The documented introspection fallback: a module's ``@event``-decorated
-    classes, and each event class of the module or of the contracts module
-    that it constructs in the first argument of a bare
-    ``publish(...)``/``publish_sync(...)`` call (``publish(OrderCreated(...))``,
-    ``publish(OrderCreated.from_order(order))``), are what it publishes (the
+    classes, and each event class of the module or of the contracts module (a
+    package or a single file) that it constructs in the event argument of a
+    bare ``publish(...)``/``publish_sync(...)`` call (``publish(OrderCreated(...))``,
+    ``publish(event=OrderCreated.from_order(order))``, also under a name it
+    imported the class ``as``), are what it publishes (the
     canvas lists them as defined instead for the contracts module, which holds
     event types and publishes none); the event type annotated on the first
     parameter of each ``@listener`` handler is what it consumes. Test
@@ -417,9 +430,12 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     if root is None:
         return [], []
     defined: set[str] = set()
-    sent: list[ast.expr] = []
+    # Each event argument with its file's ``import ... as`` names, which the
+    # walk may reach after the call.
+    sent: list[tuple[ast.expr, dict[str, str]]] = []
     consumed: set[str] = set()
     for tree in _parsed_sources(root):
+        aliases: dict[str, str] = {}
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and _has_decorator(node, "event"):
                 defined.add(node.name)
@@ -429,20 +445,23 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
                 params = [*node.args.posonlyargs, *node.args.args]
                 if params and (evt := _annotation_name(params[0].annotation)):
                     consumed.add(evt)
+            elif isinstance(node, ast.ImportFrom):
+                aliases.update((a.asname, a.name) for a in node.names if a.asname)
             elif (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
                 and node.func.id in ("publish", "publish_sync")
-                and node.args
             ):
-                sent.append(node.args[0])
-    contracts = f"{module.package.rpartition('.')[0]}.{_configured_contracts_module()}"
-    contracts_root = _find_package_dir(contracts) if contracts != module.package else None
-    events = defined | (_event_classes(contracts_root) if contracts_root else set())
+                keyword = (k.value for k in node.keywords if k.arg == "event")
+                if (arg := node.args[0] if node.args else next(keyword, None)) is not None:
+                    sent.append((arg, aliases))
+    events = defined | _event_classes(_contracts_sources(module.package))
     published = set(defined)
-    for arg in sent:
+    for arg, aliases in sent:
         for call in ast.walk(arg):
-            if isinstance(call, ast.Call) and (evt := _constructed_event(call.func, events)):
+            if isinstance(call, ast.Call) and (
+                evt := _constructed_event(call.func, events, aliases)
+            ):
                 published.add(evt)
     return sorted(published), sorted(consumed)
 
@@ -455,39 +474,76 @@ def _parsed_sources(root: Path) -> Iterator[ast.Module]:
         # depth, publish only to drive other modules' listeners.
         if _TEST_DIRS.intersection(path.relative_to(root).parts[:-1]):
             continue
-        try:
-            yield _parse_source(path)
-        except (OSError, SyntaxError) as exc:
-            # One unreadable file (broken symlink, permission denied) or
-            # unparseable file must degrade this module's introspection, not
-            # abort the whole render — and never silently: name the file and
-            # the reason.
-            logger.warning(
-                "docs: skipping %s during event introspection (%s: %s)",
-                path,
-                type(exc).__name__,
-                exc,
-            )
+        if (tree := _parsed(path)) is not None:
+            yield tree
 
 
-def _event_classes(root: Path) -> set[str]:
-    """Names of the ``@event``-decorated classes under *root*."""
+def _parsed(path: Path) -> ast.Module | None:
+    """The parsed file at *path*, or None, logged, when it cannot be read or parsed."""
+    cache = _render_parses.get()
+    if cache is not None and path in cache:
+        return cache[path]
+    tree = None
+    try:
+        tree = _parse_source(path)
+    except (OSError, SyntaxError) as exc:
+        # One unreadable file (broken symlink, permission denied) or
+        # unparseable file must degrade this module's introspection, not
+        # abort the whole render — and never silently: name the file and
+        # the reason.
+        logger.warning(
+            "docs: skipping %s during event introspection (%s: %s)",
+            path,
+            type(exc).__name__,
+            exc,
+        )
+    if cache is not None:
+        cache[path] = tree
+    return tree
+
+
+def _contracts_sources(package: str) -> Iterator[ast.Module]:
+    """The parsed contracts module beside *package*, a single file or a package.
+
+    A ``contracts.py`` wins over a same-named directory without
+    ``__init__.py``, as in the import system.
+    """
+    contracts = f"{package.rpartition('.')[0]}.{_configured_contracts_module()}"
+    if contracts == package:
+        return
+    if (path := _module_file(contracts)) is not None:
+        if (tree := _parsed(path)) is not None:
+            yield tree
+    elif (root := _find_package_dir(contracts)) is not None:
+        yield from _parsed_sources(root)
+
+
+def _event_classes(trees: Iterable[ast.Module]) -> set[str]:
+    """Names of the ``@event``-decorated classes in *trees*."""
     return {
         node.name
-        for tree in _parsed_sources(root)
+        for tree in trees
         for node in ast.walk(tree)
         if isinstance(node, ast.ClassDef) and _has_decorator(node, "event")
     }
 
 
-def _constructed_event(func: ast.expr, events: set[str]) -> str | None:
+def _constructed_event(func: ast.expr, events: set[str], aliases: dict[str, str]) -> str | None:
     """The event a call of *func* constructs: ``X(...)`` or a classmethod
-    constructor ``X.from_y(...)``, for X one of *events*."""
-    if (name := _annotation_name(func)) in events:
+    constructor ``X.from_y(...)``, for X one of *events*, also when imported
+    under another name (*aliases* maps each ``as`` name to the imported one)."""
+    if (name := _bound_name(func, aliases)) in events:
         return name
-    if isinstance(func, ast.Attribute) and (owner := _annotation_name(func.value)) in events:
+    if isinstance(func, ast.Attribute) and (owner := _bound_name(func.value, aliases)) in events:
         return owner
     return None
+
+
+def _bound_name(expr: ast.expr, aliases: dict[str, str]) -> str | None:
+    """The rightmost identifier of *expr*, a bare name read through *aliases*."""
+    if isinstance(expr, ast.Name):
+        return aliases.get(expr.id, expr.id)
+    return _annotation_name(expr)
 
 
 def _public_api(module: ModuleInfo) -> list[str]:

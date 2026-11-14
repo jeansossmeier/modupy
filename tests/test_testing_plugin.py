@@ -12,6 +12,7 @@ event classes), matching how application code is typically written.
 """
 
 import os
+import sys
 from dataclasses import dataclass
 
 import pytest
@@ -476,6 +477,72 @@ def test_isolated_test_reports_the_childs_skip_and_xfail_outcomes(pytester) -> N
     )
 
 
+_CHILD_OUTCOMES_IN_THE_REPORT = {
+    "test_passes": ("passed", None),
+    "test_marked_skip": ("skipped", None),
+    "test_skipif": ("skipped", None),
+    "test_imperative_skip": ("skipped", None),
+    "test_xfail": ("skipped", "known bug"),
+    "test_xpass": ("passed", "fixed upstream"),
+    "test_strict_xpass": ("failed", None),
+}
+
+
+def test_makereport_wrappers_see_the_childs_outcome(pytester) -> None:
+    """A plugin that reads the call report in its makereport wrapper, as
+    allure-pytest does, gets the child's skip, xfail or xpass, not the
+    parent's pass."""
+    import json
+
+    pytester.makeconftest(
+        """
+        import json
+
+        import pytest
+
+        @pytest.hookimpl(wrapper=True)
+        def pytest_runtest_makereport(item, call):
+            report = yield
+            if report.when == "call":
+                with open("seen.jsonl", "a") as fh:
+                    seen = [item.name, report.outcome, getattr(report, "wasxfail", None)]
+                    fh.write(json.dumps(seen) + "\\n")
+            return report
+        """
+    )
+    pytester.makepyfile(test_outcomes=_ISOLATED_OUTCOMES)
+
+    result = pytester.runpytest()
+
+    result.assert_outcomes(passed=1, skipped=3, xfailed=1, xpassed=1, failed=1)
+    lines = (pytester.path / "seen.jsonl").read_text().splitlines()
+    seen = {name: (outcome, wasxfail) for name, outcome, wasxfail in map(json.loads, lines)}
+    assert seen == _CHILD_OUTCOMES_IN_THE_REPORT
+
+
+def test_allure_records_the_childs_outcome(pytester) -> None:
+    """allure-pytest takes a test's status from the report its makereport
+    wrapper gets, so an isolated skip was recorded as passed."""
+    import json
+
+    pytest.importorskip("allure_pytest")
+    pytester.makepyfile(test_outcomes=_ISOLATED_OUTCOMES)
+
+    result = pytester.runpytest("--alluredir=allure")
+
+    result.assert_outcomes(passed=1, skipped=3, xfailed=1, xpassed=1, failed=1)
+    results = [json.loads(p.read_text()) for p in (pytester.path / "allure").glob("*-result.json")]
+    assert {r["name"]: r["status"] for r in results} == {
+        "test_passes": "passed",
+        "test_marked_skip": "skipped",
+        "test_skipif": "skipped",
+        "test_imperative_skip": "skipped",
+        "test_xfail": "skipped",
+        "test_xpass": "passed",
+        "test_strict_xpass": "failed",
+    }
+
+
 def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_parent(
     pytester,
 ) -> None:
@@ -503,6 +570,67 @@ def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_pare
     result = pytester.runpytest()
 
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT")
+def test_ctrl_c_during_an_isolated_test_stops_the_child_and_the_session(pytester) -> None:
+    """Ctrl-C while the parent waits for an isolated child ends the session as
+    it does during an inline test, exit 2 and nothing after it run, and kills
+    the child even when only the parent got the signal."""
+    import signal
+    import subprocess
+    import time
+
+    pytester.makeini("[pytest]\n")
+    pytester.makepyfile(
+        test_interrupt="""
+        import os
+        import pathlib
+        import time
+
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_a_waits():
+            pathlib.Path("child.pid.tmp").write_text(str(os.getpid()))
+            pathlib.Path("child.pid.tmp").rename("child.pid")
+            time.sleep(60)
+
+        def test_b_after():
+            pathlib.Path("after-ran").touch()
+        """
+    )
+    pid_file = pytester.path / "child.pid"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "pytest", "test_interrupt.py"],
+        cwd=pytester.path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not pid_file.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists(), "the isolated child never started"
+        proc.send_signal(signal.SIGINT)
+        output, _ = proc.communicate(timeout=60)
+    finally:
+        proc.kill()
+
+    assert proc.returncode == pytest.ExitCode.INTERRUPTED, output
+    assert not (pytester.path / "after-ran").exists()
+    child = int(pid_file.read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(child, signal.SIGKILL)
+        raise AssertionError("the isolated child outlived the interrupted session")
 
 
 def test_isolated_child_that_runs_no_test_fails_the_parent(pytester) -> None:
@@ -753,6 +881,41 @@ def test_isolated_child_writes_no_junit_report_under_the_rootdir(
     assert [case.get("name") for case in cases] == ["test_isolated"]
 
 
+@pytest.mark.parametrize(
+    "path_args",
+    [
+        pytest.param(["-c", "../alt.ini"], id="config-file"),
+        pytest.param(["--rootdir=.."], id="rootdir"),
+    ],
+)
+def test_isolated_child_resolves_relative_paths_where_pytest_was_started(
+    pytester, monkeypatch, path_args: list[str]
+) -> None:
+    """Pytest reads a relative path option against the directory it was started
+    in, and an inline test runs there; so do the isolated child and its test."""
+    pytester.makefile(".ini", alt="[pytest]\nmodulith_isolated_timeout = 77\n")
+    pytester.makeini("[pytest]\nmodulith_isolated_timeout = 77\n")
+    pytester.makepyfile(
+        test_paths="""
+        import pathlib
+
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(request):
+            assert request.config.getini("modulith_isolated_timeout") == "77"
+            pathlib.Path("ran-here").touch()
+        """
+    )
+    sub = pytester.mkdir("sub")
+    monkeypatch.chdir(sub)
+
+    result = pytester.runpytest("../test_paths.py", *path_args)
+
+    result.assert_outcomes(passed=1)
+    assert (sub / "ran-here").exists()
+
+
 def _report_option_source(pytester, monkeypatch, source: str, option: str) -> list[str]:
     """Put *option* (``--name=value``) in the ini addopts, ``PYTEST_ADDOPTS``
     (as two tokens) or the returned CLI args, as *source* says."""
@@ -835,6 +998,85 @@ def test_isolated_child_leaves_the_parents_report_log_whole(
         if r.get("$report_type") == "TestReport" and r["when"] == "call"
     ]
     assert calls == ["test_a_before", "test_b_isolated", "test_c_after"]
+
+
+_LOGGING_TESTS = """
+import logging
+
+import pytest
+
+log = logging.getLogger("probe")
+
+def test_a_before():
+    for i in range(50):
+        log.warning("before %d", i)
+
+@pytest.mark.modulith_isolated
+def test_b_isolated():
+    log.warning("isolated")
+
+def test_c_after():
+    log.warning("after")
+"""
+
+
+@pytest.mark.parametrize("source", ["ini", "env", "cli", "ini-key"])
+def test_isolated_child_leaves_the_parents_log_file_whole(
+    pytester, monkeypatch, source: str
+) -> None:
+    """pytest opens its log file for writing at startup; a child given the same
+    file, by an option or the ``log_file`` ini key, would truncate it and lose
+    the records the parent wrote before."""
+    if source == "ini-key":
+        pytester.makeini("[pytest]\nlog_file = run.log\n")
+        cli_args: list[str] = []
+    else:
+        cli_args = _report_option_source(pytester, monkeypatch, source, "--log-file=run.log")
+    pytester.makepyfile(test_log_file=_LOGGING_TESTS)
+
+    result = pytester.runpytest(*cli_args)
+
+    result.assert_outcomes(passed=3)
+    text = (pytester.path / "run.log").read_text()
+    assert "\0" not in text
+    assert (text.count("before "), text.count("after")) == (50, 1)
+
+
+@pytest.mark.parametrize("source", ["ini", "env", "cli"])
+def test_isolated_child_leaves_the_parents_debug_trace_whole(
+    pytester, monkeypatch, source: str
+) -> None:
+    """``--debug`` traces the run into a file opened for writing at startup,
+    which a child given the same option would truncate."""
+    cli_args = _report_option_source(pytester, monkeypatch, source, "--debug=trace.log")
+    pytester.makepyfile(test_log_file=_LOGGING_TESTS)
+
+    result = pytester.runpytest_subprocess(*cli_args)
+
+    result.assert_outcomes(passed=3)
+    text = (pytester.path / "trace.log").read_text()
+    assert "\0" not in text
+    assert "test_a_before" in text
+
+
+def test_isolated_child_does_not_paste_the_session(pytester) -> None:
+    """``--pastebin`` uploads the session log; the child's session is part of
+    the parent's, so it must not upload one of its own."""
+    pytester.makepyfile(
+        test_pastebin="""
+        import sys
+
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated():
+            assert not [a for a in sys.argv if a.startswith("--pastebin")], sys.argv
+        """
+    )
+
+    result = pytester.runpytest("--pastebin", "failed")
+
+    result.assert_outcomes(passed=1)
 
 
 def test_isolated_tests_appear_once_in_the_parents_json_report(pytester, monkeypatch) -> None:
@@ -951,12 +1193,38 @@ def test_isolated_child_runs_in_process_under_an_inherited_xdist_option(
     result.assert_outcomes(passed=2)
 
 
-def test_isolated_child_does_not_loop_on_an_inherited_looponfail(pytester) -> None:
+def test_isolated_child_loads_xdist_registered_as_a_plugin_object(pytester, monkeypatch) -> None:
+    """``pytest.main(plugins=[xdist.plugin])`` with autoload off gives the child
+    no ``-p`` to load xdist with; the child must still accept the option that
+    keeps it in-process."""
+    xdist_plugin = pytest.importorskip("xdist.plugin")
+    import modulith.testing
+
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    pytester.makeini("[pytest]\n")
+    pytester.makepyfile(
+        test_xdist_object="""
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated(request):
+            assert not hasattr(request.config, "workerinput"), "ran in an xdist worker"
+        """
+    )
+
+    result = pytester.runpytest(plugins=[xdist_plugin, modulith.testing])
+
+    result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize("looponfail", ["-f", "-vf", "-xfv"])
+def test_isolated_child_does_not_loop_on_an_inherited_looponfail(pytester, looponfail: str) -> None:
     """In pytest-xdist's looponfail worker the option is off, but an ini or
-    ``PYTEST_ADDOPTS`` ``-f`` still reaches the options the child inherits; the
-    child would then loop waiting for file changes until it is killed."""
+    ``PYTEST_ADDOPTS`` ``-f``, alone or among other short flags, still reaches
+    the options the child inherits; the child would then loop waiting for file
+    changes until it is killed."""
     pytest.importorskip("xdist")
-    pytester.makeini("[pytest]\naddopts = -f\nmodulith_isolated_timeout = 30\n")
+    pytester.makeini(f"[pytest]\naddopts = {looponfail}\nmodulith_isolated_timeout = 30\n")
     # Runs this session once, as the looponfail worker does.
     pytester.makeconftest(
         """

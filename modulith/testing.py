@@ -517,6 +517,17 @@ def pytest_configure(config: pytest.Config) -> None:
     )
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_cmdline_main(config: pytest.Config) -> None:
+    """Keep pytest-xdist's looponfail off in an isolated child.
+
+    An inherited ``-f`` in any spelling (``-vf``, ``--looponfail``) would rerun
+    the child's test on every file change until the timeout killed it.
+    """
+    if os.environ.get(_ISOLATION_GUARD) == "1" and getattr(config.option, "looponfail", False):
+        config.option.looponfail = False
+
+
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Apply per-test marker behavior before the test body runs."""
     if item.get_closest_marker("modulith_no_outbox") is None:
@@ -560,23 +571,60 @@ _RESULT_FILE_ENV = "MODULITH_ISOLATED_RESULT_FILE"
 _open = open
 # Must match the ``pytest11`` entry-point name in pyproject.toml.
 _ENTRY_POINT_NAME = "modulith"
+# The skip, xfail or xpass record of the isolated child whose call report the
+# parent is making; see pytest_runtest_makereport.
+_CHILD_RECORD: pytest.StashKey[dict[str, Any] | None] = pytest.StashKey()
 
 
 def _child_plugin_args(config: pytest.Config) -> list[str]:
-    """``-p`` options that load this plugin in the isolated child exactly once.
+    """``-p`` options that load this plugin, and pytest-xdist when the parent
+    has it, in the isolated child exactly once, and keep xdist in-process.
 
-    The parent may have registered it without a ``-p`` the child receives
+    The parent may have registered either without a ``-p`` the child receives
     (``pytest.main(plugins=[...])``), and with plugin autoload disabled the
     child would then run without it. Loading it under the name the parent
     used is a no-op when the child registers it anyway. Under any other
     name than the entry point, the parent did not autoload the entry point, so
     the child blocks it too: pluggy refuses one module under two names.
     """
-    name = config.pluginmanager.get_name(sys.modules[__name__]) or _ENTRY_POINT_NAME
-    args = ["-p", name]
-    if name != _ENTRY_POINT_NAME:
-        args += ["-p", f"no:{_ENTRY_POINT_NAME}"]
+    pm = config.pluginmanager
+    plugins = [(pm.get_name(sys.modules[__name__]) or _ENTRY_POINT_NAME, _ENTRY_POINT_NAME)]
+    xdist = sys.modules.get("xdist.plugin")
+    xdist_name = pm.get_name(xdist) if xdist is not None else None
+    if xdist_name:
+        plugins.append((xdist_name, "xdist"))
+    args: list[str] = []
+    for name, entry_point in plugins:
+        args += ["-p", name]
+        if name != entry_point:
+            args += ["-p", f"no:{entry_point}"]
+    # An inherited -n would start a whole xdist session per isolated test.
+    if xdist_name:
+        args.append("--numprocesses=0")
     return args
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[Any]
+) -> pytest.TestReport | None:
+    """The call report of an isolated test, with the outcome its child recorded.
+
+    Skip and xfail marks are evaluated in the child only, so the parent's own
+    report would read every such test as passed. Made here, ahead of pytest's
+    runner, so the makereport wrappers of other plugins (allure-pytest) read
+    the child's outcome too.
+    """
+    child = item.stash.get(_CHILD_RECORD, None) if call.when == "call" else None
+    if child is None:
+        return None
+    report = pytest.TestReport.from_item_and_call(item, call)
+    report.outcome = child["outcome"]
+    longrepr = child["longrepr"]
+    report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
+    if child["wasxfail"] is not None:
+        report.wasxfail = child["wasxfail"]
+    return report
 
 
 def _phase_hook(item: pytest.Item, name: str) -> Any:
@@ -643,20 +691,17 @@ _CHILD_UNSAFE_FLAGS = {
     # them (--json-report-omit) takes several values, so it cannot be dropped.
     "--json-report",
     "--benchmark-autosave",
-    # pytest-xdist's looponfail would rerun the child's test on every file
-    # change until the timeout kills it.
-    "-f",
-    "--looponfail",
 }
 # Unsafe options that take a value (possibly as a separate argv token). Report
 # options: the child's outcome reaches the parent's reports through the result
-# file, while the child itself, run from the rootdir, would leave a stray report
-# there or truncate one the parent streams to (``--report-log``).
+# file, while the child itself, run where the parent was started, would write
+# the same report again, truncating the parent's.
 # shortcut: pytest's options and those of junitxml, report-log, html, allure,
-# json-report, benchmark and xdist only, matched as whole tokens (a short flag
-# in a cluster such as -vf passes); add another plugin's when it writes a file
-# per run. pytest-benchmark still makes its storage directory, empty, in the
-# child, as in every run; --benchmark-storage stays for --benchmark-compare.
+# json-report, benchmark and xdist only, all long options, matched as whole
+# tokens; add another plugin's when it writes a file per run (a short one would
+# need argparse's clustering rules: -vX is -v -X). pytest-benchmark still makes
+# its storage directory, empty, in the child, as in every run;
+# --benchmark-storage stays for --benchmark-compare.
 _CHILD_UNSAFE_VALUE_OPTS = {
     "--basetemp",
     "--lfnf",
@@ -668,10 +713,12 @@ _CHILD_UNSAFE_VALUE_OPTS = {
     "--alluredir",
     "--benchmark-json",
     "--benchmark-save",
+    "--pastebin",  # the child's session is part of the parent's paste
 }
 # Unsafe options whose value is optional: as in the parent's own parse, the
 # next token is their value unless it is an option.
 _CHILD_UNSAFE_OPTIONAL_VALUE_OPTS = {
+    "--debug",  # its trace file is opened for writing at startup, like a log file
     "--benchmark-histogram",
     "--benchmark-cprofile-dump",
 }
@@ -782,14 +829,15 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     protocol, so unmarked tests are completely unaffected.
 
     The child inherits the parent invocation's options (see
-    ``_forwarded_parent_args``), runs in-process under pytest-xdist, and
-    loads this plugin under the parent's name
-    (see ``_child_plugin_args``), runs from pytest's rootdir so the nodeid
-    resolves regardless of the parent's cwd, and is killed after
+    ``_forwarded_parent_args``), loads this plugin and pytest-xdist under the
+    parent's names and runs in-process under xdist
+    (see ``_child_plugin_args``), runs in the directory the parent was
+    started in, as an inline test does, and is killed after
     ``modulith_isolated_timeout`` seconds (ini option, default 300) so one
     hung test can't block the suite forever. The launch itself happens
     inside the reported call, so any failure — fork/exec error, timeout,
-    nonzero exit — fails only this test item, never the whole session.
+    nonzero exit — fails only this test item, never the whole session. Ctrl-C
+    kills the child and ends the session, as during an inline test.
     """
     if item.get_closest_marker("modulith_isolated") is None:
         return None
@@ -804,12 +852,16 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     env = dict(os.environ)
     env[_ISOLATION_GUARD] = "1"
     env.pop("PYTEST_ADDOPTS", None)  # forwarded, filtered, in argv instead
+    # The child runs where the parent was started, so the relative paths it
+    # inherits (-c, --rootdir, --confcutdir, --ignore, ...) and its test's own
+    # resolve as in the parent; the nodeid is rootdir-relative, hence absolute.
+    path, sep, rest = item.nodeid.partition("::")
     argv = [
         sys.executable,
         "-m",
         "pytest",
         *_forwarded_parent_args(item.config),
-        item.nodeid,
+        f"{item.config.rootpath / path}{sep}{rest}",
         *_child_plugin_args(item.config),
         "-p",
         "no:cacheprovider",
@@ -823,10 +875,12 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # the option does not exist otherwise and pytest would exit the child 4.
     if item.config.pluginmanager.hasplugin("_cov"):
         argv.append("--no-cov")
-    # An inherited -n would start a whole xdist session per isolated test. The
-    # option, not the plugin name, tells: xdist may be loaded as xdist.plugin.
-    if hasattr(item.config.option, "numprocesses"):
-        argv.append("--numprocesses=0")
+    # pytest opens its log file for writing at startup, so a child sharing the
+    # parent's would truncate it. The last --log-file wins over every other
+    # spelling, the log_file ini key included; the option exists unless the
+    # logging plugin is blocked, for the child too.
+    if hasattr(item.config.option, "log_file"):
+        argv.append(f"--log-file={os.devnull}")
 
     def _outcome() -> dict[str, Any] | None:
         """Run the child; return its skip/xfail/xpass record, or None for a pass."""
@@ -847,9 +901,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
                 returncode, stdout, stderr = _run_to_files(
                     argv,
                     env=env,
-                    # Nodeids are rootdir-relative; the parent's incidental cwd
-                    # need not be (and often isn't) the rootdir.
-                    cwd=str(item.config.rootpath),
+                    cwd=str(item.config.invocation_params.dir),
                     timeout=timeout,
                 )
             except subprocess.TimeoutExpired as exc:
@@ -897,12 +949,14 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
             None,
         )
 
+    # As in pytest's runner: Ctrl-C ends the session, after subprocess.run has
+    # killed the child, instead of failing only the test it interrupted.
+    reraise = (pytest.exit.Exception, KeyboardInterrupt)
+
     def _report_phase(
         when: typing.Literal["setup", "teardown"], func: Callable[[], None]
     ) -> pytest.TestReport:
-        phase = CallInfo.from_call(
-            func, when=when, reraise=(pytest.exit.Exception, KeyboardInterrupt)
-        )
+        phase = CallInfo.from_call(func, when=when, reraise=reraise)
         phase_report: pytest.TestReport = ihook.pytest_runtest_makereport(item=item, call=phase)
         ihook.pytest_runtest_logreport(report=phase_report)
         return phase_report
@@ -912,17 +966,10 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # the next (pytest-rerunfailures starts its per-attempt state on the setup
     # report, pytest-json-report reads in makereport what its phase hook made).
     if _report_phase("setup", lambda: _phase_hook(item, "pytest_runtest_setup")(item=item)).passed:
-        call = CallInfo.from_call(_outcome, when="call")
+        call = CallInfo.from_call(_outcome, when="call", reraise=reraise)
+        item.stash[_CHILD_RECORD] = call.result if call.excinfo is None else None
         report = ihook.pytest_runtest_makereport(item=item, call=call)
-        # skip/xfail marks are evaluated in the child only, so its record decides
-        # the outcome; the parent-side report alone would read every one as passed.
-        child = call.result if call.excinfo is None else None
-        if child is not None:
-            report.outcome = child["outcome"]
-            longrepr = child["longrepr"]
-            report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
-            if child["wasxfail"] is not None:
-                report.wasxfail = child["wasxfail"]
+        del item.stash[_CHILD_RECORD]
         ihook.pytest_runtest_logreport(report=report)
     # The whole teardown hook, pytest's runner included: its teardown_exact
     # reconciles the fixture stack to nextitem (or the next item's setup trips

@@ -4,8 +4,8 @@
 #   - Package metadata (name, version, description, license, authors)
 #   - Runtime dependencies (just pluggy, intentionally minimal)
 #   - Optional extras (postgres, redis, database, otel, fastapi, cli, test,
-#     test-suite, integration, all, dev — no kafka extra: the adapter is
-#     unshipped, see the NOTE below)
+#     test-suite, test-plugins, integration, all, dev — no kafka extra: the
+#     adapter is unshipped, see the NOTE below)
 #   - The `modulith` console script entry point
 #   - The `modulith` plugin entry point group for third-party plugins
 #   - Tool configurations (pytest, ruff, mypy)
@@ -198,6 +198,22 @@ test-suite = [
     # `full` extra declares; the `fastapi` extra keeps httpx for modulith/proxy.py.
     "httpx2>=2.0,<3.0",
     "modupy[redis,otel,fastapi,cli]",
+]
+
+# The third-party pytest plugins tests/test_testing_plugin.py runs the
+# isolated marker against; it importorskips each. CI's `plugins` job installs
+# this extra and fails on any skip. It stays out of `dev`, so the rest of the
+# suite never runs under these plugins. Verified with pytest-xdist 3.8,
+# pytest-reportlog 1.0, pytest-html 4.2, pytest-json-report 1.5,
+# pytest-benchmark 5.3 and allure-pytest 2.16.
+test-plugins = [
+    "modupy[test-suite]",
+    "pytest-xdist>=3.0,<4.0",
+    "pytest-reportlog>=1.0,<2.0",
+    "pytest-html>=4.0,<5.0",
+    "pytest-json-report>=1.5,<2.0",
+    "pytest-benchmark>=5.0,<6.0",
+    "allure-pytest>=2.16,<3.0",
 ]
 
 # Integration test suite — the testcontainers-backed end-to-end tests
