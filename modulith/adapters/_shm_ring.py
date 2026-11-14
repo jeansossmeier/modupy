@@ -229,6 +229,7 @@ class ShmRing:
             if hasattr(os, "fchmod"):
                 os.fchmod(file_descriptor, 0o600)
             os.ftruncate(file_descriptor, total_size)
+            _allocate(file_descriptor, total_size)
             with mmap.mmap(file_descriptor, total_size) as mapping:
                 mapping[:_HEADER_SIZE] = _HEADER_STRUCT.pack(
                     _MAGIC, _VERSION, _HEADER_SIZE, self._capacity, _SLOT_SIZE
@@ -282,6 +283,8 @@ class ShmRing:
                 mapping: mmap.mmap | None = None
                 try:
                     if os.fstat(file_handle.fileno()).st_size == expected_size:
+                        # Also covers a file an older release created sparse.
+                        _allocate(file_handle.fileno(), expected_size)
                         mapping = mmap.mmap(file_handle.fileno(), expected_size)
                         header = _HEADER_STRUCT.unpack(mapping[:_HEADER_SIZE])
                         if header == (
@@ -301,3 +304,14 @@ class ShmRing:
                 file_handle.close()
             if attempt + 1 < _ATTACH_ATTEMPTS:
                 time.sleep(_ATTACH_DELAY_SECONDS)
+
+
+def _allocate(file_descriptor: int, size: int) -> None:
+    """Give every page disk blocks, so a full disk fails here as an OSError.
+
+    A write through the mapping into a hole of a sparse file allocates its block
+    in the page fault, and on a full disk that fault is a SIGBUS that no
+    ``except`` can catch. Platforms without posix_fallocate keep the sparse file.
+    """
+    if hasattr(os, "posix_fallocate"):
+        os.posix_fallocate(file_descriptor, 0, size)

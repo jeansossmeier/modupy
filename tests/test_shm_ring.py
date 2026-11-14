@@ -253,6 +253,27 @@ def test_created_file_is_private(tmp_path: Path) -> None:
         notifier.close()
 
 
+@pytest.mark.skipif(not hasattr(os, "posix_fallocate"), reason="needs os.posix_fallocate")
+def test_every_slot_of_the_hint_file_has_disk_blocks_behind_it(tmp_path: Path) -> None:
+    """A write through the mapping into a hole needs a disk block on the spot,
+    and on a full disk that page fault is a SIGBUS no ``except`` catches."""
+    capacity = 100_000
+    created = ShmRing(tmp_path / "created.mmap", capacity=capacity, create=True)
+    # A hint file an older release created by sizing it only.
+    sparse = tmp_path / "sparse.mmap"
+    sparse.write_bytes(_HEADER_STRUCT.pack(_MAGIC, _VERSION, _HEADER_SIZE, capacity, _SLOT_SIZE))
+    os.truncate(sparse, _HEADER_SIZE + capacity * _SLOT_SIZE)
+    attached = ShmRing(sparse, capacity=capacity)
+    try:
+        for ring in (created, attached):
+            assert ring.available
+            info = ring.path.stat()
+            assert info.st_blocks * 512 >= info.st_size
+    finally:
+        created.close()
+        attached.close()
+
+
 def test_close_is_idempotent_and_disables_operations(notifier: ShmRing) -> None:
     notifier.close()
     notifier.close()
