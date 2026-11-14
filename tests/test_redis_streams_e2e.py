@@ -791,6 +791,88 @@ async def test_retry_re_adds_at_most_max_stream_len_and_leaves_the_rest_dead(
     assert _TARGET in str(refused.value)
 
 
+_LIVE = [f"live-{value}".encode() for value in range(100)]
+_DEAD = [f"dead-{value}".encode() for value in range(100)]
+
+
+async def _retry_beside_a_backlog(
+    redis_url: str, redis_client, redis_key_prefix: str, *, read: int, acked: range
+) -> tuple[list[bytes], list[bytes], str]:
+    """Publish ``_LIVE`` to a stream capped at 100, let its one group read the
+    first ``read`` entries and acknowledge those in ``acked``, dead-letter
+    ``_DEAD``, then retry. Return the live and dead payloads and the refusal."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=100)
+    stream, dlq = _stream(redis_key_prefix), _dlq(redis_key_prefix)
+    try:
+        await broker.ensure_group(_TARGET, "modulith-mod")
+        for value in _LIVE:
+            await broker.publish(_TARGET, value, {"event_type": _TARGET})
+        if read:
+            [(_key, entries)] = await redis_client.xreadgroup(
+                "modulith-mod", "c:1", {stream: ">"}, count=read
+            )
+            ids = [entry_id for entry_id, _fields in entries]
+            await redis_client.xack(stream, "modulith-mod", *(ids[i] for i in acked))
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for value in _DEAD:
+                pipe.xadd(dlq, {b"data": value, b"h:event_type": _TARGET.encode()})
+            await pipe.execute()
+
+        with pytest.raises(DeadLetterRetryRefused) as refused:
+            await broker.retry_dead_letters()
+
+        live = [fields[b"data"] for _id, fields in await redis_client.xrange(stream)]
+        dead = [fields[b"data"] for _id, fields in await redis_client.xrange(dlq)]
+    finally:
+        await broker.close()
+    return live, dead, str(refused.value)
+
+
+async def test_retry_never_trims_entries_the_group_has_not_read(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Workers stopped for a deploy leave the events published meanwhile
+    unread. A retry of ``max_stream_len`` dead letters then trimmed every one
+    of them (``MAXLEN ~``), logged nothing and exited 0."""
+    live, dead, refused = await _retry_beside_a_backlog(
+        redis_url, redis_client, redis_key_prefix, read=0, acked=range(0)
+    )
+
+    assert live == _LIVE
+    assert dead == _DEAD
+    assert "0 dead-lettered message(s) were resubmitted" in refused
+    assert _TARGET in refused
+    assert "run it again once the consumers have caught up" in refused
+
+
+async def test_retry_fills_only_the_room_the_read_and_acknowledged_entries_leave(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    live, dead, refused = await _retry_beside_a_backlog(
+        redis_url, redis_client, redis_key_prefix, read=60, acked=range(60)
+    )
+
+    assert set(_LIVE[60:]) <= set(live)
+    assert [value for value in live if value.startswith(b"dead-")] == _DEAD[:60]
+    assert dead == _DEAD[60:]
+    assert "60 dead-lettered message(s) were resubmitted" in refused
+
+
+async def test_retry_never_trims_an_entry_still_pending_behind_acknowledged_ones(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """The oldest entry is pending (its consumer crashed) and the 99 after it
+    are acknowledged: the group's lag plus pending count is 1, but trimming
+    reaches that entry only after none of them is left."""
+    live, dead, refused = await _retry_beside_a_backlog(
+        redis_url, redis_client, redis_key_prefix, read=100, acked=range(1, 100)
+    )
+
+    assert live == _LIVE
+    assert dead == _DEAD
+    assert "0 dead-lettered message(s) were resubmitted" in refused
+
+
 async def test_retry_with_nothing_dead_returns_zero(
     redis_url, redis_client, redis_key_prefix
 ) -> None:

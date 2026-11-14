@@ -1779,11 +1779,16 @@ one consumer group, so a re-added message reaches every group on that stream:
 a target is resubmitted only when its stream has **one** consumer group. For a
 target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
-One run re-adds at most `MODULITH_STREAM_MAXLEN` entries per target, oldest
-first: each re-add trims the stream to that length, so more would push the
-first ones out before a consumer reads them. The rest stay in the dead stream,
-and the command names the target in the same error and exits 1. Run it again
-once the consumers have caught up.
+Each re-add trims the stream to `MODULITH_STREAM_MAXLEN` entries, oldest first,
+so a run re-adds entries, oldest first, only while the stream has room for them
+without trimming an entry its group has not yet read and acknowledged. Entries
+a stopped worker has not read, a pending entry, and the run's own re-adds all
+take up that room; on a stream with no group every entry counts as unread. When
+the room runs out, the rest stay in the dead stream, and the command names the
+target in the same error and exits 1. Run it again once the consumers have
+caught up. Events published after the run still trim the oldest entries once
+the stream is full, re-added ones included, as for any backlog (see the Redis
+durability caveat above), so run it while the consumers are running.
 
 **Consuming (every broker):**
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again

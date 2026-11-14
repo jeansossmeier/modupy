@@ -786,29 +786,80 @@ class RedisStreamsBroker:
             return []
         return sorted(_cursor_str(group["name"]) for group in groups)
 
-    async def _resubmit(self, dead_stream: str, stream: str) -> int:
+    async def _resubmit(self, dead_stream: str, stream: str) -> tuple[int, bool]:
         """Move entries present now from ``dead_stream`` back to ``stream``, oldest
-        first and at most ``max_stream_len`` of them: each re-add trims ``stream``
-        to that length, so more would trim the first ones out before a consumer
-        reads them."""
+        first; return how many moved and whether some were left for want of room.
+
+        Each re-add trims ``stream`` to ``max_stream_len``, oldest first, so it
+        stops before a trim could reach an entry some consumer group has not yet
+        read and acknowledged. With no group every entry counts as unread, since
+        a group created later starts from the beginning of the stream. Each batch
+        runs as one script, so the room it measures still holds when it re-adds,
+        and a dead letter is deleted only after its re-add succeeded.
+        """
         newest = await self._client.xrevrange(dead_stream, count=1)
         if not newest:
-            return 0
-        upper = newest[0][0]
+            return 0, False
         moved = 0
-        while moved < self._max_stream_len and (
-            entries := await self._client.xrange(
-                dead_stream, min="-", max=upper, count=min(100, self._max_stream_len - moved)
+        while True:
+            count, stopped = await self._client.eval(
+                """
+                local entries = redis.call('XRANGE', KEYS[1], '-', ARGV[1], 'COUNT', 100)
+                local maxlen = tonumber(ARGV[2])
+                local length = redis.call('XLEN', KEYS[2])
+                -- How many of the oldest entries the re-adds would trim.
+                local need = length + #entries - maxlen
+                local room = #entries
+                if need > 0 then
+                  local safe = 0
+                  local groups = redis.pcall('XINFO', 'GROUPS', KEYS[2])
+                  if not groups.err and #groups > 0 then
+                    safe = need
+                    for _, reply in ipairs(groups) do
+                      local group = {}
+                      for i = 1, #reply, 2 do group[reply[i]] = reply[i + 1] end
+                      local read = redis.call('XRANGE', KEYS[2], '-', group['last-delivered-id'],
+                                              'COUNT', need)
+                      safe = math.min(safe, #read)
+                      local pending = redis.call('XPENDING', KEYS[2], group['name'])[2]
+                      if pending then
+                        local acked = redis.call('XRANGE', KEYS[2], '-', '(' .. pending,
+                                                 'COUNT', need)
+                        safe = math.min(safe, #acked)
+                      end
+                    end
+                  end
+                  room = #entries - need + safe
+                end
+                local dead_only = {}
+                for i = 3, #ARGV do dead_only[ARGV[i]] = true end
+                local moved = 0
+                for _, entry in ipairs(entries) do
+                  if moved >= room then return {moved, 1} end
+                  local command = {KEYS[2], 'MAXLEN', '~', maxlen, '*'}
+                  local fields = entry[2]
+                  for i = 1, #fields, 2 do
+                    if not dead_only[fields[i]] then
+                      table.insert(command, fields[i])
+                      table.insert(command, fields[i + 1])
+                    end
+                  end
+                  redis.call('XADD', unpack(command))
+                  redis.call('XDEL', KEYS[1], entry[1])
+                  moved = moved + 1
+                end
+                return {moved, 0}
+                """,
+                2,
+                dead_stream,
+                stream,
+                newest[0][0],
+                self._max_stream_len,
+                *_DEAD_ONLY_FIELDS,
             )
-        ):
-            for entry_id, fields in entries:
-                original = {k: v for k, v in fields.items() if k not in _DEAD_ONLY_FIELDS}
-                await self._client.xadd(
-                    stream, original, maxlen=self._max_stream_len, approximate=True
-                )
-                await self._client.xdel(dead_stream, entry_id)
-                moved += 1
-        return moved
+            moved += int(count)
+            if stopped or not count:
+                return moved, bool(stopped)
 
     async def retry_dead_letters(self) -> int:
         """Re-add every dead letter to its stream and remove it from the dead stream.
@@ -817,9 +868,11 @@ class RedisStreamsBroker:
         address one, so a target is resubmitted only when its stream has at
         most one consumer group. Targets with several groups are left
         untouched; once every other target has been resubmitted, a
-        ``DeadLetterRetryRefused`` names them and their groups. A call re-adds
-        at most ``max_stream_len`` entries per target, oldest first, and the
-        same error names a target it left entries of. The re-added
+        ``DeadLetterRetryRefused`` names them and their groups. Entries are
+        re-added oldest first, and only while the stream has room for them under
+        ``max_stream_len`` without trimming an entry its group has not read and
+        acknowledged; the same error names a target whose entries it left for
+        want of room. The re-added
         entry gets a new id, so a later dead-lettering of it is not suppressed
         by the dedup key of the first one.
         """
@@ -832,11 +885,9 @@ class RedisStreamsBroker:
             if len(groups) > 1:
                 refused.append(f"{self._dead_target(dead_stream)} (groups: {', '.join(groups)})")
                 continue
-            moved = await self._resubmit(dead_stream, stream)
+            moved, stopped = await self._resubmit(dead_stream, stream)
             resubmitted += moved
-            if moved == self._max_stream_len and await self._client.xrange(
-                dead_stream, min="-", max="+", count=1
-            ):
+            if stopped:
                 partial.append(self._dead_target(dead_stream))
         if refused or partial:
             message = f"{resubmitted} dead-lettered message(s) were resubmitted."
@@ -848,10 +899,10 @@ class RedisStreamsBroker:
                 )
             if partial:
                 message += (
-                    f" Partly resubmitted: {'; '.join(partial)}. A run re-adds at most "
-                    f"max_stream_len={self._max_stream_len} entries per target, since more would "
-                    "trim one another out of the stream before a consumer reads them; run it "
-                    "again once the consumers have caught up."
+                    f" Stopped early for want of room: {'; '.join(partial)}. Each re-add trims "
+                    f"the stream to max_stream_len={self._max_stream_len}, oldest first, so a "
+                    "run stops before that would drop an entry a consumer group has not read "
+                    "and acknowledged yet; run it again once the consumers have caught up."
                 )
             raise DeadLetterRetryRefused(message)
         return resubmitted
