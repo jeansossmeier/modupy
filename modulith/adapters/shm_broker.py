@@ -276,16 +276,19 @@ class ShmBroker:
         if not self._ring.available:
             # An existing hint file is never re-created, and attaching requires
             # its header to match `capacity` exactly, so changing shm_capacity
-            # leaves the notifier permanently dead for this process. Delivery
-            # is unaffected (SQLite stays authoritative) but every consumer
-            # falls back to its safety poll, which is invisible without this.
+            # (or a disk too full to allocate the file) leaves the notifier
+            # permanently dead for this process. Delivery is unaffected (SQLite
+            # stays authoritative) but every consumer falls back to its safety
+            # poll, which is invisible without this.
             logger.warning(
-                "shm hint file %s could not be attached at capacity=%d — "
+                "shm hint file %s could not be attached at capacity=%d (%s) — "
                 "publishes will not notify and consumers fall back to the "
-                "safety poll. Stop every worker and delete the file to have it "
-                "re-created at the configured capacity.",
+                "safety poll. If another shm_capacity created it, stop every "
+                "worker and delete the file to have it re-created at the "
+                "configured capacity.",
                 notifier_path,
                 capacity,
+                self._ring.unavailable_reason,
             )
         # Re-validate post-attach: raises ConfigurationError if the hint file
         # was swapped for a symlink or an insecure file between the earlier

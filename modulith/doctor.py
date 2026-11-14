@@ -510,8 +510,9 @@ def _check_shm_notifier(rt: Runtime) -> HealthCheck:
 
     A hint file is never re-created once it exists, and attaching requires its
     header to match the configured ``shm_capacity`` exactly — so changing that
-    capacity on a deployment whose file already exists leaves the notifier dead
-    for every process that starts afterwards. Delivery is unaffected (SQLite
+    capacity on a deployment whose file already exists, or a disk too full to
+    allocate it, leaves the notifier dead for every process that starts
+    afterwards. Delivery is unaffected (SQLite
     stays authoritative), but every consumer falls back to its safety poll,
     which costs a poll interval of latency per message. The adapter logs one
     WARNING when it happens (modulith/adapters/shm_broker.py), invisible to
@@ -538,10 +539,12 @@ def _check_shm_notifier(rt: Runtime) -> HealthCheck:
         if ring.available:
             attached += 1
         else:
+            reason = getattr(ring, "unavailable_reason", None) or "unknown reason"
             detached.append(
                 f"[{scheme}] hint file {ring.name} not attached at capacity={ring.capacity} "
-                "— consumers are polling. Stop every worker and delete the file "
-                "to have it re-created at the configured capacity."
+                f"({reason}) — consumers are polling. If another shm_capacity "
+                "created it, stop every worker and delete the file to have it "
+                "re-created at the configured capacity."
             )
 
     if not detached:

@@ -7,6 +7,7 @@ anything that is missing, stale, torn, corrupt, wrapped, or incompatible.
 
 from __future__ import annotations
 
+import errno
 import mmap
 import os
 import struct
@@ -26,6 +27,11 @@ _SLOT_STRUCT = struct.Struct("<QQ")
 _SEQUENCE_MASK = (1 << 64) - 1
 _ATTACH_ATTEMPTS = 10
 _ATTACH_DELAY_SECONDS = 0.01
+# posix_fallocate's answers for a filesystem that cannot preallocate at all,
+# as opposed to one that has no room (ENOSPC).
+_PREALLOCATION_UNSUPPORTED = frozenset(
+    {errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL}
+)
 # Inside _HEADER_STRUCT's reserved padding, ahead of the slots: the highest
 # sequence ever notified, maintained by `notify` and read by `_nothing_newer`
 # in place of an O(capacity) scan of the slots themselves.
@@ -59,6 +65,7 @@ class ShmRing:
         self._mapping: mmap.mmap | None = None
         self._closed = False
         self._created = False
+        self._unavailable_reason: str | None = None
         if not enabled:
             return
 
@@ -81,6 +88,11 @@ class ShmRing:
     @property
     def available(self) -> bool:
         return not self._closed and self._mapping is not None
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        """Why the hint file could not be created or attached, if it could not."""
+        return None if self._mapping is not None else self._unavailable_reason
 
     def notify(self, durable_sequence: int) -> bool:
         """Publish one sequence hint, returning False on any notifier failure."""
@@ -259,7 +271,10 @@ class ShmRing:
                 os.unlink(temporary_name)
                 temporary_name = ""
             return True
-        except (FileExistsError, OSError):
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            self._unavailable_reason = f"could not create it: {exc.strerror or exc}"
             return False
         finally:
             if file_descriptor >= 0:
@@ -276,7 +291,8 @@ class ShmRing:
                 file_handle = self._path.open("r+b", buffering=0)
             except FileNotFoundError:
                 file_handle = None
-            except OSError:
+            except OSError as exc:
+                self._unavailable_reason = f"could not open it: {exc.strerror or exc}"
                 return
 
             if file_handle is not None:
@@ -296,14 +312,24 @@ class ShmRing:
                         ):
                             self._file = file_handle
                             self._mapping = mapping
+                            self._unavailable_reason = None
                             return
-                except (BufferError, OSError, ValueError, struct.error):
-                    pass
+                    self._unavailable_reason = (
+                        f"its size or header does not match capacity={self._capacity}"
+                    )
+                except OSError as exc:
+                    self._unavailable_reason = f"could not map it: {exc.strerror or exc}"
+                except (BufferError, ValueError, struct.error):
+                    self._unavailable_reason = (
+                        f"its size or header does not match capacity={self._capacity}"
+                    )
                 if mapping is not None:
                     mapping.close()
                 file_handle.close()
             if attempt + 1 < _ATTACH_ATTEMPTS:
                 time.sleep(_ATTACH_DELAY_SECONDS)
+        if self._unavailable_reason is None:
+            self._unavailable_reason = "it never appeared"
 
 
 def _allocate(file_descriptor: int, size: int) -> None:
@@ -311,7 +337,13 @@ def _allocate(file_descriptor: int, size: int) -> None:
 
     A write through the mapping into a hole of a sparse file allocates its block
     in the page fault, and on a full disk that fault is a SIGBUS that no
-    ``except`` can catch. Platforms without posix_fallocate keep the sparse file.
+    ``except`` can catch. Platforms without posix_fallocate, and filesystems
+    that cannot preallocate, keep the sparse file.
     """
-    if hasattr(os, "posix_fallocate"):
+    if not hasattr(os, "posix_fallocate"):
+        return
+    try:
         os.posix_fallocate(file_descriptor, 0, size)
+    except OSError as exc:
+        if exc.errno not in _PREALLOCATION_UNSUPPORTED:
+            raise

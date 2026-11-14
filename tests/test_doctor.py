@@ -653,6 +653,7 @@ def test_shm_notifier_warns_when_the_hint_ring_could_not_attach(make_fake_app, t
     assert check.status == "warn"
     assert any("capacity=128" in d for d in check.details)
     assert any(str(path) in d for d in check.details)
+    assert any("does not match capacity=128" in d for d in check.details)
 
 
 # ---------------------------------------------------------------------------
