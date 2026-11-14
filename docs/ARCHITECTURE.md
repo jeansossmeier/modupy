@@ -853,7 +853,9 @@ started), so a peer claims them on its next poll instead of after
 `reclaim_stale_seconds`. A stop that cancels a running listener also hands that
 row back uncharged (`release_interrupted_claims`, database and SHM brokers) when
 the listener ran for less than `reclaim_stale_seconds * 10`; past that the row
-stays claimed and the reclaim charges it.
+stays claimed and the reclaim charges it. A stop that lands during the renewal
+marking a row's dispatch started hands it back the same way, since its listener
+never ran.
 
 A charged reclaim does not hand the row out at once. Like `fail()`, it puts the
 row back to `pending` for the failure backoff, with the `last_error`

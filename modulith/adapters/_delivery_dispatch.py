@@ -335,6 +335,8 @@ class DeliveryDispatch:
                     start_dispatch=True,
                 )
             except asyncio.CancelledError:
+                # The listener never ran, whether or not the mark was written.
+                await self._release_interrupted(row_id, 0.0)
                 raise
             except Exception as exc:
                 self._mark_broker_failure("renew", target, exc, started_at)

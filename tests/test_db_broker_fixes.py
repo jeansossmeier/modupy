@@ -274,3 +274,65 @@ async def test_store_replay_on_restart_reads_only_sources_the_group_lacks(tmp_pa
     assert payload_reads == []
     assert (await queued("g1"), await queued("g2")) == (5, 5)
     await broker.close()
+
+
+async def test_stop_during_start_of_dispatch_renewal_releases_the_row_uncharged(
+    tmp_path: Path,
+) -> None:
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{tmp_path / 'b.db'}")
+    renew = broker.renew_claims
+    marked = asyncio.Event()
+
+    async def slow_start_renewal(row_ids: list[str], **kwargs: Any) -> int:
+        renewed = await renew(row_ids, **kwargs)
+        if kwargs.get("start_dispatch"):
+            marked.set()  # the mark is written; the round trip back is slow
+            await asyncio.sleep(3600)
+        return renewed
+
+    broker.renew_claims = slow_start_renewal  # type: ignore[method-assign]
+    ran: list[int] = []
+
+    async def listener(evt: Placed) -> None:
+        ran.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(Placed, listener)
+    consumer = DatabaseConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(allowed_event_types=[Placed]),
+        consumer_name="orders:A",
+        group="g",
+        targets=["t"],
+        poll_interval_s=0.02,
+        batch_size=10,
+        dispatch_concurrency=1,
+        max_attempts=5,
+        reclaim_stale_seconds=30.0,
+    )
+    consumer._stop_drain_grace_s = 0.1
+    await consumer.start()
+    try:
+        await broker.publish(
+            "t", JsonEventSerializer().serialize(Placed(1)), {"event_type": _PLACED}
+        )
+        await asyncio.wait_for(marked.wait(), 5)
+    finally:
+        await consumer.stop()
+    _, _, message = broker_schema()
+    async with broker.engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                select(
+                    message.c.status,
+                    message.c.attempts,
+                    message.c.claimed_by,
+                    message.c.dispatch_started,
+                )
+            )
+        ).all()
+    await broker.close()
+
+    assert ran == []
+    assert [tuple(row) for row in rows] == [("pending", 0, None, False)]
