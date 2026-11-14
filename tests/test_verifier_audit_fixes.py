@@ -460,3 +460,27 @@ def test_annotation_through_a_module_alias_is_a_type_import(make_fake_app) -> No
     )
 
     assert found == [("use-contracts", "5"), ("use-contracts", "7")]
+
+
+def test_annotated_metadata_is_a_runtime_use(make_fake_app) -> None:
+    """``Annotated[T, Depends(T)]`` calls ``Depends(T)``: ``T`` is a runtime
+    value there, as in ``svc = Depends(T)``. Only a name that appears solely as
+    the annotated type stays a type import."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+        from fakeapp.inventory.models import Item, Stock
+
+        def Depends(dependency): ...
+
+        def handler(svc: Annotated[Item, Depends(Item)]) -> None: ...
+
+        def other(stock: Annotated[Stock, "a note"]) -> None: ...
+        """,
+    )
+
+    assert [(v.rule, v.location) for v in violations] == [
+        ("use-contracts", "fakeapp/orders/__init__.py:3")
+    ]
+    assert "imports type(s) Stock from inventory" in violations[0].message
