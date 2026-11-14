@@ -926,6 +926,37 @@ def test_overlapping_polling_starts_work_again_under_a_new_event_loop() -> None:
     assert consumer.health().status == "stopped"
 
 
+@pytest.mark.parametrize("kind", ["broker", "polling"])
+async def test_a_start_right_after_stop_waits_for_it_and_starts_a_fresh_loop(kind: str) -> None:
+    """A start() called while stop() still waited for the old poll loop to
+    unwind found that loop, returned as if it were running, and stop() then
+    cleared it: no loop ran, though the last call was start()."""
+    if kind == "broker":
+        broker: Any = InjectableBroker()
+        consumer: Any = _make_consumer(broker, targets=["t"])
+        polled = lambda: broker.read_calls  # noqa: E731
+    else:
+        broker = FakePollingBroker()
+        consumer = _make_polling_consumer(
+            broker, poll_interval_s=0.01, max_attempts=3, idle_wait=_short_idle_wait
+        )
+        polled = lambda: broker.claim_batch_calls  # noqa: E731
+    await consumer.start()
+    await _until(lambda: len(polled()) >= 1)
+    old_loop = consumer._task
+
+    await asyncio.gather(consumer.stop(), consumer.start())
+
+    try:
+        assert old_loop.done()
+        assert consumer._task is not None and not consumer._task.done()
+        assert consumer.health().status == "ready"
+        polls = len(polled())
+        await _until(lambda: len(polled()) > polls)
+    finally:
+        await consumer.stop()
+
+
 # ---------------------------------------------------------------------------
 # stop() must return even when the poll task cannot be cancelled promptly
 # ---------------------------------------------------------------------------

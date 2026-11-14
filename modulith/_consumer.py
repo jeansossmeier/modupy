@@ -56,7 +56,7 @@ import logging
 import math
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from typing import Any
 
 from ._health_failures import HealthFailures
@@ -175,7 +175,9 @@ def listened_event_type_name(event_type: str, bus: Any) -> str | None:
 
 class StartLock:
     """Runs a consumer's overlapping start() calls one after another, and tells
-    each whether a stop() came after it was called.
+    each whether a stop() came after it was called. A start() waits for every
+    stop() still running to return, so it never mistakes the loop a stop() is
+    unwinding for a running one.
 
     An asyncio.Lock binds to the first event loop it waits on, so each running
     loop gets its own: a consumer can be started again under a new loop.
@@ -185,19 +187,33 @@ class StartLock:
         self._lock = asyncio.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stops = 0
+        self._stopping: set[asyncio.Future[None]] = set()
 
-    def stopped(self) -> None:
-        """Record a stop(): no start() called before it may launch anything."""
+    @contextlib.contextmanager
+    def stopping(self) -> Iterator[None]:
+        """Wrap a stop(): no start() called before it may launch anything, and
+        one called while it runs waits until it returns."""
         self._stops += 1
+        done = asyncio.get_running_loop().create_future()
+        self._stopping.add(done)
+        try:
+            yield
+        finally:
+            self._stopping.discard(done)
+            done.set_result(None)
 
     @contextlib.asynccontextmanager
     async def held(self) -> AsyncIterator[Callable[[], bool]]:
-        """Hold the lock; yield a check of whether a stop() came after this call."""
+        """Hold the lock once no stop() is running; yield a check of whether a
+        stop() came after this call."""
         stops = self._stops
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
             self._lock, self._loop = asyncio.Lock(), loop
         async with self._lock:
+            running = [done for done in self._stopping if done.get_loop() is loop]
+            if running:
+                await asyncio.wait(running)
             yield lambda: self._stops != stops
 
 
@@ -325,23 +341,24 @@ class BrokerConsumer:
         every restart mints do not pile up. It runs within the same
         ``2 * _stop_timeout_s`` budget, only once the task has ended (a
         running one could read again and recreate the identity), and a failure
-        is logged without failing the stop.
+        is logged without failing the stop. A start() called meanwhile waits
+        for the stop() to return, then starts a fresh loop.
         """
-        self._start_lock.stopped()
-        self._stopping = True
-        if self._task is not None:
-            task = self._task
-            deadline = asyncio.get_running_loop().time() + 2 * self._stop_timeout_s
-            await cancel_and_wait(
-                task,
-                timeout_s=self._stop_timeout_s,
-                logger=logger,
-                what=f"consumer {self._consumer_name!r} task",
-            )
-            self._task = None
-            if task.done():
-                await self._remove_identity(deadline - asyncio.get_running_loop().time())
-        self._health = ConsumerHealth(ready=False, status="stopped")
+        with self._start_lock.stopping():
+            self._stopping = True
+            if self._task is not None:
+                task = self._task
+                deadline = asyncio.get_running_loop().time() + 2 * self._stop_timeout_s
+                await cancel_and_wait(
+                    task,
+                    timeout_s=self._stop_timeout_s,
+                    logger=logger,
+                    what=f"consumer {self._consumer_name!r} task",
+                )
+                self._task = None
+                if task.done():
+                    await self._remove_identity(deadline - asyncio.get_running_loop().time())
+            self._health = ConsumerHealth(ready=False, status="stopped")
 
     async def _remove_identity(self, budget_s: float) -> None:
         remove_consumer = getattr(self._broker, "remove_consumer", None)

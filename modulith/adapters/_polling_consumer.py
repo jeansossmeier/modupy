@@ -192,21 +192,25 @@ class PollingConsumer(DeliveryDispatch):
         return self._stopping
 
     async def stop(self) -> None:
-        """Cancel all background work; safe before start and on repeated calls."""
-        self._start_lock.stopped()
-        self._stopping = True
-        try:
+        """Cancel all background work; safe before start and on repeated calls.
+
+        A start() called meanwhile waits for the stop() to return, then starts
+        a fresh loop.
+        """
+        with self._start_lock.stopping():
+            self._stopping = True
             try:
-                await self._let_in_flight_work_finish(self._task)
+                try:
+                    await self._let_in_flight_work_finish(self._task)
+                finally:
+                    await self._cancel(self._task, "poll")
             finally:
-                await self._cancel(self._task, "poll")
-        finally:
-            self._task = None
-            try:
-                await self._cancel(self._prune_task, "prune")
-            finally:
-                self._prune_task = None
-                self._health = ConsumerHealth(ready=False, status="stopped")
+                self._task = None
+                try:
+                    await self._cancel(self._prune_task, "prune")
+                finally:
+                    self._prune_task = None
+                    self._health = ConsumerHealth(ready=False, status="stopped")
 
     def health(self) -> ConsumerHealth:
         """Return readiness plus independently tracked broker write failures."""
