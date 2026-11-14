@@ -835,6 +835,9 @@ class RedisStreamsBroker:
             return 0, False
         start, moved = "-", 0
         while True:
+            # shortcut: the script reads up to `need` live entries to count them, about a
+            # batch plus a radix node; a stream far above a just-lowered max_stream_len makes
+            # that large. Cap the count (refusing more) if that case shows up.
             count, stopped, last = await self._client.eval(
                 """
                 local entries = redis.call('XRANGE', KEYS[1], ARGV[1], ARGV[2], 'COUNT', 100)
