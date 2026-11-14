@@ -11,7 +11,8 @@ breaks the same rules ``import myapp.orders`` does; a plain attribute
 stays an import of ``<pkg>``. An attribute chain on a name an import binds
 to a module counts as the import it amounts to: after ``import myapp``,
 ``myapp.inventory._internal.x()`` breaks the rules
-``from myapp.inventory import _internal`` does. A dynamically computed target
+``from myapp.inventory import _internal`` does, and is type-only when only
+``if TYPE_CHECKING:`` imports bind the name. A dynamically computed target
 (a variable, a call result) cannot be resolved statically and is an
 undetected residual limitation, not a guarantee.
 
@@ -475,7 +476,8 @@ class _ImportCollector(ast.NodeVisitor):
         self._type_only_depth = 0
         self._importlib_aliases: set[str] = set()
         self._import_module_aliases: set[str] = set()
-        self._module_names: dict[str, str] = {}  # local name -> the module it is bound to
+        # local name -> (the module it is bound to, bound only by type-only imports)
+        self._module_names: dict[str, tuple[str, bool]] = {}
         self._attribute_chains: list[tuple[int, list[str], bool]] = []
         self._submodules: dict[tuple[str, str], bool] = {}
 
@@ -519,9 +521,10 @@ class _ImportCollector(ast.NodeVisitor):
         self, line: int, parts: list[str], type_only: bool, imported: set[str]
     ) -> ImportRecord | None:
         """The import an attribute chain on a module name amounts to, or None."""
-        bound = self._module_names.get(parts[0])
-        if bound is None:
+        binding = self._module_names.get(parts[0])
+        if binding is None:
             return None
+        bound, bound_type_only = binding
         target, rest = bound, parts[1:]
         while rest and self._is_submodule(target, rest[0]):
             target, rest = f"{target}.{rest[0]}", rest[1:]
@@ -540,14 +543,20 @@ class _ImportCollector(ast.NodeVisitor):
             target,
             [name] if name else [],
             local_names=[".".join(parts[: len(parts) - len(rest) + 1])] if name else [],
-            type_only=type_only,
+            # A name only type-only imports bind is absent at runtime: every use is type-only.
+            type_only=type_only or bound_type_only,
             via=via,
         )
+
+    def _bind_module(self, name: str, module: str) -> None:
+        previous = self._module_names.get(name)
+        type_only = self._type_only_depth > 0 and (previous is None or previous[1])
+        self._module_names[name] = (module, type_only)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             head = alias.name.split(".", 1)[0]
-            self._module_names[alias.asname or head] = alias.name if alias.asname else head
+            self._bind_module(alias.asname or head, alias.name if alias.asname else head)
             if alias.name == "importlib" or alias.name.startswith("importlib."):
                 self._importlib_aliases.add(alias.asname or head)
             self.records.append(
@@ -572,7 +581,7 @@ class _ImportCollector(ast.NodeVisitor):
         remaining = []
         for alias in node.names:
             if self._is_submodule(target, alias.name):
-                self._module_names[alias.asname or alias.name] = f"{target}.{alias.name}"
+                self._bind_module(alias.asname or alias.name, f"{target}.{alias.name}")
                 self.records.append(
                     ImportRecord(
                         self.source_file,

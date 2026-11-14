@@ -412,6 +412,33 @@ def test_attribute_walk_from_the_root_package_is_a_dependency_edge(make_fake_app
     assert [v.rule for v in violations] == ["no-cyclic-dependency"]
 
 
+def test_use_of_a_type_checking_module_import_is_not_a_cycle(make_fake_app) -> None:
+    """A name only an ``if TYPE_CHECKING:`` import binds does not exist at
+    runtime, so an annotation through it is type-only too. Its use took
+    ``type_only`` from where the chain sat, outside the guard, and made a
+    runtime edge: the sanctioned cycle-breaking idiom became a cycle."""
+    make_fake_app(
+        {
+            "orders": """
+            from __future__ import annotations
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                import fakeapp.inventory.models
+                from fakeapp import inventory
+
+            def describe(stock: inventory.Stock) -> str: ...
+
+            def label(item: fakeapp.inventory.models.Item) -> str: ...
+            """,
+            "inventory": "from fakeapp.orders import describe\n\nclass Stock: ...\n",
+        },
+        extra_files=_INVENTORY_FILES,
+    )
+
+    assert verifier.detect_cycles([_module("orders"), _module("inventory")]) == []
+
+
 def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
