@@ -778,7 +778,7 @@ def enable_wal(dbapi_connection, _record):
 ```
 
 A key outside these eight and `sqlite_wal` is rejected with a
-`ConfigurationError` that suggests the closest valid key. A store you
+`ConfigurationError` that lists the valid keys and suggests the closest one. A store you
 bind yourself with `outbox.configure()` takes the eight settings as keyword
 arguments instead.
 
