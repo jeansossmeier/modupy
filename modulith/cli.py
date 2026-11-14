@@ -1727,6 +1727,10 @@ def doctor(
         Path(".modulith-baseline.json"),
         help="Ratchet baseline file that boundary health compares violations against.",
     ),
+    log_level: str | None = typer.Option(
+        None,
+        help="debug | info | warning | error | critical (debug logs a failing check's traceback)",
+    ),
 ) -> None:
     """Report architectural and operational health.
 
@@ -1736,9 +1740,13 @@ def doctor(
     Boundary health reads the baseline file `verify --baseline` writes.
     Exits 1 if any check reports an error, so it doubles as a CI gate
     (warnings are reported but pass); 2 on unexpected internal errors.
+    A check that raises reports its error and where it was raised;
+    `--log-level debug` also logs its traceback.
     """
     from .doctor import render_report, run_doctor
 
+    if log_level is not None:
+        _configure_cli_logging(log_level)
     _warn_if_no_modules(_bootstrap_or_exit(inspection=True))
     report = run_doctor(baseline)
     typer.echo(render_report(report))

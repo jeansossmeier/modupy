@@ -196,7 +196,8 @@ def test_a_check_raising_without_a_message_still_names_the_exception(
     check = _check(run_doctor(), "actuator token")
 
     assert check.status == "error"
-    assert check.summary == "check raised: KeyError()"
+    raised_at = f"{__file__}:{_raise.__code__.co_firstlineno + 1}"
+    assert check.summary == f"check raised: KeyError() ({raised_at})"
 
 
 def test_a_check_raising_an_os_error_keeps_the_file_name_in_its_summary(
@@ -212,7 +213,10 @@ def test_a_check_raising_an_os_error_keeps_the_file_name_in_its_summary(
 
     check = _check(run_doctor(), "actuator token")
 
-    assert check.summary == "check raised: [Errno 13] Permission denied: '.modulith-schemas.json'"
+    raised_at = f"{__file__}:{_raise.__code__.co_firstlineno + 1}"
+    assert check.summary == (
+        f"check raised: [Errno 13] Permission denied: '.modulith-schemas.json' ({raised_at})"
+    )
 
 
 def test_doctor_reports_an_unreachable_database_in_one_line(
@@ -234,6 +238,39 @@ def test_doctor_reports_an_unreachable_database_in_one_line(
 
     assert result.exit_code == 1, result.output
     assert "outbox health — check raised: " in result.stdout
+    logged = [r for r in caplog.records if r.name == "modulith.doctor" and r.exc_info]
+    assert [r.levelno for r in logged] == [logging.DEBUG], logged
+
+
+def test_a_check_s_error_names_where_it_was_raised_and_debug_logging_shows_its_traceback(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A bug in a check is located on the report's line, and ``--log-level
+    debug`` makes its traceback reachable from the command line."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+
+    def _raise(_rt: object) -> None:
+        raise TypeError("argument of type 'NoneType' is not iterable")
+
+    monkeypatch.setattr("modulith.doctor._check_actuator_token", _raise)
+    raised_at = f"{__file__}:{_raise.__code__.co_firstlineno + 1}"
+    root = logging.getLogger()
+    level = root.level
+    try:
+        quiet = CliRunner().invoke(app, ["doctor"])
+        quiet_records = [r for r in caplog.records if r.exc_info]
+        caplog.clear()
+        verbose = CliRunner().invoke(app, ["doctor", "--log-level", "debug"])
+    finally:
+        root.setLevel(level)
+
+    line = (
+        f"actuator token — check raised: argument of type 'NoneType' is not iterable ({raised_at})"
+    )
+    assert line in quiet.stdout, quiet.stdout
+    assert quiet_records == []
+    assert line in verbose.stdout, verbose.stdout
     logged = [r for r in caplog.records if r.name == "modulith.doctor" and r.exc_info]
     assert [r.levelno for r in logged] == [logging.DEBUG], logged
 

@@ -1249,7 +1249,7 @@ modulith audit [PATH] [--output=FILE] [--force]
 modulith extract MODULE [--output=DIR] [--force]
 modulith k8s-manifest [--output=FILE] [--image=IMAGE] [--namespace=NAME] [--port=PORT] [--host=HOST] [--force]
 modulith openapi [--output=FILE] [--title=TITLE] [--api-version=VERSION] [--force]
-modulith doctor [--baseline=PATH]
+modulith doctor [--baseline=PATH] [--log-level=LEVEL]
 modulith migrate [REVISION] [--url=URL] [--schema=SCHEMA]
 modulith outbox status
 modulith outbox retry <id>
