@@ -462,6 +462,30 @@ def _collect_violations(rt: Runtime) -> list[Violation]:
     return verifier.collect_violations(rt.modules, rt.plugin_manager)
 
 
+def _warn_if_no_modules(rt: Runtime) -> None:
+    """Warn on stderr that a check found no module to inspect.
+
+    Every rule passes vacuously over zero modules, so a clean verdict would
+    otherwise read as a real one.
+    """
+    if rt.modules:
+        return
+    cfg = rt.config
+    assert cfg is not None  # bootstrapped
+    if not cfg.auto_discover:
+        reason = (
+            "auto_discover is off; set [tool.modulith].auto_discover = true "
+            "or MODULITH_AUTO_DISCOVER=1"
+        )
+    else:
+        reason = "modules are its subpackages, not single-file or _private ones"
+    typer.echo(
+        f"warning: no modules discovered under {cfg.package!r} ({reason}) — "
+        "the boundary checks had nothing to inspect",
+        err=True,
+    )
+
+
 def _echo_violation_warnings(violations: list[Violation]) -> None:
     """Echo violations as dev-time warnings on stderr (never exits)."""
     if not violations:
@@ -1134,6 +1158,7 @@ def verify(
     Exit code 1 on violations or invalid usage; 2 on unexpected internal
     errors. Designed to drop into CI as a single line. `--update-baseline`
     records the current violation set as the accepted baseline and exits 0.
+    When no module is discovered it warns on stderr that nothing was inspected.
     """
     # Argument validation precedes bootstrap: a typo'd mode would otherwise
     # fall through to strict semantics, ignoring the baseline.
@@ -1142,6 +1167,7 @@ def verify(
         raise typer.Exit(code=1)
 
     rt = _bootstrap_or_exit(inspection=True)
+    _warn_if_no_modules(rt)
     violations = _collect_violations(rt)
 
     if update_baseline:
@@ -1524,7 +1550,7 @@ def doctor(
     """
     from .doctor import render_report, run_doctor
 
-    _bootstrap_or_exit(inspection=True)
+    _warn_if_no_modules(_bootstrap_or_exit(inspection=True))
     report = run_doctor(baseline)
     typer.echo(render_report(report))
     if report.overall_status == "error":

@@ -704,6 +704,20 @@ def test_doctor_cli_runs_and_reports(make_fake_app, monkeypatch) -> None:
     assert result.exit_code == 0, result.output
     assert "modulith doctor" in result.output
     assert "boundary health" in result.output
+    assert "no modules discovered" not in result.stderr
+
+
+def test_doctor_cli_warns_when_no_module_is_discovered(make_fake_app, monkeypatch) -> None:
+    """Every check passes vacuously over an app with no discovered module, so
+    the report must not read as a clean bill of health without a warning."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_AUTO_DISCOVER", "0")
+    make_fake_app({"orders": "", "inventory": ""})
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 0, result.output
+    assert "no modules discovered under 'fakeapp'" in result.stderr
 
 
 def test_doctor_cli_exits_nonzero_on_error(make_fake_app, monkeypatch) -> None:

@@ -1243,6 +1243,34 @@ def test_verify_dirty_exits_one_and_reports_violation(make_fake_app, monkeypatch
     assert "orders" in result.output
 
 
+def test_verify_warns_that_auto_discover_off_leaves_nothing_checked(make_fake_app, monkeypatch):
+    """With discovery off, verify sees no module, so its clean verdict covers
+    nothing: it must say so instead of passing silently over a violation."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_AUTO_DISCOVER", "0")
+    make_fake_app(
+        {"orders": "from fakeapp.inventory._internal import secret\n", "inventory": ""},
+        extra_files={"inventory/_internal.py": "secret = 1\n"},
+    )
+
+    result = runner.invoke(app, ["verify"])
+
+    assert result.exit_code == 0, result.output
+    assert "no modules discovered under 'fakeapp'" in result.stderr
+    assert "auto_discover" in result.stderr
+
+
+def test_verify_warns_when_the_package_has_no_module_subpackages(make_fake_app, monkeypatch):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({}, extra_files={"orders.py": "", "inventory.py": ""})
+
+    result = runner.invoke(app, ["verify"])
+
+    assert result.exit_code == 0, result.output
+    assert "no modules discovered under 'fakeapp'" in result.stderr
+    assert "subpackage" in result.stderr
+
+
 def test_verify_under_strict_boundaries_reports_violations_and_exits_one(
     make_fake_app, monkeypatch
 ):
