@@ -1460,6 +1460,44 @@ async def test_every_subscribed_stream_is_polled_concurrently() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_idle_stream_does_not_throttle_a_busy_one() -> None:
+    """A round dispatches only once every stream's read has returned, so an idle
+    stream blocking the full ``poll_block_ms`` capped a busy stream at one
+    COUNT-sized batch per block: 10 messages a second on the defaults. A round
+    after one that returned entries must not block."""
+    received: list[int] = []
+
+    async def handler(evt: CrossEvent) -> None:
+        received.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(CrossEvent, handler)
+    broker = FakeConsumerBroker()
+    fqn = f"{CrossEvent.__module__}.{CrossEvent.__qualname__}"
+    serializer = JsonEventSerializer(allowed_event_types=[CrossEvent])
+    for value in range(100):
+        broker.deliver("busy", serializer.serialize(CrossEvent(value)), {"event_type": fqn})
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=serializer,
+        consumer_name="orders:1",
+        group="modulith-orders",
+        targets=["busy", "idle"],
+        poll_block_ms=500,
+    )
+
+    await consumer.start()
+    try:
+        # Ten COUNT=10 batches: 5 s when every round blocks 0.5 s on "idle".
+        await _until(lambda: len(received) == 100, timeout=3.0)
+    finally:
+        await consumer.stop()
+
+    assert received == list(range(100))
+
+
+@pytest.mark.asyncio
 async def test_consumer_dispatch_fires_the_per_listener_lifecycle_hooks() -> None:
     """A worker process must not be a telemetry blind spot.
 

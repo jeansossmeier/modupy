@@ -378,6 +378,7 @@ class BrokerConsumer:
         next ``await``); a ``while not self._stopping`` condition would let a
         type-checker wrongly prove those checks unreachable.
         """
+        block_ms = self._poll_block_ms
         while True:
             if self._stopping:
                 return
@@ -398,9 +399,15 @@ class BrokerConsumer:
             # broker connection per stream for the duration of the block.
             self._read_started_at = time.monotonic()
             try:
-                batches = await asyncio.gather(*(self._read(target) for target in self._targets))
+                batches = await asyncio.gather(
+                    *(self._read(target, block_ms) for target in self._targets)
+                )
             finally:
                 self._read_started_at = None
+            # A round waits for its slowest read, so after one that returned
+            # entries the next must not block: an idle stream's full block
+            # would cap a busy stream at one COUNT-sized batch per block.
+            block_ms = 1 if any(batches) else self._poll_block_ms
             # Dispatch stays sequential: only the *waiting* is parallel, so a
             # slow listener on one stream still cannot interleave with another.
             for target, messages in zip(self._targets, batches, strict=True):
@@ -417,7 +424,7 @@ class BrokerConsumer:
                     # unacked remainder stays pending and is retried via reclaim.
                     logger.exception("message handling failed for %s — loop continues", target)
 
-    async def _read(self, target: str) -> Any:
+    async def _read(self, target: str, block_ms: int) -> Any:
         """One blocking read, or None when the broker failed (already handled).
 
         A transient read error must not kill the poll loop, so it is logged,
@@ -429,7 +436,7 @@ class BrokerConsumer:
                 target,
                 consumer=self._consumer_name,
                 group=self._group,
-                block_ms=self._poll_block_ms,
+                block_ms=block_ms,
             )
         except asyncio.CancelledError:
             raise
