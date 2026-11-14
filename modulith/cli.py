@@ -244,7 +244,8 @@ def _inspect_application(
     is relayed line by line as it arrives, so a slow import shows its progress
     and a failure keeps its message. It gets this process's ``sys.path``,
     which is how it finds the package the CLI made importable. A failed
-    bootstrap exits with the child's code.
+    bootstrap exits with the child's code, and a child that exits 0 without
+    its report, as after ``sys.exit()`` in a module's import code, with 1.
     """
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
     with tempfile.TemporaryDirectory() as scratch:
@@ -279,6 +280,13 @@ def _inspect_application(
                     err=True,
                 )
             raise typer.Exit(code=code if code > 0 else 1)
+        if not out.exists():
+            typer.echo(
+                f"error: inspecting package {package!r} exited 0 before it reported its "
+                "modules: does a module call sys.exit() when imported?",
+                err=True,
+            )
+            raise typer.Exit(code=1)
         report = json.loads(out.read_text(encoding="utf-8"))
     return report["modules"], report["consumers"]
 
