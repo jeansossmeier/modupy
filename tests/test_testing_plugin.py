@@ -831,16 +831,26 @@ def test_isolated_child_leaves_the_parents_report_log_whole(
     assert calls == ["test_a_before", "test_b_isolated", "test_c_after"]
 
 
-@pytest.mark.parametrize("source", ["ini", "env"])
+@pytest.mark.parametrize(
+    ("ini_addopts", "env_addopts", "autoload"),
+    [
+        pytest.param("-n 2", None, True, id="ini"),
+        pytest.param("", "-n 2", True, id="env"),
+        # xdist's documented spelling without autoload, under another plugin name
+        pytest.param("-p xdist.plugin -p modulith -n 2", None, False, id="ini-no-autoload"),
+    ],
+)
 def test_isolated_child_runs_in_process_under_an_inherited_xdist_option(
-    pytester, monkeypatch, source: str
+    pytester, monkeypatch, ini_addopts: str, env_addopts: str | None, autoload: bool
 ) -> None:
     """An inherited ``-n`` would make every isolated test start an xdist
     session of its own; the child runs its one test in-process instead."""
     pytest.importorskip("xdist")
-    pytester.makeini("[pytest]\n" + ("addopts = -n 2\n" if source == "ini" else ""))
-    if source == "env":
-        monkeypatch.setenv("PYTEST_ADDOPTS", "-n 2")
+    pytester.makeini(f"[pytest]\naddopts = {ini_addopts}\n")
+    if env_addopts is not None:
+        monkeypatch.setenv("PYTEST_ADDOPTS", env_addopts)
+    if not autoload:
+        monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     pytester.makepyfile(
         test_xdist="""
         import pytest
