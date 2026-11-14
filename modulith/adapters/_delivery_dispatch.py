@@ -12,7 +12,8 @@ from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
-from .._consumer import is_foreign_event_type
+from .._consumer import is_foreign_event_type, listened_event_type_name
+from .._errors import exception_text
 from ..runtime import _PUBLISHER_MODULE_HEADER, _runtime
 from ._consumer_protocol import RECLAIMED_MID_DISPATCH, PollingBroker, log_dead_letter
 
@@ -437,7 +438,10 @@ class DeliveryDispatch:
             self._logger.warning("message %s missing event_type -- dead-lettering", row_id)
             await self._settle(row_id, self._dead_letter(row_id, "missing event_type", target))
             return
-        if is_foreign_event_type(event_type, self._bus):
+        own_name = (
+            listened_event_type_name(event_type, self._bus) if isinstance(event_type, str) else None
+        )
+        if own_name is None and is_foreign_event_type(event_type, self._bus):
             self._logger.debug(
                 "message %s has event type %s, which this module has no listener for -- completing",
                 row_id,
@@ -446,12 +450,13 @@ class DeliveryDispatch:
             await self._settle(row_id, self._ack(row_id, target))
             return
         try:
-            event = self._serializer.deserialize(payload, event_type)
+            # The worker's serializer allows each class by its own name only;
+            # a row under an old path that re-exports it is decoded under that.
+            event = self._serializer.deserialize(payload, own_name or event_type)
         except Exception as exc:
             self._logger.exception("undeserializable message %s -- dead-lettering", row_id)
-            await self._settle(
-                row_id, self._dead_letter(row_id, f"deserialize failed: {exc}", target)
-            )
+            error = f"deserialize failed: {exception_text(exc)}"
+            await self._settle(row_id, self._dead_letter(row_id, error, target))
             return
         dispatched_at = time.monotonic()
         try:
@@ -483,14 +488,15 @@ class DeliveryDispatch:
             return
         except Exception as exc:
             attempts = cast(int, row.get("attempts", 0))
+            error = exception_text(exc)
             self._logger.warning(
                 "dispatch failed for %s (attempt %d) -- %s",
                 row_id,
                 attempts + 1,
-                exc,
+                error,
             )
-            if await self._fail(row_id, str(exc), target):
-                self._log_if_last_attempt(row, event_type, target, str(exc))
+            if await self._fail(row_id, error, target):
+                self._log_if_last_attempt(row, event_type, target, error)
             return
         await self._settle(row_id, self._ack(row_id, target))
 

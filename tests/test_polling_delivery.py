@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
+import types
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -493,3 +495,110 @@ async def test_a_failed_delivery_waits_out_the_configured_backoff(tmp_path: Path
         await shm.close()
         shm._ring.unlink()
         await engine.dispose()
+
+
+async def test_a_row_under_an_old_path_of_a_listened_class_is_delivered(
+    broker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A class moved and re-exported from its old module still answers to the
+    old name an older producer keeps writing. The worker's serializer allows
+    each class by its own name only, so the row is deserialized under that name
+    instead of dead-lettered."""
+    legacy = types.ModuleType("legacy_tickets")
+    monkeypatch.setattr(legacy, "Ticket", Ticket, raising=False)
+    monkeypatch.setitem(sys.modules, "legacy_tickets", legacy)
+    delivered: list[str] = []
+
+    async def triage(ticket: Ticket) -> None:
+        delivered.append(ticket.name)
+
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    payload = SERIALIZER.serialize(Ticket("old"))
+    await broker.publish(TARGET, payload, {"event_type": "legacy_tickets.Ticket"})
+    consumer = _consumer(broker, bus, "agent-1")
+    await consumer.start()
+    try:
+        await _until(lambda: delivered == ["old"])
+    finally:
+        await consumer.stop()
+
+
+class _UnprintableError(Exception):
+    """An exception whose text cannot be produced, like a third-party one whose
+    ``__str__`` formats a missing attribute."""
+
+    def __str__(self) -> str:
+        raise AttributeError("detail")
+
+
+async def test_a_listener_error_whose_text_cannot_be_produced_is_charged(
+    broker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Formatting the failure must not abort its charge and leave the row claimed
+    until a reclaim treats it as a crash; the error stored is the repr."""
+    charged: list[str] = []
+    fail = broker.fail
+
+    async def recording_fail(row_id: str, error: str, **kwargs: Any) -> bool:
+        charged.append(error)
+        return await fail(row_id, error, **kwargs)  # type: ignore[no-any-return]
+
+    async def triage(ticket: Ticket) -> None:
+        raise _UnprintableError
+
+    monkeypatch.setattr(broker, "fail", recording_fail)
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "t1")
+    consumer = _consumer(broker, bus, "agent-1", reclaim_stale_seconds=30.0)
+    await consumer.start()
+    try:
+        await _until(lambda: bool(charged))
+    finally:
+        await consumer.stop()
+    assert charged == ["_UnprintableError()"]
+
+
+class _UnprintableSerializer(JsonEventSerializer):
+    def deserialize(self, data: bytes, event_type: str) -> Any:
+        raise _UnprintableError
+
+
+async def test_a_decode_error_whose_text_cannot_be_produced_is_dead_lettered(
+    broker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An event class whose constructor raises such an exception while decoding
+    still dead-letters its row, with the repr as the error."""
+    dead: list[str] = []
+    dead_letter = broker.dead_letter
+
+    async def recording_dead_letter(row_id: str, error: str, **kwargs: Any) -> None:
+        dead.append(error)
+        await dead_letter(row_id, error, **kwargs)
+
+    async def triage(ticket: Ticket) -> None: ...
+
+    monkeypatch.setattr(broker, "dead_letter", recording_dead_letter)
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "t1")
+    factory = ShmConsumer if isinstance(broker, ShmBroker) else DatabaseConsumer
+    consumer = factory(
+        broker=broker,
+        bus=bus,
+        serializer=_UnprintableSerializer(allowed_event_types=[Ticket]),
+        consumer_name="agent-1",
+        group=GROUP,
+        targets=[TARGET],
+        poll_interval_s=0.01,
+    )
+    await consumer.start()
+    try:
+        await _until(lambda: bool(dead))
+    finally:
+        await consumer.stop()
+    assert dead == ["deserialize failed: _UnprintableError()"]
