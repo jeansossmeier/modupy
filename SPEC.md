@@ -234,12 +234,15 @@ rejects any other `event_type` with `ValueError` before resolving the
 class. The cross-process worker applies this automatically, allowlisting
 exactly the event types its listeners consume. Without the allowlist, an
 `event_type` in a standard-library module (`subprocess.Popen`, `io.FileIO`)
-raises `TypeError` before anything is imported, and one that resolves to
-anything but a class (a function), or to a class the standard library
-defines that another module re-exports, raises `TypeError` before it is
-called. Any other module named by `event_type` is still imported, running
-its import-time code, and any class in it is instantiated with the
-payload's keys: the allowlist is the guard for untrusted payloads.
+raises `TypeError` before anything is imported (an application package
+named like a standard-library module must therefore be listed), and one that
+resolves to anything but a class (a function), to a class the standard
+library defines that another module re-exports, or to a class that is
+neither a dataclass nor marked `@event` (a template engine, a file handler),
+raises `TypeError` before it is called. Any other module named by
+`event_type` is still imported, running its import-time code, and any
+dataclass or `@event` class in it is instantiated with the payload's keys:
+the allowlist is the guard for untrusted payloads.
 
 Fields decode by their annotations:
 

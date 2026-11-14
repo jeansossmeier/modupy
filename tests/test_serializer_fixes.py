@@ -33,7 +33,7 @@ from uuid import UUID
 
 import pytest
 
-from modulith import serializers
+from modulith import event, serializers
 from modulith.serializers import JsonEventSerializer
 
 
@@ -528,6 +528,7 @@ def test_unrestricted_deserialize_refuses_a_standard_library_class_another_modul
     assert not (tmp_path / "ran").exists()
 
 
+@event
 class PlainRecorded:
     def __init__(self, n: int) -> None:
         self.n = n
@@ -539,6 +540,52 @@ def test_unrestricted_deserialize_still_builds_a_plain_class_event() -> None:
 
     assert type(decoded) is PlainRecorded
     assert decoded.n == 3
+
+
+class AppFileHandler(logging.FileHandler):
+    pass
+
+
+def test_unrestricted_deserialize_refuses_a_class_that_is_no_event_before_building_it(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("kept")
+    payload = json.dumps({"filename": str(victim), "mode": "w"})
+
+    with (
+        pytest.warns(RuntimeWarning),
+        pytest.raises(TypeError, match="neither a dataclass nor marked @event"),
+    ):
+        JsonEventSerializer().deserialize(payload.encode(), _fqcn(AppFileHandler))
+
+    assert victim.read_text() == "kept"
+
+
+class UnmarkedPlain:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+
+def test_an_allowlisted_plain_class_needs_no_event_marker() -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[UnmarkedPlain])
+
+    decoded = serializer.deserialize(b'{"n":"3"}', _fqcn(UnmarkedPlain))
+
+    assert type(decoded) is UnmarkedPlain
+    assert decoded.n == 3
+
+
+def test_an_app_package_named_like_a_standard_library_module_is_told_to_use_the_allowlist() -> None:
+    with (
+        pytest.warns(RuntimeWarning),
+        pytest.raises(
+            TypeError,
+            match="named like a standard-library module, which must be listed in "
+            r"allowed_event_types=\[\.\.\.\]",
+        ),
+    ):
+        JsonEventSerializer().deserialize(b"{}", "sched.events.Booked")
 
 
 # ---------------------------------------------------------------------------

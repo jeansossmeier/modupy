@@ -540,8 +540,10 @@ Rows already stored decode as before, except:
 
 A `JsonEventSerializer` without `allowed_event_types` now refuses, with
 `TypeError`, an `event_type` in a standard-library module before importing
-it, and a class the standard library defines that another module
-re-exports. An event in a top-level package named like a standard-library
+it, a class the standard library defines that another module re-exports, and
+a class that is neither a dataclass nor marked `@event`, before calling it.
+Mark a plain-class event `@event`, as the README asks, or list it. An event in
+a top-level package named like a standard-library
 module (see `sys.stdlib_module_names`) must be listed in
 `allowed_event_types`, which production deployments should set anyway; the
 framework's own outbox and process-per-module worker always set it.

@@ -682,19 +682,22 @@ def _resolve_class(fqcn: str) -> type:
 
 
 def _resolve_unlisted_class(event_type: str) -> type:
-    """Resolve an event type no allowlist vouches for, refusing the standard
-    library's classes with ``TypeError``.
+    """Resolve an event type no allowlist vouches for, refusing with ``TypeError``
+    any class ``serialize`` never wrote as an event.
 
     The standard library defines no event. A name in it (``subprocess.Popen``,
     ``io.FileIO``, ``this``) is refused before anything is imported, and a
     class it defines that another module re-exports is refused before it is
-    called. Any other module is still imported to look the class up, which
-    runs its import-time code; only ``allowed_event_types`` prevents that.
+    called. So is any class that is neither a dataclass nor marked ``@event``
+    (a template engine, a file handler). Any other module is still imported to
+    look the class up, which runs its import-time code; only
+    ``allowed_event_types`` prevents that.
     """
     if event_type.split(".", 1)[0] in sys.stdlib_module_names:
         raise TypeError(
             f"event type {event_type!r} is in the standard library, which defines no "
-            "event; pass allowed_event_types=[...] to name the events to decode"
+            "event, or in an application package named like a standard-library module, "
+            "which must be listed in allowed_event_types=[...]"
         )
     cls = _resolve_class(event_type)
     if cls.__module__.split(".", 1)[0] in sys.stdlib_module_names:
@@ -702,6 +705,15 @@ def _resolve_unlisted_class(event_type: str) -> type:
             f"event type {event_type!r} names {cls.__module__}.{cls.__qualname__}, which "
             "is in the standard library, which defines no event; pass "
             "allowed_event_types=[...] to name the events to decode"
+        )
+    # getattr_static: a class that is no event runs none of its code before it is refused
+    if not dataclasses.is_dataclass(cls) and (
+        inspect.getattr_static(cls, "__modulith_event__", False) is not True
+    ):
+        raise TypeError(
+            f"event type {event_type!r} names {cls.__module__}.{cls.__qualname__}, which "
+            "is neither a dataclass nor marked @event, so it is no event; mark it @event "
+            "or pass allowed_event_types=[...] to name the events to decode"
         )
     return cls
 
@@ -1111,11 +1123,14 @@ class JsonEventSerializer:
     outside the trusted process boundary (a shared outbox table, a broker):
     ``deserialize`` imports the module named in ``event_type``, so without an
     allowlist a forged record can import any module outside the standard
-    library (running its import-time code) and instantiate any class in it
-    with the payload's keys. Without the allowlist, an ``event_type`` in the
-    standard library raises ``TypeError`` before anything is imported, and
-    one naming anything but a class, or a class the standard library defines
-    (re-exported by another module), raises ``TypeError`` before it is called.
+    library (running its import-time code) and instantiate any dataclass or
+    ``@event`` class in it with the payload's keys. Without the allowlist, an
+    ``event_type`` in the standard library raises ``TypeError`` before
+    anything is imported (so an application package named like a
+    standard-library module must be listed), and one naming anything but a
+    class, a class the standard library defines (re-exported by another
+    module), or a class that is neither a dataclass nor marked ``@event``,
+    raises ``TypeError`` before it is called.
 
     Omitting it stays legal because pure *encoding* has no attack surface —
     ``serialize`` never resolves a class, and the framework's own encode-only
