@@ -124,6 +124,39 @@ async def test_running_consumer_receives_event_published_after_start(
         await broker.close()
 
 
+async def test_an_idle_stream_does_not_throttle_a_busy_one_on_real_redis(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """A round waits for every stream's read, so an idle stream's 1 s block
+    held a busy stream to ten entries a second: 200 took 20 s."""
+    broker = _broker(redis_url, redis_key_prefix)
+    received: list[int] = []
+    bus = InMemoryEventBus()
+
+    async def handler(evt: StreamEvent) -> None:
+        received.append(evt.value)
+
+    bus.register(StreamEvent, handler)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET, "idle.Event"],
+        poll_block_ms=1000,
+    )
+    try:
+        await consumer.start()
+        for value in range(200):
+            await _publish(broker, value)
+        await _until(lambda: len(received) == 200, timeout=8.0)
+    finally:
+        await consumer.stop()
+        await broker.close()
+    assert received == list(range(200))
+
+
 async def test_running_consumer_receives_events_over_resp3(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
