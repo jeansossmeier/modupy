@@ -724,10 +724,28 @@ _CHILD_UNSAFE_OPTIONAL_VALUE_OPTS = {
 }
 
 
+def _read_arg_files(args: typing.Iterable[str], config: pytest.Config) -> typing.Iterator[str]:
+    """*args* with each ``@file`` that pytest read as more arguments (pytest
+    8.2+) replaced by the file's lines, one argument each, as argparse reads
+    them. One that pytest took as a test target stays, for the positional filter."""
+    for arg in args:
+        if not arg.startswith("@") or arg in (config.option.file_or_dir or []):
+            yield arg
+            continue
+        # argparse's encoding, the locale's before Python 3.12.
+        fs_encoding = sys.version_info >= (3, 12)
+        text = (config.invocation_params.dir / arg[1:]).read_text(
+            encoding=sys.getfilesystemencoding() if fs_encoding else None,
+            errors=sys.getfilesystemencodeerrors() if fs_encoding else None,
+        )
+        yield from _read_arg_files(text.splitlines(), config)
+
+
 def _forwarded_parent_args(config: pytest.Config) -> list[str]:
     """The parent's ini ``addopts``, ``PYTEST_ADDOPTS`` and CLI args, in that
-    order (pytest's own), minus positional test targets and options that are
-    meaningless or destructive in the isolated child.
+    order (pytest's own) and with ``@file`` arguments read as pytest read them,
+    minus positional test targets and options that are meaningless or
+    destructive in the isolated child.
 
     The child re-runs a single nodeid, so everything else about the parent
     invocation — custom ``pytest_addoption`` flags, ``-m``/``-k`` filters,
@@ -747,11 +765,14 @@ def _forwarded_parent_args(config: pytest.Config) -> list[str]:
     positionals = set(config.option.file_or_dir or [])
     forwarded: list[str] = []
     skip_next = skip_value = False
-    for arg in [
-        *config.getini("addopts"),
-        *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
-        *config.invocation_params.args,
-    ]:
+    for arg in _read_arg_files(
+        [
+            *config.getini("addopts"),
+            *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
+            *config.invocation_params.args,
+        ],
+        config,
+    ):
         if skip_next or (skip_value and not arg.startswith("-")):
             skip_next = skip_value = False
             continue

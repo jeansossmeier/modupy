@@ -1079,6 +1079,36 @@ def test_isolated_child_does_not_paste_the_session(pytester) -> None:
     result.assert_outcomes(passed=1)
 
 
+def test_isolated_child_gets_an_argument_files_options_filtered(pytester) -> None:
+    """pytest reads ``@file`` as more arguments; the child gets them through
+    the same filter, not the file itself, whose report options and test
+    targets it would act on again."""
+    if pytest.version_tuple < (8, 2):
+        pytest.skip("pytest reads @file arguments since 8.2")
+    pytester.makepyfile(
+        test_argfile="""
+        import sys
+
+        import pytest
+
+        @pytest.mark.modulith_isolated
+        def test_isolated():
+            argv = sys.argv[1:]
+            assert "-v" in argv, argv
+            assert not [a for a in argv if a.startswith(("@", "--junitxml", "test_"))], argv
+        """,
+        test_other="def test_other(): pass",
+    )
+    pytester.path.joinpath("more.txt").write_text("-v\n")
+    pytester.path.joinpath("args.txt").write_text(
+        "--junitxml=report.xml\ntest_argfile.py\ntest_other.py\n@more.txt\n"
+    )
+
+    result = pytester.runpytest("@args.txt")
+
+    result.assert_outcomes(passed=2)
+
+
 def test_isolated_tests_appear_once_in_the_parents_json_report(pytester, monkeypatch) -> None:
     """pytest-json-report keeps per-phase state that its setup, call and
     teardown hooks create and its makereport hook reads, so an isolated test
