@@ -8,8 +8,10 @@ tests/test_postgres_outbox_adapter.py's ``engine`` fixture for why NullPool).
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 import os
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -602,6 +604,54 @@ async def test_a_worker_reports_rows_of_its_modules_listeners_it_does_not_regist
     for pub in (*renamed, instance, sibling):
         row = await store.find_by_id(pub.id)
         assert row is not None and row.attempt_count == 0
+
+
+async def test_a_worker_does_not_report_a_function_of_its_module_another_module_may_register(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listener belongs to the module whose import registered it, so a
+    function the orders package defines and billing registers is billing's,
+    delivered and charged by billing's worker. The orders worker named its rows
+    as ones no worker delivers, once a minute. A worker cannot see a sibling's
+    registrations, so it reports only rows naming code its package no longer
+    has: no such function in a module it imported, no such module on disk.
+    Instance listener ids carry the registering package, so those of its own
+    package stay its to report."""
+    package = tmp_path / "fivepkg" / "orders"
+    package.mkdir(parents=True)
+    (tmp_path / "fivepkg" / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("async def defined_here(event):\n    pass\n")
+    (package / "handlers.py").write_text("async def on_placed(event):\n    pass\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module("fivepkg.orders")
+    for name in ("fivepkg", "fivepkg.orders"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("fivepkg.orders")
+    for listener in (
+        "fivepkg.orders.defined_here",
+        "fivepkg.orders.handlers.on_placed",
+        "fivepkg.orders.renamed",
+        "fivepkg.orders.gone.on_placed",
+        "fivepkg.orders:fivepkg.orders.Billing.on_paid",
+    ):
+        await store.save(_pub(1, listener=listener))
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    assert "fivepkg.orders.handlers" not in sys.modules
+    [warning] = _unknown_listener_warnings(caplog)
+    assert "3 pending publication(s)" in warning
+    assert (
+        "fivepkg.orders.gone.on_placed (1), fivepkg.orders.renamed (1), "
+        "fivepkg.orders:fivepkg.orders.Billing.on_paid (1)"
+    ) in warning
 
 
 async def test_a_failing_count_of_unregistered_listeners_does_not_fail_the_sweep(

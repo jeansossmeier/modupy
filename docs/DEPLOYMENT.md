@@ -343,9 +343,14 @@ pending rows whose listener no module registers, per listener id. A
 process-per-module worker's sweep asks only for its own listeners' rows, so a
 listener renamed or removed leaves its rows undelivered, uncharged and never
 dead-lettered. Each worker also logs a WARNING, at most once a minute, naming
-such rows for a listener of a module it hosts. During a rolling deploy a worker
-still on the old code reports a new listener's rows this way until the new
-worker delivers them; rows of a listener that is gone stay until removed by hand.
+such rows for a listener of a module it hosts whose code is gone: no such
+function in a module the worker imported, and no such module file. A listener
+belongs to the module whose import registered it, which can be another module
+that imported the function, and a worker imports only its own modules, so it
+leaves a function its package still defines to `status`. During a rolling
+deploy a worker still on the old code reports a new listener's rows this way
+until the new worker delivers them; rows of a listener that is gone stay until
+removed by hand.
 
 `failing` lists undelivered rows that have failed at least once and are not yet
 dead-lettered. Its next-retry time is the last attempt plus the retry backoff
