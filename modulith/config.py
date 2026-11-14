@@ -1078,9 +1078,6 @@ _BUILTIN_BROKER_OPTION_KEYS = {
         "reclaim_stale_seconds",
         "retention_age_seconds",
         "prune_interval_seconds",
-        # shortcut: the removed shm_slot_size is still accepted and ignored because
-        # tests/test_shm_broker.py configures it; drop it here once that test does not.
-        "shm_slot_size",
     },
     "redis-streams": _SHARED_BROKER_OPTION_KEYS
     | {

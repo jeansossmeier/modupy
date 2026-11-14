@@ -680,21 +680,14 @@ def test_retry_backoff_options_leave_the_base_and_cap_comparison_to_the_broker(
     assert cfg.broker_options == options
 
 
-def test_shm_slot_size_is_silently_ignored_as_unknown_option(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """shm_slot_size is no longer recognized and is silently ignored like any other unknown option."""
-    import logging
-
-    with caplog.at_level(logging.WARNING, logger="modulith.config"):
-        cfg = load_configuration(
+def test_shm_slot_size_is_rejected_like_any_unknown_option() -> None:
+    """No release ever read shm_slot_size, so it is an unknown key like any other."""
+    with pytest.raises(ConfigurationError, match="shm_slot_size"):
+        load_configuration(
             topology="processes",
             broker="shm",
             broker_options={"shm_slot_size": "any-value"},
         )
-
-    assert not any("shm_slot_size" in record.getMessage() for record in caplog.records)
-    assert cfg.broker == "shm"
 
 
 def test_local_broker_artifacts_are_excluded_generically() -> None:
