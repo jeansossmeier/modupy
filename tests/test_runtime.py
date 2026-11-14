@@ -226,6 +226,76 @@ def test_failed_outbox_bind_rolls_back_and_the_retry_keeps_listeners(
     assert [e.order_id for e in orders.received] == ["o-bind"]
 
 
+_LATE_LISTENER_APP = """
+    from dataclasses import dataclass
+    from modulith import event, listener
+
+    received = []
+
+    @event
+    @dataclass(frozen=True)
+    class OrderPlaced:
+        order_id: str
+
+    @event
+    @dataclass(frozen=True)
+    class OrderShipped:
+        order_id: str
+
+    @listener
+    async def on_placed(evt: OrderPlaced) -> None:
+        received.append(("placed", evt.order_id))
+"""
+
+
+async def test_a_listener_registered_after_bootstrap_gets_its_durable_events(
+    make_fake_app, tmp_path
+) -> None:
+    """A single process wires a listener registered after bootstrap either
+    way (ARCHITECTURE "Registration timing"), durable delivery included: the
+    outbox store bound from outbox_url must deserialize its event type rather
+    than dead-letter its rows unseen."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from modulith import publish
+    from modulith.adapters.postgres_outbox import Base, bind_session, unbind_session
+    from modulith.builtin import outbox
+
+    make_fake_app({"orders": _LATE_LISTENER_APP})
+    configure(
+        package="fakeapp",
+        outbox="postgres",
+        outbox_url=f"sqlite+aiosqlite:///{tmp_path / 'outbox.db'}",
+    )
+    _runtime.ensure_bootstrapped()
+    try:
+        assert _runtime._owned_outbox is not None
+        store, engine = _runtime._owned_outbox
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        import fakeapp.orders as orders
+
+        @listener
+        async def on_shipped(evt: orders.OrderShipped) -> None:
+            orders.received.append(("shipped", evt.order_id))
+
+        async with async_sessionmaker(engine)() as session:
+            token = bind_session(session)
+            try:
+                await publish(orders.OrderPlaced(order_id="A"))
+                await publish(orders.OrderShipped(order_id="A"))
+                await session.commit()
+            finally:
+                unbind_session(token)
+        await store.wait_for_dispatch()
+
+        assert sorted(orders.received) == [("placed", "A"), ("shipped", "A")]
+        assert await outbox.status() == {"incomplete": 0, "completed": 2, "dead_lettered": 0}
+    finally:
+        await outbox.shutdown()
+        outbox._reset_for_testing()
+
+
 # `contracts` and `billing` import cleanly and stay cached in sys.modules. `orders`
 # registers its listener and then raises while ORDERS_IMPORT_FAILS is set, so Python
 # drops it from sys.modules and the retry imports it (and registers it) again.
