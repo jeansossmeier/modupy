@@ -2540,6 +2540,58 @@ def test_root_is_not_told_to_take_a_file_over_when_its_directory_would_still_be_
     assert "make root own" not in str(excinfo.value)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_root_s_advice_for_a_file_every_user_may_write_also_says_to_chmod_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Running modulith as the file's owner alone would only meet a second
+    refusal: the file is writable by every user whoever runs modulith."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    workdir = _planted_project(tmp_path)
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.chmod(0o666)
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    owner = pyproject.stat()
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    assert (
+        f"otherwise chmod go-w {pyproject}, then run modulith as its owner "
+        f"(in a container, --user {owner.st_uid}:{owner.st_gid})."
+    ) in str(excinfo.value)
+    pyproject.chmod(0o644)
+    monkeypatch.undo()
+    monkeypatch.chdir(workdir)
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_the_ownership_advice_names_every_symlink_file_and_directory_to_take_over(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Taking over only the symlink found first would meet a second refusal
+    for the file it points to, and then for their directory."""
+    project = tmp_path / "project"
+    project.mkdir()
+    workdir = _planted_project(project)
+    target = project / "real.toml"
+    (project / "pyproject.toml").rename(target)
+    (project / "pyproject.toml").symlink_to(target)
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    assert (
+        f"otherwise make the current user or root own the symlink {project / 'pyproject.toml'}"
+        f" and {target} and {project}."
+    ) in str(excinfo.value)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_the_cli_refuses_an_untrusted_ancestor_naming_the_project(
     tmp_path: Path, monkeypatch

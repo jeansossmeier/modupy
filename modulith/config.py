@@ -852,6 +852,21 @@ def _replaceable_directory(directories: tuple[Path, ...]) -> Path | None:
     return None
 
 
+def _others_may_write(path: Path, info: os.stat_result) -> bool:
+    """Whether a user but the owner may write to ``path`` by the state
+    directory's rules: through the mode bits, outside the current user's own
+    group, or an ACL entry. A sticky directory lets them replace only their
+    own entries."""
+    from .adapters._state_path import _acl_lets_others_write
+
+    mode = info.st_mode
+    if stat.S_ISDIR(mode) and mode & stat.S_ISVTX:
+        return False
+    if mode & stat.S_IWOTH or (mode & stat.S_IWGRP and info.st_gid != os.getegid()):
+        return True
+    return _acl_lets_others_write(path)
+
+
 def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
     """Refuse a pyproject.toml above the cwd that another user could have placed.
 
@@ -875,9 +890,8 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
     links = [(link, link.lstat()) for link in _symlinks_followed(path)]
     target = Path(os.path.realpath(path)) if links else path
     subject = f"its target {target}" if links else "it"
-    directory = _replaceable_directory(
-        (path.parent, *(link.parent for link, _ in links), target.parent)
-    )
+    directories = (path.parent, *(link.parent for link, _ in links), target.parent)
+    directory = _replaceable_directory(directories)
     foreign_link = next(
         ((link, info) for link, info in links if info.st_uid not in {euid, 0}), None
     )
@@ -914,17 +928,44 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
             problem = f"{which} {offender} lets other users replace it ({detail})"
     else:
         return
-    if owner is None:
-        remedy = f"let only its owner write to it: chmod go-w {offender}"
+    if owner is not None:
+        problem += (
+            f", not the current user (uid {euid}) or root"
+            if euid
+            else ", not the current user (root)"
+        )
+    # The advice names every change the checks above need, so following it
+    # does not meet a second refusal for the next symlink, file or directory.
+    holders = [(item, item.lstat()) for item in dict.fromkeys(directories)]
+    foreign = [
+        (item, info)
+        for item, info in [*links, (target, opened), *holders]
+        if info.st_uid not in {euid, 0}
+    ]
+    writable = [
+        item for item, info in [(target, opened), *holders] if _others_may_write(item, info)
+    ]
+    names = " and ".join(
+        f"the symlink {item}" if stat.S_ISLNK(info.st_mode) else str(item) for item, info in foreign
+    )
+    chmod = "chmod go-w " + " ".join(map(str, writable))
+    if not foreign:
+        remedy = f"let only its owner write to it: {chmod}"
+        if len(writable) > 1:
+            remedy = f"let only their owners write to them: {chmod}"
     elif euid:
-        problem += f", not the current user (uid {euid}) or root"
-        remedy = f"make the current user or root own {offender}"
+        remedy = f"make the current user or root own {names}"
     else:
-        problem += ", not the current user (root)"
-        remedy = f"run modulith as its owner (in a container, --user {owner[0]}:{owner[1]})"
-        if directory is None:
-            # Otherwise a root-owned file would still be refused for its directory.
-            remedy += f" or make root own {offender}"
+        options: list[str] = []
+        if len({info.st_uid for _, info in foreign}) == 1:
+            uid, gid = foreign[0][1].st_uid, foreign[0][1].st_gid
+            options.append(f"run modulith as its owner (in a container, --user {uid}:{gid})")
+        if not any(stat.S_ISDIR(info.st_mode) for _, info in foreign):
+            # Root is not told to take over the directories of another user's project.
+            options.append(f"make root own {names}")
+        remedy = " or ".join(options) or f"make root own {names}"
+    if foreign and writable:
+        remedy = f"{chmod}, then {remedy}"
     # No "run modulith from there": the working directory's own file is
     # trusted, so that would import this same file.
     raise ConfigurationError(
