@@ -567,6 +567,87 @@ async def test_a_listener_error_the_database_cannot_store_is_still_recorded(
     assert (row.attempt_count, row.last_error) == (1, r"no such file: report-\udcff.csv\x00")
 
 
+class _UnprintableError(Exception):
+    """An exception whose ``__str__`` raises, as a third-party one that skips
+    ``super().__init__`` and formats a missing attribute does."""
+
+    def __str__(self) -> str:
+        return str(self.message)  # type: ignore[attr-defined]
+
+
+class _UnprintableAndUnreprableError(_UnprintableError):
+    def __repr__(self) -> str:
+        return str(self.message)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("error", "stored"),
+    [
+        (_UnprintableError(7), "_UnprintableError(7)"),
+        (_UnprintableAndUnreprableError(7), "_UnprintableAndUnreprableError"),
+    ],
+)
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_listener_error_whose_text_cannot_be_produced_is_still_recorded(
+    engine: Any, strategy: str, error: Exception, stored: str
+) -> None:
+    """A listener raising an exception whose ``str()`` raises used to fail the
+    failure write before the attempt was charged, so the row stayed at zero
+    attempts and every sweep stopped at it. Its ``repr``, else its class name,
+    is recorded instead."""
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock":
+        _stub_advisory_lock(store)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+
+    async def fails_on_666(event: FixEvent) -> None:
+        if event.value == 666:
+            raise error
+        received.append(event.value)
+
+    _bootstrap_with_listener(fails_on_666)
+    bad = _pub(666, fails_on_666, published_at=datetime.now(UTC) - timedelta(minutes=5))
+    await store.save(bad)
+    await store.save(_pub(1, fails_on_666))
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+    row = await store.find_by_id(bad.id)
+    assert row is not None
+    assert (row.attempt_count, row.last_error) == (1, stored)
+
+
+async def test_a_broker_error_whose_text_cannot_be_produced_is_logged_and_recorded(
+    engine: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The broker-route path logs and records the same fallback text."""
+
+    class FailingBroker:
+        async def publish(self, target: str, payload: bytes, headers: Any = None) -> None:
+            raise _UnprintableError(7)
+
+        async def close(self) -> None:
+            pass
+
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    assert _runtime.broker_registry is not None
+    _runtime.broker_registry.register("test", FailingBroker())
+    route = _pub(1, listener=outbox._BROKER_ROUTE_LISTENER_PREFIX + "test:events")
+    await store.save(route)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    row = await store.find_by_id(route.id)
+    assert row is not None
+    assert (row.attempt_count, row.last_error) == (1, "_UnprintableError(7)")
+    assert "test:events failed for publication" in caplog.text
+    assert "_UnprintableError(7)" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # A backlog drains without waiting an interval per batch
 # ---------------------------------------------------------------------------

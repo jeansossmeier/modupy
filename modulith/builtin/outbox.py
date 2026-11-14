@@ -878,7 +878,7 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
     # Escape what the database cannot store (a lone surrogate from os.fsdecode,
     # a NUL byte on Postgres TEXT): a failing failure write would never charge
     # the row and would abort the sweep at it.
-    error = (str(exc) or type(exc).__name__).encode("utf-8", "backslashreplace").decode()
+    error = _exception_text(exc).encode("utf-8", "backslashreplace").decode()
     publication.last_error = error.replace("\x00", "\\x00")[:500]
     publication.last_attempt_at = datetime.now(UTC)
 
@@ -894,6 +894,19 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
 
     if publication.attempt_count >= _dead_letter_after_attempts:
         _log_dead_lettered(publication)
+
+
+def _exception_text(exc: BaseException) -> str:
+    """``str(exc)`` (its class name when empty), else its ``repr``, else its
+    class name: an exception whose ``__str__`` raises must still be recorded."""
+    try:
+        return str(exc) or type(exc).__name__
+    except Exception:
+        pass
+    try:
+        return repr(exc)
+    except Exception:
+        return type(exc).__name__
 
 
 async def _persist_failure(publication: EventPublication) -> bool:
@@ -1128,7 +1141,12 @@ async def _dispatch_broker_route(publication: EventPublication) -> None:
         await _persist_failure(publication)
         return
     except Exception as exc:
-        logger.warning("broker route %s failed for publication %s: %s", target, publication.id, exc)
+        logger.warning(
+            "broker route %s failed for publication %s: %s",
+            target,
+            publication.id,
+            _exception_text(exc),
+        )
         await _record_failure(publication, exc)
         return
     try:
