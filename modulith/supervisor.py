@@ -402,7 +402,8 @@ class _RestartPolicy:
         roughly max_restarts/window would keep a window's in-window count at
         or below max_restarts forever, so it would be respawned indefinitely
         without ever tripping. Consecutive counting catches any steady
-        crash loop regardless of how far apart the crashes are.
+        crash loop whose runs stay shorter than ``healthy_uptime``, however
+        far apart its crashes are.
     """
 
     def __init__(
