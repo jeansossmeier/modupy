@@ -21,6 +21,7 @@ over a module's globals) cannot see them — real annotations keep these tests
 focused on sync behavior rather than annotation resolution.
 """
 
+import asyncio
 import contextvars
 import json
 import os
@@ -415,3 +416,27 @@ async def test_sync_listener_runs_on_publish() -> None:
     await publish(E(n=3))
 
     assert calls == [3]
+
+
+async def test_sync_listener_stopiteration_fails_publish_instead_of_hanging() -> None:
+    """A plain-def listener that lets StopIteration escape fails publish().
+
+    asyncio cannot carry StopIteration across a Future: on Python 3.11 the
+    executor future it lands in never resolved, so publish() hung forever (and
+    a broker consumer wedged on the message); 3.12+ raised a RuntimeError that
+    named generators rather than the listener.
+    """
+    configure(package="synctest", auto_discover=False)
+
+    @event
+    @dataclass(frozen=True)
+    class OrderPlaced:
+        skus: tuple[str, ...]
+
+    @listener
+    def pick_gift(evt: OrderPlaced) -> None:
+        next(s for s in evt.skus if s.startswith("GIFT-"))  # no gift line
+
+    with pytest.raises(RuntimeError, match="pick_gift raised StopIteration") as excinfo:
+        await asyncio.wait_for(publish(OrderPlaced(skus=("A-1",))), timeout=5)
+    assert isinstance(excinfo.value.__cause__, StopIteration)

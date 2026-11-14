@@ -361,6 +361,12 @@ def _run_in_listener_context(func: Callable[..., None], event: Any) -> None:
     token = _in_sync_listener.set(True)
     try:
         func(event)
+    except StopIteration as exc:
+        # asyncio cannot pass StopIteration through a Future: on Python 3.11
+        # the awaiting dispatch would stay pending forever.
+        raise RuntimeError(
+            f"listener {getattr(func, '__qualname__', repr(func))} raised StopIteration"
+        ) from exc
     finally:
         _in_sync_listener.reset(token)
 
