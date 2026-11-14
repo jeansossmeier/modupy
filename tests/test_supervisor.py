@@ -880,6 +880,42 @@ async def test_run_supervised_hands_serve_fn_a_signal_it_took_over_too_late_to_s
     assert sup.events == ["start", "drained", "stop"]  # serve_fn was not cancelled
 
 
+async def test_run_supervised_does_not_raise_a_signal_again_for_a_handler_that_chains_to_it() -> (
+    None
+):
+    """A serve_fn handler that chains to the handler it replaced calls it for
+    every signal it takes. Each call looked like a signal serve_fn had missed,
+    so it was raised again for serve_fn, which chained again, without end."""
+    sup = _FakeSupervisor()
+    handled: list[int] = []
+    replaced: list[Any] = []
+
+    def chaining_handler(signum: int, frame: Any) -> None:
+        handled.append(signum)
+        if callable(replaced[0]):
+            replaced[0](signum, frame)
+
+    async def serve_chaining(app: object, host: str, port: int) -> None:
+        replaced.append(signal.signal(signal.SIGTERM, chaining_handler))
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(0.3)
+            sup.events.append("drained")
+        finally:
+            signal.signal(signal.SIGTERM, replaced[0])
+
+    await run_supervised(
+        [WorkerSpec("orders", "app", 9001)],
+        "127.0.0.1",
+        8000,
+        supervisor=sup,
+        serve=serve_chaining,
+    )
+
+    assert handled == [signal.SIGTERM]
+    assert sup.events == ["start", "drained", "stop"]
+
+
 @pytest.mark.real_process
 async def test_run_supervised_respawns_no_worker_after_a_shutdown_signal(
     caplog: pytest.LogCaptureFixture,

@@ -1371,7 +1371,10 @@ async def run_supervised(
     unseen: list[int] = []
 
     def _note_arrival(signum: int, frame: FrameType | None) -> None:
-        unseen.append(signum)
+        # Called by a replacement handler that chains to this one, the signal
+        # was seen by that handler; raising it again would loop.
+        if signal.getsignal(signum) is _note_arrival:
+            unseen.append(signum)
 
     def _handle_shutdown_signal(sig: signal.Signals) -> None:
         nonlocal shutdown_signalled
