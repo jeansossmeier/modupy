@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import os
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -40,7 +41,8 @@ from .builtin.verifier import (
 
 logger = logging.getLogger("modulith.audit")
 
-# Directories that never contain application source worth auditing.
+# Directories that never contain application source worth auditing, at any
+# depth.
 #
 # ``tests``/``test`` are here for a different reason than the vendored and
 # build directories: their contents are real source, they are just not module
@@ -53,11 +55,8 @@ _SKIP_DIRS = frozenset(
     {
         "__pycache__",
         ".venv",
-        "venv",
         ".git",
         ".tox",
-        "build",
-        "dist",
         "node_modules",
         ".mypy_cache",
         "tests",
@@ -65,19 +64,29 @@ _SKIP_DIRS = frozenset(
     }
 )
 
+# Build output and a virtualenv under these names, skipped only directly under
+# a root that is not a package (a project root): inside a package they are
+# ordinary subpackage names (``myapp/ci/build/``), as for ``modulith verify``.
+# A virtualenv anywhere is known by its ``pyvenv.cfg``.
+_ROOT_SKIP_DIRS = frozenset({"venv", "build", "dist"})
+
 # Top-level directories that hold Python but are never the application package.
 # Only consulted when deciding whether a project root wraps a single package.
-_NON_APPLICATION_DIRS = _SKIP_DIRS | {
-    "docs",
-    "doc",
-    "scripts",
-    "examples",
-    "example",
-    "migrations",
-    "alembic",
-    "env",
-    "site-packages",
-}
+_NON_APPLICATION_DIRS = (
+    _SKIP_DIRS
+    | _ROOT_SKIP_DIRS
+    | {
+        "docs",
+        "doc",
+        "scripts",
+        "examples",
+        "example",
+        "migrations",
+        "alembic",
+        "env",
+        "site-packages",
+    }
+)
 
 # Function-name prefixes that suggest an event-handler shape.
 _LISTENER_PREFIXES = ("on_", "handle_", "process_")
@@ -293,13 +302,19 @@ def _split_by_parseability(files: list[Path]) -> tuple[list[Path], list[Path]]:
 
 
 def _iter_py_files(root: Path) -> list[Path]:
-    """All ``.py`` files under ``root``, skipping vendored/build dirs."""
+    """All ``.py`` files under ``root``, skipping test, vendored and build dirs
+    and virtualenvs (see ``_SKIP_DIRS`` and ``_ROOT_SKIP_DIRS``)."""
+    skip = _SKIP_DIRS if (root / "__init__.py").exists() else _SKIP_DIRS | _ROOT_SKIP_DIRS
     files: list[Path] = []
-    for path in sorted(root.rglob("*.py")):
-        if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
-            continue
-        files.append(path)
-    return files
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name not in skip and not os.path.exists(os.path.join(dirpath, name, "pyvenv.cfg"))
+        ]
+        skip = _SKIP_DIRS  # the root-only names apply to the root's own children
+        files.extend(Path(dirpath, name) for name in filenames if name.endswith(".py"))
+    return sorted(files)
 
 
 def _module_of(root: Path, path: Path) -> str:

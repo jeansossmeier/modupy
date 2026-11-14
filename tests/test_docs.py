@@ -417,6 +417,39 @@ def test_event_flow_ignores_publish_calls_in_a_modules_tests(make_fake_app) -> N
     assert docs._introspect_events(_module("billing")) == ([], [])
 
 
+def test_event_flow_reads_module_subpackages_named_like_build_output(make_fake_app) -> None:
+    """``build``, ``dist`` and ``venv`` are ordinary subpackage names inside a
+    module, so the events there count; a virtualenv inside it, known by its
+    ``pyvenv.cfg``, holds no module source."""
+    from modulith import manifest as manifest_module
+
+    manifest_module._reset_for_testing()
+    make_fake_app(
+        {
+            "ci": "",
+            "notify": """
+                from modulith import listener
+                from fakeapp.ci.build import BuildFinished
+
+                @listener
+                async def on_build(event: BuildFinished) -> None: ...
+            """,
+        },
+        extra_files={
+            "ci/build/__init__.py": _defines_event("BuildFinished"),
+            "ci/dist/__init__.py": _defines_event("Released"),
+            "ci/venv/__init__.py": _defines_event("EnvReady"),
+            "ci/localenv/pyvenv.cfg": "home = /usr/bin\n",
+            "ci/localenv/lib/python3.13/site-packages/vendored.py": _defines_event("Vendored"),
+        },
+    )
+
+    flow = docs._render_event_flow_diagram([_module("ci"), _module("notify")])
+
+    assert docs._introspect_events(_module("ci")) == (["BuildFinished", "EnvReady", "Released"], [])
+    assert "ci->>notify: BuildFinished" in flow
+
+
 def test_event_flow_joins_a_manifest_publisher_to_a_listener_without_one(make_fake_app) -> None:
     from modulith import manifest as manifest_module
 
