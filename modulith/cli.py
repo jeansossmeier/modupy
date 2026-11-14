@@ -189,7 +189,11 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
         raise typer.Exit(code=1) from None
     except _with_sqlalchemy_errors(ImportError) as exc:
         # A broker URL naming an unknown dialect or an uninstalled driver fails
-        # inside the adapter's engine construction: an environment error.
+        # inside the adapter's engine construction: an environment error. The
+        # same error from a plugin's or the application's own code keeps the
+        # traceback that names its file.
+        if not _raised_by_sqlalchemy_for_modulith(exc):
+            raise
         typer.echo(
             f"error: could not bootstrap the application: {type(exc).__name__}: "
             f"{_redact_urls(str(exc))}. Check the configured broker and outbox URLs "
@@ -243,6 +247,19 @@ def _traceback_frames(exc: BaseException) -> list[tuple[str, str]]:
 
 def _is_modulith_module(name: str) -> bool:
     return name == "modulith" or name.startswith("modulith.")
+
+
+def _raised_by_sqlalchemy_for_modulith(exc: BaseException) -> bool:
+    """Whether SQLAlchemy raised ``exc`` in a call straight from modulith's own
+    code, as when an adapter builds an engine from a configured URL."""
+    library_frames = 0
+    for module, _ in reversed(_traceback_frames(exc)):
+        if _is_modulith_module(module):
+            return library_frames > 0
+        if not module.startswith(("sqlalchemy.", "importlib.")):
+            return False
+        library_frames += 1
+    return False
 
 
 def _store_failure(exc: Exception) -> str | None:

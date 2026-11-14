@@ -2518,6 +2518,47 @@ def test_an_unusable_database_url_is_a_one_line_error(
 
 
 @pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        ("import missing_dep_xyz  # noqa: F401\n", "No module named 'missing_dep_xyz'"),
+        (
+            "from sqlalchemy import create_engine\ncreate_engine('nosuchdialect://x')\n",
+            "NoSuchModuleError",
+        ),
+    ],
+    ids=["missing-dependency", "sqlalchemy-error"],
+)
+def test_a_plugin_s_own_import_error_keeps_its_traceback(
+    source: str, error: str, make_fake_app, monkeypatch, tmp_path, capsys
+) -> None:
+    """Only an error SQLAlchemy raises while modulith builds an engine from a
+    configured URL is the URL's fault: a third-party plugin's import failure
+    must still name the plugin's file, not blame the broker and outbox URLs."""
+    import sys
+
+    from modulith.cli import main
+
+    dist_info = tmp_path / "brokenplug-1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: brokenplug\nVersion: 1.0\n")
+    (dist_info / "entry_points.txt").write_text("[modulith]\nbrokenplug = brokenplug_mod\n")
+    (tmp_path / "brokenplug_mod.py").write_text(source)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+    monkeypatch.setattr(sys, "argv", ["modulith", "verify"])
+    monkeypatch.delitem(sys.modules, "brokenplug_mod", raising=False)
+
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+
+    err = capsys.readouterr().err
+    assert excinfo.value.code == 2, err
+    assert "broker and outbox URLs" not in err
+    assert f'File "{tmp_path / "brokenplug_mod.py"}"' in err, err
+    assert error in err
+
+
+@pytest.mark.parametrize(
     "command",
     [
         ["outbox", "status"],
