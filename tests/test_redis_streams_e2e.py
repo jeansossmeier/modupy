@@ -124,6 +124,61 @@ async def test_running_consumer_receives_event_published_after_start(
         await broker.close()
 
 
+async def test_an_idle_stream_does_not_throttle_a_busy_one_on_real_redis(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """A round waits for every stream's read, so an idle stream's 1 s block
+    held a busy stream to ten entries a second: 200 took 20 s."""
+    broker = _broker(redis_url, redis_key_prefix)
+    received: list[int] = []
+    bus = InMemoryEventBus()
+
+    async def handler(evt: StreamEvent) -> None:
+        received.append(evt.value)
+
+    bus.register(StreamEvent, handler)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET, "idle.Event"],
+        poll_block_ms=1000,
+    )
+    try:
+        await consumer.start()
+        for value in range(200):
+            await _publish(broker, value)
+        await _until(lambda: len(received) == 200, timeout=8.0)
+    finally:
+        await consumer.stop()
+        await broker.close()
+    assert received == list(range(200))
+
+
+async def test_running_consumer_receives_events_over_resp3(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """``protocol=3`` in the URL makes redis-py answer XREADGROUP with a map.
+    The read must still deliver: the reclaim (60 s idle here) is not a path."""
+    separator = "&" if "?" in redis_url else "?"
+    broker = _broker(f"{redis_url}{separator}protocol=3", redis_key_prefix)
+    received: list[int] = []
+    consumer = _consumer(
+        broker, group="modulith-mod", name="c:1", sink=received, reclaim_min_idle_ms=60_000
+    )
+    try:
+        await consumer.start()
+        await _publish(broker, 42)
+        await _publish(broker, 43)
+        await _until(lambda: received == [42, 43])
+        assert consumer.health().status == "ready"
+    finally:
+        await consumer.stop()
+        await broker.close()
+
+
 # ---------------------------------------------------------------------------
 # Backlog: a message published before the group exists is still delivered
 # ---------------------------------------------------------------------------
@@ -351,6 +406,53 @@ async def test_repeated_dispatch_failures_dead_letter_on_real_redis(
         await broker.close()
 
 
+async def test_reclaim_dead_letter_and_retry_work_over_resp3(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Every reply the consumer and the dead-letter commands parse, over RESP3."""
+    separator = "&" if "?" in redis_url else "?"
+    broker = _broker(f"{redis_url}{separator}protocol=3", redis_key_prefix)
+    dlq = _dlq(redis_key_prefix)
+    bus = InMemoryEventBus()
+    attempts: list[int] = []
+
+    async def boom(evt: StreamEvent) -> None:
+        attempts.append(evt.value)
+        raise RuntimeError("listener always fails")
+
+    bus.register(StreamEvent, boom)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET],
+        poll_block_ms=50,
+        reclaim_min_idle_ms=0,
+        max_delivery_attempts=2,
+    )
+
+    async def dlq_ready() -> bool:
+        return await redis_client.xlen(dlq) == 1
+
+    try:
+        await consumer.start()
+        await _publish(broker, 1)
+        await _until_async(dlq_ready)
+        await consumer.stop()
+        [dead] = await broker.list_dead_letters()
+        assert (dead.consumer_group, dead.attempts) == ("modulith-mod", 2)
+        assert await broker.retry_dead_letters() == 1
+        assert await redis_client.xlen(dlq) == 0
+        consumers = await redis_client.xinfo_consumers(_stream(redis_key_prefix), "modulith-mod")
+    finally:
+        await consumer.stop()
+        await broker.close()
+    assert attempts == [1, 1]
+    assert consumers == [], "stop() removed the consumer identity"
+
+
 # ---------------------------------------------------------------------------
 # Consumer-group semantics: load balancing and per-module fan-out
 # ---------------------------------------------------------------------------
@@ -517,6 +619,27 @@ async def test_list_dead_letters_ignores_streams_of_another_prefix(
         await theirs.close()
 
 
+async def test_dead_letters_of_a_prefix_extending_ours_with_a_dot_are_not_ours(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """``<prefix>.*.dead`` also matches the dead streams of ``<prefix>.staging``,
+    so a deployment listed another's dead letters under a wrong target and
+    re-added them to that deployment's live stream."""
+    ours = _broker(redis_url, redis_key_prefix)
+    theirs = _broker(redis_url, f"{redis_key_prefix}.staging")
+    try:
+        await _dead_letter_one(theirs, _TARGET, "g", b"x")
+
+        assert await ours.list_dead_letters() == []
+        assert await ours.retry_dead_letters() == 0
+        [dead] = await theirs.list_dead_letters()
+        assert dead.target == _TARGET
+        assert await redis_client.xlen(f"{redis_key_prefix}.staging.{_TARGET}.dead") == 1
+    finally:
+        await ours.close()
+        await theirs.close()
+
+
 async def test_list_dead_letters_pages_by_cursor_without_gaps_or_repeats(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
@@ -630,6 +753,42 @@ async def test_retry_resubmits_resolvable_targets_before_refusing_the_ambiguous_
     assert "shared.Event" in str(refused.value)
     assert "solo.Event" not in str(refused.value)
     assert "1 dead-lettered message(s) were resubmitted" in str(refused.value)
+
+
+async def test_retry_re_adds_at_most_max_stream_len_and_leaves_the_rest_dead(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """The dead stream's cap defaults to ten times the stream's, and each
+    re-add trims the stream with ``MAXLEN ~ max_stream_len``. Re-adding more
+    entries than that trimmed the first ones out again, gone from both streams
+    while the count claimed them resubmitted."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=100)
+    values = [str(value).encode() for value in range(350)]
+    try:
+        await broker.ensure_group(_TARGET, "modulith-mod")
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for value in values:
+                pipe.xadd(
+                    _dlq(redis_key_prefix),
+                    {b"data": value, b"h:event_type": _TARGET.encode()},
+                )
+            await pipe.execute()
+
+        with pytest.raises(DeadLetterRetryRefused) as refused:
+            await broker.retry_dead_letters()
+
+        live = [
+            fields[b"data"] for _id, fields in await redis_client.xrange(_stream(redis_key_prefix))
+        ]
+        dead = [
+            fields[b"data"] for _id, fields in await redis_client.xrange(_dlq(redis_key_prefix))
+        ]
+    finally:
+        await broker.close()
+    assert live == values[:100]
+    assert dead == values[100:]
+    assert "100 dead-lettered message(s) were resubmitted" in str(refused.value)
+    assert _TARGET in str(refused.value)
 
 
 async def test_retry_with_nothing_dead_returns_zero(

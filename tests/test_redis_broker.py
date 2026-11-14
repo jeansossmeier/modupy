@@ -1155,6 +1155,36 @@ async def test_read_returns_its_batch_when_marking_it_not_started_fails(caplog) 
     assert "could not mark 2 entries read from modulith.events.t as not started" in caplog.text
 
 
+_ENTRIES = [(b"1-0", {b"data": b"{}"}), (b"2-0", {b"data": b"{}"})]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{b"modulith.events.t": [_ENTRIES]}, {b"modulith.events.t": _ENTRIES}],
+    ids=["resp3", "resp3-unified"],
+)
+async def test_read_accepts_the_resp3_map_reply(reply: dict[bytes, Any]) -> None:
+    """With ``protocol=3`` in the URL redis-py answers XREADGROUP with a map,
+    each stream's entries wrapped in a one-item list (or bare, with
+    ``legacy_responses=false``). read() unpacked it as RESP2's list of pairs
+    and raised after the entries were already pending, so every event waited
+    for a reclaim."""
+
+    class Resp3(FakeRedis):
+        async def xreadgroup(self, *args: Any, **kwargs: Any) -> Any:
+            await super().xreadgroup(*args, **kwargs)
+            return reply
+
+    fake = Resp3()
+    broker = RedisStreamsBroker(client=fake, stream_prefix="modulith.events", consumer_group="g")
+
+    messages = await broker.read("t", consumer="c1")
+
+    assert messages == [(b"modulith.events.t", _ENTRIES)]
+    [(_script, _numkeys, keys_and_args)] = fake.eval_calls
+    assert keys_and_args[-2:] == (b"1-0", b"2-0")
+
+
 async def test_claim_pending_claims_only_the_named_entry_once_it_has_been_idle_long_enough(
     stateful_broker, stateful_fake
 ) -> None:

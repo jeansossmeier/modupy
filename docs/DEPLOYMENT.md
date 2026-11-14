@@ -1743,9 +1743,12 @@ same worker are not covered: a crash charges whatever that worker was running,
 so give a module whose events can kill the process `own_process`. Several event types can
 share one target (an explicit `@externalized(target=...)`), so a module can
 receive messages for types it has no listener for. Its consumer compares the
-message's `event_type` header with the types the module listens to before
-deserializing, and acks (Redis Streams) or completes (database and SHM) such a
-message without dead-lettering it, logging it at DEBUG. A message whose header
+class the message's `event_type` header names with the types the module listens
+to before deserializing, and acks (Redis Streams) or completes (database and SHM) such a
+message without dead-lettering it, logging it at DEBUG. A header that names a
+listened class by another path (an old module that re-exports it) is not such a
+type: the worker's serializer accepts only each class's own name, so that
+message is dead-lettered. A message whose header
 is missing, empty, undecodable or names a class the process has not loaded
 (including a class renamed or removed since publishing), or whose payload cannot
 be read, is still dead-lettered. In process-per-module topology this includes a
@@ -1764,7 +1767,11 @@ its next poll. A broker without dead-letter support, such as a custom one, exits
 1 saying so. For the outbox, use `modulith outbox dead-letter`.
 
 On the Redis broker the command reads the `<stream_prefix>.<target>.dead`
-streams. Redis stores no error text for a dead letter, so `last_error` is
+streams. Each dead letter records the stream prefix that wrote it, so a
+deployment whose prefix another one extends with a dot (`modulith.events` beside
+`modulith.events.staging`) skips the other's dead streams. A dead letter written
+by a modupy release before this record existed has none, and both deployments
+list and resubmit it. Redis stores no error text for a dead letter, so `last_error` is
 `None`. `attempts` is how many times the consumer group delivered the message
 before it was dead-lettered. The creation time is the entry id's timestamp. `--retry-all` re-adds each entry to
 its target's stream and deletes it from the dead stream. Redis cannot address
@@ -1772,6 +1779,11 @@ one consumer group, so a re-added message reaches every group on that stream:
 a target is resubmitted only when its stream has **one** consumer group. For a
 target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
+One run re-adds at most `MODULITH_STREAM_MAXLEN` entries per target, oldest
+first: each re-add trims the stream to that length, so more would push the
+first ones out before a consumer reads them. The rest stay in the dead stream,
+and the command names the target in the same error and exits 1. Run it again
+once the consumers have caught up.
 
 **Consuming (every broker):**
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again

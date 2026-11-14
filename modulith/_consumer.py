@@ -138,17 +138,20 @@ def is_foreign_event_type(event_type: object, bus: Any) -> bool:
     """Whether a message's ``event_type`` header names a loaded class that the
     module has no listener for (several event types can share one target).
 
-    Decided from the name alone, before deserializing: the serializer's allowlist
-    must never be asked to import it. A missing, empty, undecodable or
-    unresolvable name is not foreign, so it still reaches the dead-letter path.
+    Decided before deserializing, from the name and the class it points at in
+    already-imported modules: the serializer's allowlist must never be asked to
+    import it. Another name for a listened class (an old module path that
+    re-exports it) is not foreign. A missing, empty, undecodable or
+    unresolvable name is not foreign either, so it still reaches the
+    dead-letter path.
     """
     if not isinstance(event_type, str) or not event_type:
         return False
-    if any(
-        f"{t.__module__}.{t.__qualname__}" == event_type for t in _runtime.local_event_types(bus)
-    ):
+    local = _runtime.local_event_types(bus)
+    if any(f"{t.__module__}.{t.__qualname__}" == event_type for t in local):
         return False
-    return _loaded_class(event_type) is not None
+    resolved = _loaded_class(event_type)
+    return resolved is not None and resolved not in local
 
 
 class BrokerConsumer:
@@ -209,8 +212,12 @@ class BrokerConsumer:
         """Create consumer groups, recover pending messages, start the loop.
 
         No-op (no background task) when the worker consumes nothing — a leaf
-        module with no @listener has no streams to read.
+        module with no @listener has no streams to read — and while the loop
+        is already running.
         """
+        if self._task is not None and not self._task.done():
+            logger.debug("consumer %r already started — ignoring re-start", self._consumer_name)
+            return
         if not self._targets:
             self._stopping = False
             self._health_failures.clear()
@@ -378,6 +385,7 @@ class BrokerConsumer:
         next ``await``); a ``while not self._stopping`` condition would let a
         type-checker wrongly prove those checks unreachable.
         """
+        block_ms = self._poll_block_ms
         while True:
             if self._stopping:
                 return
@@ -398,9 +406,15 @@ class BrokerConsumer:
             # broker connection per stream for the duration of the block.
             self._read_started_at = time.monotonic()
             try:
-                batches = await asyncio.gather(*(self._read(target) for target in self._targets))
+                batches = await asyncio.gather(
+                    *(self._read(target, block_ms) for target in self._targets)
+                )
             finally:
                 self._read_started_at = None
+            # A round waits for its slowest read, so after one that returned
+            # entries the next must not block: an idle stream's full block
+            # would cap a busy stream at one COUNT-sized batch per block.
+            block_ms = 1 if any(batches) else self._poll_block_ms
             # Dispatch stays sequential: only the *waiting* is parallel, so a
             # slow listener on one stream still cannot interleave with another.
             for target, messages in zip(self._targets, batches, strict=True):
@@ -417,7 +431,7 @@ class BrokerConsumer:
                     # unacked remainder stays pending and is retried via reclaim.
                     logger.exception("message handling failed for %s — loop continues", target)
 
-    async def _read(self, target: str) -> Any:
+    async def _read(self, target: str, block_ms: int) -> Any:
         """One blocking read, or None when the broker failed (already handled).
 
         A transient read error must not kill the poll loop, so it is logged,
@@ -429,7 +443,7 @@ class BrokerConsumer:
                 target,
                 consumer=self._consumer_name,
                 group=self._group,
-                block_ms=self._poll_block_ms,
+                block_ms=block_ms,
             )
         except asyncio.CancelledError:
             raise
@@ -813,7 +827,15 @@ class BrokerConsumer:
                     fields.get(b"h:" + _PUBLISHER_MODULE_HEADER.encode())
                 ),
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
+            # A listener can raise CancelledError itself (it awaited a future
+            # something else cancelled); only stop() or a cancel of this task
+            # ends the loop, any other cancel is a failed delivery.
+            task = asyncio.current_task()
+            if isinstance(exc, asyncio.CancelledError) and (
+                self._stopping or (task is not None and task.cancelling() > 0)
+            ):
+                raise
             attempts = await self._failed_delivery_attempts(target, mid, key)
             if attempts is None:
                 return

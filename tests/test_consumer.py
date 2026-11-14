@@ -18,6 +18,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
+import types
 from dataclasses import FrozenInstanceError, dataclass
 from typing import Any
 
@@ -884,6 +886,37 @@ async def test_event_type_header_that_names_no_loaded_class_is_dead_lettered(
 
 
 @pytest.mark.asyncio
+async def test_alias_name_of_a_listened_class_is_not_acked_unread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A class moved and re-exported from its old module still answers to the
+    old name, which an older producer keeps writing. The name differs from the
+    class's own, but it is the class this module listens to, so the message
+    must not be acked unread as another module's event."""
+    legacy = types.ModuleType("legacy_contracts")
+    monkeypatch.setattr(legacy, "CrossEvent", CrossEvent, raising=False)
+    monkeypatch.setitem(sys.modules, "legacy_contracts", legacy)
+    received: list[int] = []
+
+    async def handler(evt: CrossEvent) -> None:
+        received.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(CrossEvent, handler)
+    broker = FakeConsumerBroker()
+    consumer = _make_consumer(broker, bus, targets=["t"])
+
+    fields = {
+        b"data": JsonEventSerializer().serialize(CrossEvent(value=7)),
+        b"h:event_type": b"legacy_contracts.CrossEvent",
+    }
+    await consumer._dispatch_one("t", b"5-0", fields)
+
+    assert received == [7]
+    assert broker.acked == [("t", "5-0")]
+
+
+@pytest.mark.asyncio
 async def test_repeated_dispatch_failure_eventually_dead_letters() -> None:
     async def boom(evt: CrossEvent) -> None:
         raise ValueError("listener down")
@@ -1457,6 +1490,44 @@ async def test_every_subscribed_stream_is_polled_concurrently() -> None:
         await consumer.stop()
 
     assert broker.max_inflight == 3
+
+
+@pytest.mark.asyncio
+async def test_an_idle_stream_does_not_throttle_a_busy_one() -> None:
+    """A round dispatches only once every stream's read has returned, so an idle
+    stream blocking the full ``poll_block_ms`` capped a busy stream at one
+    COUNT-sized batch per block: 10 messages a second on the defaults. A round
+    after one that returned entries must not block."""
+    received: list[int] = []
+
+    async def handler(evt: CrossEvent) -> None:
+        received.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(CrossEvent, handler)
+    broker = FakeConsumerBroker()
+    fqn = f"{CrossEvent.__module__}.{CrossEvent.__qualname__}"
+    serializer = JsonEventSerializer(allowed_event_types=[CrossEvent])
+    for value in range(100):
+        broker.deliver("busy", serializer.serialize(CrossEvent(value)), {"event_type": fqn})
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=serializer,
+        consumer_name="orders:1",
+        group="modulith-orders",
+        targets=["busy", "idle"],
+        poll_block_ms=500,
+    )
+
+    await consumer.start()
+    try:
+        # Ten COUNT=10 batches: 5 s when every round blocks 0.5 s on "idle".
+        await _until(lambda: len(received) == 100, timeout=3.0)
+    finally:
+        await consumer.stop()
+
+    assert received == list(range(100))
 
 
 @pytest.mark.asyncio
