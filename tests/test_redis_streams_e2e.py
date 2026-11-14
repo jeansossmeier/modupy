@@ -15,6 +15,8 @@ Redis or ``MODULITH_TEST_REDIS_URL``); skipped without Docker.
 from __future__ import annotations
 
 import asyncio
+import sys
+import types
 from dataclasses import dataclass
 
 import pytest
@@ -155,6 +157,76 @@ async def test_an_idle_stream_does_not_throttle_a_busy_one_on_real_redis(
         await consumer.stop()
         await broker.close()
     assert received == list(range(200))
+
+
+async def test_an_event_beside_an_idle_stream_does_not_wait_out_its_block(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Each stream had its own blocking read and a round dispatched once all of
+    them returned, so an event published mid-block waited for the idle
+    stream's block to run out: here about 1.5 s of the 2 s block."""
+    broker = _broker(redis_url, redis_key_prefix)
+    loop = asyncio.get_running_loop()
+    received_at: list[float] = []
+    bus = InMemoryEventBus()
+
+    async def handler(evt: StreamEvent) -> None:
+        received_at.append(loop.time())
+
+    bus.register(StreamEvent, handler)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET, "idle.Event"],
+        poll_block_ms=2000,
+    )
+    try:
+        await consumer.start()
+        await asyncio.sleep(0.5)
+        published_at = loop.time()
+        await _publish(broker, 1)
+        await _until(lambda: received_at, timeout=4.0)
+    finally:
+        await consumer.stop()
+        await broker.close()
+    assert received_at[0] - published_at < 0.5
+
+
+async def test_a_stream_that_lost_its_group_does_not_stall_the_others_for_good(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """One XREADGROUP reads every stream, so NOGROUP on one fails the read of
+    all of them until the consumer re-creates the group."""
+    broker = _broker(redis_url, redis_key_prefix)
+    received: list[int] = []
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=InMemoryEventBus(),
+        serializer=JsonEventSerializer(),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET, "other.Event"],
+        poll_block_ms=50,
+    )
+
+    async def handler(evt: StreamEvent) -> None:
+        received.append(evt.value)
+
+    consumer._bus.register(StreamEvent, handler)
+    try:
+        await consumer.start()
+        await redis_client.delete(f"{redis_key_prefix}.other.Event")
+        await asyncio.sleep(0.2)
+        await _publish(broker, 3)
+        await _until(lambda: received == [3])
+        groups = await redis_client.xinfo_groups(f"{redis_key_prefix}.other.Event")
+    finally:
+        await consumer.stop()
+        await broker.close()
+    assert [group["name"] for group in groups] == [b"modulith-mod"]
 
 
 async def test_running_consumer_receives_events_over_resp3(
@@ -640,6 +712,33 @@ async def test_dead_letters_of_a_prefix_extending_ours_with_a_dot_are_not_ours(
         await theirs.close()
 
 
+async def test_a_dead_letter_of_another_prefix_is_skipped_beside_an_old_format_one(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Only the newest dead letter of a stream was checked, so when it predated
+    the prefix record (an older release still running), the entries beside it
+    that record the other prefix were listed and resubmitted too."""
+    ours = _broker(redis_url, redis_key_prefix)
+    theirs = _broker(redis_url, f"{redis_key_prefix}.staging")
+    dead = f"{redis_key_prefix}.staging.{_TARGET}.dead"
+    try:
+        await _dead_letter_one(theirs, _TARGET, "g", b"theirs")
+        await redis_client.xadd(dead, {b"data": b"old format", b"h:source_group": b"g"})
+
+        listed = await ours.list_dead_letters()
+        retried = await ours.retry_dead_letters()
+
+        left = [fields[b"data"] for _id, fields in await redis_client.xrange(dead)]
+        theirs_listed = await theirs.list_dead_letters()
+    finally:
+        await ours.close()
+        await theirs.close()
+    assert [entry.target for entry in listed] == [f"staging.{_TARGET}"]
+    assert retried == 1
+    assert left == [b"theirs"]
+    assert [entry.target for entry in theirs_listed] == [_TARGET]
+
+
 async def test_list_dead_letters_pages_by_cursor_without_gaps_or_repeats(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
@@ -661,6 +760,52 @@ async def test_list_dead_letters_pages_by_cursor_without_gaps_or_repeats(
     assert len(everything) == 7
     assert paged == everything
     assert len({entry.id for entry in paged}) == 7
+
+
+async def test_a_retried_dead_letter_under_an_old_path_of_its_class_is_delivered(
+    redis_url, redis_client, redis_key_prefix, monkeypatch
+) -> None:
+    """An older producer writes the path a class was moved from, which the old
+    module still re-exports. The worker's serializer allows each class by its
+    own name only, so the message was dead-lettered, and every retry re-added
+    it under the same name to be dead-lettered again."""
+    legacy = types.ModuleType("legacy_streams")
+    monkeypatch.setattr(legacy, "StreamEvent", StreamEvent, raising=False)
+    monkeypatch.setitem(sys.modules, "legacy_streams", legacy)
+    broker = _broker(redis_url, redis_key_prefix)
+    received: list[int] = []
+
+    async def handler(evt: StreamEvent) -> None:
+        received.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(StreamEvent, handler)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(allowed_event_types=[StreamEvent]),
+        consumer_name="c:1",
+        group="modulith-mod",
+        targets=[_TARGET],
+        poll_block_ms=50,
+    )
+    payload = JsonEventSerializer().serialize(StreamEvent(value=5))
+    try:
+        await _dead_letter_one(
+            broker, _TARGET, "modulith-mod", payload, {"event_type": "legacy_streams.StreamEvent"}
+        )
+        assert await broker.retry_dead_letters() == 1
+
+        await consumer.start()
+        await _until(lambda: received == [5])
+        await consumer.stop()
+
+        assert await broker.list_dead_letters() == []
+        pending = await redis_client.xpending(_stream(redis_key_prefix), "modulith-mod")
+        assert pending["pending"] == 0
+    finally:
+        await consumer.stop()
+        await broker.close()
 
 
 async def test_retry_with_one_group_redelivers_to_the_consumer_and_empties_the_dead_stream(
@@ -789,6 +934,88 @@ async def test_retry_re_adds_at_most_max_stream_len_and_leaves_the_rest_dead(
     assert dead == values[100:]
     assert "100 dead-lettered message(s) were resubmitted" in str(refused.value)
     assert _TARGET in str(refused.value)
+
+
+_LIVE = [f"live-{value}".encode() for value in range(100)]
+_DEAD = [f"dead-{value}".encode() for value in range(100)]
+
+
+async def _retry_beside_a_backlog(
+    redis_url: str, redis_client, redis_key_prefix: str, *, read: int, acked: range
+) -> tuple[list[bytes], list[bytes], str]:
+    """Publish ``_LIVE`` to a stream capped at 100, let its one group read the
+    first ``read`` entries and acknowledge those in ``acked``, dead-letter
+    ``_DEAD``, then retry. Return the live and dead payloads and the refusal."""
+    broker = _broker(redis_url, redis_key_prefix, max_stream_len=100)
+    stream, dlq = _stream(redis_key_prefix), _dlq(redis_key_prefix)
+    try:
+        await broker.ensure_group(_TARGET, "modulith-mod")
+        for value in _LIVE:
+            await broker.publish(_TARGET, value, {"event_type": _TARGET})
+        if read:
+            [(_key, entries)] = await redis_client.xreadgroup(
+                "modulith-mod", "c:1", {stream: ">"}, count=read
+            )
+            ids = [entry_id for entry_id, _fields in entries]
+            await redis_client.xack(stream, "modulith-mod", *(ids[i] for i in acked))
+        async with redis_client.pipeline(transaction=False) as pipe:
+            for value in _DEAD:
+                pipe.xadd(dlq, {b"data": value, b"h:event_type": _TARGET.encode()})
+            await pipe.execute()
+
+        with pytest.raises(DeadLetterRetryRefused) as refused:
+            await broker.retry_dead_letters()
+
+        live = [fields[b"data"] for _id, fields in await redis_client.xrange(stream)]
+        dead = [fields[b"data"] for _id, fields in await redis_client.xrange(dlq)]
+    finally:
+        await broker.close()
+    return live, dead, str(refused.value)
+
+
+async def test_retry_never_trims_entries_the_group_has_not_read(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Workers stopped for a deploy leave the events published meanwhile
+    unread. A retry of ``max_stream_len`` dead letters then trimmed every one
+    of them (``MAXLEN ~``), logged nothing and exited 0."""
+    live, dead, refused = await _retry_beside_a_backlog(
+        redis_url, redis_client, redis_key_prefix, read=0, acked=range(0)
+    )
+
+    assert live == _LIVE
+    assert dead == _DEAD
+    assert "0 dead-lettered message(s) were resubmitted" in refused
+    assert _TARGET in refused
+    assert "run it again once the consumers have caught up" in refused
+
+
+async def test_retry_fills_only_the_room_the_read_and_acknowledged_entries_leave(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    live, dead, refused = await _retry_beside_a_backlog(
+        redis_url, redis_client, redis_key_prefix, read=60, acked=range(60)
+    )
+
+    assert set(_LIVE[60:]) <= set(live)
+    assert [value for value in live if value.startswith(b"dead-")] == _DEAD[:60]
+    assert dead == _DEAD[60:]
+    assert "60 dead-lettered message(s) were resubmitted" in refused
+
+
+async def test_retry_never_trims_an_entry_still_pending_behind_acknowledged_ones(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """The oldest entry is pending (its consumer crashed) and the 99 after it
+    are acknowledged: the group's lag plus pending count is 1, but trimming
+    reaches that entry only after none of them is left."""
+    live, dead, refused = await _retry_beside_a_backlog(
+        redis_url, redis_client, redis_key_prefix, read=100, acked=range(1, 100)
+    )
+
+    assert live == _LIVE
+    assert dead == _DEAD
+    assert "0 dead-lettered message(s) were resubmitted" in refused
 
 
 async def test_retry_with_nothing_dead_returns_zero(

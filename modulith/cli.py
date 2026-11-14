@@ -2023,7 +2023,10 @@ def broker_dead_letter(
     `--retry-all`. A resubmitted delivery reaches only the consumer group
     whose delivery died. Supported by the database, shm and redis-streams
     brokers. On redis-streams, `--retry-all` resubmits a target only when
-    its stream has one consumer group, and exits 1 naming any target it left.
+    its stream has one consumer group, and only as many entries as fit in the
+    stream without trimming one its consumers have not read and acknowledged.
+    It exits 1 naming any target it left entries of: run it again once the
+    consumers have caught up.
     """
     # The flag conflict is an argument error: report it before any environment check.
     if retry_all and list_dead:

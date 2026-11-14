@@ -752,7 +752,8 @@ partial cleanup beats aborting on the first failure.
 An explicit networked broker. Producing side: `XADD` to the target stream
 with a bounded `MAXLEN`. Consuming side (`BrokerConsumer`, one per worker):
 creates the consumer group (`XGROUP CREATE`, idempotent), reads new messages
-with `XREADGROUP`, `XACK`s on success, and reclaims messages a crashed consumer
+with one `XREADGROUP` over all its streams, which returns as soon as any of them
+has an entry, `XACK`s on success, and reclaims messages a crashed consumer
 left pending via `XAUTOCLAIM` past an idle threshold — the at-least-once
 recovery path. A reclaim lists the idle entries with `XPENDING ... IDLE` and
 claims them one at a time, each just before its dispatch, with one Lua script
@@ -762,7 +763,7 @@ plus the failure backoff for its delivery count (`retry_backoff_base_seconds`
 × 2^(n-1), capped by `retry_backoff_cap_seconds`, as on the polling brokers).
 A claim raises only the claimed entry's count. `XREADGROUP` counts a delivery
 for every entry it returns, but the consumer reads all its streams at once and
-runs one listener at a time, so `read` sets the count of every entry back to 0 (`XCLAIM ...
+runs one listener at a time, so the read sets the count of every entry back to 0 (`XCLAIM ...
 RETRYCOUNT 0 JUSTID`, in a Lua script that skips an entry a peer has claimed),
 and `renew_claim`, just before the entry runs, raises a 0 to 1. So when an
 entry kills the worker, the entries read with it are reclaimed as their first

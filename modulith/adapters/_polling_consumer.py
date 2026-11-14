@@ -82,6 +82,7 @@ class PollingConsumer(DeliveryDispatch):
         self._subscribe_when_empty = subscribe_when_empty
         self._task: asyncio.Task[None] | None = None
         self._prune_task: asyncio.Task[None] | None = None
+        self._start_lock = asyncio.Lock()
         self._stopping = False
         self._sleeping = False
         self._health = ConsumerHealth(ready=False, status="stopped")
@@ -91,7 +92,15 @@ class PollingConsumer(DeliveryDispatch):
         self._batches = set()
 
     async def start(self) -> None:
-        """Subscribe once and launch the poll and optional prune loops."""
+        """Subscribe once and launch the poll and optional prune loops.
+
+        Overlapping calls run one after another, so the later one finds the
+        loop the first started.
+        """
+        async with self._start_lock:
+            await self._start()
+
+    async def _start(self) -> None:
         if self._task is not None and not self._task.done():
             self._logger.debug(
                 "%s consumer %r already started -- ignoring re-start",

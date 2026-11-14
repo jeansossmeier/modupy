@@ -4727,6 +4727,33 @@ def test_broker_dead_letter_retry_all_resubmits_a_redis_dead_letter(
     assert asyncio.run(remaining()) == 0
 
 
+@pytest.mark.integration
+def test_broker_dead_letter_retry_all_exits_1_rather_than_trim_unread_events(
+    redis_dead_letter_project, redis_url, monkeypatch
+):
+    """Five events no consumer has read fill a stream capped at five, so
+    re-adding the dead letter would trim one of them."""
+    import redis
+
+    monkeypatch.setenv("MODULITH_STREAM_MAXLEN", "5")
+    stream = f"{redis_dead_letter_project}.t.Order"
+    client = redis.Redis.from_url(redis_url)
+    try:
+        for _ in range(5):
+            client.xadd(stream, {b"data": b"{}"})
+
+        result = runner.invoke(app, ["broker", "dead-letter", "--retry-all"])
+
+        assert result.exit_code == 1, result.output
+        assert "0 dead-lettered message(s) were resubmitted" in result.stderr
+        assert "t.Order" in result.stderr
+        assert "run it again once the consumers have caught up" in result.stderr
+        assert client.xlen(f"{stream}.dead") == 1
+        assert client.xlen(stream) == 6
+    finally:
+        client.close()
+
+
 # ---------------------------------------------------------------------------
 # modulith k8s-manifest / openapi — an existing --output needs --force
 # ---------------------------------------------------------------------------

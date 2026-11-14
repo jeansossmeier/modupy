@@ -1085,7 +1085,10 @@ that group's consumer receives it again and a group that already handled the
 message does not. The database, shm and redis-streams brokers support this
 command. On redis-streams a dead letter has no recorded error and `--retry-all` resubmits
 a target only when its stream has exactly one consumer group, because a
-re-added message reaches every group on the stream.
+re-added message reaches every group on the stream. It also re-adds only as many
+entries as the stream has room for under `max_stream_len` without trimming one
+the consumers have not read and acknowledged. It exits 1 naming any target it
+left entries of, so run it again once the consumers have caught up.
 
 With `broker = "database"`, a bare `@externalized` event's default target is
 `database:{event-fqn}`; pin one explicitly with
