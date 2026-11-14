@@ -1027,6 +1027,50 @@ def test_redis_stream_caps_are_bounded_by_redis_integer_range(option: str) -> No
 
 
 @pytest.mark.parametrize(
+    ("broker", "typo", "suggestion"),
+    [
+        ("database", "no_subscriber_polcy", "no_subscriber_policy"),
+        ("database", "urll", "url"),
+        ("shm", "state_dirr", "state_dir"),
+        ("shm", "max_store_byts", "max_store_bytes"),
+        ("redis-streams", "max_stream_length", "max_stream_len"),
+    ],
+)
+def test_misspelled_builtin_broker_option_is_rejected_with_a_hint(
+    tmp_path: Path, broker: str, typo: str, suggestion: str
+) -> None:
+    """A misspelled key would otherwise be dropped and the broker would run on
+    its default, as outbox_options already guards against."""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\nbroker = "{broker}"\n\n[tool.modulith.broker_options]\n{typo} = "x"\n'
+    )
+    with pytest.raises(ConfigurationError, match=rf"{typo}.*Did you mean.*'{suggestion}'"):
+        load_configuration()
+
+
+def test_inferred_shm_broker_rejects_a_misspelled_option() -> None:
+    with pytest.raises(ConfigurationError, match="state_dirr"):
+        load_configuration(topology="processes", broker_options={"state_dirr": "/tmp/x"})
+
+
+def test_third_party_broker_options_are_not_checked() -> None:
+    cfg = load_configuration(broker="nats", broker_options={"servers": ["nats://n1"]})
+    assert cfg.broker_options == {"servers": ["nats://n1"]}
+
+
+@pytest.mark.parametrize(
+    ("broker", "options"),
+    [
+        ("database", {"url": "sqlite+aiosqlite:///b.db", "schema": "m", "retention_count": 5}),
+        ("shm", {"state_dir": "/tmp/s", "shm_capacity": 1024, "prune_interval_seconds": 0}),
+        ("redis-streams", {"url": "redis://r:6379", "stream_prefix": "p", "poll_block_ms": 5}),
+    ],
+)
+def test_documented_builtin_broker_options_load(broker: str, options: dict[str, object]) -> None:
+    assert load_configuration(broker=broker, broker_options=options).broker_options == options
+
+
+@pytest.mark.parametrize(
     ("option", "value"),
     [
         ("sqlite_synchronous", "OFF"),
