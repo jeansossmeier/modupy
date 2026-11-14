@@ -12,10 +12,12 @@ The tests assert that the current serializer writes 0.13.2's bytes and that the
 current decoder reads 0.13.2's bytes as 0.13.2 did, except for the cases listed
 in ``WIRE_CHANGES``, ``DECODE_CHANGES`` and ``LEGACY_CHANGES``, each with its
 reason. No listed case may be one 0.13.2 round-tripped: a change is allowed
-only where 0.13.2 lost data, changed a value or could never decode it.
-``REFUSED`` lists the events ``serialize`` refuses, which must be ones no 0.13.2
-consumer decoded, and ``LOSSY`` the events that publish but do not decode back
-equal, each with its reason.
+only where 0.13.2 lost data, changed a value or could never decode it, or for
+an event in ``UPGRADE_REFUSALS``. ``REFUSED`` lists the events ``serialize``
+refuses, which must be ones no consumer of this release decodes, and
+``UPGRADE_REFUSALS`` the refused events a 0.13.2 consumer did deliver, which
+the upgrade note lists. ``LOSSY`` lists the events that publish but do not
+decode back equal, each with its reason.
 """
 
 from __future__ import annotations
@@ -135,6 +137,13 @@ class PlainChild(PlainBase):
     x: int
 
 
+class Settings:
+    """An annotated class that is not a dataclass: decode hands a dict under it over as is."""
+
+    retries: int
+    when: datetime
+
+
 class TD(TypedDict):
     n: int
     when: datetime
@@ -174,6 +183,7 @@ case("C_bool", bool, True, False, "true", 1)
 case("C_int_dec", int, Decimal("5"), Decimal("1.5"))
 case("C_int_bad", int, "abc")
 case("C_decimal", Decimal, Decimal("1.10"), Decimal("-0"), Decimal("1E+3"))
+case("C_decimal_dict", Decimal, {"a": 1})
 case("C_uuid", UUID, U1)
 case("C_datetime", datetime, DT, DT_UTC, DT_IST, D)
 case("C_date", date, D, DT, DT_UTC)
@@ -206,6 +216,17 @@ case("C_opt_dec", Optional[Decimal], Decimal("3.3"))  # noqa: UP045
 case("C_opt_date", Optional[date], D, DT)  # noqa: UP045
 case("C_opt_list_item", Optional[list[Item]], [Item("a", 1, Decimal("2"))], None)  # noqa: UP045
 case("C_opt_level", Optional[Level], Level.LOW)  # noqa: UP045
+# A value X's decode rejects under Optional[X]: 0.13.2 sent it, and its consumers
+# delivered it unchanged; Optional[X] now decodes like X (see UPGRADE_REFUSALS).
+case("C_opt_bad_uuid", Optional[UUID], "legacy-ref-17")  # noqa: UP045
+case("C_opt_bad_dt", Optional[datetime], "yesterday")  # noqa: UP045
+case("C_opt_bad_date", Optional[date], "soon")  # noqa: UP045
+case("C_opt_bad_color", Optional[Color], "green")  # noqa: UP045
+case("C_opt_bad_level", Optional[Level], "x")  # noqa: UP045
+case("C_opt_bad_dec", Optional[Decimal], "n/a")  # noqa: UP045
+case("C_opt_bad_item", Optional[Item], Other("n"))  # noqa: UP045
+case("C_opt_bad_items", Optional[list[Item]], [Other("n")])  # noqa: UP045
+case("C_opt_bad_ints", Optional[list[int]], ["a"])  # noqa: UP045
 # unions
 case("U_int_str", int | str, 7, "7", "x", Decimal("5"))
 case("U_str_int", str | int, 7, "7")
@@ -274,6 +295,7 @@ case("D_float_str", dict[float, str], {1.5: "a", 2.0: "b"})
 case("D_date_int", dict[date, int], {D: 1})
 case("D_dt_int", dict[datetime, int], {DT_UTC: 1})
 case("D_dec_int", dict[Decimal, int], {Decimal("1.5"): 1})
+case("D_int_key_bad", dict[int, str], {"a": "x"}, {True: "x"})
 case("D_union_key", dict[int | str, int], {1: 1, "a": 2})
 case("D_optint_key", dict[Optional[int], str], {None: "n", 1: "a"}, {None: "n"})  # noqa: UP045
 case("D_optstr_key", dict[Optional[str], int], {None: 1, "a": 2}, {None: 1})  # noqa: UP045
@@ -352,11 +374,19 @@ case("TD_plain", TDPlain, {"ratio": 1, "either": "7"})
 case("NB_shape", Shape, Circle(2.0))
 case("NB_plain", PlainBase, PlainChild(3))
 case("NB_plain_dict", PlainBase, {"x": 1})
+case("NB_settings", Settings, {"retries": "many", "when": "soon"})
 case("NB_seq_shape", cabc.Sequence[Shape], [Circle(1.0)])
 case("NB_str_holds_dc", str, Other("n"))
 # dataclass base / subclass tag
 case("DC_item", Item, Item("a", 1, Decimal("2")), SpecialItem("a", 1, Decimal("2"), Decimal("0.5")))
 case("DC_other_in_item", Item, Other("n"))
+case(
+    "DC_dict_in_item",
+    Item,
+    {"name": "n"},
+    {"sku": "a", "qty": 1, "price": "2"},
+    {"sku": "a", "qty": "many", "price": "2"},
+)
 
 
 @dataclass(frozen=True)
@@ -586,6 +616,7 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'C_decimal[0]': (b'{"v":"1.10"}', '(\'C_decimal\', ((\'v\', (\'Decimal\', "Decimal(\'1.10\')")),))'),
     'C_decimal[1]': (b'{"v":"-0"}', '(\'C_decimal\', ((\'v\', (\'Decimal\', "Decimal(\'-0\')")),))'),
     'C_decimal[2]': (b'{"v":"1E+3"}', '(\'C_decimal\', ((\'v\', (\'Decimal\', "Decimal(\'1E+3\')")),))'),
+    'C_decimal_dict[0]': (b'{"v":{"a":1}}', "'!TypeError'"),
     'C_uuid[0]': (b'{"v":"12345678-1234-5678-1234-567812345678"}', '(\'C_uuid\', ((\'v\', (\'UUID\', "UUID(\'12345678-1234-5678-1234-567812345678\')")),))'),
     'C_datetime[0]': (b'{"v":"2024-05-06T07:08:09.123456"}', "('C_datetime', (('v', ('datetime', 'datetime.datetime(2024, 5, 6, 7, 8, 9, 123456)')),))"),
     'C_datetime[1]': (b'{"v":"2024-05-06T07:08:09+00:00"}', "('C_datetime', (('v', ('datetime', 'datetime.datetime(2024, 5, 6, 7, 8, 9, tzinfo=datetime.timezone.utc)')),))"),
@@ -633,6 +664,15 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'C_opt_list_item[0]': (b'{"v":[{"price":"2","qty":1,"sku":"a"}]}', '(\'C_opt_list_item\', ((\'v\', (\'list\', ((\'Item\', ((\'price\', (\'Decimal\', "Decimal(\'2\')")), (\'qty\', (\'int\', \'1\')), (\'sku\', (\'str\', "\'a\'")))),))),))'),
     'C_opt_list_item[1]': (b'{"v":null}', "('C_opt_list_item', (('v', ('NoneType', 'None')),))"),
     'C_opt_level[0]': (b'{"v":1}', "('C_opt_level', (('v', ('Level', 'LOW')),))"),
+    'C_opt_bad_uuid[0]': (b'{"v":"legacy-ref-17"}', '(\'C_opt_bad_uuid\', ((\'v\', (\'str\', "\'legacy-ref-17\'")),))'),
+    'C_opt_bad_dt[0]': (b'{"v":"yesterday"}', '(\'C_opt_bad_dt\', ((\'v\', (\'str\', "\'yesterday\'")),))'),
+    'C_opt_bad_date[0]': (b'{"v":"soon"}', '(\'C_opt_bad_date\', ((\'v\', (\'str\', "\'soon\'")),))'),
+    'C_opt_bad_color[0]': (b'{"v":"green"}', '(\'C_opt_bad_color\', ((\'v\', (\'str\', "\'green\'")),))'),
+    'C_opt_bad_level[0]': (b'{"v":"x"}', '(\'C_opt_bad_level\', ((\'v\', (\'str\', "\'x\'")),))'),
+    'C_opt_bad_dec[0]': (b'{"v":"n/a"}', "'!InvalidOperation'"),
+    'C_opt_bad_item[0]': (b'{"v":{"name":"n"}}', '(\'C_opt_bad_item\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'name\\\'")\', (\'str\', "\'n\'")),))),))'),
+    'C_opt_bad_items[0]': (b'{"v":[{"name":"n"}]}', '(\'C_opt_bad_items\', ((\'v\', (\'list\', ((\'dict\', ((\'(\\\'str\\\', "\\\'name\\\'")\', (\'str\', "\'n\'")),)),))),))'),
+    'C_opt_bad_ints[0]': (b'{"v":["a"]}', '(\'C_opt_bad_ints\', ((\'v\', (\'list\', ((\'str\', "\'a\'"),))),))'),
     'U_int_str[0]': (b'{"v":{"__modulith_union_type__":"builtins.int","value":7}}', "('U_int_str', (('v', ('int', '7')),))"),
     'U_int_str[1]': (b'{"v":{"__modulith_union_type__":"builtins.str","value":"7"}}', '(\'U_int_str\', ((\'v\', (\'str\', "\'7\'")),))'),
     'U_int_str[2]': (b'{"v":{"__modulith_union_type__":"builtins.str","value":"x"}}', '(\'U_int_str\', ((\'v\', (\'str\', "\'x\'")),))'),
@@ -721,6 +761,8 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'D_date_int[0]': (b'{"v":{"2024-05-06":1}}', '(\'D_date_int\', ((\'v\', (\'dict\', (("(\'date\', \'datetime.date(2024, 5, 6)\')", (\'int\', \'1\')),))),))'),
     'D_dt_int[0]': (b'{"v":{"2024-05-06T07:08:09+00:00":1}}', '(\'D_dt_int\', ((\'v\', (\'dict\', (("(\'datetime\', \'datetime.datetime(2024, 5, 6, 7, 8, 9, tzinfo=datetime.timezone.utc)\')", (\'int\', \'1\')),))),))'),
     'D_dec_int[0]': (b'{"v":{"1.5":1}}', '(\'D_dec_int\', ((\'v\', (\'dict\', ((\'(\\\'Decimal\\\', "Decimal(\\\'1.5\\\')")\', (\'int\', \'1\')),))),))'),
+    'D_int_key_bad[0]': (b'{"v":{"a":"x"}}', "'!ValueError'"),
+    'D_int_key_bad[1]': (b'{"v":{"true":"x"}}', "'!ValueError'"),
     'D_union_key[0]': ("'!TypeError'", None),
     'D_optint_key[0]': ("'!TypeError'", None),
     'D_optint_key[1]': (b'{"v":{"null":"n"}}', '(\'D_optint_key\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'null\\\'")\', (\'str\', "\'n\'")),))),))'),
@@ -793,11 +835,15 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'NB_shape[0]': (b'{"v":{"r":2.0}}', '(\'NB_shape\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'r\\\'")\', (\'float\', \'2.0\')),))),))'),
     'NB_plain[0]': (b'{"v":{"x":3}}', '(\'NB_plain\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'x\\\'")\', (\'int\', \'3\')),))),))'),
     'NB_plain_dict[0]': (b'{"v":{"x":1}}', '(\'NB_plain_dict\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'x\\\'")\', (\'int\', \'1\')),))),))'),
+    'NB_settings[0]': (b'{"v":{"retries":"many","when":"soon"}}', '(\'NB_settings\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'retries\\\'")\', (\'str\', "\'many\'")), (\'(\\\'str\\\', "\\\'when\\\'")\', (\'str\', "\'soon\'"))))),))'),
     'NB_seq_shape[0]': (b'{"v":[{"r":1.0}]}', '(\'NB_seq_shape\', ((\'v\', (\'list\', ((\'dict\', ((\'(\\\'str\\\', "\\\'r\\\'")\', (\'float\', \'1.0\')),)),))),))'),
     'NB_str_holds_dc[0]': (b'{"v":{"name":"n"}}', '(\'NB_str_holds_dc\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'name\\\'")\', (\'str\', "\'n\'")),))),))'),
     'DC_item[0]': (b'{"v":{"price":"2","qty":1,"sku":"a"}}', '(\'DC_item\', ((\'v\', (\'Item\', ((\'price\', (\'Decimal\', "Decimal(\'2\')")), (\'qty\', (\'int\', \'1\')), (\'sku\', (\'str\', "\'a\'"))))),))'),
     'DC_item[1]': (b'{"v":{"__modulith_union_type__":"test_serializer_wire_compat.SpecialItem","value":{"discount":"0.5","price":"2","qty":1,"sku":"a"}}}', '(\'DC_item\', ((\'v\', (\'SpecialItem\', ((\'discount\', (\'Decimal\', "Decimal(\'0.5\')")), (\'price\', (\'Decimal\', "Decimal(\'2\')")), (\'qty\', (\'int\', \'1\')), (\'sku\', (\'str\', "\'a\'"))))),))'),
     'DC_other_in_item[0]': (b'{"v":{"name":"n"}}', "'!TypeError'"),
+    'DC_dict_in_item[0]': (b'{"v":{"name":"n"}}', "'!TypeError'"),
+    'DC_dict_in_item[1]': (b'{"v":{"price":"2","qty":1,"sku":"a"}}', '(\'DC_dict_in_item\', ((\'v\', (\'Item\', ((\'price\', (\'Decimal\', "Decimal(\'2\')")), (\'qty\', (\'int\', \'1\')), (\'sku\', (\'str\', "\'a\'"))))),))'),
+    'DC_dict_in_item[2]': (b'{"v":{"price":"2","qty":"many","sku":"a"}}', "'!ValueError'"),
     'FrozenEvt': (b'{"items":[{"price":"1","qty":1,"sku":"a"}],"tags":["a"],"when":"2024-05-06T07:08:09+00:00"}', '(\'FrozenEvt\', ((\'items\', (\'tuple\', ((\'Item\', ((\'price\', (\'Decimal\', "Decimal(\'1\')")), (\'qty\', (\'int\', \'1\')), (\'sku\', (\'str\', "\'a\'")))),))), (\'tags\', (\'frozenset\', (\'(\\\'str\\\', "\\\'a\\\'")\',))), (\'when\', (\'datetime\', \'datetime.datetime(2024, 5, 6, 7, 8, 9, tzinfo=datetime.timezone.utc)\'))))'),
     'FrozenEvt_default': (b'{"items":[],"tags":[],"when":"2024-05-06T07:08:09+00:00"}', "('FrozenEvt', (('items', ('tuple', ())), ('tags', ('frozenset', ())), ('when', ('datetime', 'datetime.datetime(2024, 5, 6, 7, 8, 9, tzinfo=datetime.timezone.utc)'))))"),
     'InitVarEvt': (b'{"a":3,"b":6}', "('InitVarEvt', (('a', ('int', '3')), ('b', ('int', '6'))))"),
@@ -915,6 +961,10 @@ WIRE_CHANGES: dict[str, Change] = {
         "'!TypeError'",
         'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
     ),
+    'C_decimal_dict[0]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
     'C_int_bad[0]': Change(
         "'!TypeError'",
         'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
@@ -923,7 +973,59 @@ WIRE_CHANGES: dict[str, Change] = {
         "'!TypeError'",
         'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
     ),
+    'C_opt_bad_color[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'C_opt_bad_date[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'C_opt_bad_dec[0]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
+    'C_opt_bad_dt[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'C_opt_bad_ints[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'C_opt_bad_item[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'C_opt_bad_items[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'C_opt_bad_level[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'C_opt_bad_uuid[0]': Change(
+        "'!TypeError'",
+        '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
+    ),
+    'DC_dict_in_item[0]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
+    'DC_dict_in_item[2]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
     'DC_other_in_item[0]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
+    'D_int_key_bad[0]': Change(
+        "'!TypeError'",
+        'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
+    ),
+    'D_int_key_bad[1]': Change(
         "'!TypeError'",
         'every 0.13.2 consumer raised on these bytes, so serialize refuses the event instead of writing a row nobody can decode',
     ),
@@ -1032,6 +1134,38 @@ DECODE_CHANGES: dict[str, Change] = {
         "('C_money', (('v', ('Money', 'TWO')),))",
         '0.13.2 raised on an Enum member whose value JSON lacks; its JSON form now decodes to the member',
     ),
+    'C_opt_bad_color[0]': Change(
+        "'!ValueError'",
+        "Optional[X] decodes like X: a value X's decode rejects raises instead of reaching the listener unchanged",
+    ),
+    'C_opt_bad_date[0]': Change(
+        "'!ValueError'",
+        "Optional[X] decodes like X: a value X's decode rejects raises instead of reaching the listener unchanged",
+    ),
+    'C_opt_bad_dt[0]': Change(
+        "'!ValueError'",
+        "Optional[X] decodes like X: a value X's decode rejects raises instead of reaching the listener unchanged",
+    ),
+    'C_opt_bad_ints[0]': Change(
+        "'!ValueError'",
+        "Optional[X] decodes like X: a value X's decode rejects raises instead of reaching the listener unchanged",
+    ),
+    'C_opt_bad_item[0]': Change(
+        "'!TypeError'",
+        "Optional[X] decodes like X: a value X's decode rejects raises instead of reaching the listener unchanged",
+    ),
+    'C_opt_bad_items[0]': Change(
+        "'!TypeError'",
+        "Optional[X] decodes like X: a value X's decode rejects raises instead of reaching the listener unchanged",
+    ),
+    'C_opt_bad_level[0]': Change(
+        "'!ValueError'",
+        "Optional[X] decodes like X: a value X's decode rejects raises instead of reaching the listener unchanged",
+    ),
+    'C_opt_bad_uuid[0]': Change(
+        "'!ValueError'",
+        "Optional[X] decodes like X: a value X's decode rejects raises instead of reaching the listener unchanged",
+    ),
     'C_opt_date[1]': Change(
         "('C_opt_date', (('v', ('datetime', 'datetime.datetime(2024, 5, 6, 7, 8, 9, 123456)')),))",
         '0.13.2 delivered a datetime in a date field as its string; it now decodes as that datetime',
@@ -1139,16 +1273,43 @@ REFUSED: dict[str, str] = {
     'A_map_union_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
     'C_bytes[0]': 'JSON cannot hold bytes; 0.13.2 refused it too',
     'C_color_bad[0]': 'a non-member in an Enum field: every 0.13.2 consumer raised',
+    'C_decimal_dict[0]': 'a dict in a Decimal field: every 0.13.2 consumer raised',
     'C_int_bad[0]': "'abc' in an int field: every 0.13.2 consumer raised on int('abc')",
     'C_int_dec[1]': "Decimal('1.5') in an int field: every 0.13.2 consumer raised on int('1.5')",
+    'C_opt_bad_color[0]': 'a non-member in an Optional[Enum] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
+    'C_opt_bad_date[0]': 'a string that is not an ISO date in an Optional[date] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
+    'C_opt_bad_dec[0]': 'a string that is not a number in an Optional[Decimal] field: every 0.13.2 consumer raised',
+    'C_opt_bad_dt[0]': 'a string that is not an ISO datetime in an Optional[datetime] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
+    'C_opt_bad_ints[0]': 'a string int() rejects in an Optional[list[int]] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
+    'C_opt_bad_item[0]': 'an unrelated dataclass in an Optional[dataclass] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
+    'C_opt_bad_items[0]': 'an unrelated dataclass in an Optional[list[dataclass]] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
+    'C_opt_bad_level[0]': 'a non-member in an Optional[Enum] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
+    'C_opt_bad_uuid[0]': 'a string that is not a UUID in an Optional[UUID] field: 0.13.2 consumers delivered it unchanged; this release decodes it like X and raises',
     'C_time[0]': 'JSON cannot hold a time; 0.13.2 refused it too',
     'C_timedelta[0]': 'JSON cannot hold a timedelta; 0.13.2 refused it too',
+    'DC_dict_in_item[0]': 'a dict with a field its declared dataclass does not take: every 0.13.2 consumer raised',
+    'DC_dict_in_item[2]': "a dict with a field value its declared dataclass's decode rejects: every 0.13.2 consumer raised",
     'DC_other_in_item[0]': 'an unrelated dataclass whose fields the declared dataclass does not take: every 0.13.2 consumer raised',
+    'D_int_key_bad[0]': 'a key an int-keyed dict cannot parse: every 0.13.2 consumer raised',
+    'D_int_key_bad[1]': "a bool key in an int-keyed dict, which JSON writes as 'true': every 0.13.2 consumer raised",
     'D_mixed_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
     'D_optint_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
     'D_optstr_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
     'D_union_key[0]': 'dict keys of different types do not sort; 0.13.2 refused it too',
     'PlainPrivEvt': 'a non-dataclass event whose constructor rejects its stored attributes: every 0.13.2 consumer raised',
+}
+
+# Refused events that 0.13.2 sent and its consumers delivered: no consumer of this
+# release decodes them, so the upgrade note tells users to find them first.
+UPGRADE_REFUSALS: dict[str, str] = {
+    'C_opt_bad_color[0]': 'a non-member in an Optional[Enum] field',
+    'C_opt_bad_date[0]': 'a string that is not an ISO date in an Optional[date] field',
+    'C_opt_bad_dt[0]': 'a string that is not an ISO datetime in an Optional[datetime] field',
+    'C_opt_bad_ints[0]': 'a string int() rejects in an Optional[list[int]] field',
+    'C_opt_bad_item[0]': 'an unrelated dataclass in an Optional[dataclass] field',
+    'C_opt_bad_items[0]': 'an unrelated dataclass in an Optional[list[dataclass]] field',
+    'C_opt_bad_level[0]': 'a non-member in an Optional[Enum] field',
+    'C_opt_bad_uuid[0]': 'a string that is not a UUID in an Optional[UUID] field',
 }
 
 # Events that publish but do not decode back equal (type-aware), with why.
@@ -1175,6 +1336,7 @@ LOSSY: dict[str, str] = {
     'C_opt_float[0]': "a value of another type than its annotation decodes as the annotation's type, as on 0.13.2",
     'C_opt_int[2]': "a value of another type than its annotation decodes as the annotation's type, as on 0.13.2",
     'C_str[3]': 'a UUID in a str field arrives as its string, as on 0.13.2',
+    'DC_dict_in_item[1]': 'a dict in a dataclass field decodes as that dataclass, as on 0.13.2',
     'D_optstr_key[1]': "an Optional[str] key cannot tell a None key from the string 'null', which JSON writes for it",
     'D_str_any_dc[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'D_str_any_dt[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
@@ -1224,18 +1386,29 @@ def test_golden_data_covers_the_corpus() -> None:
 
 
 def test_no_change_covers_a_shape_0_13_2_round_tripped() -> None:
-    assert _ROUND_TRIPPED_ON_0_13_2 & set(WIRE_CHANGES) == set()
-    assert _ROUND_TRIPPED_ON_0_13_2 & set(DECODE_CHANGES) == set()
+    assert _ROUND_TRIPPED_ON_0_13_2 & set(WIRE_CHANGES) <= set(UPGRADE_REFUSALS)
+    assert _ROUND_TRIPPED_ON_0_13_2 & set(DECODE_CHANGES) <= set(UPGRADE_REFUSALS)
 
 
-def test_serialize_refuses_only_events_no_0_13_2_consumer_decoded() -> None:
+def test_serialize_refuses_events_0_13_2_delivered_only_where_the_upgrade_note_lists_them() -> None:
     delivered = {
         label
         for label, (wire, decoded) in GOLDEN.items()
         if isinstance(wire, bytes) and decoded is not None and not decoded.startswith("'!")
     }
 
-    assert delivered & set(REFUSED) == set()
+    assert delivered & set(REFUSED) == set(UPGRADE_REFUSALS)
+
+
+@pytest.mark.parametrize(
+    "label", sorted(label for label in REFUSED if isinstance(GOLDEN[label][0], bytes))
+)
+def test_serialize_refuses_only_events_no_consumer_of_this_release_decodes(label: str) -> None:
+    cls, _ = _BY_LABEL[label]
+    wire, _ = GOLDEN[label]
+    assert isinstance(wire, bytes)
+
+    assert _decode(wire, cls).startswith("'!")
 
 
 @pytest.mark.parametrize("label", sorted(_BY_LABEL))
@@ -1275,4 +1448,6 @@ def test_every_event_round_trips_or_is_listed(label: str) -> None:
         assert label in REFUSED, wire
         return
     assert label not in REFUSED
-    assert (_decode(wire, cls) != repr(canon(event))) == (label in LOSSY)
+    decoded = _decode(wire, cls)
+    assert not decoded.startswith("'!"), decoded
+    assert (decoded != repr(canon(event))) == (label in LOSSY)

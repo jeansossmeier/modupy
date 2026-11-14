@@ -256,6 +256,100 @@ async def test_a_transactional_event_the_wire_cannot_carry_stays_with_its_cohost
     assert [p.listener for p in store.saved] == ["fakeapp.orders.on_recalculated"]
 
 
+async def test_an_event_only_cohosted_modules_consume_needs_no_json_form(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    make_fake_app({"orders": _LOCAL_ONLY_ORDERS, "billing": _IDLE_BILLING})
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module(*_COHOSTED, remote_event_types=())
+    fake = _register_fake_broker("testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    handle = object()
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        await orders.recalculate(handle)
+
+    assert orders.seen == [handle]
+    assert fake.published == []
+    assert "cannot be sent" not in caplog.text
+
+
+_REFUND_ORDERS = """
+        from dataclasses import dataclass
+        from enum import Enum
+        from typing import Optional
+        from modulith import event, listener, publish
+
+        class Status(Enum):
+            PAID = "paid"
+
+        @event
+        @dataclass(frozen=True)
+        class Refunded:
+            order_id: str
+            status: Optional[Status]
+
+        seen = []
+
+        @listener
+        async def on_refunded(evt: Refunded) -> None:
+            seen.append(evt.status)
+
+        async def refund(status: object) -> None:
+            await publish(Refunded(order_id="o-1", status=status))
+    """
+
+_CONSUMED_ELSEWHERE = ("fakeapp.orders.Refunded",)
+
+
+@pytest.mark.parametrize("status", ["refunded", object()], ids=["non-member", "no-json-form"])
+async def test_an_event_consumed_elsewhere_the_wire_refuses_fails_its_cohosted_publish(
+    make_fake_app, caplog: pytest.LogCaptureFixture, status: object
+) -> None:
+    """A module in another process listens to it, so keeping it here would lose it there."""
+    make_fake_app({"orders": _REFUND_ORDERS, "billing": _IDLE_BILLING})
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module(*_COHOSTED, remote_event_types=_CONSUMED_ELSEWHERE)
+    fake = _register_fake_broker("testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    with caplog.at_level(logging.WARNING, logger="modulith"), pytest.raises(TypeError) as excinfo:
+        await orders.refund(status)
+
+    assert "fakeapp.orders.Refunded" in str(excinfo.value)
+    assert "field 'status'" in str(excinfo.value)
+    assert fake.published == []
+    assert "cannot be sent" not in caplog.text
+
+
+async def test_a_transactional_event_consumed_elsewhere_the_wire_refuses_fails_its_publish(
+    make_fake_app,
+) -> None:
+    make_fake_app({"orders": _REFUND_ORDERS, "billing": _IDLE_BILLING})
+    store = Store()
+    outbox.configure(store, _OpaqueSerializer(), start_loop=False)
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module(*_COHOSTED, remote_event_types=_CONSUMED_ELSEWHERE)
+    _register_fake_broker("testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    token = outbox._current_session.set(Session())
+    try:
+        with pytest.raises(TypeError, match=r"field 'status' of fakeapp\.orders\.Refunded"):
+            await orders.refund("refunded")
+    finally:
+        outbox._current_session.reset(token)
+
+    route = outbox._BROKER_ROUTE_LISTENER_PREFIX
+    assert not any((p.listener or "").startswith(route) for p in store.saved)
+
+
 async def test_an_externalized_event_the_wire_cannot_carry_still_fails_its_cohosted_publish(
     make_fake_app,
 ) -> None:

@@ -456,7 +456,39 @@ to another worker, so it stays pending with no attempts and no error recorded.
 
 ### Upgrading from 0.13.2: JSON event serializer
 
-Every event 0.13.2 delivered is still sent, and its bytes are unchanged
+**Find these before upgrading.** `serialize` now raises `TypeError`, naming
+the event type and the field, for an event no consumer of this release could
+decode, where 0.13.2 wrote it. The publish fails at the producer instead of
+the row dead-lettering at every consumer. 0.13.2 consumers delivered these
+events to the listener, with the value unchanged:
+
+- In an `Optional[X]` field other than `Optional[int]` or `Optional[float]`,
+  a value `X`'s decode rejects: a string that is not a UUID, an ISO
+  `datetime` or an ISO `date`, a non-member of an Enum, a dataclass whose
+  fields `X`'s dataclass does not take, or a string `int()` rejects in an
+  `Optional[list[int]]`. This release decodes `Optional[X]` like `X` (see
+  below), so its consumers raise on such a value.
+
+Every 0.13.2 consumer already failed to decode these, which are refused too:
+
+- A non-dataclass event whose constructor does not accept its stored
+  attributes by name.
+- A value its field's type would reject on decode: `Decimal("1.5")` or
+  `"abc"` in an `int` field, a non-member in an Enum field, an unparseable
+  string or a dict in a `datetime`, `date`, `UUID`, `Decimal`, `int` or
+  `float` field, or a dataclass or dict whose fields its declared dataclass
+  does not take.
+- A dict key its key type would reject on decode, such as `"a"`, or `True`
+  (which JSON writes as `"true"`), in a `dict[int, X]`.
+
+Inside an abstract collection, a `TypedDict`, an `Optional[int]` or
+`Optional[float]` field, or a dict under an annotated class that is not a
+dataclass, which deliver such a value unchanged, it is still sent. A worker
+that several modules share fails the publish of such an event when a module
+in another process consumes it; it no longer keeps the event for its own
+listeners with a WARNING.
+
+Every other event 0.13.2 delivered is still sent, and its bytes are unchanged
 wherever 0.13.2 decoded the value back equal. Upgrade consumers before
 producers: a few shapes that did not survive the round trip on 0.13.2 are
 now written so the new consumer rebuilds them, and a consumer still on 0.13.2
@@ -473,15 +505,6 @@ reads them differently:
   tag names the member the items match, so `["1", "2"]` is tagged
   `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of
   `[1, 2]`, and `["a"]` instead of failing.
-- A non-dataclass event whose constructor does not accept its stored
-  attributes by name makes `serialize` raise `TypeError`, where 0.13.2 wrote
-  a row every consumer failed to decode. So does a value its field's type
-  would reject on decode: `Decimal("1.5")` or `"abc"` in an `int` field, a
-  non-member in an Enum field, an unparseable string in a `datetime`,
-  `date`, `UUID` or `Decimal` field, or a dataclass whose fields its declared
-  dataclass does not take. Inside an abstract collection, a `TypedDict`, or
-  an `Optional[int]` or `Optional[float]` field, which deliver such a value
-  unchanged, it is still sent.
 
 Rows already stored decode as before, except:
 

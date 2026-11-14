@@ -35,13 +35,17 @@ which carry no tag, as the first member that takes their JSON value
 unchanged, else the first that decodes it; a
 ``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
 
-``serialize`` raises ``TypeError`` only for an event no consumer could
-decode: a value JSON cannot hold (a ``time``, ``bytes``, a dict whose keys
-do not sort together such as ``1`` and ``"a"``), one its declared
-type's decode would reject (``Decimal("1.5")`` in an ``int`` field, a
-non-member in an Enum field, a dataclass whose fields its declared
-dataclass does not take), a virtual subclass, an ``InitVar`` without a
-default, or a non-dataclass event whose constructor rejects its attributes.
+``serialize`` raises ``TypeError``, naming the event type and the nearest
+field, only for an event no consumer of this release could decode: a value
+JSON cannot hold (a ``time``, ``bytes``, a dict whose keys do not sort
+together such as ``1`` and ``"a"``), one its declared type's decode would
+reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
+field, a dict in a ``UUID`` field, a dataclass or dict whose fields its
+declared dataclass does not take, a dict key its key type would not parse
+back), also under ``Optional``, a virtual subclass, an ``InitVar`` without
+a default, or a non-dataclass event whose constructor rejects its
+attributes. A few of these 0.13.2 sent and delivered; MIGRATION_GUIDE.md
+lists them.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -183,7 +187,7 @@ def _to_jsonable(obj: Any) -> Any:
         return [_to_jsonable(v) for v in obj]
     if isinstance(obj, dict):
         return {_encode_dict_key(k): _to_jsonable(v) for k, v in obj.items()}
-    raise TypeError(f"cannot JSON-serialize {type(obj).__name__} in event payload")
+    raise _RefusedValue(type(obj).__name__, "JSON has no form for it")
 
 
 def _encode_dict_key(key: Any) -> Any:
@@ -207,7 +211,7 @@ def _encode_dict_key(key: Any) -> Any:
         return str(key)
     if isinstance(key, Enum):
         return _encode_dict_key(key.value)
-    raise TypeError(f"cannot JSON-serialize dict key of type {type(key).__name__} in event payload")
+    raise _RefusedValue(f"dict key of type {type(key).__name__}", "JSON has no form for it")
 
 
 def _hint_tag(hint: Any) -> str:
@@ -415,26 +419,46 @@ def _warn_unknown_subclass_tag(tag: str, base_tag: str) -> None:
     )
 
 
-class _VirtualSubclassError(TypeError):
-    """``obj`` passes ``isinstance`` for a field's hint without inheriting from it.
+class _RefusedValue(TypeError):
+    """A value ``serialize`` refuses, because no consumer could decode it.
 
-    An ABC ``register`` call or an ``__instancecheck__`` override does that. The
-    subclass tag written for such a value names a class ``_subclass_for_tag`` can
-    never find, so the value is refused at publish time. ``field`` is filled in
-    by the nearest enclosing field.
+    ``field`` is filled in by the nearest enclosing field and ``event`` by
+    ``serialize``, so the message names both.
     """
 
-    def __init__(self, cls: type, base: type, field: str | None = None) -> None:
+    def __init__(
+        self, value: str, reason: str, field: str | None = None, event: str | None = None
+    ) -> None:
         where = f" in field {field!r}" if field is not None else ""
-        super().__init__(
-            f"cannot JSON-serialize {cls.__qualname__}{where}: it is only a virtual "
-            f"subclass of {base.__qualname__} (an ABC registration or an "
-            "__instancecheck__ override), so a decoder could never find its class; "
-            "make it inherit from the declared type or declare a Union that names it"
-        )
-        self.cls = cls
-        self.base = base
+        where += f" of {event}" if event is not None else ""
+        super().__init__(f"cannot JSON-serialize {value}{where}: {reason}")
+        self.value = value
+        self.reason = reason
         self.field = field
+        self.event = event
+
+    def at(self, *, field: str | None = None, event: str | None = None) -> _RefusedValue:
+        return _RefusedValue(
+            self.value,
+            self.reason,
+            self.field if self.field is not None else field,
+            self.event if self.event is not None else event,
+        )
+
+
+def _hint_name(hint: Any) -> str:
+    return hint.__qualname__ if isinstance(hint, type) else repr(hint)
+
+
+def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
+    """Refuse ``obj`` when the decode of ``hint`` rejects ``encoded``, its JSON form."""
+    try:
+        _coerce(encoded, hint)
+    except (ValueError, TypeError, ArithmeticError) as exc:
+        raise _RefusedValue(
+            f"{type(obj).__qualname__} {obj!r}",
+            f"no consumer could decode it as {_hint_name(hint)} ({exc})",
+        ) from None
 
 
 def _encode_field(
@@ -442,10 +466,10 @@ def _encode_field(
 ) -> Any:
     try:
         return _to_jsonable_typed(value, hint, tag_unions, checked)
-    except _VirtualSubclassError as exc:
+    except _RefusedValue as exc:
         if exc.field is not None:
             raise
-        raise _VirtualSubclassError(exc.cls, exc.base, name) from None
+        raise exc.at(field=name) from None
 
 
 def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bool = True) -> Any:
@@ -514,18 +538,36 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
         item_hint = args[0] if args else None
         return [_to_jsonable_typed(value, item_hint, tag_unions, checked) for value in obj]
     if origin is dict and isinstance(obj, dict) and len(typing.get_args(hint)) == 2:
-        value_hint = typing.get_args(hint)[1]
-        return {
-            _encode_dict_key(key): _to_jsonable_typed(value, value_hint, tag_unions, checked)
-            for key, value in obj.items()
-        }
+        key_hint, value_hint = typing.get_args(hint)
+        encoded = {}
+        for key, value in obj.items():
+            wire_key = _encode_dict_key(key)
+            if checked and (isinstance(key, bool) or not _fits(key, key_hint)):
+                # json.dumps writes the key as a string, which decode parses by key_hint
+                (text,) = json.loads(json.dumps({wire_key: None}))
+                try:
+                    _coerce_key(text, key_hint)
+                except (ValueError, TypeError, ArithmeticError) as exc:
+                    raise _RefusedValue(
+                        f"dict key {key!r}",
+                        f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
+                    ) from None
+            encoded[wire_key] = _to_jsonable_typed(value, value_hint, tag_unions, checked)
+        return encoded
     if isinstance(hint, type) and isinstance(obj, dict):
+        # Decode builds a dataclass from the dict and rejects it in a field it
+        # parses (an int, a UUID, an Enum); any other class gets it as parsed JSON.
+        rebuilt = checked and (
+            dataclasses.is_dataclass(hint) or hint in _DECODE_MAY_REJECT or issubclass(hint, Enum)
+        )
         hints = _event_hints(hint)
-        checked = checked and not typing.is_typeddict(hint)
-        return {
-            key: _encode_field(key, value, hints.get(key), tag_unions, checked)
+        encoded = {
+            key: _encode_field(key, value, hints.get(key), tag_unions, rebuilt)
             for key, value in obj.items()
         }
+        if rebuilt:
+            _check_decodes(obj, encoded, hint)
+        return encoded
     if (
         dataclasses.is_dataclass(hint)
         and isinstance(hint, type)
@@ -533,7 +575,12 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
         and isinstance(obj, hint)
     ):
         if hint not in type(obj).__mro__:
-            raise _VirtualSubclassError(type(obj), hint)
+            raise _RefusedValue(
+                type(obj).__qualname__,
+                f"it is only a virtual subclass of {hint.__qualname__} (an ABC registration "
+                "or an __instancecheck__ override), so a decoder could never find its class; "
+                "make it inherit from the declared type or declare a Union that names it",
+            )
         return {
             _UNION_TAG: _hint_tag(type(obj)),
             "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
@@ -563,13 +610,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
             if dataclasses.is_dataclass(obj)
             else _to_jsonable(obj)
         )
-        try:
-            _coerce(encoded, hint)
-        except (ValueError, TypeError, ArithmeticError) as exc:
-            raise TypeError(
-                f"cannot JSON-serialize {type(obj).__qualname__} {obj!r} in a field "
-                f"declared {hint.__qualname__}: no consumer could decode it ({exc})"
-            ) from None
+        _check_decodes(obj, encoded, hint)
         return encoded
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         hints = _safe_type_hints(type(obj))
@@ -1127,16 +1168,22 @@ class JsonEventSerializer:
         consumer could decode the event (the module docstring lists both).
         Keys are sorted for stable, diffable output in the outbox table.
         """
+        cls = type(event)
         if dataclasses.is_dataclass(event) and not isinstance(event, type):
             raw = {f.name: getattr(event, f.name) for f in _stored_fields(event)}
         else:
             raw = _instance_attrs(event)
-            _check_rebuildable(type(event), raw)
-        return json.dumps(
-            _to_jsonable_typed(raw, type(event)),
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
+            _check_rebuildable(cls, raw)
+        hints = _event_hints(cls)
+        try:
+            encoded = {key: _encode_field(key, value, hints.get(key)) for key, value in raw.items()}
+        except _RefusedValue as exc:
+            raise TypeError(str(exc.at(event=_event_type_name(cls)))) from None
+        try:
+            text = json.dumps(encoded, separators=(",", ":"), sort_keys=True)
+        except TypeError as exc:  # sort_keys: a dict's keys do not sort together
+            raise TypeError(f"cannot JSON-serialize {_event_type_name(cls)}: {exc}") from None
+        return text.encode("utf-8")
 
     def check_payload_size(self, data: bytes, operation: str) -> None:
         """Raise ``ConfigurationError`` when ``data`` exceeds ``max_payload_bytes``.

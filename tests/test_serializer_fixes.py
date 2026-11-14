@@ -846,6 +846,18 @@ def test_value_its_declared_type_would_reject_fails_at_serialize(event: Declared
         JsonEventSerializer().serialize(event)
 
 
+def test_a_refused_value_names_its_event_type_and_nearest_field() -> None:
+    event = Declared(item=Item("a", "many"))  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError) as excinfo:
+        JsonEventSerializer().serialize(event)
+
+    assert type(excinfo.value) is TypeError
+    assert f"str 'many' in field 'price' of {_fqcn(Declared)}: no consumer could decode it" in str(
+        excinfo.value
+    )
+
+
 @pytest.mark.parametrize(
     ("event", "expected"),
     [
