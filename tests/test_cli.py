@@ -2763,6 +2763,26 @@ def test_an_error_in_a_store_command_s_own_code_keeps_its_traceback(
     assert isinstance(result.exception, TypeError), result.output
 
 
+def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(outbox_url_app) -> None:
+    """The application's own ``connect`` listener (the usual SQLite PRAGMA
+    hook) runs while a connection opens, but its error is the application's
+    bug, not a database that could not be reached."""
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    def set_pragmas(dbapi_connection: object, record: object) -> None:
+        raise NameError("name 'undefined_helper' is not defined")
+
+    event.listen(Engine, "connect", set_pragmas)
+    try:
+        result = runner.invoke(app, ["outbox", "status"])
+    finally:
+        event.remove(Engine, "connect", set_pragmas)
+
+    assert isinstance(result.exception, NameError), result.output
+    assert "could not reach" not in result.output
+
+
 @pytest.fixture
 def outbox_url_app(make_fake_app, monkeypatch, tmp_path) -> None:
     """A fake app whose outbox store bootstrap builds from a SQLite ``outbox_url``."""
