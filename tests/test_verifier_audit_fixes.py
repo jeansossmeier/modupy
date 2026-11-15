@@ -7,6 +7,7 @@ own docstring describes.
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from textwrap import dedent
@@ -1687,3 +1688,459 @@ def test_class_name_beside_a_lowercase_module_is_not_a_submodule(
     violations = verifier.modulith_verify_module(mods[0], mods)
 
     assert [v.rule for v in violations] == ["use-contracts"]
+
+
+# ---------------------------------------------------------------------------
+# Rule 4 reads each file it follows once per verify run
+# ---------------------------------------------------------------------------
+
+
+def test_a_star_import_diamond_is_searched_once_per_file_and_name(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each file of seven layers of three star-imports every file of the next
+    layer. A name no file binds (``int()`` as a field's default) was searched
+    once per path through them, 3**7 paths, not once per file."""
+    layers, width = 7, 3
+    lib = {
+        f"lib/l{i}_{k}.py": "".join(f"from .l{i + 1}_{j} import *\n" for j in range(width))
+        for i in range(layers - 1)
+        for k in range(width)
+    }
+    lib.update(
+        {
+            f"lib/l{layers - 1}_{k}.py": "from fastapi import Depends\ndep = Depends()\n"
+            for k in range(width)
+        }
+    )
+    stars = "".join(f"from fakeapp.lib.l0_{k} import *\n" for k in range(width))
+    lookups = 0
+    real_lookup = verifier._Names._lookup
+
+    def counting(self: verifier._Names, *args: object) -> object:
+        nonlocal lookups
+        lookups += 1
+        return real_lookup(self, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(verifier._Names, "_lookup", counting)
+
+    violations = _orders_violations(
+        make_fake_app,
+        "from dataclasses import dataclass\n"
+        + stars
+        + "from fakeapp.inventory.kit import Gadget, Item\n\n"
+        "@dataclass\nclass Params:\n    a: int = int()\n    b: str = str()\n    c: float = float()\n\n"
+        "def ep(gadget: Gadget = dep, item: Item = None): ...\n",
+        extra_files={
+            **lib,
+            "lib/__init__.py": "",
+            "inventory/kit.py": "class Gadget: ...\nclass Item: ...\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Item"]
+    assert lookups < 400
+
+
+def test_a_file_many_modules_follow_is_parsed_once_per_run(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Six modules take ``Dep`` from one shared file. Each module's check read
+    that file again, so a shared file was parsed once per module in a run. A
+    new run reads it again, so it sees the file as it is then."""
+    from modulith.manager import create_plugin_manager
+
+    uses = "from typing import Annotated\nfrom fakeapp.common.markers import Dep\n"
+    uses += "from fakeapp.inventory.kit import Item\n\ndef ep(item: Annotated[Item, Dep()]): ...\n"
+    make_fake_app(
+        {**{f"m{n}": uses for n in range(6)}, "inventory": ""},
+        extra_files={
+            "common/__init__.py": "",
+            "common/markers.py": "from fastapi import Depends as Dep\n",
+            "inventory/kit.py": "class Item: ...\n",
+        },
+    )
+    parsed: list[Path] = []
+    real_parse = verifier._parse_source
+
+    def counting(path: Path) -> object:
+        parsed.append(path)
+        return real_parse(path)
+
+    monkeypatch.setattr(verifier, "_parse_source", counting)
+    mods = [*(_module(f"m{n}") for n in range(6)), _module("inventory")]
+
+    plugins = create_plugin_manager(load_entrypoints=False, load_builtins=True)
+
+    violations = verifier.collect_violations(mods, plugins)
+
+    assert violations == []
+    assert [path.name for path in parsed].count("markers.py") == 1
+
+    next(path for path in parsed if path.name == "markers.py").write_text("Dep = object\n")
+    parsed.clear()
+
+    violations = verifier.collect_violations(mods, plugins)
+
+    assert sorted(v.message.split(" from ")[0] for v in violations) == [
+        f"m{n} imports type(s) Item" for n in range(6)
+    ]
+    assert [path.name for path in parsed].count("markers.py") == 1
+
+
+# ---------------------------------------------------------------------------
+# A model base is the class its name holds when the subclass's class statement runs
+# ---------------------------------------------------------------------------
+
+
+def test_a_class_statement_in_a_function_or_over_its_own_name_reads_the_base_python_reads(
+    make_fake_app,
+) -> None:
+    """A ``class`` statement in a function body runs when the function is
+    called, after the module defined a model base below it; ``class
+    Shared(Shared)`` reads the imported model before the new class takes its
+    name. Both were read in source order as of no model, so FastAPI's class
+    shortcut looked like plain type imports; a base the module rebinds to a
+    plain class before the call still makes a plain class."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from pydantic import BaseModel
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        from .base import Shared
+
+        def make():
+            class Params(Base):
+                alpha: Annotated[Alpha, Depends()]
+            return Params
+
+        class Base(BaseModel):
+            pass
+
+        class Shared(Shared):
+            pass
+
+        class Paging(Shared):
+            bravo: Annotated[Bravo, Depends()]
+
+        def later():
+            class Plain(Gone):
+                charlie: Annotated[Charlie, Depends()]
+            return Plain
+
+        class Gone(BaseModel):
+            pass
+
+        class Gone:
+            pass
+        """,
+        extra_files={
+            "orders/base.py": "from pydantic import BaseModel\nclass Shared(BaseModel): ...\n"
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Charlie"]
+
+
+def test_a_model_base_chain_through_an_import_cycle_is_a_model(make_fake_app) -> None:
+    """``a`` defines a model, then imports ``Params(Shared)`` from ``b``, which
+    imports that model back from ``a``. Reading ``a``'s classes all at once
+    while ``b`` was still being read made ``X(Params)`` of no kind for the
+    rest of the run, so the model ``Y(X)`` looked like a plain class."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Alpha
+
+        from .a import X
+
+        class Y(X):
+            alpha: Annotated[Alpha, Depends()]
+        """,
+        extra_files={
+            "orders/a.py": "from pydantic import BaseModel\nclass Shared(BaseModel): ...\n"
+            "from .b import Params\nclass X(Params): ...\n",
+            "orders/b.py": "from .a import Shared\nclass Params(Shared): ...\n",
+        },
+    )
+
+    assert violations == []
+
+
+def test_a_chain_past_the_follow_limit_is_cut_with_a_warning(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A model-base chain through 99 files is followed; one through 200 runs
+    past Python's stack, and was cut without a word. It is now cut at the
+    follow limit with one warning and read as of no model, so its field's
+    type is flagged, as for any base verify cannot read."""
+    lib: dict[str, str] = {"lib/__init__.py": ""}
+    for chain, depth in (("near", 99), ("far", 200)):
+        for i in range(depth):
+            last = i == depth - 1
+            lib[f"lib/{chain}{i}.py"] = (
+                "from pydantic import BaseModel as B\nclass M(B): ...\n"
+                if last
+                else f"from .{chain}{i + 1} import M as B\nclass M(B): ...\n"
+            )
+    with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+        violations = _orders_violations(
+            make_fake_app,
+            """
+            from typing import Annotated
+
+            from fastapi import Depends
+            from fakeapp.inventory.models import Alpha, Bravo
+            from fakeapp.lib.far0 import M as Far
+            from fakeapp.lib.near0 import M as Near
+
+            class Followed(Near):
+                alpha: Annotated[Alpha, Depends()]
+
+            class Cut(Far):
+                bravo: Annotated[Bravo, Depends()]
+            """,
+            extra_files=lib,
+        )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Bravo"]
+    warnings = [r.getMessage() for r in caplog.records if "past the limit" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "100 files deep" in warnings[0]
+
+
+# ---------------------------------------------------------------------------
+# A field's postponed annotation resolves where FastAPI's class reads it
+# ---------------------------------------------------------------------------
+
+
+def test_a_postponed_field_annotation_resolves_where_its_class_reads_it(make_fake_app) -> None:
+    """Under ``from __future__ import annotations`` every field annotation
+    was read in the module's globals. pydantic reads a model's in its class
+    body, then in the names of the scope its ``class`` statement runs in, then
+    the module; a ``NamedTuple``'s or pydantic dataclass's is never resolved,
+    so FastAPI never calls its class. A ``dataclasses`` dataclass's, and a
+    route or dependency parameter's, are read in the module's globals."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from __future__ import annotations
+
+        from dataclasses import dataclass
+        from typing import Annotated, NamedTuple
+
+        from fastapi import Depends
+        from pydantic import BaseModel
+        from pydantic.dataclasses import dataclass as pydantic_dataclass
+        from fakeapp.inventory.models import (
+            Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf, Hotel, India,
+        )
+
+        class Local(BaseModel):
+            from fastapi import Security
+            alpha: Annotated[Alpha, Security()]
+
+        def make():
+            from fastapi import Security
+            class Params(BaseModel):
+                bravo: Annotated[Bravo, Security()]
+            return Params
+
+        class Outer:
+            from fastapi import Security
+            class Params(BaseModel):
+                charlie: Annotated[Charlie, Security()]
+
+        def shadow():
+            Depends = object
+            class Params(BaseModel):
+                delta: Annotated[Delta, Depends()]
+            return Params
+
+        def outer():
+            from fastapi import Security
+            def make():
+                class Params(BaseModel):
+                    echo: Annotated[Echo, Security()]
+                return Params
+            return make()
+
+        class Pair(NamedTuple):
+            foxtrot: Annotated[Foxtrot, Depends()]
+
+        @pydantic_dataclass
+        class Shape:
+            golf: Annotated[Golf, Depends()]
+
+        @dataclass
+        class Plain:
+            from fastapi import Security
+            hotel: Annotated[Hotel, Security()]
+
+        class Dep(BaseModel):
+            from fastapi import Security
+            def __init__(self, india: Annotated[India, Security()]):
+                super().__init__()
+        """,
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Delta, Echo, Foxtrot, Golf, Hotel, India"
+    ]
+
+
+# ---------------------------------------------------------------------------
+# A star import takes what Python's takes, and a package's own name comes first
+# ---------------------------------------------------------------------------
+
+
+def test_a_star_import_takes_the_names_python_takes(make_fake_app) -> None:
+    """A star import of the app's own module read every name it binds, and
+    the last such star that bound a name won over any import. Python takes
+    only the names a literal ``__all__`` lists (a ``_`` name too, a tuple,
+    ``+=`` or one built some other way, read as none), and a star after an
+    import rebinds the name. ``from .sub import deps`` reads the package's
+    own ``deps`` before its submodule, unless the package imports that."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import *
+        from fakeapp.inventory.models import (
+            Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf, Hotel,
+        )
+
+        from .omits import *
+        from .listed import *
+        from .grown import *
+        from .computed import *
+        from .shown import *
+        from .hidden import *
+        from .rebinds import *
+        from .sub import deps
+        from .sub2 import mod
+
+        def a(alpha: Annotated[Alpha, Omitted()]): ...
+        def b(bravo: Annotated[Bravo, _Private()]): ...
+        def c(charlie: Annotated[Charlie, Grown()]): ...
+        def d(delta: Annotated[Delta, Computed()]): ...
+        def e(echo: Annotated[Echo, Shown()]): ...
+        def f(foxtrot: Annotated[Foxtrot, Security()]): ...
+        def g(golf: Annotated[Golf, deps.Depends()]): ...
+        def h(hotel: Annotated[Hotel, mod.Depends()]): ...
+        """,
+        extra_files={
+            "orders/omits.py": "from fastapi import Depends as Omitted, Query\n__all__ = ['Query']\n",
+            "orders/listed.py": "from fastapi import Depends as _Private\n__all__ = ('_Private',)\n",
+            "orders/grown.py": "from fastapi import Depends as Grown, Query\n"
+            "__all__ = ['Query']\n__all__ += ['Grown']\n",
+            "orders/computed.py": "from fastapi import Depends as Computed\n"
+            "__all__ = [name for name in dir() if not name.startswith('_')]\n",
+            "orders/shown.py": "from fastapi import Depends as Shown\n",
+            "orders/hidden.py": "Shown = object\n__all__ = []\n",
+            "orders/rebinds.py": "Security = object\n",
+            "orders/sub/__init__.py": "class deps:\n    Depends = staticmethod(lambda: None)\n",
+            "orders/sub/deps.py": "from fastapi import Depends\n",
+            "orders/sub2/__init__.py": "from . import mod\n",
+            "orders/sub2/mod.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Alpha, Foxtrot, Golf"
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Defaults and marker variables FastAPI accepts, and a function's global rebinding
+# ---------------------------------------------------------------------------
+
+
+def test_the_defaults_and_marker_variables_fastapi_accepts_name_its_class(make_fake_app) -> None:
+    """FastAPI refuses pydantic 2's ``Field()`` default beside a marker in
+    ``Annotated``, not pydantic.v1's. A star import of FastAPI 0.163's params
+    module binds ``dataclasses.field``; a marker variable assigned with an
+    annotation or in a chain, or read as a module's attribute, holds its
+    call; and ``Gadget | Gadget`` is ``Gadget``. Each read as no marker."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from fastapi.params import *
+
+        from dataclasses import dataclass
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from pydantic.fields import Field as F
+        from pydantic.v1 import Field as V1Field
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf
+
+        from . import markers
+
+        annotated: object = Depends()
+        first = second = Depends()
+
+        @dataclass
+        class Params:
+            alpha: Alpha = field(default=Depends())
+
+        def a(bravo: Annotated[Bravo, Security()] = V1Field(None)): ...
+        def b(charlie: Annotated[Charlie, Depends()] = F(None)): ...
+        def c(delta: Delta = annotated): ...
+        def d(echo: Echo = second): ...
+        def e(foxtrot: Annotated[Foxtrot, markers.shared]): ...
+        def f(golf: Golf | Golf = Depends()): ...
+        """,
+        extra_files={"orders/markers.py": "from fastapi import Depends\nshared = Depends()\n"},
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Charlie"]
+
+
+def test_a_global_rebinding_counts_once_its_function_may_have_run(make_fake_app) -> None:
+    """A function's ``global`` rebinding of an imported marker made it
+    unknown everywhere, though a function nothing names never runs. It
+    counts in the function itself, and anywhere once the file names the
+    function, which may then call it before a route is registered."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from fastapi import Depends as Called
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        def reset():
+            global Depends
+            Depends = None
+
+        def ep(alpha: Annotated[Alpha, Depends()]): ...
+
+        def setup():
+            global Security
+            Security = object
+            def inner(bravo: Annotated[Bravo, Security()]): ...
+            return inner
+
+        def swap():
+            global Called
+            Called = object
+
+        swap()
+
+        def later(charlie: Annotated[Charlie, Called()]): ...
+        """,
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Bravo, Charlie"
+    ]
