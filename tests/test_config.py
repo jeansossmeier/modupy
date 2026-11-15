@@ -593,13 +593,13 @@ def test_inferred_broker_warning_redacts_adversarial_urls(
         assert secret not in joined
 
 
-def test_broker_url_redaction_masks_all_userinfo_query_values_and_fragment() -> None:
+def test_broker_url_redaction_masks_all_userinfo_the_query_and_fragment() -> None:
     redacted = _redact_broker_url(
         "postgresql://alice:password@db/prod"
         "?sslmode=verify-full&application_name=orders#client-certificate"
     )
 
-    assert redacted == ("postgresql://***@db/prod?sslmode=%2A%2A%2A&application_name=%2A%2A%2A#***")
+    assert redacted == "postgresql://***@db/prod?***#***"
 
 
 @pytest.mark.parametrize(
@@ -689,12 +689,15 @@ def test_a_url_in_a_message_loses_its_password_whatever_its_user_name_holds(
     user: str, password: str
 ) -> None:
     """SQLAlchemy reads a raw "@", "?", "#" or "[" in a user name (Azure's
-    ``admin@server`` form among them)."""
+    ``admin@server`` form among them). urllib reads a "?" or "#" there as the
+    start of a query or fragment, which may run on past a space, so the rest
+    of the message is masked too."""
     from modulith.config import _redact_urls
 
     text = f"connect to postgresql+asyncpg://{user}:{password}@db/app failed"
 
-    assert _redact_urls(text) == "connect to <redacted broker URL> failed"
+    tail = "" if "?" in user or "#" in user else " failed"
+    assert _redact_urls(text) == f"connect to <redacted broker URL>{tail}"
 
 
 @pytest.mark.parametrize(
@@ -800,6 +803,69 @@ def test_a_raw_password_s_tail_is_never_shown_whatever_follows_its_first_word(
     from modulith.config import _redact_urls
 
     assert _redact_urls(text) == redacted
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        # A query value may hold a quote, a space, an "&" or a line break.
+        (
+            "connect to postgresql+psycopg://app@db/app?password=SECa'SECb failed",
+            "connect to postgresql+psycopg://***@db/app?***",
+        ),
+        (
+            'connect to postgresql+psycopg://app@db/app?password=SECa"SECb failed',
+            "connect to postgresql+psycopg://***@db/app?***",
+        ),
+        (
+            "connect to postgresql+psycopg://app@db/app?password=SECa SECb failed",
+            "connect to postgresql+psycopg://***@db/app?***",
+        ),
+        (
+            "connect to postgresql+psycopg://app@db/app?password=SECa&SECb failed",
+            "connect to postgresql+psycopg://***@db/app?***",
+        ),
+        ("redis://cache/0?password=SECa\nSECb failed", "redis://cache/0?***"),
+        # ... or an "@": the URL is masked whole, its query with it.
+        (
+            "connect to redis://cache:6379/0?password=SECa@ SECb failed",
+            "connect to <redacted broker URL>",
+        ),
+        ("connect to redis://cache?password=:@-\nSECb failed", "connect to <redacted broker URL>"),
+        # A path may hold a space.
+        (
+            "Error connecting to unix:///run/my redis/r.sock?password=SECa failed",
+            "Error connecting to unix:///run/my redis/r.sock?***",
+        ),
+        # A later URL's query is its own: the first URL's text stays shown.
+        (
+            "unix://cache/app then redis://alice:SECa@primary:0?host=x",
+            "unix://cache/app then redis://***@primary:0?***",
+        ),
+        # A password may hold a line break, after a user name with a space too.
+        (
+            "connect to redis://:SECa\nSECb@cache:6379 failed",
+            "connect to redis://***@cache:6379 failed",
+        ),
+        (
+            "connect to postgresql+asyncpg://my user:SECa\nSECb@db.example.com failed",
+            "connect to <redacted broker URL> failed",
+        ),
+        ("rediss://cache/app,redis://my user:SECa\nSECb@db failed", "<redacted broker URL> failed"),
+        (
+            "connect to redis://:SECa@x\nSECb@cache:6379 failed",
+            "connect to <redacted broker URL> failed",
+        ),
+        # A "?" past the host with nothing after it hides nothing.
+        ("connect to redis://cache:6379 refused. Is it up?", None),
+    ],
+)
+def test_a_secret_is_masked_past_a_space_quote_ampersand_or_line_break(
+    text: str, redacted: str | None
+) -> None:
+    from modulith.config import _redact_urls
+
+    assert _redact_urls(text) == (text if redacted is None else redacted)
 
 
 _PROCESSES_DATABASE = {"topology": "processes", "broker": "database"}

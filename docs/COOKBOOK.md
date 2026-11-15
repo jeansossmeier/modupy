@@ -392,7 +392,7 @@ store. Apply the packaged migrations with `modulith migrate`. It migrates
 `outbox_url` by default, swapping the async driver for the sync one Alembic
 runs on (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`,
 `+aiomysql` `+pymysql`), and prints the target with its user name, password
-and query values masked:
+and query masked:
 
 ```bash
 modulith migrate                          # to head, on outbox_url

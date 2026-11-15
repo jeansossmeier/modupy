@@ -29,7 +29,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ._claims import VALID_CLAIM_STRATEGIES
 from .brokers import _split_broker_target
@@ -310,13 +310,11 @@ def _redact_broker_url(url: object) -> str:
                 return "<redacted broker URL>"
             netloc = f"***@{host}"
 
-        query = urlencode(
-            [(key, "***") for key, _value in parse_qsl(parsed.query, keep_blank_values=True)]
-        )
         # Not urlunsplit: it drops an empty authority, turning sqlite:///a.db into sqlite:/a.db.
+        # The query is masked whole: a raw "&" in a secret value would show its tail as a key.
         return (
             f"{parsed.scheme}://{netloc}{parsed.path}"
-            + (f"?{query}" if query else "")
+            + ("?***" if parsed.query else "")
             + ("#***" if parsed.fragment else "")
         )
     except (TypeError, ValueError, UnicodeError):
@@ -326,26 +324,38 @@ def _redact_broker_url(url: object) -> str:
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _WORD_END = re.compile(r"[\s'\"]")
 _PORT_END = re.compile(r"[\s'\"/?#]")
+_QUERY_START = re.compile(r"[?#]")
 
 
 def _redact_urls(text: str) -> str:
     """Redact every URL in an error message (see ``_redact_broker_url``).
 
-    A raw password may hold anything but a line break: a space, a quote, a
-    "/", an "@", even "scheme://"; a user name anything but a "/", an "@"
-    included. So once a ":" follows a URL's user name, its userinfo may end
-    at any later "@" on the line. It reads as
-    credentials only when the line holds one such "@" and the text after
-    the ":" cannot be a port followed by words ("cache:6379. Ask
+    A raw password may hold anything: a space, a quote, a "/", an "@", a
+    line break, even "scheme://"; a user name anything but a "/", an "@"
+    included. So once a ":" follows a URL's user name on its line, its
+    userinfo may end at any later "@" in the text. It reads as credentials
+    only when the text holds one such "@" and the text after the ":"
+    cannot be a port followed by words ("cache:6379. Ask
     ops@example.com"); otherwise the URL is masked whole through the last
-    "@" and the host after it, never shown under the wrong host.
+    "@" and the host after it, never shown under the wrong host. A path may
+    hold a space, and a query or fragment a space, a quote, an "&" or a
+    line break, so the text after the first "?" or "#" past the host is
+    masked to its end.
     """
     parts: list[str] = []
     end = 0
     while match := _SCHEME.search(text, end):
         parts.append(text[end : match.start()])
-        rendered, end = _redact_url_at(text, match)
+        rendered, end, host = _redact_url_at(text, match)
         parts.append(rendered)
+        query = _QUERY_START.search(text, host)
+        later = _SCHEME.search(text, end)
+        # A "?" or "#" past the next URL's scheme is that URL's own.
+        if query is None or query.end() == len(text) or (later and later.start() < query.start()):
+            continue
+        if query.start() >= end:
+            parts.append(f"{text[end : query.end()]}***")
+        return "".join(parts)
     return "".join(parts) + text[end:]
 
 
@@ -363,21 +373,25 @@ def _may_be_a_port(text: str) -> bool:
     return bool(after) and not after[0].isalpha() and _PORT_END.search(after) is not None
 
 
-def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int]:
-    """Render the URL whose ``scheme://`` is ``match``, and where it ends."""
+def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int, int]:
+    """Render the URL whose ``scheme://`` is ``match``, where it ends, and
+    where its query may start: past its host, or past its scheme when it is
+    masked whole."""
     start = match.end()
-    line_end = text.find("\n", start)
-    rest = text[start : len(text) if line_end < 0 else line_end]
-    colon = rest.find(":")
-    word = rest[: _word_end(rest)]
-    at = rest.find("@", colon + 1) if colon >= 0 else -1
+    line = text[start:].partition("\n")[0]
+    colon = line.find(":")
+    word = line[: _word_end(line)]
     head = word[:colon] if 0 <= colon < len(word) else word
-    # A password ends at an "@" after the ":". A user name may hold anything
-    # but a "/", where SQLAlchemy and urllib both end it.
+    # A password ends at an "@" after the ":", on its line or a later one. A
+    # user name may hold anything but a "/", where SQLAlchemy and urllib end it.
+    rest = text[start:] if colon >= 0 and "/" not in line[:colon] else line
+    at = rest.find("@", colon + 1) if colon >= 0 else -1
     if at < 0 or "/" in head:
         end = start + len(word)
-        if not (_SCHEME.search(word) and "@" in rest[len(word) :]):
-            return _redact_broker_url(text[match.start() : end]), end
+        if not (_SCHEME.search(word) and "@" in text[end:]):
+            return _redact_broker_url(text[match.start() : end]), end, start
+        # The URL inside the word may have a password, on this line or a later one.
+        rest = text[start:]
     # "?", "#" or "[" may also start a query, a fragment or an IPv6 host.
     elif (
         colon < len(word)
@@ -386,8 +400,14 @@ def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int]:
         and not _may_be_a_port(rest[colon + 1 : at])
     ):
         host = rest[at + 1 : _word_end(rest, at + 1)]
-        return _redact_broker_url(f"{match.group()}***@{host}"), start + at + 1 + len(host)
-    return "<redacted broker URL>", start + _word_end(rest, rest.rfind("@") + 1)
+        return (
+            _redact_broker_url(f"{match.group()}***@{host}"),
+            start + at + 1 + len(host),
+            start + at + 1,
+        )
+    # Its query may start before an "@" or a ":" in one of its values, or in
+    # what SQLAlchemy reads as its user name, where urllib ends it at a "?".
+    return "<redacted broker URL>", start + _word_end(rest, rest.rfind("@") + 1), start
 
 
 _SQLALCHEMY_USERINFO = re.compile(r"[^:/]*(?::[^@]*)?@")

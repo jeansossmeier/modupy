@@ -158,7 +158,7 @@ password written without `@host` after it becomes.
   by default, swapping the async driver for the sync one Alembic runs on
   (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`, `+aiomysql`
   and `+asyncmy` `+pymysql`), and prints the target with its user name,
-  password and query values masked. A driver that is not installed or an
+  password and query masked. A driver that is not installed or an
   unparsable URL fails in one line with exit 1. The same
   migration chain also creates the `broker_*` tables of the database broker,
   which stay unused unless you select that broker.
@@ -1682,7 +1682,7 @@ Step 6 depends on the broker:
   `modulith broker drop-group modulith-<module>` with the same broker
   configuration and environment as the service. It first prints the store
   it acts on (the SHM SQLite path, or the database URL with its user name,
-  password and query values masked) and exits non-zero without creating anything when that store or
+  password and query masked) and exits non-zero without creating anything when that store or
   its broker tables do not exist. It removes the group's subscriptions and
   deletes its pending and claimed messages (they are not delivered); the
   next prune reclaims the publications they held. On the SHM broker, a

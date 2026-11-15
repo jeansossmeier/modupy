@@ -5154,7 +5154,7 @@ def test_broker_commands_mask_query_string_secrets_in_the_store_they_name(
     assert result.exit_code == 1, result.output
     assert "no database broker tables" in result.output
     assert "hunter2" not in result.output
-    assert f"{db_file}?password=%2A%2A%2A" in result.output
+    assert f"{db_file}?***" in result.output
 
 
 def _seed_dead_delivery(url: str) -> str:
@@ -5835,23 +5835,22 @@ def test_the_database_broker_store_line_shows_no_part_of_a_password() -> None:
         ("sqlite+aiosqlite:///relative.db", "sqlite+aiosqlite:///relative.db"),
         ("sqlite+aiosqlite:////abs/path.db", "sqlite+aiosqlite:////abs/path.db"),
         ("sqlite+aiosqlite://", "sqlite+aiosqlite://"),
-        (
-            "sqlite+aiosqlite:///relative.db?password=secret",
-            "sqlite+aiosqlite:///relative.db?password=%2A%2A%2A",
-        ),
+        ("sqlite+aiosqlite:///relative.db?password=secret", "sqlite+aiosqlite:///relative.db?***"),
         # A "#" ends the path; what follows it, the query included, is hidden.
         ("sqlite+aiosqlite:///a#b.db?password=secret", "sqlite+aiosqlite:///a#***"),
         (
             "postgresql+psycopg://user:s3cret@db.example:5432/app?access_key=abc&sslmode=require",
-            "postgresql+psycopg://***@db.example:5432/app?access_key=%2A%2A%2A&sslmode=%2A%2A%2A",
+            "postgresql+psycopg://***@db.example:5432/app?***",
         ),
+        # A raw "&" in a secret value would show its tail as a key.
+        ("redis://cache:6379/0?password=SECa&SECb", "redis://cache:6379/0?***"),
     ],
 )
 def test_the_store_and_migrate_lines_keep_the_url_form_and_hide_every_secret(
     url: str, expected: str
 ) -> None:
     """The database broker's store line and `migrate`'s success line hide the user
-    name and every query value, whatever its key is named."""
+    name and the whole query."""
     from modulith.cli import _redact_broker_url
 
     assert _redact_broker_url(url) == expected
