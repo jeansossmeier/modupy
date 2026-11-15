@@ -27,7 +27,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ._claims import VALID_CLAIM_STRATEGIES
 from .brokers import _split_broker_target
@@ -308,9 +308,15 @@ def _redact_broker_url(url: object) -> str:
                 return "<redacted broker URL>"
             netloc = f"***@{host}"
 
-        query = [(key, "***") for key, _value in parse_qsl(parsed.query, keep_blank_values=True)]
-        fragment = "***" if parsed.fragment else ""
-        return urlunsplit((parsed.scheme, netloc, parsed.path, urlencode(query), fragment))
+        query = urlencode(
+            [(key, "***") for key, _value in parse_qsl(parsed.query, keep_blank_values=True)]
+        )
+        # Not urlunsplit: it drops an empty authority, turning sqlite:///a.db into sqlite:/a.db.
+        return (
+            f"{parsed.scheme}://{netloc}{parsed.path}"
+            + (f"?{query}" if query else "")
+            + ("#***" if parsed.fragment else "")
+        )
     except (TypeError, ValueError, UnicodeError):
         return "<redacted broker URL>"
 

@@ -63,6 +63,7 @@ from .config import (
     ConfigurationError,
     _find_pyproject,
     _read_pyproject_bytes,
+    _redact_broker_url,
     _redact_urls,
     load_configuration,
 )
@@ -1928,7 +1929,7 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
 def _store_location(broker: Any, scheme: str) -> str:
     """Where a broker command says its store is; a database URL has its secrets masked."""
     location: str = broker.store_location
-    return _masked_url(location) if scheme == "database" else location
+    return _redact_broker_url(location) if scheme == "database" else location
 
 
 def _plain_seconds(value: float) -> str:
@@ -2515,32 +2516,6 @@ def _migration_url(url: str) -> str:
     return f"{scheme}{separator}{rest}"
 
 
-def _masked_url(url: str) -> str:
-    from urllib.parse import parse_qsl, urlparse
-
-    from sqlalchemy.engine import make_url
-
-    masked_base = make_url(url).render_as_string(hide_password=True)
-
-    # A database URL has no fragment; a "#" belongs to the database name, and
-    # treating it as one would hide the query, secrets included, from masking.
-    parsed = urlparse(masked_base, allow_fragments=False)
-    if not parsed.query:
-        return masked_base
-
-    secret_words = ("password", "passwd", "pwd", "secret", "token", "apikey", "api_key")
-    params = parse_qsl(parsed.query, keep_blank_values=True)
-
-    masked_params = [
-        (k, "***" if any(word in k.lower() for word in secret_words) else v) for k, v in params
-    ]
-
-    new_query = "&".join(f"{k}={v}" for k, v in masked_params)
-    # Swap the query in place: urlunparse drops the empty authority, turning
-    # sqlite:///relative.db into sqlite:/relative.db.
-    return masked_base.replace(f"?{parsed.query}", f"?{new_query}", 1)
-
-
 @app.command()
 def migrate(
     revision: str = typer.Argument("head", help="Target revision (default: head)"),
@@ -2595,7 +2570,7 @@ def migrate(
     except (CommandError, SQLAlchemyError, ConfigurationError, ImportError, ValueError) as exc:
         typer.echo(f"error: migration failed: {_redact_urls(str(exc))}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(f"migrated {_masked_url(target)} to {revision}")
+    typer.echo(f"migrated {_redact_broker_url(target)} to {revision}")
 
 
 # ---------------------------------------------------------------------------

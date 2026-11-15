@@ -288,7 +288,7 @@ lives in. With it set, modupy binds the outbox store for you.
 
 Run the packaged schema migration. `modulith migrate` applies it to
 `outbox_url`, swapping the async driver for the sync one Alembic runs on, and
-prints the target with the password masked:
+prints the target with its user name, password and query values masked:
 
 ```bash
 modulith migrate

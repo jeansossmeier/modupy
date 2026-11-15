@@ -4884,7 +4884,7 @@ def test_broker_commands_mask_query_string_secrets_in_the_store_they_name(
     assert result.exit_code == 1, result.output
     assert "no database broker tables" in result.output
     assert "hunter2" not in result.output
-    assert f"{db_file}?password=***" in result.output
+    assert f"{db_file}?password=%2A%2A%2A" in result.output
 
 
 def _seed_dead_delivery(url: str) -> str:
@@ -5545,96 +5545,46 @@ def test_migrate_reads_the_outbox_url_environment_variable(tmp_path, monkeypatch
     assert _sqlite_revision(db_file) == _packaged_head()
 
 
-def test_masked_url_hides_only_the_password() -> None:
-    from modulith.cli import _masked_url
+def test_the_database_broker_store_line_shows_no_part_of_a_password() -> None:
+    """SQLAlchemy ends a password at its first "@" and reads the rest as the host."""
+    from modulith.adapters.db_broker import DatabaseBroker
+    from modulith.cli import _store_location
 
-    masked = _masked_url("postgresql+psycopg://user:s3cret@db.example/app?sslmode=require")
+    broker = DatabaseBroker(
+        url="postgresql+asyncpg://app:SECa@SECb@127.0.0.1:1/app?access_key=SECc"
+    )
 
-    assert masked == "postgresql+psycopg://user:***@db.example/app?sslmode=require"
+    shown = _store_location(broker, "database")
 
-
-def test_masked_url_hides_query_parameter_password() -> None:
-    from modulith.cli import _masked_url
-
-    masked = _masked_url("postgresql+psycopg://user@db.example/app?password=secret&sslmode=require")
-
-    assert masked == "postgresql+psycopg://user@db.example/app?password=***&sslmode=require"
-    assert "secret" not in masked
-    assert "sslmode=require" in masked
-
-
-def test_masked_url_hides_secret_query_parameters() -> None:
-    from modulith.cli import _masked_url
-
-    test_cases = [
-        ("postgresql://host/db?token=abc123", "token=***"),
-        ("postgresql://host/db?secret=xyz", "secret=***"),
-        ("postgresql://host/db?apikey=key123", "apikey=***"),
-        ("postgresql://host/db?api_key=key456", "api_key=***"),
-        ("postgresql://host/db?passwd=pass123", "passwd=***"),
-        ("postgresql://host/db?pwd=pass456", "pwd=***"),
-        ("postgresql://host/db?PASSWORD=upper", "PASSWORD=***"),
-        ("postgresql://host/db?Token=mixed", "Token=***"),
-        ("postgresql://host/db?sslpassword=keypass", "sslpassword=***"),
-    ]
-
-    for url, expected_hidden in test_cases:
-        masked = _masked_url(url)
-        assert expected_hidden in masked, f"Failed for {url}"
-
-
-def test_masked_url_keeps_non_secret_query_parameters_visible() -> None:
-    from modulith.cli import _masked_url
-
-    masked = _masked_url("postgresql://user@host/db?password=secret&sslmode=require&pool_size=10")
-
-    assert "password=***" in masked
-    assert "sslmode=require" in masked
-    assert "pool_size=10" in masked
-    assert "secret" not in masked
-    assert "require" in masked
-    assert "10" in masked
+    assert [secret for secret in ("SECa", "SECb", "SECc") if secret in shown] == [], shown
 
 
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
+        ("sqlite+aiosqlite:///relative.db", "sqlite+aiosqlite:///relative.db"),
+        ("sqlite+aiosqlite:////abs/path.db", "sqlite+aiosqlite:////abs/path.db"),
+        ("sqlite+aiosqlite://", "sqlite+aiosqlite://"),
         (
             "sqlite+aiosqlite:///relative.db?password=secret",
-            "sqlite+aiosqlite:///relative.db?password=***",
+            "sqlite+aiosqlite:///relative.db?password=%2A%2A%2A",
         ),
-        ("sqlite+aiosqlite:///relative.db", "sqlite+aiosqlite:///relative.db"),
+        # A "#" ends the path; what follows it, the query included, is hidden.
+        ("sqlite+aiosqlite:///a#b.db?password=secret", "sqlite+aiosqlite:///a#***"),
         (
-            "sqlite+aiosqlite:////abs/path.db?password=secret",
-            "sqlite+aiosqlite:////abs/path.db?password=***",
-        ),
-        ("sqlite+aiosqlite://", "sqlite+aiosqlite://"),
-        ("sqlite+aiosqlite://?password=secret", "sqlite+aiosqlite://?password=***"),
-        (
-            "postgresql+psycopg://user:s3cret@db.example:5432/app?token=abc&sslmode=require",
-            "postgresql+psycopg://user:***@db.example:5432/app?sslmode=require&token=***",
-        ),
-        (
-            "redis://user:s3cret@cache.example:6379/0?password=secret",
-            "redis://user:***@cache.example:6379/0?password=***",
+            "postgresql+psycopg://user:s3cret@db.example:5432/app?access_key=abc&sslmode=require",
+            "postgresql+psycopg://***@db.example:5432/app?access_key=%2A%2A%2A&sslmode=%2A%2A%2A",
         ),
     ],
 )
-def test_masked_url_keeps_the_url_form_and_hides_secrets(url: str, expected: str) -> None:
-    from modulith.cli import _masked_url
+def test_the_store_and_migrate_lines_keep_the_url_form_and_hide_every_secret(
+    url: str, expected: str
+) -> None:
+    """The database broker's store line and `migrate`'s success line hide the user
+    name and every query value, whatever its key is named."""
+    from modulith.cli import _redact_broker_url
 
-    assert _masked_url(url) == expected
-
-
-def test_masked_url_hides_query_secrets_after_a_hash_in_the_file_name() -> None:
-    """SQLAlchemy 2.0 renders the ``#`` as is and 2.1 as ``%23``; either way the
-    query after it is masked."""
-    from modulith.cli import _masked_url
-
-    masked = _masked_url("sqlite+aiosqlite:///a#b.db?password=secret")
-
-    assert "secret" not in masked
-    assert masked.endswith("b.db?password=***")
+    assert _redact_broker_url(url) == expected
 
 
 def test_migrate_failure_reports_an_error_without_leaking_the_password(
