@@ -16,6 +16,11 @@ from modulith.config import ConfigurationError
     ("url", "reason"),
     [
         ("postgresql+asyncpg://app:SECa@SECb@127.0.0.1:1/app", "cannot be read as written"),
+        (
+            "postgresql+asyncpg://app@127.0.0.1:1/app?application_name=me@box&password=SECa",
+            "cannot be read as written",
+        ),
+        ("mysql+aiomysql://127.0.0.1:1/app?password=SECa@SECb", "cannot be read as written"),
         ("postgresql+asyncpg://app:SECa", "its port is not a number"),
     ],
 )

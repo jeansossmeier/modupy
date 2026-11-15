@@ -808,6 +808,25 @@ def test_a_raw_password_s_tail_is_never_shown_whatever_follows_its_first_word(
 @pytest.mark.parametrize(
     ("text", "redacted"),
     [
+        (
+            "error: postgresql+psycopg://h:x/a b?x=me@box&sslpassword=SECa failed",
+            "error: <redacted broker URL>",
+        ),
+        ("connect to redis://h:x?k=me@SECb failed", "connect to <redacted broker URL>"),
+    ],
+)
+def test_a_port_that_is_not_a_number_then_a_query_holding_an_at_is_masked_whole(
+    text: str, redacted: str
+) -> None:
+    """SQLAlchemy reads "x/a b?x=me" as a password and the query's tail as the host."""
+    from modulith.config import _redact_urls
+
+    assert _redact_urls(text) == redacted
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
         # A query value may hold a quote, a space, an "&" or a line break.
         (
             "connect to postgresql+psycopg://app@db/app?password=SECa'SECb failed",
@@ -903,6 +922,48 @@ _PROCESSES_REDIS = {"topology": "processes", "broker": "redis-streams"}
         ),
         # SQLAlchemy ends a user name at a "/", reading it as the host.
         ("outbox_url", {"outbox_url": "postgresql+psycopg://SECa/SECb:pw@db/app"}, {}),
+        # With no password, SQLAlchemy reads the host's port, path or query up
+        # to the next "@" as the password, and the text after it as the host.
+        (
+            "outbox_url",
+            {
+                "outbox_url": "postgresql+asyncpg://app@127.0.0.1:5432/appdb"
+                "?application_name=me@box&password=SECa"
+            },
+            {},
+        ),
+        (
+            "MODULITH_BROKER_URL",
+            {"topology": "processes"},
+            {"MODULITH_BROKER_URL": "postgresql+psycopg://127.0.0.1:5432/app?password=SECa@SECb"},
+        ),
+        (
+            "MODULITH_BROKER_DSN",
+            _PROCESSES_DATABASE,
+            {"MODULITH_BROKER_DSN": "mysql+aiomysql://app@db:3306/app?password=SECa@SECb"},
+        ),
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://db:5432/SECa@SECb"}, {}),
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://db:x/app?password=SECa@SECb"}, {}),
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://[::1]:5432/SECa@SECb"}, {}),
+        (
+            "broker_options.url",
+            {
+                **_PROCESSES_DATABASE,
+                "broker_options": {"url": "postgresql+asyncpg://app@[::1]:1/d?password=SECa@SECb"},
+            },
+            {},
+        ),
+        # ... or the host and its query or fragment as the user name.
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://alice@cache?password=SECa@SECb"}, {}),
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://alice@cache#SECa@SECb"}, {}),
+        # The same text may be a password: a raw "?" in one, or digits and a "/".
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:SECa?SECb@db/app"}, {}),
+        (
+            "broker_options.url",
+            {**_PROCESSES_DATABASE, "broker_options": {"url": "mysql+aiomysql://app:a/b?c@db/app"}},
+            {},
+        ),
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:5432/SECa@db/app"}, {}),
         # redis-py ends the userinfo at the first "/", "?" or "#".
         ("REDIS_URL", _PROCESSES_REDIS, {"REDIS_URL": "redis://:54321/SECb@cache:6379/0"}),
         (
@@ -948,12 +1009,14 @@ def test_a_url_whose_driver_would_misread_its_password_is_refused_without_showin
     [
         # SQLAlchemy ends a password at an "@" only, and a user name at a ":".
         {"outbox_url": "postgresql+asyncpg://app:a/b+c=@db/app"},
-        {"outbox_url": "postgresql+asyncpg://app:p?q#r s@db/app"},
+        {"outbox_url": "postgresql+asyncpg://app:p#q/r s@db/app"},
         {"outbox_url": "postgresql+asyncpg://admin@srv:pw@db/app"},
         {"outbox_url": "postgresql+asyncpg://app:SECa%40SECb@db/app"},
+        {"outbox_url": "postgresql+asyncpg://app:p%3Fq@db:5432/app%3Fx"},
         {"outbox_url": "sqlite+aiosqlite:////home/me@corp/app.db"},
         {"outbox_url": "postgresql+asyncpg:///app?host=/run/postgresql&user=me@corp"},
-        {**_PROCESSES_DATABASE, "broker_options": {"url": "mysql+aiomysql://app:a/b?c@db/app"}},
+        {**_PROCESSES_DATABASE, "broker_options": {"url": "mysql+aiomysql://app@db:3306/app"}},
+        {**_PROCESSES_DATABASE, "broker_options": {"url": "mysql+aiomysql://app@[::1]/app?x=1"}},
         # urllib ends a password at the last "@" before the host.
         {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:SECa@SECb@cache:6379/0"}},
         {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:SECa%2FSECb@cache:6379/0"}},
@@ -961,7 +1024,6 @@ def test_a_url_whose_driver_would_misread_its_password_is_refused_without_showin
         # A port SQLAlchemy and redis-py read as a number, or none.
         {"outbox_url": "postgresql+asyncpg://db:5432/app"},
         {"outbox_url": "postgresql+asyncpg://app:pw@[::1]:5432/app"},
-        {"outbox_url": "postgresql+asyncpg://app:pw@db:/app"},
         {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:pw@[::1]:6379/0"}},
         # A third-party broker parses its own URL.
         {"topology": "processes", "broker": "nats", "broker_options": {"url": "nats://u:a/b@h"}},
@@ -978,6 +1040,8 @@ def test_a_url_its_driver_reads_whole_is_accepted(overrides: dict[str, object]) 
         ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:SECa"}, {}),
         ("outbox_url", {}, {"MODULITH_OUTBOX_URL": "mysql+aiomysql://app:SECa/app"}),
         ("outbox_url", {"outbox_url": "postgresql+psycopg://app:SECa SECb"}, {}),
+        # SQLAlchemy cannot read an empty port either.
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:SECa@db:/app"}, {}),
         (
             "MODULITH_BROKER_URL",
             {"topology": "processes"},

@@ -368,9 +368,15 @@ def _word_end(text: str, start: int = 0) -> int:
 def _may_be_a_port(text: str) -> bool:
     """Whether ``text``, from a URL's first ":" to its only "@", may be a
     port followed by a path or by words: digits, if any, then neither a
-    letter nor the "@", and a space, a quote, "/", "?" or "#" after them."""
+    letter nor the "@", and a space, a quote, "/", "?" or "#" after them.
+    Or a port that is not a number, which SQLAlchemy reads as a password
+    too, then a query or fragment: no space or quote before a "/", "?" or
+    "#", and a "?" or "#" from there."""
     after = text.lstrip("0123456789")
-    return bool(after) and not after[0].isalpha() and _PORT_END.search(after) is not None
+    if after and not after[0].isalpha() and _PORT_END.search(after) is not None:
+        return True
+    end = _PORT_END.search(text)
+    return end is not None and end[0] in "/?#" and any(c in text[end.start() :] for c in "?#")
 
 
 def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int, int]:
@@ -410,45 +416,74 @@ def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int, int]:
     return "<redacted broker URL>", start + _word_end(rest, rest.rfind("@") + 1), start
 
 
-_SQLALCHEMY_USERINFO = re.compile(r"[^:/]*(?::[^@]*)?@")
-_SQLALCHEMY_PORT = re.compile(r"(?:\[[^/?]+\]|[^/:?]+)?(?::([^/?]*))?")
 _URLLIB_NETLOC_END = re.compile(r"[/?#]")
+_PORT_AND_PATH = re.compile(r"\d*/")
 
 
 def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
-    """Whether the driver of ``url`` would take part of its user name or
-    password for the host, port or path, which its errors then print.
+    """Whether the driver of ``url`` would read part of its user name or
+    password as the host, port or path, or the reverse, from the driver's own
+    reading of it. Its errors print what it took for the host.
 
-    redis-py (urllib) ends the userinfo at the first "/", "?" or "#".
-    SQLAlchemy ends a user name at a ":" or "/" and a password at its first
-    "@", and reads an "@" in the path only when the URL has no host, as a
-    SQLite file's has. An "@" after where the driver ends it means it went on.
+    redis-py (urllib) ends the userinfo at the first "/", "?" or "#", so an
+    "@" after it means the password went on. SQLAlchemy ends a user name at a
+    ":" or "/" and a password at its first "@": an "@" after that means the
+    password went on, except where a SQLite file's path or a socket URL's
+    query starts the URL. Without a password, SQLAlchemy reads the host's
+    port, path or query up to a later "@" as one, and the host and its query
+    or fragment as the user name: a "?" there, a password of digits up to a
+    "/", or a "#" or "[" in the user name may be that text.
     """
-    rest = url.partition("://")[2]
     if redis:
-        netloc_end = _URLLIB_NETLOC_END.search(rest)
-        return netloc_end is not None and "@" in rest[netloc_end.start() :]
-    userinfo = _SQLALCHEMY_USERINFO.match(rest)
-    if userinfo is None:
-        return "@" in rest and not rest.startswith("/")
-    return "@" in rest[userinfo.end() :]
+        try:
+            parts = urlsplit(url)
+        except ValueError:  # an unbalanced "[": redis-py refuses it without quoting it
+            return False
+        return "@" in parts.path + parts.query + parts.fragment
+    try:
+        raw = _sqlalchemy_url_as_written(url)
+    except ValueError:  # refused for its port instead
+        return False
+    if raw is None:
+        return False
+    user, password = raw.username or "", raw.password or ""
+    userinfo_ats = user.count("@") + 1 if raw.username is not None else 0
+    if url.count("@") > userinfo_ats and (raw.username is not None or raw.host):
+        return True
+    return (
+        "?" in password
+        or _PORT_AND_PATH.match(password) is not None
+        or any(c in user for c in "?#[")
+    )
+
+
+def _sqlalchemy_url_as_written(url: str) -> Any:
+    """How SQLAlchemy splits ``url``, with its user name and password as
+    written: "%25" keeps every "%" through the decoding. None when SQLAlchemy
+    is not installed or cannot parse it; a ValueError when the text it reads
+    as the port is not a number."""
+    try:
+        from sqlalchemy.engine import make_url
+        from sqlalchemy.exc import ArgumentError
+    except ImportError:
+        return None
+    try:
+        return make_url(url.replace("%", "%25"))
+    except ArgumentError:
+        return None
 
 
 def _port_is_a_number(url: str, *, redis: bool) -> bool:
     """Whether the text ``url``'s driver reads as the port, if any, is a number.
     A password written without "@host" after it is read as the port."""
-    rest = url.partition("://")[2]
     if redis:
+        rest = url.partition("://")[2]
         host = _URLLIB_NETLOC_END.split(rest, 1)[0].rpartition("@")[2]
         _, bracket, bracketed = host.partition("[")
         port = (bracketed.partition("]")[2] if bracket else host).partition(":")[2]
         return not port or (port.isdigit() and port.isascii())
-    userinfo = _SQLALCHEMY_USERINFO.match(rest)
-    host_and_port = _SQLALCHEMY_PORT.match(rest, userinfo.end() if userinfo else 0)
-    assert host_and_port is not None  # every part of it is optional
-    port = host_and_port[1]
     try:
-        int(port or 0)
+        _sqlalchemy_url_as_written(url)
     except ValueError:
         return False
     return True
@@ -461,8 +496,8 @@ def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> No
     if _driver_misreads_userinfo(url, redis=redis):
         raise ConfigurationError(
             f"{setting} cannot be read as written: its driver would take part of the user "
-            "name or password for the host, port or path, and show it in its errors. "
-            'Percent-encode "@", "/", "?" and "#" in the user name and password '
+            "name or password for the host, port or path, or the reverse, and show it in its "
+            'errors. Percent-encode "@", "/", "?" and "#" in the user name and password '
             '(%40, %2F, %3F, %23), and an "@" after the host as %40.'
         )
     if not _port_is_a_number(url, redis=redis):
