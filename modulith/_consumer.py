@@ -804,13 +804,13 @@ class BrokerConsumer:
             logger.error("%s failed for %s", call, target, exc_info=exc)
             logged_at = now
         elif now - logged_at >= _FAILURE_LOG_INTERVAL_S:
+            name, text = type(exc).__name__, exception_text(exc)
             logger.error(
-                "%s failed for %s %d times in a row, the last time with %s: %s",
+                "%s failed for %s %d times in a row, the last time with %s",
                 call,
                 target,
                 failures,
-                type(exc).__name__,
-                exception_text(exc),
+                name if text == name else f"{name}: {text}",
             )
             logged_at = now
         self._failing[(operation, target)] = (failures, logged_at)

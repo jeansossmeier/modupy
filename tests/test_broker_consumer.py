@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -580,19 +581,25 @@ async def test_broker_outage_backs_off_instead_of_busy_spinning() -> None:
         await consumer.stop()
 
 
+_WRONGTYPE = "WRONGTYPE Operation against a key holding the wrong kind of value"
+
+
 class _BrokenStreamBroker(InjectableBroker):
     """Every read and reclaim of a stream in ``broken`` fails, as for a Redis
     key that holds no stream."""
 
-    def __init__(self, *broken: str) -> None:
+    def __init__(
+        self, *broken: str, error: Callable[[], Exception] = lambda: RuntimeError(_WRONGTYPE)
+    ) -> None:
         super().__init__()
         self.broken = set(broken)
         self.broken_calls = 0
+        self.error = error
 
     def _check(self, target: str) -> None:
         if target in self.broken:
             self.broken_calls += 1
-            raise RuntimeError("WRONGTYPE Operation against a key holding the wrong kind of value")
+            raise self.error()
 
     async def read(self, target: str, **kwargs: Any) -> Any:
         self._check(target)
@@ -625,8 +632,19 @@ async def test_a_broken_stream_backs_off_on_its_own_while_its_neighbour_keeps_re
     assert broken_calls <= 10
 
 
+@pytest.mark.parametrize(
+    ("error", "last_time"),
+    [
+        (lambda: RuntimeError(_WRONGTYPE), f"the last time with RuntimeError: {_WRONGTYPE}"),
+        # An error with no message is named once, not "TimeoutError: TimeoutError".
+        (TimeoutError, "the last time with TimeoutError"),
+    ],
+)
 async def test_a_broken_stream_logs_one_traceback_then_a_summary_per_interval(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Callable[[], Exception],
+    last_time: str,
 ) -> None:
     """The broken stream logged an ERROR with a traceback about 11 times a second."""
     import modulith._consumer as consumer_module
@@ -638,7 +656,7 @@ async def test_a_broken_stream_logs_one_traceback_then_a_summary_per_interval(
 
     bus = InMemoryEventBus()
     bus.register(ConsumerEvent, handler)
-    broker = _BrokenStreamBroker("b")
+    broker = _BrokenStreamBroker("b", error=error)
     consumer = _make_consumer(broker, bus, targets=["a", "b"])
     caplog.set_level(logging.INFO, logger="modulith")
 
@@ -658,7 +676,7 @@ async def test_a_broken_stream_logs_one_traceback_then_a_summary_per_interval(
         summary = about_b(logging.ERROR)[-1]
         assert summary.exc_info is None
         assert "times in a row" in summary.getMessage()
-        assert "WRONGTYPE" in summary.getMessage()
+        assert summary.getMessage().endswith(last_time)
 
         broker.broken.clear()
         broker.deliver("b", 7)
