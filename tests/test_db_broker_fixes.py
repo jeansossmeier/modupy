@@ -466,7 +466,7 @@ def test_a_broker_url_error_keeps_every_query_value_out_of_the_error_and_its_cha
         # "async" is in the driver's message, "10" in "base 10": neither value is at fault.
         "sqlite:///b.db?isolation_level=async",
         "postgresql+asyncpg://app:pw@db:5432x/app?connect_timeout=10",
-        "postgresql://app:pw@db.example.com/app?sslmode=require",
+        "postgresql+psycopg2://app:pw@db.example.com/app?sslmode=require",
     ],
 )
 def test_a_broker_url_error_shows_the_cause_a_url_has_without_its_query(url: str) -> None:
