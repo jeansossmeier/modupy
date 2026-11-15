@@ -2987,3 +2987,70 @@ def test_a_read_the_follow_limit_cut_is_kept_for_reads_that_start_as_deep(
     ] * 20
     assert len([r for r in caplog.records if "past the limit" in r.getMessage()]) == 1
     assert lookups < 400
+
+
+def test_the_follow_limit_counts_a_chain_that_mixes_imports_bases_and_marker_variables(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A model base read through re-exports, or a marker variable's call
+    read in a file reached through them, is as many files deep as the
+    re-exports took, so one limit of 100 files counts the whole chain:
+    re-exports alternating with class hops (``p``, ``q``), 50 re-exports
+    then class hops (``r``), re-exports of a ``dep = Depends()`` whose
+    ``Depends`` is re-exported again (``s``, ``t``). Each hop of another
+    kind started counting afresh, so 101 files of such a chain were
+    followed, up to 199."""
+    lib: dict[str, str] = {"lib/__init__.py": ""}
+    for chain, length, reexports in (("p", 100, None), ("q", 101, None), ("r", 101, 50)):
+        for i in range(length):
+            following = f"{chain}{i + 1}"
+            if i == length - 1:
+                source = "from pydantic import BaseModel as B\nclass M(B): ...\n"
+            elif (i % 2 if reexports is None else i < reexports) == 1:
+                source = f"from .{following} import M\n"
+            else:
+                source = f"from .{following} import M as B\nclass M(B): ...\n"
+            lib[f"lib/{chain}{i}.py"] = source
+    for chain, length in (("s", 59), ("u", 60)):
+        for i in range(length - 1):
+            lib[f"lib/{chain}{i}.py"] = f"from .{chain}{i + 1} import dep\n"
+        lib[f"lib/{chain}{length - 1}.py"] = f"from .{chain}t0 import Depends\ndep = Depends()\n"
+        for i in range(41):
+            lib[f"lib/{chain}t{i}.py"] = (
+                "from fastapi import Depends\n"
+                if i == 40
+                else f"from .{chain}t{i + 1} import Depends\n"
+            )
+    with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+        violations = _orders_violations(
+            make_fake_app,
+            """
+            from typing import Annotated
+
+            from fastapi import Depends
+            from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo
+            from fakeapp.lib.p0 import M as P100
+            from fakeapp.lib.q0 import M as Q101
+            from fakeapp.lib.r0 import M as R101
+            from fakeapp.lib.s0 import dep as s100
+            from fakeapp.lib.u0 import dep as u101
+
+            class Followed(P100):
+                alpha: Annotated[Alpha, Depends()]
+
+            class Cut(Q101):
+                bravo: Annotated[Bravo, Depends()]
+
+            class CutToo(R101):
+                charlie: Annotated[Charlie, Depends()]
+
+            def d(delta: Annotated[Delta, s100]): ...
+            def e(echo: Annotated[Echo, u101]): ...
+            """,
+            extra_files=lib,
+        )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Bravo, Charlie, Echo"
+    ]
+    assert [r.getMessage() for r in caplog.records if "past the limit" in r.getMessage()]

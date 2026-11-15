@@ -1660,8 +1660,10 @@ class _Run:
     """What one verify run reads of the app's files for rule 4: each file a
     name is followed into, by module (see ``_Names``), shared by every module
     the run checks, and the source file of each module asked for; how many
-    files the read under way is inside, and whether one went past
-    ``_FOLLOW_LIMIT``; and, for the answers the files keep (see ``recall``),
+    files the read under way is inside, whether one went past
+    ``_FOLLOW_LIMIT``, and how many the file of the last ``(names, binder,
+    name)`` answer was reached inside (``reached``, see ``at``); and, for the
+    answers the files keep (see ``recall``),
     the reads under way, numbered as they start (``frame`` is the innermost),
     the first of them the read at hand met an answer of (``low``), whether it
     met the cut (``met_cut``) and the deepest it went (``high``)."""
@@ -1670,13 +1672,14 @@ class _Run:
     paths: dict[str, Path | None] = field(default_factory=dict)
     depth: int = 0
     cut: bool = False
+    reached: int = 0
     frames: int = 0
     frame: int = 0
     low: int = sys.maxsize
     met_cut: bool = False
     high: int = 0
 
-    def recall(self, memo: dict[_K, tuple[_T, int, int]], key: _K) -> tuple[bool, _T | None]:
+    def recall(self, memo: Mapping[_K, tuple[_T, int, int]], key: _K) -> tuple[bool, _T | None]:
         """Whether *memo* holds an answer to *key* the read at hand takes, and
         that answer: ``(answer, frame, 0)`` is one the read numbered *frame*,
         still under way, gave (None while it reads it, which ends a cycle);
@@ -1731,6 +1734,14 @@ class _Run:
         self.met_cut = met_cut or self.met_cut
         self.depth = depth
         return keep
+
+    def at(self, depth: int) -> int:
+        """Go on at least *depth* files deep, as a read in a file the lookup
+        reached that deep is, so one limit counts a whole chain of imports,
+        model bases and marker variables; return the depth to restore."""
+        outer = self.depth
+        self.depth = max(outer, depth)
+        return outer
 
     def deeper(self, name: str, where: str) -> bool:
         """Count one more file the read under way is inside, to read *name*
@@ -1795,8 +1806,10 @@ class _Names(ast.NodeVisitor):
         self.run = run
         self.module_name = module
         # where each dotted name leads in the module's scope (see ``_module_lookup``)
+        # with how many files deeper the file of a ``(names, binder, name)`` answer is
         self._looked_up: dict[
-            tuple[bool, tuple[str, ...]], tuple[str | tuple[_Names, _Scope, str] | None, int, int]
+            tuple[bool, tuple[str, ...]],
+            tuple[tuple[str | tuple[_Names, _Scope, str] | None, int], int, int],
         ] = {}
         self.module = self._scope = _Scope(None)
         self.scopes: dict[ast.AST, _Scope] = {tree: self.module}
@@ -1860,35 +1873,41 @@ class _Names(ast.NodeVisitor):
 
     def calls(
         self, node: ast.expr | None, scope: _Scope
-    ) -> tuple[list[tuple[ast.Call, _Names, _Scope]], bool]:
+    ) -> tuple[list[tuple[ast.Call, _Names, _Scope]], bool, int]:
         """The calls *node* may hold in *scope*, each with the names and scope
-        its own names resolve in, and whether it surely holds the one: a call
-        is itself; a name a module binds by ``name = <call>`` (chained or
-        annotated too), read as ``name`` or as an attribute of the module,
-        holds each call it is so assigned (FastAPI reads such a name in
-        ``Annotated`` as its value), surely when that module's own code binds
-        it nowhere else."""
+        its own names resolve in, whether it surely holds the one, and how
+        many files deep their file is (see ``_Run.at``): a call is itself; a
+        name a module binds by ``name = <call>`` (chained or annotated too),
+        read as ``name`` or as an attribute of the module, holds each call it
+        is so assigned (FastAPI reads such a name in ``Annotated`` as its
+        value), surely when that module's own code binds it nowhere else."""
         if isinstance(node, ast.Call):
-            return [(node, self, scope)], True
+            return [(node, self, scope)], True, self.run.depth
         parts = None if node is None else _dotted_ast_name(node)
         found = self._lookup(parts, scope) if parts else None
         if not isinstance(found, tuple) or found[1] is not found[0].module:
-            return [], False
+            return [], False, 0
         names, _, name = found
         calls = names.module_calls.get(name, [])
         sure = bool(calls) and names.module_bindings[name] == 1
-        return [(call, names, names.module) for call in calls], sure
+        return [(call, names, names.module) for call in calls], sure, self.run.reached
 
     def may_be(self, node: ast.expr | None, scope: _Scope, origins: Collection[str]) -> bool:
         """Whether *node* may hold, in *scope*, a call of one of *origins* (see ``calls``)."""
-        found = self.calls(node, scope)[0]
-        return any(names.origin(call.func, where) in origins for call, names, where in found)
+        found, _, reached = self.calls(node, scope)
+        if not found:
+            return False
+        outer = self.run.at(reached)
+        try:
+            return any(names.origin(call.func, where) in origins for call, names, where in found)
+        finally:
+            self.run.depth = outer
 
     def is_class_shortcut(self, node: ast.expr | None, scope: _Scope) -> bool:
         """Whether *node* surely holds, in *scope*, FastAPI's ``Depends()`` or
         ``Security()`` with no dependency (or ``None``), which makes FastAPI
         call the parameter's annotated class."""
-        found, sure = self.calls(node, scope)
+        found, sure, _ = self.calls(node, scope)
         if not sure or not self.may_be(node, scope, _CLASS_SHORTCUTS):
             return False
         call = found[0][0]
@@ -1919,7 +1938,10 @@ class _Names(ast.NodeVisitor):
             alone = len(parts) == 1 and (
                 parts[0] not in binder.imported or (binder, parts[0]) not in self.not_classes
             )
-            return (self, binder, parts[0]) if alone else None
+            if not alone:
+                return None
+            self.run.reached = self.run.depth
+            return self, binder, parts[0]
         target = binder.imported[parts[0]][-1]
         bound = self._bound.get((binder, parts[0]))
         later: bool | None = False
@@ -2054,6 +2076,7 @@ class _Names(ast.NodeVisitor):
         name, run = parts[0], self.run
         unsure: tuple[bool, str | tuple[_Names, _Scope, str] | None] = False, None
         maybe: list[str | tuple[_Names, _Scope, str] | None] = []  # bound by a star or none
+        unsure_at = maybe_at = 0  # how deep each one's file is (see ``_Run.reached``)
         for number, module in reversed(self._stars):
             if number < after:
                 break
@@ -2077,16 +2100,20 @@ class _Names(ast.NodeVisitor):
             ):
                 continue
             if exports is None and found._all[0]:
-                unsure = True, result
+                unsure, unsure_at = (True, result), run.reached
                 continue
             if maybe and result != maybe[0]:
                 return True, None
             if not kept:
                 return True, result
-            maybe = [result]
+            maybe, maybe_at = [result], run.reached
         if maybe:
+            run.reached = maybe_at
             return None, maybe[0]
-        return unsure if after < 0 else (False, None)
+        if after >= 0:
+            return False, None
+        run.reached = unsure_at
+        return unsure
 
     def exports(self, name: str) -> bool | None:
         """Whether ``from <this module> import *`` binds *name*: True when
@@ -2113,23 +2140,27 @@ class _Names(ast.NodeVisitor):
         which ends a cycle of imports, and past ``_FOLLOW_LIMIT`` files, which
         leaves the name unknown."""
         run, key = self.run, (kept, parts)
-        known, found = run.recall(self._looked_up, key)
+        known, entry = run.recall(self._looked_up, key)
         if known:
+            found, reach = entry or (None, 0)
+            run.reached = run.depth + 1 + reach  # as deep as reading it again would go
             return found
         if (outer := run.enter(".".join(parts), self.package)) is None:
             return None
-        self._looked_up[key] = None, run.frame, 0
+        self._looked_up[key] = (None, 0), run.frame, 0
+        inside = run.depth
         try:
             found = (
                 self._import(".".join([self.package, *parts]))
                 if self.holds(parts[0])
                 else self._lookup(list(parts), self.module, kept)
             )
+            reach = run.reached - inside if isinstance(found, tuple) else 0
         finally:
             del self._looked_up[key]
             height = run.leave(outer)
         if height is not None:
-            self._looked_up[key] = found, 0, height
+            self._looked_up[key] = (found, reach), 0, height
         return found
 
     def _own(self, name: str) -> bool:
@@ -2304,12 +2335,13 @@ class _Names(ast.NodeVisitor):
             return found in _MODEL_BASES
         names, binder, name = found
         now = names is self and self._runs_with(scope, binder)
-        return names._holds_model(binder, name, number if now else None)
+        return names._holds_model(binder, name, number if now else None, self.run.reached)
 
-    def _holds_model(self, binder: _Scope, name: str, before: int | None = None) -> bool:
+    def _holds_model(self, binder: _Scope, name: str, before: int | None, reached: int) -> bool:
         """Whether *name*, in *binder*, a scope of the file, holds a model just
         before the binding numbered *before* (after them all for None): the
-        last class or import binding it there, when nothing else binds it."""
+        last class or import binding it there, when nothing else binds it,
+        read as deep as the file was *reached* (see ``_Run.at``)."""
         if (binder, name) in self.not_classes:
             return False
         bound = [
@@ -2320,12 +2352,21 @@ class _Names(ast.NodeVisitor):
         if not bound:
             return False
         number, last = bound[-1]
+        run = self.run
         if isinstance(last, ast.ClassDef):
-            return self.kind(last) == "model"
+            outer = run.at(reached - 1)  # ``kind`` counts the class's file itself
+            try:
+                return self.kind(last) == "model"
+            finally:
+                run.depth = outer
         at = number if self._runs_with(binder, self.module) else None
-        found = self._import(last, self._from_imports.get(last), at)
-        if isinstance(found, tuple):
-            return found[0]._holds_model(found[1], found[2])
+        outer = run.at(reached)
+        try:
+            found = self._import(last, self._from_imports.get(last), at)
+            if isinstance(found, tuple):
+                return found[0]._holds_model(found[1], found[2], None, run.reached)
+        finally:
+            run.depth = outer
         return found in _MODEL_BASES
 
     @staticmethod
