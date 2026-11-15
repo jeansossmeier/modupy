@@ -57,6 +57,7 @@ try:
     # a base install fails with the actionable extra, not a bare ModuleNotFound.
     from sqlalchemy import (
         Boolean,
+        ColumnElement,
         CursorResult,
         DateTime,
         Index,
@@ -64,11 +65,14 @@ try:
         LargeBinary,
         String,
         Text,
+        TypeDecorator,
         Uuid,
         and_,
+        case,
         delete,
         false,
         func,
+        literal_column,
         or_,
         select,
         text,
@@ -143,6 +147,28 @@ class _SQLiteTimestamp(SQLiteDateTime):
         return process
 
 
+# The instants a Python datetime holds, less a day at each end: psycopg reads
+# a timestamptz in the session's time zone, which can carry an instant near
+# either end out of that range.
+_PG_READABLE_FROM = literal_column("TIMESTAMPTZ '0001-01-02 00:00:00+00'", DateTime())
+_PG_READABLE_UNTIL = literal_column("TIMESTAMPTZ '9999-12-31 00:00:00+00'", DateTime())
+
+
+class _PostgresTimestamp(TypeDecorator[datetime]):
+    """Postgres's TIMESTAMPTZ, except that a stored value outside
+    ``_PG_READABLE_FROM``..``_PG_READABLE_UNTIL`` (``infinity`` and
+    ``-infinity`` included) reads back as NULL, and ``_aware`` reads it as
+    unset. The driver raised decoding it inside the fetch, failing every
+    sweep's read of the batch the row sorts into. Only selected columns are
+    mapped; filters and ordering compare the stored value."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def column_expression(self, colexpr: ColumnElement[datetime]) -> ColumnElement[datetime]:
+        return case((colexpr.between(_PG_READABLE_FROM, _PG_READABLE_UNTIL), colexpr))
+
+
 # A bare MySQL/MariaDB DATETIME keeps whole seconds and rounds the fraction,
 # which shifts a lease or backoff stamp by up to half a second. The broker
 # tables use the same variant; migration 0009 alters outbox tables created
@@ -151,6 +177,7 @@ _TIMESTAMP = (
     DateTime(timezone=True)
     .with_variant(MySQLDateTime(fsp=6), "mysql", "mariadb")
     .with_variant(_SQLiteTimestamp(timezone=True), "sqlite")  # type: ignore[no-untyped-call]
+    .with_variant(_PostgresTimestamp(), "postgresql")
 )
 
 
@@ -518,6 +545,25 @@ def _due_rows(backoff_seconds: Sequence[float], now: datetime) -> Any:
             for k, wait in enumerate(counted, start=1)
         ),
         and_(attempts > len(counted), anchor <= now - timedelta(seconds=rest)),
+    )
+
+
+def _after_page(after: tuple[datetime | None, UUID]) -> Any:
+    """Rows after ``after``, the ``(published_at, id)`` of the previous page's
+    last row, in that order. A publish time that reads as unset is compared
+    as stored, looked up by the row's id."""
+    after_at, after_id = after
+    stored: Any = (
+        _to_utc(after_at)
+        if after_at is not None
+        else select(EventPublicationRow.published_at)
+        .where(EventPublicationRow.id == after_id)
+        .correlate(None)
+        .scalar_subquery()
+    )
+    return or_(
+        EventPublicationRow.published_at > stored,
+        and_(EventPublicationRow.published_at == stored, EventPublicationRow.id > after_id),
     )
 
 
@@ -994,7 +1040,7 @@ class PostgresPublicationStore:
             return int((await s.execute(stmt)).scalar_one())
 
     async def find_dead_lettered(
-        self, *, after: tuple[datetime, UUID] | None = None, limit: int = 100
+        self, *, after: tuple[datetime | None, UUID] | None = None, limit: int = 100
     ) -> list[EventPublication]:
         """Return dead-lettered publications, oldest first, one page at a time.
 
@@ -1017,20 +1063,7 @@ class PostgresPublicationStore:
                 EventPublicationRow.is_dead_lettered.is_(True),
             )
             if after is not None:
-                after_at, after_id = after
-                # after_at is required in the keyset cursor; _to_utc preserves non-None.
-                normalized = _to_utc(after_at)
-                assert normalized is not None
-                after_at = normalized
-                stmt = stmt.where(
-                    or_(
-                        EventPublicationRow.published_at > after_at,
-                        and_(
-                            EventPublicationRow.published_at == after_at,
-                            EventPublicationRow.id > after_id,
-                        ),
-                    )
-                )
+                stmt = stmt.where(_after_page(after))
             stmt = stmt.order_by(EventPublicationRow.published_at, EventPublicationRow.id).limit(
                 limit
             )
@@ -1038,7 +1071,7 @@ class PostgresPublicationStore:
             return [_row_to_pub(r) for r in rows]
 
     async def find_failing(
-        self, *, after: tuple[datetime, UUID] | None = None, limit: int = 100
+        self, *, after: tuple[datetime | None, UUID] | None = None, limit: int = 100
     ) -> list[EventPublication]:
         """Return publications that have failed but are still being retried.
 
@@ -1054,18 +1087,7 @@ class PostgresPublicationStore:
                 EventPublicationRow.is_dead_lettered.is_(False),
             )
             if after is not None:
-                after_at, after_id = after
-                normalized = _to_utc(after_at)
-                assert normalized is not None
-                stmt = stmt.where(
-                    or_(
-                        EventPublicationRow.published_at > normalized,
-                        and_(
-                            EventPublicationRow.published_at == normalized,
-                            EventPublicationRow.id > after_id,
-                        ),
-                    )
-                )
+                stmt = stmt.where(_after_page(after))
             stmt = stmt.order_by(EventPublicationRow.published_at, EventPublicationRow.id).limit(
                 limit
             )

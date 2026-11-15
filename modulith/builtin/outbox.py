@@ -2133,7 +2133,7 @@ async def list_dead_lettered() -> list[EventPublication]:
         pubs = await _store.find_incomplete(timedelta(0))
         return [p for p in pubs if p.attempt_count >= _dead_letter_after_attempts]
     results: list[EventPublication] = []
-    after: tuple[datetime, UUID] | None = None
+    after: tuple[datetime | None, UUID] | None = None
     page_size = 100
     while True:
         try:
@@ -2146,7 +2146,6 @@ async def list_dead_lettered() -> list[EventPublication]:
         if len(page) < page_size:
             break
         last = page[-1]
-        assert last.published_at is not None
         after = (last.published_at, last.id)
     return results
 
@@ -2163,7 +2162,7 @@ async def list_failing() -> list[EventPublication]:
     if finder is None:
         raise NotImplementedError(f"{type(_store).__name__} does not implement find_failing")
     results: list[EventPublication] = []
-    after: tuple[datetime, UUID] | None = None
+    after: tuple[datetime | None, UUID] | None = None
     page_size = 100
     while True:
         page = await finder(after=after, limit=page_size)
@@ -2171,7 +2170,6 @@ async def list_failing() -> list[EventPublication]:
         if len(page) < page_size:
             return results
         last = page[-1]
-        assert last.published_at is not None
         after = (last.published_at, last.id)
 
 

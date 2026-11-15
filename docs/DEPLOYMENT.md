@@ -420,11 +420,15 @@ skew of 1 s makes it immediate. A clock that runs behind only delays recovery
 and retries. See [ARCHITECTURE.md section 7.4](ARCHITECTURE.md#74-the-postgres-adapter).
 
 **Values another writer stored.** The SQL store reads a stored timestamp it
-cannot use as unset instead of failing every sweep: on SQLite a value that
-does not parse (text, a number, a blob), on MySQL a zero date stored under a
-relaxed `sql_mode`. It reads an attempt count that is not an integer as 0.
-The `archive` completion mode gives the archived copy of a record whose
-publish time reads as unset the completion time as its publish time.
+cannot use as unset instead of failing every sweep and listing: on SQLite a
+value that does not parse (text, a number, a blob), on MySQL a zero date
+stored under a relaxed `sql_mode`, on Postgres a value before
+`0001-01-02 00:00 UTC` or after `9999-12-31 00:00 UTC`, `infinity` and
+`-infinity` included (a Python datetime holds neither end's last day once
+psycopg reads it in the session's time zone). It reads an attempt count that
+is not an integer as 0. The `archive` completion mode gives the archived
+copy of a record whose publish time reads as unset the completion time as
+its publish time.
 
 **Per-module Postgres schema.** To keep a module's outbox and broker tables in a DB schema named after the module (see [per-module DB schema ownership](COOKBOOK.md) in the Cookbook), pass `schema_translate_map` to the engine before handing it to `PostgresPublicationStore` — the store takes the app's engine and saves through the app's bound session, so the map applies to every statement it issues, no store-level code change needed:
 

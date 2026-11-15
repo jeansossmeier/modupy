@@ -760,6 +760,22 @@ async def test_a_listener_stored_as_bytes_does_not_block_the_sweep(
     assert await store.count_unknown_listeners({outbox._listener_id(record)}) == {r"\x80\xff": 1}
 
 
+async def _store_raw(engine: Any, assignment: str, *ids: Any) -> None:
+    """Write ``assignment`` (SQL) to the rows ``ids``, as another writer can."""
+    schema = (engine.get_execution_options().get("schema_translate_map") or {}).get(None)
+    table = f'"{schema}".event_publications' if schema else "event_publications"
+    native = engine.dialect.name == "postgresql"
+    async with engine.begin() as conn:
+        if engine.dialect.name == "mysql":
+            await conn.execute(text("SET SESSION sql_mode = ''"))
+        for publication_id in ids:
+            result = await conn.execute(
+                text(f"UPDATE {table} SET {assignment} WHERE id = :id"),
+                {"id": publication_id if native else publication_id.hex},
+            )
+            assert result.rowcount == 1
+
+
 async def _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
     engine: Any, strategy: str, completion_mode: str, assignment: str
 ) -> None:
@@ -768,7 +784,7 @@ async def _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
     delivered again. The value reads as unset instead: the row is delivered
     like any other and completes on its first delivery."""
     store = PostgresPublicationStore(engine=engine)
-    if strategy == "advisory_lock":
+    if strategy == "advisory_lock" and engine.dialect.name != "postgresql":
         _stub_advisory_lock(store)
     outbox.configure(
         store,
@@ -784,14 +800,7 @@ async def _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
     bad = _pub(666, published_at=old, attempt_count=1, last_attempt_at=old)
     await store.save(bad)
     await store.save(_pub(1))
-    async with engine.begin() as conn:
-        if engine.dialect.name == "mysql":
-            await conn.execute(text("SET SESSION sql_mode = ''"))
-        result = await conn.execute(
-            text(f"UPDATE event_publications SET {assignment} WHERE id = :id"),
-            {"id": bad.id.hex},
-        )
-        assert result.rowcount == 1
+    await _store_raw(engine, assignment, bad.id)
 
     await outbox._sweep(timedelta(0))
 
@@ -830,6 +839,88 @@ async def test_a_mysql_zero_date_retry_timestamp_does_not_block_the_sweep(
         await _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
             mysql_engine, strategy, completion_mode, "last_attempt_at = '0000-00-00 00:00:00'"
         )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "last_attempt_at = '4713-01-01 BC'",
+        "last_attempt_at = '0001-01-01 00:00:00+05'",
+        "published_at = '0044-03-15 BC', last_attempt_at = NULL",
+    ],
+)
+@pytest.mark.parametrize("completion_mode", ["update", "archive"])
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_postgres_timestamp_before_year_1_does_not_block_the_sweep(
+    pg_engine: Any, strategy: str, completion_mode: str, assignment: str
+) -> None:
+    """The driver raised decoding a timestamp before year 1 in UTC inside the fetch."""
+    await _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
+        pg_engine, strategy, completion_mode, assignment
+    )
+
+
+@pytest.fixture(params=["asyncpg", "psycopg"])
+async def pg_driver_engine(request: pytest.FixtureRequest, pg_engine: Any) -> Any:
+    """``pg_engine``'s database and schema, through each Postgres driver."""
+    url = pg_engine.url.set(drivername=f"postgresql+{request.param}")
+    engine = create_async_engine(url).execution_options(**pg_engine.get_execution_options())
+    yield engine
+    await engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "'4713-01-01 BC'",
+        "'0001-01-01 00:00:00+05'",
+        "'-infinity'",
+        "'infinity'",
+        "'10000-01-01 00:00:00+00'",
+        "'9999-12-31 12:00:00+00'",
+    ],
+)
+async def test_a_postgres_timestamp_a_datetime_cannot_hold_reads_as_unset(
+    pg_driver_engine: Any, stored: str
+) -> None:
+    """Each driver raised decoding a timestamp outside the datetime range
+    (asyncpg read ``infinity`` as ``datetime.max``, which then overflowed
+    the next retry time), failing every read of the row. The store reads
+    it as unset on every read path."""
+    store = PostgresPublicationStore(engine=pg_driver_engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=9)
+    failing, dead, done = (
+        _pub(n, published_at=old, attempt_count=1, last_attempt_at=old, last_error="x")
+        for n in (1, 2, 3)
+    )
+    for publication in (failing, dead, done):
+        await store.save(publication)
+    await _store_raw(pg_driver_engine, "is_dead_lettered = true", dead.id)
+    await _store_raw(
+        pg_driver_engine,
+        f"published_at = {stored}, last_attempt_at = {stored}, claim_until = {stored}",
+        failing.id,
+        dead.id,
+    )
+    await _store_raw(pg_driver_engine, f"completed_at = {stored}", done.id)
+
+    found = await store.find_incomplete(timedelta(0))
+    listed = await outbox.list_failing()
+    dead_listed = await outbox.list_dead_lettered()
+    stored_done = await store.find_by_id(done.id)
+    await store.purge_completed(timedelta(0))
+
+    assert [p.id for p in listed] == [failing.id]
+    assert [p.id for p in dead_listed] == [dead.id]
+    for publication in (*found, *listed, *dead_listed):
+        assert (publication.published_at, publication.last_attempt_at) == (None, None)
+        assert outbox.next_retry_at(publication) is None
+    assert stored_done is not None and stored_done.completed_at is None
+    assert (await store.count_open(), await store.count_dead_lettered()) == (1, 1)
 
 
 async def _assert_a_row_with_an_unreadable_publish_time_is_archived(
@@ -883,6 +974,50 @@ async def test_a_row_with_a_mysql_zero_date_publish_time_is_archived(mysql_url: 
         await _assert_a_row_with_an_unreadable_publish_time_is_archived(
             mysql_engine, "'0000-00-00 00:00:00'"
         )
+
+
+@pytest.mark.integration
+async def test_a_row_with_a_postgres_publish_time_before_year_1_is_archived(
+    pg_engine: Any,
+) -> None:
+    await _assert_a_row_with_an_unreadable_publish_time_is_archived(pg_engine, "'0044-03-15 BC'")
+
+
+async def _assert_a_page_ending_on_an_unreadable_publish_time_still_pages(
+    engine: Any, stored: list[str]
+) -> None:
+    """``list_failing`` and ``list_dead_lettered`` asserted that the last row
+    of a full page had a publish time, so a page ending on one that reads as
+    unset failed the whole listing. The next page starts after that row's
+    stored value instead."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    rows = [_pub(n, attempt_count=1, last_error="x") for n in range(101)]
+    for publication in rows:
+        await store.save(publication)
+    # The first 100 in (published_at, id) order: the page ends on rows[99].
+    for publication, value in zip(rows[:100], stored * 100, strict=False):
+        await _store_raw(engine, f"published_at = {value}", publication.id)
+
+    assert {p.id for p in await outbox.list_failing()} == {p.id for p in rows}
+    await _store_raw(engine, "is_dead_lettered = true", *(p.id for p in rows))
+    assert {p.id for p in await outbox.list_dead_lettered()} == {p.id for p in rows}
+
+
+async def test_a_page_ending_on_an_unreadable_publish_time_still_pages(engine: Any) -> None:
+    await _assert_a_page_ending_on_an_unreadable_publish_time_still_pages(
+        engine, ["'1999 garbage'"]
+    )
+
+
+@pytest.mark.integration
+async def test_a_page_ending_on_a_postgres_publish_time_before_year_1_still_pages(
+    pg_engine: Any,
+) -> None:
+    await _assert_a_page_ending_on_an_unreadable_publish_time_still_pages(
+        pg_engine, ["'4713-01-01 BC'", "'0044-03-15 BC'"]
+    )
 
 
 @pytest.mark.parametrize("strategy", ["lease", "none"])
