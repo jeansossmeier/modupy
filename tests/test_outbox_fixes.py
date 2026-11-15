@@ -939,6 +939,79 @@ async def test_a_worker_judges_a_listener_in_its_own_module_only(
     assert reported == {lid for lid, gone in _LAZYPKG_LISTENERS.items() if gone}
 
 
+_SHADOWPKG_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": """
+        handlers = []
+
+        def tasks():
+            pass
+
+        events = object()
+    """,
+    "orders/handlers.py": "async def on_placed(event):\n    pass\n",
+    "orders/tasks.py": "async def on_run(event):\n    pass\n",
+    "orders/events/__init__.py": "",
+    "orders/events/inbound.py": "async def on_in(event):\n    pass\n",
+    "orders/copies.py": """
+        snapshot = {}
+        snapshot.update(globals())
+
+        async def on_ok(event):
+            pass
+    """,
+    "orders/aliased.py": "ns = globals\nns()['made'] = None\n",
+    "orders/viabuiltins.py": "import builtins\n\nbuiltins.exec('made = None')\n",
+    "orders/evaluated.py": """
+        eval(compile("class Made:\\n    async def on_x(self, event):\\n        pass\\n", "x", "exec"))
+        eval(compile("made = None", "x", "exec"))
+    """,
+}
+
+# Listener id -> whether a worker hosting shadowpkg.orders reports it.
+_SHADOWPKG_LISTENERS = {
+    "shadowpkg.orders.tasks": False,
+    "shadowpkg.orders.handlers.on_placed": False,
+    "shadowpkg.orders.handlers.on_gone": True,
+    "shadowpkg.orders.tasks.on_run": False,
+    "shadowpkg.orders.tasks.on_gone": True,
+    "shadowpkg.orders.events.inbound.on_in": False,
+    "shadowpkg.orders.events.inbound.on_gone": True,
+    "shadowpkg.orders.copies.on_ok": False,
+    "shadowpkg.orders.copies.on_gone": True,
+    "shadowpkg.orders.aliased.made": False,
+    "shadowpkg.orders.viabuiltins.made": False,
+    "shadowpkg.orders.evaluated.made": False,
+    "shadowpkg.orders:shadowpkg.orders.evaluated.Made.on_x": False,
+}
+
+
+async def test_a_package_name_does_not_hide_the_submodule_it_shadows(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker looked a listener id up in an imported package's
+    attributes before its submodule files, so a package binding a name like
+    a submodule it never imported (``handlers = []``, ``def tasks()``)
+    reported that submodule's live listeners as gone. It also took a module
+    that runs code through ``eval``, the builtins module or an alias of
+    ``globals`` for one that binds nothing, and one that copies its
+    namespace with ``update`` for one that may bind anything."""
+    reported = await _reported_by_a_worker(
+        engine,
+        caplog,
+        tmp_path,
+        monkeypatch,
+        "shadowpkg.orders",
+        _SHADOWPKG_FILES,
+        _SHADOWPKG_LISTENERS,
+    )
+
+    assert reported == {lid for lid, gone in _SHADOWPKG_LISTENERS.items() if gone}
+
+
 async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
     engine: Any,
     caplog: pytest.LogCaptureFixture,

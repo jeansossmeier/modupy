@@ -1329,17 +1329,18 @@ def _names_existing_code(listener_id: str) -> bool:
     it imported (or on ``sys.path``) and its source is parsed, the qualname
     looked up among the ``def`` and ``class`` statements of the module and
     then of the classes it names. A dotted path below a module names a
-    submodule, looked for on disk first and judged in its own file, or else
-    a class the module defines, so nothing in a package hides its
-    submodules' listeners. Counted as existing, since only running the code
-    could tell: a qualname with ``<locals>`` or ``<lambda>``; a function or
-    class directly in a module that defines a module-level ``__getattr__``;
-    and, in a module read from source, a function or class the module binds
-    other than by ``def`` or ``class`` (an import, a star import, an
-    assignment, a loop, ``with`` or ``except`` target, a ``global`` statement
-    in a function) or that a write can bind (``_writes_module_names``), a
-    name a class binds other than by ``def`` or ``class``, anything in a
-    module that calls ``exec``, a module that is not a ``.py`` file (an
+    submodule, looked for on disk first, even when the module binds the
+    same name, and judged in its own file, or else a class the module
+    defines, so nothing in a package hides its submodules' listeners.
+    Counted as existing, since only running the code could tell: a qualname
+    with ``<locals>`` or ``<lambda>``; a function or class directly in a
+    module that defines a module-level ``__getattr__``; and, in a module read
+    from source, a function or class the module binds other than by ``def``
+    or ``class`` (an import, a star import, an assignment, a loop, ``with``
+    or ``except`` target, a ``global`` statement in a function) or that a
+    write can bind (``_writes_module_names``), a name a class binds other
+    than by ``def`` or ``class``, anything in a module that can run code it
+    does not spell (``_runs_code``), a module that is not a ``.py`` file (an
     extension, bytecode only, a namespace package), and a file that cannot be
     read or parsed. Imports nothing and runs no attribute hooks; the id comes
     from a stored row."""
@@ -1364,15 +1365,18 @@ def _in_imported(found: Any, name: str, rest: list[str]) -> bool:
     counting."""
     for i, part in enumerate(rest):
         attribute = inspect.getattr_static(found, part, _MISSING)
+        # A dotted path below a module names a submodule's file before anything
+        # the module binds, as importing it would.
+        if isinstance(found, types.ModuleType) and (attribute is _MISSING or i < len(rest) - 1):
+            module_name = ".".join([name, *rest[:i]])
+            spec = _find_submodule(f"{module_name}.{part}", found)
+            if spec is not None:
+                return _in_unimported(spec, f"{module_name}.{part}", rest[i + 1 :])
         if attribute is not _MISSING:
             found = attribute
             continue
         if not isinstance(found, types.ModuleType):
             return False
-        module_name = ".".join([name, *rest[:i]])
-        spec = _find_submodule(f"{module_name}.{part}", found)
-        if spec is not None:
-            return _in_unimported(spec, f"{module_name}.{part}", rest[i + 1 :])
         # A module-level __getattr__ can stand only for this module's own
         # names: an id's dotted path is where its code is defined, in a
         # submodule's file or a class body.
@@ -1427,10 +1431,11 @@ def _source_names(tree: ast.Module, name: str, rest: list[str]) -> bool | None:
     it binds no name ``rest[0]`` at all, so that only a submodule could
     provide it. A dotted ``rest`` with no submodule file names a class body:
     code bound other than by ``class`` keeps the module and qualname of
-    where it is defined, so only ``exec`` can still provide one."""
+    where it is defined, so only code the module runs (``_runs_code``) can
+    still provide one."""
     defined, bound = _scope_names(tree.body)
     if len(rest) > 1:
-        return _calls(tree, "exec") or any(
+        return _runs_code(tree) or any(
             _class_has(node, rest[1:]) for node in defined.get(rest[0], ())
         )
     for node in ast.walk(tree):
@@ -1443,29 +1448,43 @@ def _source_names(tree: ast.Module, name: str, rest: list[str]) -> bool | None:
     return True if rest[0] in defined else None
 
 
-def _calls(tree: ast.AST, function: str) -> bool:
-    return any(
-        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == function
-        for node in ast.walk(tree)
-    )
+def _runs_code(tree: ast.AST) -> bool:
+    """Whether the module ``tree`` can run code it does not spell: it names
+    ``exec``, ``eval`` or ``__builtins__`` (called, aliased or passed on), or
+    imports the builtins module."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _CODE_RUNNERS:
+            return True
+        if isinstance(node, ast.Import) and any(a.name == "builtins" for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and node.module == "builtins" and not node.level:
+            return True
+    return False
 
 
+_CODE_RUNNERS = frozenset({"exec", "eval", "__builtins__"})
 # Calls that return a module's namespace: ``vars()`` and ``locals()`` only
 # with no argument and outside a function or class body.
 _NAMESPACE_CALLS = frozenset({"globals", "vars", "locals"})
+# Builtins ``_writes_module_names`` judges by their calls: named other than as
+# the function a call calls (``ns = globals``), they may bind anything.
+_CALLED_BUILTINS = _NAMESPACE_CALLS | {"setattr", "__import__", "import_module"}
 # Uses of a namespace that only read it.
 _NAMESPACE_READS = frozenset({"get", "keys", "values", "items", "copy"})
 
 
 def _writes_module_names(tree: ast.Module, name: str) -> bool:
     """Whether the module ``tree`` (named ``name``) can bind a module-level
-    name without spelling it: ``exec``, a write through its namespace
-    (``globals()``, or ``vars()`` or ``locals()`` at module level), or a
-    ``setattr``, attribute or ``__dict__`` write on the module object
+    name without spelling it: code it runs (``_runs_code``), a builtin that
+    writes named other than as a call's function (``ns = globals``), a
+    write through its namespace (``globals()``, or ``vars()`` or
+    ``locals()`` at module level), or a ``setattr``, attribute or
+    ``__dict__`` write, or an ``exec`` or ``eval``, on the module object
     (``sys.modules[...]``, ``import_module(...)``, ``__import__(...)``, an
     import of the module itself, or a name assigned one). A read of the
-    namespace, a ``setattr`` on another object and ``vars(obj)`` bind
-    nothing of the module."""
+    namespace, a copy of it
+    (``other.update(globals())``), a ``setattr`` on another object and
+    ``vars(obj)`` bind nothing of the module."""
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     in_scopes = {
         id(node)
@@ -1507,6 +1526,10 @@ def _writes_module_names(tree: ast.Module, name: str) -> bool:
             return not isinstance(parent.ctx, ast.Load)
         if isinstance(parent, ast.Compare) and namespace is not parent.left:
             return not all(isinstance(op, ast.In | ast.NotIn) for op in parent.ops)
+        if isinstance(parent, ast.Call) and parent.args == [namespace] and not parent.keywords:
+            # ``other.update(globals())`` copies the namespace into ``other``.
+            func = parent.func
+            return not (isinstance(func, ast.Attribute) and func.attr == "update")
         return not (isinstance(parent, ast.Attribute) and parent.attr in _NAMESPACE_READS)
 
     while True:
@@ -1522,11 +1545,15 @@ def _writes_module_names(tree: ast.Module, name: str) -> bool:
         if found <= aliases:
             break
         aliases |= found
+    if _runs_code(tree):
+        return True
     for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _CALLED_BUILTINS:
+            parent = parents.get(node)
+            if not (isinstance(parent, ast.Call) and parent.func is node):
+                return True
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             call, args = node.func.id, node.args
-            if call == "exec":
-                return True
             if (
                 call in _NAMESPACE_CALLS
                 and not args
@@ -1539,7 +1566,11 @@ def _writes_module_names(tree: ast.Module, name: str) -> bool:
             elif call == "setattr" and args and is_module(args[0]):
                 return True
         elif isinstance(node, ast.Attribute) and is_module(node.value):
-            if isinstance(node.ctx, ast.Store) or (node.attr == "__dict__" and written(node)):
+            if (
+                isinstance(node.ctx, ast.Store)
+                or node.attr in _CODE_RUNNERS
+                or (node.attr == "__dict__" and written(node))
+            ):
                 return True
     return False
 
