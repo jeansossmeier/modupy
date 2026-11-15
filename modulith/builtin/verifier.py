@@ -64,6 +64,7 @@ import logging
 import os
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
@@ -1216,12 +1217,12 @@ class _NameUsageCollector(ast.NodeVisitor):
     flag the former and leave the latter alone.
     """
 
-    def __init__(self, package: str = "", files: dict[str, _Names | None] | None = None) -> None:
+    def __init__(self, package: str = "", run: _Run | None = None) -> None:
         self.runtime_names: set[str] = set()
         self._tc_aliases: set[str] = {"TYPE_CHECKING"}
         # The file's package and the app's files read so far (see ``_Names``).
-        self._package, self._files = package, {} if files is None else files
-        self._names = _Names(ast.Module(body=[], type_ignores=[]), package, self._files)
+        self._package, self._run = package, _Run() if run is None else run
+        self._names = _Names(ast.Module(body=[], type_ignores=[]), package, self._run)
         self._scope = self._names.module
         self._postponed = False  # ``from __future__ import annotations``
         # The kind of the class being visited (see ``_Names._kind_of``), or None.
@@ -1229,7 +1230,7 @@ class _NameUsageCollector(ast.NodeVisitor):
 
     def visit_Module(self, node: ast.Module) -> None:
         # Read up front: FastAPI resolves a parameter's annotation once the module has run.
-        self._names = _Names(node, self._package, self._files)
+        self._names = _Names(node, self._package, self._run)
         self._scope = self._names.module
         self._postponed = any(
             isinstance(stmt, ast.ImportFrom)
@@ -1348,11 +1349,11 @@ def _runtime_loaded_names_by_file(module: ModuleInfo) -> dict[Path, set[str]]:
     annotation-only import elsewhere in the module.
     """
 
-    files: dict[str, _Names | None] = {}
+    run = _verify_run.get() or _Run()
 
     def scan(_path: Path, package: str, tree: ast.Module) -> set[str]:
         # Fresh collector per file: TYPE_CHECKING aliases are file-scoped.
-        collector = _NameUsageCollector(package, files)
+        collector = _NameUsageCollector(package, run)
         collector.visit(tree)
         return collector.runtime_names
 
@@ -1625,6 +1626,24 @@ _FIELD_HELPERS: dict[str, tuple[str, ...]] = {
     "dataclass": _DATACLASS_FIELDS,
     "tuple": (),
 }
+# How many of the app's files a lookup follows into, one inside another.
+_FOLLOW_LIMIT = 50
+
+
+@dataclass(eq=False)
+class _Run:
+    """What one verify run reads of the app's files for rule 4: each file a
+    name is followed into, by module (see ``_Names``), shared by every module
+    the run checks; how many files the lookup under way is inside; and whether
+    one went past ``_FOLLOW_LIMIT``."""
+
+    files: dict[str, _Names | None] = field(default_factory=dict)
+    depth: int = 0
+    cut: bool = False
+
+
+# The run ``collect_violations`` has under way, or None.
+_verify_run: ContextVar[_Run | None] = ContextVar("_verify_run", default=None)
 
 
 def _import_from_target(node: ast.ImportFrom, package: str) -> str:
@@ -1646,12 +1665,15 @@ class _Names(ast.NodeVisitor):
     regardless of statement order, and each class has its kind (see
     ``_kind_of``). *package* holds the file, the base of its relative imports.
     A name the app's own code exports (from the file's top-level package) is
-    followed into the file that binds it; *files* holds each such file's
-    ``_Names`` by module, read once for every ``_Names`` that shares it."""
+    followed into the file that binds it; *run* holds each such file's
+    ``_Names`` by module, read once in a verify run, and where a name leads
+    in a followed file's module scope is read once too."""
 
-    def __init__(self, tree: ast.Module, package: str, files: dict[str, _Names | None]) -> None:
+    def __init__(self, tree: ast.Module, package: str, run: _Run) -> None:
         self.package = package
-        self.files = files
+        self.run = run
+        # where each dotted name leads in the module's scope (see ``_module_lookup``)
+        self._looked_up: dict[tuple[str, ...], str | tuple[_Names, _Scope, str] | None] = {}
         self.module = self._scope = _Scope(None)
         self.scopes: dict[ast.AST, _Scope] = {tree: self.module}
         # (scope, name) of each name a scope binds other than by a ``class`` statement
@@ -1711,42 +1733,64 @@ class _Names(ast.NodeVisitor):
         given = [*call.args[:1], *(k.value for k in call.keywords if k.arg == "dependency")]
         return all(isinstance(value, ast.Constant) and value.value is None for value in given)
 
-    def _lookup(
-        self, parts: list[str], scope: _Scope, seen: frozenset[str] = frozenset()
-    ) -> str | tuple[_Names, _Scope, str] | None:
+    def _lookup(self, parts: list[str], scope: _Scope) -> str | tuple[_Names, _Scope, str] | None:
         """Where the dotted name *parts* leads in *scope*: the name of
         ``_IMPORT_ORIGINS`` its imports end at, or ``(names, binder, name)``
         for a name *binder*, a scope of the file *names*, binds other than by
         an import; None for anything else, such as a name its scope binds both
         ways. An import of the app's own code, a star import too, is followed
-        into the file it names (*seen* holds what was followed so far)."""
+        into the file it names (see ``_module_lookup``)."""
         binder = scope.binder(parts[0])
         if binder is None:
-            return None if parts[0].startswith("_") else self._from_stars(parts, seen)
+            return None if parts[0].startswith("_") else self._from_stars(parts)
         if parts[0] in binder.others:
             alone = len(parts) == 1 and parts[0] not in binder.imported
             return (self, binder, parts[0]) if alone else None
         spelled = ".".join([binder.imported[parts[0]][-1], *parts[1:]])
         if spelled in _IMPORT_ORIGINS:
             return spelled
-        if not self._own(spelled) or spelled in seen:
+        if not self._own(spelled):
             return None
         names = spelled.split(".")
         for end in range(len(names) - 1, 0, -1):
             if (found := self._file(".".join(names[:end]))) is not None:
-                return found._lookup(names[end:], found.module, seen | {spelled})
+                return found._module_lookup(tuple(names[end:]))
         return None
 
-    def _from_stars(
-        self, parts: list[str], seen: frozenset[str]
-    ) -> str | tuple[_Names, _Scope, str] | None:
+    def _from_stars(self, parts: list[str]) -> str | tuple[_Names, _Scope, str] | None:
         """Where *parts*, which no scope binds, leads through the app's own
         modules the file star-imports, the last one first (see ``_lookup``)."""
         for module in reversed(self._stars):
-            if (key := f"{module}.*") not in seen and (found := self._file(module)) is not None:
-                if (result := found._lookup(parts, found.module, seen | {key})) is not None:
+            if (found := self._file(module)) is not None:
+                if (result := found._module_lookup(tuple(parts))) is not None:
                     return result
         return None
+
+    def _module_lookup(self, parts: tuple[str, ...]) -> str | tuple[_Names, _Scope, str] | None:
+        """``_lookup`` of *parts* in the module's scope, read once in a verify
+        run: None while it is being read, which ends a cycle of imports, and
+        past ``_FOLLOW_LIMIT`` files, which leaves the name unknown."""
+        if parts in self._looked_up:
+            return self._looked_up[parts]
+        run = self.run
+        if run.depth >= _FOLLOW_LIMIT:
+            if not run.cut:
+                run.cut = True
+                logger.warning(
+                    "not following %s in %s: imports %d files deep, past the limit; "
+                    "rule use-contracts reads it as unknown",
+                    ".".join(parts),
+                    self.package or "the app",
+                    _FOLLOW_LIMIT,
+                )
+            return None
+        self._looked_up[parts] = None
+        run.depth += 1
+        try:
+            self._looked_up[parts] = found = self._lookup(list(parts), self.module)
+        finally:
+            run.depth -= 1
+        return found
 
     def _own(self, name: str) -> bool:
         """Whether the dotted *name* is in the app's own code: its file's top-level package."""
@@ -1754,9 +1798,10 @@ class _Names(ast.NodeVisitor):
         return bool(root) and name.partition(".")[0] == root
 
     def _file(self, module: str) -> _Names | None:
-        """The names of the source file of the app's *module*, or None (see ``files``)."""
-        if module not in self.files:
-            self.files[module] = None  # also ends a cycle of imports
+        """The names of the source file of the app's *module*, or None (see ``_Run``)."""
+        files = self.run.files
+        if module not in files:
+            files[module] = None  # also ends a cycle of imports
             path = _module_file(module)
             if path is None and (directory := _find_package_dir(module)) is not None:
                 path = directory / "__init__.py"
@@ -1764,10 +1809,10 @@ class _Names(ast.NodeVisitor):
             package = module if is_package else module.rpartition(".")[0]
             try:
                 if path is not None and path.is_file():
-                    self.files[module] = _Names(_parse_source(path), package, self.files)
+                    files[module] = _Names(_parse_source(path), package, self.run)
             except (OSError, SyntaxError, ValueError, RecursionError):
                 pass  # an unreadable file: nothing is followed into it
-        return self.files[module]
+        return files[module]
 
     def _kind_of(self, node: ast.ClassDef, scope: _Scope) -> str | None:
         """What makes the annotated fields of class *node*, which runs in
@@ -2336,16 +2381,21 @@ def collect_violations(
     ``[tool.modulith.verify].disabled_rules`` are dropped here, whichever plugin
     emitted them; ``parse-error`` is never dropped. A contracts module that
     discovery skips (see ``_undiscovered_contracts``) is checked with the rest.
+    The modules share one ``_Run``, so a file rule 4 follows is read once.
     """
     contracts = _undiscovered_contracts(modules)
     if contracts is not None:
         modules = [*modules, contracts]
     violations: list[Violation] = []
-    for module in modules:
-        for result in plugin_manager.hook.modulith_verify_module(
-            module=module, all_modules=modules
-        ):
-            violations.extend(result)
+    token = _verify_run.set(_Run())
+    try:
+        for module in modules:
+            for result in plugin_manager.hook.modulith_verify_module(
+                module=module, all_modules=modules
+            ):
+                violations.extend(result)
+    finally:
+        _verify_run.reset(token)
     violations.extend(detect_cycles(modules))
     disabled = _disabled_rules_from_config() - {"parse-error"}
     return [v for v in violations if v.rule not in disabled]

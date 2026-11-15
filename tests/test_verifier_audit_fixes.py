@@ -1687,3 +1687,90 @@ def test_class_name_beside_a_lowercase_module_is_not_a_submodule(
     violations = verifier.modulith_verify_module(mods[0], mods)
 
     assert [v.rule for v in violations] == ["use-contracts"]
+
+
+# ---------------------------------------------------------------------------
+# Rule 4 reads each file it follows once per verify run
+# ---------------------------------------------------------------------------
+
+
+def test_a_star_import_diamond_is_searched_once_per_file_and_name(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each file of seven layers of three star-imports every file of the next
+    layer. A name no file binds (``int()`` as a field's default) was searched
+    once per path through them, 3**7 paths, not once per file."""
+    layers, width = 7, 3
+    lib = {
+        f"lib/l{i}_{k}.py": "".join(f"from .l{i + 1}_{j} import *\n" for j in range(width))
+        for i in range(layers - 1)
+        for k in range(width)
+    }
+    lib.update(
+        {
+            f"lib/l{layers - 1}_{k}.py": "from fastapi import Depends\ndep = Depends()\n"
+            for k in range(width)
+        }
+    )
+    stars = "".join(f"from fakeapp.lib.l0_{k} import *\n" for k in range(width))
+    lookups = 0
+    real_lookup = verifier._Names._lookup
+
+    def counting(self: verifier._Names, *args: object) -> object:
+        nonlocal lookups
+        lookups += 1
+        return real_lookup(self, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(verifier._Names, "_lookup", counting)
+
+    violations = _orders_violations(
+        make_fake_app,
+        "from dataclasses import dataclass\n"
+        + stars
+        + "from fakeapp.inventory.kit import Gadget, Item\n\n"
+        "@dataclass\nclass Params:\n    a: int = int()\n    b: str = str()\n    c: float = float()\n\n"
+        "def ep(gadget: Gadget = dep, item: Item = None): ...\n",
+        extra_files={
+            **lib,
+            "lib/__init__.py": "",
+            "inventory/kit.py": "class Gadget: ...\nclass Item: ...\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Item"]
+    assert lookups < 400
+
+
+def test_a_file_many_modules_follow_is_parsed_once_per_run(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Six modules take ``Dep`` from one shared file. Each module's check read
+    that file again, so a shared file was parsed once per module in a run."""
+    from modulith.manager import create_plugin_manager
+
+    uses = "from typing import Annotated\nfrom fakeapp.common.markers import Dep\n"
+    uses += "from fakeapp.inventory.kit import Item\n\ndef ep(item: Annotated[Item, Dep()]): ...\n"
+    make_fake_app(
+        {**{f"m{n}": uses for n in range(6)}, "inventory": ""},
+        extra_files={
+            "common/__init__.py": "",
+            "common/markers.py": "from fastapi import Depends as Dep\n",
+            "inventory/kit.py": "class Item: ...\n",
+        },
+    )
+    parsed: list[Path] = []
+    real_parse = verifier._parse_source
+
+    def counting(path: Path) -> object:
+        parsed.append(path)
+        return real_parse(path)
+
+    monkeypatch.setattr(verifier, "_parse_source", counting)
+    mods = [*(_module(f"m{n}") for n in range(6)), _module("inventory")]
+
+    violations = verifier.collect_violations(
+        mods, create_plugin_manager(load_entrypoints=False, load_builtins=True)
+    )
+
+    assert violations == []
+    assert [path.name for path in parsed].count("markers.py") == 1
