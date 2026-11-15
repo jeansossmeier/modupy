@@ -650,7 +650,7 @@ MODULITH_BROKER=database \
 
 > **Single-host only.** All workers must access the same SQLite file, so this mode works only on a single machine: the broker runs the file in WAL mode, which does not work over a network filesystem. For multi-host deployments, use Postgres or Redis instead.
 
-**In memory.** In a single process, such as a test, the broker also takes an in-memory SQLite URL: `sqlite+aiosqlite://`, `sqlite+aiosqlite:///:memory:`, or a SQLite URI with `mode=memory` and `uri=true` (or `uri=1`). Each gives the broker a database of its own that lasts as long as the broker, also when a cancelled call makes it replace its connection. Outside URI mode SQLite ignores `cache=shared`, so `?cache=shared` alone changes nothing. Only a shared-cache URI, such as `sqlite+aiosqlite:///file:events?mode=memory&cache=shared&uri=true`, is opened as given, so every broker in the process with that URL uses the same database. `--topology processes` refuses an in-memory URL, since each worker would get a database of its own.
+**In memory.** In a single process, such as a test, the broker also takes an in-memory SQLite URL: `sqlite+aiosqlite://`, `sqlite+aiosqlite:///:memory:`, or a SQLite URI with `mode=memory` and `uri=true` (or `uri=1`). Each gives the broker a database of its own that lasts as long as the broker, also when a cancelled call makes it replace its connection. Outside URI mode SQLite ignores `cache=shared`, so `?cache=shared` alone changes nothing. Only a shared-cache URI that names its database, such as `sqlite+aiosqlite:///file:events?mode=memory&cache=shared&uri=true`, is opened as given, so every broker in the process with that URL uses the same database. One with `:memory:` or an empty path, such as `sqlite+aiosqlite:///:memory:?cache=shared&uri=true`, is refused with a `ConfigurationError`: in a URI SQLite opens `:memory:` as a file in the current folder. `--topology processes` refuses an in-memory URL, since each worker would get a database of its own.
 
 Adopting the packaged Alembic migrations after the broker has already
 self-bootstrapped its own tables is supported: `modulith migrate --url <broker
@@ -694,8 +694,13 @@ This has two consequences:
   loops until it unblocks. `publish_sync()` already refuses to run on a thread
   whose loop is running.
 - When the owning loop has stopped or closed, the next calling loop takes
-  ownership and drops the old connection pool without closing its connections,
-  which belong to the stopped loop. A call submitted to a running owner that
+  ownership and replaces the connection pool. The old pool's connections
+  belong to the stopped loop and cannot be reused, so its idle ones are
+  terminated at once: a SQLite connection stops its thread and closes its
+  database, and a PostgreSQL (asyncpg) connection ends its server session,
+  though its socket is closed only by the garbage collector. aiomysql closes a
+  connection only through its loop, so a MySQL connection's session and socket
+  wait for the garbage collector. A call submitted to a running owner that
   stops before serving it fails with a `RuntimeError`. A call to an owner that
   keeps running but does not start it within 30 seconds fails with a
   `TimeoutError`. Neither wait is configurable. Once the owner starts a call,

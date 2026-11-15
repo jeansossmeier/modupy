@@ -128,7 +128,9 @@ class PollingBroker(Protocol):
         consumer_name: str,
         max_attempts: int,
     ) -> bool:
-        """Retry or dead-letter a row this consumer still owns; False when it no longer does."""
+        """Retry or dead-letter a row this consumer still owns; False when it no longer does.
+
+        A dead letter it writes is logged at ERROR once committed."""
         ...
 
     async def dead_letter(
