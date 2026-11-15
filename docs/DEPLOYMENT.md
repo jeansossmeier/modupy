@@ -116,7 +116,10 @@ password written without `@host` after it becomes.
 
 - modupy builds a `PostgresPublicationStore` on its own engine for that URL
   and binds it in every process: the single-process server, each
-  process-topology worker, and the `modulith outbox ...` commands.
+  process-topology worker, and the `modulith outbox ...` commands. On
+  PostgreSQL and MySQL that engine tests a pooled connection each time it
+  takes one (`pool_pre_ping`) and replaces one the server has closed, so the
+  first sweep after a database restart does not fail.
 - A store the application binds with `outbox.configure()` before bootstrap
   wins, and no second store is built.
 - The settings in `[tool.modulith.outbox_options]` apply to that store:

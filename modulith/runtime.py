@@ -571,7 +571,12 @@ class Runtime:
         if bus is None:
             bus = self._event_bus
         try:
-            engine = create_async_engine(_sqlalchemy_url(cfg.outbox_url))
+            outbox_url = _sqlalchemy_url(cfg.outbox_url)
+            # A connection the server closed (a restart) is replaced at checkout
+            # instead of failing the next call; the lock pool copies the setting.
+            engine = create_async_engine(
+                outbox_url, pool_pre_ping=outbox_url.get_backend_name() != "sqlite"
+            )
         except (ImportError, ValueError, SQLAlchemyError) as exc:
             # An unknown dialect, an uninstalled driver or an unparsable URL.
             raise ConfigurationError(

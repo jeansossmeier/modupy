@@ -2122,3 +2122,61 @@ async def test_purging_with_an_age_past_the_datetime_range_does_not_raise(
 
     assert await store.purge_completed(older_than) == purged
     assert await store.count_open() == 1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("backend", ["postgres", "mysql"])
+def test_the_outbox_engine_replaces_a_pooled_connection_the_server_closed(
+    request: pytest.FixtureRequest, make_fake_app: Any, backend: str
+) -> None:
+    """A database restart leaves the pool of the engine built from ``outbox_url``
+    holding connections the server closed; the next sweep or listing must get a
+    live connection instead of failing on a dead one."""
+    url = request.getfixturevalue(f"{backend}_url")
+    postgres = backend == "postgres"
+    make_fake_app({"orders": ""})
+    _runtime.configure(package="fakeapp", outbox="postgres", outbox_url=url)
+    _runtime.ensure_bootstrapped()
+    assert _runtime._owned_outbox is not None
+    _, engine = _runtime._owned_outbox
+
+    async def scenario() -> int:
+        async with engine.connect() as conn:
+            session = (
+                await conn.execute(
+                    text("SELECT pg_backend_pid()" if postgres else "SELECT CONNECTION_ID()")
+                )
+            ).scalar_one()
+        admin = create_async_engine(url, poolclass=NullPool)
+        live = -1
+        try:
+            async with admin.connect() as conn:
+                if postgres:
+                    await conn.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": session})
+                else:
+                    await conn.execute(text(f"KILL {int(session)}"))
+                for _ in range(50):  # the server ends the session just after it is told to
+                    live = (
+                        await conn.execute(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity WHERE pid = :pid"
+                                if postgres
+                                else "SELECT count(*) FROM information_schema.processlist "
+                                "WHERE id = :pid"
+                            ),
+                            {"pid": session},
+                        )
+                    ).scalar_one()
+                    if live == 0:
+                        break
+                    await asyncio.sleep(0.1)
+        finally:
+            await admin.dispose()
+        assert live == 0
+        try:
+            async with engine.connect() as conn:
+                return int((await conn.execute(text("SELECT 1"))).scalar_one())
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(scenario()) == 1
