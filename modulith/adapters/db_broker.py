@@ -2900,8 +2900,14 @@ class DatabaseBroker:
             inspector = inspect(connection)
             return all(inspector.has_table(name, schema=schema) for name in names)
 
-        async with self._engine.connect() as conn:
-            exists: bool = await conn.run_sync(tables_exist)
+        try:
+            async with self._engine.connect() as conn:
+                exists: bool = await conn.run_sync(tables_exist)
+        except asyncio.CancelledError as exc:
+            # As in _write: the traceback's frames hold the cut statement's
+            # cursor, and with it a shared cache's table lock, until gc.
+            traceback.clear_frames(exc.__traceback__)
+            raise
         return exists
 
     @_on_owning_loop

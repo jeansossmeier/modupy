@@ -223,6 +223,43 @@ async def test_a_claim_cancelled_mid_select_releases_its_lock_at_once(
         await broker.close()
 
 
+async def test_a_schema_check_cancelled_mid_statement_releases_its_read_lock_at_once() -> None:
+    """In a shared-cache database the cancelled read's statement must not keep
+    its table lock on sqlite_master, refusing every schema write, until the
+    garbage collector frees it."""
+    broker = DatabaseBroker("sqlite+aiosqlite://")
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    loop = asyncio.get_running_loop()
+    check: asyncio.Future[bool] | None = None
+    cancelled = threading.Event()
+
+    def cancel_check() -> None:
+        assert check is not None
+        check.cancel()
+        cancelled.set()
+
+    def cancel_mid_read(_sql: str) -> None:
+        # SQLite calls this on aiosqlite's thread as each statement starts.
+        if check is not None and not cancelled.is_set():
+            loop.call_soon_threadsafe(cancel_check)
+            cancelled.wait(5)
+
+    async with broker.engine.connect() as conn:
+        raw = await conn.get_raw_connection()
+        await raw.driver_connection.set_trace_callback(cancel_mid_read)
+    gc.disable()
+    try:
+        check = asyncio.ensure_future(broker.has_schema())
+        with contextlib.suppress(asyncio.CancelledError):
+            await check
+        assert cancelled.is_set()
+        async with broker.engine.begin() as conn:
+            await conn.exec_driver_sql("CREATE TABLE schema_write (a)")
+    finally:
+        gc.enable()
+        await broker.close()
+
+
 async def test_a_claim_cancelled_at_its_commit_still_logs_the_row_it_dead_letters(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
