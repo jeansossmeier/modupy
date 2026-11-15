@@ -731,6 +731,34 @@ async def test_cross_loop_publish_keeps_its_wait_policy_past_the_hand_off_limit(
         await asyncio.to_thread(thread.join, 10)
 
 
+async def test_a_loop_takeover_stops_the_abandoned_connections_threads_without_gc(
+    tmp_path: Path,
+) -> None:
+    """Each idle connection of the closed owner holds a worker thread and the
+    database file; the takeover must free them, not the garbage collector."""
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{tmp_path / 'b.db'}")
+
+    async def first_owner() -> None:
+        await broker.subscribe(["orders.placed"], "modulith-billing")
+
+    before = set(threading.enumerate())
+    runner = threading.Thread(target=asyncio.run, args=(first_owner(),))
+    gc.collect()
+    gc.disable()
+    try:
+        runner.start()
+        runner.join(10)  # not to_thread: its executor thread would count as abandoned
+        abandoned = [t for t in threading.enumerate() if t not in before and t is not runner]
+        assert abandoned
+        await broker.publish("orders.placed", b"{}", {"event_type": _PLACED})
+        for thread in abandoned:
+            await asyncio.to_thread(thread.join, 5)
+        assert [t for t in abandoned if t.is_alive()] == []
+    finally:
+        gc.enable()
+        await broker.close()
+
+
 async def test_store_replay_on_restart_reads_only_sources_the_group_lacks(tmp_path: Path) -> None:
     from sqlalchemy import event as sa_event
     from sqlalchemy import func

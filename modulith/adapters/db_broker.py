@@ -145,7 +145,7 @@ import threading
 import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Concatenate, NoReturn, ParamSpec, TypeVar, cast
@@ -709,6 +709,32 @@ async def _run_on_loop(
     finally:
         if not future.done() and not owner.is_closed():
             future.cancel()
+
+
+def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
+    """Free what the idle connections of a pool whose event loop has stopped
+    hold, at once rather than when the garbage collector next finds them.
+
+    This is the call SQLAlchemy makes on an async connection the collector
+    finds, ``do_terminate`` outside a greenlet, which needs no running loop.
+    aiosqlite stops the connection's thread and closes its database. asyncpg
+    tells the server to end the session, but closes its socket through the
+    stopped loop, so the socket waits for the collector. aiomysql closes only
+    through that loop: its session and socket wait for the collector.
+    """
+    from sqlalchemy.util.queue import Empty
+
+    idle = getattr(pool, "_pool", None)  # a QueuePool's idle connection records
+    while idle is not None:
+        try:
+            record = idle.get(False)
+        except Empty:
+            return
+        if record.dbapi_connection is not None:
+            # The driver may then raise on the closed loop; nothing is left to undo.
+            with suppress(Exception):
+                dialect.do_terminate(record.dbapi_connection)
+            record.dbapi_connection = None
 
 
 def _is_sqlite_url(url: Any) -> bool:
@@ -1390,8 +1416,9 @@ class DatabaseBroker:
         another loop goes to the owner while the owner is running, and warns
         once. When the owner has stopped or closed, the running loop takes
         ownership instead: nothing is left to run the call, and the pool is
-        dropped without touching its connections, which are bound to the old
-        loop and cannot be reused or closed from this one.
+        replaced. Its connections are bound to the old loop and cannot be
+        reused or closed on this one, so its idle ones are terminated, see
+        ``_terminate_idle_connections``.
         """
         loop = asyncio.get_running_loop()
         with self._owner_lock:
@@ -1399,7 +1426,19 @@ class DatabaseBroker:
             owner = None if ref is None else ref()
             if owner is None or owner is loop or owner.is_closed() or not owner.is_running():
                 if ref is not None and owner is not loop:
-                    self._engine.sync_engine.dispose(close=False)
+                    sync_engine = self._engine.sync_engine
+                    abandoned = sync_engine.pool
+                    sync_engine.dispose(close=False)
+                    # On a thread with no event loop, aiosqlite's stop() answers
+                    # on no loop; on this one, which may close first, its
+                    # worker thread would fail with "Event loop is closed".
+                    terminator = threading.Thread(
+                        target=_terminate_idle_connections,
+                        args=(abandoned, sync_engine.dialect),
+                        name="modulith-db-broker-takeover",
+                    )
+                    terminator.start()
+                    terminator.join()
                 self._used_loop_ref = weakref.ref(loop)
                 return None
         if not self._cross_loop_warned:

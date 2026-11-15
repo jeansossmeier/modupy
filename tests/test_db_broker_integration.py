@@ -21,6 +21,7 @@ mysql, postgres and sqlite".
 from __future__ import annotations
 
 import asyncio
+import gc
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -1002,6 +1003,45 @@ async def test_calls_succeed_after_the_owning_loop_closed_and_this_loop_took_ove
         await broker.publish(_TARGET, payload, {"event_type": _EVENT_TYPE})
     rows = await broker.claim_batch("g", batch_size=10, consumer_name="taker")
     assert [row["payload"] for row in rows] == [payload] * 3
+
+
+@pytest.mark.parametrize("broker_engine", ["postgres"], indirect=True)
+async def test_a_loop_takeover_ends_the_abandoned_connections_server_session_without_gc(
+    broker_engine: Any,
+) -> None:
+    """asyncpg can end a server session without the closed loop its connection
+    is bound to, so the takeover must end it, not the garbage collector."""
+    from sqlalchemy import text
+
+    await broker_engine.dispose()
+    broker = DatabaseBroker(engine=broker_engine)
+    abandoned: list[int] = []
+
+    async def first_owner() -> None:
+        await broker.subscribe([_TARGET], "g")
+        async with broker.engine.connect() as conn:
+            abandoned.append((await conn.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+
+    gc.collect()
+    gc.disable()
+    try:
+        await asyncio.to_thread(asyncio.run, first_owner())
+        payload = JsonEventSerializer().serialize(WidgetCreated(name="w"))
+        await broker.publish(_TARGET, payload, {"event_type": _EVENT_TYPE})
+        live = -1
+        async with broker.engine.connect() as conn:
+            for _ in range(50):  # the server ends the session just after it is told to
+                result = await conn.execute(
+                    text("SELECT count(*) FROM pg_stat_activity WHERE pid = ANY(:pids)"),
+                    {"pids": abandoned},
+                )
+                live = result.scalar_one()
+                if live == 0:
+                    break
+                await asyncio.sleep(0.1)
+        assert live == 0
+    finally:
+        gc.enable()
 
 
 @pytest.mark.parametrize("broker_engine", ["mysql"], indirect=True)
