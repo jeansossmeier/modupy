@@ -513,8 +513,10 @@ def _sqlalchemy_url(url: Any) -> Any:
     its database name percent-decoded, so "%40" there is an "@". A port that is
     not a number raises a ValueError that leaves its text out, as SQLAlchemy's
     does not: a password written without "@host" after it is read as the port.
-    A SQLite path whose decoded file does not exist while the path as written
-    names one raises a ConfigurationError: SQLite would create it empty."""
+    A SQLite URL whose decoded path names a file that does not exist, while
+    the path as written names one, raises a ConfigurationError: SQLite would
+    create it empty. In URI mode both are the file SQLite opens, which
+    decodes the path once more."""
     from sqlalchemy.engine import make_url
 
     if not isinstance(url, str):
@@ -531,21 +533,42 @@ def _sqlalchemy_url(url: Any) -> Any:
         parsed = parsed.set(database=unquote(written))
     elif written and "%" in url:
         written = _sqlalchemy_url_as_written(url).database
-    if (
-        written
-        and parsed.database
-        and written != parsed.database
-        and parsed.get_backend_name() == "sqlite"
-        and "uri" not in parsed.query  # SQLite decodes a URI's path itself
-        and os.path.exists(written)
-        and not os.path.exists(parsed.database)
-    ):
-        raise ConfigurationError(
-            f"the SQLite file {parsed.database} does not exist, but {written} does: "
-            '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
-            'reads it; write a literal "%" as "%25" to open that file'
-        )
+    if written and parsed.database != written and parsed.get_backend_name() == "sqlite":
+        new, old = _sqlite_file(parsed), _sqlite_file(parsed.set(database=written))
+        if new and old and new != old and os.path.exists(old[0]) and not os.path.exists(new[0]):
+            fix = (
+                ', and SQLite decodes a URI\'s path once more; write each "%" in the path as'
+                if new[1]
+                else '; write a literal "%" as'
+            )
+            raise ConfigurationError(
+                f"the SQLite file {new[0]} does not exist, but {old[0]} does: "
+                '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
+                f'reads it{fix} "%25" to open that file'
+            )
     return parsed
+
+
+def _sqlite_file(parsed: Any) -> tuple[str, bool] | None:
+    """The file SQLite opens for the SQLite URL ``parsed``, and whether SQLite
+    decoded its name: SQLAlchemy hands a URI's path over after "file:", and
+    SQLite decodes it up to a raw "?" or "#". None for a URI in memory or a URL
+    SQLAlchemy refuses."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        (name,), options = parsed.get_dialect()().create_connect_args(parsed)
+    except (ImportError, ValueError, SQLAlchemyError):
+        return None
+    if not (options.get("uri") and name.startswith("file:")):
+        return name, False
+    if parsed.query.get("mode") == "memory":
+        return None
+    path = name[len("file:") :]
+    if path.startswith("//"):  # an authority, which SQLite allows only empty or "localhost"
+        path = "/" + path[2:].partition("/")[2]
+    path = _QUERY_START.split(path, maxsplit=1)[0]
+    return unquote(path, errors="surrogateescape").partition("\0")[0], True
 
 
 def _sqlalchemy_decodes_database() -> bool:

@@ -119,9 +119,14 @@ after it becomes.
 
 modupy decodes `%xx` in a database name or SQLite path on SQLAlchemy 2.0 as
 2.1 does, so on either version write a literal `%` there as `%25`: on 2.0,
-modupy 0.13.2 opened `lit%40.db` as written, and now opens `lit@.db`. A SQLite
-path whose decoded file does not exist while the path as written names one
-is refused at startup rather than opened as a new, empty store.
+modupy 0.13.2 opened `lit%40.db` as written, and now opens `lit@.db`. In URI
+mode (`uri=true`), SQLite decodes a `file:` path once more, up to its first raw
+`?` or `#`, so there write a literal `%` as `%2525` and a `?` as `%253F`, on
+either version: on 2.0, 0.13.2 opened `file:p%2540.db` as `p%40.db`, and
+modupy now opens `p@.db`. A SQLite URL whose decoded path names a file that
+does not exist, while the path as written names one, is refused at startup
+rather than opened as a new, empty store; in URI mode both are the file SQLite
+opens.
 
 - modupy builds a `PostgresPublicationStore` on its own engine for that URL
   and binds it in every process: the single-process server, each

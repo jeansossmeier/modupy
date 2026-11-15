@@ -108,6 +108,75 @@ def test_migrate_refuses_a_sqlite_path_that_now_names_another_file(tmp_path: Pat
     assert sorted(p.name for p in tmp_path.iterdir()) == ["lit%40.db"]
 
 
+@pytest.mark.parametrize(
+    ("old", "path", "fix"),
+    [
+        # SQLite decodes a URI's path once more: on 2.0, 0.13.2 opened p%40.db.
+        ("p%40.db", "file:{}/p%2540.db?mode=rwc&uri=true", 'write each "%" in the path as "%25"'),
+        ("q?x.db", "file:{}/q%3Fx.db?mode=rwc&uri=1", 'write each "%" in the path as "%25"'),
+        # SQLAlchemy reads uri as a boolean: false is not URI mode.
+        ("u%40.db", "{}/u%40.db?uri=false", 'write a literal "%" as "%25"'),
+        # SQLite opens a name that does not start with "file:" as written, URI mode or not.
+        ("n%40.db", "{}/n%40.db?uri=true", 'write a literal "%" as "%25"'),
+    ],
+)
+def test_a_sqlite_url_refuses_a_path_that_now_names_another_file_in_or_out_of_uri_mode(
+    tmp_path: Path, old: str, path: str, fix: str
+) -> None:
+    from modulith.config import _sqlalchemy_url
+
+    (tmp_path / old).write_bytes(b"")
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _sqlalchemy_url(f"sqlite+aiosqlite:///{path.format(tmp_path)}")
+
+    assert f"{fix} to open that file" in str(excinfo.value)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == [old]
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_a_sqlite_uri_whose_decoded_file_exists_or_whose_old_one_does_not_is_opened(
+    tmp_path: Path, existing: bool
+) -> None:
+    from modulith.config import _sqlalchemy_url
+
+    if existing:
+        (tmp_path / "p@.db").write_bytes(b"")
+        (tmp_path / "p%40.db").write_bytes(b"")
+
+    parsed = _sqlalchemy_url(f"sqlite+aiosqlite:///file:{tmp_path}/p%2540.db?mode=rwc&uri=true")
+
+    assert parsed.database == f"file:{tmp_path}/p%40.db"
+
+
+def test_an_in_memory_sqlite_uri_is_not_checked_against_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from modulith.config import _sqlalchemy_url
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "m%40x").write_bytes(b"")
+
+    parsed = _sqlalchemy_url("sqlite+aiosqlite:///file:m%2540x?mode=memory&cache=shared&uri=true")
+
+    assert parsed.database == "file:m%40x"
+
+
+def test_migrate_refuses_a_sqlite_uri_that_now_names_another_file(tmp_path: Path) -> None:
+    from modulith.cli import app
+
+    (tmp_path / "p%40.db").write_bytes(b"")
+    url = f"sqlite:///file:{tmp_path}/p%2540.db?mode=rwc&uri=true"
+
+    result = CliRunner().invoke(app, ["migrate", "--url", url])
+
+    assert result.exit_code == 1, result.output
+    assert 'write each "%" in the path as "%25"' in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["p%40.db"]
+
+
 @pytest.mark.parametrize("existing", ["lit@.db", None])
 def test_a_sqlite_path_that_decodes_to_an_existing_file_or_to_no_old_one_is_opened(
     tmp_path: Path, existing: str | None
