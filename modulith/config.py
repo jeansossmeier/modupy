@@ -29,7 +29,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from ._claims import VALID_CLAIM_STRATEGIES
 from .brokers import _split_broker_target
@@ -485,9 +485,31 @@ def _sqlalchemy_url(url: Any) -> Any:
         parsed = make_url(url)
     except ValueError:
         raise ValueError("the URL's port is not a number") from None
-    if parsed.database and make_url("sqlite:///%25").database == "%25":
+    if parsed.database and not _sqlalchemy_decodes_database():
         parsed = parsed.set(database=unquote(parsed.database))
     return parsed
+
+
+def _sqlalchemy_decodes_database() -> bool:
+    """Whether SQLAlchemy percent-decodes a URL's database name, as 2.1 does and 2.0 does not."""
+    from sqlalchemy.engine import make_url
+
+    return make_url("sqlite:///%25").database == "%"
+
+
+def _rendered_url(url: Any) -> str:
+    """``url`` as SQLAlchemy 2.1 renders it with its password hidden, on 2.0
+    too: its database name percent-encoded, so an "@" there is not read as
+    the end of a password. A URL SQLAlchemy cannot parse comes back as given."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        parsed = _sqlalchemy_url(url)
+    except (ValueError, SQLAlchemyError):
+        return str(url)
+    if parsed.database and not _sqlalchemy_decodes_database():
+        parsed = parsed.set(database=quote(parsed.database, safe=" +/"))
+    return str(parsed.render_as_string(hide_password=True))
 
 
 def _validate_connection_urls(data: dict[str, Any], broker: object) -> None:

@@ -5856,6 +5856,42 @@ def test_the_store_and_migrate_lines_keep_the_url_form_and_hide_every_secret(
     assert _redact_broker_url(url) == expected
 
 
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        # A raw "/", "?" or "#" in the password, an "@" in the user name.
+        (
+            "postgresql+asyncpg://adm@srv:SECa/SECb?SECc#SECd@db.example.com:5432/app",
+            "postgresql+psycopg://***@db.example.com:5432/app",
+        ),
+        (
+            "mysql+aiomysql://app:SECa/SECb@db.example.com/app",
+            "mysql+pymysql://***@db.example.com/app",
+        ),
+        (
+            "postgresql+psycopg://app:SECa@db.example.com/app%40x?sslmode=require",
+            "postgresql+psycopg://***@db.example.com/app%40x?***",
+        ),
+    ],
+)
+def test_migrate_s_success_line_names_the_host_and_database_it_migrated(
+    url: str, shown: str, monkeypatch
+) -> None:
+    """Every URL the --url refusal lets through keeps its host and database."""
+    upgraded: list[str] = []
+    monkeypatch.setattr(
+        "alembic.command.upgrade", lambda config, revision: upgraded.append(revision)
+    )
+
+    result = runner.invoke(app, ["migrate", "--url", url])
+
+    assert result.exit_code == 0, result.output
+    assert upgraded == ["head"]
+    assert result.output == f"migrated {shown} to head\n"
+    assert "SEC" not in result.output
+    assert "adm" not in result.output
+
+
 def test_migrate_failure_reports_an_error_without_leaking_the_password(
     tmp_path, monkeypatch
 ) -> None:

@@ -1046,6 +1046,36 @@ def test_the_engine_url_names_a_port_that_is_not_a_number_without_its_text(url: 
     assert "SEC" not in "".join(traceback.format_exception(excinfo.value))
 
 
+def _decoded_database_url() -> object:
+    """A URL object holding a decoded "@" in its database name, as an engine
+    built from ``_sqlalchemy_url`` holds it on any SQLAlchemy."""
+    from sqlalchemy.engine import make_url
+
+    return make_url("postgresql+asyncpg://adm@srv:SECa/b@db:5432/x").set(database="app@db")
+
+
+@pytest.mark.parametrize(
+    ("url", "rendered"),
+    [
+        (
+            "postgresql+asyncpg://adm@srv:SECa/b@db:5432/app%40db?sslmode=require",
+            "postgresql+asyncpg://adm%40srv:***@db:5432/app%40db?sslmode=require",
+        ),
+        ("decoded", "postgresql+asyncpg://adm%40srv:***@db:5432/app%40db"),
+        ("sqlite+aiosqlite:////srv/a%25b c.db", "sqlite+aiosqlite:////srv/a%25b c.db"),
+        ("not a url", "not a url"),
+    ],
+)
+def test_a_rendered_url_percent_encodes_its_database_name_on_any_sqlalchemy(
+    url: str, rendered: str
+) -> None:
+    """SQLAlchemy 2.0 renders a decoded "@" in the database name raw, where it
+    would read as the end of a password; 2.1 percent-encodes it."""
+    from modulith.config import _rendered_url
+
+    assert _rendered_url(_decoded_database_url() if url == "decoded" else url) == rendered
+
+
 @pytest.mark.parametrize(
     ("options", "option_name"),
     [

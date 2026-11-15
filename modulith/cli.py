@@ -66,6 +66,7 @@ from .config import (
     _redact_broker_url,
     _redact_urls,
     _refuse_misread_url,
+    _rendered_url,
     load_configuration,
 )
 from .discovery import _detect_from_pyproject_name
@@ -2624,7 +2625,9 @@ def migrate(
             )
         typer.echo(f"error: migration failed: {detail}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(f"migrated {_redact_broker_url(target)} to {revision}")
+    # As the store line does: SQLAlchemy's own rendering percent-encodes the
+    # user name, which the refusal above made it read as written.
+    typer.echo(f"migrated {_redact_broker_url(_rendered_url(target))} to {revision}")
 
 
 # ---------------------------------------------------------------------------
