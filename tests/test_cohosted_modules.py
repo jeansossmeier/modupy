@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from modulith import configure, event, listener
+from modulith import ConfigurationError, configure, event, hookimpl, listener
 from modulith._consumer import consumer_targets
 from modulith.builtin import outbox
 from modulith.runtime import _PUBLISHER_MODULE_HEADER, _runtime
@@ -490,6 +490,202 @@ async def test_a_cohosted_listener_that_fails_at_publish_is_retried_from_the_bro
     await _deliver(path, "fakeapp.billing", target, payload, headers)
 
     assert billing.attempts == ["o-1", "o-1"]
+
+
+class _CountingRouter:
+    """Counts route resolutions; routes nothing itself."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @hookimpl
+    def modulith_resolve_event_target(self, event: object) -> None:
+        self.calls += 1
+
+
+_HOSTINGS = {
+    "own-worker": (("fakeapp.orders",), ()),
+    "shared-worker-local-only": (_COHOSTED, ()),
+    "shared-worker-unknown-remote": (_COHOSTED, None),
+}
+
+
+@pytest.mark.parametrize("status", [None, "refunded"], ids=["sendable", "wire-refused"])
+@pytest.mark.parametrize("hosting", list(_HOSTINGS))
+async def test_a_failing_listener_resolves_and_encodes_the_broker_route_once(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, hosting: str, status: str | None
+) -> None:
+    """As in 0.13.2: whether a listener fails cannot ask the routing hook again."""
+    hosted, remote = _HOSTINGS[hosting]
+    make_fake_app({"orders": _GUARDED_ORDERS, "billing": _IDLE_BILLING})
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module(*hosted, remote_event_types=remote)
+    router = _CountingRouter()
+    assert _runtime._plugin_manager is not None
+    _runtime._plugin_manager.register(router, name="counting-router")
+    _register_fake_broker("testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    encodes: list[object] = []
+    serialize = JsonEventSerializer.serialize
+
+    def counting_serialize(self: JsonEventSerializer, evt: object) -> bytes:
+        encodes.append(evt)
+        return serialize(self, evt)
+
+    monkeypatch.setattr(JsonEventSerializer, "serialize", counting_serialize)
+    orders.fail.append(True)
+    with pytest.raises(RuntimeError, match="listener boom"):
+        await _runtime.publish(orders.Refunded(status=status))
+
+    assert router.calls == 1
+    assert len(encodes) == (0 if hosting == "own-worker" else 1)
+
+
+_MUTATING_ORDERS = """
+        from dataclasses import dataclass, field
+        from modulith import event, externalized, listener
+
+        @event
+        @dataclass
+        class Noted:
+            note: str
+            tags: list[str] = field(default_factory=list)
+
+        @externalized
+        @event
+        @dataclass
+        class Announced:
+            note: str
+            tags: list[str] = field(default_factory=list)
+
+        fail = []
+
+        async def _change(evt) -> None:
+            evt.note = "changed by a listener"
+            evt.tags.append("added by a listener")
+            if fail:
+                raise RuntimeError("listener boom")
+
+        @listener
+        async def on_noted(evt: Noted) -> None:
+            await _change(evt)
+
+        @listener
+        async def on_announced(evt: Announced) -> None:
+            await _change(evt)
+    """
+
+
+@pytest.mark.parametrize(
+    ("hosted", "event_name", "fail"),
+    [
+        (("fakeapp.orders",), "Announced", False),
+        (("fakeapp.orders",), "Announced", True),
+        (_COHOSTED, "Noted", True),
+    ],
+    ids=["sent-regardless", "sent-regardless-failing-listener", "retry-of-a-failed-listener"],
+)
+async def test_every_broker_copy_of_a_direct_publish_is_the_event_before_its_listeners(
+    make_fake_app, hosted: tuple[str, ...], event_name: str, fail: bool
+) -> None:
+    """One copy, encoded once before any listener runs, whichever route sends it."""
+    make_fake_app({"orders": _MUTATING_ORDERS, "billing": _IDLE_BILLING})
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module(*hosted, remote_event_types=())
+    fake = _register_fake_broker("testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    if fail:
+        orders.fail.append(True)
+    raised = None
+    try:
+        await _runtime.publish(getattr(orders, event_name)(note="as published"))
+    except RuntimeError as exc:
+        raised = exc
+
+    assert (raised is not None) == fail
+    assert [json.loads(payload) for _, payload, _ in fake.published] == [
+        {"note": "as published", "tags": []}
+    ]
+
+
+_BIG_ORDERS = """
+        from dataclasses import dataclass
+        from modulith import event, externalized, listener
+
+        @externalized
+        @event
+        @dataclass(frozen=True)
+        class Big:
+            blob: str
+
+        ran = []
+
+        @listener
+        async def on_big(evt: Big) -> None:
+            ran.append(evt)
+    """
+
+
+@pytest.mark.parametrize("cap_from", ["broker_options", "env"])
+async def test_a_direct_publish_over_max_payload_bytes_fails_before_any_listener_runs(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, cap_from: str
+) -> None:
+    """As inside a transaction, where the outbox refuses to save the row: every
+    consumer refuses such a payload, and a retried publish must not repeat a listener."""
+    make_fake_app({"orders": _BIG_ORDERS, "billing": _IDLE_BILLING})
+    if cap_from == "env":
+        monkeypatch.setenv("MODULITH_BROKER_MAX_PAYLOAD_BYTES", "64")
+        configure(package="fakeapp", topology="processes", broker="testbroker")
+    else:
+        configure(
+            package="fakeapp",
+            topology="processes",
+            broker="testbroker",
+            broker_options={"max_payload_bytes": 64},
+        )
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("fakeapp.orders", remote_event_types=())
+    fake = _register_fake_broker("testbroker")
+    import fakeapp.orders as orders
+
+    with pytest.raises(ConfigurationError, match=r"publish payload is .* max_payload_bytes=64"):
+        await _runtime.publish(orders.Big(blob="x" * 100))
+
+    assert orders.ran == []
+    assert fake.published == []
+
+
+@pytest.mark.parametrize("problem", ["too-large", "no-broker", "no-json-form"])
+async def test_the_retry_copy_fails_no_publish_whose_listeners_succeed(
+    make_fake_app, caplog: pytest.LogCaptureFixture, problem: str
+) -> None:
+    """The shared worker sends that copy only when a listener fails, so what
+    would stop it from being sent cannot fail or warn about any other publish."""
+    make_fake_app({"orders": _REFUND_ORDERS, "billing": _IDLE_BILLING})
+    configure(
+        package="fakeapp",
+        topology="processes",
+        broker="testbroker",
+        broker_options={"max_payload_bytes": 8 if problem == "too-large" else 1024},
+    )
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module(*_COHOSTED, remote_event_types=())
+    fake = _register_fake_broker("elsewhere" if problem == "no-broker" else "testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        await orders.refund(object() if problem == "no-json-form" else None)
+
+    assert len(orders.seen) == 1
+    assert fake.published == []
+    assert "cannot be sent" not in caplog.text
 
 
 def test_only_a_shared_worker_leaves_a_failed_module_out_of_the_header() -> None:

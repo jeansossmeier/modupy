@@ -42,15 +42,19 @@ a ``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
 ``serialize`` raises ``TypeError``, naming the event type and the nearest
 field, only for an event no consumer of this release could decode: a value
 JSON cannot hold (a ``time``, ``bytes``, a dict whose keys do not sort
-together such as ``1`` and ``"a"``), one its declared type's decode would
+together such as ``1`` and ``"a"``, or two of whose keys JSON writes as one,
+such as a ``UUID`` and its string), one its declared type's decode would
 reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
 field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
 fields its declared dataclass does not take, a dict key a key type that is
-no union would not parse back), also under ``Optional`` or in an abstract
-collection that names no class but Enums and plain types, a virtual subclass, an
-``InitVar`` without a default, or a non-dataclass event whose constructor
-rejects its attributes. A few of these 0.13.2 sent and delivered;
-MIGRATION_GUIDE.md lists them.
+no union would not parse back, two dict keys its key type decodes as one
+such as ``"07"`` and ``"7"`` in a ``dict[int, X]``, a subclass of a declared
+dataclass that neither ``@dataclass`` decorated itself nor ``@event``
+marks), also under ``Optional`` or in an abstract collection that names no
+class but Enums and plain types, a virtual subclass, an ``InitVar`` without
+a default, or a non-dataclass event whose constructor rejects its
+attributes. A few of these 0.13.2 sent and delivered; MIGRATION_GUIDE.md
+lists them.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -225,12 +229,31 @@ def _to_jsonable(obj: Any) -> Any:
     if isinstance(obj, (list, tuple, set, frozenset)):
         return [_to_jsonable(v) for v in obj]
     if isinstance(obj, dict):
-        return _sortable({_encode_dict_key(k): _to_jsonable(v) for k, v in obj.items()})
+        return _sortable({_encode_dict_key(k): _to_jsonable(v) for k, v in obj.items()}, obj)
     raise _RefusedValue(type(obj).__name__, "JSON has no form for it")
 
 
-def _sortable(encoded: dict[Any, Any]) -> dict[Any, Any]:
-    """``encoded``, refused when its keys do not sort together, as ``serialize`` writes them sorted."""
+def _merged_keys(keys: Iterable[Any], read: Callable[[Any], Any]) -> tuple[Any, Any, Any] | None:
+    """The first two of ``keys`` that ``read`` turns into one key, and that key, else None."""
+    seen: dict[Any, Any] = {}
+    for key in keys:
+        one = read(key)
+        first = seen.setdefault(one, key)
+        if first is not key:
+            return first, key, one
+    return None
+
+
+def _sortable(encoded: dict[Any, Any], source: dict[Any, Any]) -> dict[Any, Any]:
+    """``encoded``, ``source`` with its keys encoded, refused when two keys are
+    written as one or the keys do not sort together, as ``serialize`` writes them sorted."""
+    merged = _merged_keys(source, _encode_dict_key) if len(encoded) < len(source) else None
+    if merged is not None:
+        first, second, wire = merged
+        raise _RefusedValue(
+            f"dict keys {first!r} and {second!r}",
+            f"both are written as {wire!r}, so one entry would be lost",
+        )
     try:
         sorted(encoded)
     except TypeError as exc:
@@ -266,9 +289,9 @@ def _encode_dict_key(key: Any) -> Any:
 
 
 def _hint_tag(hint: Any) -> str:
-    """Return a stable wire tag for a union member annotation."""
+    """Return a stable wire tag for a union member annotation, running none of a class's code."""
     if isinstance(hint, type):
-        return f"{hint.__module__}.{hint.__qualname__}"
+        return f"{_class_module(hint)}.{_class_qualname(hint)}"
     return repr(hint)
 
 
@@ -365,9 +388,12 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
 
     The tag comes from an untrusted payload, and only the top-level event
     type is checked against ``allowed_event_types``. So the tag is matched
-    against ``base``'s already-imported subclass tree and never imported.
-    Two subclasses carrying the same tag raise ``ValueError``: decoding one
-    of them silently would hand back the wrong class.
+    against ``base``'s already-imported subclass tree and never imported,
+    and the subclass it names passes the gate an unlisted event type does
+    (``_builds_as_event``) or raises ``TypeError``, with no code of any
+    subclass run on the way. Two subclasses carrying the same tag raise
+    ``ValueError``: decoding one of them silently would hand back the wrong
+    class.
 
     During ``deserialize`` the answer, including "no such subclass", is
     memoized per ``(base, tag)`` so a payload repeating a tag walks the tree
@@ -378,7 +404,7 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
         return memo[(base, tag)]
     matches: list[type] = []
     seen: set[type] = set()
-    pending: list[type] = list(base.__subclasses__())
+    pending: list[type] = type.__subclasses__(base)
     while pending:
         candidate = pending.pop()
         if candidate in seen:
@@ -386,7 +412,7 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
         seen.add(candidate)
         if _hint_tag(candidate) == tag:
             matches.append(candidate)
-        pending.extend(candidate.__subclasses__())
+        pending.extend(type.__subclasses__(candidate))
     if len(matches) > 1:
         raise ValueError(
             f"nested type tag {tag!r} is carried by {len(matches)} subclasses of "
@@ -394,6 +420,12 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
             "a tag must name exactly one class"
         )
     found = matches[0] if matches else None
+    if found is not None and not _builds_as_event(found):
+        raise TypeError(
+            f"nested type tag {tag!r} names a subclass of {_hint_tag(base)} that is "
+            "neither a dataclass nor marked @event, so it is not built from a payload; "
+            "decorate it @dataclass or mark it @event"
+        )
     if memo is not None:
         memo[(base, tag)] = found
     return found
@@ -512,6 +544,18 @@ def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
         ) from None
 
 
+def _check_buildable(obj: Any, hint: type, checked: bool) -> None:
+    """Refuse ``obj``, a subclass instance under its dataclass ``hint``, when decode
+    would refuse to build its class from the subclass tag."""
+    if checked and not _builds_as_event(type(obj)):
+        raise _RefusedValue(
+            type(obj).__qualname__,
+            f"it is a subclass of {hint.__qualname__} that is neither a dataclass nor marked "
+            "@event, so no consumer builds it from a payload; decorate it @dataclass or mark "
+            "it @event",
+        )
+
+
 def _encode_field(
     name: str, value: Any, hint: Any, tag_unions: bool = True, checked: bool = True
 ) -> Any:
@@ -545,7 +589,8 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 {
                     _encode_dict_key(key): _encode_field(key, value, None, tag_unions, checked)
                     for key, value in obj.items()
-                }
+                },
+                obj,
             )
         hint = None
     origin = typing.get_origin(hint)
@@ -602,21 +647,34 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
         return [_to_jsonable_typed(value, item_hint, tag_unions, checked) for value in obj]
     if origin is dict and isinstance(obj, dict) and len(typing.get_args(hint)) == 2:
         key_hint, value_hint = typing.get_args(hint)
+        key_type = _unwrap_alias(key_hint)
+        # A key of the key type's own class decodes as itself; a union key as the
+        # first member that parses its string, which may be another key's.
+        union_key = typing.get_origin(key_type) in (Union, types.UnionType)
+        reread = checked and key_type is not Any and key_type is not object
         encoded = {}
+        decoded: dict[Any, Any] = {}
         for key, value in obj.items():
             wire_key = _encode_dict_key(key)
-            if checked and (isinstance(key, bool) or not _fits(key, key_hint)):
+            if reread and (union_key or type(key) is not key_type):
                 # json.dumps writes the key as a string, which decode parses by key_hint
                 (text,) = json.loads(json.dumps({wire_key: None}))
                 try:
-                    _coerce_key(text, key_hint)
+                    decoded[key] = _coerce_key(text, key_hint)
                 except Exception as exc:
                     raise _RefusedValue(
                         f"dict key {key!r}",
                         f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
                     ) from None
             encoded[wire_key] = _to_jsonable_typed(value, value_hint, tag_unions, checked)
-        return _sortable(encoded)
+        merged = _merged_keys(obj, lambda key: decoded.get(key, key)) if decoded else None
+        if merged is not None:
+            first, second, one = merged
+            raise _RefusedValue(
+                f"dict keys {first!r} and {second!r}",
+                f"a consumer would decode both as {one!r}, so one entry would be lost",
+            )
+        return _sortable(encoded, obj)
     if isinstance(hint, type) and isinstance(obj, dict):
         # Decode builds a dataclass from the dict and rejects it in a field it
         # parses (an int, a UUID, an Enum); any other class gets it as parsed JSON.
@@ -630,7 +688,8 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                     key, value, hints.get(key), tag_unions, rebuilt
                 )
                 for key, value in obj.items()
-            }
+            },
+            obj,
         )
         if rebuilt:
             _check_decodes(obj, encoded, hint)
@@ -648,6 +707,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 "or an __instancecheck__ override), so a decoder could never find its class; "
                 "make it inherit from the declared type or declare a Union that names it",
             )
+        _check_buildable(obj, hint, checked)
         return {
             _UNION_TAG: _hint_tag(type(obj)),
             "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
@@ -658,9 +718,11 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
         and not dataclasses.is_dataclass(hint)
         and hint in type(obj).__mro__
         and dataclasses.is_dataclass(obj)
+        and _builds_as_event(type(obj))
     ):
         # A dataclass under a non-dataclass declared class it inherits (an ABC,
         # a plain base): only its subclass tag tells decode which class to build.
+        # One decode would not build goes untagged, as 0.13.2 sent it: a dict.
         return {
             _UNION_TAG: _hint_tag(type(obj)),
             "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
@@ -717,6 +779,14 @@ _class_dict = type.__dict__["__dict__"].__get__
 _class_mro = type.__dict__["__mro__"].__get__
 _class_module = type.__dict__["__module__"].__get__
 _class_qualname = type.__dict__["__qualname__"].__get__
+
+
+def _builds_as_event(cls: type) -> bool:
+    """Whether ``@dataclass`` processed ``cls`` itself or ``@event`` marks it,
+    itself or through a base: the classes decode builds from a payload."""
+    return "__dataclass_fields__" in _class_dict(cls) or any(
+        _class_dict(klass).get("__modulith_event__") is True for klass in _class_mro(cls)
+    )
 
 
 def _resolve_class(fqcn: str) -> type:
@@ -779,9 +849,7 @@ def _resolve_unlisted_class(event_type: str) -> type:
             "is in the standard library, which defines no event; pass "
             "allowed_event_types=[...] to name the events to decode"
         )
-    if "__dataclass_fields__" not in _class_dict(cls) and not any(
-        _class_dict(klass).get("__modulith_event__") is True for klass in _class_mro(cls)
-    ):
+    if not _builds_as_event(cls):
         raise TypeError(
             f"event type {event_type!r} names {name}, which "
             "is neither a dataclass nor marked @event, so it is no event; mark it @event "
@@ -1058,7 +1126,19 @@ def _coerce(value: Any, hint: Any) -> Any:
     if origin is dict:
         args = typing.get_args(hint)
         if len(args) == 2 and isinstance(value, dict):
-            return {_coerce_key(k, args[0]): _coerce(v, args[1]) for k, v in value.items()}
+            decoded = {_coerce_key(k, args[0]): _coerce(v, args[1]) for k, v in value.items()}
+            merged = (
+                _merged_keys(value, lambda key: _coerce_key(key, args[0]))
+                if len(decoded) < len(value)
+                else None
+            )
+            if merged is not None:
+                first, second, one = merged
+                raise ValueError(
+                    f"dict keys {first!r} and {second!r} both decode as {one!r} under "
+                    f"{_hint_name(args[0])}; refusing to drop one entry"
+                )
+            return decoded
         return value
 
     if hint is datetime:
@@ -1159,7 +1239,7 @@ def _instance_attrs(event: Any) -> dict[str, Any]:
                 names.append(name)
     if not names:
         raise TypeError(
-            f"cannot serialize {type(event).__name__}: it is not a dataclass and "
+            f"cannot serialize {_event_type_name(type(event))}: it is not a dataclass and "
             "exposes no __dict__ or __slots__ instance attributes"
         )
     return {name: getattr(event, name) for name in names if hasattr(event, name)}
@@ -1234,7 +1314,9 @@ class JsonEventSerializer:
     module), or a class that is neither a dataclass nor marked ``@event``,
     raises ``TypeError`` before any of its code runs. A subclass of a
     dataclass counts as one only when decorated ``@dataclass`` itself; a
-    subclass of an ``@event`` class counts as marked.
+    subclass of an ``@event`` class counts as marked. A nested subclass tag,
+    which the allowlist does not cover, must name such a class too, with the
+    allowlist or without.
 
     Omitting it stays legal because pure *encoding* has no attack surface —
     ``serialize`` never resolves a class, and the framework's own encode-only

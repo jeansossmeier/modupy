@@ -530,6 +530,103 @@ def test_a_dict_under_any_writes_a_rich_key_as_its_string_at_the_top_too() -> No
     assert _round_trip(AnythingGoes({"k": {key: 1}})).anything == {"k": {str(key): 1}}
 
 
+class Opaque:
+    __slots__ = ()
+
+
+def test_an_event_with_no_attributes_to_read_is_refused_by_its_full_name() -> None:
+    with pytest.raises(
+        TypeError, match=rf"^cannot serialize {_fqcn(Opaque)}: it is not a dataclass"
+    ):
+        JsonEventSerializer().serialize(Opaque())
+
+
+@dataclass(frozen=True)
+class BareKeyed:
+    by: dict  # type: ignore[type-arg]
+
+
+@dataclass(frozen=True)
+class EitherKeyed:
+    by: dict[UUID | str, int]
+
+
+class Tint(Enum):
+    RED = "red"
+
+
+class Ordinal(Enum):
+    ONE = 1
+
+
+_ID = UUID(int=1)
+
+
+@pytest.mark.parametrize(
+    ("event", "nearest"),
+    [
+        (AnythingGoes({_ID: 1, str(_ID): 2}), "anything"),
+        (AnythingGoes({Tint.RED: 1, "red": 2}), "anything"),
+        (AnythingGoes({Decimal("1.5"): 1, "1.5": 2}), "anything"),
+        (AnythingGoes({"k": {_ID: 1, str(_ID): 2}}), "k"),
+        (MixedKeys({Ordinal.ONE: 1, 1: 2}), "by"),
+        (BareKeyed({date(2024, 5, 6): 1, "2024-05-06": 2}), "by"),
+        (EitherKeyed({_ID: 1, str(_ID): 2}), "by"),
+        (StrTyped(name={_ID: 1, str(_ID): 2}), "name"),  # type: ignore[arg-type]
+    ],
+    ids=[
+        "uuid-under-any",
+        "enum-under-any",
+        "decimal-under-any",
+        "nested-under-any",
+        "any-keyed",
+        "bare-dict",
+        "union-keyed",
+        "class-typed",
+    ],
+)
+def test_two_dict_keys_written_as_one_fail_at_serialize(event: Any, nearest: str) -> None:
+    with pytest.raises(TypeError, match="so one entry would be lost") as excinfo:
+        JsonEventSerializer().serialize(event)
+
+    assert f" in field {nearest!r} of {_fqcn(type(event))}: " in str(excinfo.value)
+
+
+@dataclass(frozen=True)
+class ParsedKeys:
+    ints: dict[int, str] = field(default_factory=dict)
+    maybe_ints: dict[int | None, str] = field(default_factory=dict)
+    floats: dict[float, str] = field(default_factory=dict)
+    decimals: dict[Decimal, str] = field(default_factory=dict)
+    ids: dict[UUID, str] = field(default_factory=dict)
+    either: dict[int | str, str] = field(default_factory=dict)
+    mapping: Mapping[int, str] = field(default_factory=dict)
+
+
+@pytest.mark.parametrize(
+    ("name", "keys"),
+    [
+        ("ints", {"07": "a", "7": "b"}),
+        ("maybe_ints", {"07": "a", "7": "b"}),
+        ("floats", {"1.0": "a", "1": "b"}),
+        ("decimals", {"1.0": "a", "1": "b"}),
+        ("ids", {str(_ID): "a", _ID.hex: "b"}),
+        ("either", {"01": "a", "1": "b"}),
+        ("mapping", {"07": "a", "7": "b"}),
+    ],
+)
+def test_two_dict_keys_decoded_as_one_fail_at_serialize_and_at_decode(
+    name: str, keys: dict[str, str]
+) -> None:
+    with pytest.raises(TypeError, match="would decode both as") as excinfo:
+        JsonEventSerializer().serialize(ParsedKeys(**{name: keys}))  # type: ignore[arg-type]
+    assert f" in field {name!r} of {_fqcn(ParsedKeys)}: " in str(excinfo.value)
+
+    stored = json.dumps({name: keys}).encode()  # as modulith 0.13.2 wrote it
+    with pytest.raises(ValueError, match="both decode as"):
+        JsonEventSerializer(allowed_event_types=[ParsedKeys]).deserialize(stored, _fqcn(ParsedKeys))
+
+
 # ---------------------------------------------------------------------------
 # Without an allowlist, event_type must name a class outside the standard
 # library
@@ -713,6 +810,72 @@ def test_unrestricted_deserialize_runs_no_class_code_before_refusing_a_class(cls
         JsonEventSerializer().deserialize(b"{}", event_type)
 
     assert _meta_lookups == []
+
+
+class MetaRecordedChild(DataBase, metaclass=_RecordingMeta):
+    pass
+
+
+class PlainCircle(Circle):
+    pass
+
+
+@dataclass
+class HoldsData:
+    item: DataBase | None = None
+    shape: Shape | None = None
+    marked: MarkedBase | None = None
+
+
+@pytest.mark.parametrize(
+    ("name", "cls"),
+    [
+        ("item", TruncatingChild),
+        ("item", UndecoratedChild),
+        ("item", MetaRecordedChild),
+        ("shape", PlainCircle),
+    ],
+    ids=["own-init", "no-init", "metaclass", "under-a-plain-base"],
+)
+def test_a_nested_subclass_tag_builds_no_class_the_event_type_gate_refuses(
+    name: str, cls: type, tmp_path: Path
+) -> None:
+    """The allowlist names the event types only: a nested tag can name any imported
+    subclass of a field's class, so it passes the same gate as an unlisted event type."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("kept")
+    value = {"path": str(victim)} if name == "item" else {"r": "1"}
+    stored = json.dumps({name: {"__modulith_union_type__": _fqcn(cls), "value": value}})
+    _meta_lookups.clear()
+
+    with pytest.raises(TypeError, match="neither a dataclass nor marked @event"):
+        JsonEventSerializer(allowed_event_types=[HoldsData]).deserialize(
+            stored.encode(), _fqcn(HoldsData)
+        )
+
+    assert victim.read_text() == "kept"
+    assert _meta_lookups == []
+
+
+def test_a_nested_subclass_no_consumer_would_build_fails_at_serialize() -> None:
+    with pytest.raises(TypeError, match="decorate it @dataclass") as excinfo:
+        JsonEventSerializer().serialize(HoldsData(item=UndecoratedChild("p")))
+
+    assert f" in field 'item' of {_fqcn(HoldsData)}: " in str(excinfo.value)
+
+
+def test_a_subclass_decode_would_not_build_goes_untagged_under_a_plain_base_as_in_0_13_2() -> None:
+    wire = JsonEventSerializer().serialize(HoldsData(shape=PlainCircle(Decimal("1"))))
+
+    assert json.loads(wire)["shape"] == {"r": "1"}
+    assert _round_trip(HoldsData(shape=PlainCircle(Decimal("1")))).shape == {"r": "1"}
+
+
+def test_a_nested_undecorated_subclass_of_an_event_still_round_trips() -> None:
+    restored = _round_trip(HoldsData(marked=UndecoratedMarkedChild("p")))
+
+    assert type(restored.marked) is UndecoratedMarkedChild
+    assert restored.marked.path == "p"
 
 
 class UnmarkedPlain:

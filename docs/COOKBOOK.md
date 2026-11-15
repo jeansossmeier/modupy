@@ -944,8 +944,9 @@ header names every module the worker hosts. An event only its own modules
 listen to stays in memory, as in a single process, so a broker that is down,
 or an event over its `max_payload_bytes`, does not fail its publish. The
 exception is a `publish()` outside a transaction during which one of its
-modules' listeners fails: the shared worker then sends a copy that leaves that
-module out of the header, so that module's consumer retries the listener from
+modules' listeners fails: the shared worker then sends a copy of the event as
+published, before any listener ran, that leaves that module out of the
+header, so that module's consumer retries the listener from
 it, as it would in a worker of its own; a transactional publish needs no such
 retry, since the outbox retries each listener's own row. A shared worker you
 start yourself, without `modulith run`, sends every event it publishes to the

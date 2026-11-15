@@ -475,6 +475,24 @@ events to the listener, with the value unchanged:
   0.13.2 consumers delivered the parsed JSON; this release decodes such a
   collection like a `list` or `dict` (see below), so its consumers raise on
   it.
+- A dict two of whose keys would arrive as one: two JSON writes as one
+  string, such as a `UUID` and its string or an Enum member and its value,
+  under `Any` or a bare `dict` below the field itself, in a `dict[Any, X]` or
+  in a `dict[UUID | str, X]`; or two the key type decodes as one key, such as
+  `"07"` and `"7"` in a `dict[int, X]` (or `dict[Optional[int], X]`), `"1.0"`
+  and `"1"` in a `dict[float, X]` or `dict[Decimal, X]`, a dashed and an
+  undashed UUID string in a `dict[UUID, X]`, or `"01"` and `"1"` in a
+  `dict[int | str, X]`. 0.13.2 consumers delivered the dict with one of the
+  two entries dropped; this release's consumers raise on such a stored dict
+  (see below).
+- In a field declared as a dataclass, a value of a subclass of it that
+  `@dataclass` did not decorate itself and that is not marked `@event`,
+  itself or through a base (`class Premium(Plan): pass`), outside an abstract
+  collection that names a class other than an Enum, a `TypedDict` and `Any`.
+  0.13.2 wrote its subclass tag and its consumers built it, running the
+  subclass's own code; this release's consumers refuse that tag (see below).
+  Decorate such a subclass `@dataclass`, which changes neither its tag nor
+  its fields, before upgrading consumers, so stored rows keep decoding.
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
@@ -498,8 +516,15 @@ a dataclass, which deliver such a value unchanged, it is still sent. A worker
 that several modules share fails the publish of such an event when a module
 in another process consumes it; it no longer keeps the event for its own
 listeners with a WARNING. A publish outside a transaction that the broker
-route refuses now fails before any local listener runs, as one inside a
-transaction did, so a retry does not repeat a listener's side effects.
+route refuses, or whose payload exceeds the configured `max_payload_bytes`
+(`broker_options` or `MODULITH_BROKER_MAX_PAYLOAD_BYTES`), now fails before
+any local listener runs, as one inside a transaction did, so a retry does not
+repeat a listener's side effects. A broker you build in code with a smaller
+cap of its own still refuses at the send, after the listeners. The broker
+copy of a publish outside a transaction is now the event as published: 0.13.2
+encoded it after the local listeners ran, so a listener that changed a
+mutable event changed what other processes received, in the copy a worker
+hosting several modules sends to retry a failed listener too.
 
 Every other event 0.13.2 delivered is still sent, and its bytes are unchanged
 wherever 0.13.2 decoded the value back equal. Upgrade consumers before
@@ -513,7 +538,9 @@ reads them differently:
   dataclass field already used,
   `{"__modulith_union_type__": "<module>.<qualname>", "value": {...}}`. A
   0.13.2 consumer hands its listener that tagged dict instead of the dict of
-  fields.
+  fields. Under a declared class that is not a dataclass, a subclass
+  `@dataclass` did not decorate itself and no `@event` marks is still sent
+  untagged, since no consumer builds it from its tag.
 - In a union of members of one class, such as `list[int] | list[str]`, the
   tag names the member the items match, so `["1", "2"]` is tagged
   `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of
@@ -555,6 +582,18 @@ Rows already stored decode as before, except:
   consumer dead-letters it, instead of reaching the listener as a `str` or
   `dict`. Deploy consumers that know a new Enum member or field before
   producers that send it.
+- A dict whose keys its key type decodes as one key (`"07"` and `"7"` in a
+  `dict[int, X]`) raises `ValueError` naming both, so the consumer
+  dead-letters the row, where 0.13.2 delivered the dict with one entry
+  dropped.
+- A nested subclass tag naming a class that `@dataclass` did not decorate
+  itself and that is not marked `@event`, itself or through a base, raises
+  `TypeError` before any of the class's code runs, with `allowed_event_types`
+  or without, so the consumer dead-letters the row, where 0.13.2 built the
+  subclass. Decorating the subclass `@dataclass` makes such rows decode.
+- Inside an abstract collection that names a class other than an Enum, or a
+  `TypedDict`, either of the last two is delivered as parsed JSON, with one
+  WARNING per annotation, instead.
 
 A `JsonEventSerializer` without `allowed_event_types` now refuses, with
 `TypeError`, an `event_type` in a standard-library module before importing
@@ -562,7 +601,9 @@ it, a class the standard library defines that another module re-exports, and
 a class that is neither a dataclass nor marked `@event`, before calling it.
 A subclass of a dataclass that is not decorated `@dataclass` itself counts as
 neither unless a base is marked `@event`. Mark a plain-class event `@event`,
-as the README asks, or list it. An event in
+as the README asks, or list it. A nested subclass tag passes the same check,
+with `allowed_event_types` or without, since the allowlist names event types
+only (see above). An event in
 a top-level package named like a standard-library
 module (see `sys.stdlib_module_names`) must be listed in
 `allowed_event_types`, which production deployments should set anyway; the

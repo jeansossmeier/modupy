@@ -225,8 +225,13 @@ The configured serializer governs outbox **storage** only. Broker
 (`JsonEventSerializer`), spoken identically by the direct publish path, the
 durable broker-route path, and the cross-process worker consumer — so a
 binary storage serializer (Avro, Protobuf) never leaks onto the wire. A
-publish whose broker route the wire format refuses fails before any local
-listener runs, outside a transaction as inside one.
+publish whose broker route the wire format refuses, or whose payload exceeds
+the configured `max_payload_bytes`, fails before any local listener runs,
+outside a transaction as inside one. Each publish is encoded once, before its
+listeners run, so every copy the broker gets is the event as published,
+whatever a listener changes in it. That includes the copy a worker hosting
+several modules sends only to retry one of its listeners that failed, so
+that copy alone can fail its publish after the listeners ran.
 
 `event_type` is the fully-qualified class name recorded on the publication.
 Treat it as untrusted input whenever payloads can originate outside the
@@ -249,7 +254,9 @@ decorated it too, since it can add construction code (an `__init__`, a
 marked. Any other module named by
 `event_type` is still imported, running its import-time code, and any
 dataclass or `@event` class in it is instantiated with the payload's keys:
-the allowlist is the guard for untrusted payloads.
+the allowlist is the guard for the event types of untrusted payloads. It names
+event types only, so a nested subclass tag passes the check above whether or
+not it is set (see the subclass tags below).
 
 Fields decode by their annotations:
 
@@ -316,7 +323,15 @@ Fields decode by their annotations:
   defining the subclass in the consumer (a process worker imports only the
   contracts package and its own module) to keep the subclass type. When the
   fields do not fit, decoding raises `TypeError`. A tag that more than one
-  imported subclass carries raises `ValueError` naming the candidates.
+  imported subclass carries raises `ValueError` naming the candidates. The
+  subclass a tag names must pass the check an unlisted `event_type` does,
+  with `allowed_event_types` or without: `@dataclass` decorated it itself, or
+  it or a base is marked `@event`. Any other raises `TypeError` before any of
+  its code runs. `serialize` refuses such a value under a declared dataclass
+  with `TypeError` where that decode would fail the consumer (the upgrade
+  notes list it; decorate the subclass `@dataclass`), and sends one under a
+  declared class that is not a dataclass untagged, as 0.13.2 did, so it
+  reaches the listener as the dict of its fields.
   Serializing a value that is only a virtual subclass of the declared class
   (registered with an ABC, or accepted by an `__instancecheck__` override)
   raises `TypeError`, since no consumer could decode its tag.
@@ -377,9 +392,19 @@ Fields decode by their annotations:
   string `"null"`. A key no member of a union or `Optional` key type decodes
   is sent and reaches the listener as its string, as in 0.13.2 (`"abc"` or
   `1.5` in a `dict[Optional[int], X]`, `"bogus"` in a `dict[UUID | int, X]`).
+- Two dict keys that would arrive as one make `serialize` raise `TypeError`
+  naming both, the event type and the nearest field: two JSON writes as one
+  string (a `UUID` and its string, an Enum member and its value, a `date` and
+  its ISO string), at any depth and under any annotation, and two the key
+  annotation decodes as one key (`"07"` and `"7"` in a `dict[int, X]`, a
+  dashed and an undashed UUID string in a `dict[UUID, X]`, `"01"` and `"1"`
+  in a `dict[int | str, X]`) wherever that dict's decode raises (above).
+  0.13.2 sent such a dict, and its consumers kept one of the two entries.
 - Decode never truncates or drops a value: an `int` field holding `1.5`
-  decodes as `1.5`, and a fixed-length tuple keeps items past its declared
-  length, in their JSON form like `Any`. In a union of members of one class,
+  decodes as `1.5`, a fixed-length tuple keeps items past its declared
+  length, in their JSON form like `Any`, and a dict whose keys its key
+  annotation decodes as one key raises `ValueError` naming both instead of
+  keeping one. In a union of members of one class,
   such as `list[int] | list[str]`, the tag names the first member whose items
   the value matches, and a stored value 0.13.2 tagged with another member of
   that class (it always named the first) decodes as the member whose items
