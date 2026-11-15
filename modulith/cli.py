@@ -189,6 +189,19 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
         _inspection_bootstrap.reset(token)
 
 
+_PORT_CAST_ERROR = "Port could not be cast to integer value"
+# redis-py's and urllib's errors for a URL they cannot parse that quote no part
+# of it. Any other, such as urllib's for a character NFKC normalization turns
+# into a delimiter, may quote the password.
+_REDIS_URL_ERRORS = (
+    "Redis URL must specify one of the following schemes",
+    "Invalid value for '",
+    "Invalid IPv6 URL",
+    "Port out of range",
+    _PORT_CAST_ERROR,
+)
+
+
 def _ensure_bootstrapped_or_exit() -> Runtime:
     """Bootstrap an already-configured runtime, exiting 1 on configuration errors.
 
@@ -219,14 +232,21 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
         )
         raise typer.Exit(code=1) from None
     except ValueError as exc:
-        # redis-py's error for a URL it cannot parse quotes the text it took
-        # for the port, which may be part of a raw password, so it is not shown.
         if not _raised_by_library_for_modulith(exc, ("redis.", "urllib.")):
             raise
+        reason = str(exc)
+        if reason.startswith(_PORT_CAST_ERROR):
+            # It quotes the text taken for the port: a password written without "@host".
+            reason = _PORT_CAST_ERROR
+        if reason.startswith(_REDIS_URL_ERRORS):
+            reason = f"{reason.rstrip('.')}. Check the Redis broker URL"
+        else:
+            reason = (
+                "the Redis broker URL cannot be parsed. Check its host and port, and "
+                "percent-encode its user name and password"
+            )
         typer.echo(
-            f"error: could not bootstrap the application: {type(exc).__name__}: the Redis "
-            "broker URL cannot be parsed. Check its host and port, and percent-encode "
-            'a "/", "?", "#" or "@" in its password.',
+            f"error: could not bootstrap the application: {type(exc).__name__}: {reason}.",
             err=True,
         )
         raise typer.Exit(code=1) from None

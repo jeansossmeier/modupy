@@ -2833,6 +2833,67 @@ def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_pass
 
 
 @pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        (
+            "http://127.0.0.1:1/0",
+            "Redis URL must specify one of the following schemes (redis://, rediss://, unix://)",
+        ),
+        (
+            "redis://127.0.0.1:1/0?socket_timeout=abc",
+            "Invalid value for 'socket_timeout' in connection URL",
+        ),
+        ("redis://[::1/0", "Invalid IPv6 URL"),
+        ("redis://127.0.0.1:99999/0", "Port out of range 0-65535"),
+        # The text taken for the port, here a password written without "@host",
+        # is left out.
+        ("redis://cache:SECa/0", "Port could not be cast to integer value"),
+    ],
+)
+def test_a_redis_url_redis_py_cannot_parse_shows_its_reason_in_one_line(
+    url: str, reason: str, make_fake_app, monkeypatch
+) -> None:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+    monkeypatch.setenv("REDIS_URL", url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr == (
+        f"error: could not bootstrap the application: ValueError: {reason}. "
+        "Check the Redis broker URL.\n"
+    ), result.stderr
+    assert "SEC" not in result.output
+
+
+def test_a_redis_parse_error_that_may_quote_the_password_is_not_shown(
+    make_fake_app, monkeypatch
+) -> None:
+    """urllib quotes the whole netloc when NFKC normalization turns a character
+    into "/", "?", "#", "@" or ":" (here "℀" into "a/c")."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+    monkeypatch.setenv("REDIS_URL", "redis://:SECa℀SECb@127.0.0.1:1/0")
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(
+        "error: could not bootstrap the application: ValueError: the Redis broker URL cannot "
+        "be parsed"
+    ), result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "SEC" not in result.output
+
+
+@pytest.mark.parametrize(
     ("command", "env"),
     [
         (["outbox", "status"], {"MODULITH_OUTBOX": "postgres"}),
