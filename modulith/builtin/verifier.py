@@ -468,9 +468,13 @@ class _Scope:
     declared: dict[str, bool] = field(default_factory=dict)
     # name -> what each import of it binds it to, in source order (``_Names``')
     imported: dict[str, list[str]] = field(default_factory=dict)
+    # A namespace of no code: the scopes whose own names it reads, in order (see ``_Names.field_namespace``).
+    reads: tuple[_Scope, ...] = ()
 
     def binder(self, name: str) -> _Scope | None:
         """The scope whose binding of *name* is read here, or None."""
+        if self.reads:
+            return next((s for s in self.reads if name not in s.declared and s.binds(name)), None)
         scope: _Scope | None = self
         while scope is not None:
             # A class body's names are not visible in the functions inside it.
@@ -1225,8 +1229,10 @@ class _NameUsageCollector(ast.NodeVisitor):
         self._names = _Names(ast.Module(body=[], type_ignores=[]), package, self._run)
         self._scope = self._names.module
         self._postponed = False  # ``from __future__ import annotations``
-        # The kind of the class being visited (see ``_Names._kind_of``), or None.
+        # The kind of the class being visited (see ``_Names._kind_of``), or None, and
+        # where its fields' postponed annotations resolve (see ``_Names.field_namespace``).
         self._field_kind: str | None = None
+        self._field_namespace: _Scope | None = None
 
     def visit_Module(self, node: ast.Module) -> None:
         # Read up front: FastAPI resolves a parameter's annotation once the module has run.
@@ -1261,21 +1267,26 @@ class _NameUsageCollector(ast.NodeVisitor):
         default: ast.expr | None = None,
         *,
         parameter: bool = False,
+        namespace: _Scope | None = None,
     ) -> None:
         # The metadata of ``Annotated[T, *metadata]`` runs (FastAPI calls
         # ``Depends(Cls)``), so it is a runtime use; the rest is a type position,
-        # except the class FastAPI's class shortcut calls for a parameter.
+        # except the class FastAPI's class shortcut calls for a parameter. A
+        # postponed or quoted one resolves in *namespace*, never for None.
         if annotation is None:
             return
         unquoted = _unquoted(annotation)
         for node in ast.walk(unquoted):
             for item in (_annotated_items(node) or [])[1:]:
                 self.visit(item)
-        # FastAPI resolves a postponed or quoted annotation in the module's globals.
         postponed = self._postponed or unquoted is not annotation
-        scope = self._names.module if postponed else self._scope
-        if parameter and (
-            called := _shortcut_called_type(unquoted, default, self._names, scope, self._scope)
+        scope = namespace if postponed else self._scope
+        if (
+            parameter
+            and scope is not None
+            and (
+                called := _shortcut_called_type(unquoted, default, self._names, scope, self._scope)
+            )
         ):
             self.visit(called)
 
@@ -1293,15 +1304,18 @@ class _NameUsageCollector(ast.NodeVisitor):
             zip(positional[len(positional) - len(args.defaults) :], args.defaults, strict=True)
         )
         defaults.update(zip(args.kwonlyargs, args.kw_defaults, strict=True))
+        # FastAPI resolves a postponed or quoted one in the function's ``__globals__``.
         for arg in (*positional, args.vararg, *args.kwonlyargs, args.kwarg):
             if arg is not None:
-                self._visit_annotation(arg.annotation, defaults.get(arg), parameter=True)
+                self._visit_annotation(
+                    arg.annotation, defaults.get(arg), parameter=True, namespace=self._names.module
+                )
         self._visit_annotation(node.returns)
-        outer = self._scope, self._field_kind
-        self._scope, self._field_kind = self._names.scopes[node], None
+        outer = self._scope, self._field_kind, self._field_namespace
+        self._scope, self._field_kind, self._field_namespace = self._names.scopes[node], None, None
         for stmt in node.body:
             self.visit(stmt)
-        self._scope, self._field_kind = outer
+        self._scope, self._field_kind, self._field_namespace = outer
 
     visit_FunctionDef = _visit_function
     visit_AsyncFunctionDef = _visit_function
@@ -1309,10 +1323,11 @@ class _NameUsageCollector(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         # A dataclass's, NamedTuple's or pydantic model's fields are the
         # parameters of its ``__init__``, which FastAPI reads for a dependency.
-        outer = self._scope, self._field_kind
+        outer = self._scope, self._field_kind, self._field_namespace
         self._scope, self._field_kind = self._names.scopes[node], self._names.kind(node)
+        self._field_namespace = self._names.field_namespace(node)
         self.generic_visit(node)
-        self._scope, self._field_kind = outer
+        self._scope, self._field_kind, self._field_namespace = outer
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         # The annotation is a type position; the assigned value (if any) is runtime.
@@ -1321,7 +1336,9 @@ class _NameUsageCollector(ast.NodeVisitor):
             if self._field_kind is None
             else _init_parameter(node, self._field_kind, self._names, self._scope)
         )
-        self._visit_annotation(node.annotation, default, parameter=parameter)
+        self._visit_annotation(
+            node.annotation, default, parameter=parameter, namespace=self._field_namespace
+        )
         if node.value is not None:
             self.visit(node.value)
 
@@ -1843,6 +1860,21 @@ class _Names(ast.NodeVisitor):
         finally:
             self.run.depth -= 1
         return self._kinds[node]
+
+    def field_namespace(self, node: ast.ClassDef) -> _Scope | None:
+        """Where FastAPI reads a postponed or quoted annotation of a field of
+        class *node*: a ``dataclasses`` dataclass's in the module's globals, a
+        model's as pydantic does, in its class body, then the names the scope
+        its ``class`` statement runs in binds itself, then the module's
+        globals; None for a ``NamedTuple``'s or a pydantic dataclass's, which
+        FastAPI never resolves, and for any other class."""
+        kind = self.kind(node)
+        if kind == "dataclass":
+            return self.module
+        if kind != "model":
+            return None
+        reads = dict.fromkeys((self.scopes[node], self._classes[node][1], self.module))
+        return _Scope(None, reads=tuple(reads))
 
     def _kind_of(self, node: ast.ClassDef) -> str | None:
         """What makes the annotated fields of class *node* its ``__init__``'s

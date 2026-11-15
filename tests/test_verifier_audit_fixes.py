@@ -1903,3 +1903,83 @@ def test_a_chain_past_the_follow_limit_is_cut_with_a_warning(
     warnings = [r.getMessage() for r in caplog.records if "past the limit" in r.getMessage()]
     assert len(warnings) == 1
     assert "100 files deep" in warnings[0]
+
+
+# ---------------------------------------------------------------------------
+# A field's postponed annotation resolves where FastAPI's class reads it
+# ---------------------------------------------------------------------------
+
+
+def test_a_postponed_field_annotation_resolves_where_its_class_reads_it(make_fake_app) -> None:
+    """Under ``from __future__ import annotations`` every field annotation
+    was read in the module's globals. pydantic reads a model's in its class
+    body, then in the names of the scope its ``class`` statement runs in, then
+    the module; a ``NamedTuple``'s or pydantic dataclass's is never resolved,
+    so FastAPI never calls its class. A ``dataclasses`` dataclass's, and a
+    route or dependency parameter's, are read in the module's globals."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from __future__ import annotations
+
+        from dataclasses import dataclass
+        from typing import Annotated, NamedTuple
+
+        from fastapi import Depends
+        from pydantic import BaseModel
+        from pydantic.dataclasses import dataclass as pydantic_dataclass
+        from fakeapp.inventory.models import (
+            Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf, Hotel, India,
+        )
+
+        class Local(BaseModel):
+            from fastapi import Security
+            alpha: Annotated[Alpha, Security()]
+
+        def make():
+            from fastapi import Security
+            class Params(BaseModel):
+                bravo: Annotated[Bravo, Security()]
+            return Params
+
+        class Outer:
+            from fastapi import Security
+            class Params(BaseModel):
+                charlie: Annotated[Charlie, Security()]
+
+        def shadow():
+            Depends = object
+            class Params(BaseModel):
+                delta: Annotated[Delta, Depends()]
+            return Params
+
+        def outer():
+            from fastapi import Security
+            def make():
+                class Params(BaseModel):
+                    echo: Annotated[Echo, Security()]
+                return Params
+            return make()
+
+        class Pair(NamedTuple):
+            foxtrot: Annotated[Foxtrot, Depends()]
+
+        @pydantic_dataclass
+        class Shape:
+            golf: Annotated[Golf, Depends()]
+
+        @dataclass
+        class Plain:
+            from fastapi import Security
+            hotel: Annotated[Hotel, Security()]
+
+        class Dep(BaseModel):
+            from fastapi import Security
+            def __init__(self, india: Annotated[India, Security()]):
+                super().__init__()
+        """,
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Delta, Echo, Foxtrot, Golf, Hotel, India"
+    ]
