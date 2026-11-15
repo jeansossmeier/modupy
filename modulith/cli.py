@@ -313,9 +313,10 @@ def _raised_by_library_for_modulith(
     return False
 
 
-# The packages whose frames make up opening a connection: the standard library,
-# SQLAlchemy, the database drivers the extras install, Redis and modulith.
-_CONNECTING_PACKAGES = sys.stdlib_module_names | {
+# The packages besides the standard library whose frames make up opening a
+# connection: SQLAlchemy, the database drivers the extras install, Redis and
+# modulith.
+_CONNECTING_PACKAGES = {
     "sqlalchemy",
     "asyncpg",
     "aiomysql",
@@ -330,10 +331,16 @@ _CONNECTING_PACKAGES = sys.stdlib_module_names | {
 
 
 def _runs_application_code(frames: list[tuple[str, str]]) -> bool:
-    """Whether a frame belongs to none of ``_CONNECTING_PACKAGES``, such as
-    the application's ``connect`` or ``do_connect`` listener, however
-    SQLAlchemy calls it (``once=True`` wraps it in a helper of its own)."""
-    return any(module.partition(".")[0] not in _CONNECTING_PACKAGES for module, _ in frames)
+    """Whether the innermost frame outside the standard library belongs to
+    none of ``_CONNECTING_PACKAGES``, as when the application's ``connect``
+    or ``do_connect`` listener raises, however SQLAlchemy calls it. A refused
+    connection raises in the driver, even through a package that wraps the
+    driver's connect function, as instrumentation libraries do."""
+    for module, _ in reversed(frames):
+        package = module.partition(".")[0]
+        if package not in sys.stdlib_module_names:
+            return package not in _CONNECTING_PACKAGES
+    return False
 
 
 def _store_failure(exc: Exception) -> str | None:
@@ -344,9 +351,9 @@ def _store_failure(exc: Exception) -> str | None:
     Reaching the server means opening a connection, so only an error raised
     by a library while one is being opened counts: a refused or failed
     connect, a URL query option the driver rejects (asyncpg raises
-    TypeError), or a failure in the dialect's first queries. An error with
-    the application's own code on the stack, such as a ``connect`` or
-    ``do_connect`` listener SQLAlchemy runs, is the application's.
+    TypeError), or a failure in the dialect's first queries. An error raised
+    in the application's own code, such as a ``connect`` or ``do_connect``
+    listener SQLAlchemy runs, is the application's.
     A SQLite lock held past the busy wait is an operational condition too.
     """
     from .adapters.db_broker import _is_sqlite_locked

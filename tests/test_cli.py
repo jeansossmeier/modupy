@@ -3086,30 +3086,65 @@ def test_outbox_status_adds_no_note_when_every_listener_is_registered(
     assert result.output.splitlines()[-1] == "no listener:   0"
 
 
+def _undefined_helper() -> None:
+    raise NameError("name 'undefined_helper' is not defined")
+
+
 @pytest.mark.parametrize(
-    ("identifier", "options"),
-    [("connect", {}), ("connect", {"once": True}), ("do_connect", {})],
-    ids=["connect", "connect-once", "do-connect"],
+    ("identifier", "options", "style"),
+    [
+        ("connect", {}, "plain"),
+        ("connect", {"once": True}, "plain"),
+        ("do_connect", {}, "plain"),
+        ("connect", {"named": True}, "plain"),
+        ("first_connect", {}, "plain"),
+        ("engine_connect", {}, "plain"),
+        ("checkout", {}, "plain"),
+        ("connect", {}, "helper"),
+        ("connect", {}, "wraps"),
+    ],
+    ids=[
+        "connect",
+        "connect-once",
+        "do-connect",
+        "connect-named",
+        "first-connect",
+        "engine-connect",
+        "pool-checkout",
+        "helper",
+        "wraps",
+    ],
 )
 def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
-    outbox_url_app, identifier: str, options: dict[str, bool]
+    outbox_url_app, identifier: str, options: dict[str, bool], style: str
 ) -> None:
     """The application's own ``connect`` listener (the usual SQLite PRAGMA
     hook) or ``do_connect`` one (SQLAlchemy's hook for a fresh token) runs
     while a connection opens, but its error is the application's bug, not a
-    database that could not be reached, however SQLAlchemy calls it:
-    ``once=True`` wraps it in a SQLAlchemy helper."""
+    database that could not be reached, however SQLAlchemy calls it
+    (``once=True`` and ``named=True`` wrap it in SQLAlchemy helpers) and
+    wherever in the application's code it raises."""
+    import functools
+
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
+    from sqlalchemy.pool import Pool
 
-    def hook(*_args: object) -> None:
+    def hook(*_args: object, **_kwargs: object) -> None:
+        if style == "helper":
+            _undefined_helper()
         raise NameError("name 'undefined_helper' is not defined")
 
-    event.listen(Engine, identifier, hook, **options)
+    def wrapper(*args: object, **kwargs: object) -> None:
+        hook(*args, **kwargs)
+
+    listener = functools.wraps(hook)(wrapper) if style == "wraps" else hook
+    target = Pool if identifier == "checkout" else Engine
+    event.listen(target, identifier, listener, **options)
     try:
         result = runner.invoke(app, ["outbox", "status"])
     finally:
-        event.remove(Engine, identifier, hook)
+        event.remove(target, identifier, listener)
 
     assert isinstance(result.exception, NameError), result.output
     assert "could not reach" not in result.output
@@ -3144,6 +3179,43 @@ def test_a_refused_connection_stays_one_line_with_healthy_connect_listeners(
     assert isinstance(result.exception, SystemExit), result.exception
     assert result.stderr.startswith("error: could not reach the database: ")
     assert len(result.stderr.splitlines()) == 1, result.stderr
+
+
+def test_a_refused_connection_through_a_third_party_connect_wrapper_stays_one_line(
+    make_fake_app, monkeypatch, tmp_path
+) -> None:
+    """Instrumentation libraries wrap the driver's connect function; the
+    refusal still raises in the driver, whichever package called it."""
+    import importlib
+
+    from conftest import _free_port
+
+    asyncpg = importlib.import_module("asyncpg")  # it ships no type information
+    (tmp_path / "wrapper_lib").mkdir()
+    (tmp_path / "wrapper_lib" / "instrumentor.py").write_text(
+        "import functools\n\n\n"
+        "def instrument(original):\n"
+        "    @functools.wraps(original)\n"
+        "    async def traced(*args, **kwargs):\n"
+        "        return await original(*args, **kwargs)\n\n"
+        "    return traced\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path / "wrapper_lib"))
+    monkeypatch.delitem(sys.modules, "instrumentor", raising=False)
+    instrumentor = importlib.import_module("instrumentor")
+    monkeypatch.setattr(asyncpg, "connect", instrumentor.instrument(asyncpg.connect))
+    _point_both_stores_at(
+        f"postgresql+asyncpg://alice:TOPSECRET@127.0.0.1:{_free_port()}/app", monkeypatch
+    )
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["outbox", "status"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith("error: could not reach the database: ")
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "TOPSECRET" not in result.output
 
 
 def test_a_locked_sqlite_store_is_a_one_line_error(outbox_url_app, monkeypatch, tmp_path) -> None:
