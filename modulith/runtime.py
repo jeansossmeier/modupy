@@ -733,7 +733,7 @@ class Runtime:
         *,
         has_local_handler: bool,
         failed_modules: Collection[str] = (),
-        route: tuple[str, bytes | Exception, bool] | None = None,
+        route: tuple[str, bytes | list[BaseException], bool] | None = None,
     ) -> None:
         """``_maybe_route_to_broker`` + publish-span cleanup on failure.
 
@@ -869,31 +869,36 @@ class Runtime:
             raise
 
         try:
-            failures = await self._run_listeners(
-                event, handlers, payload=payload, event_type=event_type
-            )
-        except BaseException as exc:
-            # Cancellation is the only way out of _run_listeners — listener
-            # failures come back as a return value — and it lands BETWEEN the
-            # paired publish hooks: modulith_after_event_published below never
-            # fires, so the observability publish span opened in the before
-            # hook would leak (never ended, stale ContextVar).
-            # Same pairing as the durable branch in publish() and as
-            # _route_to_broker_guarded.
-            self._fire_publish_error(event, exc)
-            raise
+            try:
+                failures = await self._run_listeners(
+                    event, handlers, payload=payload, event_type=event_type
+                )
+            except BaseException as exc:
+                # Cancellation is the only way out of _run_listeners — listener
+                # failures come back as a return value — and it lands BETWEEN the
+                # paired publish hooks: modulith_after_event_published below never
+                # fires, so the observability publish span opened in the before
+                # hook would leak (never ended, stale ContextVar).
+                # Same pairing as the durable branch in publish() and as
+                # _route_to_broker_guarded.
+                self._fire_publish_error(event, exc)
+                raise
 
-        # Fan-out: an externalized event also crosses to the broker even though
-        # it has local listeners here — remote workers consume it too. Routing
-        # is independent of local delivery, so a local listener failure (raised
-        # below) must not suppress it. No-op unless the event resolves to a
-        # remote target (see _maybe_route_to_broker).
-        failed = {self._listener_owners.get(h, self._hosted_module) for h, _ in failures}
-        failed_modules = {module for module in failed if module is not None}
-        if route is not None:
-            await self._route_to_broker_guarded(
-                event, has_local_handler=True, failed_modules=failed_modules, route=route
-            )
+            # Fan-out: an externalized event also crosses to the broker even though
+            # it has local listeners here — remote workers consume it too. Routing
+            # is independent of local delivery, so a local listener failure (raised
+            # below) must not suppress it. No-op unless the event resolves to a
+            # remote target (see _maybe_route_to_broker).
+            failed = {self._listener_owners.get(h, self._hosted_module) for h, _ in failures}
+            failed_modules = {module for module in failed if module is not None}
+            if route is not None:
+                await self._route_to_broker_guarded(
+                    event, has_local_handler=True, failed_modules=failed_modules, route=route
+                )
+        finally:
+            # The encode error an unsent on-failure route still holds (see _encoded).
+            if route is not None and not isinstance(route[1], bytes):
+                route[1].clear()
 
         pm.hook.modulith_after_event_published(event=event, publication=publish_pub)
 
@@ -1096,7 +1101,9 @@ class Runtime:
         Returns None when topology is ``single`` or when the event carries no
         cross-process signal. Every other target is validated and
         whitespace-normalized by ``_checked_target``, an on-failure route's
-        only once a listener fails, so a publish none fails cannot fail for it.
+        only once a listener fails, as is its payload (``_encoded``), so a
+        publish none fails cannot fail for it unless encoding it raised
+        ``KeyboardInterrupt`` or ``SystemExit``.
         """
         cfg = self._config
         if cfg is None or cfg.topology == "single":
@@ -1153,18 +1160,27 @@ class Runtime:
         return f"{scheme}:{destination}"
 
     @staticmethod
-    def _encoded(event: Any) -> bytes | Exception:
-        """``event`` in the broker's JSON wire format, or whatever error encoding it
-        raised, which an on-failure route raises only once a listener fails."""
+    def _encoded(event: Any) -> bytes | list[BaseException]:
+        """``event`` in the broker's JSON wire format, or a list holding whatever
+        error encoding it raised, which an on-failure route raises only once a
+        listener fails. ``KeyboardInterrupt`` and ``SystemExit`` propagate at once.
+
+        Encoding never awaits, so a ``CancelledError`` raised here is user code's,
+        never a cancel of the publishing task, which lands at its next await. The
+        error's traceback reaches the frames of this publish, so they hold only
+        the list, which whoever settles the route empties: a frame holding the
+        error itself would keep the event alive until a gc cycle."""
         from .serializers import JsonEventSerializer
 
         try:
             return JsonEventSerializer().serialize(event)
-        except Exception as exc:
-            return exc
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as exc:
+            return [exc]
 
     def _wire_payload(
-        self, event: Any, encoded: bytes | Exception, *, optional: bool
+        self, event: Any, encoded: bytes | list[BaseException], *, optional: bool
     ) -> bytes | None:
         """The ``_encoded`` payload to send, raising its error, or None when an
         optional route cannot carry it (the wire refuses it with ``TypeError`` or
@@ -1172,8 +1188,9 @@ class Runtime:
         """
         if isinstance(encoded, bytes):
             return encoded
-        if not optional or not isinstance(encoded, (TypeError, ValueError)):
-            raise encoded
+        if not optional or not isinstance(encoded[0], (TypeError, ValueError)):
+            raise encoded.pop()
+        error = encoded.pop()
         event_type = f"{type(event).__module__}.{type(event).__qualname__}"
         if event_type not in self._warned_unroutable:
             self._warned_unroutable.add(event_type)
@@ -1184,12 +1201,12 @@ class Runtime:
                 "listen to it, or to retry a listener here that failed, since it "
                 "cannot tell which module published one; give the event a JSON form.",
                 event_type,
-                encoded,
+                error,
             )
         return None
 
     def _direct_payload(
-        self, event: Any, encoded: bytes | Exception, *, optional: bool
+        self, event: Any, encoded: bytes | list[BaseException], *, optional: bool
     ) -> bytes | None:
         """``_wire_payload`` for a direct send, refusing a payload over the
         configured ``max_payload_bytes`` as the outbox does before saving a row,
@@ -1205,7 +1222,7 @@ class Runtime:
 
     def _direct_route(
         self, event: Any, *, has_local_handler: bool
-    ) -> tuple[str, bytes | Exception, bool] | None:
+    ) -> tuple[str, bytes | list[BaseException], bool] | None:
         """The broker target of a direct publish, its wire payload, and whether
         it is sent only when a listener fails, or None when the event stays
         in-process (``_broker_route_target``).
@@ -1231,7 +1248,7 @@ class Runtime:
         *,
         has_local_handler: bool,
         failed_modules: Collection[str] = (),
-        route: tuple[str, bytes | Exception, bool] | None = None,
+        route: tuple[str, bytes | list[BaseException], bool] | None = None,
     ) -> None:
         """Send an event to the broker when it crosses processes (direct path).
 

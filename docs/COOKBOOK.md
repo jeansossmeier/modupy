@@ -953,8 +953,10 @@ header, so that module's consumer retries the listener from
 it, as it would in a worker of its own. Only then is that copy checked, so a
 broker that is down, a payload over `max_payload_bytes` or an error encoding
 the event other than a value JSON cannot hold (which keeps it with the shared
-worker's listeners, with a WARNING) fails that publish, after its listeners
-ran, and never a publish whose listeners all succeed. A transactional publish needs no such
+worker's listeners, with a WARNING), a `BaseException` such as `CancelledError`
+included, fails that publish, after its listeners ran, and never a publish whose
+listeners all succeed; only a `KeyboardInterrupt` or `SystemExit` raised while
+encoding it stops the publish at once. A transactional publish needs no such
 retry, since the outbox retries each listener's own row. A shared worker you
 start yourself, without `modulith run`, sends every event it publishes to the
 broker, since it cannot know that no module elsewhere listens; one that cannot

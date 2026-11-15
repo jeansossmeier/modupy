@@ -541,11 +541,13 @@ repeat a listener's side effects. Two copies still fail after the listeners,
 as in 0.13.2: one a broker you build in code with a smaller cap of its own
 refuses at the send, and the copy a worker hosting several modules sends only
 to retry a failed listener. That copy is encoded before the listeners, but its
-target, its size and any error encoding it raised are checked only once a
-listener has failed, so they fail that publish after the listeners ran, in
-place of the listener's error, and never a publish whose listeners all
-succeed; one the JSON wire format refuses stays with the worker's listeners,
-with a WARNING. The broker
+target, its size and any error encoding it raised (a `BaseException` such as
+`CancelledError` included) are checked only once a listener has failed, so
+they fail that publish after the listeners ran, in place of the listener's
+error, and never a publish whose listeners all succeed; one the JSON wire
+format refuses stays with the worker's listeners, with a WARNING. A
+`KeyboardInterrupt` or `SystemExit` raised while encoding it stops the publish
+at once, before any listener runs. The broker
 copy of a publish outside a transaction is now the event as published: 0.13.2
 encoded it after the local listeners ran, so a listener that changed a
 mutable event changed what other processes received, in the copy a worker

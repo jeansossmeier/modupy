@@ -233,10 +233,14 @@ whatever a listener changes in it. That includes the copy a worker hosting
 several modules sends only to retry one of its listeners that failed. That
 copy is checked only once a listener has failed: its target, its size and any
 error encoding it raised other than the wire format's refusal (an unset
-`field(init=False)`, nesting past the recursion limit) then fail the publish
-after the listeners ran, in place of the listener's error, and never a
-publish whose listeners all succeed. One the wire format refuses stays with
-the worker's listeners, with a WARNING.
+`field(init=False)`, nesting past the recursion limit, any `BaseException`
+code run while encoding raises, `CancelledError` included) then fail the
+publish after the listeners ran, in place of the listener's error, and never a
+publish whose listeners all succeed. Only a `KeyboardInterrupt` or
+`SystemExit` raised while encoding it stops the publish at once, before any
+listener runs. Encoding never awaits, so a cancel of the publishing task still
+lands at its next await. One the wire format refuses stays with the worker's
+listeners, with a WARNING.
 
 `event_type` is the fully-qualified class name recorded on the publication.
 Treat it as untrusted input whenever payloads can originate outside the
