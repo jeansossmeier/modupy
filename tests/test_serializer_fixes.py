@@ -812,6 +812,72 @@ def test_unrestricted_deserialize_runs_no_class_code_before_refusing_a_class(cls
     assert _meta_lookups == []
 
 
+class MetaRecordedChild(DataBase, metaclass=_RecordingMeta):
+    pass
+
+
+class PlainCircle(Circle):
+    pass
+
+
+@dataclass
+class HoldsData:
+    item: DataBase | None = None
+    shape: Shape | None = None
+    marked: MarkedBase | None = None
+
+
+@pytest.mark.parametrize(
+    ("name", "cls"),
+    [
+        ("item", TruncatingChild),
+        ("item", UndecoratedChild),
+        ("item", MetaRecordedChild),
+        ("shape", PlainCircle),
+    ],
+    ids=["own-init", "no-init", "metaclass", "under-a-plain-base"],
+)
+def test_a_nested_subclass_tag_builds_no_class_the_event_type_gate_refuses(
+    name: str, cls: type, tmp_path: Path
+) -> None:
+    """The allowlist names the event types only: a nested tag can name any imported
+    subclass of a field's class, so it passes the same gate as an unlisted event type."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("kept")
+    value = {"path": str(victim)} if name == "item" else {"r": "1"}
+    stored = json.dumps({name: {"__modulith_union_type__": _fqcn(cls), "value": value}})
+    _meta_lookups.clear()
+
+    with pytest.raises(TypeError, match="neither a dataclass nor marked @event"):
+        JsonEventSerializer(allowed_event_types=[HoldsData]).deserialize(
+            stored.encode(), _fqcn(HoldsData)
+        )
+
+    assert victim.read_text() == "kept"
+    assert _meta_lookups == []
+
+
+def test_a_nested_subclass_no_consumer_would_build_fails_at_serialize() -> None:
+    with pytest.raises(TypeError, match="decorate it @dataclass") as excinfo:
+        JsonEventSerializer().serialize(HoldsData(item=UndecoratedChild("p")))
+
+    assert f" in field 'item' of {_fqcn(HoldsData)}: " in str(excinfo.value)
+
+
+def test_a_subclass_decode_would_not_build_goes_untagged_under_a_plain_base_as_in_0_13_2() -> None:
+    wire = JsonEventSerializer().serialize(HoldsData(shape=PlainCircle(Decimal("1"))))
+
+    assert json.loads(wire)["shape"] == {"r": "1"}
+    assert _round_trip(HoldsData(shape=PlainCircle(Decimal("1")))).shape == {"r": "1"}
+
+
+def test_a_nested_undecorated_subclass_of_an_event_still_round_trips() -> None:
+    restored = _round_trip(HoldsData(marked=UndecoratedMarkedChild("p")))
+
+    assert type(restored.marked) is UndecoratedMarkedChild
+    assert restored.marked.path == "p"
+
+
 class UnmarkedPlain:
     def __init__(self, n: int) -> None:
         self.n = n

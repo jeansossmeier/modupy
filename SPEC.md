@@ -249,7 +249,9 @@ decorated it too, since it can add construction code (an `__init__`, a
 marked. Any other module named by
 `event_type` is still imported, running its import-time code, and any
 dataclass or `@event` class in it is instantiated with the payload's keys:
-the allowlist is the guard for untrusted payloads.
+the allowlist is the guard for the event types of untrusted payloads. It names
+event types only, so a nested subclass tag passes the check above whether or
+not it is set (see the subclass tags below).
 
 Fields decode by their annotations:
 
@@ -316,7 +318,15 @@ Fields decode by their annotations:
   defining the subclass in the consumer (a process worker imports only the
   contracts package and its own module) to keep the subclass type. When the
   fields do not fit, decoding raises `TypeError`. A tag that more than one
-  imported subclass carries raises `ValueError` naming the candidates.
+  imported subclass carries raises `ValueError` naming the candidates. The
+  subclass a tag names must pass the check an unlisted `event_type` does,
+  with `allowed_event_types` or without: `@dataclass` decorated it itself, or
+  it or a base is marked `@event`. Any other raises `TypeError` before any of
+  its code runs. `serialize` refuses such a value under a declared dataclass
+  with `TypeError` where that decode would fail the consumer (the upgrade
+  notes list it; decorate the subclass `@dataclass`), and sends one under a
+  declared class that is not a dataclass untagged, as 0.13.2 did, so it
+  reaches the listener as the dict of its fields.
   Serializing a value that is only a virtual subclass of the declared class
   (registered with an ABC, or accepted by an `__instancecheck__` override)
   raises `TypeError`, since no consumer could decode its tag.

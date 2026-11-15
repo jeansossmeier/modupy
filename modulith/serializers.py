@@ -48,11 +48,13 @@ reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
 field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
 fields its declared dataclass does not take, a dict key a key type that is
 no union would not parse back, two dict keys its key type decodes as one
-such as ``"07"`` and ``"7"`` in a ``dict[int, X]``), also under ``Optional``
-or in an abstract collection that names no class but Enums and plain types,
-a virtual subclass, an ``InitVar`` without a default, or a non-dataclass
-event whose constructor rejects its attributes. A few of these 0.13.2 sent
-and delivered; MIGRATION_GUIDE.md lists them.
+such as ``"07"`` and ``"7"`` in a ``dict[int, X]``, a subclass of a declared
+dataclass that neither ``@dataclass`` decorated itself nor ``@event``
+marks), also under ``Optional`` or in an abstract collection that names no
+class but Enums and plain types, a virtual subclass, an ``InitVar`` without
+a default, or a non-dataclass event whose constructor rejects its
+attributes. A few of these 0.13.2 sent and delivered; MIGRATION_GUIDE.md
+lists them.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -287,9 +289,9 @@ def _encode_dict_key(key: Any) -> Any:
 
 
 def _hint_tag(hint: Any) -> str:
-    """Return a stable wire tag for a union member annotation."""
+    """Return a stable wire tag for a union member annotation, running none of a class's code."""
     if isinstance(hint, type):
-        return f"{hint.__module__}.{hint.__qualname__}"
+        return f"{_class_module(hint)}.{_class_qualname(hint)}"
     return repr(hint)
 
 
@@ -386,9 +388,12 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
 
     The tag comes from an untrusted payload, and only the top-level event
     type is checked against ``allowed_event_types``. So the tag is matched
-    against ``base``'s already-imported subclass tree and never imported.
-    Two subclasses carrying the same tag raise ``ValueError``: decoding one
-    of them silently would hand back the wrong class.
+    against ``base``'s already-imported subclass tree and never imported,
+    and the subclass it names passes the gate an unlisted event type does
+    (``_builds_as_event``) or raises ``TypeError``, with no code of any
+    subclass run on the way. Two subclasses carrying the same tag raise
+    ``ValueError``: decoding one of them silently would hand back the wrong
+    class.
 
     During ``deserialize`` the answer, including "no such subclass", is
     memoized per ``(base, tag)`` so a payload repeating a tag walks the tree
@@ -399,7 +404,7 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
         return memo[(base, tag)]
     matches: list[type] = []
     seen: set[type] = set()
-    pending: list[type] = list(base.__subclasses__())
+    pending: list[type] = type.__subclasses__(base)
     while pending:
         candidate = pending.pop()
         if candidate in seen:
@@ -407,7 +412,7 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
         seen.add(candidate)
         if _hint_tag(candidate) == tag:
             matches.append(candidate)
-        pending.extend(candidate.__subclasses__())
+        pending.extend(type.__subclasses__(candidate))
     if len(matches) > 1:
         raise ValueError(
             f"nested type tag {tag!r} is carried by {len(matches)} subclasses of "
@@ -415,6 +420,12 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
             "a tag must name exactly one class"
         )
     found = matches[0] if matches else None
+    if found is not None and not _builds_as_event(found):
+        raise TypeError(
+            f"nested type tag {tag!r} names a subclass of {_hint_tag(base)} that is "
+            "neither a dataclass nor marked @event, so it is not built from a payload; "
+            "decorate it @dataclass or mark it @event"
+        )
     if memo is not None:
         memo[(base, tag)] = found
     return found
@@ -531,6 +542,18 @@ def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
             f"{type(obj).__qualname__} {obj!r}",
             f"no consumer could decode it as {_hint_name(hint)} ({exc})",
         ) from None
+
+
+def _check_buildable(obj: Any, hint: type, checked: bool) -> None:
+    """Refuse ``obj``, a subclass instance under its dataclass ``hint``, when decode
+    would refuse to build its class from the subclass tag."""
+    if checked and not _builds_as_event(type(obj)):
+        raise _RefusedValue(
+            type(obj).__qualname__,
+            f"it is a subclass of {hint.__qualname__} that is neither a dataclass nor marked "
+            "@event, so no consumer builds it from a payload; decorate it @dataclass or mark "
+            "it @event",
+        )
 
 
 def _encode_field(
@@ -684,6 +707,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 "or an __instancecheck__ override), so a decoder could never find its class; "
                 "make it inherit from the declared type or declare a Union that names it",
             )
+        _check_buildable(obj, hint, checked)
         return {
             _UNION_TAG: _hint_tag(type(obj)),
             "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
@@ -694,9 +718,11 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
         and not dataclasses.is_dataclass(hint)
         and hint in type(obj).__mro__
         and dataclasses.is_dataclass(obj)
+        and _builds_as_event(type(obj))
     ):
         # A dataclass under a non-dataclass declared class it inherits (an ABC,
         # a plain base): only its subclass tag tells decode which class to build.
+        # One decode would not build goes untagged, as 0.13.2 sent it: a dict.
         return {
             _UNION_TAG: _hint_tag(type(obj)),
             "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
@@ -753,6 +779,14 @@ _class_dict = type.__dict__["__dict__"].__get__
 _class_mro = type.__dict__["__mro__"].__get__
 _class_module = type.__dict__["__module__"].__get__
 _class_qualname = type.__dict__["__qualname__"].__get__
+
+
+def _builds_as_event(cls: type) -> bool:
+    """Whether ``@dataclass`` processed ``cls`` itself or ``@event`` marks it,
+    itself or through a base: the classes decode builds from a payload."""
+    return "__dataclass_fields__" in _class_dict(cls) or any(
+        _class_dict(klass).get("__modulith_event__") is True for klass in _class_mro(cls)
+    )
 
 
 def _resolve_class(fqcn: str) -> type:
@@ -815,9 +849,7 @@ def _resolve_unlisted_class(event_type: str) -> type:
             "is in the standard library, which defines no event; pass "
             "allowed_event_types=[...] to name the events to decode"
         )
-    if "__dataclass_fields__" not in _class_dict(cls) and not any(
-        _class_dict(klass).get("__modulith_event__") is True for klass in _class_mro(cls)
-    ):
+    if not _builds_as_event(cls):
         raise TypeError(
             f"event type {event_type!r} names {name}, which "
             "is neither a dataclass nor marked @event, so it is no event; mark it @event "
@@ -1282,7 +1314,9 @@ class JsonEventSerializer:
     module), or a class that is neither a dataclass nor marked ``@event``,
     raises ``TypeError`` before any of its code runs. A subclass of a
     dataclass counts as one only when decorated ``@dataclass`` itself; a
-    subclass of an ``@event`` class counts as marked.
+    subclass of an ``@event`` class counts as marked. A nested subclass tag,
+    which the allowlist does not cover, must name such a class too, with the
+    allowlist or without.
 
     Omitting it stays legal because pure *encoding* has no attack surface —
     ``serialize`` never resolves a class, and the framework's own encode-only
