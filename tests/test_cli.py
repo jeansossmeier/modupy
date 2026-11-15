@@ -5829,6 +5829,20 @@ def test_the_database_broker_store_line_shows_no_part_of_a_password() -> None:
     assert [secret for secret in ("SECa", "SECb", "SECc") if secret in shown] == [], shown
 
 
+def test_the_database_broker_store_line_names_a_database_holding_an_at() -> None:
+    """The engine holds the database name decoded ("%40" is an "@"), which
+    SQLAlchemy 2.0 renders raw; the line still shows the host and database."""
+    from sqlalchemy.engine import make_url
+
+    from modulith.adapters.db_broker import DatabaseBroker
+    from modulith.cli import _store_location
+
+    url = make_url("postgresql+asyncpg://adm@srv:SECa/b@127.0.0.1:1/x").set(database="app@db")
+    broker = DatabaseBroker(url=url)
+
+    assert _store_location(broker, "database") == "postgresql+asyncpg://***@127.0.0.1:1/app%40db"
+
+
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
