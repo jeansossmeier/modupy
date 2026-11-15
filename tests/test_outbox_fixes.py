@@ -24,7 +24,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, literal_column, select, text, update
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -829,6 +829,59 @@ async def test_a_mysql_zero_date_retry_timestamp_does_not_block_the_sweep(
     async with _mysql_engine(mysql_url) as mysql_engine:
         await _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
             mysql_engine, strategy, completion_mode, "last_attempt_at = '0000-00-00 00:00:00'"
+        )
+
+
+async def _assert_a_row_with_an_unreadable_publish_time_is_archived(
+    engine: Any, stored: str
+) -> None:
+    """Another writer stored a publish time that is not one. Archiving the
+    delivered row copied it, which raised, so completion failed and the row
+    was delivered again until it dead-lettered. The archive records the
+    completion time as the publish time instead."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), completion_mode="archive", start_loop=False)
+    _bootstrap_with_listener(record)
+    bad = _pub(666, published_at=datetime.now(UTC) - timedelta(minutes=9))
+    await store.save(bad)
+    async with engine.begin() as conn:
+        if engine.dialect.name == "mysql":
+            await conn.execute(text("SET SESSION sql_mode = ''"))
+        result = await conn.execute(
+            update(EventPublicationRow)
+            .where(EventPublicationRow.id == bad.id)
+            .values(published_at=literal_column(stored))
+        )
+        assert result.rowcount == 1
+    before = datetime.now(UTC)
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [666]
+    assert await store.count_open() == 0
+    async with engine.connect() as conn:
+        archived = (
+            await conn.execute(
+                select(
+                    EventPublicationArchiveRow.published_at, EventPublicationArchiveRow.completed_at
+                )
+            )
+        ).one()
+    completed_at = postgres_outbox._aware(archived.completed_at)
+    assert completed_at is not None and completed_at >= before
+    assert postgres_outbox._aware(archived.published_at) == completed_at
+
+
+@pytest.mark.parametrize("stored", ["'1999 garbage'", "1999"])
+async def test_a_row_with_an_unreadable_publish_time_is_archived(engine: Any, stored: str) -> None:
+    await _assert_a_row_with_an_unreadable_publish_time_is_archived(engine, stored)
+
+
+@pytest.mark.integration
+async def test_a_row_with_a_mysql_zero_date_publish_time_is_archived(mysql_url: str) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_row_with_an_unreadable_publish_time_is_archived(
+            mysql_engine, "'0000-00-00 00:00:00'"
         )
 
 

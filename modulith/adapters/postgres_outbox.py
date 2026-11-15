@@ -533,14 +533,16 @@ async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
     if not cast(CursorResult[Any], deleted).rowcount:
         return
     if await s.get(EventPublicationArchiveRow, row.id) is None:
+        completed_at = datetime.now(UTC)
         s.add(
             EventPublicationArchiveRow(
                 id=row.id,
                 event_type=row.event_type,
                 payload=row.payload,
                 listener=row.listener,
-                published_at=row.published_at,
-                completed_at=datetime.now(UTC),
+                # A stored publish time that is not one is archived as the completion time.
+                published_at=_aware(row.published_at) or completed_at,
+                completed_at=completed_at,
                 attempt_count=row.attempt_count,
                 last_error=row.last_error,
                 last_attempt_at=_aware(row.last_attempt_at),
