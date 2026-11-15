@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import gc
 import logging
+import re
 import sqlite3
 import threading
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -159,6 +161,25 @@ async def test_every_in_memory_url_keeps_its_database_when_the_connection_is_rep
     assert len(rows) == 3
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite+aiosqlite:///:memory:?cache=shared&uri=true",
+        "sqlite+aiosqlite:///?cache=shared&uri=true",
+        "sqlite+aiosqlite://?cache=shared&uri=true",
+    ],
+)
+def test_a_shared_cache_uri_that_names_no_database_is_refused_before_sqlite_writes_a_file(
+    url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ConfigurationError, match=r"file:<name>\?mode=memory&cache=shared&uri=true"):
+        DatabaseBroker(url)
+
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("on_file", [False, True], ids=["memory", "file"])
 async def test_a_claim_cancelled_mid_select_releases_its_lock_at_once(
     tmp_path: Path, on_file: bool
@@ -197,6 +218,43 @@ async def test_a_claim_cancelled_mid_select_releases_its_lock_at_once(
             await claim
         assert cancelled.is_set()
         await broker.publish("orders.placed", b"y", {"event_type": "x.Y"})
+    finally:
+        gc.enable()
+        await broker.close()
+
+
+async def test_a_schema_check_cancelled_mid_statement_releases_its_read_lock_at_once() -> None:
+    """In a shared-cache database the cancelled read's statement must not keep
+    its table lock on sqlite_master, refusing every schema write, until the
+    garbage collector frees it."""
+    broker = DatabaseBroker("sqlite+aiosqlite://")
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    loop = asyncio.get_running_loop()
+    check: asyncio.Future[bool] | None = None
+    cancelled = threading.Event()
+
+    def cancel_check() -> None:
+        assert check is not None
+        check.cancel()
+        cancelled.set()
+
+    def cancel_mid_read(_sql: str) -> None:
+        # SQLite calls this on aiosqlite's thread as each statement starts.
+        if check is not None and not cancelled.is_set():
+            loop.call_soon_threadsafe(cancel_check)
+            cancelled.wait(5)
+
+    async with broker.engine.connect() as conn:
+        raw = await conn.get_raw_connection()
+        await raw.driver_connection.set_trace_callback(cancel_mid_read)
+    gc.disable()
+    try:
+        check = asyncio.ensure_future(broker.has_schema())
+        with contextlib.suppress(asyncio.CancelledError):
+            await check
+        assert cancelled.is_set()
+        async with broker.engine.begin() as conn:
+            await conn.exec_driver_sql("CREATE TABLE schema_write (a)")
     finally:
         gc.enable()
         await broker.close()
@@ -359,21 +417,74 @@ def test_a_broker_url_no_engine_can_be_built_for_names_its_setting_without_the_p
     assert "s3cret" not in str(caught.value)
 
 
+def _every_text_raised(exc: BaseException) -> str:
+    """``exc`` and every exception it chains, shown or suppressed, as text."""
+    texts: list[str] = []
+    seen: list[BaseException] = []
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or any(current is s for s in seen):
+            continue
+        seen.append(current)
+        texts += [str(current), repr(current), *traceback.format_exception(current, chain=False)]
+        pending += [current.__cause__, current.__context__]
+    return "\n".join(texts)
+
+
 @pytest.mark.parametrize(
-    ("url", "parameter"),
+    ("url", "named"),
     [
-        ("sqlite+aiosqlite:///b.db?timeout=s3cret", "timeout"),
-        ("sqlite+aiosqlite:///file:b?mode=memory&uri=s3cret", "uri"),
-        ("postgresql+asyncpg://db/app?password=pw&port=s3cret", "port"),
+        ("sqlite+aiosqlite:///b.db?timeout=S3CRET", "timeout"),
+        # The driver's message would show the value escaped, or lowercased.
+        ("sqlite+aiosqlite:///b.db?timeout=S3CRET%5Cx", "timeout"),
+        ("sqlite+aiosqlite:///b.db?uri=S3CRET", "uri"),
+        ("mysql+aiomysql://u:pw@db/app?local_infile=S3CRET", "local_infile"),
+        ("sqlite+aiosqlite:///b.db?timeout=S3CRET&timeout=1", "timeout"),
+        ("sqlite+aiosqlite:///file:b?mode=memory", "mode"),
+        # Several parameters: which one is at fault is not known, so none is named.
+        ("sqlite+aiosqlite:///b.db?check_same_thread=false&uri=S3CRET", None),
+        ("sqlite+aiosqlite:///file:b?mode=memory&uri=S3CRET", None),
+        ("postgresql+asyncpg://db/app?password=pw&port=S3CRET", None),
+        ("sqlite+aiosqlite:///file:b?mode=memory&cache=shared&uri=true&vfs=S3CRET", None),
+        ("sqlite+aiosqlite:///file:b?mode=memory&cache=Shared&uri=true", None),
     ],
 )
-def test_a_broker_url_error_names_the_query_parameter_it_cannot_use_not_its_value(
-    url: str, parameter: str
+def test_a_broker_url_error_keeps_every_query_value_out_of_the_error_and_its_chain(
+    url: str, named: str | None
 ) -> None:
-    with pytest.raises(ConfigurationError, match=rf"query parameter {parameter} ") as caught:
+    with pytest.raises(ConfigurationError, match=r"^broker URL .+ cannot be used \(") as caught:
         DatabaseBroker(url)
-    printed = "".join(traceback.format_exception(caught.value))
-    assert "s3cret" not in printed
+
+    assert "s3cret" not in _every_text_raised(caught.value).lower()
+    assert re.findall(r"query parameter (\w+)", str(caught.value)) == ([named] if named else [])
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # "async" is in the driver's message, "10" in "base 10": neither value is at fault.
+        "sqlite:///b.db?isolation_level=async",
+        "postgresql+asyncpg://app:pw@db:5432x/app?connect_timeout=10",
+        "postgresql+psycopg2://app:pw@db.example.com/app?sslmode=require",
+    ],
+)
+def test_a_broker_url_error_shows_the_cause_a_url_has_without_its_query(url: str) -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        DatabaseBroker(url)
+
+    cause = caught.value.__cause__
+    assert cause is not None
+    assert f"({type(cause).__name__}: {cause})" in str(caught.value)
+    assert "query parameter" not in str(caught.value)
+
+
+def test_an_in_memory_url_error_shows_the_url_as_configured() -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        DatabaseBroker("sqlite+aiosqlite:///:memory:?detect_types=bad")
+
+    assert ":memory:?detect_types=" in str(caught.value)
+    assert "modulith-broker" not in str(caught.value)
 
 
 @event
@@ -392,6 +503,82 @@ async def _rows(broker: DatabaseBroker) -> list[tuple[Any, ...]]:
             select(message.c.status, message.c.attempts, message.c.claimed_by)
         )
         return [tuple(row) for row in result]
+
+
+@pytest.mark.parametrize(
+    ("cancel_on", "row_after"),
+    [
+        (None, ("dead", 1, None)),
+        ("before_cursor_execute", ("claimed", 0, "c1")),
+        ("commit", ("dead", 1, None)),
+    ],
+    ids=["not-cancelled", "cancelled-before-its-commit", "cancelled-at-its-commit"],
+)
+async def test_a_failed_last_attempt_logs_its_dead_letter_only_and_always_when_it_commits(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    cancel_on: str | None,
+    row_after: tuple[Any, ...],
+) -> None:
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{tmp_path / 'b.db'}")
+
+    async def listener(evt: Placed) -> None:
+        raise RuntimeError("listener failed")
+
+    bus = InMemoryEventBus()
+    bus.register(Placed, listener)
+    consumer = DatabaseConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(allowed_event_types=[Placed]),
+        consumer_name="c1",
+        group="modulith-billing",
+        targets=["orders.placed"],
+        max_attempts=1,
+    )
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    await broker.publish(
+        "orders.placed", JsonEventSerializer().serialize(Placed(1)), {"event_type": _PLACED}
+    )
+    [row] = await broker.claim_batch("modulith-billing", batch_size=1, consumer_name="c1")
+    dispatch: asyncio.Future[None] | None = None
+
+    # The listener's failure is the only write left: its UPDATE, then its commit.
+    def cancel_at_update(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if dispatch is not None and statement.startswith("UPDATE"):
+            dispatch.cancel()
+
+    def cancel_at_commit(_conn: Any) -> None:
+        if dispatch is not None:
+            dispatch.cancel()
+
+    cancel_dispatch: dict[str, Callable[..., None]] = {
+        "before_cursor_execute": cancel_at_update,
+        "commit": cancel_at_commit,
+    }
+    if cancel_on is not None:
+        sa_event.listen(broker.engine.sync_engine, cancel_on, cancel_dispatch[cancel_on])
+    try:
+        with caplog.at_level(logging.ERROR, logger="modulith.adapters.db"):
+            dispatch = asyncio.ensure_future(consumer._dispatch_one(row))
+            with contextlib.suppress(asyncio.CancelledError):
+                await dispatch
+        if cancel_on is not None:
+            sa_event.remove(broker.engine.sync_engine, cancel_on, cancel_dispatch[cancel_on])
+        rows = await _rows(broker)
+    finally:
+        await broker.close()
+
+    assert dispatch.cancelled() is (cancel_on is not None)
+    assert rows == [row_after]
+    logged = [r.getMessage() for r in caplog.records if "dead-lettered" in r.getMessage()]
+    if row_after[0] == "dead":
+        assert logged == [
+            f"delivery {row['id']} of {_PLACED} on orders.placed for group modulith-billing "
+            "dead-lettered after 1 attempt(s): listener failed"
+        ]
+    else:
+        assert logged == []
 
 
 async def test_consumer_never_reclaims_a_row_its_listener_still_runs_after_a_peer_charge(
@@ -542,6 +729,34 @@ async def test_cross_loop_publish_keeps_its_wait_policy_past_the_hand_off_limit(
     finally:
         owner.call_soon_threadsafe(owner.stop)
         await asyncio.to_thread(thread.join, 10)
+
+
+async def test_a_loop_takeover_stops_the_abandoned_connections_threads_without_gc(
+    tmp_path: Path,
+) -> None:
+    """Each idle connection of the closed owner holds a worker thread and the
+    database file; the takeover must free them, not the garbage collector."""
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{tmp_path / 'b.db'}")
+
+    async def first_owner() -> None:
+        await broker.subscribe(["orders.placed"], "modulith-billing")
+
+    before = set(threading.enumerate())
+    runner = threading.Thread(target=asyncio.run, args=(first_owner(),))
+    gc.collect()
+    gc.disable()
+    try:
+        runner.start()
+        runner.join(10)  # not to_thread: its executor thread would count as abandoned
+        abandoned = [t for t in threading.enumerate() if t not in before and t is not runner]
+        assert abandoned
+        await broker.publish("orders.placed", b"{}", {"event_type": _PLACED})
+        for thread in abandoned:
+            await asyncio.to_thread(thread.join, 5)
+        assert [t for t in abandoned if t.is_alive()] == []
+    finally:
+        gc.enable()
+        await broker.close()
 
 
 async def test_store_replay_on_restart_reads_only_sources_the_group_lacks(tmp_path: Path) -> None:

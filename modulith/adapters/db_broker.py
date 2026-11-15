@@ -145,11 +145,11 @@ import threading
 import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Concatenate, NoReturn, ParamSpec, TypeVar, cast
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from modulith import (
@@ -173,7 +173,7 @@ from ..config import (
     _validate_sql_schema,
     retry_backoff_s,
 )
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, log_charged_reclaim
+from ._consumer_protocol import RECLAIMED_MID_DISPATCH, log_charged_reclaim, log_dead_letter
 from ._dead_letter import DeadLetter
 from ._polling_consumer import PollingConsumer
 from ._state_path import default_state_directory, resolve_state_file
@@ -711,6 +711,32 @@ async def _run_on_loop(
             future.cancel()
 
 
+def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
+    """Free what the idle connections of a pool whose event loop has stopped
+    hold, at once rather than when the garbage collector next finds them.
+
+    This is the call SQLAlchemy makes on an async connection the collector
+    finds, ``do_terminate`` outside a greenlet, which needs no running loop.
+    aiosqlite stops the connection's thread and closes its database. asyncpg
+    tells the server to end the session, but closes its socket through the
+    stopped loop, so the socket waits for the collector. aiomysql closes only
+    through that loop: its session and socket wait for the collector.
+    """
+    from sqlalchemy.util.queue import Empty
+
+    idle = getattr(pool, "_pool", None)  # a QueuePool's idle connection records
+    while idle is not None:
+        try:
+            record = idle.get(False)
+        except Empty:
+            return
+        if record.dbapi_connection is not None:
+            # The driver may then raise on the closed loop; nothing is left to undo.
+            with suppress(Exception):
+                dialect.do_terminate(record.dbapi_connection)
+            record.dbapi_connection = None
+
+
 def _is_sqlite_url(url: Any) -> bool:
     """True when ``url`` names the SQLite backend (any driver), resolved via
     ``make_url`` rather than string-matching so ``sqlite+aiosqlite://`` and a
@@ -724,12 +750,22 @@ def _is_sqlite_url(url: Any) -> bool:
 def _parse_url(url: Any) -> Any:
     """``make_url``, raising ConfigurationError for a URL it cannot parse."""
     from sqlalchemy.engine import make_url
+
+    return _use_url(url, make_url)
+
+
+def _use_url(url: Any, attempt: Callable[[Any], _R]) -> _R:
+    """``attempt(url)``, raising ConfigurationError for a URL it cannot use."""
+    import sqlite3
+
     from sqlalchemy.exc import SQLAlchemyError
 
     try:
-        return make_url(url)
-    except (ValueError, SQLAlchemyError) as exc:
-        _raise_unusable_url(url, exc)
+        return attempt(url)
+    except (ImportError, TypeError, ValueError, SQLAlchemyError, sqlite3.Error) as exc:
+        failure = exc
+    # Raised outside the handler, so the error's __context__ is not ``failure``.
+    _raise_unusable_url(url, failure, attempt)
 
 
 def _is_sqlite_memory_url(url: Any) -> bool:
@@ -841,7 +877,6 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
       ``_hold_memory_database``.
     """
     try:
-        from sqlalchemy.exc import SQLAlchemyError
         from sqlalchemy.ext.asyncio import create_async_engine
         from sqlalchemy.pool import AsyncAdaptedQueuePool
     except ImportError as exc:  # pragma: no cover — exercised via an import shim
@@ -878,40 +913,46 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
             )
             busy_timeout_ms = maximum_timeout_ms
 
-    kwargs: dict[str, Any] = {}
-    memory = sqlite and _is_sqlite_memory_url(url)
-    if sqlite and not memory:
-        # File-backed SQLite has one writer. SQLAlchemy's default QueuePool
-        # (5+10) only multiplies SQLITE_BUSY under concurrent dispatch.
-        pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
-        kwargs["pool_size"] = 1 if pool_size is None else pool_size
-        max_overflow = _opt_int(_broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow")
-        kwargs["max_overflow"] = 0 if max_overflow is None else max_overflow
-    elif not sqlite:
-        pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
-        if pool_size is not None:
-            kwargs["pool_size"] = pool_size
-        max_overflow = _opt_int(_broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow")
-        if max_overflow is not None:
-            kwargs["max_overflow"] = max_overflow
-    else:
-        # One connection holds the whole database, so it must never be handed
-        # to two callers at once (StaticPool does: a claim's BEGIN IMMEDIATE
-        # then fails mid-publish and its rollback discards the publish). A
-        # one-slot queue pool makes callers take turns, as file SQLite does.
-        # The explicit pool class also avoids SQLAlchemy 2.1's deprecated
-        # inference from a mode=memory URL.
-        kwargs["poolclass"] = AsyncAdaptedQueuePool
-        kwargs["pool_size"] = 1
-        kwargs["max_overflow"] = 0
-        url = _shared_memory_url(url)
-    try:
-        engine = create_async_engine(url, **kwargs)
-    except (ImportError, ValueError, SQLAlchemyError) as exc:
-        # An unknown dialect, or a driver that is not installed or not async.
-        _raise_unusable_url(url, exc)
-    if memory:
-        _hold_memory_database(engine)
+    def build(candidate: Any) -> Any:
+        kwargs: dict[str, Any] = {}
+        memory = sqlite and _is_sqlite_memory_url(candidate)
+        if sqlite and not memory:
+            # File-backed SQLite has one writer. SQLAlchemy's default QueuePool
+            # (5+10) only multiplies SQLITE_BUSY under concurrent dispatch.
+            pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
+            kwargs["pool_size"] = 1 if pool_size is None else pool_size
+            max_overflow = _opt_int(
+                _broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow"
+            )
+            kwargs["max_overflow"] = 0 if max_overflow is None else max_overflow
+        elif not sqlite:
+            pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
+            if pool_size is not None:
+                kwargs["pool_size"] = pool_size
+            max_overflow = _opt_int(
+                _broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow"
+            )
+            if max_overflow is not None:
+                kwargs["max_overflow"] = max_overflow
+        else:
+            # One connection holds the whole database, so it must never be handed
+            # to two callers at once (StaticPool does: a claim's BEGIN IMMEDIATE
+            # then fails mid-publish and its rollback discards the publish). A
+            # one-slot queue pool makes callers take turns, as file SQLite does.
+            # The explicit pool class also avoids SQLAlchemy 2.1's deprecated
+            # inference from a mode=memory URL.
+            kwargs["poolclass"] = AsyncAdaptedQueuePool
+            kwargs["pool_size"] = 1
+            kwargs["max_overflow"] = 0
+            candidate = _shared_memory_url(candidate)
+        built = create_async_engine(candidate, **kwargs)
+        if memory:
+            _hold_memory_database(built)
+        return built
+
+    # Refused: an unknown dialect, a driver that is not installed or not async,
+    # or a query value the driver or SQLite cannot use.
+    engine = _use_url(url, build)
     if sqlite:
         assert busy_timeout_ms is not None
         synchronous = _option_or_default(
@@ -922,40 +963,72 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
     return engine
 
 
-def _raise_unusable_url(url: Any, exc: Exception) -> NoReturn:
-    """Report a broker URL no engine can be built for, credentials masked, as a
-    ConfigurationError caused by ``exc``.
+def _raise_unusable_url(url: Any, exc: Exception, attempt: Callable[[Any], object]) -> NoReturn:
+    """Report ``url``, which ``attempt`` failed on with ``exc``, as a
+    ConfigurationError, credentials and query values masked.
 
-    A query value can hold a secret, so an ``exc`` that repeats one is named by
-    its parameter instead, and left out of the chain.
+    A driver can repeat a query value in its error, lowercased or escaped past
+    any search for it, so nothing raised with the query in the URL reaches the
+    error or its chain. When the URL fails without its query too, that failure
+    is the one reported and chained. Otherwise the query is at fault, and the
+    error names a parameter only when the query has no other.
     """
-    from sqlalchemy.engine import URL
+    from sqlalchemy.engine import URL, make_url
 
-    raw = url.render_as_string(hide_password=True) if isinstance(url, URL) else url
-    shown = _redact_broker_url(raw)
-    detail = str(exc).replace(raw, shown) if isinstance(raw, str) else str(exc)
+    def rendered(value: Any) -> Any:
+        return value.render_as_string(hide_password=True) if isinstance(value, URL) else value
+
     try:
-        query = parse_qsl(urlsplit(raw).query, keep_blank_values=True)
-    except (TypeError, ValueError):
-        query = []
-    echoed = sorted({key for key, value in query if value and value in detail})
-    if echoed:
-        detail = f"query parameter {', '.join(echoed)} has a value it cannot use"
+        parsed = make_url(url)
+    except Exception:  # unparsable: its query starts at the first "?", as make_url reads it
+        text, _, query = str(url).partition("?")
+        bare: Any = text
+        keys = [key for key, _ in parse_qsl(query, keep_blank_values=True)]
+    else:
+        bare = parsed.set(query={})
+        keys = list(parsed.query)
+    cause: Exception | None = exc
+    if keys:
+        try:
+            attempt(bare)
+        except Exception as without_query:
+            cause = without_query
+        else:
+            cause = None
+    if cause is None:
+        failed = type(exc).__name__
+        if len(set(keys)) == 1:
+            detail = f"query parameter {keys[0]} has a value it cannot use"
+        else:
+            detail = "a value in its query string cannot be used"
+    else:
+        failed = type(cause).__name__
+        raw = rendered(bare if keys else url)
+        detail = str(cause).replace(raw, _redact_broker_url(raw)) if raw else str(cause)
     raise ConfigurationError(
-        f"broker URL {shown} cannot be used ({type(exc).__name__}: {detail}). Set an async "
-        "SQLAlchemy URL such as postgresql+asyncpg://... (broker_options url / "
+        f"broker URL {_redact_broker_url(rendered(url))} cannot be used ({failed}: {detail}). "
+        "Set an async SQLAlchemy URL such as postgresql+asyncpg://... (broker_options url / "
         "MODULITH_BROKER_URL) and install its driver."
-    ) from (None if echoed else exc)
+    ) from cause
 
 
 def _shared_memory_url(url: Any) -> Any:
     """Name a private in-memory SQLite database, unique to this engine, so every
     connection the pool opens reaches the same one. A shared-cache URI keeps the
-    database it names; outside URI mode SQLite ignores ``cache=shared``."""
+    database it names; outside URI mode SQLite ignores ``cache=shared``. One that
+    names no database is refused: in a URI SQLite opens ``:memory:`` as a file in
+    the current folder, and SQLAlchemy cannot build an empty path at all."""
     from sqlalchemy.engine import make_url
 
     parsed = make_url(url)
     if _sqlite_uri_mode(parsed) and str(parsed.query.get("cache", "")).lower() == "shared":
+        if not str(parsed.database or "").startswith("file:"):
+            raise ConfigurationError(
+                "an in-memory SQLite database is shared only through a URI that names it, "
+                "such as sqlite+aiosqlite:///file:<name>?mode=memory&cache=shared&uri=true; "
+                "in a URI SQLite opens :memory: as a file in the current folder, and an "
+                "empty path names no database (broker_options url / MODULITH_BROKER_URL)"
+            )
         return parsed
     return parsed.set(database=f"file:modulith-broker-{uuid4().hex}").update_query_dict(
         {"mode": "memory", "cache": "shared", "uri": "true"}
@@ -1344,8 +1417,9 @@ class DatabaseBroker:
         another loop goes to the owner while the owner is running, and warns
         once. When the owner has stopped or closed, the running loop takes
         ownership instead: nothing is left to run the call, and the pool is
-        dropped without touching its connections, which are bound to the old
-        loop and cannot be reused or closed from this one.
+        replaced. Its connections are bound to the old loop and cannot be
+        reused or closed on this one, so its idle ones are terminated, see
+        ``_terminate_idle_connections``.
         """
         loop = asyncio.get_running_loop()
         with self._owner_lock:
@@ -1353,7 +1427,19 @@ class DatabaseBroker:
             owner = None if ref is None else ref()
             if owner is None or owner is loop or owner.is_closed() or not owner.is_running():
                 if ref is not None and owner is not loop:
-                    self._engine.sync_engine.dispose(close=False)
+                    sync_engine = self._engine.sync_engine
+                    abandoned = sync_engine.pool
+                    sync_engine.dispose(close=False)
+                    # On a thread with no event loop, aiosqlite's stop() answers
+                    # on no loop; on this one, which may close first, its
+                    # worker thread would fail with "Event loop is closed".
+                    terminator = threading.Thread(
+                        target=_terminate_idle_connections,
+                        args=(abandoned, sync_engine.dialect),
+                        name="modulith-db-broker-takeover",
+                    )
+                    terminator.start()
+                    terminator.join()
                 self._used_loop_ref = weakref.ref(loop)
                 return None
         if not self._cross_loop_warned:
@@ -2487,24 +2573,35 @@ class DatabaseBroker:
         already reclaimed by a peer — or already moved to a terminal state — is
         a no-op instead of resurrecting a dead row or writing a stale attempt
         count.
+
+        A dead letter is logged at ERROR once its transaction commits, also
+        when a cancel lands after the commit was sent.
         """
         from sqlalchemy import select, update
 
         _, _, message = broker_schema()
+        dead: list[Any] = []
 
         async def op(conn: Any) -> bool:
+            dead.clear()
             current = (
                 await conn.execute(
-                    select(message.c.attempts).where(*_owned(message, row_id, consumer_name))
+                    select(
+                        message.c.attempts,
+                        message.c.event_type,
+                        message.c.target,
+                        message.c.consumer_group,
+                    ).where(*_owned(message, row_id, consumer_name))
                 )
-            ).scalar_one_or_none()
+            ).one_or_none()
             if current is None:
                 return False  # reclaimed by a peer or already terminal — late write is a no-op
-            new_attempts = current + 1
+            new_attempts = current.attempts + 1
             now = await self._now(conn)
             if new_attempts >= max_attempts:
                 status = "dead"
                 available_at = now
+                dead.append(current)
             else:
                 status = "pending"
                 available_at = now + timedelta(seconds=self._retry_delay(new_attempts))
@@ -2522,7 +2619,19 @@ class DatabaseBroker:
             )
             return True
 
-        return bool(await self._write(op))
+        def log_dead_letters() -> None:
+            for row in dead:
+                log_dead_letter(
+                    logger,
+                    row_id=row_id,
+                    event_type=str(row.event_type),
+                    target=str(row.target),
+                    group=str(row.consumer_group),
+                    attempts=row.attempts + 1,
+                    reason=error,
+                )
+
+        return bool(await self._write(op, on_commit=log_dead_letters))
 
     @_on_owning_loop
     async def dead_letter(self, row_id: str, error: str, *, consumer_name: str) -> None:
@@ -2831,8 +2940,14 @@ class DatabaseBroker:
             inspector = inspect(connection)
             return all(inspector.has_table(name, schema=schema) for name in names)
 
-        async with self._engine.connect() as conn:
-            exists: bool = await conn.run_sync(tables_exist)
+        try:
+            async with self._engine.connect() as conn:
+                exists: bool = await conn.run_sync(tables_exist)
+        except asyncio.CancelledError as exc:
+            # As in _write: the traceback's frames hold the cut statement's
+            # cursor, and with it a shared cache's table lock, until gc.
+            traceback.clear_frames(exc.__traceback__)
+            raise
         return exists
 
     @_on_owning_loop
