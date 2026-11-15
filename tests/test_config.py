@@ -1004,6 +1004,17 @@ def test_a_url_whose_driver_would_misread_its_password_is_refused_without_showin
     assert "\n" not in message
 
 
+def test_a_password_sqlalchemy_reads_whole_but_could_be_misread_is_refused_as_ambiguous() -> None:
+    """SQLAlchemy reads "SECa?SECb" whole, but "db:x?me@box" reads the same way."""
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration(outbox_url="postgresql+asyncpg://app:SECa?SECb@db/app")
+
+    message = str(excinfo.value)
+    assert "cannot be told apart from one its driver would misread" in message, message
+    assert "%3F" in message
+    assert "SEC" not in message
+
+
 @pytest.mark.parametrize(
     "overrides",
     [

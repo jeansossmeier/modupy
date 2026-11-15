@@ -498,7 +498,8 @@ def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> No
         raise ConfigurationError(
             f"{setting} cannot be read as written: its driver would take part of the user "
             "name or password for the host, port or path, or the reverse, and show it in its "
-            'errors. Percent-encode "@", "/", "?" and "#" in the user name and password '
+            "errors, or the URL cannot be told apart from one its driver would misread so. "
+            'Percent-encode "@", "/", "?" and "#" in the user name and password '
             '(%40, %2F, %3F, %23), a "[" in the user name as %5B, and an "@" after the host '
             "as %40."
         )
