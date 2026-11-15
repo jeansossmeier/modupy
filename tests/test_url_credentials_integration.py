@@ -125,18 +125,29 @@ def test_postgres_refuses_a_raw_at_sign_in_the_password_and_logs_in_once_encoded
         )
     )
 
-    # SQLAlchemy reads a raw "/", "?", "#" or space in a password, and an "@"
-    # in a user name, whole.
+    # SQLAlchemy reads a raw "/", "#" or space in a password, and an "@" in a
+    # user name, whole. A raw "?" is refused: without a password, a query
+    # holding an "@" reads the same.
     admin = create_engine(
         make_url(postgres_url).set(drivername="postgresql+psycopg"), isolation_level="AUTOCOMMIT"
     )
     try:
         with admin.connect() as conn:
-            conn.execute(text(f"ALTER ROLE \"{role}\" PASSWORD 'SECa/SECb?c#d e'"))
+            conn.execute(text(f"ALTER ROLE \"{role}\" PASSWORD 'SECa/SECb#d e'"))
     finally:
         admin.dispose()
-    raw_whole = f"postgresql+asyncpg://{role}:SECa/SECb?c#d e@{server}/{database}"
+    raw_whole = f"postgresql+asyncpg://{role}:SECa/SECb#d e@{server}/{database}"
     _assert_ok(_modulith(project, "outbox", "status", **outbox, MODULITH_OUTBOX_URL=raw_whole))
+    _assert_refused(
+        _modulith(
+            project,
+            "outbox",
+            "status",
+            **outbox,
+            MODULITH_OUTBOX_URL=raw_whole.replace("#", "?c#"),
+        ),
+        "outbox_url (env MODULITH_OUTBOX_URL)",
+    )
 
 
 @pytest.fixture

@@ -2638,9 +2638,16 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
         (
             {
                 **_OUTBOX_ENV,
-                "MODULITH_OUTBOX_URL": "postgresql+psycopg2://alice:8/TOPSECRET@db:5432/app",
+                "MODULITH_OUTBOX_URL": "postgresql+psycopg2://alice:x/TOPSECRET@db:5432/app",
             },
             "outbox_url <redacted broker URL> cannot be used",
+        ),
+        (
+            {
+                **_OUTBOX_ENV,
+                "MODULITH_OUTBOX_URL": "postgresql+psycopg2://alice:8/TOPSECRET@db:5432/app",
+            },
+            "outbox_url (env MODULITH_OUTBOX_URL) cannot be read as written",
         ),
         (
             {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgres://alice:TOPSECRET@db/app"},
@@ -2659,6 +2666,7 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
         "outbox-sync-driver",
         "outbox-unparsable",
         "outbox-raw-slash-in-password",
+        "outbox-password-read-as-a-port",
         "broker-heroku-scheme",
         "broker-sync-driver",
     ],
@@ -2907,17 +2915,27 @@ def test_a_redis_parse_error_that_may_quote_the_password_is_not_shown(
         (["outbox", "status"], {"MODULITH_OUTBOX": "postgres"}),
         (["broker", "dead-letter"], {"MODULITH_TOPOLOGY": "processes"}),
         (["info"], {"MODULITH_TOPOLOGY": "processes"}),
+        # Its store line prints before it connects.
+        (["broker", "drop-group", "modulith-orders", "--yes"], {"MODULITH_TOPOLOGY": "processes"}),
+    ],
+)
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+psycopg://app:SECa@SECb@127.0.0.1:1/app",
+        # With no password, SQLAlchemy reads "1/app?application_name=me" as one
+        # and the rest of the query as the host.
+        "postgresql+asyncpg://app@127.0.0.1:1/app?application_name=me@SECa&password=SECb",
     ],
 )
 def test_a_database_url_sqlalchemy_would_misread_is_a_one_line_error_without_the_password(
-    command: list[str], env: dict[str, str], make_fake_app, monkeypatch
+    url: str, command: list[str], env: dict[str, str], make_fake_app, monkeypatch
 ) -> None:
     """SQLAlchemy ends a password at its first "@" and reads the rest as the
     host, which psycopg and PyMySQL quote when it does not resolve."""
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    url = "postgresql+psycopg://app:SECa@SECb@127.0.0.1:1/app"
     setting = "outbox_url" if command[0] == "outbox" else "MODULITH_BROKER_URL"
     monkeypatch.setenv("MODULITH_OUTBOX_URL" if setting == "outbox_url" else setting, url)
     make_fake_app({"orders": ""})
@@ -2969,6 +2987,9 @@ def test_a_database_url_whose_port_is_not_a_number_is_a_one_line_error_without_i
     "url",
     [
         "mysql+pymysql://app:SECa@SECb@127.0.0.1:1/app",
+        # With no password, SQLAlchemy reads "1/app?user=app&password=SECa" as one.
+        "postgresql+psycopg://127.0.0.1:1/app?user=app&password=SECa@SECb",
+        "mysql+pymysql://app@127.0.0.1:1/app?application_name=me@box&password=SECa",
         # A port that is not a number, here a password written without "@host".
         "postgresql+psycopg://app:SECa",
         "postgresql://alice:s3cret@127.0.0.1:SECa/db",
@@ -5856,6 +5877,25 @@ def test_the_database_broker_store_line_names_a_database_holding_an_at() -> None
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+asyncpg://app:SECa@127.0.0.1:1/app%3Fx",
+        "postgresql+asyncpg://127.0.0.1:1/a%2540b",
+        "sqlite+aiosqlite:////srv/a%3Fb.db",
+        "sqlite+aiosqlite:////srv/a%2540b.db",
+    ],
+)
+def test_the_database_broker_store_line_shows_the_database_name_as_configured(url: str) -> None:
+    """The engine holds the name decoded once; the line must not decode it again."""
+    from modulith.adapters.db_broker import DatabaseBroker
+    from modulith.cli import _store_location
+
+    shown = _store_location(DatabaseBroker(url=url), "database")
+
+    assert shown == url.replace("app:SECa@", "***@"), shown
+
+
+@pytest.mark.parametrize(
     ("url", "expected"),
     [
         ("sqlite+aiosqlite:///relative.db", "sqlite+aiosqlite:///relative.db"),
@@ -5885,9 +5925,9 @@ def test_the_store_and_migrate_lines_keep_the_url_form_and_hide_every_secret(
 @pytest.mark.parametrize(
     ("url", "shown"),
     [
-        # A raw "/", "?" or "#" in the password, an "@" in the user name.
+        # A raw "/" or "#" in the password, an "@" in the user name.
         (
-            "postgresql+asyncpg://adm@srv:SECa/SECb?SECc#SECd@db.example.com:5432/app",
+            "postgresql+asyncpg://adm@srv:SECa/SECb#SECd@db.example.com:5432/app",
             "postgresql+psycopg://***@db.example.com:5432/app",
         ),
         (

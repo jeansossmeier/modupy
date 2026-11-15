@@ -41,6 +41,7 @@ import hmac
 import importlib
 import logging
 import os
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
@@ -227,6 +228,10 @@ def create_app() -> FastAPI:
         the broker (see ``Runtime.host_module``). A worker hosting one module
         logs an error for each event type it listens to that the list lacks.
 
+    A configuration that does not load (a connection URL its driver would
+    misread, say) is one line on stderr and exit 1, before any plugin or
+    module is imported; every later error keeps its traceback.
+
     Configures modulith with ``auto_discover=False`` so bootstrap imports no
     modules, then selectively imports the contracts module (shared event types,
     if present) and this worker's module. Siblings that module imports may be
@@ -273,8 +278,17 @@ def create_app() -> FastAPI:
 
     from . import ModuleInfo, bootstrap, configure
     from .builtin import outbox
+    from .config import ConfigurationError, load_configuration
     from .protocols import HealthAwareConsumer
     from .runtime import _runtime
+
+    try:
+        load_configuration(package=app_package, auto_discover=False, topology="processes")
+    except ConfigurationError as exc:
+        # Before any plugin or module runs, so no code of the application's
+        # loses its traceback; uvicorn would print one around this message.
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
 
     # auto_discover=False: bootstrap must NOT walk and import sibling modules —
     # selective import is the whole point of an isolated worker.

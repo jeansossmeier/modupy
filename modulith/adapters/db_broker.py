@@ -169,6 +169,7 @@ from ..config import (
     _expected_groups_target,
     _redact_broker_url,
     _refuse_misread_url,
+    _rendered_url,
     _sqlalchemy_url,
     _validate_retry_backoff,
     _validate_sql_schema,
@@ -2886,7 +2887,7 @@ class DatabaseBroker:
     @property
     def store_location(self) -> str:
         """The database URL this broker uses, with any password masked."""
-        return str(self._engine.url.render_as_string(hide_password=True))
+        return _rendered_url(self._engine.url)
 
     @property
     def no_subscriber_policy(self) -> str:
