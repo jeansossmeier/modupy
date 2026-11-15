@@ -346,11 +346,20 @@ although the app delivers its rows; the command then prints a note saying so. A
 process-per-module worker's sweep asks only for its own listeners' rows, so a
 listener renamed or removed leaves its rows undelivered, uncharged and never
 dead-lettered. Each worker also logs a WARNING, at most once a minute, naming
-such rows for a listener of a module it hosts whose code is gone: no such
-function in a module the worker imported, and no such module file. A listener
-belongs to the module whose import registered it, which can be another module
-that imported the function, and a worker imports only its own modules, so it
-leaves a function its package still defines to `status`. During a rolling
+such rows for a listener of a module it hosts whose code is gone: the function,
+or an instance listener's class or method, is not in the module its id names,
+or that module's file is gone. A module the worker never imported is read from
+its source without importing it. A listener belongs to the module whose import
+registered it, which can be another module that imported the function, and a
+worker imports only its own modules, so it leaves a listener whose code still
+exists to `status`, and also one whose code it cannot judge without running
+it: a nested function or lambda, a name in a module that defines a
+module-level `__getattr__`, a name the module or class binds other than by
+`def` or `class` (an import, a star import, an assignment, a loop, `with` or
+`except` target, a `global` statement, or a module that calls `globals()`,
+`vars()`, `exec` or `setattr` on anything but `self` or `cls`), a module that
+is not a `.py` source file (an extension, bytecode only, a namespace package),
+and a file it cannot read or parse. During a rolling
 deploy a worker still on the old code reports a new listener's rows this way
 until the new worker delivers them. Rows of a listener that is gone stay until
 removed by hand: before removing a listener's rows, check that no running

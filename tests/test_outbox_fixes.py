@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.machinery
 import logging
 import os
 import random
@@ -16,6 +17,7 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from textwrap import dedent
 from typing import Any
 from uuid import uuid4
 
@@ -653,6 +655,196 @@ async def test_a_worker_does_not_report_a_function_of_its_module_another_module_
         "fivepkg.orders.gone.on_placed (1), fivepkg.orders.renamed (1), "
         "fivepkg.orders:fivepkg.orders.Billing.on_paid (1)"
     ) in warning
+
+
+_SEVENPKG_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": """
+        from sevenpkg.orders import exported
+
+        class Billing:
+            async def on_paid(self, event):
+                pass
+
+        def make():
+            async def handler(event):
+                pass
+
+            return handler
+
+        async def helper(event):
+            pass
+    """,
+    "orders/handlers.py": """
+        import contextlib
+        from os import path as imported_name
+
+        assigned = None
+        for looped in ():
+            pass
+        with contextlib.nullcontext() as with_target:
+            pass
+        try:
+            pass
+        except Exception as caught:
+            pass
+
+        def declares():
+            global declared_global
+
+        class Svc:
+            async def on_paid(self, event):
+                pass
+
+            alias = on_paid
+
+            def __init__(self, **values):
+                for key, value in values.items():
+                    setattr(self, key, value)
+
+        async def on_placed(event):
+            pass
+
+        if imported_name:
+            async def in_if(event):
+                pass
+    """,
+    "orders/exported.py": """
+        def __getattr__(name):
+            raise AttributeError(name)
+    """,
+    "orders/lazy.py": """
+        def __getattr__(name):
+            raise AttributeError(name)
+    """,
+    "orders/star.py": "from json import *\n",
+    "orders/dynamic.py": "globals()['made'] = None\n",
+    "orders/setter.py": "import sys\nsetattr(sys.modules[__name__], 'made', None)\n",
+    "orders/broken.py": "def (:\n",
+    "orders/subpkg/__init__.py": "",
+    "orders/subpkg/deep.py": "async def on_deep(event):\n    pass\n",
+    "orders/ns/x.py": "",
+    "orders/compiled.pyc": "",
+    f"orders/native{importlib.machinery.EXTENSION_SUFFIXES[0]}": "",
+}
+
+# Listener id -> whether a worker hosting sevenpkg.orders reports it.
+_SEVENPKG_LISTENERS = {
+    "sevenpkg.orders.helper": False,
+    "sevenpkg.orders.renamed": True,
+    "sevenpkg.orders.make.<locals>.handler": False,
+    "sevenpkg.orders:sevenpkg.orders.Billing": False,
+    "sevenpkg.orders:sevenpkg.orders.Billing.on_paid": False,
+    "sevenpkg.orders:sevenpkg.orders.Billing.on_refunded": True,
+    "sevenpkg.orders:sevenpkg.orders.Gone.on_paid": True,
+    "sevenpkg.orders.handlers.on_placed": False,
+    "sevenpkg.orders.handlers.on_gone": True,
+    "sevenpkg.orders.handlers.in_if": False,
+    "sevenpkg.orders.handlers.imported_name": False,
+    "sevenpkg.orders.handlers.assigned": False,
+    "sevenpkg.orders.handlers.looped": False,
+    "sevenpkg.orders.handlers.with_target": False,
+    "sevenpkg.orders.handlers.caught": False,
+    "sevenpkg.orders.handlers.declared_global": False,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Svc": False,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Svc.on_paid": False,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Svc.alias": False,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Svc.on_gone": True,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Gone": True,
+    "sevenpkg.orders.exported.on_x": False,
+    "sevenpkg.orders.lazy.on_x": False,
+    "sevenpkg.orders.star.on_x": False,
+    "sevenpkg.orders.dynamic.on_x": False,
+    "sevenpkg.orders.setter.on_x": False,
+    "sevenpkg.orders.broken.on_x": False,
+    "sevenpkg.orders.subpkg.deep.on_deep": False,
+    "sevenpkg.orders.subpkg.deep.on_gone": True,
+    "sevenpkg.orders.subpkg.missing.on_x": True,
+    "sevenpkg.orders.ns.on_x": False,
+    "sevenpkg.orders.compiled.on_x": False,
+    "sevenpkg.orders.native.on_x": False,
+    "sevenpkg.orders.nofile.on_x": True,
+    "sevenpkg.orders..x": True,
+    "sevenpkg.orders.\x00x": True,
+    "sevenpkg.orders.": True,
+    "sevenpkg.orders:": True,
+    "sevenpkg.orders:a:b": True,
+}
+
+
+async def test_a_worker_reports_only_listeners_whose_code_is_gone(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker judged a function in a module file it never imported by the
+    file's existence alone, so one removed from a file only another module
+    imports was reported by no worker. It reported every instance listener,
+    whose class may still exist, and code only running it could find: a
+    nested function, a name a module's ``__getattr__`` provides. It now reads
+    such a file's source without importing it, reports only what it can tell
+    is gone, and gives the benefit of the doubt to code it cannot judge."""
+    for relpath, source in _SEVENPKG_FILES.items():
+        path = tmp_path / "sevenpkg" / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(dedent(source))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module("sevenpkg.orders")
+    for name in ("sevenpkg", "sevenpkg.orders", "sevenpkg.orders.exported"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("sevenpkg.orders")
+    for listener in _SEVENPKG_LISTENERS:
+        await store.save(_pub(1, listener=listener))
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    [warning] = _unknown_listener_warnings(caplog)
+    named = warning.split("them: ", 1)[1].split(". Rows of", 1)[0]
+    reported = {entry.rsplit(" (", 1)[0] for entry in named.split(", ")}
+    assert reported == {lid for lid, gone in _SEVENPKG_LISTENERS.items() if gone}
+    assert sorted(m for m in sys.modules if m.startswith("sevenpkg.")) == [
+        "sevenpkg.orders",
+        "sevenpkg.orders.exported",
+    ]
+
+
+async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package = tmp_path / "eightpkg" / "orders"
+    package.mkdir(parents=True)
+    (tmp_path / "eightpkg" / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("")
+    unreadable = package / "handlers.py"
+    unreadable.write_text("")
+    unreadable.chmod(0)
+    if os.access(unreadable, os.R_OK):
+        pytest.skip("this user reads a file without read permission")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module("eightpkg.orders")
+    for name in ("eightpkg", "eightpkg.orders"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("eightpkg.orders")
+    await store.save(_pub(1, listener="eightpkg.orders.handlers.on_x"))
+    await store.save(_pub(1, listener="eightpkg.orders.on_gone"))
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    [warning] = _unknown_listener_warnings(caplog)
+    assert "1 pending publication(s)" in warning
+    assert "eightpkg.orders.on_gone (1)" in warning
 
 
 async def test_a_failing_count_of_unregistered_listeners_does_not_fail_the_sweep(

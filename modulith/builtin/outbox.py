@@ -76,8 +76,10 @@ loop skips such records; ``status`` counts them separately.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import functools
+import importlib.machinery
 import importlib.util
 import inspect
 import logging
@@ -85,7 +87,8 @@ import math
 import sys
 import threading
 import time
-from collections.abc import Callable
+import types
+from collections.abc import Callable, Iterator
 from contextvars import Context, ContextVar, Token
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -1315,26 +1318,182 @@ _MISSING = object()
 
 
 def _names_existing_code(listener_id: str) -> bool:
-    """Whether a function's listener id (``module.qualname``) names code that
-    exists: an attribute path from a module this process imported, or a
-    submodule on disk it never imported. Imports nothing and runs no
-    attribute hooks; the id comes from a stored row."""
-    parts = listener_id.split(".")
-    imported = [i for i in range(1, len(parts)) if ".".join(parts[:i]) in sys.modules]
-    if not imported:
+    """Whether a listener id names code that exists, or code this process
+    cannot judge without running it. A function's id is ``module.qualname``;
+    an instance listener's is ``package:module.qualname``, naming its class or
+    its method, and is judged by the part after the colon.
+
+    The deepest module of the path this process imported is read through its
+    attributes. A module it never imported is found on disk below a package
+    it imported (or on ``sys.path``) and its source is parsed, the qualname
+    looked up among the ``def`` and ``class`` statements of the module and
+    then of the classes it names. Counted as existing, since only running
+    the code could tell: a qualname with ``<locals>`` or ``<lambda>``; a
+    module with a module-level ``__getattr__``; a name the module or class
+    binds other than by ``def`` or ``class`` (an import, a star import, an
+    assignment, a loop, ``with`` or ``except`` target, a ``global`` statement
+    in a function, or any call of ``globals()``, ``vars()`` or ``exec``, or of
+    ``setattr`` on anything but ``self`` or ``cls``); a module that is not a
+    ``.py`` file (an extension, bytecode only, a namespace package); and a
+    file that cannot be read or parsed. Imports nothing and runs no attribute
+    hooks; the id comes from a stored row."""
+    parts = listener_id.split(":", 1)[-1].split(".")
+    if "<locals>" in parts or "<lambda>" in parts:
+        return True
+    for i in range(len(parts) - 1, 0, -1):
+        module = sys.modules.get(".".join(parts[:i]), _MISSING)
+        if module is not _MISSING:
+            return _in_imported(module, ".".join(parts[:i]), parts[i:])
+    try:
+        # A top-level name: finding it imports nothing.
+        spec = importlib.util.find_spec(parts[0])
+    except (ImportError, ValueError):
         return False
-    found: Any = sys.modules[".".join(parts[: imported[-1]])]
-    for i in range(imported[-1], len(parts)):
-        found = inspect.getattr_static(found, parts[i], _MISSING)
-        if found is _MISSING:
-            parent = sys.modules.get(".".join(parts[:i]))
-            try:
-                return hasattr(parent, "__path__") and (
-                    importlib.util.find_spec(".".join(parts[: i + 1])) is not None
-                )
-            except (ImportError, ValueError):
-                return False
+    return spec is not None and _in_unimported(spec, parts[0], parts[1:])
+
+
+def _in_imported(found: Any, name: str, rest: list[str]) -> bool:
+    """Whether the imported module ``found`` (named ``name``) has the
+    attribute path ``rest``, a module file below it that was never imported
+    counting."""
+    for i, part in enumerate(rest):
+        attribute = inspect.getattr_static(found, part, _MISSING)
+        if attribute is not _MISSING:
+            found = attribute
+            continue
+        if not isinstance(found, types.ModuleType):
+            return False
+        if inspect.getattr_static(found, "__getattr__", _MISSING) is not _MISSING:
+            return True
+        module_name = ".".join([name, *rest[:i]])
+        spec = _find_submodule(f"{module_name}.{part}", found)
+        return spec is not None and _in_unimported(spec, f"{module_name}.{part}", rest[i + 1 :])
     return True
+
+
+def _find_submodule(name: str, package: Any) -> importlib.machinery.ModuleSpec | None:
+    """The spec of module ``name`` in the search locations of ``package`` (a
+    module, or the spec of one never imported); None when there is none."""
+    locations = (
+        package.submodule_search_locations
+        if isinstance(package, importlib.machinery.ModuleSpec)
+        else inspect.getattr_static(package, "__path__", None)
+    )
+    if locations is None:
+        return None
+    try:
+        return importlib.machinery.PathFinder.find_spec(name, list(locations))
+    except (ImportError, ValueError, OSError, TypeError):
+        return None
+
+
+def _in_unimported(spec: importlib.machinery.ModuleSpec, name: str, rest: list[str]) -> bool:
+    """Whether the module ``spec`` finds (named ``name``), which this process
+    never imported, has the attribute path ``rest``: read from its source."""
+    if not rest:
+        return True
+    origin = spec.origin
+    if not spec.has_location or origin is None or not origin.endswith(".py"):
+        return True
+    try:
+        with open(origin, "rb") as source:
+            tree = ast.parse(source.read(), origin)
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return True
+    in_source = _source_names(tree, rest)
+    if in_source is not None:
+        return in_source
+    submodule = _find_submodule(f"{name}.{rest[0]}", spec)
+    return submodule is not None and _in_unimported(submodule, f"{name}.{rest[0]}", rest[1:])
+
+
+# Calls that can bind a module's names without spelling them in its source.
+_NAME_BINDING_CALLS = frozenset({"globals", "vars", "exec", "setattr"})
+
+
+def _source_names(tree: ast.Module, rest: list[str]) -> bool | None:
+    """Whether the parsed module ``tree`` has the attribute path ``rest``, or
+    may have it (see ``_names_existing_code``); None when it binds no name
+    ``rest[0]`` at all, so that only a submodule could provide it."""
+    defined, bound = _scope_names(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            bound.update(node.names)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in _NAME_BINDING_CALLS
+            and not (
+                node.func.id == "setattr"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in ("self", "cls")
+            )
+        ):
+            return True
+    if "__getattr__" in defined or "*" in bound or rest[0] in bound:
+        return True
+    if rest[0] not in defined:
+        return None
+    return any(_class_has(node, rest[1:]) for node in defined[rest[0]])
+
+
+def _class_has(node: ast.stmt, rest: list[str]) -> bool:
+    """Whether the ``def`` or ``class`` statement ``node`` has the attribute
+    path ``rest``, looked up in class bodies."""
+    if not rest:
+        return True
+    if not isinstance(node, ast.ClassDef):
+        return False
+    defined, bound = _scope_names(node.body)
+    if rest[0] in bound:
+        return True
+    return any(_class_has(child, rest[1:]) for child in defined.get(rest[0], ()))
+
+
+# The fields of a compound statement that hold statements of the same scope.
+_SAME_SCOPE_BODIES = ("body", "orelse", "finalbody", "handlers", "cases")
+
+
+def _scope_names(body: list[ast.stmt]) -> tuple[dict[str, list[ast.stmt]], set[str]]:
+    """The names a module or class body binds: by ``def`` or ``class`` (with
+    their statements), and otherwise. Statements nested in ``if``, ``try``,
+    loops, ``with`` and ``match`` bind in the same scope."""
+    defined: dict[str, list[ast.stmt]] = {}
+    bound: set[str] = set()
+    pending: list[ast.AST] = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            defined.setdefault(node.name, []).append(node)
+            continue
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            bound.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+            continue
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        for field, value in ast.iter_fields(node):
+            if field in _SAME_SCOPE_BODIES:
+                pending.extend(value)
+            elif isinstance(value, ast.AST):
+                bound.update(_stored_names(value))
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, ast.AST):
+                        bound.update(_stored_names(item))
+    return defined, bound
+
+
+def _stored_names(node: ast.AST) -> Iterator[str]:
+    """The names an expression or pattern binds (assignment and loop targets,
+    ``with`` and walrus targets, ``match`` captures)."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+            yield child.id
+        elif isinstance(child, ast.MatchAs | ast.MatchStar) and child.name:
+            yield child.name
+        elif isinstance(child, ast.MatchMapping) and child.rest:
+            yield child.rest
 
 
 async def _warn_unknown_listeners() -> None:
@@ -1347,10 +1506,13 @@ async def _warn_unknown_listeners() -> None:
 
     A listener belongs to the module whose import registered it, which for a
     function can be another module that imported it, and a worker imports
-    only its own modules. So a function of its package that still exists is
-    not judged here, nor are a sibling's listeners; an instance listener's id
-    names its registering package, so those of a hosted package are.
-    ``modulith outbox status`` counts every listener no module registers."""
+    only its own modules. So a listener whose code still exists, or that it
+    cannot judge without running code (``_names_existing_code``), is not
+    reported here: a function by its module and qualname, an instance
+    listener by its class or method. Nor are a sibling's listeners: a
+    function's id names its module, and an instance listener's id its
+    registering package. ``modulith outbox status`` counts every listener no
+    module registers."""
     from .. import runtime as _rt
 
     global _unknown_listeners_checked_at
@@ -1379,7 +1541,7 @@ async def _warn_unknown_listeners() -> None:
     unknown = {
         lid: n
         for lid, n in counts.items()
-        if lid.startswith(prefixes) and (":" in lid or not _names_existing_code(lid))
+        if lid.startswith(prefixes) and not _names_existing_code(lid)
     }
     if unknown:
         logger.warning(
