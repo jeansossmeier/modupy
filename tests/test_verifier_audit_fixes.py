@@ -2046,3 +2046,90 @@ def test_a_star_import_takes_the_names_python_takes(make_fake_app) -> None:
     assert [v.message.split(" from ")[0] for v in violations] == [
         "orders imports type(s) Alpha, Foxtrot, Golf"
     ]
+
+
+# ---------------------------------------------------------------------------
+# Defaults and marker variables FastAPI accepts, and a function's global rebinding
+# ---------------------------------------------------------------------------
+
+
+def test_the_defaults_and_marker_variables_fastapi_accepts_name_its_class(make_fake_app) -> None:
+    """FastAPI refuses pydantic 2's ``Field()`` default beside a marker in
+    ``Annotated``, not pydantic.v1's. A star import of FastAPI 0.163's params
+    module binds ``dataclasses.field``; a marker variable assigned with an
+    annotation or in a chain, or read as a module's attribute, holds its
+    call; and ``Gadget | Gadget`` is ``Gadget``. Each read as no marker."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from fastapi.params import *
+
+        from dataclasses import dataclass
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from pydantic.fields import Field as F
+        from pydantic.v1 import Field as V1Field
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf
+
+        from . import markers
+
+        annotated: object = Depends()
+        first = second = Depends()
+
+        @dataclass
+        class Params:
+            alpha: Alpha = field(default=Depends())
+
+        def a(bravo: Annotated[Bravo, Security()] = V1Field(None)): ...
+        def b(charlie: Annotated[Charlie, Depends()] = F(None)): ...
+        def c(delta: Delta = annotated): ...
+        def d(echo: Echo = second): ...
+        def e(foxtrot: Annotated[Foxtrot, markers.shared]): ...
+        def f(golf: Golf | Golf = Depends()): ...
+        """,
+        extra_files={"orders/markers.py": "from fastapi import Depends\nshared = Depends()\n"},
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Charlie"]
+
+
+def test_a_global_rebinding_counts_once_its_function_may_have_run(make_fake_app) -> None:
+    """A function's ``global`` rebinding of an imported marker made it
+    unknown everywhere, though a function nothing names never runs. It
+    counts in the function itself, and anywhere once the file names the
+    function, which may then call it before a route is registered."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from fastapi import Depends as Called
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        def reset():
+            global Depends
+            Depends = None
+
+        def ep(alpha: Annotated[Alpha, Depends()]): ...
+
+        def setup():
+            global Security
+            Security = object
+            def inner(bravo: Annotated[Bravo, Security()]): ...
+            return inner
+
+        def swap():
+            global Called
+            Called = object
+
+        swap()
+
+        def later(charlie: Annotated[Charlie, Called()]): ...
+        """,
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Bravo, Charlie"
+    ]

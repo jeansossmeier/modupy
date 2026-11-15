@@ -1610,6 +1610,9 @@ _PARAMETER_MARKERS = (
 _PYDANTIC_FIELDS = tuple(
     f"{module}.{name}" for module in _PYDANTIC_MODULES for name in ("Field", "fields.Field")
 )
+# pydantic 2's field helpers: FastAPI refuses one as the default of a parameter with a marker
+# in ``Annotated`` (pydantic.v1's ``FieldInfo`` is another class, which it ignores).
+_FIELD_INFOS = ("pydantic.Field", "pydantic.fields.Field")
 _DATACLASS_FIELDS = ("dataclasses.field",)
 _PYDANTIC_DATACLASSES = tuple(f"{module}.dataclasses.dataclass" for module in _PYDANTIC_MODULES)
 _DATACLASS_DECORATORS = ("dataclasses.dataclass",)
@@ -1631,7 +1634,8 @@ _IMPORT_ORIGINS = (
 _STAR_EXTRAS = {
     "fastapi": {"params": "fastapi.params", "param_functions": "fastapi.param_functions"},
     "fastapi.param_functions": {"params": "fastapi.params"},
-    "fastapi.params": {"dataclass": "dataclasses.dataclass"},
+    # ``field`` from FastAPI 0.163 on; an older one's star leaves it unbound, a NameError when used.
+    "fastapi.params": {"dataclass": "dataclasses.dataclass", "field": "dataclasses.field"},
     "dataclasses": {"Field": "dataclasses.Field"},
     "pydantic": {"dataclasses": "pydantic.dataclasses"},
     "pydantic.v1": {"dataclasses": "pydantic.v1.dataclasses"},
@@ -1725,6 +1729,11 @@ class _Names(ast.NodeVisitor):
         self._kinds: dict[ast.ClassDef, str | None] = {}  # read when first asked for (see ``kind``)
         # the app's own modules the file star-imports, numbered in source order as ``_bound``'s
         self._stars: list[tuple[int, str]] = []
+        # (scope, name) of each module name a function's code (in *scope*) rebinds by ``global``,
+        # each function's body with the function's name, and every name and attribute the file reads
+        self._globals: set[tuple[_Scope, str]] = set()
+        self._function_names: dict[_Scope, str] = {}
+        self._loads: set[str] = set()
         # the dotted target of each ``from M import name``, with the index of ``name`` in it
         self._from_imports: dict[str, int] = {}
         self._tree = tree
@@ -1742,12 +1751,15 @@ class _Names(ast.NodeVisitor):
     ) -> tuple[list[tuple[ast.Call, _Names, _Scope]], bool]:
         """The calls *node* may hold in *scope*, each with the names and scope
         its own names resolve in, and whether it surely holds the one: a call
-        is itself; a name a module binds by ``name = <call>`` holds each call
-        it is so assigned (FastAPI reads such a name in ``Annotated`` as its
-        value), surely when that module's own code binds it nowhere else."""
+        is itself; a name a module binds by ``name = <call>`` (chained or
+        annotated too), read as ``name`` or as an attribute of the module,
+        holds each call it is so assigned (FastAPI reads such a name in
+        ``Annotated`` as its value), surely when that module's own code binds
+        it nowhere else."""
         if isinstance(node, ast.Call):
             return [(node, self, scope)], True
-        found = self._lookup([node.id], scope) if isinstance(node, ast.Name) else None
+        parts = None if node is None else _dotted_ast_name(node)
+        found = self._lookup(parts, scope) if parts else None
         if not isinstance(found, tuple) or found[1] is not found[0].module:
             return [], False
         names, _, name = found
@@ -1780,6 +1792,8 @@ class _Names(ast.NodeVisitor):
         binds both ways. An import of the app's own code, a star import too,
         is followed into the file it names (see ``_module_lookup``)."""
         binder = scope.binder(parts[0])
+        if self._globals and self._rebinds(scope, parts[0]):
+            return None
         if binder is None:
             return self._from_stars(parts)[1]
         if parts[0] in binder.others:
@@ -1794,6 +1808,26 @@ class _Names(ast.NodeVisitor):
             if later:
                 return found
         return self._import(".".join([target, *parts[1:]]), self._from_imports.get(target))
+
+    def _rebinds(self, scope: _Scope, name: str) -> bool:
+        """Whether a function's ``global`` statement may rebind the module's
+        *name* before code in *scope* reads it: code in that function, or in
+        one inside it, once it ran, and any code once the function was called,
+        which only a function the file's code names can be."""
+        for where, rebound in self._globals:
+            if rebound != name:
+                continue
+            outer: _Scope | None = scope
+            while outer is not None and outer is not where:
+                outer = outer.parent
+            named = False
+            around: _Scope | None = where
+            while around is not None and not named:
+                named = self._function_names.get(around) in self._loads
+                around = around.parent
+            if outer is where or named:
+                return True
+        return False
 
     def _import(
         self, spelled: str, attribute: int | None = None
@@ -2003,6 +2037,11 @@ class _Names(ast.NodeVisitor):
             scope = self.module if declared else scope.parent  # ``global`` or ``nonlocal``
             while scope.is_class and scope.parent is not None:
                 scope = scope.parent
+        if scope is self.module and not self._runs_with(start, scope):
+            # A function's ``global`` binding runs only once it is called, after
+            # the module ran (see ``_rebinds``).
+            self._globals.add((start, name))
+            return scope
         if isinstance(target, str):
             scope.imported.setdefault(name, []).append(target)
         else:
@@ -2011,7 +2050,6 @@ class _Names(ast.NodeVisitor):
             self.not_classes.add((scope, name))
         else:
             self._bound.setdefault((scope, name), []).append((next(self._order), target))
-        # A function's ``global`` binding runs only once it is called, after the module ran.
         if scope is self.module and start is self.module:
             self.module_bindings[name] += 1
         return scope
@@ -2025,6 +2063,12 @@ class _Names(ast.NodeVisitor):
     def visit_Name(self, node: ast.Name) -> None:
         if not isinstance(node.ctx, ast.Load):
             self._bind(node.id)
+        else:
+            self._loads.add(node.id)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        self._loads.add(node.attr)
+        self.generic_visit(node)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
@@ -2048,16 +2092,15 @@ class _Names(ast.NodeVisitor):
             self._bind(name)
         self.generic_visit(node)
 
-    def visit_Assign(self, node: ast.Assign) -> None:
-        target = node.targets[0]
-        if (
-            self._scope is self.module
-            and len(node.targets) == 1
-            and isinstance(target, ast.Name)
-            and isinstance(node.value, ast.Call)
-        ):
-            self.module_calls.setdefault(target.id, []).append(node.value)
+    def visit_Assign(self, node: ast.Assign | ast.AnnAssign) -> None:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if self._scope is self.module and isinstance(node.value, ast.Call):
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    self.module_calls.setdefault(target.id, []).append(node.value)
         self.generic_visit(node)
+
+    visit_AnnAssign = visit_Assign
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -2096,6 +2139,8 @@ class _Names(ast.NodeVisitor):
             if expr is not None:
                 self.visit(expr)
         scope = self.scopes[node] = _Scope(self._scope)
+        if not isinstance(node, ast.Lambda):
+            self._function_names[scope] = node.name
         for param in params:
             self._bind(param.arg, scope=scope)
         self._visit_in(scope, node.body if isinstance(node.body, list) else [node.body])
@@ -2185,8 +2230,14 @@ def _annotated_items(node: ast.AST) -> list[ast.expr] | None:
 
 
 def _union_members(node: ast.expr) -> list[ast.expr] | None:
-    """The members of ``Union[...]`` or of ``Optional[X]`` (``X`` and ``None``),
-    each nested one's merged in as Python does, or None for any other node."""
+    """The members of ``Union[...]``, ``A | B`` or ``Optional[X]`` (``X`` and
+    ``None``), each nested one's merged in as Python does, or None for any other node."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return [
+            member
+            for side in (node.left, node.right)
+            for member in (_union_members(side) or [side])
+        ]
     if not isinstance(node, ast.Subscript):
         return None
     name = (_dotted_ast_name(node.value) or [""])[-1]
@@ -2209,7 +2260,7 @@ def _shortcut_called_type(
     first argument merged in and a ``Union`` of one type (repeated, nested or
     not) collapsed as Python does, or else a ``Depends`` or ``Security``
     *default*; FastAPI refuses a route with a marker in both, or with one in
-    the metadata and a pydantic ``Field()`` default. A marker is a call, or a
+    the metadata and a pydantic 2 ``Field()`` default. A marker is a call, or a
     module name that may hold one, and the shortcut must surely be one (see
     ``_Names.calls``). *names* resolves the annotation's names in *scope* and
     the default's in *default_scope*. FastAPI calls a subscripted type's
@@ -2227,7 +2278,7 @@ def _shortcut_called_type(
         else:
             break
     markers = [item for item in metadata if names.may_be(item, scope, _PARAMETER_MARKERS)]
-    if markers and names.may_be(default, default_scope, (*_PARAMETER_MARKERS, *_PYDANTIC_FIELDS)):
+    if markers and names.may_be(default, default_scope, (*_PARAMETER_MARKERS, *_FIELD_INFOS)):
         return None
     if not (
         names.is_class_shortcut(markers[-1], scope)
