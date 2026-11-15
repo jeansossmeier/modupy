@@ -323,24 +323,43 @@ def test_plugin_job_runs_the_plugin_tests_and_fails_on_a_skip(tmp_path: Path) ->
 
 def test_pytest_floor_job_runs_the_plugin_tests_on_the_test_extras_floor() -> None:
     """Every other job resolves the newest pytest, so only this one runs the
-    pytest plugin on the oldest pytest the ``test`` extra accepts."""
+    pytest plugin on the oldest pytest the ``test`` extra accepts, on the oldest
+    Python the project supports, with the plugins those tests exercise."""
     (pytest_requirement,) = (
         Requirement(r) for r in _optional_dependencies()["test"] if Requirement(r).name == "pytest"
     )
     (floor,) = (s.version for s in pytest_requirement.specifier if s.operator == ">=")
     job = _jobs()["pytest-floor"]
     assert job["strategy"]["matrix"]["pytest-version"][0] == floor
-    runs = [step["run"] for step in _job_steps("pytest-floor") if isinstance(step.get("run"), str)]
+    steps = _job_steps("pytest-floor")
+    project = _pyproject()["project"]
+    assert isinstance(project, dict)
+    python_floor = Requirement(f"python{project['requires-python']}").specifier
+    (python_version,) = (s.version for s in python_floor if s.operator == ">=")
+    assert [
+        step["with"]["python-version"]
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/setup-python")
+    ] == [python_version]
+    runs = [step["run"] for step in steps if isinstance(step.get("run"), str)]
     pin = "pytest==${{ matrix.pytest-version }}.*"
     assert any(
-        _has_shell_command(run, ["uv", "pip", "install", "--system", "-e", ".[test-suite]", pin])
+        _has_shell_command(run, ["uv", "pip", "install", "--system", "-e", ".[test-plugins]", pin])
         for run in runs
-    ), "pytest-floor job must install the suite extra on the matrix's pytest"
-    assert any(
-        _has_shell_command(run, ["pytest", "-m", "not integration", "-v", "--tb=short"])
-        and "tests/test_testing_plugin.py" in run
-        for run in runs
-    ), "pytest-floor job must run tests/test_testing_plugin.py"
+    ), "pytest-floor job must install the plugin extra on the matrix's pytest"
+    expected = [
+        "pytest",
+        "-m",
+        "not integration",
+        "-v",
+        "--tb=short",
+        "tests/test_testing_plugin.py",
+        "tests/test_testing_scenario.py",
+        "tests/test_example_adapters.py",
+    ]
+    assert any(expected in _shell_commands(run) for run in runs), (
+        "pytest-floor job must run exactly the plugin, scenario and example-adapter tests"
+    )
 
 
 def test_standalone_tool_pins_mirror_pyproject() -> None:

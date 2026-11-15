@@ -134,7 +134,7 @@ jobs:
           enable-cache: true
 
       - name: Install project on the old pytest
-        run: uv pip install --system -e ".[test-suite]" "pytest==${{ matrix.pytest-version }}.*"
+        run: uv pip install --system -e ".[test-plugins]" "pytest==${{ matrix.pytest-version }}.*"
 
       - name: Run the pytest plugin's tests
         run: >-
