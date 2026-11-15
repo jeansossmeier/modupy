@@ -522,7 +522,8 @@ def _sqlalchemy_url(url: Any) -> Any:
     does not: a password written without "@host" after it is read as the port.
     A SQLite URL whose decoded path names a file that does not exist, while
     the path as written names one, raises a ConfigurationError: SQLite would
-    create it empty. When both exist, it logs a WARNING once per process. In
+    create it empty; so does one whose decoded path holds a null byte. When
+    both files exist, it logs a WARNING once per process. In
     URI mode both are the file SQLite opens, which decodes the path once more."""
     from sqlalchemy.engine import make_url
 
@@ -541,6 +542,13 @@ def _sqlalchemy_url(url: Any) -> Any:
     elif written and "%" in url:
         written = _sqlalchemy_url_as_written(url).database
     if written and parsed.database != written and parsed.get_backend_name() == "sqlite":
+        if "\0" in (parsed.database or ""):
+            # Every SQLite driver refuses a file name holding one.
+            raise ConfigurationError(
+                f'the SQLite path {written} holds "%00", which decodes to a null byte: '
+                '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
+                'reads it; write a literal "%" as "%25"'
+            )
         new, old = _sqlite_file(parsed), _sqlite_file(parsed.set(database=written))
         if new and old and new != old and os.path.exists(old[0]):
             fix = (

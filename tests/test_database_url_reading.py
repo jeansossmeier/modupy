@@ -220,6 +220,30 @@ def test_checking_the_file_a_sqlite_url_opens_lets_the_engine_warn_only_once(
     assert shown == shown[:1] * 3
 
 
+@pytest.mark.parametrize(
+    "path", ["{}/z%00x.db", "file:{}/z%00x.db?uri=true", "file:{}/z%00x.db?mode=rwc&uri=true"]
+)
+@pytest.mark.parametrize("old_exists", [True, False])
+def test_a_sqlite_path_whose_percent_00_decodes_to_a_null_byte_is_refused_naming_the_fix(
+    tmp_path: Path, path: str, old_exists: bool
+) -> None:
+    """Every SQLite driver refuses a file name holding a null byte. Engines
+    failed at connect with "embedded null byte" and no fix named, or the file
+    check's refusal printed the raw null byte inside the path."""
+    from modulith.config import _sqlalchemy_url
+
+    if old_exists:
+        (tmp_path / "z%00x.db").write_bytes(b"")
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _sqlalchemy_url(f"sqlite+aiosqlite:///{path.format(tmp_path)}")
+
+    message = str(excinfo.value)
+    assert f'the SQLite path {path.format(tmp_path).split("?")[0]} holds "%00"' in message
+    assert 'write a literal "%" as "%25"' in message
+    assert "\0" not in message
+
+
 def test_an_in_memory_sqlite_uri_is_not_checked_against_a_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
