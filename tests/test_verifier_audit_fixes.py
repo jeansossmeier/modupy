@@ -7,6 +7,7 @@ own docstring describes.
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from textwrap import dedent
@@ -1774,3 +1775,131 @@ def test_a_file_many_modules_follow_is_parsed_once_per_run(
 
     assert violations == []
     assert [path.name for path in parsed].count("markers.py") == 1
+
+
+# ---------------------------------------------------------------------------
+# A model base is the class its name holds when the subclass's class statement runs
+# ---------------------------------------------------------------------------
+
+
+def test_a_class_statement_in_a_function_or_over_its_own_name_reads_the_base_python_reads(
+    make_fake_app,
+) -> None:
+    """A ``class`` statement in a function body runs when the function is
+    called, after the module defined a model base below it; ``class
+    Shared(Shared)`` reads the imported model before the new class takes its
+    name. Both were read in source order as of no model, so FastAPI's class
+    shortcut looked like plain type imports; a base the module rebinds to a
+    plain class before the call still makes a plain class."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from pydantic import BaseModel
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        from .base import Shared
+
+        def make():
+            class Params(Base):
+                alpha: Annotated[Alpha, Depends()]
+            return Params
+
+        class Base(BaseModel):
+            pass
+
+        class Shared(Shared):
+            pass
+
+        class Paging(Shared):
+            bravo: Annotated[Bravo, Depends()]
+
+        def later():
+            class Plain(Gone):
+                charlie: Annotated[Charlie, Depends()]
+            return Plain
+
+        class Gone(BaseModel):
+            pass
+
+        class Gone:
+            pass
+        """,
+        extra_files={
+            "orders/base.py": "from pydantic import BaseModel\nclass Shared(BaseModel): ...\n"
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Charlie"]
+
+
+def test_a_model_base_chain_through_an_import_cycle_is_a_model(make_fake_app) -> None:
+    """``a`` defines a model, then imports ``Params(Shared)`` from ``b``, which
+    imports that model back from ``a``. Reading ``a``'s classes all at once
+    while ``b`` was still being read made ``X(Params)`` of no kind for the
+    rest of the run, so the model ``Y(X)`` looked like a plain class."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Alpha
+
+        from .a import X
+
+        class Y(X):
+            alpha: Annotated[Alpha, Depends()]
+        """,
+        extra_files={
+            "orders/a.py": "from pydantic import BaseModel\nclass Shared(BaseModel): ...\n"
+            "from .b import Params\nclass X(Params): ...\n",
+            "orders/b.py": "from .a import Shared\nclass Params(Shared): ...\n",
+        },
+    )
+
+    assert violations == []
+
+
+def test_a_chain_past_the_follow_limit_is_cut_with_a_warning(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A model-base chain through 99 files is followed; one through 200 runs
+    past Python's stack, and was cut without a word. It is now cut at the
+    follow limit with one warning and read as of no model, so its field's
+    type is flagged, as for any base verify cannot read."""
+    lib: dict[str, str] = {"lib/__init__.py": ""}
+    for chain, depth in (("near", 99), ("far", 200)):
+        for i in range(depth):
+            last = i == depth - 1
+            lib[f"lib/{chain}{i}.py"] = (
+                "from pydantic import BaseModel as B\nclass M(B): ...\n"
+                if last
+                else f"from .{chain}{i + 1} import M as B\nclass M(B): ...\n"
+            )
+    with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+        violations = _orders_violations(
+            make_fake_app,
+            """
+            from typing import Annotated
+
+            from fastapi import Depends
+            from fakeapp.inventory.models import Alpha, Bravo
+            from fakeapp.lib.far0 import M as Far
+            from fakeapp.lib.near0 import M as Near
+
+            class Followed(Near):
+                alpha: Annotated[Alpha, Depends()]
+
+            class Cut(Far):
+                bravo: Annotated[Bravo, Depends()]
+            """,
+            extra_files=lib,
+        )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Bravo"]
+    warnings = [r.getMessage() for r in caplog.records if "past the limit" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "100 files deep" in warnings[0]

@@ -1310,7 +1310,7 @@ class _NameUsageCollector(ast.NodeVisitor):
         # A dataclass's, NamedTuple's or pydantic model's fields are the
         # parameters of its ``__init__``, which FastAPI reads for a dependency.
         outer = self._scope, self._field_kind
-        self._scope, self._field_kind = self._names.scopes[node], self._names.kinds[node]
+        self._scope, self._field_kind = self._names.scopes[node], self._names.kind(node)
         self.generic_visit(node)
         self._scope, self._field_kind = outer
 
@@ -1626,8 +1626,8 @@ _FIELD_HELPERS: dict[str, tuple[str, ...]] = {
     "dataclass": _DATACLASS_FIELDS,
     "tuple": (),
 }
-# How many of the app's files a lookup follows into, one inside another.
-_FOLLOW_LIMIT = 50
+# How many of the app's files (and classes) a lookup follows into, one inside another.
+_FOLLOW_LIMIT = 100
 
 
 @dataclass(eq=False)
@@ -1640,6 +1640,23 @@ class _Run:
     files: dict[str, _Names | None] = field(default_factory=dict)
     depth: int = 0
     cut: bool = False
+
+    def deeper(self, name: str, where: str) -> bool:
+        """Count one more file the lookup under way is inside, to read *name*
+        in *where*; past ``_FOLLOW_LIMIT``, warn once and return False."""
+        if self.depth < _FOLLOW_LIMIT:
+            self.depth += 1
+            return True
+        if not self.cut:
+            self.cut = True
+            logger.warning(
+                "not following %s in %s: imports and class bases %d files deep, past the "
+                "limit; rule use-contracts reads it as unknown",
+                name,
+                where or "the app",
+                _FOLLOW_LIMIT,
+            )
+        return False
 
 
 # The run ``collect_violations`` has under way, or None.
@@ -1676,21 +1693,20 @@ class _Names(ast.NodeVisitor):
         self._looked_up: dict[tuple[str, ...], str | tuple[_Names, _Scope, str] | None] = {}
         self.module = self._scope = _Scope(None)
         self.scopes: dict[ast.AST, _Scope] = {tree: self.module}
-        # (scope, name) of each name a scope binds other than by a ``class`` statement
+        # (scope, name) of each name a scope binds other than by its own ``class`` or import statements
         self.not_classes: set[tuple[_Scope, str]] = set()
         # how often the module's own code (not a function's ``global``) binds each name
         self.module_bindings: Counter[str] = Counter()
         self.module_calls: dict[str, list[ast.Call]] = {}  # each ``name = <call>`` of the module's
-        # Each class in source order, with the scope it runs in and the one it binds its name in.
-        self._classes: list[tuple[ast.ClassDef, _Scope, _Scope]] = []
+        # (scope, name) -> each class (the ``class`` statement) or import (its target) the
+        # scope's own code binds the name to, numbered in source order
+        self._bound: dict[tuple[_Scope, str], list[tuple[int, ast.ClassDef | str]]] = {}
+        self._order = itertools.count()
+        # Each class in source order, with its number and the scope its ``class`` statement runs in.
+        self._classes: dict[ast.ClassDef, tuple[int, _Scope]] = {}
+        self._kinds: dict[ast.ClassDef, str | None] = {}  # read when first asked for (see ``kind``)
         self._stars: list[str] = []  # the app's own modules the file star-imports, in source order
         self.generic_visit(tree)
-        # Python binds a class name at its ``class`` statement: a base is the class it holds there.
-        self.kinds: dict[ast.ClassDef, str | None] = {}
-        self._models: dict[tuple[_Scope, str], bool] = {}
-        for node, scope, binder in self._classes:
-            self.kinds[node] = kind = self._kind_of(node, scope)
-            self._models[(binder, node.name)] = kind == "model"
 
     def origin(self, node: ast.expr, scope: _Scope) -> str | None:
         """The name of ``_IMPORT_ORIGINS`` the dotted name *node* spells in
@@ -1737,16 +1753,22 @@ class _Names(ast.NodeVisitor):
         """Where the dotted name *parts* leads in *scope*: the name of
         ``_IMPORT_ORIGINS`` its imports end at, or ``(names, binder, name)``
         for a name *binder*, a scope of the file *names*, binds other than by
-        an import; None for anything else, such as a name its scope binds both
-        ways. An import of the app's own code, a star import too, is followed
-        into the file it names (see ``_module_lookup``)."""
+        an import (or by imports and ``class`` statements alone, see
+        ``_holds_model``); None for anything else, such as a name its scope
+        binds both ways. An import of the app's own code, a star import too,
+        is followed into the file it names (see ``_module_lookup``)."""
         binder = scope.binder(parts[0])
         if binder is None:
             return None if parts[0].startswith("_") else self._from_stars(parts)
         if parts[0] in binder.others:
-            alone = len(parts) == 1 and parts[0] not in binder.imported
+            alone = len(parts) == 1 and (
+                parts[0] not in binder.imported or (binder, parts[0]) not in self.not_classes
+            )
             return (self, binder, parts[0]) if alone else None
-        spelled = ".".join([binder.imported[parts[0]][-1], *parts[1:]])
+        return self._import(".".join([binder.imported[parts[0]][-1], *parts[1:]]))
+
+    def _import(self, spelled: str) -> str | tuple[_Names, _Scope, str] | None:
+        """Where the dotted name *spelled*, which an import names, leads (see ``_lookup``)."""
         if spelled in _IMPORT_ORIGINS:
             return spelled
         if not self._own(spelled):
@@ -1772,24 +1794,13 @@ class _Names(ast.NodeVisitor):
         past ``_FOLLOW_LIMIT`` files, which leaves the name unknown."""
         if parts in self._looked_up:
             return self._looked_up[parts]
-        run = self.run
-        if run.depth >= _FOLLOW_LIMIT:
-            if not run.cut:
-                run.cut = True
-                logger.warning(
-                    "not following %s in %s: imports %d files deep, past the limit; "
-                    "rule use-contracts reads it as unknown",
-                    ".".join(parts),
-                    self.package or "the app",
-                    _FOLLOW_LIMIT,
-                )
+        if not self.run.deeper(".".join(parts), self.package):
             return None
         self._looked_up[parts] = None
-        run.depth += 1
         try:
             self._looked_up[parts] = found = self._lookup(list(parts), self.module)
         finally:
-            run.depth -= 1
+            self.run.depth -= 1
         return found
 
     def _own(self, name: str) -> bool:
@@ -1814,13 +1825,33 @@ class _Names(ast.NodeVisitor):
                 pass  # an unreadable file: nothing is followed into it
         return files[module]
 
-    def _kind_of(self, node: ast.ClassDef, scope: _Scope) -> str | None:
-        """What makes the annotated fields of class *node*, which runs in
-        *scope*, its ``__init__``'s parameters: a base that is pydantic's
-        ``BaseModel`` or a model (``"model"``), ``NamedTuple`` (``"tuple"``), or
-        pydantic's (``"pydantic"``) or the standard library's (``"dataclass"``)
+    def kind(self, node: ast.ClassDef) -> str | None:
+        """The kind of class *node* of the file (see ``_kind_of``), read with
+        the kinds of the classes before it in source order, as Python runs
+        them, so a chain of bases the file defines is read one class at a
+        time; a class being read is of no kind, which ends a cycle of bases,
+        and so is one past ``_FOLLOW_LIMIT``."""
+        if node in self._kinds or not self.run.deeper(node.name, self.package):
+            return self._kinds.get(node)
+        try:
+            for each in self._classes:
+                if each not in self._kinds:
+                    self._kinds[each] = None
+                    self._kinds[each] = self._kind_of(each)
+                if each is node:
+                    break
+        finally:
+            self.run.depth -= 1
+        return self._kinds[node]
+
+    def _kind_of(self, node: ast.ClassDef) -> str | None:
+        """What makes the annotated fields of class *node* its ``__init__``'s
+        parameters: a base that is pydantic's ``BaseModel`` or a model
+        (``"model"``), ``NamedTuple`` (``"tuple"``), or pydantic's
+        (``"pydantic"``) or the standard library's (``"dataclass"``)
         ``@dataclass``, not ``init=False``; None for any other class."""
-        if any(self._is_model(base, scope) for base in node.bases):
+        scope = self._classes[node][1]
+        if any(self._is_model(base, node) for base in node.bases):
             return "model"
         if any(self.origin(base, scope) in _NAMED_TUPLE_BASES for base in node.bases):
             return "tuple"
@@ -1833,39 +1864,76 @@ class _Names(ast.NodeVisitor):
                 return "dataclass"
         return None
 
-    def _is_model(self, base: ast.expr, scope: _Scope) -> bool:
-        """Whether class base *base* is, in *scope*, a pydantic model:
-        ``BaseModel``, or a name only ``class`` statements bind, the last one
-        read so far a model's (in another file: its last)."""
+    def _is_model(self, base: ast.expr, node: ast.ClassDef) -> bool:
+        """Whether *base*, a base of class *node*, is a pydantic model where
+        the ``class`` statement runs: ``BaseModel``, or a name only imports and
+        ``class`` statements bind there (see ``_holds_model``). The statement
+        runs with the code of the scopes around it up to the first function
+        body, which runs once called: after that scope's code (and another
+        file's) ran, so a base it binds holds its last binding."""
+        number, scope = self._classes[node]
         parts = _dotted_ast_name(base)
         found = self._lookup(parts, scope) if parts else None
         if not isinstance(found, tuple):
             return found in _MODEL_BASES
         names, binder, name = found
-        return (binder, name) not in names.not_classes and names._models.get((binder, name), False)
+        now = names is self and self._runs_with(scope, binder)
+        return names._holds_model(binder, name, number if now else None)
+
+    def _holds_model(self, binder: _Scope, name: str, before: int | None = None) -> bool:
+        """Whether *name*, in *binder*, a scope of the file, holds a model just
+        before the binding numbered *before* (after them all for None): the
+        last class or import binding it there, when nothing else binds it."""
+        if (binder, name) in self.not_classes:
+            return False
+        bound = [
+            what
+            for number, what in self._bound.get((binder, name), [])
+            if before is None or number < before
+        ]
+        if not bound:
+            return False
+        if isinstance(last := bound[-1], ast.ClassDef):
+            return self.kind(last) == "model"
+        found = self._import(last)
+        if isinstance(found, tuple):
+            return found[0]._holds_model(found[1], found[2])
+        return found in _MODEL_BASES
+
+    @staticmethod
+    def _runs_with(scope: _Scope, outer: _Scope) -> bool:
+        """Whether code in *scope* runs while that of *outer*, a scope around
+        it, runs: no function body lies between them."""
+        while scope is not outer:
+            if not (scope.is_class or scope.is_comprehension) or scope.parent is None:
+                return False
+            scope = scope.parent
+        return True
 
     def _bind(
         self,
         name: str,
-        target: str | None = None,
+        target: str | ast.ClassDef | None = None,
         *,
-        by_class: bool = False,
         scope: _Scope | None = None,
     ) -> _Scope:
         """Bind *name* where code in *scope* (the one being visited) binds it,
-        to what an import binds it to (*target*) or to anything else, and
-        return the scope it lands in."""
+        to what an import binds it to (a dotted *target*), to the class a
+        ``class`` statement (*target*) makes or to anything else, and return
+        the scope it lands in."""
         start = scope = scope or self._scope
         while (declared := scope.declared.get(name)) is not None and scope.parent is not None:
             scope = self.module if declared else scope.parent  # ``global`` or ``nonlocal``
             while scope.is_class and scope.parent is not None:
                 scope = scope.parent
-        if target is None:
-            scope.others.add(name)
-        else:
+        if isinstance(target, str):
             scope.imported.setdefault(name, []).append(target)
-        if not by_class:
+        else:
+            scope.others.add(name)
+        if target is None or scope is not start:
             self.not_classes.add((scope, name))
+        else:
+            self._bound.setdefault((scope, name), []).append((next(self._order), target))
         # A function's ``global`` binding runs only once it is called, after the module ran.
         if scope is self.module and start is self.module:
             self.module_bindings[name] += 1
@@ -1959,7 +2027,8 @@ class _Names(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         for expr in (*node.decorator_list, *node.bases, *node.keywords):
             self.visit(expr)
-        self._classes.append((node, self._scope, self._bind(node.name, by_class=True)))
+        self._classes[node] = next(self._order), self._scope
+        self._bind(node.name, node)
         scope = self.scopes[node] = _Scope(self._scope, is_class=True)
         self._visit_in(scope, node.body)
 
