@@ -383,8 +383,10 @@ worker imports only its own modules, so it leaves a listener whose code still
 exists to `status`, and also one whose code it cannot judge without running
 it. Only the module the id names counts: a dotted path below a package is
 looked up as a submodule's file first, even when the package binds the same
-name, and otherwise as a class the package defines, so nothing in a package
-hides its submodules' listeners. Left to
+name, and, when there is no such file or it binds nothing of the name that
+follows, as a class the package defines, so nothing in a package hides its
+submodules' listeners and no submodule file hides its package's classes.
+Left to
 `status` then: a nested function or lambda; a function or class directly in
 a module that defines a module-level `__getattr__`; and, in a module read
 from source, a function or class the module binds other than by `def` or

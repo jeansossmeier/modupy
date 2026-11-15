@@ -1013,6 +1013,79 @@ async def test_a_package_name_does_not_hide_the_submodule_it_shadows(
     assert reported == {lid for lid, gone in _SHADOWPKG_LISTENERS.items() if gone}
 
 
+_SHADOWCLS_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": """
+        from shadowcls.orders import sub
+
+        class Shadow:
+            async def on_cls(self, event):
+                pass
+
+            @staticmethod
+            async def on_static(event):
+                pass
+
+            class Inner:
+                async def on_inner(self, event):
+                    pass
+    """,
+    "orders/Shadow.py": "VERSION = 2\n\nasync def on_file(event):\n    pass\n",
+    "orders/sub/__init__.py": """
+        class K:
+            async def on_k(self, event):
+                pass
+    """,
+    "orders/sub/K.py": "x = 1\n",
+    "orders/unloaded/__init__.py": """
+        class K:
+            async def on_k(self, event):
+                pass
+    """,
+    "orders/unloaded/K.py": "x = 1\n",
+}
+
+# Listener id -> whether a worker hosting shadowcls.orders reports it.
+_SHADOWCLS_LISTENERS = {
+    "shadowcls.orders:shadowcls.orders.Shadow.on_cls": False,
+    "shadowcls.orders.Shadow.on_static": False,
+    "shadowcls.orders:shadowcls.orders.Shadow.Inner.on_inner": False,
+    "shadowcls.orders.Shadow.on_file": False,
+    "shadowcls.orders.Shadow.on_gone": True,
+    "shadowcls.orders:shadowcls.orders.Shadow.Inner.on_gone": True,
+    "shadowcls.orders:shadowcls.orders.sub.K.on_k": False,
+    "shadowcls.orders:shadowcls.orders.sub.K.on_gone": True,
+    "shadowcls.orders:shadowcls.orders.unloaded.K.on_k": False,
+    "shadowcls.orders:shadowcls.orders.unloaded.K.on_gone": True,
+    "shadowcls.orders.unloaded.K.x": False,
+}
+
+
+async def test_a_submodule_file_that_binds_nothing_of_a_listener_leaves_it_to_its_package(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker judged a dotted path below a package in the submodule file
+    of the same name alone, so a class a package defines (``class Shadow``)
+    next to a ``Shadow.py`` that does not define it had its live listeners
+    reported as gone, in an imported package and in one read from source.
+    A submodule file that binds nothing of the path now leaves it to what
+    the package itself binds, as when there is no such file."""
+    reported = await _reported_by_a_worker(
+        engine,
+        caplog,
+        tmp_path,
+        monkeypatch,
+        "shadowcls.orders",
+        _SHADOWCLS_FILES,
+        _SHADOWCLS_LISTENERS,
+    )
+
+    assert reported == {lid for lid, gone in _SHADOWCLS_LISTENERS.items() if gone}
+
+
 async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
     engine: Any,
     caplog: pytest.LogCaptureFixture,
