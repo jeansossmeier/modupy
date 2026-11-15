@@ -29,6 +29,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 from sqlalchemy import column, func, insert, literal_column, select, table, text, update
+from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -1884,6 +1885,66 @@ async def test_a_mysql_row_gone_between_pages_does_not_end_the_listing(
         await _assert_a_row_gone_between_pages_does_not_end_the_listing(
             mysql_engine, listing, completion_mode, unreadable
         )
+
+
+@pytest.mark.integration
+async def test_a_mysql_listing_reads_only_incomplete_rows_for_unset_publish_times(
+    mysql_url: str,
+) -> None:
+    """A listing's last page asks for the rows whose publish time reads as
+    unset, by id, to fill what the page has left. With many incomplete rows
+    and little left to fill, MySQL served that ``ORDER BY id LIMIT`` by
+    walking the whole table along its primary key, completed rows included:
+    about a second per listing at a million rows. It now reads only the
+    incomplete rows, from the pending index migration 0005 creates."""
+    plans: list[str] = []
+
+    def explain(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if "ORDER BY event_publications.id" in statement:
+            cursor.execute("EXPLAIN FORMAT=TREE " + statement, args[0])
+            plans.append(cursor.fetchone()[0])
+
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        async with mysql_engine.begin() as conn:
+            # Migration 0005's MySQL index; create_all leaves it out.
+            await conn.execute(
+                text(
+                    "CREATE INDEX ix_event_publications_pending_scan"
+                    " ON event_publications (completed_at, is_dead_lettered)"
+                )
+            )
+            await conn.execute(text("SET SESSION cte_max_recursion_depth = 20000"))
+            await conn.execute(
+                text(
+                    "INSERT INTO event_publications (id, event_type, payload, listener,"
+                    " published_at, completed_at, attempt_count, is_dead_lettered,"
+                    " dispatch_started)"
+                    " WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM seq"
+                    " WHERE i < 19999)"
+                    " SELECT REPLACE(UUID(), '-', ''), 'x.Y', '{}', 'app.on_y',"
+                    " UTC_TIMESTAMP(6) - INTERVAL (20000 - i) SECOND,"
+                    " IF(i % 5 = 0, NULL, UTC_TIMESTAMP(6)), 1, i % 15 = 0, 0 FROM seq"
+                )
+            )
+            await conn.execute(text("ANALYZE TABLE event_publications"))
+        sa_event.listen(mysql_engine.sync_engine, "before_cursor_execute", explain)
+        store = PostgresPublicationStore(engine=mysql_engine)
+        listed = []
+        for listing in (store.find_failing, store.find_dead_lettered):
+            after, seen = None, 0
+            while True:
+                page = await listing(after=after, limit=100)
+                seen += len(page)
+                if len(page) < 100:
+                    break
+                after = (page[-1].published_at, page[-1].id)
+            listed.append(seen)
+
+    assert listed == [2666, 1334]
+    assert len(plans) == 2
+    for plan in plans:
+        assert "using PRIMARY" not in plan, plan
+        assert "ix_event_publications_pending_scan" in plan, plan
 
 
 _TIED_SECOND = datetime(2026, 1, 1, 5, tzinfo=UTC)
