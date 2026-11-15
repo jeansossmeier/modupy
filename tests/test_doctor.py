@@ -185,6 +185,9 @@ def test_boundary_health_reports_a_plugin_rule_violation(make_fake_app) -> None:
 def test_a_check_raising_without_a_message_still_names_the_exception(
     make_fake_app, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The summary showed such an exception's ``repr()``, ``KeyError()``,
+    where the outbox's stored error and the listener-failure log lines show
+    its class name."""
     make_fake_app({"orders": ""})
     configure(package="fakeapp")
 
@@ -197,7 +200,7 @@ def test_a_check_raising_without_a_message_still_names_the_exception(
 
     assert check.status == "error"
     raised_at = f"{__file__}:{_raise.__code__.co_firstlineno + 1}"
-    assert check.summary == f"check raised: KeyError() ({raised_at})"
+    assert check.summary == f"check raised: KeyError ({raised_at})"
 
 
 def test_a_check_raising_an_exception_whose_text_cannot_be_produced_is_still_reported(

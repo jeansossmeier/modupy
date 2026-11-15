@@ -134,10 +134,7 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
             # would bury the report, so it is logged at DEBUG.
             logger.debug("doctor check %r failed", name, exc_info=True)
             raised_at = traceback.extract_tb(exc.__traceback__)[-1]
-            try:
-                error = str(exc) or repr(exc)
-            except Exception:
-                error = exception_text(exc)
+            error = exception_text(exc)
             checks.append(
                 HealthCheck(
                     name=name,
