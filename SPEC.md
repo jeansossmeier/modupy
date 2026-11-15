@@ -230,8 +230,13 @@ the configured `max_payload_bytes`, fails before any local listener runs,
 outside a transaction as inside one. Each publish is encoded once, before its
 listeners run, so every copy the broker gets is the event as published,
 whatever a listener changes in it. That includes the copy a worker hosting
-several modules sends only to retry one of its listeners that failed, so
-that copy alone can fail its publish after the listeners ran.
+several modules sends only to retry one of its listeners that failed. That
+copy is checked only once a listener has failed: its target, its size and any
+error encoding it raised other than the wire format's refusal (an unset
+`field(init=False)`, nesting past the recursion limit) then fail the publish
+after the listeners ran, in place of the listener's error, and never a
+publish whose listeners all succeed. One the wire format refuses stays with
+the worker's listeners, with a WARNING.
 
 `event_type` is the fully-qualified class name recorded on the publication.
 Treat it as untrusted input whenever payloads can originate outside the

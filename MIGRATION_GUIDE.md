@@ -537,8 +537,15 @@ listeners with a WARNING. A publish outside a transaction that the broker
 route refuses, or whose payload exceeds the configured `max_payload_bytes`
 (`broker_options` or `MODULITH_BROKER_MAX_PAYLOAD_BYTES`), now fails before
 any local listener runs, as one inside a transaction did, so a retry does not
-repeat a listener's side effects. A broker you build in code with a smaller
-cap of its own still refuses at the send, after the listeners. The broker
+repeat a listener's side effects. Two copies still fail after the listeners,
+as in 0.13.2: one a broker you build in code with a smaller cap of its own
+refuses at the send, and the copy a worker hosting several modules sends only
+to retry a failed listener. That copy is encoded before the listeners, but its
+target, its size and any error encoding it raised are checked only once a
+listener has failed, so they fail that publish after the listeners ran, in
+place of the listener's error, and never a publish whose listeners all
+succeed; one the JSON wire format refuses stays with the worker's listeners,
+with a WARNING. The broker
 copy of a publish outside a transaction is now the event as published: 0.13.2
 encoded it after the local listeners ran, so a listener that changed a
 mutable event changed what other processes received, in the copy a worker
