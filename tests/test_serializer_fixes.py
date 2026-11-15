@@ -600,7 +600,6 @@ class ParsedKeys:
     decimals: dict[Decimal, str] = field(default_factory=dict)
     ids: dict[UUID, str] = field(default_factory=dict)
     either: dict[int | str, str] = field(default_factory=dict)
-    mapping: Mapping[int, str] = field(default_factory=dict)
 
 
 @pytest.mark.parametrize(
@@ -612,7 +611,6 @@ class ParsedKeys:
         ("decimals", {"1.0": "a", "1": "b"}),
         ("ids", {str(_ID): "a", _ID.hex: "b"}),
         ("either", {"01": "a", "1": "b"}),
-        ("mapping", {"07": "a", "7": "b"}),
     ],
 )
 def test_two_dict_keys_decoded_as_one_fail_at_serialize_and_at_decode(
@@ -625,6 +623,47 @@ def test_two_dict_keys_decoded_as_one_fail_at_serialize_and_at_decode(
     stored = json.dumps({name: keys}).encode()  # as modulith 0.13.2 wrote it
     with pytest.raises(ValueError, match="both decode as"):
         JsonEventSerializer(allowed_event_types=[ParsedKeys]).deserialize(stored, _fqcn(ParsedKeys))
+
+
+@dataclass(frozen=True)
+class AbstractParsedKeys:
+    mapping: Mapping[int, str] = field(default_factory=dict)
+    mutable: MutableMapping[int, str] = field(default_factory=dict)
+    default: defaultdict[int, str] = field(default_factory=lambda: defaultdict(str))
+    ordered: OrderedDict[int, str] = field(default_factory=OrderedDict)
+    ids: Mapping[UUID, str] = field(default_factory=dict)
+    nested: Sequence[dict[int, str]] = field(default_factory=list)
+    inner: dict[str, Mapping[int, str]] = field(default_factory=dict)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("mapping", {"07": "a", "7": "b"}),
+        ("mutable", {"07": "a", "7": "b"}),
+        ("default", {"07": "a", "7": "b"}),
+        ("ordered", {"07": "a", "7": "b"}),
+        ("ids", {str(_ID): "a", _ID.hex: "b"}),
+        ("nested", [{"07": "a", "7": "b"}]),
+        ("inner", {"k": {"07": "a", "7": "b"}}),
+    ],
+)
+def test_two_keys_an_abstract_collection_decodes_as_one_fail_at_serialize_but_stored_keep_both(
+    name: str, value: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0.13.2 delivered a stored abstract collection as its parsed JSON, both entries kept."""
+    with pytest.raises(TypeError, match="would decode both as"):
+        JsonEventSerializer().serialize(AbstractParsedKeys(**{name: value}))
+    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    stored = json.dumps({name: value}).encode()  # as modulith 0.13.2 wrote it
+
+    with caplog.at_level(logging.WARNING, logger="modulith.serializers"):
+        restored = JsonEventSerializer(allowed_event_types=[AbstractParsedKeys]).deserialize(
+            stored, _fqcn(AbstractParsedKeys)
+        )
+
+    assert getattr(restored, name) == value
+    assert "did not decode by its annotations" in caplog.text
 
 
 # ---------------------------------------------------------------------------

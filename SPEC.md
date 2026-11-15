@@ -298,7 +298,11 @@ Fields decode by their annotations:
   as in 0.13.2, with one WARNING per annotation. Any other abstract
   collection decodes like its concrete form, so a value it cannot decode,
   such as an Enum value the consumer does not know in a `Sequence[Status]`,
-  raises, as in a `list[Status]`.
+  raises, as in a `list[Status]`, except a dict two of whose keys its key
+  annotation decodes as one key (`"07"` and `"7"` in a `Mapping[int, X]` or
+  a `Sequence[dict[int, X]]`): such a stored value reaches the listener as
+  its parsed JSON, both entries with their string keys, as in 0.13.2, with
+  one WARNING per annotation.
 - Under `Any`, `object` or an unparameterized container (`list`, `dict`,
   `tuple`, `set`), decode has no type to coerce by: a value is sent in its
   JSON form and reaches the listener in that form, as in 0.13.2. A
@@ -406,13 +410,20 @@ Fields decode by their annotations:
   its ISO string), at any depth and under any annotation, and two the key
   annotation decodes as one key (`"07"` and `"7"` in a `dict[int, X]`, a
   dashed and an undashed UUID string in a `dict[UUID, X]`, `"01"` and `"1"`
-  in a `dict[int | str, X]`) wherever that dict's decode raises (above).
-  0.13.2 sent such a dict, and its consumers kept one of the two entries.
+  in a `dict[int | str, X]`) wherever a value its decode rejects is refused
+  (above), in an abstract collection that names no class but Enums and
+  plain types too. 0.13.2 sent such a dict, except one with a non-string key
+  directly under `Any` or in a bare `dict` field, which it refused. Two keys
+  JSON wrote as one string arrived as one entry, the last. Two the key
+  annotation decodes as one arrived as one entry in a concrete `dict` and as
+  both, with their string keys, in an abstract collection (above).
 - Decode never truncates or drops a value: an `int` field holding `1.5`
   decodes as `1.5`, a fixed-length tuple keeps items past its declared
-  length, in their JSON form like `Any`, and a dict whose keys its key
-  annotation decodes as one key raises `ValueError` naming both instead of
-  keeping one. In a union of members of one class,
+  length, in their JSON form like `Any`, and a concrete `dict` whose keys its
+  key annotation decodes as one key raises `ValueError` naming both instead
+  of keeping one. Only a stored row that repeats a key in one JSON object,
+  which 0.13.2 wrote for two keys JSON writes as one string, loses an entry:
+  JSON parsing keeps the last, as in 0.13.2. In a union of members of one class,
   such as `list[int] | list[str]`, the tag names the first member whose items
   the value matches, and a stored value 0.13.2 tagged with another member of
   that class (it always named the first) decodes as the member whose items

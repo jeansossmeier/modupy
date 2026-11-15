@@ -996,18 +996,28 @@ def _coerce_key(key: Any, hint: Any) -> Any:
     return _coerce(key, hint)
 
 
-def _decode_or_keep(value: Any, hint: Any, decode: Callable[[], Any]) -> Any:
+class _MergedKeys(ValueError):
+    """Two keys of a stored dict that its key type decodes as one key."""
+
+
+def _decode_or_keep(
+    value: Any,
+    hint: Any,
+    decode: Callable[[], Any],
+    kept: type[Exception] | tuple[type[Exception], ...] = (TypeError, ValueError, ArithmeticError),
+) -> Any:
     """Decode a value modulith 0.13.2 delivered as parsed JSON, else keep that JSON.
 
     An abstract collection that may hold a dataclass (see
     ``_may_hold_dataclass``), or a ``TypedDict``, value that does not decode by its
     annotations (a row 0.13.2 wrote with a subclass's fields, or with a field
     the consumer's class lacks) still reaches the listener as 0.13.2 handed it
-    over, with one WARNING per annotation.
+    over, with one WARNING per annotation; any other abstract collection only
+    when ``kept`` (two keys read as one) is why.
     """
     try:
         return decode()
-    except (TypeError, ValueError, ArithmeticError) as exc:
+    except kept as exc:
         where = repr(hint)
         if where not in _kept_json_warned:
             _kept_json_warned.add(where)
@@ -1120,8 +1130,10 @@ def _coerce(value: Any, hint: Any) -> Any:
             return value
         args = typing.get_args(hint)
         concrete = types.GenericAlias(abstract, args) if args else abstract
-        if not _may_hold_dataclass(hint):  # 0.13.2 wrote nothing here its decode rejects
-            return _coerce(value, concrete)
+        if not _may_hold_dataclass(hint):
+            # A value it cannot decode raises, as in a list or dict, except two keys
+            # read as one: 0.13.2 delivered the parsed JSON, both entries kept.
+            return _decode_or_keep(value, hint, lambda: _coerce(value, concrete), _MergedKeys)
         return _decode_or_keep(value, hint, lambda: _coerce(value, concrete))
     if origin is list:
         args = typing.get_args(hint)
@@ -1155,7 +1167,7 @@ def _coerce(value: Any, hint: Any) -> Any:
             )
             if merged is not None:
                 first, second, one = merged
-                raise ValueError(
+                raise _MergedKeys(
                     f"dict keys {first!r} and {second!r} both decode as {one!r} under "
                     f"{_hint_name(args[0])}; refusing to drop one entry"
                 )

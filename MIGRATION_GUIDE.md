@@ -476,15 +476,25 @@ events to the listener, with the value unchanged:
   collection like a `list` or `dict` (see below), so its consumers raise on
   it.
 - A dict two of whose keys would arrive as one: two JSON writes as one
-  string, such as a `UUID` and its string or an Enum member and its value,
-  under `Any` or a bare `dict` below the field itself, in a `dict[Any, X]` or
-  in a `dict[UUID | str, X]`; or two the key type decodes as one key, such as
-  `"07"` and `"7"` in a `dict[int, X]` (or `dict[Optional[int], X]`), `"1.0"`
-  and `"1"` in a `dict[float, X]` or `dict[Decimal, X]`, a dashed and an
-  undashed UUID string in a `dict[UUID, X]`, or `"01"` and `"1"` in a
-  `dict[int | str, X]`. 0.13.2 consumers delivered the dict with one of the
-  two entries dropped; this release's consumers raise on such a stored dict
-  (see below).
+  string, such as a `UUID` and its string, an Enum member and its value or a
+  `date` and its ISO string, anywhere but directly under `Any` or in a bare
+  `dict` field, where 0.13.2 refused them already; or two the key type
+  decodes as one key, such as `"07"` and `"7"` in a `dict[int, X]` (or
+  `dict[Optional[int], X]`, or a `Mapping[int, X]`), `"1.0"` and `"1"` in a
+  `dict[float, X]` or `dict[Decimal, X]`, a dashed and an undashed UUID
+  string in a `dict[UUID, X]`, or `"01"` and `"1"` in a `dict[int | str, X]`.
+  What 0.13.2 consumers delivered, and what this release's consumers do
+  with such a stored row (see below):
+  - Two keys JSON wrote as one string: the dict with one entry, the last.
+    This release's consumers read the row the same way.
+  - Two keys the key type decodes as one, in a concrete `dict` (also inside
+    a `list`, a `tuple`, an `Optional` or another `dict`): the dict with one
+    of the two entries dropped. This release's consumers raise on the row,
+    so it dead-letters: drain such rows before upgrading.
+  - Two keys the key type decodes as one, in a `Mapping`, `MutableMapping`,
+    `defaultdict` or `OrderedDict` field or in a dict inside a `Sequence`:
+    both entries, with their string keys. This release's consumers deliver
+    the row the same way, with a WARNING.
 - In a field declared as a dataclass, or in an item, a value or a
   `TypedDict` key declared as one, a value of a subclass of it that
   `@dataclass` did not decorate itself and that is not marked `@event`,
@@ -565,7 +575,8 @@ Rows already stored decode as before, except:
   annotation names a class other than an Enum, a stored value whose elements
   do not decode that way, such as a subclass 0.13.2 wrote untagged into a
   `Sequence[Base]`, is still delivered as parsed JSON, with one WARNING per
-  annotation; any other abstract collection raises on it, like a `list`.
+  annotation; any other abstract collection raises on it, like a `list`,
+  except on two keys its key type decodes as one (see below).
 - A `date` field holding a `datetime`, and an Enum whose member values JSON
   lacks, now decode where 0.13.2 raised.
 - A `datetime` or `date` string with hour 24 raises `ValueError` on every
@@ -595,18 +606,22 @@ Rows already stored decode as before, except:
   consumer dead-letters it, instead of reaching the listener as a `str` or
   `dict`. Deploy consumers that know a new Enum member or field before
   producers that send it.
-- A dict whose keys its key type decodes as one key (`"07"` and `"7"` in a
-  `dict[int, X]`) raises `ValueError` naming both, so the consumer
+- A concrete `dict` whose keys its key type decodes as one key (`"07"` and
+  `"7"` in a `dict[int, X]`, also inside a `list`, a `tuple`, an `Optional`
+  or another `dict`) raises `ValueError` naming both, so the consumer
   dead-letters the row, where 0.13.2 delivered the dict with one entry
-  dropped.
+  dropped. In any abstract collection (a `Mapping[int, X]`, a
+  `Sequence[dict[int, X]]`), such a row is delivered as its parsed JSON,
+  both entries with their string keys, as 0.13.2 delivered it, with one
+  WARNING per annotation.
 - A nested subclass tag naming a class that `@dataclass` did not decorate
   itself and that is not marked `@event`, itself or through a base, raises
   `TypeError` before any of the class's code runs, with `allowed_event_types`
   or without, so the consumer dead-letters the row, where 0.13.2 built the
   subclass. Decorating the subclass `@dataclass` makes such rows decode.
-- Inside an abstract collection that names a class other than an Enum, or a
-  `TypedDict`, either of the last two is delivered as parsed JSON, with one
-  WARNING per annotation, instead.
+  Inside an abstract collection that names a class other than an Enum, or a
+  `TypedDict`, such a row is delivered as parsed JSON, with one WARNING per
+  annotation, instead.
 
 A `JsonEventSerializer` without `allowed_event_types` now refuses, with
 `TypeError`, an `event_type` in a standard-library module before importing
