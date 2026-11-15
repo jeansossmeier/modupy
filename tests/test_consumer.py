@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import logging
 import sys
+import time
 import types
 from dataclasses import FrozenInstanceError, dataclass
 from typing import Any
@@ -2241,6 +2242,87 @@ async def test_entry_a_peer_took_is_not_dead_lettered_for_its_delivery_count() -
 
     assert received == [1]
     assert broker.dead == []
+
+
+# ---------------------------------------------------------------------------
+# A reclaim whose listing works and whose claim fails backs off
+# ---------------------------------------------------------------------------
+
+
+class _ReadOnlyFakeRedis(_DeadLetteringFakeRedis):
+    """While ``read_only``, refuses writes as a demoted Redis master does:
+    XPENDING still answers, the claim script and XREADGROUP raise READONLY."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.read_only = False
+        self.claimed_at: list[float] = []
+
+    def _refuse(self) -> None:
+        if self.read_only:
+            raise RuntimeError("READONLY You can't write against a read only replica.")
+
+    async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+        if "XAUTOCLAIM" in script:
+            self.claimed_at.append(time.monotonic())
+        self._refuse()
+        return await super().eval(script, numkeys, *keys_and_args)
+
+    async def xreadgroup(self, *args: Any, **kwargs: Any) -> list[Any]:
+        self._refuse()
+        return await super().xreadgroup(*args, **kwargs)
+
+
+async def test_a_reclaim_whose_claim_keeps_failing_backs_off_and_logs_one_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """After a failover left the worker on a read-only Redis, an entry a dead
+    worker left idle was listed, then its claim failed. The listing reset the
+    failure count, so every 0.05 s the claim was retried and logged a traceback."""
+    from modulith.adapters.redis_broker import RedisStreamsBroker
+
+    fake = _ReadOnlyFakeRedis()
+    broker = RedisStreamsBroker(client=fake, stream_prefix="p", consumer_group="g")
+    received: list[int] = []
+
+    async def handler(evt: CrossEvent) -> None:
+        received.append(evt.value)
+
+    bus = InMemoryEventBus()
+    bus.register(CrossEvent, handler)
+    consumer = _make_consumer(broker, bus, targets=[_POISON_TARGET])
+    await broker.ensure_group(_POISON_TARGET, "modulith-orders")
+    payload = JsonEventSerializer().serialize(CrossEvent(value=1))
+    await broker.publish(_POISON_TARGET, payload, {"event_type": _POISON_TARGET})
+    await broker.read(_POISON_TARGET, consumer="dead:1", group="modulith-orders", block_ms=1)
+    fake.advance(60_000)
+    fake.read_only = True
+    caplog.set_level(logging.INFO, logger="modulith")
+
+    def recovered() -> list[logging.LogRecord]:
+        return [
+            r
+            for r in caplog.records
+            if r.getMessage().startswith(f"reclaim for {_POISON_TARGET} succeeded after")
+        ]
+
+    await consumer.start()
+    try:
+        await _until(lambda: len(fake.claimed_at) >= 4, timeout=10.0)
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        fake.read_only = False
+        # Logged once the claimed entry's listener ran and the reclaim finished.
+        await _until(lambda: recovered() != [], timeout=10.0)
+    finally:
+        await consumer.stop()
+
+    assert [(r.getMessage(), r.exc_info is not None) for r in errors] == [
+        (f"reclaim failed for {_POISON_TARGET}", True)
+    ]
+    # The third failure in a row backs off 0.2 s; at a steady 0.05 s the backoff never grew.
+    assert fake.claimed_at[3] - fake.claimed_at[2] >= 0.15
+    assert received == [1]
+    assert [r.levelno for r in recovered()] == [logging.INFO]
 
 
 # ---------------------------------------------------------------------------

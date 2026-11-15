@@ -628,7 +628,9 @@ class BrokerConsumer:
                     min_idle_ms=self._reclaim_min_idle_ms,
                 ),
             )
-            for message_id, idle_ms, deliveries in listed or ():
+            if listed is None:
+                return
+            for message_id, idle_ms, deliveries in listed:
                 min_idle_ms = self._reclaim_min_idle_ms + self._retry_backoff_ms(deliveries)
                 if idle_ms >= min_idle_ms:
                     claims.append(
@@ -659,6 +661,10 @@ class BrokerConsumer:
                 claimed = result[1] if len(result) > 1 else []
                 lost.extend(_as_str(d) for d in (result[2] if len(result) > 2 else []))
                 nil_entries += await self._dispatch_claimed(target, claimed)
+            else:
+                # Once, after every call: a listing that works must not reset
+                # the failure count of a claim that keeps failing.
+                self._broker_call_succeeded("reclaim", target)
         finally:
             # Redis 7 has already dropped a deleted id from the pending list, so
             # it is reported even when a dispatch takes the worker down.
@@ -675,7 +681,6 @@ class BrokerConsumer:
             self._mark_broker_failure("reclaim", target, exc)
             await self._recover_after_broker_failure("reclaim", target, exc)
             return None
-        self._broker_call_succeeded("reclaim", target)
         return result
 
     def _retry_backoff_ms(self, deliveries: int) -> int:
