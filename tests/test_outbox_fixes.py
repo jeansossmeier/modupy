@@ -2420,19 +2420,16 @@ async def test_backoff_seconds_selects_only_rows_past_their_backoff(engine: Any)
     never-attempted row is due at once."""
     store = PostgresPublicationStore(engine=engine)
     now = datetime.now(UTC)
+    # Hours, not seconds: the store reads its own clock, so a backoff still
+    # running here must outlast however slowly the test reaches the query.
+    hour = timedelta(hours=1)
     rows = {
         "never attempted": _pub(1),
-        "1 attempt, 1 s backoff over": _pub(
-            2, attempt_count=1, last_attempt_at=now - timedelta(seconds=3)
-        ),
-        "2 attempts, 2 s backoff running": _pub(
-            3, attempt_count=2, last_attempt_at=now - timedelta(seconds=1)
-        ),
-        "5 attempts, last backoff over": _pub(
-            4, attempt_count=5, last_attempt_at=now - timedelta(seconds=10)
-        ),
+        "1 attempt, 1 h backoff over": _pub(2, attempt_count=1, last_attempt_at=now - 3 * hour),
+        "2 attempts, 2 h backoff running": _pub(3, attempt_count=2, last_attempt_at=now - hour),
+        "5 attempts, last backoff over": _pub(4, attempt_count=5, last_attempt_at=now - 10 * hour),
         "5 attempts, last backoff running": _pub(
-            5, attempt_count=5, last_attempt_at=now - timedelta(seconds=2)
+            5, attempt_count=5, last_attempt_at=now - 2 * hour
         ),
     }
     for pub in rows.values():
@@ -2441,11 +2438,11 @@ async def test_backoff_seconds_selects_only_rows_past_their_backoff(engine: Any)
         rows[name].id
         for name in (
             "never attempted",
-            "1 attempt, 1 s backoff over",
+            "1 attempt, 1 h backoff over",
             "5 attempts, last backoff over",
         )
     }
-    schedule = [1.0, 2.0, 4.0]
+    schedule = [3600.0, 7200.0, 14400.0]
 
     found = await store.find_incomplete(timedelta(0), backoff_seconds=schedule)
     claimed = await store.claim_batch(
