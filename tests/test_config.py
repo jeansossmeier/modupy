@@ -2608,11 +2608,12 @@ def test_a_symlink_on_the_way_in_a_directory_other_users_can_write_is_refused(
     assert not (tmp_path / "EXECUTED").exists()
 
 
-def _grant_write_by_acl(path: Path, uid: int) -> None:
-    """Give ``uid`` write access to ``path`` through a POSIX ACL entry."""
+def _grant_write_by_acl(path: Path, uid: int, kind: str = "u") -> None:
+    """Give ``uid`` (a group's id for ``kind`` "g") write access to ``path``
+    through a POSIX ACL entry."""
     try:
         result = subprocess.run(
-            ["setfacl", "-m", f"u:{uid}:rwx", str(path)], capture_output=True, text=True
+            ["setfacl", "-m", f"{kind}:{uid}:rwx", str(path)], capture_output=True, text=True
         )
     except FileNotFoundError:
         pytest.skip("setfacl is not installed")
@@ -2713,6 +2714,137 @@ def test_the_ownership_advice_names_every_symlink_file_and_directory_to_take_ove
         f"otherwise make the current user or root own the symlink {project / 'pyproject.toml'}"
         f" and {target} and {project}."
     ) in str(excinfo.value)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_root_s_advice_to_run_as_the_owner_checks_group_write_in_that_owner_s_group(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Group-writable passes only in the group of whoever runs modulith, so
+    the chmod root is told to run first is the one the owner's run needs: the
+    directory in root's group, not the file in the owner's."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    shared = next((gid for gid in os.getgroups() if gid != os.getgid()), None)
+    if shared is None:
+        pytest.skip("needs a supplementary group to give the directory")
+    workdir = _planted_project(tmp_path)
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.chmod(0o664)
+    os.chown(tmp_path, -1, shared)
+    tmp_path.chmod(0o775)
+    monkeypatch.chdir(workdir)
+    # Root, in the directory's group.
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: shared)
+    owner = pyproject.stat()
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    assert (
+        f"otherwise chmod go-w {tmp_path}, then run modulith as its owner "
+        f"(in a container, --user {owner.st_uid}:{owner.st_gid})."
+    ) in str(excinfo.value)
+    tmp_path.chmod(0o755)
+    monkeypatch.undo()
+    monkeypatch.chdir(workdir)
+    assert (os.geteuid(), os.getegid()) == (owner.st_uid, owner.st_gid)
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ACLs")
+def test_root_s_advice_to_run_as_the_owner_checks_acl_entries_for_that_owner(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An ACL entry for root's own group passes root's check but not the
+    check of the owner modulith is told to run as, so the advice says to
+    chmod it away."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    shared = next((gid for gid in os.getgroups() if gid != os.getgid()), None)
+    if shared is None:
+        pytest.skip("needs a supplementary group to name in the ACL entry")
+    workdir = _planted_project(tmp_path)
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.chmod(0o644)
+    _grant_write_by_acl(pyproject, shared, "g")
+    monkeypatch.chdir(workdir)
+    # Root, in the group the entry names.
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: shared)
+    owner = pyproject.stat()
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    assert (
+        f"otherwise chmod go-w {pyproject}, then run modulith as its owner "
+        f"(in a container, --user {owner.st_uid}:{owner.st_gid})."
+    ) in str(excinfo.value)
+    pyproject.chmod(0o644)
+    monkeypatch.undo()
+    monkeypatch.chdir(workdir)
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+@pytest.mark.parametrize("top_owner", ["root", "the symlink's owner"])
+def test_root_is_never_told_to_own_another_user_s_directory(
+    top_owner: str, tmp_path: Path, monkeypatch
+) -> None:
+    """A symlink of one user into another user's directory: root is told to
+    run modulith as a directory's owner once that user owns the rest, and
+    following that advice meets no second refusal."""
+    from modulith.config import _reject_untrusted_pyproject
+
+    other = tmp_path / "other"
+    other.mkdir()
+    other.chmod(0o755)
+    target = other / "real.toml"
+    target.write_text(_PLANTED)
+    target.chmod(0o664)
+    link = tmp_path / "pyproject.toml"
+    link.symlink_to(target)
+    mine, my_group, theirs = os.getuid(), os.getgid(), os.getuid() + 1
+    owners = {other: (theirs, theirs), target: (theirs, theirs)}
+    if top_owner == "root":
+        owners[tmp_path] = (0, 0)
+    real_lstat = Path.lstat
+
+    def lstat(path: Path) -> os.stat_result:
+        # As the accounts in ``owners`` own them; chown would need root.
+        info = real_lstat(path)
+        if path not in owners:
+            return info
+        return os.stat_result((*info[:4], *owners[path], *info[6:10]))
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _reject_untrusted_pyproject(link, lstat(target))
+
+    message = str(excinfo.value)
+    assert "make root own" not in message
+    if top_owner == "root":
+        runner = (theirs, theirs)
+        remedy = f"make uid {theirs} own the symlink {link}, then "
+        owners[link] = runner
+    else:
+        # Taking the file over keeps its group, outside the one modulith runs in.
+        runner = (mine, my_group)
+        remedy = f"chmod go-w {target}, then make uid {mine} own {target} and {other}, then "
+        owners.update({target: (mine, theirs), other: (mine, theirs)})
+        target.chmod(0o644)
+    assert (
+        f"otherwise {remedy}run modulith as uid {runner[0]} "
+        f"(in a container, --user {runner[0]}:{runner[1]})."
+    ) in message
+    monkeypatch.setattr(os, "geteuid", lambda: runner[0])
+    monkeypatch.setattr(os, "getegid", lambda: runner[1])
+    _reject_untrusted_pyproject(link, lstat(target))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")

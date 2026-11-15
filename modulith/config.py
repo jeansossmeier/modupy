@@ -22,6 +22,8 @@ import math
 import os
 import re
 import stat
+import struct
+import sys
 import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
@@ -921,19 +923,32 @@ def _replaceable_directory(directories: tuple[Path, ...]) -> Path | None:
     return None
 
 
-def _others_may_write(path: Path, info: os.stat_result) -> bool:
+def _others_may_write(path: Path, info: os.stat_result, uid: int, gid: int) -> bool:
     """Whether a user but the owner may write to ``path`` by the state
-    directory's rules: through the mode bits, outside the current user's own
-    group, or an ACL entry. A sticky directory lets them replace only their
-    own entries."""
-    from .adapters._state_path import _acl_lets_others_write
+    directory's rules, for modulith run as ``uid``:``gid``: through the mode
+    bits, outside group ``gid``, or an ACL entry for another user or group.
+    A sticky directory lets them replace only their own entries."""
+    from .adapters._state_path import _ACL_GROUP, _ACL_MASK, _ACL_USER, _ACL_WRITE
 
     mode = info.st_mode
     if stat.S_ISDIR(mode) and mode & stat.S_ISVTX:
         return False
-    if mode & stat.S_IWOTH or (mode & stat.S_IWGRP and info.st_gid != os.getegid()):
+    if mode & stat.S_IWOTH or (mode & stat.S_IWGRP and info.st_gid != gid):
         return True
-    return _acl_lets_others_write(path)
+    if sys.platform != "linux":
+        return False
+    # _acl_lets_others_write's parse, which judges for the current user's ids.
+    try:
+        acl = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    except OSError:
+        return False
+    entries = [struct.unpack_from("<HHI", acl, offset) for offset in range(4, len(acl) - 7, 8)]
+    mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), _ACL_WRITE)
+    return any(
+        perm & mask & _ACL_WRITE
+        and ((tag == _ACL_USER and who not in {uid, 0}) or (tag == _ACL_GROUP and who != gid))
+        for tag, perm, who in entries
+    )
 
 
 def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
@@ -1003,38 +1018,61 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
             if euid
             else ", not the current user (root)"
         )
-    # The advice names every change the checks above need, so following it
-    # does not meet a second refusal for the next symlink, file or directory.
+    # The advice names every change the checks above need, as they run for the
+    # user it says to run modulith as, so following it does not meet a second
+    # refusal for the next symlink, file or directory.
     holders = [(item, item.lstat()) for item in dict.fromkeys(directories)]
     foreign = [
         (item, info)
         for item, info in [*links, (target, opened), *holders]
         if info.st_uid not in {euid, 0}
     ]
-    writable = [
-        item for item, info in [(target, opened), *holders] if _others_may_write(item, info)
-    ]
-    names = " and ".join(
-        f"the symlink {item}" if stat.S_ISLNK(info.st_mode) else str(item) for item, info in foreign
-    )
-    chmod = "chmod go-w " + " ".join(map(str, writable))
+
+    def named(items: list[tuple[Path, os.stat_result]]) -> str:
+        return " and ".join(
+            f"the symlink {item}" if stat.S_ISLNK(info.st_mode) else str(item)
+            for item, info in items
+        )
+
+    def chmod(uid: int, gid: int) -> tuple[str, ...]:
+        return tuple(
+            str(item)
+            for item, info in [(target, opened), *holders]
+            if _others_may_write(item, info, uid, gid)
+        )
+
+    def after_chmod(items: tuple[str, ...], action: str) -> str:
+        return f"chmod go-w {' '.join(items)}, then {action}" if items else action
+
+    egid = os.getegid()
     if not foreign:
-        remedy = f"let only its owner write to it: {chmod}"
-        if len(writable) > 1:
-            remedy = f"let only their owners write to them: {chmod}"
+        items = chmod(euid, egid)
+        whose = "their owners write to them" if len(items) > 1 else "its owner write to it"
+        remedy = f"let only {whose}: chmod go-w {' '.join(items)}"
     elif euid:
-        remedy = f"make the current user or root own {names}"
+        action = f"make the current user or root own {named(foreign)}"
+        remedy = after_chmod(chmod(euid, egid), action)
     else:
-        options: list[str] = []
-        if len({info.st_uid for _, info in foreign}) == 1:
-            uid, gid = foreign[0][1].st_uid, foreign[0][1].st_gid
-            options.append(f"run modulith as its owner (in a container, --user {uid}:{gid})")
-        if not any(stat.S_ISDIR(info.st_mode) for _, info in foreign):
-            # Root is not told to take over the directories of another user's project.
-            options.append(f"make root own {names}")
-        remedy = " or ".join(options) or f"make root own {names}"
-    if foreign and writable:
-        remedy = f"{chmod}, then {remedy}"
+        options: list[tuple[tuple[str, ...], str]] = []
+        # Root is not told to take over the directories of another user's
+        # project, but to run modulith as their owner.
+        owners = [info.st_uid for _, info in foreign if stat.S_ISDIR(info.st_mode)]
+        uids = {info.st_uid for _, info in foreign}
+        runner = owners[0] if owners else uids.pop() if len(uids) == 1 else None
+        if runner is not None:
+            gid = next(info.st_gid for _, info in foreign if info.st_uid == runner)
+            user = f"(in a container, --user {runner}:{gid})"
+            others = [(item, info) for item, info in foreign if info.st_uid != runner]
+            action = f"run modulith as its owner {user}"
+            if others:
+                action = f"make uid {runner} own {named(others)}, then run modulith as uid {runner} {user}"
+            options.append((chmod(runner, gid), action))
+        if not owners:
+            options.append((chmod(euid, egid), f"make root own {named(foreign)}"))
+        if len({items for items, _ in options}) == 1:
+            remedy = after_chmod(options[0][0], " or ".join(action for _, action in options))
+        else:
+            remedy = " or ".join(after_chmod(items, action) for items, action in options)
     # No "run modulith from there": the working directory's own file is
     # trusted, so that would import this same file.
     raise ConfigurationError(
