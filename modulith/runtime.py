@@ -802,10 +802,13 @@ class Runtime:
         this helper, on the in-memory path: a hardcoded ``b""`` would silently
         defeat those use cases. In-memory dispatch must not *require*
         serializability (only the durable outbox does), so failures degrade
-        back to ``b""``
-        with a debug log instead of failing the publish. Serialization uses
-        the default JSON serializer; these publications are observational
-        only — they are never persisted or redelivered.
+        back to ``b""`` with a debug log instead of failing the publish: any
+        error encoding raises, a ``BaseException`` or ``CancelledError`` user
+        code raises included (encoding never awaits, so a cancel of the
+        publishing task lands at its next await), except ``KeyboardInterrupt``
+        and ``SystemExit``, which propagate. Serialization uses the default
+        JSON serializer; these publications are observational only — they are
+        never persisted or redelivered.
 
         Skipped — back to ``b""`` — when no hookimpl outside modulith is
         registered for any publication-carrying hook: a full recursive
@@ -819,7 +822,9 @@ class Runtime:
 
         try:
             return JsonEventSerializer().serialize(event)
-        except Exception:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:
             logger.debug(
                 "could not serialize %s for hook publications; hooks receive "
                 "an empty payload for this event",
@@ -849,7 +854,11 @@ class Runtime:
         event_type = f"{type(event).__module__}.{type(event).__qualname__}"
         # Serialize once per publish; every hook-facing publication below
         # shares the same bytes (real data for dead-letter/audit hooks).
-        payload = self._serialized_payload(event)
+        try:
+            payload = self._serialized_payload(event)
+        except BaseException as exc:
+            self._fire_publish_error(event, exc)
+            raise
         publish_pub = EventPublication(
             id=uuid4(), payload=payload, event_type=event_type, published_at=datetime.now(UTC)
         )

@@ -649,6 +649,91 @@ async def test_in_memory_dispatch_hook_publications_carry_real_payload() -> None
         assert b'"x":7' in payload, f"{name} hook got payload {payload!r}"
 
 
+class _UserBaseError(BaseException):
+    pass
+
+
+class _EncodeRaises(dict[str, int]):
+    def __init__(self, error: type[BaseException]) -> None:
+        super().__init__(a=1)
+        self.error = error
+
+    def items(self) -> Any:
+        raise self.error("raised while encoding")
+
+
+class _PublishHooks:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.payloads: list[bytes] = []
+
+    @hookimpl
+    def modulith_after_event_published(self, event: Any, publication: Any) -> None:
+        self.calls.append("after")
+        self.payloads.append(publication.payload)
+
+    @hookimpl
+    def modulith_on_publish_error(self, event: Any, exception: BaseException) -> None:
+        self.calls.append(f"error:{type(exception).__name__}")
+
+
+async def _publish_unencodable(
+    error: type[BaseException],
+) -> tuple[_PublishHooks, list[Any], BaseException | None]:
+    """Publish an event whose encoding raises ``error``, with a hookimpl that
+    reads publications registered: the hooks, what the listener saw, the raise."""
+    hooks = _PublishHooks()
+    configure(package="hookpayloaderror", auto_discover=False)
+    _runtime._extra_plugins.append(hooks)
+
+    @event
+    @dataclass(frozen=True)
+    class Blob:
+        blob: Any
+
+    seen: list[Blob] = []
+
+    @listener
+    async def on_blob(evt: Blob) -> None:
+        seen.append(evt)
+
+    from modulith import publish
+
+    try:
+        await publish(Blob(blob=_EncodeRaises(error)))
+    except BaseException as exc:
+        return hooks, seen, exc
+    return hooks, seen, None
+
+
+@pytest.mark.parametrize("error", [_UserBaseError, asyncio.CancelledError])
+async def test_any_error_encoding_the_hook_payload_degrades_it_to_empty_bytes(
+    error: type[BaseException],
+) -> None:
+    """The hook payload is observational, so whatever its encoding raises must
+    not fail the publish: an error that is not an Exception failed it before
+    any listener ran, and fired no publish-error hook."""
+    hooks, seen, raised = await _publish_unencodable(error)
+
+    assert raised is None
+    assert len(seen) == 1
+    assert hooks.calls == ["after"]
+    assert hooks.payloads == [b""]
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
+async def test_an_interrupt_encoding_the_hook_payload_fails_the_publish_and_fires_the_error_hook(
+    error: type[BaseException],
+) -> None:
+    """These still stop the publish, before any listener runs, and the paired
+    error hook closes what the before hook opened (a publish span)."""
+    hooks, seen, raised = await _publish_unencodable(error)
+
+    assert type(raised) is error
+    assert seen == []
+    assert hooks.calls == [f"error:{error.__name__}"]
+
+
 def test_is_builtin_plugin_module() -> None:
     """The builtin-module classifier is exact: it recognizes the package's
     own modules — and nothing that merely borrows its name. The old
