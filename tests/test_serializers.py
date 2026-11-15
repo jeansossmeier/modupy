@@ -1399,6 +1399,24 @@ def test_a_slots_dataclass_subclass_decodes_while_the_class_it_replaced_is_uncol
     assert restored.twin == kid(x=1, y=2)
 
 
+def test_dataclass_slots_builds_its_class_from_the_replaced_ones_own_fields_dict() -> None:
+    """Decode tells the class @dataclass(slots=True) replaced from the one it
+    returned by this CPython detail alone; if a Python release changes it,
+    decode needs a gc cycle for such a class again, or raises where a method
+    calls zero-arg super() on Python < 3.14."""
+    from modulith.serializers import _replaced_by_slots
+
+    replaced = type("Kid", (TwinBase,), {"__annotations__": {"y": int}, "y": 0})
+    kid: Any = dataclass(slots=True)(replaced)
+
+    assert kid is not replaced
+    assert kid.__dict__["__dataclass_fields__"] is replaced.__dict__["__dataclass_fields__"]
+    assert "__slots__" in kid.__dict__
+    assert "__slots__" not in replaced.__dict__
+    assert _replaced_by_slots(replaced, [replaced, kid])
+    assert not _replaced_by_slots(kid, [replaced, kid])
+
+
 def _make_slots_kid() -> Any:
     @dataclass(slots=True)
     class SlotsKid(TwinBase):
