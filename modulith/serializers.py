@@ -35,8 +35,9 @@ which carry no tag, as the first member that takes their JSON value
 unchanged, else the first that decodes it; a
 key of a union-keyed dict, which JSON writes as a string, as the first key
 member that decodes that string (``"1"`` under ``dict[int | str, X]`` as
-``1``, and ``1`` under ``dict[str | int, X]`` as ``"1"``); a
-``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
+``1``, and ``1`` under ``dict[str | int, X]`` as ``"1"``), and as that
+string when no member decodes it (``"abc"`` under ``dict[Optional[int], X]``);
+a ``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
 
 ``serialize`` raises ``TypeError``, naming the event type and the nearest
 field, only for an event no consumer of this release could decode: a value
@@ -44,8 +45,8 @@ JSON cannot hold (a ``time``, ``bytes``, a dict whose keys do not sort
 together such as ``1`` and ``"a"``), one its declared type's decode would
 reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
 field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
-fields its declared dataclass does not take, a dict key its key type would
-not parse back), also under ``Optional`` or in an abstract collection that
+fields its declared dataclass does not take, a dict key a key type that is
+no union would not parse back), also under ``Optional`` or in an abstract collection that
 names no class but Enums and plain types, a virtual subclass, an
 ``InitVar`` without a default, or a non-dataclass event whose constructor
 rejects its attributes. A few of these 0.13.2 sent and delivered;
@@ -872,21 +873,18 @@ def _coerce_key(key: Any, hint: Any) -> Any:
     decodes it. ``json.dumps`` writes a ``None`` key as ``"null"``, which
     decodes back to ``None`` when the key type is optional and no other
     member takes it (an ``Optional[str]`` key keeps the string ``"null"``).
+    A key no member decodes stays the string, as modulith 0.13.2 delivered it.
     """
     hint = _unwrap_alias(hint)
     if typing.get_origin(hint) in (Union, types.UnionType):
         args = typing.get_args(hint)
         members = [m for m in args if m is not type(None)]
-        for i, member in enumerate(members):
+        for member in members:
             try:
                 return _coerce_key(key, member)
-            except (ValueError, TypeError):
-                if i < len(members) - 1:
-                    continue
-                if key == "null" and len(members) < len(args):
-                    return None
-                raise
-        return key
+            except (ValueError, TypeError, ArithmeticError):  # Decimal: InvalidOperation
+                continue
+        return None if key == "null" and len(members) < len(args) else key
     if hint is bool:
         return {"true": True, "false": False}.get(key, key)
     if hint is int:

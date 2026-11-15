@@ -308,6 +308,15 @@ case("D_int_str_key", dict[int | str, str], {"1": "a"}, {1: "a"}, {"a": "b"})
 case("D_str_int_key", dict[str | int, str], {1: "a"}, {"1": "a"})
 case("D_optint_key", dict[Optional[int], str], {None: "n", 1: "a"}, {None: "n"})  # noqa: UP045
 case("D_optstr_key", dict[Optional[str], int], {None: 1, "a": 2}, {None: 1})  # noqa: UP045
+# A key no member of its key type decodes: 0.13.2 delivered its string.
+case("D_optint_key_bad", dict[Optional[int], str], {"abc": "x"}, {1.5: "x"})  # noqa: UP045
+case("D_optuuid_key_bad", dict[Optional[UUID], str], {"bogus": "x"})  # noqa: UP045
+case("D_optdate_key_bad", dict[Optional[date], str], {5: "x"})  # noqa: UP045
+case("D_optcolor_key_bad", dict[Optional[Color], str], {"zzz": "x"})  # noqa: UP045
+case("D_uuid_int_key_bad", dict[UUID | int, str], {"bogus": "x"})
+# A Decimal key type raises InvalidOperation, not ValueError, on a string it cannot parse.
+case("D_dec_str_key", dict[Decimal | str, str], {"bogus": "x"})
+case("D_optdec_key", dict[Optional[Decimal], str], {None: "x"})  # noqa: UP045
 case("D_str_list_item", dict[str, list[Item]], {"k": [Item("a", 1, Decimal("2"))]})
 case("D_nested", dict[str, dict[int, Decimal]], {"k": {1: Decimal("2")}})
 case("D_userid_int", dict[UserId, int], {UserId(4): 1})
@@ -807,6 +816,14 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'D_optint_key[1]': (b'{"v":{"null":"n"}}', '(\'D_optint_key\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'null\\\'")\', (\'str\', "\'n\'")),))),))'),
     'D_optstr_key[0]': ("'!TypeError'", None),
     'D_optstr_key[1]': (b'{"v":{"null":1}}', '(\'D_optstr_key\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'null\\\'")\', (\'int\', \'1\')),))),))'),
+    'D_optint_key_bad[0]': (b'{"v":{"abc":"x"}}', '(\'D_optint_key_bad\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'abc\\\'")\', (\'str\', "\'x\'")),))),))'),
+    'D_optint_key_bad[1]': (b'{"v":{"1.5":"x"}}', '(\'D_optint_key_bad\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'1.5\\\'")\', (\'str\', "\'x\'")),))),))'),
+    'D_optuuid_key_bad[0]': (b'{"v":{"bogus":"x"}}', '(\'D_optuuid_key_bad\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'bogus\\\'")\', (\'str\', "\'x\'")),))),))'),
+    'D_optdate_key_bad[0]': (b'{"v":{"5":"x"}}', '(\'D_optdate_key_bad\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'5\\\'")\', (\'str\', "\'x\'")),))),))'),
+    'D_optcolor_key_bad[0]': (b'{"v":{"zzz":"x"}}', '(\'D_optcolor_key_bad\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'zzz\\\'")\', (\'str\', "\'x\'")),))),))'),
+    'D_uuid_int_key_bad[0]': (b'{"v":{"bogus":"x"}}', '(\'D_uuid_int_key_bad\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'bogus\\\'")\', (\'str\', "\'x\'")),))),))'),
+    'D_dec_str_key[0]': (b'{"v":{"bogus":"x"}}', "'!InvalidOperation'"),
+    'D_optdec_key[0]': (b'{"v":{"null":"x"}}', "'!InvalidOperation'"),
     'D_str_list_item[0]': (b'{"v":{"k":[{"price":"2","qty":1,"sku":"a"}]}}', '(\'D_str_list_item\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'k\\\'")\', (\'list\', ((\'Item\', ((\'price\', (\'Decimal\', "Decimal(\'2\')")), (\'qty\', (\'int\', \'1\')), (\'sku\', (\'str\', "\'a\'")))),))),))),))'),
     'D_nested[0]': (b'{"v":{"k":{"1":"2"}}}', '(\'D_nested\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'k\\\'")\', (\'dict\', (("(\'int\', \'1\')", (\'Decimal\', "Decimal(\'2\')")),))),))),))'),
     'D_userid_int[0]': (b'{"v":{"4":1}}', '(\'D_userid_int\', ((\'v\', (\'dict\', (("(\'int\', \'4\')", (\'int\', \'1\')),))),))'),
@@ -1326,6 +1343,14 @@ DECODE_CHANGES: dict[str, Change] = {
         "'!TypeError'",
         'a UUID decode of a value that is no string raises TypeError, where 0.13.2 raised AttributeError',
     ),
+    'D_dec_str_key[0]': Change(
+        '(\'D_dec_str_key\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'bogus\\\'")\', (\'str\', "\'x\'")),))),))',
+        'a Decimal key member that cannot parse the string raises InvalidOperation, which 0.13.2 did not catch; the str member now takes it',
+    ),
+    'D_optdec_key[0]': Change(
+        '(\'D_optdec_key\', ((\'v\', (\'dict\', (("(\'NoneType\', \'None\')", (\'str\', "\'x\'")),))),))',
+        "a Decimal key member that cannot parse 'null' raises InvalidOperation, which 0.13.2 did not catch; it now decodes back to None",
+    ),
     'D_optint_key[1]': Change(
         '(\'D_optint_key\', ((\'v\', (\'dict\', (("(\'NoneType\', \'None\')", (\'str\', "\'n\'")),))),))',
         "json.dumps writes a None key as 'null'; under Optional[int] it decodes back to None (0.13.2 delivered 'null')",
@@ -1532,6 +1557,8 @@ LOSSY: dict[str, str] = {
     'C_str[3]': 'a UUID in a str field arrives as its string, as on 0.13.2',
     'DC_dict_in_item[1]': 'a dict in a dataclass field decodes as that dataclass, as on 0.13.2',
     'D_int_str_key[0]': 'a union key carries no tag, so it decodes as the first member that takes its string, as on 0.13.2',
+    'D_optdate_key_bad[0]': 'a key no member of its key type decodes arrives as the string JSON wrote, as on 0.13.2',
+    'D_optint_key_bad[1]': 'a key no member of its key type decodes arrives as the string JSON wrote, as on 0.13.2',
     'D_optstr_key[1]': "an Optional[str] key cannot tell a None key from the string 'null', which JSON writes for it",
     'D_str_any_bad[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'D_str_any_dc[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',

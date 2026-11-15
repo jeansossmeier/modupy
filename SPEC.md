@@ -352,7 +352,7 @@ Fields decode by their annotations:
   field, an unparseable string or a dict in a `datetime`, `date`, `UUID`,
   `Decimal`, `int` or `float` field, an int, list or bool in a `UUID` field,
   a dataclass or dict whose fields its declared dataclass does not take, a
-  dict key its key type would not parse back), `serialize` raises
+  dict key a key type that is no union would not parse back), `serialize` raises
   `TypeError` instead, whatever error the decode would raise, naming the
   event type and the nearest field. That holds in an `Optional[X]` field and
   in an abstract collection that names no class but Enums and plain types
@@ -370,7 +370,9 @@ Fields decode by their annotations:
   as the `str` `"1"`, as in 0.13.2), and the `"null"` a `None` key becomes
   decodes back to `None` when the key type is optional and no other member
   takes it. An `Optional[str]` key cannot tell the two apart and keeps the
-  string `"null"`.
+  string `"null"`. A key no member of a union or `Optional` key type decodes
+  is sent and reaches the listener as its string, as in 0.13.2 (`"abc"` or
+  `1.5` in a `dict[Optional[int], X]`, `"bogus"` in a `dict[UUID | int, X]`).
 - Decode never truncates or drops a value: an `int` field holding `1.5`
   decodes as `1.5`, and a fixed-length tuple keeps items past its declared
   length, in their JSON form like `Any`. In a union of members of one class,

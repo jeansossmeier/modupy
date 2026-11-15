@@ -469,10 +469,12 @@ events to the listener, with the value unchanged:
   below), so its consumers raise on such a value.
 - Inside an abstract collection that names no class but Enums and plain
   types (`Sequence[Status]`, `Sequence[int]`, `Mapping[str, Decimal]`), an
-  item its type's decode rejects: a non-member of the Enum, a string `int()`
-  rejects, a string that is not a number. 0.13.2 consumers delivered the
-  parsed JSON; this release decodes such a collection like a `list` or
-  `dict` (see below), so its consumers raise on it.
+  item, or a `Mapping` key whose key type is no union, that its type's
+  decode rejects: a non-member of the Enum, a string `int()` rejects (`1.5`
+  or `True` as a `Mapping[int, X]` key), a string that is not a number.
+  0.13.2 consumers delivered the parsed JSON; this release decodes such a
+  collection like a `list` or `dict` (see below), so its consumers raise on
+  it.
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
@@ -484,7 +486,10 @@ Every 0.13.2 consumer already failed to decode these, which are refused too:
   `float` field, an int, list or bool in a `UUID` field, or a dataclass or
   dict whose fields its declared dataclass does not take.
 - A dict key its key type would reject on decode, such as `"a"`, or `True`
-  (which JSON writes as `"true"`), in a `dict[int, X]`.
+  (which JSON writes as `"true"`), in a `dict[int, X]`. Under a union or
+  `Optional` key type, a key none of its members decodes (`"abc"` in a
+  `dict[Optional[int], X]`) is sent and reaches the listener as its string,
+  as in 0.13.2.
 
 Inside an abstract collection that names a class other than an Enum, a
 `TypedDict`, an `Optional[int]` or `Optional[float]` field, under `Any`,
@@ -540,6 +545,10 @@ Rows already stored decode as before, except:
   reaching the listener raw.
 - The `"null"` key of a `dict[Optional[int], X]` (a `None` key, as JSON
   writes it) decodes as `None`, where 0.13.2 delivered the string `"null"`.
+- A key a `Decimal` member of a union or `Optional` key type cannot parse
+  decodes by the next member, or as `None` for `"null"`, where 0.13.2 raised:
+  `"bogus"` in a `dict[Decimal | str, X]` as the string, the `None` key of a
+  `dict[Optional[Decimal], X]` as `None`.
 - An `Optional[X]` field decodes like an `X` field, and a `Sequence[Status]`
   like a `list[Status]`, so a value the consumer cannot decode, such as an
   Enum value or a nested field it does not know yet, fails to decode, so the
