@@ -1786,11 +1786,12 @@ class _Names(ast.NodeVisitor):
         self._kinds: dict[ast.ClassDef, tuple[str | None, int, int]] = {}
         # the app's own modules the file star-imports, numbered in source order as ``_bound``'s
         self._stars: list[tuple[int, str]] = []
-        # each module an import the module's code runs loads, numbered the same way, and each
-        # name the module holds once that code ran: True for a package's submodule of that
-        # name, which its first import binds there (see ``_load``), False for anything else; a
-        # name a top-level ``del`` removes last is not held
-        self._loaded: list[tuple[int, str]] = []
+        # each module an import the module's code runs loads (with what the code of a submodule
+        # of its own it runs then loads), and each package holding one, with the number of its
+        # first load, numbered the same way, and each name the module holds once that code ran:
+        # True for a package's submodule of that name, which its first import binds there (see
+        # ``_load``), False for anything else; a name a top-level ``del`` removes last is not held
+        self._loaded: dict[str, int] = {}
         self._attrs: dict[str, bool] = {}
         # (scope, name) of each module name a function's code (in *scope*) rebinds by ``global``,
         # each function's body with the function's name and whether it is a method, and every
@@ -1928,11 +1929,8 @@ class _Names(ast.NodeVisitor):
     def loads(self, module: str, before: int | None = None) -> bool:
         """Whether an import the module's code runs loads *module*, before
         the binding numbered *before* (anywhere for None)."""
-        return any(
-            (before is None or number < before)
-            and (loaded == module or loaded.startswith(f"{module}."))
-            for number, loaded in self._loaded
-        )
+        number = self._loaded.get(module)
+        return number is not None and (before is None or number < before)
 
     def _from_stars(
         self, parts: list[str], after: int = -1
@@ -1940,13 +1938,15 @@ class _Names(ast.NodeVisitor):
         """Whether one of the app's own modules the file star-imports after
         the binding numbered *after* binds *parts*, the last one first (see
         ``exports``), and where it leads there (see ``_lookup``): a name its
-        ``__all__`` lists as ``from <module> import name`` reads it. A module
-        whose name leads only back into a lookup under way (a cycle of
-        imports) binds it to what the importing module held when the star
-        ran, so it rebinds nothing. The star of a module with an ``__all__``
-        verify cannot read counts only where no binding before it does, since
-        which names it lists is known only at runtime: verify keeps the
-        earlier binding."""
+        ``__all__`` lists, or a package's submodule this file loaded before
+        the star, as ``from <module> import name`` reads it. It binds what the
+        module holds when the star runs, so not a name the module's top-level
+        code binds and then ``del``s. A module whose name leads only back into
+        a lookup under way (a cycle of imports) binds it to what the importing
+        module held when the star ran, so it rebinds nothing. The star of a
+        module with an ``__all__`` verify cannot read counts only where no
+        binding before it does, since which names it lists is known only at
+        runtime: verify keeps the earlier binding."""
         name, run = parts[0], self.run
         unsure: tuple[bool, str | tuple[_Names, _Scope, str] | None] = False, None
         for number, module in reversed(self._stars):
@@ -1954,13 +1954,19 @@ class _Names(ast.NodeVisitor):
                 break
             if (found := self._file(module)) is None or (exports := found.exports(name)) is False:
                 continue
+            listed = exports or (
+                name not in found._attrs and self.loads(f"{module}.{name}", number)
+            )
             low, run.low = run.low, sys.maxsize
-            if exports:
+            if listed:
                 result = self._import(".".join([module, *parts]), module.count(".") + 1, number)
             else:
                 result = found._module_lookup(tuple(parts))
             cycle, run.low = 0 < run.low <= run.frame, min(low, run.low)
-            if result is None and (cycle or (not exports and name not in found._attrs)):
+            held = listed or name in found._attrs
+            if (result is None and cycle) or (
+                not held and (result is None or name in found.module.others)
+            ):
                 continue
             if exports is None and found._all[0]:
                 unsure = True, result
@@ -2244,15 +2250,28 @@ class _Names(ast.NodeVisitor):
 
     def _load(self, module: str) -> None:
         """Count *module* loaded by an import the module's code runs (not a
-        function's, which runs once called); a package's first import of its
-        submodule binds the submodule's name in it, as Python's does."""
+        function's, which runs once called). A package's first import of a
+        submodule of its own binds the submodule's name in it, as Python's
+        does, and runs the submodule's code, whose imports load more of them
+        then; another module's code may have run before, so its imports are
+        not counted."""
         if not self._runs_with(self._scope, self.module):
             return
-        if self.module_name and module.startswith(prefix := f"{self.module_name}."):
-            child = module.removeprefix(prefix).partition(".")[0]
-            if not self.loads(prefix + child):
-                self._attrs[child] = True
-        self._loaded.append((next(self._order), module))
+        number, pending = next(self._order), [module]
+        while pending:
+            loading = pending.pop()
+            if self.module_name and loading.startswith(prefix := f"{self.module_name}."):
+                parts = loading.removeprefix(prefix).split(".")
+                for end in range(1, len(parts) + 1):
+                    if self.loads(submodule := prefix + ".".join(parts[:end])):
+                        continue
+                    if end == 1:
+                        self._attrs[parts[0]] = True
+                    if (names := self._file(submodule)) is not None:
+                        pending += names._loaded
+            dotted = loading.split(".")
+            for end in range(1, len(dotted) + 1):
+                self._loaded.setdefault(".".join(dotted[:end]), number)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:

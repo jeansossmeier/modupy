@@ -2401,6 +2401,37 @@ def test_a_star_of_a_module_that_deletes_a_name_does_not_bind_it(make_fake_app) 
     assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Bravo"]
 
 
+def test_a_star_binds_what_the_module_holds_when_it_runs(make_fake_app) -> None:
+    """A star binds the names the module holds when it runs: not one the
+    module assigns and then ``del``s (``gone``), which was read as rebinding
+    the importing file's FastAPI ``Depends``, and the package's submodule the
+    importing file loaded before the star (``pkS.deps``), which was read as
+    not bound."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import fakeapp.orders.pkS.deps
+        from typing import Annotated
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        from .gone import *
+        from .pkS import *
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, deps.Depends()]): ...
+        """,
+        extra_files={
+            "orders/gone.py": "Depends = object\ndel Depends\n",
+            "orders/pkS/__init__.py": "",
+            "orders/pkS/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert violations == []
+
+
 def test_from_a_package_import_name_takes_what_python_binds_last(make_fake_app) -> None:
     """``from pkg import deps`` takes the package's attribute ``deps``, which
     the first import of the submodule ``pkg.deps`` sets: the package's
@@ -2445,6 +2476,51 @@ def test_from_a_package_import_name_takes_what_python_binds_last(make_fake_app) 
     assert [v.message.split(" from ")[0] for v in violations] == [
         "orders imports type(s) Charlie, Delta"
     ]
+
+
+def test_a_package_importing_its_submodule_runs_the_imports_of_that_submodule(
+    make_fake_app,
+) -> None:
+    """A package's first import of a submodule of its own runs that
+    submodule's code, whose imports load more of its submodules then: in
+    ``pkA`` the submodule ``m`` loads ``pkA.deps`` before ``from . import m
+    as deps``, so the later ``import ...pkA.deps`` binds nothing; in ``pkB``
+    ``m`` loads ``pkB.deps`` after ``class deps``, which the submodule then
+    replaces; in ``pkC`` the ``class deps`` after it stays. Verify read the
+    class in ``pkB``, and once it counted a package's own imports of its
+    submodules, the submodule ``deps`` in ``pkA`` too."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        from .pkA import deps as da
+        from .pkB import deps as db
+        from .pkC import deps as dc
+
+        def a(alpha: Annotated[Alpha, da.Depends()]): ...
+        def b(bravo: Annotated[Bravo, db.Depends()]): ...
+        def c(charlie: Annotated[Charlie, dc.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pkA/__init__.py": "from .m import *\nfrom . import m as deps\n"
+            "import fakeapp.orders.pkA.deps\n",
+            "orders/pkA/m.py": "from .deps import Depends as _unused\nfrom fastapi import Depends\n",
+            "orders/pkA/deps.py": "Depends = object\n",
+            "orders/pkB/__init__.py": "class deps:\n    Depends = staticmethod(lambda: None)\n"
+            "from . import m\n",
+            "orders/pkB/m.py": "import fakeapp.orders.pkB.deps\n",
+            "orders/pkB/deps.py": "from fastapi import Depends\n",
+            "orders/pkC/__init__.py": "from . import m\n"
+            "class deps:\n    Depends = staticmethod(lambda: None)\n",
+            "orders/pkC/m.py": "import fakeapp.orders.pkC.deps\n",
+            "orders/pkC/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Charlie"]
 
 
 def test_a_global_rebinding_counts_once_the_file_names_that_function(make_fake_app) -> None:
