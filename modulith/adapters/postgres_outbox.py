@@ -627,6 +627,17 @@ def _due_rows(backoff_seconds: Sequence[float], now: datetime, dialect: str) -> 
     )
 
 
+def _unleased(now: datetime, dialect: str) -> Any:
+    """Rows no live lease holds: never claimed, released, lapsed by ``now``,
+    or holding a lease expiry the store reads as unset (``_readable``), which
+    no claimer wrote."""
+    return or_(
+        EventPublicationRow.claim_until.is_(None),
+        EventPublicationRow.claim_until <= now,
+        _readable(EventPublicationRow.claim_until, dialect).is_(None),
+    )
+
+
 def _after_page(after: tuple[datetime | None, UUID]) -> Any:
     """Rows after ``after``, the ``(published_at, id)`` of the previous page's
     last row, in that order. A publish time that reads as unset is compared
@@ -693,13 +704,14 @@ async def _try_claim_row(
     *,
     previous_token: str | None,
     now: datetime,
+    dialect: str,
     values: dict[str, Any],
 ) -> bool:
     """Write ``values`` to one row with a conditional UPDATE that re-checks it
     is still claimable as the caller read it: incomplete, not dead-lettered,
-    no live lease, and still carrying ``previous_token`` (None for a row never
-    claimed or released since). Only a rowcount of 1 counts; the caller
-    commits."""
+    no live lease (``_unleased``), and still carrying ``previous_token`` (None
+    for a row never claimed or released since). Only a rowcount of 1 counts;
+    the caller commits."""
     token_unchanged = (
         EventPublicationRow.claim_token.is_(None)
         if previous_token is None
@@ -711,10 +723,7 @@ async def _try_claim_row(
             EventPublicationRow.id == publication_id,
             EventPublicationRow.completed_at.is_(None),
             EventPublicationRow.is_dead_lettered.is_(False),
-            or_(
-                EventPublicationRow.claim_until.is_(None),
-                EventPublicationRow.claim_until <= now,
-            ),
+            _unleased(now, dialect),
             token_unchanged,
         )
         .values(**values)
@@ -1206,9 +1215,10 @@ class PostgresPublicationStore:
 
         A row is claimable when it is incomplete, not dead-lettered, past
         ``older_than``, AND its current lease (if any) has already expired
-        (``claim_until IS NULL OR claim_until <= now``) — this last predicate
-        is what stops two concurrent sweepers from both claiming the same row
-        while a lease is still active. Ordering and ``FOR UPDATE SKIP LOCKED``
+        (``_unleased``: ``claim_until`` is NULL, at or before now, or a value
+        the store reads as unset) — this last predicate is what stops two
+        concurrent sweepers from both claiming the same row while a lease is
+        still active. Ordering and ``FOR UPDATE SKIP LOCKED``
         mirror ``find_incomplete`` for the same reasons documented there.
 
         Returned publications carry a fresh ``claim_token`` (bearer for
@@ -1248,10 +1258,7 @@ class PostgresPublicationStore:
                 EventPublicationRow.completed_at.is_(None),
                 EventPublicationRow.is_dead_lettered.is_(False),
                 _published_by(cutoff, self._engine.dialect.name),
-                or_(
-                    EventPublicationRow.claim_until.is_(None),
-                    EventPublicationRow.claim_until <= now,
-                ),
+                _unleased(now, self._engine.dialect.name),
             )
             .order_by(
                 func.coalesce(
@@ -1375,7 +1382,12 @@ class PostgresPublicationStore:
                 if charge["is_dead_lettered"]:
                     values.update(claim_owner=None, claim_token=None, claim_until=None)
             if not await _try_claim_row(
-                s, row.id, previous_token=row.claim_token, now=now, values=values
+                s,
+                row.id,
+                previous_token=row.claim_token,
+                now=now,
+                dialect=self._engine.dialect.name,
+                values=values,
             ):
                 continue
             if charge:
@@ -1408,6 +1420,7 @@ class PostgresPublicationStore:
                 publication_id,
                 previous_token=None,
                 now=now,
+                dialect=self._engine.dialect.name,
                 values={
                     "claim_owner": owner,
                     "claim_token": token,

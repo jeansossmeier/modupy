@@ -1223,6 +1223,92 @@ async def test_a_mysql_row_the_sql_filters_misread_is_due(
         )
 
 
+async def _assert_a_lease_the_store_cannot_read_holds_nothing(
+    engine: Any, strategy: str, stored: str, holds: bool
+) -> None:
+    """Another writer stored a lease expiry the store reads as unset. The
+    lease filters compared the stored value, so under ``lease`` text, a
+    blob, ``infinity`` or a time past the datetime range held the row
+    forever: no sweep claimed it, ``outbox retry`` answered "held", and
+    nothing was logged. Such a lease holds nothing, as a lease a claimer
+    released does not; a lease the store reads still holds the row under
+    ``lease`` until it lapses, and the other strategies ignore leases."""
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock" and engine.dialect.name != "postgresql":
+        _stub_advisory_lock(store)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=9)
+    retried, swept = _pub(1, published_at=old), _pub(2, published_at=old)
+    for publication in (retried, swept):
+        await store.save(publication)
+    await _store_raw(engine, f"claim_until = {stored}", retried.id, swept.id)
+    held = holds and strategy == "lease"
+
+    outcome = await outbox.force_retry(retried.id)
+    await outbox._sweep(timedelta(0))
+
+    assert outcome == ("held" if held else "retried")
+    assert sorted(received) == ([] if held else [1, 2])
+    assert await store.count_open() == (2 if held else 0)
+
+
+@pytest.mark.parametrize(
+    ("stored", "holds"),
+    [
+        ("'garbage'", False),
+        ("X'00ff'", False),
+        ("'infinity'", False),
+        ("99999", False),
+        ("'9999-01-01T00:00:00'", False),
+        ("datetime('now', '+1 day')", True),
+    ],
+)
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_lease_the_store_cannot_read_holds_nothing(
+    engine: Any, strategy: str, stored: str, holds: bool
+) -> None:
+    await _assert_a_lease_the_store_cannot_read_holds_nothing(engine, strategy, stored, holds)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("stored", "holds"),
+    [
+        ("'infinity'", False),
+        ("'10000-01-01 00:00:00+00'", False),
+        ("'9999-12-31 12:00:00+00'", False),
+        ("'-infinity'", False),
+        ("now() + interval '1 day'", True),
+    ],
+)
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_postgres_lease_the_store_cannot_read_holds_nothing(
+    pg_engine: Any, strategy: str, stored: str, holds: bool
+) -> None:
+    await _assert_a_lease_the_store_cannot_read_holds_nothing(pg_engine, strategy, stored, holds)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("stored", "holds"),
+    [
+        ("'9999-00-15 00:00:00'", False),
+        ("'9999-12-00 00:00:00'", False),
+        ("'0000-00-00 00:00:00'", False),
+        ("UTC_TIMESTAMP() + INTERVAL 1 DAY", True),
+    ],
+)
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_mysql_lease_the_store_cannot_read_holds_nothing(
+    mysql_url: str, strategy: str, stored: str, holds: bool
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_lease_the_store_cannot_read_holds_nothing(
+            mysql_engine, strategy, stored, holds
+        )
+
+
 def _sqlite_timestamp_shapes() -> list[Any]:
     """Values another writer can store around the form the store writes, and
     random edits of that form."""

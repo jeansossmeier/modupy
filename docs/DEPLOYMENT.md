@@ -443,11 +443,18 @@ stored under a relaxed `sql_mode`; on Postgres a value before
 `0001-01-02 00:00 UTC` or after `9999-12-31 00:00 UTC`, `infinity` and
 `-infinity` included (a Python datetime holds neither end's last day once
 psycopg reads it in the session's time zone). It reads an attempt count that
-is not a non-negative integer as 0. The sweep's age and backoff filters in
-SQL read these values the same way, so a value that reads as unset never
-holds a row back: the row is delivered, charged and dead-lettered like any
-other. The `archive` completion mode gives the archived copy of a record
-whose publish time reads as unset the completion time as its publish time.
+is not a non-negative integer as 0. The sweep's age, backoff and lease
+filters in SQL, and the claim `outbox retry` takes under `lease`, read these
+values the same way, so a value that reads as unset never holds a row back:
+a publish time that reads as unset passes the age filter; the backoff waits
+from the publish time when the last attempt time reads as unset, and not at
+all when both do or the count reads as 0; and a lease expiry (`claim_until`)
+that reads as unset holds nothing, so the next sweep claims the row and
+`outbox retry` delivers it. The row is then delivered, charged and
+dead-lettered like any other. A real time far in the future still holds the
+row until then. The `archive` completion mode gives the archived copy of a
+record whose publish time reads as unset the completion time as its publish
+time.
 
 **Per-module Postgres schema.** To keep a module's outbox and broker tables in a DB schema named after the module (see [per-module DB schema ownership](COOKBOOK.md) in the Cookbook), pass `schema_translate_map` to the engine before handing it to `PostgresPublicationStore` — the store takes the app's engine and saves through the app's bound session, so the map applies to every statement it issues, no store-level code change needed:
 
