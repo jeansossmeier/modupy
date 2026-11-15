@@ -2592,3 +2592,213 @@ def test_a_listed_submodule_and_a_parametrized_model_base_are_what_python_reads(
     )
 
     assert violations == []
+
+
+# ---------------------------------------------------------------------------
+# Which loads of a submodule count: runtime code, as Python runs it
+# ---------------------------------------------------------------------------
+
+_DEPS_CLASS = "class deps:\n    Depends = staticmethod(lambda: None)\n"
+
+
+def test_a_type_checking_import_loads_no_submodule(make_fake_app) -> None:
+    """An import under ``if TYPE_CHECKING:`` never runs, so it binds no
+    submodule in its package: ``from pkg import deps`` still takes the
+    package's ``class deps``, and a star of the package binds no ``deps``.
+    Verify counted such an import as a load of the submodule, in the file
+    (``pk1``, ``pk3``) and in the package (``pk2``), and read FastAPI's
+    ``Depends`` there."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import TYPE_CHECKING, Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        if TYPE_CHECKING:
+            import fakeapp.orders.pk1.deps
+            import fakeapp.orders.pk3.deps
+
+        from .pk1 import deps as d1
+        from .pk2 import deps as d2
+        from .pk3 import *
+
+        def a(alpha: Annotated[Alpha, d1.Depends()]): ...
+        def b(bravo: Annotated[Bravo, d2.Depends()]): ...
+        def c(charlie: Annotated[Charlie, deps.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pk1/__init__.py": _DEPS_CLASS,
+            "orders/pk1/deps.py": "from fastapi import Depends\n",
+            "orders/pk2/__init__.py": _DEPS_CLASS + "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n    import fakeapp.orders.pk2.deps\n",
+            "orders/pk2/deps.py": "from fastapi import Depends\n",
+            "orders/pk3/__init__.py": "",
+            "orders/pk3/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Alpha, Bravo, Charlie"
+    ]
+
+
+def test_a_submodule_s_from_import_of_its_package_loads_the_named_submodule(
+    make_fake_app,
+) -> None:
+    """``from . import markers`` in a package's submodule loads the
+    submodule ``markers`` when the package holds no ``markers`` then, which
+    binds it in the package, so a star of the package binds it too
+    (``pkE``); verify did not count it. When the package binds ``markers``
+    before importing that submodule, the import takes the package's class
+    and loads nothing (``pkF``)."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        from .pkE import *
+        from .pkF import markers as mf
+
+        def a(alpha: Annotated[Alpha, markers.Depends()]): ...
+        def b(bravo: Annotated[Bravo, mf.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pkE/__init__.py": "from . import other\n",
+            "orders/pkE/other.py": "from . import markers\n",
+            "orders/pkE/markers.py": "from fastapi import Depends\n",
+            "orders/pkF/__init__.py": _DEPS_CLASS.replace("deps", "markers")
+            + "from . import other\n",
+            "orders/pkF/other.py": "from . import markers\n",
+            "orders/pkF/markers.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Bravo"]
+
+
+def test_the_importing_file_s_loads_count_with_what_their_code_loads(make_fake_app) -> None:
+    """A file that imports ``pkg.other``, whose code imports ``pkg.deps``,
+    loads ``pkg.deps`` too, which rebinds the package's ``class deps`` to the
+    submodule before the file's ``from pkg import deps`` (``pkQ1``, by
+    ``import`` and ``pkQ2``, by ``from``) or star (``pkQ3``). Verify counted
+    only the file's own imports and read the class, or no ``dq3``; without
+    the file's import of ``other`` the class stays (``pkC``)."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import fakeapp.orders.pkQ1.other
+        import fakeapp.orders.pkQ3.other
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta
+
+        from .pkQ2 import other as o2
+        from .pkQ1 import deps as dq1
+        from .pkQ2 import deps as dq2
+        from .pkQ3 import *
+        from .pkC import deps as dc
+
+        def a(alpha: Annotated[Alpha, dq1.Depends()]): ...
+        def b(bravo: Annotated[Bravo, dq2.Depends()]): ...
+        def c(charlie: Annotated[Charlie, dq3.Depends()]): ...
+        def d(delta: Annotated[Delta, dc.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pkQ1/__init__.py": _DEPS_CLASS,
+            "orders/pkQ1/other.py": "import fakeapp.orders.pkQ1.deps\n",
+            "orders/pkQ1/deps.py": "from fastapi import Depends\n",
+            "orders/pkQ2/__init__.py": _DEPS_CLASS,
+            "orders/pkQ2/other.py": "from .deps import Depends\n",
+            "orders/pkQ2/deps.py": "from fastapi import Depends\n",
+            "orders/pkQ3/__init__.py": "",
+            "orders/pkQ3/other.py": "import fakeapp.orders.pkQ3.dq3\n",
+            "orders/pkQ3/dq3.py": "from fastapi import Depends\n",
+            "orders/pkC/__init__.py": _DEPS_CLASS,
+            "orders/pkC/other.py": "import fakeapp.orders.pkC.deps\n",
+            "orders/pkC/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Delta"]
+
+
+def test_a_call_the_module_s_code_makes_may_load_a_submodule(make_fake_app) -> None:
+    """``importlib.import_module`` of a literal name and a function the
+    module's code calls by name load the submodule then, after the package's
+    ``class deps``, which they rebind (``pk7``, ``pk8``); verify counted only
+    import statements outside functions. A function never called loads
+    nothing (``pk8b``)."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        from .pk7 import deps as d7
+        from .pk8 import deps as d8
+        from .pk8b import deps as d8b
+
+        def a(alpha: Annotated[Alpha, d7.Depends()]): ...
+        def b(bravo: Annotated[Bravo, d8.Depends()]): ...
+        def c(charlie: Annotated[Charlie, d8b.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pk7/__init__.py": _DEPS_CLASS
+            + "import importlib\nimportlib.import_module('fakeapp.orders.pk7.deps')\n",
+            "orders/pk7/deps.py": "from fastapi import Depends\n",
+            "orders/pk8/__init__.py": _DEPS_CLASS
+            + "def load():\n    import fakeapp.orders.pk8.deps\nload()\n",
+            "orders/pk8/deps.py": "from fastapi import Depends\n",
+            "orders/pk8b/__init__.py": _DEPS_CLASS
+            + "def load():\n    import fakeapp.orders.pk8b.deps\n",
+            "orders/pk8b/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Charlie"]
+
+
+def test_a_name_read_through_a_package_parses_only_the_files_it_leads_to(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading ``Depends`` through a package that imports from 30 more
+    submodules parsed every one of them, to count what their code loads,
+    though no load there can change where ``Depends`` leads: only the
+    package and ``deps`` are read now."""
+    shared = "from .deps import Depends\n" + "".join(
+        f"from .m{n} import Model{n}\n" for n in range(30)
+    )
+    parsed: list[Path] = []
+    real_parse = verifier._parse_source
+
+    def counting(path: Path) -> object:
+        parsed.append(path)
+        return real_parse(path)
+
+    monkeypatch.setattr(verifier, "_parse_source", counting)
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha
+        from fakeapp.shared import Depends
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        """,
+        extra_files={
+            "shared/__init__.py": shared,
+            "shared/deps.py": "from fastapi import Depends\n",
+            **{f"shared/m{n}.py": f"class Model{n}: ...\n" for n in range(30)},
+        },
+    )
+
+    assert violations == []
+    assert sorted(path.name for path in parsed if path.parent.name == "shared") == [
+        "__init__.py",
+        "deps.py",
+    ]
