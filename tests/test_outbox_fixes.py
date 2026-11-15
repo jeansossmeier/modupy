@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from opentelemetry import trace
@@ -29,6 +29,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 from sqlalchemy import column, func, insert, literal_column, select, table, text, update
+from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -939,6 +940,79 @@ async def test_a_worker_judges_a_listener_in_its_own_module_only(
     assert reported == {lid for lid, gone in _LAZYPKG_LISTENERS.items() if gone}
 
 
+_SHADOWPKG_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": """
+        handlers = []
+
+        def tasks():
+            pass
+
+        events = object()
+    """,
+    "orders/handlers.py": "async def on_placed(event):\n    pass\n",
+    "orders/tasks.py": "async def on_run(event):\n    pass\n",
+    "orders/events/__init__.py": "",
+    "orders/events/inbound.py": "async def on_in(event):\n    pass\n",
+    "orders/copies.py": """
+        snapshot = {}
+        snapshot.update(globals())
+
+        async def on_ok(event):
+            pass
+    """,
+    "orders/aliased.py": "ns = globals\nns()['made'] = None\n",
+    "orders/viabuiltins.py": "import builtins\n\nbuiltins.exec('made = None')\n",
+    "orders/evaluated.py": """
+        eval(compile("class Made:\\n    async def on_x(self, event):\\n        pass\\n", "x", "exec"))
+        eval(compile("made = None", "x", "exec"))
+    """,
+}
+
+# Listener id -> whether a worker hosting shadowpkg.orders reports it.
+_SHADOWPKG_LISTENERS = {
+    "shadowpkg.orders.tasks": False,
+    "shadowpkg.orders.handlers.on_placed": False,
+    "shadowpkg.orders.handlers.on_gone": True,
+    "shadowpkg.orders.tasks.on_run": False,
+    "shadowpkg.orders.tasks.on_gone": True,
+    "shadowpkg.orders.events.inbound.on_in": False,
+    "shadowpkg.orders.events.inbound.on_gone": True,
+    "shadowpkg.orders.copies.on_ok": False,
+    "shadowpkg.orders.copies.on_gone": True,
+    "shadowpkg.orders.aliased.made": False,
+    "shadowpkg.orders.viabuiltins.made": False,
+    "shadowpkg.orders.evaluated.made": False,
+    "shadowpkg.orders:shadowpkg.orders.evaluated.Made.on_x": False,
+}
+
+
+async def test_a_package_name_does_not_hide_the_submodule_it_shadows(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker looked a listener id up in an imported package's
+    attributes before its submodule files, so a package binding a name like
+    a submodule it never imported (``handlers = []``, ``def tasks()``)
+    reported that submodule's live listeners as gone. It also took a module
+    that runs code through ``eval``, the builtins module or an alias of
+    ``globals`` for one that binds nothing, and one that copies its
+    namespace with ``update`` for one that may bind anything."""
+    reported = await _reported_by_a_worker(
+        engine,
+        caplog,
+        tmp_path,
+        monkeypatch,
+        "shadowpkg.orders",
+        _SHADOWPKG_FILES,
+        _SHADOWPKG_LISTENERS,
+    )
+
+    assert reported == {lid for lid, gone in _SHADOWPKG_LISTENERS.items() if gone}
+
+
 async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
     engine: Any,
     caplog: pytest.LogCaptureFixture,
@@ -1435,6 +1509,72 @@ async def test_a_mysql_lease_the_store_cannot_read_holds_nothing(
         )
 
 
+async def _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+    engine: Any, stored: str
+) -> None:
+    """The store writes a claim token with every lease. A claim whose lease
+    another writer stored unreadably holds nothing, so the next sweep claims
+    the row and charges the delivery that claim cut off, as it does for a
+    lapsed lease. ``outbox retry`` leaves such a row to the sweep and answers
+    "held": its own claim would mark the delivery started afresh and drop
+    that charge."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        claim_strategy="lease",
+        max_retry_backoff_seconds=0.05,
+        start_loop=False,
+    )
+    _bootstrap_with_listener(record)
+    publication = _pub(1, published_at=datetime.now(UTC) - timedelta(minutes=9))
+    await store.save(publication)
+    await _store_raw(
+        engine,
+        f"claim_token = 'cut-off', dispatch_started = true, claim_until = {stored}",
+        publication.id,
+    )
+
+    assert await outbox.force_retry(publication.id) == "held"
+    assert received == []
+    await outbox._sweep(timedelta(0))
+    charged = await store.find_by_id(publication.id)
+    assert charged is not None
+    assert (charged.attempt_count, charged.last_error) == (1, postgres_outbox._INTERRUPTED_DELIVERY)
+
+    async def delivered() -> bool:
+        await outbox._sweep(timedelta(0))
+        return received == [1]
+
+    await _wait_for(delivered)
+
+
+@pytest.mark.parametrize("stored", ["'garbage'", "'9999-01-01T00:00:00'"])
+async def test_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+    engine: Any, stored: str
+) -> None:
+    await _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(engine, stored)
+
+
+@pytest.mark.integration
+async def test_a_postgres_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+    pg_engine: Any,
+) -> None:
+    await _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+        pg_engine, "'infinity'"
+    )
+
+
+@pytest.mark.integration
+async def test_a_mysql_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+    mysql_url: str,
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+            mysql_engine, "'9999-00-15 00:00:00'"
+        )
+
+
 def _sqlite_timestamp_shapes() -> list[Any]:
     """Values another writer can store around the form the store writes, and
     random edits of that form."""
@@ -1745,6 +1885,159 @@ async def test_a_mysql_row_gone_between_pages_does_not_end_the_listing(
         await _assert_a_row_gone_between_pages_does_not_end_the_listing(
             mysql_engine, listing, completion_mode, unreadable
         )
+
+
+@pytest.mark.integration
+async def test_a_mysql_listing_reads_only_incomplete_rows_for_unset_publish_times(
+    mysql_url: str,
+) -> None:
+    """A listing's last page asks for the rows whose publish time reads as
+    unset, by id, to fill what the page has left. With many incomplete rows
+    and little left to fill, MySQL served that ``ORDER BY id LIMIT`` by
+    walking the whole table along its primary key, completed rows included:
+    about a second per listing at a million rows. It now reads only the
+    incomplete rows, from the pending index migration 0005 creates."""
+    plans: list[str] = []
+
+    def explain(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if "ORDER BY event_publications.id" in statement:
+            cursor.execute("EXPLAIN FORMAT=TREE " + statement, args[0])
+            plans.append(cursor.fetchone()[0])
+
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        async with mysql_engine.begin() as conn:
+            # Migration 0005's MySQL index; create_all leaves it out.
+            await conn.execute(
+                text(
+                    "CREATE INDEX ix_event_publications_pending_scan"
+                    " ON event_publications (completed_at, is_dead_lettered)"
+                )
+            )
+            await conn.execute(text("SET SESSION cte_max_recursion_depth = 20000"))
+            await conn.execute(
+                text(
+                    "INSERT INTO event_publications (id, event_type, payload, listener,"
+                    " published_at, completed_at, attempt_count, is_dead_lettered,"
+                    " dispatch_started)"
+                    " WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM seq"
+                    " WHERE i < 19999)"
+                    " SELECT REPLACE(UUID(), '-', ''), 'x.Y', '{}', 'app.on_y',"
+                    " UTC_TIMESTAMP(6) - INTERVAL (20000 - i) SECOND,"
+                    " IF(i % 5 = 0, NULL, UTC_TIMESTAMP(6)), 1, i % 15 = 0, 0 FROM seq"
+                )
+            )
+            await conn.execute(text("ANALYZE TABLE event_publications"))
+        sa_event.listen(mysql_engine.sync_engine, "before_cursor_execute", explain)
+        store = PostgresPublicationStore(engine=mysql_engine)
+        listed = []
+        for listing in (store.find_failing, store.find_dead_lettered):
+            after, seen = None, 0
+            while True:
+                page = await listing(after=after, limit=100)
+                seen += len(page)
+                if len(page) < 100:
+                    break
+                after = (page[-1].published_at, page[-1].id)
+            listed.append(seen)
+
+    assert listed == [2666, 1334]
+    assert len(plans) == 2
+    for plan in plans:
+        assert "using PRIMARY" not in plan, plan
+        assert "ix_event_publications_pending_scan" in plan, plan
+
+
+_TIED_SECOND = datetime(2026, 1, 1, 5, tzinfo=UTC)
+_TIED_HALF = _TIED_SECOND + timedelta(microseconds=500000)
+
+
+async def _assert_rows_on_one_instant_are_each_listed_once(
+    engine: Any, instant: datetime, forms: list[str]
+) -> None:
+    """On SQLite another writer can store a time in a shorter form than the
+    store's: with no fraction, as ``CURRENT_TIMESTAMP`` writes, or with
+    fewer than six digits. Its text compares below the store's form of the
+    same instant, which the next page started after, so a page ending on
+    such a row hid the rest of its instant's rows. And an instant's rows
+    sorted by their text's form before their id, so a page ending on one
+    form hid the other forms' rows with lower ids. Every row is now listed
+    once, by publish time and id, in every stored form."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    earlier = [
+        _pub(
+            n,
+            id=UUID(int=n + 1),
+            attempt_count=1,
+            last_error="x",
+            published_at=instant - timedelta(minutes=99 - n),
+        )
+        for n in range(99)
+    ]
+    tied = [
+        _pub(n, id=UUID(int=n + 1), attempt_count=1, last_error="x", published_at=instant)
+        for n in range(100, 130)
+    ]
+    for publication in (*earlier, *tied):
+        await store.save(publication)
+    for i, publication in enumerate(tied):
+        await _store_raw(engine, f"published_at = {forms[i % len(forms)]}", publication.id)
+    expected = [p.id for p in (*earlier, *tied)]
+
+    assert [p.id for p in await outbox.list_failing()] == expected
+    await _store_raw(engine, "is_dead_lettered = true", *expected)
+    assert [p.id for p in await outbox.list_dead_lettered()] == expected
+
+
+@pytest.mark.parametrize(
+    ("instant", "forms"),
+    [
+        (_TIED_SECOND, ["'2026-01-01 05:00:00'"]),
+        (_TIED_HALF, ["'2026-01-01 05:00:00.5'"]),
+        (
+            _TIED_SECOND,
+            ["'2026-01-01 05:00:00.000000'", "'2026-01-01 05:00:00'", "'2026-01-01 05:00:00.0'"],
+        ),
+        (
+            _TIED_HALF,
+            ["'2026-01-01 05:00:00.500000'", "'2026-01-01 05:00:00.5'", "'2026-01-01 05:00:00.50'"],
+        ),
+    ],
+)
+async def test_rows_on_one_instant_are_each_listed_once(
+    engine: Any, instant: datetime, forms: list[str]
+) -> None:
+    await _assert_rows_on_one_instant_are_each_listed_once(engine, instant, forms)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("instant", "forms"),
+    [
+        (_TIED_SECOND, ["'2026-01-01 05:00:00+00'", "'2026-01-01 06:00:00+01'"]),
+        (_TIED_HALF, ["'2026-01-01 05:00:00.5+00'", "'2026-01-01 04:00:00.500-01'"]),
+    ],
+)
+async def test_postgres_rows_on_one_instant_are_each_listed_once(
+    pg_engine: Any, instant: datetime, forms: list[str]
+) -> None:
+    await _assert_rows_on_one_instant_are_each_listed_once(pg_engine, instant, forms)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("instant", "forms"),
+    [
+        (_TIED_SECOND, ["'2026-01-01 05:00:00'", "'2026-01-01 05:00:00.000'"]),
+        (_TIED_HALF, ["'2026-01-01 05:00:00.5'", "'2026-01-01 05:00:00.500000'"]),
+    ],
+)
+async def test_mysql_rows_on_one_instant_are_each_listed_once(
+    mysql_url: str, instant: datetime, forms: list[str]
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_rows_on_one_instant_are_each_listed_once(mysql_engine, instant, forms)
 
 
 async def _assert_a_count_the_store_reads_as_0_is_listed_as_0(engine: Any, assignment: str) -> None:

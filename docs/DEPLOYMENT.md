@@ -375,8 +375,9 @@ registered it, which can be another module that imported the function, and a
 worker imports only its own modules, so it leaves a listener whose code still
 exists to `status`, and also one whose code it cannot judge without running
 it. Only the module the id names counts: a dotted path below a package is
-looked up as a submodule's file first, and otherwise as a class the package
-defines, so nothing in a package hides its submodules' listeners. Left to
+looked up as a submodule's file first, even when the package binds the same
+name, and otherwise as a class the package defines, so nothing in a package
+hides its submodules' listeners. Left to
 `status` then: a nested function or lambda; a function or class directly in
 a module that defines a module-level `__getattr__`; and, in a module read
 from source, a function or class the module binds other than by `def` or
@@ -384,10 +385,14 @@ from source, a function or class the module binds other than by `def` or
 target, a `global` statement) or that a write can bind (through `globals()`,
 through `vars()` or `locals()` at module level, or a `setattr`, attribute or
 `__dict__` write on the module object itself, but not a `setattr` on another
-object or `vars(obj)`), a name a class binds other than by `def` or `class`,
-anything in a module that calls `exec`, a module that is not a `.py` source
-file (an extension, bytecode only, a namespace package), and a file it cannot
-read or parse. During a rolling
+object, `vars(obj)` or a copy such as `other.update(globals())`), a name a
+class binds other than by `def` or `class`, anything in a module that names
+`exec`, `eval` or `__builtins__`, imports the builtins module, or names
+`globals`, `vars`, `locals`, `setattr`, `__import__` or `import_module`
+other than to call it (`ns = globals`), a module that is not a `.py` source
+file (an extension, bytecode only, a namespace package), and a file it
+cannot read or parse.
+During a rolling
 deploy a worker still on the old code reports a new listener's rows this way
 until the new worker delivers them. Rows of a listener that is gone stay until
 removed by hand: before removing a listener's rows, check that no running
@@ -472,10 +477,15 @@ values the same way, so a value that reads as unset never holds a row back:
 a publish time that reads as unset passes the age filter; the backoff waits
 from the publish time when the last attempt time reads as unset, and not at
 all when both do or the count reads as 0; and a lease expiry (`claim_until`)
-that reads as unset holds nothing, so the next sweep claims the row and
-`outbox retry` delivers it. The row is then delivered, charged and
-dead-lettered like any other. A real time far in the future still holds the
-row until then. `outbox failing` and `outbox dead-letter` list the rows whose
+that reads as unset holds nothing, so the next sweep claims the row,
+charging a delivery that claim cut off as it does for a lapsed lease.
+`outbox retry` delivers such a row when it carries no claim token. The store
+writes a token with every lease, so the command leaves a row with one to the
+sweep, as it does a row whose lease lapsed: taking it over would drop that
+charge. It says the row is held and exits 1. The row is then delivered,
+charged and dead-lettered like any other. A real time far in the future still
+holds the row until then. `outbox failing` and `outbox dead-letter` list the
+rows whose
 publish time reads as unset after the others, and `failing` leaves out a row
 whose count reads as 0, as it does a row never attempted (`status` counts it
 as incomplete). The `archive` completion mode gives the archived copy of a

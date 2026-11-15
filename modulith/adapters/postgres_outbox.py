@@ -77,6 +77,7 @@ try:
         or_,
         select,
         text,
+        type_coerce,
         update,
     )
     from sqlalchemy import event as sa_event
@@ -645,13 +646,34 @@ def _unleased(now: datetime, dialect: str) -> Any:
     )
 
 
-def _after_page(after_at: datetime, after_id: UUID) -> Any:
-    """Rows after ``(after_at, after_id)`` in ``(published_at, id)`` order."""
+def _after_page(after_at: datetime, after_id: UUID, dialect: str) -> Any:
+    """Rows after ``(after_at, after_id)`` in ``(published_at, id)`` order.
+
+    On SQLite another writer can store an instant in a shorter form than the
+    store's (no fraction, or fewer than six digits), whose text compares below
+    the store's form of the same instant: there the instant's rows are found
+    by ``_sqlite_at``, and a later instant's text compares above it in every
+    form."""
     stored = _to_utc(after_at)
-    return or_(
-        EventPublicationRow.published_at > stored,
-        and_(EventPublicationRow.published_at == stored, EventPublicationRow.id > after_id),
+    column = EventPublicationRow.published_at
+    if dialect != "sqlite":
+        return or_(column > stored, and_(column == stored, EventPublicationRow.id > after_id))
+    assert stored is not None
+    return and_(
+        _sqlite_at(stored, column),
+        or_(column > stored, EventPublicationRow.id > after_id),
     )
+
+
+def _sqlite_at(when: datetime, column: Any) -> Any:
+    """On SQLite, rows whose readable publish time is the instant ``when`` or
+    later: its text is past the start of ``when``'s second (an index range),
+    and padded to six fractional digits it is the store's form of ``when`` or
+    later."""
+    full = when.strftime("%Y-%m-%d %H:%M:%S.%f")
+    fraction = func.substr(func.substr(column, 21, type_=String).concat("000000"), 1, 6)
+    padded = func.substr(column, 1, 19, type_=String).concat(".").concat(fraction)
+    return and_(type_coerce(column, String) >= full[:19], padded >= full)
 
 
 async def _move_to_archive(s: AsyncSession, row: EventPublicationRow) -> None:
@@ -1176,18 +1198,40 @@ class PostgresPublicationStore:
         """Up to ``limit`` rows matching ``where`` after the cursor ``after``:
         first those whose publish time the store reads, by
         ``(published_at, id)``, then the rest by id."""
-        unset = _readable(EventPublicationRow.published_at, self._engine.dialect.name).is_(None)
+        dialect = self._engine.dialect.name
+        column = EventPublicationRow.published_at
+        unset = _readable(column, dialect).is_(None)
         after_at, after_id = after if after is not None else (None, None)
         rows: list[EventPublicationRow] = []
         async with self._open_session() as s:
             if after_id is None or after_at is not None:
                 stmt = select(EventPublicationRow).where(*where, ~unset)
                 if after_at is not None and after_id is not None:
-                    stmt = stmt.where(_after_page(after_at, after_id))
-                stmt = stmt.order_by(EventPublicationRow.published_at, EventPublicationRow.id)
-                rows += (await s.execute(stmt.limit(limit))).scalars().all()
+                    stmt = stmt.where(_after_page(after_at, after_id, dialect))
+                ordered = stmt.order_by(column, EventPublicationRow.id)
+                rows += (await s.execute(ordered.limit(limit))).scalars().all()
+                if dialect == "sqlite" and rows:
+                    # SQLite orders an instant's rows by their text's form before
+                    # their id (see ``_after_page``): the page takes its last
+                    # instant's rows whole, by id.
+                    if len(rows) == limit:
+                        last = rows[-1].published_at
+                        tied = stmt.where(_sqlite_at(last, column), column <= last)
+                        tied = tied.order_by(EventPublicationRow.id).limit(limit)
+                        rows += (await s.execute(tied)).scalars().all()
+                    rows = sorted(set(rows), key=lambda r: (r.published_at, r.id))[:limit]
             if len(rows) < limit:
-                stmt = select(EventPublicationRow).where(*where, unset)
+                # MySQL would walk the primary key for ``ORDER BY id LIMIT``
+                # instead of reading only incomplete rows from migration 0005's
+                # pending index and sorting those. A server without the hint
+                # (MySQL before 8.0.20) takes it as a comment.
+                stmt = (
+                    select(EventPublicationRow)
+                    .where(*where, unset)
+                    .prefix_with(
+                        "/*+ NO_ORDER_INDEX(event_publications PRIMARY) */", dialect="mysql"
+                    )
+                )
                 if after_id is not None and after_at is None:
                     stmt = stmt.where(EventPublicationRow.id > after_id)
                 stmt = stmt.order_by(EventPublicationRow.id).limit(limit - len(rows))
@@ -1420,9 +1464,9 @@ class PostgresPublicationStore:
         """Claim one row with the same lease-conditional UPDATE as
         ``claim_batch`` and commit. Returns the claimed publication carrying
         its ``claim_token``, or None when the row is completed, dead-lettered,
-        gone, or claimed by anyone — a lapsed claim is left to ``claim_batch``,
-        which charges it. The caller delivers the row at once, so the claim
-        marks its dispatch as started."""
+        gone, or claimed by anyone — a lapsed claim, or one whose lease reads
+        as unset, is left to ``claim_batch``, which charges it. The caller
+        delivers the row at once, so the claim marks its dispatch as started."""
         now = datetime.now(UTC)
         until = now + timedelta(seconds=lease_seconds)
         token = uuid4().hex
