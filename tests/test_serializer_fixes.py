@@ -10,6 +10,7 @@ import abc
 import gc
 import json
 import logging
+import math
 import subprocess
 import sys
 import types
@@ -593,6 +594,44 @@ def test_two_dict_keys_written_as_one_fail_at_serialize(event: Any, nearest: str
 
 
 @dataclass(frozen=True)
+class FloatKeyed:
+    by: dict[float, int] = field(default_factory=dict)
+    mapped: Mapping[float, int] = field(default_factory=dict)
+
+
+def _two_nans() -> dict[float, int]:
+    """Two NaN keys: NaN equals no float, itself included, so a dict keeps both."""
+    return {float("nan"): 1, float("nan"): 2}
+
+
+@pytest.mark.parametrize(
+    ("event", "nearest"),
+    [
+        (AnythingGoes(_two_nans()), "anything"),
+        (AnythingGoes({"k": _two_nans()}), "k"),
+        (BareKeyed(_two_nans()), "by"),
+        (FloatKeyed(by=_two_nans()), "by"),
+        (FloatKeyed(mapped=_two_nans()), "mapped"),
+    ],
+    ids=["under-any", "nested-under-any", "bare-dict", "float-keyed", "mapping"],
+)
+def test_two_nan_dict_keys_json_writes_as_one_fail_at_serialize(event: Any, nearest: str) -> None:
+    with pytest.raises(TypeError, match="so one entry would be lost") as excinfo:
+        JsonEventSerializer().serialize(event)
+
+    assert f" in field {nearest!r} of {_fqcn(type(event))}: " in str(excinfo.value)
+
+
+def test_float_keys_json_writes_apart_still_round_trip() -> None:
+    restored = _round_trip(FloatKeyed(by={math.inf: 1, -math.inf: 2, -0.0: 3, math.nan: 4}))
+
+    assert sorted(restored.by.values()) == [1, 2, 3, 4]
+    assert {math.inf, -math.inf, -0.0} <= restored.by.keys()
+    assert math.copysign(1.0, next(k for k, v in restored.by.items() if v == 3)) == -1.0
+    assert math.isnan(next(k for k, v in restored.by.items() if v == 4))
+
+
+@dataclass(frozen=True)
 class ParsedKeys:
     ints: dict[int, str] = field(default_factory=dict)
     maybe_ints: dict[int | None, str] = field(default_factory=dict)
@@ -600,7 +639,6 @@ class ParsedKeys:
     decimals: dict[Decimal, str] = field(default_factory=dict)
     ids: dict[UUID, str] = field(default_factory=dict)
     either: dict[int | str, str] = field(default_factory=dict)
-    mapping: Mapping[int, str] = field(default_factory=dict)
 
 
 @pytest.mark.parametrize(
@@ -612,7 +650,6 @@ class ParsedKeys:
         ("decimals", {"1.0": "a", "1": "b"}),
         ("ids", {str(_ID): "a", _ID.hex: "b"}),
         ("either", {"01": "a", "1": "b"}),
-        ("mapping", {"07": "a", "7": "b"}),
     ],
 )
 def test_two_dict_keys_decoded_as_one_fail_at_serialize_and_at_decode(
@@ -625,6 +662,47 @@ def test_two_dict_keys_decoded_as_one_fail_at_serialize_and_at_decode(
     stored = json.dumps({name: keys}).encode()  # as modulith 0.13.2 wrote it
     with pytest.raises(ValueError, match="both decode as"):
         JsonEventSerializer(allowed_event_types=[ParsedKeys]).deserialize(stored, _fqcn(ParsedKeys))
+
+
+@dataclass(frozen=True)
+class AbstractParsedKeys:
+    mapping: Mapping[int, str] = field(default_factory=dict)
+    mutable: MutableMapping[int, str] = field(default_factory=dict)
+    default: defaultdict[int, str] = field(default_factory=lambda: defaultdict(str))
+    ordered: OrderedDict[int, str] = field(default_factory=OrderedDict)
+    ids: Mapping[UUID, str] = field(default_factory=dict)
+    nested: Sequence[dict[int, str]] = field(default_factory=list)
+    inner: dict[str, Mapping[int, str]] = field(default_factory=dict)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("mapping", {"07": "a", "7": "b"}),
+        ("mutable", {"07": "a", "7": "b"}),
+        ("default", {"07": "a", "7": "b"}),
+        ("ordered", {"07": "a", "7": "b"}),
+        ("ids", {str(_ID): "a", _ID.hex: "b"}),
+        ("nested", [{"07": "a", "7": "b"}]),
+        ("inner", {"k": {"07": "a", "7": "b"}}),
+    ],
+)
+def test_two_keys_an_abstract_collection_decodes_as_one_fail_at_serialize_but_stored_keep_both(
+    name: str, value: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0.13.2 delivered a stored abstract collection as its parsed JSON, both entries kept."""
+    with pytest.raises(TypeError, match="would decode both as"):
+        JsonEventSerializer().serialize(AbstractParsedKeys(**{name: value}))
+    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    stored = json.dumps({name: value}).encode()  # as modulith 0.13.2 wrote it
+
+    with caplog.at_level(logging.WARNING, logger="modulith.serializers"):
+        restored = JsonEventSerializer(allowed_event_types=[AbstractParsedKeys]).deserialize(
+            stored, _fqcn(AbstractParsedKeys)
+        )
+
+    assert getattr(restored, name) == value
+    assert "did not decode by its annotations" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -862,6 +940,39 @@ def test_a_nested_subclass_no_consumer_would_build_fails_at_serialize() -> None:
         JsonEventSerializer().serialize(HoldsData(item=UndecoratedChild("p")))
 
     assert f" in field 'item' of {_fqcn(HoldsData)}: " in str(excinfo.value)
+
+
+class HoldsDataTyped(TypedDict):
+    item: DataBase
+
+
+@dataclass
+class HoldsDataInCollections:
+    items: Sequence[DataBase] = field(default_factory=list)
+    by_key: Mapping[str, DataBase] = field(default_factory=dict)
+    either: Sequence[DataBase | int] = field(default_factory=list)
+    typed: HoldsDataTyped | None = None
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "nearest"),
+    [
+        ("items", [UndecoratedChild("p")], "items"),
+        ("by_key", {"k": UndecoratedChild("p")}, "by_key"),
+        ("either", [UndecoratedChild("p")], "either"),
+        ("typed", {"item": UndecoratedChild("p")}, "item"),
+    ],
+    ids=["sequence", "mapping", "sequence-of-union", "typeddict"],
+)
+def test_a_nested_subclass_no_consumer_would_build_fails_at_serialize_in_every_container(
+    name: str, value: Any, nearest: str
+) -> None:
+    """Decode keeps such a value's parsed JSON there, so it would hand the listener
+    the internal tag wrapper instead of the value."""
+    with pytest.raises(TypeError, match="decorate it @dataclass") as excinfo:
+        JsonEventSerializer().serialize(HoldsDataInCollections(**{name: value}))
+
+    assert f" in field {nearest!r} of {_fqcn(HoldsDataInCollections)}: " in str(excinfo.value)
 
 
 def test_a_subclass_decode_would_not_build_goes_untagged_under_a_plain_base_as_in_0_13_2() -> None:
@@ -1311,3 +1422,76 @@ def test_annotation_that_did_not_resolve_resolves_once_its_name_exists(
 
     assert before.at == "2024-01-01T00:00:00+00:00"
     assert after.at == datetime(2024, 1, 1, tzinfo=UTC)
+
+
+# ---------------------------------------------------------------------------
+# Hour 24, which Python 3.14 reads as the next midnight and earlier versions
+# refuse, is no time of day on any version
+# ---------------------------------------------------------------------------
+
+
+_HOUR_24 = [
+    "2024-05-06T24:00:00",
+    "2024-05-06T24:00",
+    "2024-05-06T24",
+    "2024-05-06 24:00:00",
+    "2024-05-06T24:00:00.000000+00:00",
+    "2024-05-06T24:00:00Z",
+    "20240506T240000",
+    "2024-W19-1T24:00",
+    "2024-W19-24:00",
+]
+
+
+@dataclass
+class Moments:
+    stamp: datetime = datetime(2024, 1, 1)
+    at: datetime | None = None
+    on: date | None = None
+    many: list[datetime] = field(default_factory=list)
+    by_time: dict[datetime, int] = field(default_factory=dict)
+    by_either: dict[datetime | str, int] = field(default_factory=dict)
+
+
+@pytest.mark.parametrize("text", _HOUR_24)
+@pytest.mark.parametrize("name", ["stamp", "at", "on", "many", "by_time"])
+def test_an_hour_24_string_decodes_on_no_python_version(name: str, text: str) -> None:
+    value: Any = [text] if name == "many" else {text: 1} if name == "by_time" else text
+    stored = json.dumps({name: value}).encode()
+
+    with pytest.raises(ValueError):
+        JsonEventSerializer(allowed_event_types=[Moments]).deserialize(stored, _fqcn(Moments))
+
+
+@pytest.mark.parametrize("text", _HOUR_24)
+def test_an_hour_24_string_fails_at_serialize_on_every_python_version(text: str) -> None:
+    with pytest.raises(TypeError, match="no consumer could decode it as datetime"):
+        JsonEventSerializer().serialize(Moments(stamp=text))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("text", _HOUR_24)
+def test_an_hour_24_key_of_a_datetime_or_str_keyed_dict_stays_its_string(text: str) -> None:
+    restored = _round_trip(Moments(by_either={text: 1}))
+
+    assert restored.by_either == {text: 1}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2024-05-24T00:00:00",
+        "20240524T000000",
+        "2024-W24-1T00:00",
+        "2024-05-06T00:00:00+05:24",
+        "2024-05-06T12:24",
+        "2024-05-06T00:24",
+    ],
+)
+def test_a_24_outside_the_hour_still_decodes(text: str) -> None:
+    stored = json.dumps({"stamp": text, "on": text}).encode()
+
+    restored = JsonEventSerializer(allowed_event_types=[Moments]).deserialize(
+        stored, _fqcn(Moments)
+    )
+
+    assert restored.stamp == restored.on == datetime.fromisoformat(text)

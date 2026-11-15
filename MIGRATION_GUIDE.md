@@ -476,23 +476,41 @@ events to the listener, with the value unchanged:
   collection like a `list` or `dict` (see below), so its consumers raise on
   it.
 - A dict two of whose keys would arrive as one: two JSON writes as one
-  string, such as a `UUID` and its string or an Enum member and its value,
-  under `Any` or a bare `dict` below the field itself, in a `dict[Any, X]` or
-  in a `dict[UUID | str, X]`; or two the key type decodes as one key, such as
-  `"07"` and `"7"` in a `dict[int, X]` (or `dict[Optional[int], X]`), `"1.0"`
-  and `"1"` in a `dict[float, X]` or `dict[Decimal, X]`, a dashed and an
-  undashed UUID string in a `dict[UUID, X]`, or `"01"` and `"1"` in a
-  `dict[int | str, X]`. 0.13.2 consumers delivered the dict with one of the
-  two entries dropped; this release's consumers raise on such a stored dict
-  (see below).
-- In a field declared as a dataclass, a value of a subclass of it that
+  string, such as a `UUID` and its string, an Enum member and its value or a
+  `date` and its ISO string, anywhere but directly under `Any` or in a bare
+  `dict` field, where 0.13.2 refused them already, and two float `NaN` keys
+  (each written `"NaN"`) anywhere; or two the key type
+  decodes as one key, such as `"07"` and `"7"` in a `dict[int, X]` (or
+  `dict[Optional[int], X]`, or a `Mapping[int, X]`), `"1.0"` and `"1"` in a
+  `dict[float, X]` or `dict[Decimal, X]`, a dashed and an undashed UUID
+  string in a `dict[UUID, X]`, or `"01"` and `"1"` in a `dict[int | str, X]`.
+  What 0.13.2 consumers delivered, and what this release's consumers do
+  with such a stored row (see below):
+  - Two keys JSON wrote as one string: the dict with one entry, the last.
+    This release's consumers read the row the same way.
+  - Two keys the key type decodes as one, in a concrete `dict` (also inside
+    a `list`, a `tuple`, an `Optional` or another `dict`): the dict with one
+    of the two entries dropped. This release's consumers raise on the row,
+    so it dead-letters: drain such rows before upgrading.
+  - Two keys the key type decodes as one, in a `Mapping`, `MutableMapping`,
+    `defaultdict` or `OrderedDict` field or in a dict inside a `Sequence`:
+    both entries, with their string keys. This release's consumers deliver
+    the row the same way, with a WARNING.
+- In a field declared as a dataclass, or in an item, a value or a
+  `TypedDict` key declared as one, a value of a subclass of it that
   `@dataclass` did not decorate itself and that is not marked `@event`,
-  itself or through a base (`class Premium(Plan): pass`), outside an abstract
-  collection that names a class other than an Enum, a `TypedDict` and `Any`.
-  0.13.2 wrote its subclass tag and its consumers built it, running the
-  subclass's own code; this release's consumers refuse that tag (see below).
+  itself or through a base (`class Premium(Plan): pass`). 0.13.2 wrote its
+  subclass tag and its consumers built it, running the subclass's own code;
+  in an abstract collection (`Sequence[Plan]`, `Mapping[str, Plan]`) it wrote
+  the dict of its fields and its consumers delivered that dict, and in a
+  `TypedDict` its consumers delivered the tagged dict. This release's
+  consumers refuse that tag (see below).
   Decorate such a subclass `@dataclass`, which changes neither its tag nor
   its fields, before upgrading consumers, so stored rows keep decoding.
+- A string with hour 24 (`"2024-05-06T24:00:00"`) in a `datetime` or `date`
+  field, item or key. 0.13.2 consumers on Python 3.14 delivered the next
+  midnight and those on 3.11 to 3.13 raised; this release's consumers raise
+  on every version (see below).
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
@@ -519,8 +537,15 @@ listeners with a WARNING. A publish outside a transaction that the broker
 route refuses, or whose payload exceeds the configured `max_payload_bytes`
 (`broker_options` or `MODULITH_BROKER_MAX_PAYLOAD_BYTES`), now fails before
 any local listener runs, as one inside a transaction did, so a retry does not
-repeat a listener's side effects. A broker you build in code with a smaller
-cap of its own still refuses at the send, after the listeners. The broker
+repeat a listener's side effects. Two copies still fail after the listeners,
+as in 0.13.2: one a broker you build in code with a smaller cap of its own
+refuses at the send, and the copy a worker hosting several modules sends only
+to retry a failed listener. That copy is encoded before the listeners, but its
+target, its size and any error encoding it raised are checked only once a
+listener has failed, so they fail that publish after the listeners ran, in
+place of the listener's error, and never a publish whose listeners all
+succeed; one the JSON wire format refuses stays with the worker's listeners,
+with a WARNING. The broker
 copy of a publish outside a transaction is now the event as published: 0.13.2
 encoded it after the local listeners ran, so a listener that changed a
 mutable event changed what other processes received, in the copy a worker
@@ -538,9 +563,10 @@ reads them differently:
   dataclass field already used,
   `{"__modulith_union_type__": "<module>.<qualname>", "value": {...}}`. A
   0.13.2 consumer hands its listener that tagged dict instead of the dict of
-  fields. Under a declared class that is not a dataclass, a subclass
-  `@dataclass` did not decorate itself and no `@event` marks is still sent
-  untagged, since no consumer builds it from its tag.
+  fields. A subclass `@dataclass` did not decorate itself and no `@event`
+  marks is refused under a declared dataclass (see "Find these before
+  upgrading") and still sent untagged under a declared class that is not a
+  dataclass, since no consumer builds it from its tag.
 - In a union of members of one class, such as `list[int] | list[str]`, the
   tag names the member the items match, so `["1", "2"]` is tagged
   `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of
@@ -557,9 +583,15 @@ Rows already stored decode as before, except:
   annotation names a class other than an Enum, a stored value whose elements
   do not decode that way, such as a subclass 0.13.2 wrote untagged into a
   `Sequence[Base]`, is still delivered as parsed JSON, with one WARNING per
-  annotation; any other abstract collection raises on it, like a `list`.
+  annotation; any other abstract collection raises on it, like a `list`,
+  except on two keys its key type decodes as one (see below).
 - A `date` field holding a `datetime`, and an Enum whose member values JSON
   lacks, now decode where 0.13.2 raised.
+- A `datetime` or `date` string with hour 24 raises `ValueError` on every
+  Python version, so the consumer dead-letters the row, where a 0.13.2
+  consumer on Python 3.14 delivered the next midnight (on 3.11 to 3.13 it
+  raised too). In a key of a union key type such as `dict[datetime | str, X]`
+  it stays its string on every version.
 - An `int` field holding `1.5` decodes as `1.5`, where 0.13.2 truncated it to
   `1`, and a fixed-length tuple keeps items past its declared length, where
   0.13.2 dropped them.
@@ -582,18 +614,22 @@ Rows already stored decode as before, except:
   consumer dead-letters it, instead of reaching the listener as a `str` or
   `dict`. Deploy consumers that know a new Enum member or field before
   producers that send it.
-- A dict whose keys its key type decodes as one key (`"07"` and `"7"` in a
-  `dict[int, X]`) raises `ValueError` naming both, so the consumer
+- A concrete `dict` whose keys its key type decodes as one key (`"07"` and
+  `"7"` in a `dict[int, X]`, also inside a `list`, a `tuple`, an `Optional`
+  or another `dict`) raises `ValueError` naming both, so the consumer
   dead-letters the row, where 0.13.2 delivered the dict with one entry
-  dropped.
+  dropped. In any abstract collection (a `Mapping[int, X]`, a
+  `Sequence[dict[int, X]]`), such a row is delivered as its parsed JSON,
+  both entries with their string keys, as 0.13.2 delivered it, with one
+  WARNING per annotation.
 - A nested subclass tag naming a class that `@dataclass` did not decorate
   itself and that is not marked `@event`, itself or through a base, raises
   `TypeError` before any of the class's code runs, with `allowed_event_types`
   or without, so the consumer dead-letters the row, where 0.13.2 built the
   subclass. Decorating the subclass `@dataclass` makes such rows decode.
-- Inside an abstract collection that names a class other than an Enum, or a
-  `TypedDict`, either of the last two is delivered as parsed JSON, with one
-  WARNING per annotation, instead.
+  Inside an abstract collection that names a class other than an Enum, or a
+  `TypedDict`, such a row is delivered as parsed JSON, with one WARNING per
+  annotation, instead.
 
 A `JsonEventSerializer` without `allowed_event_types` now refuses, with
 `TypeError`, an `event_type` in a standard-library module before importing

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from dataclasses import dataclass
 
 import pytest
@@ -686,6 +687,74 @@ async def test_the_retry_copy_fails_no_publish_whose_listeners_succeed(
     assert len(orders.seen) == 1
     assert fake.published == []
     assert "cannot be sent" not in caplog.text
+
+
+_ENCODE_ERROR_ORDERS = """
+        from dataclasses import dataclass, field
+        from typing import Any
+        from modulith import event, listener
+
+        @event
+        @dataclass
+        class Unset:
+            note: str
+            later: str = field(init=False)
+
+        @event
+        @dataclass
+        class Deep:
+            blob: Any
+
+        seen = []
+        failing = []
+
+        @listener
+        async def on_unset(evt: Unset) -> None:
+            seen.append(evt)
+            if failing:
+                raise RuntimeError("listener failed")
+
+        @listener
+        async def on_deep(evt: Deep) -> None:
+            seen.append(evt)
+            if failing:
+                raise RuntimeError("listener failed")
+    """
+
+
+@pytest.mark.parametrize("listener_fails", [False, True], ids=["listeners-succeed", "one-fails"])
+@pytest.mark.parametrize(
+    ("problem", "error"),
+    [("unset-init-false", AttributeError), ("past-the-recursion-limit", RecursionError)],
+)
+async def test_an_encode_error_of_the_retry_copy_surfaces_only_once_a_listener_fails(
+    make_fake_app, problem: str, error: type[Exception], listener_fails: bool
+) -> None:
+    """Whatever the encode raises, not only the TypeError or ValueError of a value
+    with no JSON form: a publish none of its listeners fails is one 0.13.2 completed."""
+    make_fake_app({"orders": _ENCODE_ERROR_ORDERS, "billing": _IDLE_BILLING})
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module(*_COHOSTED, remote_event_types=())
+    fake = _register_fake_broker("testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    if listener_fails:
+        orders.failing.append(True)
+    nested: list[object] = []
+    for _ in range(sys.getrecursionlimit() * 2):
+        nested = [nested]
+    published = orders.Unset(note="n") if problem == "unset-init-false" else orders.Deep(nested)
+
+    if listener_fails:
+        with pytest.raises(error):
+            await _runtime.publish(published)
+    else:
+        await _runtime.publish(published)
+
+    assert orders.seen == [published]
+    assert fake.published == []
 
 
 def test_only_a_shared_worker_leaves_a_failed_module_out_of_the_header() -> None:

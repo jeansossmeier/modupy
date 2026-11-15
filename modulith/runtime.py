@@ -1154,23 +1154,25 @@ class Runtime:
 
     @staticmethod
     def _encoded(event: Any) -> bytes | Exception:
-        """``event`` in the broker's JSON wire format, or the error refusing it."""
+        """``event`` in the broker's JSON wire format, or whatever error encoding it
+        raised, which an on-failure route raises only once a listener fails."""
         from .serializers import JsonEventSerializer
 
         try:
             return JsonEventSerializer().serialize(event)
-        except (TypeError, ValueError) as exc:
+        except Exception as exc:
             return exc
 
     def _wire_payload(
         self, event: Any, encoded: bytes | Exception, *, optional: bool
     ) -> bytes | None:
-        """The ``_encoded`` payload to send, raising its refusal, or None when an
-        optional route cannot carry it; the event then reaches only this worker's listeners.
+        """The ``_encoded`` payload to send, raising its error, or None when an
+        optional route cannot carry it (the wire refuses it with ``TypeError`` or
+        ``ValueError``); the event then reaches only this worker's listeners.
         """
         if isinstance(encoded, bytes):
             return encoded
-        if not optional:
+        if not optional or not isinstance(encoded, (TypeError, ValueError)):
             raise encoded
         event_type = f"{type(event).__module__}.{type(event).__qualname__}"
         if event_type not in self._warned_unroutable:
@@ -1210,9 +1212,9 @@ class Runtime:
 
         The event is encoded once, here, and every copy sent is those bytes. A
         route sent regardless is settled here (``_direct_payload``); an
-        on-failure route keeps its target unchecked and its payload, or the
-        error refusing it, for ``_maybe_route_to_broker`` to settle once a
-        listener fails."""
+        on-failure route keeps its target unchecked and its payload, or
+        whatever error encoding it raised, for ``_maybe_route_to_broker`` to
+        settle once a listener fails."""
         route = self._broker_route_target(event, has_local_handler=has_local_handler)
         if route is None:
             return None

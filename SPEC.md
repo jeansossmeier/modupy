@@ -230,8 +230,13 @@ the configured `max_payload_bytes`, fails before any local listener runs,
 outside a transaction as inside one. Each publish is encoded once, before its
 listeners run, so every copy the broker gets is the event as published,
 whatever a listener changes in it. That includes the copy a worker hosting
-several modules sends only to retry one of its listeners that failed, so
-that copy alone can fail its publish after the listeners ran.
+several modules sends only to retry one of its listeners that failed. That
+copy is checked only once a listener has failed: its target, its size and any
+error encoding it raised other than the wire format's refusal (an unset
+`field(init=False)`, nesting past the recursion limit) then fail the publish
+after the listeners ran, in place of the listener's error, and never a
+publish whose listeners all succeed. One the wire format refuses stays with
+the worker's listeners, with a WARNING.
 
 `event_type` is the fully-qualified class name recorded on the publication.
 Treat it as untrusted input whenever payloads can originate outside the
@@ -298,7 +303,11 @@ Fields decode by their annotations:
   as in 0.13.2, with one WARNING per annotation. Any other abstract
   collection decodes like its concrete form, so a value it cannot decode,
   such as an Enum value the consumer does not know in a `Sequence[Status]`,
-  raises, as in a `list[Status]`.
+  raises, as in a `list[Status]`, except a dict two of whose keys its key
+  annotation decodes as one key (`"07"` and `"7"` in a `Mapping[int, X]` or
+  a `Sequence[dict[int, X]]`): such a stored value reaches the listener as
+  its parsed JSON, both entries with their string keys, as in 0.13.2, with
+  one WARNING per annotation.
 - Under `Any`, `object` or an unparameterized container (`list`, `dict`,
   `tuple`, `set`), decode has no type to coerce by: a value is sent in its
   JSON form and reaches the listener in that form, as in 0.13.2. A
@@ -323,13 +332,18 @@ Fields decode by their annotations:
   defining the subclass in the consumer (a process worker imports only the
   contracts package and its own module) to keep the subclass type. When the
   fields do not fit, decoding raises `TypeError`. A tag that more than one
-  imported subclass carries raises `ValueError` naming the candidates. The
+  imported subclass carries raises `ValueError` naming the candidates,
+  unless one of them is the class its module binds under its qualname: that
+  one is decoded (`@dataclass(slots=True)` returns a new class and leaves
+  the one it replaced among the subclasses until garbage collection). The
   subclass a tag names must pass the check an unlisted `event_type` does,
   with `allowed_event_types` or without: `@dataclass` decorated it itself, or
   it or a base is marked `@event`. Any other raises `TypeError` before any of
   its code runs. `serialize` refuses such a value under a declared dataclass
-  with `TypeError` where that decode would fail the consumer (the upgrade
-  notes list it; decorate the subclass `@dataclass`), and sends one under a
+  with `TypeError` in every container, an abstract collection and a
+  `TypedDict` included, where decode would otherwise hand the listener the
+  tagged dict (the upgrade notes list it; decorate the subclass
+  `@dataclass`), and sends one under a
   declared class that is not a dataclass untagged, as 0.13.2 did, so it
   reaches the listener as the dict of its fields.
   Serializing a value that is only a virtual subclass of the declared class
@@ -353,6 +367,12 @@ Fields decode by their annotations:
   that `datetime`. An Enum member whose value JSON lacks (a tuple, a
   `Decimal`) is stored in that value's JSON form and decodes back to the
   member.
+- A `datetime` or `date` string with hour 24 (`"2024-05-06T24:00:00"`) is no
+  time of day on any Python version: decode raises `ValueError` on it, where
+  Python 3.14's `fromisoformat` alone would read the next midnight, as the
+  outbox reads its own timestamps. So `serialize` refuses one in a
+  `datetime` or `date` field, and a key of a `dict[datetime | str, X]` keeps
+  it as its string. A `datetime` value is never written with hour 24.
 - An event that is not a dataclass is stored as its instance attributes and
   rebuilt as `cls(**attributes)`, so `serialize` raises `TypeError` when its
   constructor would not accept them by name: an attribute `__init__` does not
@@ -395,16 +415,24 @@ Fields decode by their annotations:
 - Two dict keys that would arrive as one make `serialize` raise `TypeError`
   naming both, the event type and the nearest field: two JSON writes as one
   string (a `UUID` and its string, an Enum member and its value, a `date` and
-  its ISO string), at any depth and under any annotation, and two the key
-  annotation decodes as one key (`"07"` and `"7"` in a `dict[int, X]`, a
-  dashed and an undashed UUID string in a `dict[UUID, X]`, `"01"` and `"1"`
-  in a `dict[int | str, X]`) wherever that dict's decode raises (above).
-  0.13.2 sent such a dict, and its consumers kept one of the two entries.
+  its ISO string, two float `NaN` keys, each written `"NaN"`), at any depth
+  and under any annotation, and two the key annotation decodes as one key
+  (`"07"` and `"7"` in a `dict[int, X]`, a dashed and an undashed UUID
+  string in a `dict[UUID, X]`, `"01"` and `"1"` in a `dict[int | str, X]`)
+  wherever a value its decode rejects is refused (above), in an abstract
+  collection that names no class but Enums and plain types too. 0.13.2 sent
+  such a dict, except one with a `UUID`, Enum, `date` or `Decimal` key
+  directly under `Any` or in a bare `dict` field, which it refused. Two keys
+  JSON wrote as one string arrived as one entry, the last. Two the key
+  annotation decodes as one arrived as one entry in a concrete `dict` and as
+  both, with their string keys, in an abstract collection (above).
 - Decode never truncates or drops a value: an `int` field holding `1.5`
   decodes as `1.5`, a fixed-length tuple keeps items past its declared
-  length, in their JSON form like `Any`, and a dict whose keys its key
-  annotation decodes as one key raises `ValueError` naming both instead of
-  keeping one. In a union of members of one class,
+  length, in their JSON form like `Any`, and a concrete `dict` whose keys its
+  key annotation decodes as one key raises `ValueError` naming both instead
+  of keeping one. Only a stored row that repeats a key in one JSON object,
+  which 0.13.2 wrote for two keys JSON writes as one string, loses an entry:
+  JSON parsing keeps the last, as in 0.13.2. In a union of members of one class,
   such as `list[int] | list[str]`, the tag names the first member whose items
   the value matches, and a stored value 0.13.2 tagged with another member of
   that class (it always named the first) decodes as the member whose items

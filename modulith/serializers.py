@@ -43,18 +43,18 @@ a ``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
 field, only for an event no consumer of this release could decode: a value
 JSON cannot hold (a ``time``, ``bytes``, a dict whose keys do not sort
 together such as ``1`` and ``"a"``, or two of whose keys JSON writes as one,
-such as a ``UUID`` and its string), one its declared type's decode would
-reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
-field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
-fields its declared dataclass does not take, a dict key a key type that is
-no union would not parse back, two dict keys its key type decodes as one
-such as ``"07"`` and ``"7"`` in a ``dict[int, X]``, a subclass of a declared
-dataclass that neither ``@dataclass`` decorated itself nor ``@event``
-marks), also under ``Optional`` or in an abstract collection that names no
-class but Enums and plain types, a virtual subclass, an ``InitVar`` without
-a default, or a non-dataclass event whose constructor rejects its
-attributes. A few of these 0.13.2 sent and delivered; MIGRATION_GUIDE.md
-lists them.
+such as a ``UUID`` and its string or two ``NaN`` floats), one its declared
+type's decode would reject (``Decimal("1.5")`` in an ``int`` field, a
+non-member in an Enum field, an int or a dict in a ``UUID`` field, a
+dataclass or dict whose fields its declared dataclass does not take, a dict
+key a key type that is no union would not parse back, two dict keys its key
+type decodes as one such as ``"07"`` and ``"7"`` in a ``dict[int, X]``),
+also under ``Optional`` or in an abstract collection that names no class
+but Enums and plain types, a subclass of a declared dataclass that neither
+``@dataclass`` decorated itself nor ``@event`` marks, in any container, a
+virtual subclass, an ``InitVar`` without a default, or a non-dataclass event
+whose constructor rejects its attributes. A few of these 0.13.2 sent and
+delivered; MIGRATION_GUIDE.md lists them.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -73,6 +73,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
 import types
 import typing
@@ -276,7 +277,8 @@ def _encode_dict_key(key: Any) -> Any:
     module's generic "keys must be str, int, float, bool or None".
     """
     if key is None or isinstance(key, (bool, int, float, str)):
-        return key
+        # JSON writes every NaN "NaN": one object for all makes two NaN keys collide
+        return _NAN if isinstance(key, float) and key != key else key
     if isinstance(key, (datetime, date)):
         return key.isoformat()
     if isinstance(key, UUID):
@@ -286,6 +288,9 @@ def _encode_dict_key(key: Any) -> Any:
     if isinstance(key, Enum):
         return _encode_dict_key(key.value)
     raise _RefusedValue(f"dict key of type {type(key).__name__}", "JSON has no form for it")
+
+
+_NAN = float("nan")
 
 
 def _hint_tag(hint: Any) -> str:
@@ -392,8 +397,10 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     and the subclass it names passes the gate an unlisted event type does
     (``_builds_as_event``) or raises ``TypeError``, with no code of any
     subclass run on the way. Two subclasses carrying the same tag raise
-    ``ValueError``: decoding one of them silently would hand back the wrong
-    class.
+    ``ValueError``, unless one is the class the tag's module binds under its
+    qualname (``@dataclass(slots=True)`` leaves the class it replaced among
+    the subclasses until a gc cycle frees it): decoding either of two others
+    silently could hand back the wrong class.
 
     During ``deserialize`` the answer, including "no such subclass", is
     memoized per ``(base, tag)`` so a payload repeating a tag walks the tree
@@ -413,6 +420,9 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
         if _hint_tag(candidate) == tag:
             matches.append(candidate)
         pending.extend(type.__subclasses__(candidate))
+    if len(matches) > 1:
+        bound = _bound_class(matches[0])
+        matches = [match for match in matches if match is bound] or matches
     if len(matches) > 1:
         raise ValueError(
             f"nested type tag {tag!r} is carried by {len(matches)} subclasses of "
@@ -544,10 +554,11 @@ def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
         ) from None
 
 
-def _check_buildable(obj: Any, hint: type, checked: bool) -> None:
+def _check_buildable(obj: Any, hint: type) -> None:
     """Refuse ``obj``, a subclass instance under its dataclass ``hint``, when decode
-    would refuse to build its class from the subclass tag."""
-    if checked and not _builds_as_event(type(obj)):
+    would refuse to build its class from the subclass tag: in every container, as
+    one that keeps what it cannot decode as parsed JSON would keep the tag wrapper."""
+    if not _builds_as_event(type(obj)):
         raise _RefusedValue(
             type(obj).__qualname__,
             f"it is a subclass of {hint.__qualname__} that is neither a dataclass nor marked "
@@ -707,7 +718,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 "or an __instancecheck__ override), so a decoder could never find its class; "
                 "make it inherit from the declared type or declare a Union that names it",
             )
-        _check_buildable(obj, hint, checked)
+        _check_buildable(obj, hint)
         return {
             _UNION_TAG: _hint_tag(type(obj)),
             "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),
@@ -779,6 +790,20 @@ _class_dict = type.__dict__["__dict__"].__get__
 _class_mro = type.__dict__["__mro__"].__get__
 _class_module = type.__dict__["__module__"].__get__
 _class_qualname = type.__dict__["__qualname__"].__get__
+_module_dict = vars(types.ModuleType)["__dict__"].__get__
+
+
+def _bound_class(cls: type) -> Any:
+    """What ``cls``'s module binds under its qualname, read through dicts alone, so
+    no class code runs; None when nothing is bound there."""
+    try:
+        namespace: Any = _module_dict(sys.modules[_class_module(cls)])
+        for name in _class_qualname(cls).split("."):
+            found = namespace.get(name)
+            namespace = _class_dict(found)  # TypeError when not a class
+    except (KeyError, TypeError):
+        return None
+    return found
 
 
 def _builds_as_event(cls: type) -> bool:
@@ -994,18 +1019,28 @@ def _coerce_key(key: Any, hint: Any) -> Any:
     return _coerce(key, hint)
 
 
-def _decode_or_keep(value: Any, hint: Any, decode: Callable[[], Any]) -> Any:
+class _MergedKeys(ValueError):
+    """Two keys of a stored dict that its key type decodes as one key."""
+
+
+def _decode_or_keep(
+    value: Any,
+    hint: Any,
+    decode: Callable[[], Any],
+    kept: type[Exception] | tuple[type[Exception], ...] = (TypeError, ValueError, ArithmeticError),
+) -> Any:
     """Decode a value modulith 0.13.2 delivered as parsed JSON, else keep that JSON.
 
     An abstract collection that may hold a dataclass (see
     ``_may_hold_dataclass``), or a ``TypedDict``, value that does not decode by its
     annotations (a row 0.13.2 wrote with a subclass's fields, or with a field
     the consumer's class lacks) still reaches the listener as 0.13.2 handed it
-    over, with one WARNING per annotation.
+    over, with one WARNING per annotation; any other abstract collection only
+    when ``kept`` (two keys read as one) is why.
     """
     try:
         return decode()
-    except (TypeError, ValueError, ArithmeticError) as exc:
+    except kept as exc:
         where = repr(hint)
         if where not in _kept_json_warned:
             _kept_json_warned.add(where)
@@ -1017,6 +1052,25 @@ def _decode_or_keep(value: Any, hint: Any, decode: Callable[[], Any]) -> Any:
                 exc,
             )
         return value
+
+
+# A date part ``fromisoformat`` takes, its one-character separator, then hour 24.
+_HOUR_24 = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8}|[0-9]{4}-?W[0-9]{2}(?:-?[0-9])?).24")
+
+
+def _datetime_from_iso(value: Any) -> datetime:
+    """``datetime.fromisoformat``, refusing hour 24 on every Python version.
+
+    Python 3.14 reads ``"2024-05-06T24:00"`` as the next midnight and earlier
+    versions refuse it, so producers and consumers on different versions would
+    disagree; the outbox reads its own timestamps the same way.
+    """
+    result = datetime.fromisoformat(value)
+    if not (result.hour or result.minute or result.second or result.microsecond) and (
+        _HOUR_24.match(value)
+    ):
+        raise ValueError(f"hour 24 in {value!r} is no time of day")
+    return result
 
 
 def _coerce(value: Any, hint: Any) -> Any:
@@ -1099,8 +1153,10 @@ def _coerce(value: Any, hint: Any) -> Any:
             return value
         args = typing.get_args(hint)
         concrete = types.GenericAlias(abstract, args) if args else abstract
-        if not _may_hold_dataclass(hint):  # 0.13.2 wrote nothing here its decode rejects
-            return _coerce(value, concrete)
+        if not _may_hold_dataclass(hint):
+            # A value it cannot decode raises, as in a list or dict, except two keys
+            # read as one: 0.13.2 delivered the parsed JSON, both entries kept.
+            return _decode_or_keep(value, hint, lambda: _coerce(value, concrete), _MergedKeys)
         return _decode_or_keep(value, hint, lambda: _coerce(value, concrete))
     if origin is list:
         args = typing.get_args(hint)
@@ -1134,7 +1190,7 @@ def _coerce(value: Any, hint: Any) -> Any:
             )
             if merged is not None:
                 first, second, one = merged
-                raise ValueError(
+                raise _MergedKeys(
                     f"dict keys {first!r} and {second!r} both decode as {one!r} under "
                     f"{_hint_name(args[0])}; refusing to drop one entry"
                 )
@@ -1142,12 +1198,12 @@ def _coerce(value: Any, hint: Any) -> Any:
         return value
 
     if hint is datetime:
-        return datetime.fromisoformat(value)
+        return _datetime_from_iso(value)
     if hint is date:
         try:
             return date.fromisoformat(value)
         except ValueError:  # a datetime is a date; its ISO string carries the time
-            return datetime.fromisoformat(value)
+            return _datetime_from_iso(value)
     if hint is UUID:
         if not isinstance(value, str):  # UUID() fails on one with AttributeError
             raise TypeError(f"a UUID is written as a string, not {type(value).__name__}")

@@ -947,7 +947,11 @@ exception is a `publish()` outside a transaction during which one of its
 modules' listeners fails: the shared worker then sends a copy of the event as
 published, before any listener ran, that leaves that module out of the
 header, so that module's consumer retries the listener from
-it, as it would in a worker of its own; a transactional publish needs no such
+it, as it would in a worker of its own. Only then is that copy checked, so a
+broker that is down, a payload over `max_payload_bytes` or an error encoding
+the event other than a value JSON cannot hold (which keeps it with the shared
+worker's listeners, with a WARNING) fails that publish, after its listeners
+ran, and never a publish whose listeners all succeed. A transactional publish needs no such
 retry, since the outbox retries each listener's own row. A shared worker you
 start yourself, without `modulith run`, sends every event it publishes to the
 broker, since it cannot know that no module elsewhere listens; one that cannot
