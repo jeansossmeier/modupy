@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import gc
 import logging
+import re
 import sqlite3
 import threading
 import traceback
@@ -157,6 +158,25 @@ async def test_every_in_memory_url_keeps_its_database_when_the_connection_is_rep
         await broker.close()
 
     assert len(rows) == 3
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite+aiosqlite:///:memory:?cache=shared&uri=true",
+        "sqlite+aiosqlite:///?cache=shared&uri=true",
+        "sqlite+aiosqlite://?cache=shared&uri=true",
+    ],
+)
+def test_a_shared_cache_uri_that_names_no_database_is_refused_before_sqlite_writes_a_file(
+    url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ConfigurationError, match=r"file:<name>\?mode=memory&cache=shared&uri=true"):
+        DatabaseBroker(url)
+
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("on_file", [False, True], ids=["memory", "file"])
@@ -359,21 +379,74 @@ def test_a_broker_url_no_engine_can_be_built_for_names_its_setting_without_the_p
     assert "s3cret" not in str(caught.value)
 
 
+def _every_text_raised(exc: BaseException) -> str:
+    """``exc`` and every exception it chains, shown or suppressed, as text."""
+    texts: list[str] = []
+    seen: list[BaseException] = []
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or any(current is s for s in seen):
+            continue
+        seen.append(current)
+        texts += [str(current), repr(current), *traceback.format_exception(current, chain=False)]
+        pending += [current.__cause__, current.__context__]
+    return "\n".join(texts)
+
+
 @pytest.mark.parametrize(
-    ("url", "parameter"),
+    ("url", "named"),
     [
-        ("sqlite+aiosqlite:///b.db?timeout=s3cret", "timeout"),
-        ("sqlite+aiosqlite:///file:b?mode=memory&uri=s3cret", "uri"),
-        ("postgresql+asyncpg://db/app?password=pw&port=s3cret", "port"),
+        ("sqlite+aiosqlite:///b.db?timeout=S3CRET", "timeout"),
+        # The driver's message would show the value escaped, or lowercased.
+        ("sqlite+aiosqlite:///b.db?timeout=S3CRET%5Cx", "timeout"),
+        ("sqlite+aiosqlite:///b.db?uri=S3CRET", "uri"),
+        ("mysql+aiomysql://u:pw@db/app?local_infile=S3CRET", "local_infile"),
+        ("sqlite+aiosqlite:///b.db?timeout=S3CRET&timeout=1", "timeout"),
+        ("sqlite+aiosqlite:///file:b?mode=memory", "mode"),
+        # Several parameters: which one is at fault is not known, so none is named.
+        ("sqlite+aiosqlite:///b.db?check_same_thread=false&uri=S3CRET", None),
+        ("sqlite+aiosqlite:///file:b?mode=memory&uri=S3CRET", None),
+        ("postgresql+asyncpg://db/app?password=pw&port=S3CRET", None),
+        ("sqlite+aiosqlite:///file:b?mode=memory&cache=shared&uri=true&vfs=S3CRET", None),
+        ("sqlite+aiosqlite:///file:b?mode=memory&cache=Shared&uri=true", None),
     ],
 )
-def test_a_broker_url_error_names_the_query_parameter_it_cannot_use_not_its_value(
-    url: str, parameter: str
+def test_a_broker_url_error_keeps_every_query_value_out_of_the_error_and_its_chain(
+    url: str, named: str | None
 ) -> None:
-    with pytest.raises(ConfigurationError, match=rf"query parameter {parameter} ") as caught:
+    with pytest.raises(ConfigurationError, match=r"^broker URL .+ cannot be used \(") as caught:
         DatabaseBroker(url)
-    printed = "".join(traceback.format_exception(caught.value))
-    assert "s3cret" not in printed
+
+    assert "s3cret" not in _every_text_raised(caught.value).lower()
+    assert re.findall(r"query parameter (\w+)", str(caught.value)) == ([named] if named else [])
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # "async" is in the driver's message, "10" in "base 10": neither value is at fault.
+        "sqlite:///b.db?isolation_level=async",
+        "postgresql+asyncpg://app:pw@db:5432x/app?connect_timeout=10",
+        "postgresql://app:pw@db.example.com/app?sslmode=require",
+    ],
+)
+def test_a_broker_url_error_shows_the_cause_a_url_has_without_its_query(url: str) -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        DatabaseBroker(url)
+
+    cause = caught.value.__cause__
+    assert cause is not None
+    assert f"({type(cause).__name__}: {cause})" in str(caught.value)
+    assert "query parameter" not in str(caught.value)
+
+
+def test_an_in_memory_url_error_shows_the_url_as_configured() -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        DatabaseBroker("sqlite+aiosqlite:///:memory:?detect_types=bad")
+
+    assert ":memory:?detect_types=" in str(caught.value)
+    assert "modulith-broker" not in str(caught.value)
 
 
 @event

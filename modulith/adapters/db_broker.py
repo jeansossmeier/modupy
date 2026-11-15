@@ -149,7 +149,7 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Concatenate, NoReturn, ParamSpec, TypeVar, cast
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from modulith import (
@@ -724,12 +724,22 @@ def _is_sqlite_url(url: Any) -> bool:
 def _parse_url(url: Any) -> Any:
     """``make_url``, raising ConfigurationError for a URL it cannot parse."""
     from sqlalchemy.engine import make_url
+
+    return _use_url(url, make_url)
+
+
+def _use_url(url: Any, attempt: Callable[[Any], _R]) -> _R:
+    """``attempt(url)``, raising ConfigurationError for a URL it cannot use."""
+    import sqlite3
+
     from sqlalchemy.exc import SQLAlchemyError
 
     try:
-        return make_url(url)
-    except (ValueError, SQLAlchemyError) as exc:
-        _raise_unusable_url(url, exc)
+        return attempt(url)
+    except (ImportError, TypeError, ValueError, SQLAlchemyError, sqlite3.Error) as exc:
+        failure = exc
+    # Raised outside the handler, so the error's __context__ is not ``failure``.
+    _raise_unusable_url(url, failure, attempt)
 
 
 def _is_sqlite_memory_url(url: Any) -> bool:
@@ -841,7 +851,6 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
       ``_hold_memory_database``.
     """
     try:
-        from sqlalchemy.exc import SQLAlchemyError
         from sqlalchemy.ext.asyncio import create_async_engine
         from sqlalchemy.pool import AsyncAdaptedQueuePool
     except ImportError as exc:  # pragma: no cover — exercised via an import shim
@@ -878,40 +887,46 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
             )
             busy_timeout_ms = maximum_timeout_ms
 
-    kwargs: dict[str, Any] = {}
-    memory = sqlite and _is_sqlite_memory_url(url)
-    if sqlite and not memory:
-        # File-backed SQLite has one writer. SQLAlchemy's default QueuePool
-        # (5+10) only multiplies SQLITE_BUSY under concurrent dispatch.
-        pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
-        kwargs["pool_size"] = 1 if pool_size is None else pool_size
-        max_overflow = _opt_int(_broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow")
-        kwargs["max_overflow"] = 0 if max_overflow is None else max_overflow
-    elif not sqlite:
-        pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
-        if pool_size is not None:
-            kwargs["pool_size"] = pool_size
-        max_overflow = _opt_int(_broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow")
-        if max_overflow is not None:
-            kwargs["max_overflow"] = max_overflow
-    else:
-        # One connection holds the whole database, so it must never be handed
-        # to two callers at once (StaticPool does: a claim's BEGIN IMMEDIATE
-        # then fails mid-publish and its rollback discards the publish). A
-        # one-slot queue pool makes callers take turns, as file SQLite does.
-        # The explicit pool class also avoids SQLAlchemy 2.1's deprecated
-        # inference from a mode=memory URL.
-        kwargs["poolclass"] = AsyncAdaptedQueuePool
-        kwargs["pool_size"] = 1
-        kwargs["max_overflow"] = 0
-        url = _shared_memory_url(url)
-    try:
-        engine = create_async_engine(url, **kwargs)
-    except (ImportError, ValueError, SQLAlchemyError) as exc:
-        # An unknown dialect, or a driver that is not installed or not async.
-        _raise_unusable_url(url, exc)
-    if memory:
-        _hold_memory_database(engine)
+    def build(candidate: Any) -> Any:
+        kwargs: dict[str, Any] = {}
+        memory = sqlite and _is_sqlite_memory_url(candidate)
+        if sqlite and not memory:
+            # File-backed SQLite has one writer. SQLAlchemy's default QueuePool
+            # (5+10) only multiplies SQLITE_BUSY under concurrent dispatch.
+            pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
+            kwargs["pool_size"] = 1 if pool_size is None else pool_size
+            max_overflow = _opt_int(
+                _broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow"
+            )
+            kwargs["max_overflow"] = 0 if max_overflow is None else max_overflow
+        elif not sqlite:
+            pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
+            if pool_size is not None:
+                kwargs["pool_size"] = pool_size
+            max_overflow = _opt_int(
+                _broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow"
+            )
+            if max_overflow is not None:
+                kwargs["max_overflow"] = max_overflow
+        else:
+            # One connection holds the whole database, so it must never be handed
+            # to two callers at once (StaticPool does: a claim's BEGIN IMMEDIATE
+            # then fails mid-publish and its rollback discards the publish). A
+            # one-slot queue pool makes callers take turns, as file SQLite does.
+            # The explicit pool class also avoids SQLAlchemy 2.1's deprecated
+            # inference from a mode=memory URL.
+            kwargs["poolclass"] = AsyncAdaptedQueuePool
+            kwargs["pool_size"] = 1
+            kwargs["max_overflow"] = 0
+            candidate = _shared_memory_url(candidate)
+        built = create_async_engine(candidate, **kwargs)
+        if memory:
+            _hold_memory_database(built)
+        return built
+
+    # Refused: an unknown dialect, a driver that is not installed or not async,
+    # or a query value the driver or SQLite cannot use.
+    engine = _use_url(url, build)
     if sqlite:
         assert busy_timeout_ms is not None
         synchronous = _option_or_default(
@@ -922,40 +937,71 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
     return engine
 
 
-def _raise_unusable_url(url: Any, exc: Exception) -> NoReturn:
-    """Report a broker URL no engine can be built for, credentials masked, as a
-    ConfigurationError caused by ``exc``.
+def _raise_unusable_url(url: Any, exc: Exception, attempt: Callable[[Any], object]) -> NoReturn:
+    """Report ``url``, which ``attempt`` failed on with ``exc``, as a
+    ConfigurationError, credentials and query values masked.
 
-    A query value can hold a secret, so an ``exc`` that repeats one is named by
-    its parameter instead, and left out of the chain.
+    A driver can repeat a query value in its error, lowercased or escaped past
+    any search for it, so nothing raised with the query in the URL reaches the
+    error or its chain. When the URL fails without its query too, that failure
+    is the one reported and chained. Otherwise the query is at fault, and the
+    error names a parameter only when the query has no other.
     """
-    from sqlalchemy.engine import URL
+    from sqlalchemy.engine import URL, make_url
 
-    raw = url.render_as_string(hide_password=True) if isinstance(url, URL) else url
-    shown = _redact_broker_url(raw)
-    detail = str(exc).replace(raw, shown) if isinstance(raw, str) else str(exc)
+    def rendered(value: Any) -> Any:
+        return value.render_as_string(hide_password=True) if isinstance(value, URL) else value
+
     try:
-        query = parse_qsl(urlsplit(raw).query, keep_blank_values=True)
-    except (TypeError, ValueError):
-        query = []
-    echoed = sorted({key for key, value in query if value and value in detail})
-    if echoed:
-        detail = f"query parameter {', '.join(echoed)} has a value it cannot use"
+        parsed = make_url(url)
+    except Exception:  # unparsable: its query starts at the first "?", as make_url reads it
+        text, _, query = str(url).partition("?")
+        bare: Any = text
+        keys = [key for key, _ in parse_qsl(query, keep_blank_values=True)]
+    else:
+        bare = parsed.set(query={})
+        keys = list(parsed.query)
+    cause: Exception | None = exc
+    if keys:
+        try:
+            attempt(bare)
+        except Exception as without_query:
+            cause = without_query
+        else:
+            cause = None
+    if cause is None:
+        failed = type(exc).__name__
+        if len(set(keys)) == 1:
+            detail = f"query parameter {keys[0]} has a value it cannot use"
+        else:
+            detail = "a value in its query string cannot be used"
+    else:
+        failed = type(cause).__name__
+        raw = rendered(bare if keys else url)
+        detail = str(cause).replace(raw, _redact_broker_url(raw)) if raw else str(cause)
     raise ConfigurationError(
-        f"broker URL {shown} cannot be used ({type(exc).__name__}: {detail}). Set an async "
-        "SQLAlchemy URL such as postgresql+asyncpg://... (broker_options url / "
+        f"broker URL {_redact_broker_url(rendered(url))} cannot be used ({failed}: {detail}). "
+        "Set an async SQLAlchemy URL such as postgresql+asyncpg://... (broker_options url / "
         "MODULITH_BROKER_URL) and install its driver."
-    ) from (None if echoed else exc)
+    ) from cause
 
 
 def _shared_memory_url(url: Any) -> Any:
     """Name a private in-memory SQLite database, unique to this engine, so every
     connection the pool opens reaches the same one. A shared-cache URI keeps the
-    database it names; outside URI mode SQLite ignores ``cache=shared``."""
+    database it names; outside URI mode SQLite ignores ``cache=shared``. One that
+    names no database is refused: SQLite would open a file in the current folder."""
     from sqlalchemy.engine import make_url
 
     parsed = make_url(url)
     if _sqlite_uri_mode(parsed) and str(parsed.query.get("cache", "")).lower() == "shared":
+        if not str(parsed.database or "").startswith("file:"):
+            raise ConfigurationError(
+                "an in-memory SQLite database is shared only through a URI that names it, "
+                "such as sqlite+aiosqlite:///file:<name>?mode=memory&cache=shared&uri=true; "
+                "with an empty path or :memory: SQLite opens a file in the current folder "
+                "instead (broker_options url / MODULITH_BROKER_URL)"
+            )
         return parsed
     return parsed.set(database=f"file:modulith-broker-{uuid4().hex}").update_query_dict(
         {"mode": "memory", "cache": "shared", "uri": "true"}
