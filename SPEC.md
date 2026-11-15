@@ -339,9 +339,13 @@ Fields decode by their annotations:
   imported subclass carries decodes as the one its module binds under its
   qualname, as a top-level `event_type` resolves: after a redefinition or an
   `importlib.reload`, the newest class, even for a payload an older one
-  wrote. With none of them bound there, decode runs one garbage collection,
-  which frees any that only lingers (`@dataclass(slots=True)` returns a new
-  class and leaves the one it replaced among the subclasses until one runs),
+  wrote. A class `@dataclass(slots=True)` replaced is never built:
+  `@dataclass(slots=True)` returns a new class and leaves the one it replaced
+  among the subclasses, until a gc cycle runs or, on Python before 3.14,
+  while a method's zero-arg `super()` keeps it alive, and decode tells the
+  two apart by the fields dict they share, with no gc. With none of the
+  others bound there, decode runs one garbage collection, which frees any
+  that only lingers (a class made again and dropped),
   at most once per set of live classes, so a repeated tag cannot make every
   decode collect; several still alive raise `ValueError` naming the
   candidates, since decoding one could hand back the wrong class. The

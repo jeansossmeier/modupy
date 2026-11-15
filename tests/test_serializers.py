@@ -1411,8 +1411,8 @@ def _make_slots_kid() -> Any:
 def test_a_slots_dataclass_subclass_its_module_does_not_bind_decodes_before_gc(
     monkeypatch: pytest.MonkeyPatch, binding: str
 ) -> None:
-    """With no class bound under the qualname to prefer, the tie is settled by
-    one gc cycle, which frees the class @dataclass(slots=True) replaced."""
+    """With no class bound under the qualname to prefer, decode still never builds
+    the class @dataclass(slots=True) replaced, which lingers until a gc cycle."""
     module = types.ModuleType("unbound_slots_" + binding.replace("-", "_"))
     monkeypatch.setitem(sys.modules, module.__name__, module)
     namespace = {
@@ -1441,6 +1441,73 @@ def test_a_slots_dataclass_subclass_its_module_does_not_bind_decodes_before_gc(
     assert carriers == 2
     assert type(restored.twin) is kid
     assert restored.twin == kid(x=1, y=2)
+
+
+def _make_slots_kid_calling_super() -> Any:
+    @dataclass(slots=True)
+    class SuperKid(TwinBase):
+        y: int = 0
+
+        def describe(self) -> str:
+            return f"kid of {super().__repr__()}"
+
+    return SuperKid
+
+
+def _make_slots_twin_calling_super() -> Any:
+    @dataclass(slots=True)
+    class SuperTwin(TwinBase):
+        def describe(self) -> str:
+            return f"twin of {super().__repr__()}"
+
+    return SuperTwin
+
+
+def test_a_slots_dataclass_subclass_calling_super_decodes_with_no_gc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Python < 3.14 the method's zero-arg super() cell keeps the class
+    @dataclass(slots=True) replaced alive, so the gc cycle decode ran could not
+    free it and the tag raised "carried by 2 subclasses"; 3.14 rewrites the cell,
+    and decode needed that gc cycle."""
+    collect = gc.collect
+    collections: list[object] = []
+
+    def counting_collect(*args: int) -> int:
+        collections.append(args)
+        return collect(*args)
+
+    monkeypatch.setattr(gc, "collect", counting_collect)
+    gc.disable()
+    try:
+        kid = _make_slots_kid_calling_super()
+        serializer = JsonEventSerializer(allowed_event_types=[TwinHolder])
+        restored = serializer.deserialize(
+            serializer.serialize(TwinHolder(twin=kid(x=1, y=2))), _fqcn(TwinHolder)
+        )
+    finally:
+        gc.enable()
+
+    assert type(restored.twin) is kid
+    assert restored.twin == kid(x=1, y=2)
+    assert collections == []
+
+
+def test_two_live_slots_dataclass_subclasses_calling_super_still_raise_naming_both() -> None:
+    """Decode skips only the classes @dataclass(slots=True) replaced, so two live
+    classes, none bound under the qualname, still tie."""
+    first, second = _make_slots_twin_calling_super(), _make_slots_twin_calling_super()
+    payload = (
+        b'{"twin":{"__modulith_union_type__":"' + _fqcn(first).encode() + b'","value":{"x":1}}}'
+    )
+
+    with pytest.raises(ValueError, match="carried by 2 subclasses") as excinfo:
+        JsonEventSerializer(allowed_event_types=[TwinHolder]).deserialize(
+            payload, _fqcn(TwinHolder)
+        )
+
+    assert f"0x{id(first):x}" in str(excinfo.value)
+    assert f"0x{id(second):x}" in str(excinfo.value)
 
 
 def test_a_tag_two_live_classes_carry_costs_one_gc_cycle_however_often_it_is_decoded(

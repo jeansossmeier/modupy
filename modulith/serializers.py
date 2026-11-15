@@ -410,10 +410,30 @@ def _tagged_subclasses(base: type, tag: str) -> list[type]:
     return matches
 
 
+def _replaced_by_slots(cls: type, matches: list[type]) -> bool:
+    """Whether ``cls`` is a class ``@dataclass(slots=True)`` replaced by one of
+    ``matches``: the class it returns is built from a copy of the replaced one's
+    ``__dict__``, so it shares its very ``__dataclass_fields__`` dict, and adds
+    ``__slots__``, which the replaced one lacks."""
+    fields = _class_dict(cls).get("__dataclass_fields__")
+    return (
+        fields is not None
+        and "__slots__" not in _class_dict(cls)
+        and any(
+            "__slots__" in _class_dict(match)
+            and _class_dict(match).get("__dataclass_fields__") is fields
+            for match in matches
+        )
+    )
+
+
 def _bound_first(matches: list[type]) -> list[type]:
-    """Only the class the tag's module binds under its qualname, of several, if it is one."""
+    """Only the class the tag's module binds under its qualname, of several, if it is
+    one; never a class ``@dataclass(slots=True)`` replaced by another of them."""
     if len(matches) < 2:
         return matches
+    # A method's zero-arg super() cell keeps the replaced class alive on Python < 3.14.
+    matches = [match for match in matches if not _replaced_by_slots(match, matches)]
     bound = _bound_class(matches[0])
     return [match for match in matches if match is bound] or matches
 
@@ -427,11 +447,11 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     and the subclass it names passes the gate an unlisted event type does
     (``_builds_as_event``) or raises ``TypeError``, with no code of any
     subclass run on the way. Of several subclasses carrying the same tag,
-    the class the tag's module binds under its qualname is built, as the
-    top-level ``event_type`` resolves; with none bound there, one gc cycle
-    frees any that only linger (``@dataclass(slots=True)`` leaves the class
-    it replaced among the subclasses until one runs), at most once per set
-    of live classes so a repeated tag cannot make every decode collect.
+    one ``@dataclass(slots=True)`` replaced is never built, and the class the
+    tag's module binds under its qualname is, as the top-level ``event_type``
+    resolves; with none bound there, one gc cycle frees any that only linger
+    (a class made again and dropped), at most once per set of live classes so
+    a repeated tag cannot make every decode collect.
     Several still alive then raise ``ValueError``: decoding one of them
     silently could hand back the wrong class.
 
