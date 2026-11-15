@@ -934,6 +934,10 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
             )
             if max_overflow is not None:
                 kwargs["max_overflow"] = max_overflow
+            # A connection the server closed (a restart, or on SQLAlchemy 2.0 a
+            # cancel that lands while the pool discards it) is replaced at
+            # checkout instead of failing the next call.
+            kwargs["pool_pre_ping"] = True
         else:
             # One connection holds the whole database, so it must never be handed
             # to two callers at once (StaticPool does: a claim's BEGIN IMMEDIATE
@@ -1018,8 +1022,8 @@ def _shared_memory_url(url: Any) -> Any:
     connection the pool opens reaches the same one. A shared-cache URI keeps the
     database it names; outside URI mode SQLite ignores ``cache=shared``. One whose
     path does not start with ``file:`` is refused: in a URI SQLite opens any other
-    path, ``:memory:`` included, as a file, and SQLAlchemy cannot build an empty
-    path at all."""
+    path as a file, ``:memory:`` as one named ``:memory:?cache=shared`` and an
+    empty path as one named ``?cache=shared``."""
     from sqlalchemy.engine import make_url
 
     parsed = make_url(url)
@@ -1029,8 +1033,8 @@ def _shared_memory_url(url: Any) -> Any:
                 "an in-memory SQLite database is shared only through a URI whose path "
                 "starts with file:, such as "
                 "sqlite+aiosqlite:///file:<name>?mode=memory&cache=shared&uri=true; "
-                "in a URI SQLite opens any other path, :memory: included, as a file, and "
-                "an empty path names no database (broker_options url / MODULITH_BROKER_URL)"
+                "in a URI SQLite opens any other path, :memory: and an empty one included, "
+                "as a file (broker_options url / MODULITH_BROKER_URL)"
             )
         return parsed
     return parsed.set(database=f"file:modulith-broker-{uuid4().hex}").update_query_dict(

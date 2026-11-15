@@ -730,6 +730,14 @@ This has two consequences:
 
 modupy logs one warning the first time a call arrives from a second loop.
 
+**Closed connections.** On PostgreSQL and MySQL, the engine modupy builds from
+the broker URL tests a pooled connection each time a call takes it
+(`pool_pre_ping`, one round trip) and replaces one the server has closed. So
+neither a database restart nor, on SQLAlchemy 2.0, a call cancelled while its
+connection was being discarded fails the next call. An engine you build
+yourself and pass as `DatabaseBroker(engine=...)` is used as you built it;
+give `create_async_engine` `pool_pre_ping=True` for the same.
+
 The database broker needs `FOR UPDATE SKIP LOCKED` to claim messages: MySQL
 8.0.1 or newer, or MariaDB 10.6 or newer. A consumer connected to an older
 server fails at startup with a `ConfigurationError` that prints the server's

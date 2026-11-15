@@ -1044,6 +1044,63 @@ async def test_a_loop_takeover_ends_the_abandoned_connections_server_session_wit
         gc.enable()
 
 
+async def test_a_pooled_connection_the_server_closed_does_not_fail_the_next_call(
+    broker_engine: Any,
+) -> None:
+    """A database restart leaves the pool holding connections the server has
+    closed (as does, on SQLAlchemy 2.0, a cancel while one is being discarded);
+    the engine built from the URL must replace one at checkout, not fail on it."""
+    from sqlalchemy import text
+
+    postgres = broker_engine.dialect.name == "postgresql"
+    schema = (broker_engine.get_execution_options().get("schema_translate_map") or {}).get(None)
+    broker = DatabaseBroker(
+        broker_engine.url.render_as_string(hide_password=False),
+        engine_options={
+            "pool_size": 1,
+            "max_overflow": 0,
+            **({"schema": schema} if schema else {}),
+        },
+    )
+    try:
+        await broker.subscribe([_TARGET], "g")
+        async with broker.engine.connect() as conn:
+            session = (
+                await conn.execute(
+                    text("SELECT pg_backend_pid()" if postgres else "SELECT CONNECTION_ID()")
+                )
+            ).scalar_one()
+        live = -1
+        async with broker_engine.connect() as admin:
+            if postgres:
+                await admin.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": session})
+            else:
+                await admin.execute(text(f"KILL {int(session)}"))
+            for _ in range(50):  # the server ends the session just after it is told to
+                live = (
+                    await admin.execute(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity WHERE pid = :pid"
+                            if postgres
+                            else "SELECT count(*) FROM information_schema.processlist WHERE id = :pid"
+                        ),
+                        {"pid": session},
+                    )
+                ).scalar_one()
+                if live == 0:
+                    break
+                await asyncio.sleep(0.1)
+        assert live == 0
+
+        await broker.subscribe([_TARGET], "g")
+        payload = JsonEventSerializer().serialize(WidgetCreated(name="w"))
+        await broker.publish(_TARGET, payload, {"event_type": _EVENT_TYPE})
+        rows = await broker.claim_batch("g", batch_size=10, consumer_name="c")
+        assert [row["payload"] for row in rows] == [payload]
+    finally:
+        await broker.close()
+
+
 @pytest.mark.parametrize("broker_engine", ["mysql"], indirect=True)
 @pytest.mark.parametrize(
     ("reported", "version", "minimum"),
