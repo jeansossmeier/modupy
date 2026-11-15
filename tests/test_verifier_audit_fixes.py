@@ -2853,3 +2853,55 @@ def test_a_star_of_a_module_whose_del_may_not_run_counts_where_either_way_agrees
     assert [v.message.split(" from ")[0] for v in violations] == [
         "orders imports type(s) Charlie, Delta, Echo"
     ]
+
+
+def test_a_literal_all_sorted_read_or_changed_by_a_function_never_run_stays_literal(
+    make_fake_app,
+) -> None:
+    """A literal ``__all__`` the module sorts in place (``m1``), changes only
+    in a function the file never names (``m2``) or only reads (``m3``)
+    still lists the same names, so its star rebinds the plain markers
+    imported before it to FastAPI's; verify read each as built some other
+    way and kept the plain ones. A function the module calls does change
+    it (``m4``), and a tuple has no ``sort``, so its module fails (``m5``)."""
+    plain = "".join(
+        f"class {name}:\n    def __init__(self, *a, **k): ...\n"
+        for name in ("Depends", "Security", "Dep3", "Dep4", "Dep5")
+    )
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo
+
+        from .plain import Dep3, Dep4, Dep5, Depends, Security
+        from .m1 import *
+        from .m2 import *
+        from .m3 import *
+        from .m4 import *
+        from .m5 import *
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, Security()]): ...
+        def c(charlie: Annotated[Charlie, Dep3()]): ...
+        def d(delta: Annotated[Delta, Dep4()]): ...
+        def e(echo: Annotated[Echo, Dep5()]): ...
+        """,
+        extra_files={
+            "orders/plain.py": plain,
+            "orders/m1.py": "from fastapi import Depends, Query\n"
+            "__all__ = ['Query', 'Depends']\n__all__.sort()\n",
+            "orders/m2.py": "from fastapi import Query, Security\n"
+            "__all__ = ['Query', 'Security']\ndef more():\n    __all__.append('X')\n",
+            "orders/m3.py": "from fastapi import Depends as Dep3\n"
+            "__all__ = ['Dep3']\nfirst = __all__[0]\nat = __all__.index('Dep3')\n",
+            "orders/m4.py": "from fastapi import Depends as Dep4\n"
+            "__all__ = ['Dep4']\ndef less():\n    __all__.remove('Dep4')\nless()\n",
+            "orders/m5.py": "from fastapi import Depends as Dep5\n__all__ = ('Dep5',)\n__all__.sort()\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Delta, Echo"
+    ]

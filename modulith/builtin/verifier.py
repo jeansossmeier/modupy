@@ -1928,14 +1928,18 @@ class _Names(ast.NodeVisitor):
             outer: _Scope | None = scope
             while outer is not None and outer is not where:
                 outer = outer.parent
-            named = False
-            around: _Scope | None = where
-            while around is not None and not named:
-                function, method = self._function_names.get(around, ("", False))
-                named = function in self._loads or (method and function in self._attribute_loads)
-                around = around.parent
-            if outer is where or named:
+            if outer is where or self._named(where):
                 return True
+        return False
+
+    def _named(self, scope: _Scope | None) -> bool:
+        """Whether the file names the function whose body is *scope*, or one
+        around it, so its code may call it (see ``_rebinds``)."""
+        while scope is not None:
+            function, method = self._function_names.get(scope, ("", False))
+            if function in self._loads or (method and function in self._attribute_loads):
+                return True
+            scope = scope.parent
         return False
 
     def _import(
@@ -2075,7 +2079,7 @@ class _Names(ast.NodeVisitor):
 
     @functools.cached_property
     def _all(self) -> tuple[bool, set[str] | None]:
-        return _literal_all(self._tree)
+        return _literal_all(self._tree, lambda node: self._named(self.scopes.get(node)))
 
     def _module_lookup(
         self, parts: tuple[str, ...], kept: bool = False
@@ -2697,11 +2701,15 @@ def _unquoted(annotation: ast.expr) -> ast.expr:
     return annotation
 
 
-def _literal_all(tree: ast.Module) -> tuple[bool, set[str] | None]:
+def _literal_all(
+    tree: ast.Module, may_run: Callable[[ast.FunctionDef | ast.AsyncFunctionDef], bool]
+) -> tuple[bool, set[str] | None]:
     """Whether the module *tree* binds ``__all__``, and the names it holds
     when only literal lists or tuples of strings build it, assigned, ``+=``,
-    ``.append``ed or ``.extend``ed at the top level; None for one built or
-    changed any other way."""
+    ``.append``ed or ``.extend``ed at the top level, a list sorted or reversed
+    there in place too; None for one built or changed any other way, by any
+    other statement of the module's code or of a function that *may_run*,
+    though reading it (``__all__[0]``, ``.count``, ``.index``) changes nothing."""
 
     def strings(node: ast.expr | None) -> list[str] | None:
         if not isinstance(node, ast.List | ast.Tuple):
@@ -2715,15 +2723,16 @@ def _literal_all(tree: ast.Module) -> tuple[bool, set[str] | None]:
         return isinstance(node, ast.Name) and node.id == "__all__"
 
     names: set[str] | None = None
+    is_list = False
     read: set[ast.stmt] = set()
     for stmt in tree.body:
         value: list[str] | None = None
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and is_all(stmt.targets[0]):
             if (value := strings(stmt.value)) is not None:
-                names = set(value)
+                names, is_list = set(value), isinstance(stmt.value, ast.List)
         elif isinstance(stmt, ast.AnnAssign) and is_all(stmt.target):
             if (value := strings(stmt.value)) is not None:
-                names = set(value)
+                names, is_list = set(value), isinstance(stmt.value, ast.List)
         elif isinstance(stmt, ast.AugAssign) and is_all(stmt.target) and names is not None:
             if isinstance(stmt.op, ast.Add) and (value := strings(stmt.value)) is not None:
                 names.update(value)
@@ -2733,14 +2742,16 @@ def _literal_all(tree: ast.Module) -> tuple[bool, set[str] | None]:
             and isinstance(call.func, ast.Attribute)
             and is_all(call.func.value)
             and names is not None
-            and len(call.args) == 1
             and not call.keywords
         ):
-            if call.func.attr == "extend":
-                value = strings(call.args[0])
-            elif call.func.attr == "append" and isinstance(call.args[0], ast.Constant):
-                if isinstance(call.args[0].value, str):
-                    value = [call.args[0].value]
+            method, args = call.func.attr, call.args
+            if method == "extend" and len(args) == 1:
+                value = strings(args[0])
+            elif method == "append" and len(args) == 1 and isinstance(args[0], ast.Constant):
+                if isinstance(args[0].value, str):
+                    value = [args[0].value]
+            elif method in ("sort", "reverse") and not args and is_list:
+                value = []
             if value is not None:
                 names.update(value)
         if value is not None:
@@ -2748,10 +2759,21 @@ def _literal_all(tree: ast.Module) -> tuple[bool, set[str] | None]:
     for stmt in tree.body:
         if stmt in read:
             continue
-        for node in ast.walk(stmt):
+        nodes: list[ast.AST] = [stmt]
+        while nodes:
+            node = nodes.pop()
             touched = (
                 (isinstance(node, ast.Name) and is_all(node) and not isinstance(node.ctx, ast.Load))
-                or (isinstance(node, ast.Attribute | ast.Subscript) and is_all(node.value))
+                or (
+                    isinstance(node, ast.Attribute)
+                    and is_all(node.value)
+                    and node.attr not in ("count", "index")
+                )
+                or (
+                    isinstance(node, ast.Subscript)
+                    and is_all(node.value)
+                    and not isinstance(node.ctx, ast.Load)
+                )
                 or (isinstance(node, ast.Global) and "__all__" in node.names)
                 or (
                     isinstance(node, ast.alias)
@@ -2760,6 +2782,10 @@ def _literal_all(tree: ast.Module) -> tuple[bool, set[str] | None]:
             )
             if touched:
                 return True, None
+            children = list(ast.iter_child_nodes(node))
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and not may_run(node):
+                children = [child for child in children if child not in node.body]
+            nodes.extend(children)
     return names is not None, names
 
 
