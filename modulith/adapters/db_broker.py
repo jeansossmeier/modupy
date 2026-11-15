@@ -161,6 +161,8 @@ from modulith import (
 )
 
 from ..config import (
+    _ENV_FALSE,
+    _ENV_TRUE,
     DEFAULT_BROKER_DB_FILENAME,
     DEFAULT_MAX_PAYLOAD_BYTES,
     DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
@@ -857,6 +859,82 @@ def _install_sqlite_pragmas(engine: Any, busy_timeout_ms: int, synchronous: str)
         cursor.close()
 
 
+@functools.cache
+def _checkin_safe_pool() -> Any:
+    """The pool class of the PostgreSQL and MySQL engines modupy builds.
+
+    A cancel can reach a call while the pool closes a connection it was about
+    to hand the call (an anyio cancel scope delivers it again inside the
+    asyncpg or aiomysql close). SQLAlchemy then leaves that connection's slot
+    checked out until the garbage collector frees it, so a full pool makes the
+    next call wait ``pool_timeout`` and fail: on 2.0 whether the connection
+    check failed or was itself interrupted, on 2.1 only after the check found
+    the connection closed. This pool's records return the slot in both cases.
+    """
+    import sqlalchemy
+    from sqlalchemy.exc import DisconnectionError
+    from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
+    from sqlalchemy.pool.base import _ConnectionRecord
+
+    sqlalchemy_20 = sqlalchemy.__version__.startswith("2.0.")
+
+    class Record(_ConnectionRecord):
+        def invalidate(self, e: BaseException | None = None, soft: bool = False) -> None:
+            try:
+                super().invalidate(e, soft)
+            except BaseException:
+                if sqlalchemy_20:
+                    # The close closed the connection before raising the cancel.
+                    self.dbapi_connection = None
+                if isinstance(e, DisconnectionError) and self.fairy_ref is not None:
+                    # The check at checkout found the connection closed, and
+                    # nothing else returns the slot when its close raises.
+                    self.checkin()
+                raise
+
+        def _checkin_failed(self, err: BaseException, _fairy_was_created: bool = True) -> None:
+            try:
+                self.invalidate(e=err)
+            finally:
+                self.checkin(_fairy_was_created=_fairy_was_created)
+
+    class Pool(AsyncAdaptedQueuePool):
+        def _create_connection(self) -> ConnectionPoolEntry:
+            return Record(self)
+
+    return Pool
+
+
+def _create_server_engine(url: Any, pre_ping: bool, **kwargs: Any) -> Any:
+    """``create_async_engine`` for a PostgreSQL or MySQL engine modupy builds.
+
+    With ``pre_ping``, the pool tests a connection each time a call takes it
+    and replaces one the server has closed. On asyncpg the test is one round
+    trip, ``SELECT 1`` as a simple query outside a transaction, where
+    SQLAlchemy's opens and rolls back a transaction around its query (three);
+    when it fails, SQLAlchemy's own test runs and tells a closed connection
+    from any other error.
+    """
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine(
+        url, poolclass=_checkin_safe_pool(), pool_pre_ping=pre_ping, **kwargs
+    )
+    dialect: Any = engine.dialect
+    if pre_ping and dialect.driver == "asyncpg":
+        sqlalchemy_ping = dialect.do_ping
+
+        def do_ping(dbapi_connection: Any) -> bool:
+            try:
+                dbapi_connection.run_async(lambda connection: connection.execute("SELECT 1"))
+            except Exception:
+                return bool(sqlalchemy_ping(dbapi_connection))
+            return True
+
+        dialect.do_ping = do_ping
+    return engine
+
+
 def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
     """Build the async engine, applying dialect-appropriate options resolved
     ``MODULITH_BROKER_<KEY>`` env var > ``[tool.modulith.broker_options]``
@@ -865,7 +943,9 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
     environment without editing pyproject.
 
     - Postgres / MySQL: ``pool_size`` / ``max_overflow`` size the connection
-      pool (both optional; omitted -> SQLAlchemy's QueuePool defaults).
+      pool (both optional; omitted -> SQLAlchemy's QueuePool defaults);
+      ``pool_pre_ping`` (default true) tests a connection at checkout, see
+      ``_create_server_engine``.
     - File-backed SQLite: defaults to ``pool_size=1, max_overflow=0`` (one
       writer); WAL + ``busy_timeout`` are installed per connection. Pass a
       SQLAlchemy ``URL`` object (not ``str(URL)``) when the path may contain
@@ -935,10 +1015,10 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
             )
             if max_overflow is not None:
                 kwargs["max_overflow"] = max_overflow
-            # A connection the server closed (a restart, or on SQLAlchemy 2.0 a
-            # cancel that lands while the pool discards it) is replaced at
-            # checkout instead of failing the next call.
-            kwargs["pool_pre_ping"] = True
+            pre_ping = _opt_bool(
+                _broker_opt(opts, "pool_pre_ping", "POOL_PRE_PING"), "pool_pre_ping"
+            )
+            return _create_server_engine(candidate, pre_ping is not False, **kwargs)
         else:
             # One connection holds the whole database, so it must never be handed
             # to two callers at once (StaticPool does: a claim's BEGIN IMMEDIATE
@@ -3380,6 +3460,17 @@ def _opt_int(value: Any, key: str) -> int | None:
         return int(value)
     except ValueError as exc:
         raise ConfigurationError(f"{_option_label(key)} must be an integer, got {value!r}") from exc
+
+
+def _opt_bool(value: Any, key: str) -> bool | None:
+    """The broker option ``key``'s value as a bool, or None when absent: a
+    boolean, or a string spelled as a boolean environment variable is
+    (``true``/``false``, ``1``/``0``, ``yes``/``no``, any case)."""
+    if value is None or type(value) is bool:
+        return value
+    if type(value) is str and value.strip().lower() in _ENV_TRUE + _ENV_FALSE:
+        return value.strip().lower() in _ENV_TRUE
+    raise ConfigurationError(f"{_option_label(key)} must be true or false, got {value!r}")
 
 
 def _consumer_option(

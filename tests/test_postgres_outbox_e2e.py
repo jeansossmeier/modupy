@@ -474,6 +474,9 @@ async def _wait_until_blocked_on_a_lock(engine) -> None:
             ).scalar_one()
             if waiting:
                 return
+            # pg_stat_activity lists only the backends that existed at the
+            # transaction's first read, and the write may connect after it.
+            await conn.rollback()
             await asyncio.sleep(0.01)
     raise AssertionError("no backend ever blocked on the row lock")
 

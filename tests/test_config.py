@@ -1852,6 +1852,8 @@ def test_hint_for_options_naming_no_broker_says_which_brokers_read_it(
         ("orphan_replay_policy", "bogus"),
         ("busy_timeout_ms", 0),
         ("busy_timeout_ms", True),
+        ("pool_pre_ping", "false"),
+        ("pool_pre_ping", 1),
         ("no_subscriber_wait_timeout_seconds", 0),
         ("no_subscriber_wait_poll_interval_ms", float("nan")),
         ("orphan_retention_seconds", -1),
@@ -1884,6 +1886,7 @@ def test_database_broker_options_accept_documented_valid_values() -> None:
             "no_subscriber_policy": "wait",
             "orphan_replay_policy": "first_groups",
             "busy_timeout_ms": 5000,
+            "pool_pre_ping": False,
             "no_subscriber_wait_timeout_seconds": 30.0,
             "no_subscriber_wait_poll_interval_ms": 100.0,
             "orphan_retention_seconds": 86400.0,
@@ -1895,6 +1898,19 @@ def test_database_broker_options_accept_documented_valid_values() -> None:
     assert cfg.broker == "database"
     assert cfg.broker_options["completion_mode"] == "mark"
     assert cfg.broker_options["schema"] == "mod_test"
+    assert cfg.broker_options["pool_pre_ping"] is False
+
+
+@pytest.mark.parametrize("value", ["false", "yes", 0, None])
+def test_broker_and_outbox_pool_pre_ping_must_be_true_or_false(value: object) -> None:
+    with pytest.raises(
+        ConfigurationError, match=r"broker_options\.pool_pre_ping must be true or false"
+    ):
+        load_configuration(broker="database", broker_options={"pool_pre_ping": value})
+    with pytest.raises(
+        ConfigurationError, match=r"outbox_options\.pool_pre_ping must be true or false"
+    ):
+        load_configuration(outbox_options={"pool_pre_ping": value})
 
 
 @pytest.mark.parametrize("key", [" orders.Placed ", "database:orders.Placed", " database: orders "])
@@ -2281,6 +2297,7 @@ _ALL_OUTBOX_OPTIONS = {
     "max_retry_backoff_seconds": 4,
     "completion_mode": "delete",
     "sqlite_wal": True,
+    "pool_pre_ping": False,
 }
 
 

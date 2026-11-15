@@ -526,7 +526,10 @@ class Runtime:
         database to WAL journal mode on every connection of the engine built
         here. Any other database ignores it, so one pyproject can serve a
         SQLite development setup and a Postgres deployment; unset, the
-        database's journal mode is never touched.
+        database's journal mode is never touched. On PostgreSQL and MySQL the
+        engine tests a pooled connection each time it takes one and replaces
+        one the server has closed; ``outbox_options.pool_pre_ping = false``
+        turns that off.
         ``outbox.shutdown()`` disposes the store and its engine: process-topology
         workers reach it through ``Runtime.shutdown``, a single-process app
         calls it directly.
@@ -565,6 +568,7 @@ class Runtime:
         from sqlalchemy.exc import SQLAlchemyError
         from sqlalchemy.ext.asyncio import create_async_engine
 
+        from .adapters.db_broker import _create_server_engine
         from .adapters.postgres_outbox import PostgresPublicationStore
         from .serializers import JsonEventSerializer
 
@@ -572,10 +576,13 @@ class Runtime:
             bus = self._event_bus
         try:
             outbox_url = _sqlalchemy_url(cfg.outbox_url)
-            # A connection the server closed (a restart) is replaced at checkout
-            # instead of failing the next call; the lock pool copies the setting.
-            engine = create_async_engine(
-                outbox_url, pool_pre_ping=outbox_url.get_backend_name() != "sqlite"
+            # The advisory-lock pool copies this engine's pool class and check.
+            engine = (
+                create_async_engine(outbox_url)
+                if outbox_url.get_backend_name() == "sqlite"
+                else _create_server_engine(
+                    outbox_url, cfg.outbox_options.get("pool_pre_ping", True)
+                )
             )
         except (ImportError, ValueError, SQLAlchemyError) as exc:
             # An unknown dialect, an uninstalled driver or an unparsable URL.

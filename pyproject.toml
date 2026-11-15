@@ -85,7 +85,9 @@ postgres = [
     "sqlalchemy[asyncio]>=2.0,<3.0",
     "asyncpg>=0.29,<1.0",
     "alembic>=1.13,<2.0",
-    "psycopg[binary]>=3.1,<4.0",
+    # 3.3.9: on SQLAlchemy 2.0, older releases turn a cancel that reaches the
+    # pool's connection check into ProgrammingError ("can't change 'autocommit'").
+    "psycopg[binary]>=3.3.9,<4.0",
 ]
 
 # Redis Streams broker. An explicit networked alternative to the local SHM
@@ -241,7 +243,8 @@ integration = [
     # aiomysql needs cryptography to auth against MySQL 8 (caching_sha2_password);
     # bound and verification as in the `database` extra.
     "cryptography>=41.0,<51.0",
-    "psycopg[binary]>=3.1,<4.0",
+    # Bound as in the `postgres` extra.
+    "psycopg[binary]>=3.3.9,<4.0",
     # Capped like the `database` extra: aiomysql breaks on PyMySQL >= 1.2.1.
     "pymysql>=1.1,<1.2.1",
 ]
