@@ -1054,8 +1054,11 @@ def _decode_or_keep(
         return value
 
 
-# A date part ``fromisoformat`` takes, its one-character separator, then hour 24.
-_HOUR_24 = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8}|[0-9]{4}-?W[0-9]{2}(?:-?[0-9])?).24")
+# A date part ``fromisoformat`` takes, its one-character separator (any, a newline
+# included), then hour 24.
+_HOUR_24 = re.compile(
+    r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8}|[0-9]{4}-?W[0-9]{2}(?:-?[0-9])?).24", re.DOTALL
+)
 
 
 def _datetime_from_iso(value: Any) -> datetime:

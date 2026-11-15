@@ -1440,6 +1440,13 @@ _HOUR_24 = [
     "20240506T240000",
     "2024-W19-1T24:00",
     "2024-W19-24:00",
+    # Python 3.14 takes any one character as the separator, a newline included.
+    "2024-05-06\n24:00",
+    "20240506\n240000",
+    "2024-W19-1\n24",
+    "2024-05-06\r24:00",
+    "2024-05-06\x0024:00",
+    "2024-05-06\u202824:00",
 ]
 
 
@@ -1485,6 +1492,7 @@ def test_an_hour_24_key_of_a_datetime_or_str_keyed_dict_stays_its_string(text: s
         "2024-05-06T00:00:00+05:24",
         "2024-05-06T12:24",
         "2024-05-06T00:24",
+        "2024-05-06\n00:00",
     ],
 )
 def test_a_24_outside_the_hour_still_decodes(text: str) -> None:
