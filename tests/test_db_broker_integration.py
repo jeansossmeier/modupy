@@ -1039,10 +1039,42 @@ async def test_a_loop_takeover_ends_the_abandoned_connections_server_session_wit
                 live = result.scalar_one()
                 if live == 0:
                     break
+                # pg_stat_activity lists the sessions of the transaction's first read.
+                await conn.rollback()
                 await asyncio.sleep(0.1)
         assert live == 0
     finally:
         gc.enable()
+
+
+async def _end_session(broker_engine: Any, session: int) -> None:
+    """Have the server end ``session`` and wait until it has."""
+    from sqlalchemy import text
+
+    postgres = broker_engine.dialect.name == "postgresql"
+    live = -1
+    async with broker_engine.connect() as admin:
+        if postgres:
+            await admin.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": session})
+        else:
+            await admin.execute(text(f"KILL {int(session)}"))
+        for _ in range(50):  # the server ends the session just after it is told to
+            live = (
+                await admin.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE pid = :pid"
+                        if postgres
+                        else "SELECT count(*) FROM information_schema.processlist WHERE id = :pid"
+                    ),
+                    {"pid": session},
+                )
+            ).scalar_one()
+            if live == 0:
+                break
+            # pg_stat_activity lists the sessions of the transaction's first read.
+            await admin.rollback()
+            await asyncio.sleep(0.1)
+    assert live == 0
 
 
 async def test_a_pooled_connection_the_server_closed_does_not_fail_the_next_call(
@@ -1071,27 +1103,7 @@ async def test_a_pooled_connection_the_server_closed_does_not_fail_the_next_call
                     text("SELECT pg_backend_pid()" if postgres else "SELECT CONNECTION_ID()")
                 )
             ).scalar_one()
-        live = -1
-        async with broker_engine.connect() as admin:
-            if postgres:
-                await admin.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": session})
-            else:
-                await admin.execute(text(f"KILL {int(session)}"))
-            for _ in range(50):  # the server ends the session just after it is told to
-                live = (
-                    await admin.execute(
-                        text(
-                            "SELECT count(*) FROM pg_stat_activity WHERE pid = :pid"
-                            if postgres
-                            else "SELECT count(*) FROM information_schema.processlist WHERE id = :pid"
-                        ),
-                        {"pid": session},
-                    )
-                ).scalar_one()
-                if live == 0:
-                    break
-                await asyncio.sleep(0.1)
-        assert live == 0
+        await _end_session(broker_engine, session)
 
         await broker.subscribe([_TARGET], "g")
         payload = JsonEventSerializer().serialize(WidgetCreated(name="w"))
@@ -1232,11 +1244,7 @@ async def test_a_call_cancelled_while_the_pool_drops_a_closed_connection_frees_i
                     text("SELECT pg_backend_pid()" if postgres else "SELECT CONNECTION_ID()")
                 )
             ).scalar_one()
-        async with broker_engine.connect() as admin:
-            await admin.execute(
-                text(f"SELECT pg_terminate_backend({session})" if postgres else f"KILL {session}")
-            )
-            await admin.commit()
+        await _end_session(broker_engine, session)
         await asyncio.sleep(0.3)  # the driver reads the server's close
         gc.collect()
         gc.disable()  # the collector frees a stranded slot whenever it runs
