@@ -498,13 +498,21 @@ events to the listener, with the value unchanged:
   - Two keys JSON wrote as one string: the dict with one entry, the last.
     This release's consumers read the row the same way.
   - Two keys the key type decodes as one, in a concrete `dict` (also inside
-    a `list`, a `tuple`, an `Optional` or another `dict`): the dict with one
-    of the two entries dropped. This release's consumers raise on the row,
-    so it dead-letters: drain such rows before upgrading.
-  - Two keys the key type decodes as one, in a `Mapping`, `MutableMapping`,
-    `defaultdict` or `OrderedDict` field, in a dict inside a `Sequence` or
-    in a `TypedDict`: both entries, with their string keys. This release's consumers deliver
-    the row the same way, with a WARNING.
+    a `list`, a `tuple`, an `Optional`, a union, a dataclass or another
+    `dict`): the dict with one of the two entries dropped. This release's
+    consumers raise on the row, so it dead-letters: drain such rows before
+    upgrading.
+  - Two keys the key type decodes as one, inside an abstract collection,
+    whatever it names, or a `TypedDict` (a `Mapping`, `MutableMapping`,
+    `defaultdict` or `OrderedDict` field, an `Optional` one, a dict inside a
+    `Sequence` or `Iterable`, a `Mapping` inside a `dict`, a dataclass or
+    `TypedDict` inside a `Sequence`, a `TypedDict` field): both entries, with
+    their string keys. This release's consumers deliver the row the same
+    way, with a WARNING, also where a union in it holds the dict and its
+    other members reject it (`Sequence[dict[int, X] | int]`). Where another
+    member takes the dict as it is (`str` in a `Sequence[dict[int, X] | str]`,
+    or a `dict[str, X]` member), they deliver it the same way without a
+    WARNING, as that member takes any dict the other one rejects.
 - In a field declared as a dataclass, or in an item, a value or a
   `TypedDict` key declared as one, a value of a subclass of it that
   `@dataclass` did not decorate itself and that is not marked `@event`,
@@ -601,12 +609,16 @@ Rows already stored decode as before, except:
 - A nested subclass tag that two imported subclasses carry now decodes where
   0.13.2 raised `ValueError` ("carried by 2 subclasses"), as the one its
   module binds under its qualname, or else as the only one left after one
-  garbage collection. So a `@dataclass(slots=True)` subclass decodes before
-  a gc cycle frees the class it replaced (0.13.2 raised until one ran), and
-  after a redefinition or `importlib.reload` the newest class decodes, even
-  for a payload an older one wrote (0.13.2 raised even after a gc cycle).
-  Several live classes, none bound there (a class a function defines, made
-  twice and both kept), still raise.
+  garbage collection. A class `@dataclass(slots=True)` replaced is never
+  built, so a `@dataclass(slots=True)` subclass decodes with no gc cycle
+  (0.13.2 raised until one ran), also one that something keeps the replaced
+  class alive for, where 0.13.2 raised even after a gc cycle: a base that
+  keeps a registry of its subclasses, or, on Python before 3.14, a method
+  calling zero-arg `super()`. After a redefinition or
+  `importlib.reload` the newest class decodes, even for a payload an older
+  one wrote (0.13.2 raised even after a gc cycle). Several live classes,
+  none bound there (a class a function defines, made twice and both kept),
+  still raise.
 - A `datetime` or `date` string with hour 24 raises `ValueError` on every
   Python version, so the consumer dead-letters the row, where a 0.13.2
   consumer on Python 3.14 delivered the next midnight (on 3.11 to 3.13 it
@@ -635,13 +647,15 @@ Rows already stored decode as before, except:
   `dict`. Deploy consumers that know a new Enum member or field before
   producers that send it.
 - A concrete `dict` whose keys its key type decodes as one key (`"07"` and
-  `"7"` in a `dict[int, X]`, also inside a `list`, a `tuple`, an `Optional`
-  or another `dict`) raises `ValueError` naming both, so the consumer
-  dead-letters the row, where 0.13.2 delivered the dict with one entry
-  dropped. In any abstract collection (a `Mapping[int, X]`, a
-  `Sequence[dict[int, X]]`) or a `TypedDict`, such a row is delivered as its parsed JSON,
-  both entries with their string keys, as 0.13.2 delivered it, with one
-  WARNING per annotation.
+  `"7"` in a `dict[int, X]`, also inside a `list`, a `tuple`, an `Optional`,
+  a union, a dataclass or another `dict`) raises `ValueError` naming both,
+  so the consumer dead-letters the row, where 0.13.2 delivered the dict with
+  one entry dropped. In any abstract collection (a `Mapping[int, X]`, a
+  `Sequence[dict[int, X]]`, a `Sequence[dict[int, X] | int]`) or a
+  `TypedDict`, such a row is delivered as its parsed JSON, both entries with
+  their string keys, as 0.13.2 delivered it, with one WARNING per
+  annotation; where a union member there takes the dict as it is (`str`, a
+  `dict[str, X]`), the same way but with no WARNING.
 - A nested subclass tag naming a class that `@dataclass` did not decorate
   itself and that is not marked `@event`, itself or through a base, raises
   `TypeError` before any of the class's code runs, with `allowed_event_types`

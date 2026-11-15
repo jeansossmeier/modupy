@@ -124,6 +124,7 @@ _ABSTRACT_CONTAINERS: dict[Any, type] = {
 # Declared types whose decode raises on a value it cannot rebuild (with Enum
 # subclasses and dataclasses): serialize refuses such a value up front.
 _DECODE_MAY_REJECT = frozenset({int, float, datetime, date, UUID, Decimal})
+_JSON_SCALARS = frozenset({str, int, float, bool})
 
 # Modules whose classes no dataclass stands in for: builtins, containers, the
 # types decode parses from a string, and typing's special forms.
@@ -410,10 +411,30 @@ def _tagged_subclasses(base: type, tag: str) -> list[type]:
     return matches
 
 
+def _replaced_by_slots(cls: type, matches: list[type]) -> bool:
+    """Whether ``cls`` is a class ``@dataclass(slots=True)`` replaced by one of
+    ``matches``: the class it returns is built from a copy of the replaced one's
+    ``__dict__``, so it shares its very ``__dataclass_fields__`` dict, and adds
+    ``__slots__``, which the replaced one lacks."""
+    fields = _class_dict(cls).get("__dataclass_fields__")
+    return (
+        fields is not None
+        and "__slots__" not in _class_dict(cls)
+        and any(
+            "__slots__" in _class_dict(match)
+            and _class_dict(match).get("__dataclass_fields__") is fields
+            for match in matches
+        )
+    )
+
+
 def _bound_first(matches: list[type]) -> list[type]:
-    """Only the class the tag's module binds under its qualname, of several, if it is one."""
+    """Only the class the tag's module binds under its qualname, of several, if it is
+    one; never a class ``@dataclass(slots=True)`` replaced by another of them."""
     if len(matches) < 2:
         return matches
+    # A method's zero-arg super() cell keeps the replaced class alive on Python < 3.14.
+    matches = [match for match in matches if not _replaced_by_slots(match, matches)]
     bound = _bound_class(matches[0])
     return [match for match in matches if match is bound] or matches
 
@@ -427,11 +448,11 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     and the subclass it names passes the gate an unlisted event type does
     (``_builds_as_event``) or raises ``TypeError``, with no code of any
     subclass run on the way. Of several subclasses carrying the same tag,
-    the class the tag's module binds under its qualname is built, as the
-    top-level ``event_type`` resolves; with none bound there, one gc cycle
-    frees any that only linger (``@dataclass(slots=True)`` leaves the class
-    it replaced among the subclasses until one runs), at most once per set
-    of live classes so a repeated tag cannot make every decode collect.
+    one ``@dataclass(slots=True)`` replaced is never built, and the class the
+    tag's module binds under its qualname is, as the top-level ``event_type``
+    resolves; with none bound there, one gc cycle frees any that only linger
+    (a class made again and dropped), at most once per set of live classes so
+    a repeated tag cannot make every decode collect.
     Several still alive then raise ``ValueError``: decoding one of them
     silently could hand back the wrong class.
 
@@ -624,6 +645,8 @@ def _to_jsonable_typed(
     a dict under a class that is neither a dataclass nor a ``TypedDict``
     (``checked`` None), decode reads nothing by annotation.
     """
+    if type(obj) is hint and hint in _JSON_SCALARS:  # what every branch below returns for it
+        return obj
     hint = _unwrap_alias(hint)
     if hint is None or hint is Any or hint is object:
         checked = None  # decode hands a value with no type over as parsed JSON
@@ -711,14 +734,21 @@ def _to_jsonable_typed(
                             f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
                         ) from None
             encoded[wire_key] = _to_jsonable_typed(value, value_hint, tag_unions, checked)
+        _sortable(encoded, obj)  # first: two keys JSON writes as one lose an entry anywhere
         merged = _merged_keys(obj, lambda key: decoded.get(key, key)) if decoded else None
         if merged is not None:
             first, second, one = merged
+            # an abstract collection or a TypedDict keeps the parsed JSON (_decode_or_keep)
+            outcome = (
+                "and, unable to keep both entries, refuse the event"
+                if checked and tag_unions
+                else "and so deliver it undecoded, as parsed JSON"
+            )
             raise _RefusedValue(
                 f"dict keys {first!r} and {second!r}",
-                f"a consumer would decode both as {one!r}, so one entry would be lost",
+                f"a consumer would decode both as {one!r} {outcome}",
             )
-        return _sortable(encoded, obj)
+        return encoded
     if isinstance(hint, type) and isinstance(obj, dict):
         # Decode builds a dataclass from the dict and rejects it in a field it
         # parses (an int, a UUID, an Enum); any other class gets it as parsed JSON.
@@ -1168,16 +1198,28 @@ def _coerce(value: Any, hint: Any) -> Any:
         # it decodes to with no string parsed into a number or bool, so
         # int | str keeps "7" a string; else, as in 0.13.2, the first member
         # that decodes it. A value no member decodes raises, never reaching
-        # the listener raw.
+        # the listener raw: two keys read as one when they are why, which an
+        # abstract collection keeps as parsed JSON (see _decode_or_keep).
         found, result = _coerce_fitting(value, members)
         if found:
             return result
-        for member in members[:-1]:
+        why: _MergedKeys | None = None
+        try:
+            for member in members[:-1]:
+                try:
+                    return _coerce(value, member)
+                except _MergedKeys as exc:
+                    why = exc
+                except (ValueError, TypeError):
+                    continue
             try:
-                return _coerce(value, member)
+                return _coerce(value, members[-1])
             except (ValueError, TypeError):
-                continue
-        return _coerce(value, members[-1])
+                if why is None:
+                    raise
+                raise why from None
+        finally:
+            why = None  # the raised error's traceback holds this frame
 
     # Parameterized containers: recurse into element/value types so rich inner
     # types survive the round-trip (list[datetime], dict[str, Decimal],
