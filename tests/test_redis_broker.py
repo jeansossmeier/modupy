@@ -1306,6 +1306,89 @@ async def test_peer_reclaim_mid_batch_does_not_double_dispatch(
 
 
 # ---------------------------------------------------------------------------
+# a Redis error whose text cannot be produced
+# ---------------------------------------------------------------------------
+
+
+class _UnprintableError(Exception):
+    """An exception whose ``__str__`` raises, as a third-party one that skips
+    ``super().__init__`` and formats a missing attribute does."""
+
+    def __str__(self) -> str:
+        return str(self.message)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("command", ["xreadgroup", "xpending_range"])
+async def test_a_read_or_reclaim_error_whose_text_cannot_be_produced_keeps_the_consumer_polling(
+    command: str,
+) -> None:
+    """Looking for NOGROUP in the error's text raised instead, so the poll
+    loop died after one failure with health "failed"."""
+    calls = 0
+
+    class FailingRedis(FakeRedis):
+        async def xreadgroup(self, *args: Any, **kwargs: Any) -> list:
+            nonlocal calls
+            if command == "xreadgroup":
+                calls += 1
+                raise _UnprintableError(7)
+            self.armed = True
+            return []
+
+        async def xpending_range(self, *args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            # Armed by the first read: a reclaim failure inside start() is not the poll loop's.
+            if command == "xpending_range" and getattr(self, "armed", False):
+                calls += 1
+                raise _UnprintableError(7)
+            return []
+
+    broker = RedisStreamsBroker(client=FailingRedis(), consumer_group="g")
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=InMemoryEventBus(),
+        serializer=JsonEventSerializer(),
+        consumer_name="orders:1",
+        group="g",
+        targets=["t"],
+        poll_block_ms=1,
+        reclaim_min_idle_ms=0,
+    )
+    await consumer.start()
+    try:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while calls < 3 and asyncio.get_running_loop().time() < deadline:
+            if consumer.health().status == "failed":
+                break
+            await asyncio.sleep(0.01)
+        polled, health = calls, consumer.health()
+    finally:
+        await consumer.stop()
+
+    assert (health.status, health.detail) == ("degraded", "_UnprintableError(7)")
+    assert polled >= 3
+
+
+async def test_a_group_or_stream_error_whose_text_cannot_be_produced_is_raised_unchanged() -> None:
+    """Matching BUSYGROUP or "no such key" in the error's text raised an
+    AttributeError instead, replacing the Redis error."""
+
+    class FailingRedis(FakeRedis):
+        async def xgroup_create(self, *args: Any, **kwargs: Any) -> bool:
+            raise _UnprintableError(7)
+
+        async def xinfo_groups(self, name: str) -> list:
+            raise _UnprintableError(8)
+
+    broker = RedisStreamsBroker(client=FailingRedis(), consumer_group="g")
+
+    with pytest.raises(_UnprintableError):
+        await broker.ensure_group("t")
+    with pytest.raises(_UnprintableError):
+        await broker._consumer_groups("modulith.events.t")
+
+
+# ---------------------------------------------------------------------------
 # registration hook
 # ---------------------------------------------------------------------------
 
