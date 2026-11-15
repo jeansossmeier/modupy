@@ -560,7 +560,9 @@ A `JsonEventSerializer` without `allowed_event_types` now refuses, with
 `TypeError`, an `event_type` in a standard-library module before importing
 it, a class the standard library defines that another module re-exports, and
 a class that is neither a dataclass nor marked `@event`, before calling it.
-Mark a plain-class event `@event`, as the README asks, or list it. An event in
+A subclass of a dataclass that is not decorated `@dataclass` itself counts as
+neither unless a base is marked `@event`. Mark a plain-class event `@event`,
+as the README asks, or list it. An event in
 a top-level package named like a standard-library
 module (see `sys.stdlib_module_names`) must be listed in
 `allowed_event_types`, which production deployments should set anyway; the

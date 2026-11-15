@@ -242,7 +242,11 @@ named like a standard-library module must therefore be listed), and one that
 resolves to anything but a class (a function), to a class the standard
 library defines that another module re-exports, or to a class that is
 neither a dataclass nor marked `@event` (a template engine, a file handler),
-raises `TypeError` before it is called. Any other module named by
+raises `TypeError` before any of its code runs, a metaclass's included. A
+subclass of a dataclass counts as a dataclass only when `@dataclass`
+decorated it too, since it can add construction code (an `__init__`, a
+`__post_init__`, a `__setattr__`); a subclass of an `@event` class counts as
+marked. Any other module named by
 `event_type` is still imported, running its import-time code, and any
 dataclass or `@event` class in it is instantiated with the payload's keys:
 the allowlist is the guard for untrusted payloads.

@@ -694,6 +694,13 @@ def _resolve_max_payload_bytes(broker_options: dict[str, Any] | None) -> int:
     return DEFAULT_MAX_PAYLOAD_BYTES if cap is None else cap
 
 
+# type's own descriptors: reading a class through them runs none of its code
+_class_dict = type.__dict__["__dict__"].__get__
+_class_mro = type.__dict__["__mro__"].__get__
+_class_module = type.__dict__["__module__"].__get__
+_class_qualname = type.__dict__["__qualname__"].__get__
+
+
 def _resolve_class(fqcn: str) -> type:
     """Resolve a fully-qualified class name to the class object.
 
@@ -716,8 +723,8 @@ def _resolve_class(fqcn: str) -> type:
             continue
         try:
             for attr in attr_path:
-                obj = getattr(obj, attr)
-        except AttributeError:
+                obj = _class_dict(obj)[attr] if isinstance(obj, type) else getattr(obj, attr)
+        except (AttributeError, KeyError):
             continue
         if not isinstance(obj, type):
             raise TypeError(f"event type {fqcn!r} names a {type(obj).__name__}, not a class")
@@ -732,10 +739,11 @@ def _resolve_unlisted_class(event_type: str) -> type:
     The standard library defines no event. A name in it (``subprocess.Popen``,
     ``io.FileIO``, ``this``) is refused before anything is imported, and a
     class it defines that another module re-exports is refused before it is
-    called. So is any class that is neither a dataclass nor marked ``@event``
-    (a template engine, a file handler). Any other module is still imported to
-    look the class up, which runs its import-time code; only
-    ``allowed_event_types`` prevents that.
+    called. So is any class that ``@dataclass`` did not process itself (a
+    subclass of a dataclass counts only if decorated too) and that is not
+    marked ``@event``, itself or through a base (a template engine, a file
+    handler). Any other module is still imported to look the class up, which
+    runs its import-time code; only ``allowed_event_types`` prevents that.
     """
     if event_type.split(".", 1)[0] in sys.stdlib_module_names:
         raise TypeError(
@@ -744,18 +752,20 @@ def _resolve_unlisted_class(event_type: str) -> type:
             "which must be listed in allowed_event_types=[...]"
         )
     cls = _resolve_class(event_type)
-    if cls.__module__.split(".", 1)[0] in sys.stdlib_module_names:
+    # No code of the class (a metaclass __getattr__ or __getattribute__, which
+    # inspect.getattr_static still runs) runs before the decision.
+    name = f"{_class_module(cls)}.{_class_qualname(cls)}"
+    if name.split(".", 1)[0] in sys.stdlib_module_names:
         raise TypeError(
-            f"event type {event_type!r} names {cls.__module__}.{cls.__qualname__}, which "
+            f"event type {event_type!r} names {name}, which "
             "is in the standard library, which defines no event; pass "
             "allowed_event_types=[...] to name the events to decode"
         )
-    # getattr_static: a class that is no event runs none of its code before it is refused
-    if not dataclasses.is_dataclass(cls) and (
-        inspect.getattr_static(cls, "__modulith_event__", False) is not True
+    if "__dataclass_fields__" not in _class_dict(cls) and not any(
+        _class_dict(klass).get("__modulith_event__") is True for klass in _class_mro(cls)
     ):
         raise TypeError(
-            f"event type {event_type!r} names {cls.__module__}.{cls.__qualname__}, which "
+            f"event type {event_type!r} names {name}, which "
             "is neither a dataclass nor marked @event, so it is no event; mark it @event "
             "or pass allowed_event_types=[...] to name the events to decode"
         )
@@ -1181,7 +1191,9 @@ class JsonEventSerializer:
     standard-library module must be listed), and one naming anything but a
     class, a class the standard library defines (re-exported by another
     module), or a class that is neither a dataclass nor marked ``@event``,
-    raises ``TypeError`` before it is called.
+    raises ``TypeError`` before any of its code runs. A subclass of a
+    dataclass counts as one only when decorated ``@dataclass`` itself; a
+    subclass of an ``@event`` class counts as marked.
 
     Omitting it stays legal because pure *encoding* has no attack surface —
     ``serialize`` never resolves a class, and the framework's own encode-only

@@ -564,6 +564,96 @@ def test_unrestricted_deserialize_refuses_a_class_that_is_no_event_before_buildi
     assert victim.read_text() == "kept"
 
 
+@dataclass
+class DataBase:
+    path: str
+
+
+class TruncatingChild(DataBase):
+    def __init__(self, path: str) -> None:
+        Path(path).write_text("")
+        super().__init__(path)
+
+
+class UndecoratedChild(DataBase):
+    pass
+
+
+@pytest.mark.parametrize("cls", [TruncatingChild, UndecoratedChild], ids=["own-init", "no-init"])
+def test_unrestricted_deserialize_builds_a_dataclass_only_when_dataclass_processed_it(
+    cls: type, tmp_path: Path
+) -> None:
+    """A subclass the decorator did not process can add construction code without
+    an __init__ (a __post_init__, a __setattr__), so it is no dataclass here."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("kept")
+    payload = json.dumps({"path": str(victim)})
+
+    with (
+        pytest.warns(RuntimeWarning),
+        pytest.raises(TypeError, match="neither a dataclass nor marked @event"),
+    ):
+        JsonEventSerializer().deserialize(payload.encode(), _fqcn(cls))
+
+    assert victim.read_text() == "kept"
+
+
+@event
+@dataclass
+class MarkedBase:
+    path: str
+
+
+class UndecoratedMarkedChild(MarkedBase):
+    pass
+
+
+def test_unrestricted_deserialize_builds_an_undecorated_subclass_of_an_event() -> None:
+    with pytest.warns(RuntimeWarning):
+        decoded = JsonEventSerializer().deserialize(b'{"path":"p"}', _fqcn(UndecoratedMarkedChild))
+
+    assert type(decoded) is UndecoratedMarkedChild
+    assert decoded.path == "p"
+
+
+_meta_lookups: list[str] = []
+
+
+class _RecordingMeta(type):
+    def __getattribute__(cls, name: str) -> Any:
+        _meta_lookups.append(name)
+        return type.__getattribute__(cls, name)
+
+    def __getattr__(cls, name: str) -> Any:
+        if name == "__dataclass_fields__":
+            return {}
+        raise AttributeError(name)
+
+
+class MetaclassClaimsFields(metaclass=_RecordingMeta):
+    def __init__(self, **kwargs: Any) -> None:
+        raise AssertionError("built")
+
+    class Nested:
+        pass
+
+
+@pytest.mark.parametrize(
+    "cls", [MetaclassClaimsFields, MetaclassClaimsFields.Nested], ids=["itself", "nested-in-it"]
+)
+def test_unrestricted_deserialize_runs_no_class_code_before_refusing_a_class(cls: type) -> None:
+    event_type = _fqcn(cls)
+    _meta_lookups.clear()
+
+    with (
+        pytest.warns(RuntimeWarning),
+        pytest.raises(TypeError, match="neither a dataclass nor marked @event"),
+    ):
+        JsonEventSerializer().deserialize(b"{}", event_type)
+
+    assert _meta_lookups == []
+
+
 class UnmarkedPlain:
     def __init__(self, n: int) -> None:
         self.n = n
