@@ -1786,6 +1786,12 @@ class _Names(ast.NodeVisitor):
         self._kinds: dict[ast.ClassDef, tuple[str | None, int, int]] = {}
         # the app's own modules the file star-imports, numbered in source order as ``_bound``'s
         self._stars: list[tuple[int, str]] = []
+        # each module an import the module's code runs loads, numbered the same way, and each
+        # name the module holds once that code ran: True for a package's submodule of that
+        # name, which its first import binds there (see ``_load``), False for anything else; a
+        # name a top-level ``del`` removes last is not held
+        self._loaded: list[tuple[int, str]] = []
+        self._attrs: dict[str, bool] = {}
         # (scope, name) of each module name a function's code (in *scope*) rebinds by ``global``,
         # each function's body with the function's name and whether it is a method, and every
         # name and attribute name the file reads
@@ -1861,12 +1867,14 @@ class _Names(ast.NodeVisitor):
             )
             return (self, binder, parts[0]) if alone else None
         target = binder.imported[parts[0]][-1]
-        if binder is self.module and (bound := self._bound.get((binder, parts[0]))):
+        bound = self._bound.get((binder, parts[0]))
+        if binder is self.module and bound:
             # A star import after the name's last import rebinds it, as Python's does.
             later, found = self._from_stars(parts, bound[-1][0])
             if later:
                 return found
-        return self._import(".".join([target, *parts[1:]]), self._from_imports.get(target))
+        before = bound[-1][0] if bound and self._runs_with(binder, self.module) else None
+        return self._import(".".join([target, *parts[1:]]), self._from_imports.get(target), before)
 
     def _rebinds(self, scope: _Scope, name: str) -> bool:
         """Whether a function's ``global`` statement may rebind the module's
@@ -1891,12 +1899,15 @@ class _Names(ast.NodeVisitor):
         return False
 
     def _import(
-        self, spelled: str, attribute: int | None = None
+        self, spelled: str, attribute: int | None = None, before: int | None = None
     ) -> str | tuple[_Names, _Scope, str] | None:
         """Where the dotted name *spelled*, which an import names, leads (see
         ``_lookup``). For ``from M import name``, *attribute* is the index of
-        ``name``: Python reads the package's own binding of ``name`` before
-        its submodule, unless that binding is the submodule's import."""
+        ``name``: Python reads the package's attribute ``name`` before its
+        submodule, and that is the submodule once the package's own code
+        bound it there last (see ``_attrs``), or, if that code never imported
+        the submodule, once this file's did, before the binding numbered
+        *before* (anywhere for None)."""
         if spelled in _IMPORT_ORIGINS:
             return spelled
         if not self._own(spelled):
@@ -1904,10 +1915,9 @@ class _Names(ast.NodeVisitor):
         names = spelled.split(".")
         package = None if attribute is None else self._file(".".join(names[:attribute]))
         if package is not None and attribute is not None:
-            name = names[attribute]
             submodule = ".".join(names[: attribute + 1])
-            if package.module.binds(name) and submodule not in package.module.imported.get(
-                name, []
+            if package._attrs.get(names[attribute]) is False and (
+                package.loads(submodule) or not self.loads(submodule, before)
             ):
                 return package._module_lookup(tuple(names[attribute:]))
         for end in range(len(names) - 1, 0, -1):
@@ -1915,41 +1925,62 @@ class _Names(ast.NodeVisitor):
                 return found._module_lookup(tuple(names[end:]))
         return None
 
+    def loads(self, module: str, before: int | None = None) -> bool:
+        """Whether an import the module's code runs loads *module*, before
+        the binding numbered *before* (anywhere for None)."""
+        return any(
+            (before is None or number < before)
+            and (loaded == module or loaded.startswith(f"{module}."))
+            for number, loaded in self._loaded
+        )
+
     def _from_stars(
         self, parts: list[str], after: int = -1
     ) -> tuple[bool, str | tuple[_Names, _Scope, str] | None]:
         """Whether one of the app's own modules the file star-imports after
         the binding numbered *after* binds *parts*, the last one first (see
-        ``exports``), and where it leads there (see ``_lookup``). A module
+        ``exports``), and where it leads there (see ``_lookup``): a name its
+        ``__all__`` lists as ``from <module> import name`` reads it. A module
         whose name leads only back into a lookup under way (a cycle of
         imports) binds it to what the importing module held when the star
-        ran, so it rebinds nothing."""
+        ran, so it rebinds nothing. The star of a module with an ``__all__``
+        verify cannot read counts only where no binding before it does, since
+        which names it lists is known only at runtime: verify keeps the
+        earlier binding."""
         name, run = parts[0], self.run
+        unsure: tuple[bool, str | tuple[_Names, _Scope, str] | None] = False, None
         for number, module in reversed(self._stars):
             if number < after:
                 break
             if (found := self._file(module)) is None or (exports := found.exports(name)) is False:
                 continue
             low, run.low = run.low, sys.maxsize
-            result = found._module_lookup(tuple(parts))
+            if exports:
+                result = self._import(".".join([module, *parts]), module.count(".") + 1, number)
+            else:
+                result = found._module_lookup(tuple(parts))
             cycle, run.low = 0 < run.low <= run.frame, min(low, run.low)
-            if result is None and cycle:
+            if result is None and (cycle or (not exports and name not in found._attrs)):
                 continue
-            if exports or result is not None or found.module.binds(name):
-                return True, result
-        return False, None
+            if exports is None and found._all[0]:
+                unsure = True, result
+                continue
+            return True, result
+        return unsure if after < 0 else (False, None)
 
     def exports(self, name: str) -> bool | None:
         """Whether ``from <this module> import *`` binds *name*: True when
         the module's literal ``__all__`` lists it, False when that omits it or,
         without one (see ``_literal_all``), for a ``_`` name; None for any
-        other, which it binds when the module does."""
-        if (listed := self._all) is not None:
+        other, which it binds when the module holds it, or with an ``__all__``
+        built another way, may."""
+        defined, listed = self._all
+        if listed is not None:
             return name in listed
-        return False if name.startswith("_") else None
+        return None if defined or not name.startswith("_") else False
 
     @functools.cached_property
-    def _all(self) -> set[str] | None:
+    def _all(self) -> tuple[bool, set[str] | None]:
         return _literal_all(self._tree)
 
     def _module_lookup(self, parts: tuple[str, ...]) -> str | tuple[_Names, _Scope, str] | None:
@@ -1965,7 +1996,11 @@ class _Names(ast.NodeVisitor):
             return None
         self._looked_up[parts] = None, run.frame, 0
         try:
-            found = self._lookup(list(parts), self.module)
+            found = (
+                self._import(".".join([self.package, *parts]))
+                if self._attrs.get(parts[0])
+                else self._lookup(list(parts), self.module)
+            )
         finally:
             del self._looked_up[parts]
             height = run.leave(outer)
@@ -2074,9 +2109,10 @@ class _Names(ast.NodeVisitor):
         ``class`` statements bind there (see ``_holds_model``). The statement
         runs with the code of the scopes around it up to the first function
         body, which runs once called: after that scope's code (and another
-        file's) ran, so a base it binds holds its last binding."""
+        file's) ran, so a base it binds holds its last binding. A generic
+        model parametrized (``Page[int]``) is a subclass of that model."""
         number, scope = self._classes[node]
-        parts = _dotted_ast_name(base)
+        parts = _dotted_ast_name(base.value if isinstance(base, ast.Subscript) else base)
         found = self._lookup(parts, scope) if parts else None
         if not isinstance(found, tuple):
             return found in _MODEL_BASES
@@ -2091,15 +2127,17 @@ class _Names(ast.NodeVisitor):
         if (binder, name) in self.not_classes:
             return False
         bound = [
-            what
+            (number, what)
             for number, what in self._bound.get((binder, name), [])
             if before is None or number < before
         ]
         if not bound:
             return False
-        if isinstance(last := bound[-1], ast.ClassDef):
+        number, last = bound[-1]
+        if isinstance(last, ast.ClassDef):
             return self.kind(last) == "model"
-        found = self._import(last, self._from_imports.get(last))
+        at = number if self._runs_with(binder, self.module) else None
+        found = self._import(last, self._from_imports.get(last), at)
         if isinstance(found, tuple):
             return found[0]._holds_model(found[1], found[2])
         return found in _MODEL_BASES
@@ -2139,6 +2177,8 @@ class _Names(ast.NodeVisitor):
             scope.imported.setdefault(name, []).append(target)
         else:
             scope.others.add(name)
+        if scope is self.module:
+            self._attrs[name] = bool(self.module_name) and target == f"{self.module_name}.{name}"
         if target is None or scope is not start:
             self.not_classes.add((scope, name))
         else:
@@ -2162,6 +2202,13 @@ class _Names(ast.NodeVisitor):
     def visit_Attribute(self, node: ast.Attribute) -> None:
         self._attribute_loads.add(node.attr)
         self.generic_visit(node)
+
+    def visit_Delete(self, node: ast.Delete) -> None:
+        self.generic_visit(node)
+        if node in self._tree.body:  # surely runs: the module no longer holds the names
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    self._attrs.pop(target.id, None)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
@@ -2195,17 +2242,38 @@ class _Names(ast.NodeVisitor):
 
     visit_AnnAssign = visit_Assign
 
+    def _load(self, module: str) -> None:
+        """Count *module* loaded by an import the module's code runs (not a
+        function's, which runs once called); a package's first import of its
+        submodule binds the submodule's name in it, as Python's does."""
+        if not self._runs_with(self._scope, self.module):
+            return
+        if self.module_name and module.startswith(prefix := f"{self.module_name}."):
+            child = module.removeprefix(prefix).partition(".")[0]
+            if not self.loads(prefix + child):
+                self._attrs[child] = True
+        self._loaded.append((next(self._order), module))
+
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
+            self._load(alias.name)
             head = alias.name.partition(".")[0]
             self._bind(alias.asname or head, alias.name if alias.asname else head)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         module = _import_from_target(node, self.package)
+        self._load(module)
         for alias in node.names:
             if alias.name != "*":
-                self._from_imports[f"{module}.{alias.name}"] = module.count(".") + 1
-                self._bind(alias.asname or alias.name, f"{module}.{alias.name}")
+                target = f"{module}.{alias.name}"
+                # From the package itself: what it holds, else its submodule, which this loads.
+                held = self._attrs.get(alias.name) if module == self.module_name else None
+                if module == self.module_name and held is None:
+                    self._load(target)
+                self._from_imports[target] = module.count(".") + 1
+                self._bind(alias.asname or alias.name, target)
+                if held is not None and alias.asname in (None, alias.name):
+                    self._attrs[alias.name] = held
                 continue
             for origin in _IMPORT_ORIGINS:
                 if origin.rpartition(".")[0] == module:
@@ -2395,11 +2463,11 @@ def _unquoted(annotation: ast.expr) -> ast.expr:
     return annotation
 
 
-def _literal_all(tree: ast.Module) -> set[str] | None:
-    """The names the module *tree*'s ``__all__`` holds when only literal
-    lists or tuples of strings build it, assigned, ``+=``, ``.append``ed or
-    ``.extend``ed at the top level; None without one, or for one built or
-    changed any other way, which verify reads as a module without one."""
+def _literal_all(tree: ast.Module) -> tuple[bool, set[str] | None]:
+    """Whether the module *tree* binds ``__all__``, and the names it holds
+    when only literal lists or tuples of strings build it, assigned, ``+=``,
+    ``.append``ed or ``.extend``ed at the top level; None for one built or
+    changed any other way."""
 
     def strings(node: ast.expr | None) -> list[str] | None:
         if not isinstance(node, ast.List | ast.Tuple):
@@ -2457,8 +2525,8 @@ def _literal_all(tree: ast.Module) -> set[str] | None:
                 )
             )
             if touched:
-                return None
-    return names
+                return True, None
+    return names is not None, names
 
 
 def _literal_strings(node: ast.expr | None) -> list[str]:

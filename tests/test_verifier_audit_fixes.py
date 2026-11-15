@@ -2332,6 +2332,121 @@ def test_the_follow_limit_is_100_files_for_imports_and_model_bases_alike(
 # ---------------------------------------------------------------------------
 
 
+def test_a_star_of_a_module_with_a_computed_all_keeps_the_binding_before_it(
+    make_fake_app,
+) -> None:
+    """A module whose ``__all__`` is built by a comprehension or in an
+    ``if`` was read as one without ``__all__``, so its star rebound a plain
+    ``Depends`` imported before it to FastAPI's, which Python does only if
+    that ``__all__`` lists it. Verify cannot tell, and keeps the earlier
+    binding; with nothing bound before the star, it takes the module's."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        from .plain import Depends, Security
+        from .comp import *
+        from .cond import *
+        from .only import *
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, Security()]): ...
+        def c(charlie: Annotated[Charlie, Shown()]): ...
+        """,
+        extra_files={
+            "orders/plain.py": "class Depends:\n    def __init__(self, *a, **k): ...\n"
+            "class Security(Depends): ...\n",
+            "orders/comp.py": "from fastapi import Depends, Query\n"
+            "__all__ = [n for n in ('Query',)]\n",
+            "orders/cond.py": "from fastapi import Query, Security\n"
+            "if True:\n    __all__ = ['Query']\nelse:\n    __all__ = ['Security']\n",
+            "orders/only.py": "from fastapi import Depends as Shown\n"
+            "__all__ = [n for n in dir() if not n.startswith('_')]\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Alpha, Bravo"
+    ]
+
+
+def test_a_star_of_a_module_that_deletes_a_name_does_not_bind_it(make_fake_app) -> None:
+    """A module that imports ``Depends`` and then ``del``s it holds no
+    ``Depends``, so its star leaves the importing file's FastAPI ``Depends``
+    alone; it was read as rebinding it to something unknown. A name the
+    module binds again after its ``del`` is still rebound."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        from .gone import *
+        from .back import *
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, Security()]): ...
+        """,
+        extra_files={
+            "orders/gone.py": "from fastapi import Depends\ndel Depends\n",
+            "orders/back.py": "from fastapi import Security\ndel Security\nSecurity = object\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Bravo"]
+
+
+def test_from_a_package_import_name_takes_what_python_binds_last(make_fake_app) -> None:
+    """``from pkg import deps`` takes the package's attribute ``deps``, which
+    the first import of the submodule ``pkg.deps`` sets: the package's
+    absolute import of it after its own ``class deps`` (``pk31``), the
+    file's own import of it before the ``from`` (``pk7``, ``pk7b``), but not
+    an import the package's ``class deps`` follows (``pk7c``). Verify read the
+    package's own binding in the first three and the submodule in the last."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import fakeapp.orders.pk7.deps
+        import fakeapp.orders.pk7b.deps
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta
+
+        from .pk31 import deps as d31
+        from .pk7 import deps as d7
+        from .pk7b import deps as d7b
+        from .pk7c import deps as d7c
+
+        def a(alpha: Annotated[Alpha, d31.Depends()]): ...
+        def b(bravo: Annotated[Bravo, d7.Depends()]): ...
+        def c(charlie: Annotated[Charlie, d7b.Depends()]): ...
+        def d(delta: Annotated[Delta, d7c.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pk31/__init__.py": "class deps:\n    Depends = staticmethod(lambda: None)\n"
+            "import fakeapp.orders.pk31.deps\n",
+            "orders/pk31/deps.py": "from fastapi import Depends\n",
+            "orders/pk7/__init__.py": "class deps:\n    Depends = staticmethod(lambda: None)\n",
+            "orders/pk7/deps.py": "from fastapi import Depends\n",
+            "orders/pk7b/__init__.py": "from . import markers as deps\n",
+            "orders/pk7b/markers.py": "from fastapi import Depends\n",
+            "orders/pk7b/deps.py": "Depends = object\n",
+            "orders/pk7c/__init__.py": "from . import deps\n"
+            "class deps:\n    Depends = staticmethod(lambda: None)\n",
+            "orders/pk7c/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Charlie, Delta"
+    ]
+
+
 def test_a_global_rebinding_counts_once_the_file_names_that_function(make_fake_app) -> None:
     """Any attribute read of a function's name counted as naming it, so an
     unrelated ``C.reset`` made ``reset``'s ``global`` rebinding count. Only
@@ -2364,3 +2479,40 @@ def test_a_global_rebinding_counts_once_the_file_names_that_function(make_fake_a
     )
 
     assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Bravo"]
+
+
+def test_a_listed_submodule_and_a_parametrized_model_base_are_what_python_reads(
+    make_fake_app,
+) -> None:
+    """A star of a package whose ``__all__`` lists its submodule ``deps``
+    binds that submodule, as ``from pkg import deps`` does; it was read as
+    unknown. A generic model parametrized as a base (``Page[int]``) is a
+    model; it was read as no class verify knows."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated, Generic, TypeVar
+
+        from fastapi import Depends
+        from pydantic import BaseModel
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        from .pk5 import *
+
+        T = TypeVar("T")
+
+        class Page(BaseModel, Generic[T]):
+            pass
+
+        class Params(Page[int]):
+            alpha: Annotated[Alpha, Depends()]
+
+        def b(bravo: Annotated[Bravo, deps.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pk5/__init__.py": "__all__ = ['deps']\n",
+            "orders/pk5/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert violations == []
