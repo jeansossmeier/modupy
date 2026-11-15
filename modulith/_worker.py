@@ -277,6 +277,7 @@ def create_app() -> FastAPI:
     from starlette.routing import Match
 
     from . import ModuleInfo, bootstrap, configure
+    from ._bootstrap_failure import bootstrap_failure
     from .builtin import outbox
     from .config import ConfigurationError, load_configuration
     from .protocols import HealthAwareConsumer
@@ -292,8 +293,17 @@ def create_app() -> FastAPI:
 
     # auto_discover=False: bootstrap must NOT walk and import sibling modules —
     # selective import is the whole point of an isolated worker.
-    configure(package=app_package, auto_discover=False, topology="processes")
-    bootstrap()
+    try:
+        configure(package=app_package, auto_discover=False, topology="processes")
+        bootstrap()
+    except Exception as exc:
+        # A broker URL the adapters refuse, as the CLI reports it; any other
+        # error keeps its traceback.
+        message = bootstrap_failure(exc)
+        if message is None:
+            raise
+        print(f"error: {message}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
 
     contracts_module = _runtime.config.contracts_module if _runtime.config else "contracts"
     _import_contracts(app_package, contracts_module)
