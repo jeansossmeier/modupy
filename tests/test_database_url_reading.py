@@ -150,6 +150,19 @@ def test_a_sqlite_uri_whose_decoded_file_exists_or_whose_old_one_does_not_is_ope
     assert parsed.database == f"file:{tmp_path}/p%40.db"
 
 
+def test_checking_the_file_a_sqlite_url_opens_adds_no_warning(tmp_path: Path) -> None:
+    """The engine warns once of a query argument SQLite ignores; the check must not warn again."""
+    import warnings
+
+    from modulith.config import _sqlalchemy_url
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        parsed = _sqlalchemy_url(f"sqlite+aiosqlite:///{tmp_path}/a%40.db?x=1")
+
+    assert parsed.database == f"{tmp_path}/a@.db"
+
+
 def test_an_in_memory_sqlite_uri_is_not_checked_against_a_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -25,6 +25,7 @@ import stat
 import struct
 import sys
 import tomllib
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -556,10 +557,13 @@ def _sqlite_file(parsed: Any) -> tuple[str, bool] | None:
     decoded its name: SQLAlchemy hands a URI's path over after "file:", and
     SQLite decodes it up to a raw "?" or "#". None for a URI in memory or a URL
     SQLAlchemy refuses."""
-    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.exc import SAWarning, SQLAlchemyError
 
     try:
-        (name,), options = parsed.get_dialect()().create_connect_args(parsed)
+        with warnings.catch_warnings():
+            # The engine warns of a query argument SQLite ignores; it would warn twice.
+            warnings.simplefilter("ignore", SAWarning)
+            (name,), options = parsed.get_dialect()().create_connect_args(parsed)
     except (ImportError, ValueError, SQLAlchemyError):
         return None
     if not (options.get("uri") and name.startswith("file:")):
