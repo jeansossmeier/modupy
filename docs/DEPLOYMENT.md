@@ -957,7 +957,9 @@ avoids the need: run `modulith migrate` with the table owner's credentials
 before the application starts, which applies migration
 `0006_broker_dispatch_started`. A role that does not own a table lacking the
 column fails at start-up with a `ConfigurationError` that names the column, the
-command and the migration.
+command and the migration. A role the database refuses a table to makes the
+`modulith outbox` and `modulith broker` commands exit 1 with one line quoting
+the refusal.
 
 **Tuning:**
 

@@ -493,6 +493,20 @@ def _is_missing_table(exc: Exception) -> bool:
     )
 
 
+def _is_access_denied(exc: Exception) -> bool:
+    """Whether the database answered that its user may not use a table."""
+    try:
+        from sqlalchemy.exc import DBAPIError
+    except ImportError:  # an optional extra, which every SQL store needs
+        return False
+    driver_error = exc.orig if isinstance(exc, DBAPIError) else None
+    return (
+        getattr(driver_error, "sqlstate", None) == "42501"  # Postgres insufficient_privilege
+        # MySQL ER_TABLEACCESS_DENIED_ERROR, ER_COLUMNACCESS_DENIED_ERROR
+        or getattr(driver_error, "args", ())[:1] in ((1142,), (1143,))
+    )
+
+
 def _check_outbox_health(rt: Runtime) -> HealthCheck:
     """Query the outbox for stuck or dead-lettered events."""
     import asyncio

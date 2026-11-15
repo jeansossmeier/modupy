@@ -76,7 +76,7 @@ from .config import (
     load_configuration,
 )
 from .discovery import _detect_from_pyproject_name
-from .doctor import _is_missing_table
+from .doctor import _is_access_denied, _is_missing_table
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
 from .types import Violation, ViolationSeverity
@@ -292,9 +292,9 @@ _SQLITE_LOCKED_HINT = (
 
 
 def _store_failure(exc: Exception) -> str | None:
-    """One line for a store whose tables were never created or whose server
-    could not be reached, or None for any other error, such as a modulith
-    bug, whose traceback stays.
+    """One line for a store whose tables were never created, may not be read by
+    the configured user, or whose server could not be reached, or None for any
+    other error, such as a modulith bug, whose traceback stays.
 
     Reaching the server means opening a connection, so only an error raised
     by a library while one is being opened counts: a refused or failed
@@ -313,6 +313,11 @@ def _store_failure(exc: Exception) -> str | None:
         return (
             f"the database is missing a table: {detail}. Create the tables with "
             "`modulith migrate` (pass --url when this is not the outbox_url database)."
+        )
+    if _is_access_denied(exc):
+        return (
+            f"the database refused access: {detail}. Grant the configured user access "
+            "to the tables `modulith migrate` created."
         )
     # The SHM broker's store raises sqlite3's own error, the others SQLAlchemy's.
     if (isinstance(exc, sqlite3.OperationalError) and "is locked" in str(exc)) or (
