@@ -492,7 +492,9 @@ Inside an abstract collection that names a class other than an Enum, a
 a dataclass, which deliver such a value unchanged, it is still sent. A worker
 that several modules share fails the publish of such an event when a module
 in another process consumes it; it no longer keeps the event for its own
-listeners with a WARNING.
+listeners with a WARNING. A publish outside a transaction that the broker
+route refuses now fails before any local listener runs, as one inside a
+transaction did, so a retry does not repeat a listener's side effects.
 
 Every other event 0.13.2 delivered is still sent, and its bytes are unchanged
 wherever 0.13.2 decoded the value back equal. Upgrade consumers before

@@ -224,7 +224,9 @@ The configured serializer governs outbox **storage** only. Broker
 **transport** is not pluggable: the wire format is fixed JSON
 (`JsonEventSerializer`), spoken identically by the direct publish path, the
 durable broker-route path, and the cross-process worker consumer — so a
-binary storage serializer (Avro, Protobuf) never leaks onto the wire.
+binary storage serializer (Avro, Protobuf) never leaks onto the wire. A
+publish whose broker route the wire format refuses fails before any local
+listener runs, outside a transaction as inside one.
 
 `event_type` is the fully-qualified class name recorded on the publication.
 Treat it as untrusted input whenever payloads can originate outside the

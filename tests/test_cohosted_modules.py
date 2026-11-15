@@ -382,6 +382,71 @@ async def test_an_externalized_event_the_wire_cannot_carry_still_fails_its_cohos
         await orders.recalculate(object())
 
 
+_GUARDED_ORDERS = """
+        from dataclasses import dataclass
+        from enum import Enum
+        from typing import Optional
+        from modulith import event, externalized, listener, publish
+
+        class Status(Enum):
+            PAID = "paid"
+
+        @event
+        @dataclass(frozen=True)
+        class Refunded:
+            status: Optional[Status]
+
+        @externalized
+        @event
+        @dataclass(frozen=True)
+        class Voided:
+            status: Optional[Status]
+
+        seen = []
+        fail = []
+
+        @listener
+        async def on_refunded(evt: Refunded) -> None:
+            seen.append(evt)
+            if fail:
+                raise RuntimeError("listener boom")
+
+        @listener
+        async def on_voided(evt: Voided) -> None:
+            seen.append(evt)
+            if fail:
+                raise RuntimeError("listener boom")
+    """
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["ok-listener", "failing-listener"])
+@pytest.mark.parametrize(
+    ("hosted", "event_name"),
+    [(_COHOSTED, "Refunded"), (_COHOSTED, "Voided"), (("fakeapp.orders",), "Voided")],
+    ids=["consumed-elsewhere", "externalized-shared-worker", "externalized-own-worker"],
+)
+async def test_a_publish_the_wire_refuses_fails_before_any_listener_runs(
+    make_fake_app, hosted: tuple[str, ...], event_name: str, fail: bool
+) -> None:
+    """As in a transaction: a client retrying the failed publish must not repeat
+    a listener's side effects, and a failing listener's error must not hide the refusal."""
+    make_fake_app({"orders": _GUARDED_ORDERS, "billing": _IDLE_BILLING})
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module(*hosted, remote_event_types=("fakeapp.orders.Refunded",))
+    fake = _register_fake_broker("testbroker")
+    import fakeapp.billing  # noqa: F401
+    import fakeapp.orders as orders
+
+    if fail:
+        orders.fail.append(True)
+    with pytest.raises(TypeError, match=rf"field 'status' of fakeapp\.orders\.{event_name}"):
+        await _runtime.publish(getattr(orders, event_name)(status="refunded"))
+
+    assert orders.seen == []
+    assert fake.published == []
+
+
 @pytest.mark.parametrize("path", ["redis", "polling"])
 async def test_the_broker_copy_of_its_own_publish_reruns_no_cohosted_listener(
     make_fake_app, path: str
