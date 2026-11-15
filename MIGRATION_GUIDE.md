@@ -304,11 +304,11 @@ On MySQL and MariaDB, run `modulith migrate` again after upgrading modupy if
 you already have the outbox tables. Revision `0009` widens their timestamp
 columns from `DATETIME` to `DATETIME(6)`; before it, those servers stored the
 outbox timestamps in whole seconds and rounded a fraction up or down.
-On SQLite, run `modulith migrate` too: revision `0010` adds an index over the
+On SQLite, run `modulith migrate` too: revision `0010` adds two indexes over the
 incomplete outbox rows, without which every page of `outbox failing` and
 `outbox dead-letter` reads the completed rows too, and the last page the whole
-table. A table `create_all` makes from this release on has the index already;
-one it made before needs `modulith migrate` as well. Postgres needs no change.
+table. A table `create_all` makes from this release on has them already; one
+it made before needs `modulith migrate` as well. Postgres needs no change.
 
 Bind your SQLAlchemy session to modupy around each transaction. The service
 function binds, publishes, commits and unbinds before the route returns:

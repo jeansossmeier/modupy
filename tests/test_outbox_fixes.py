@@ -31,7 +31,17 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from sqlalchemy import column, func, insert, literal_column, select, table, text, update
+from sqlalchemy import (
+    column,
+    create_engine,
+    func,
+    insert,
+    literal_column,
+    select,
+    table,
+    text,
+    update,
+)
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -2291,22 +2301,30 @@ async def test_a_listing_tells_mysql_and_mariadb_not_to_walk_the_primary_key(
         assert "/*+" not in sql, sql
 
 
-async def test_a_sqlite_listing_reads_only_incomplete_rows_for_unset_publish_times(
-    tmp_path: Path,
+@pytest.mark.parametrize("made_by", ["migrate", "create_all"])
+async def test_a_sqlite_listing_reads_only_the_rows_with_unset_publish_times(
+    tmp_path: Path, made_by: str
 ) -> None:
     """A listing's last page asks for the rows whose publish time reads as
     unset, by id. SQLite's ``idx_pending`` holds every row's publish time,
     completed rows too, so SQLite served that query by walking the whole
-    table along its primary key: seven seconds at a million rows. Migration
-    0010 indexes only the incomplete rows on SQLite, and the query now reads
-    those alone."""
+    table along its primary key: seven seconds at a million rows. Indexing
+    only the incomplete rows still read and sorted every one of them, about
+    a second at 200,000. Migration 0010 and the store's metadata now index
+    the incomplete rows whose publish time reads as unset, by id, and the
+    query reads those alone, in order."""
     db = tmp_path / "outbox.db"
-    migrations = Config()
-    migrations.set_main_option(
-        "script_location", str(Path(postgres_outbox.__file__).parent / "migrations")
-    )
-    migrations.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
-    command.upgrade(migrations, "head")
+    if made_by == "migrate":
+        migrations = Config()
+        migrations.set_main_option(
+            "script_location", str(Path(postgres_outbox.__file__).parent / "migrations")
+        )
+        migrations.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
+        command.upgrade(migrations, "head")
+    else:
+        sync_engine = create_engine(f"sqlite:///{db}")
+        postgres_outbox.Base.metadata.create_all(sync_engine)
+        sync_engine.dispose()
     with sqlite3.connect(db) as conn:
         conn.execute(
             "INSERT INTO event_publications (id, event_type, payload, listener, published_at,"
@@ -2347,8 +2365,8 @@ async def test_a_sqlite_listing_reads_only_incomplete_rows_for_unset_publish_tim
     assert listed == [2666, 1334]
     assert len(plans) == 2
     for plan in plans:
-        assert "ix_event_publications_sqlite_pending" in plan, plan
-        assert "sqlite_autoindex" not in plan, plan
+        assert "ix_event_publications_sqlite_unset" in plan, plan
+        assert "TEMP B-TREE" not in plan, plan
 
 
 _TIED_SECOND = datetime(2026, 1, 1, 5, tzinfo=UTC)

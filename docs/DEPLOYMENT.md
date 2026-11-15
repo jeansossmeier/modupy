@@ -233,11 +233,11 @@ opens.
   migrations `0001`, `0003`, `0005`, `0007`, `0008` and `0010` skip each
   table, column and index that is already there, so the rows stay. Offline
   `--sql` output has no connection to inspect and skips nothing but `0010`'s
-  index (`CREATE INDEX IF NOT EXISTS`). On SQLite, `create_all` also makes
-  `0010`'s index over the incomplete rows, but only with the table: a table
-  it made before this release gets the index from `modulith migrate`, and
-  without it every page of `outbox failing` and `outbox dead-letter` reads
-  the completed rows too, and the last page the whole table.
+  indexes (`CREATE INDEX IF NOT EXISTS`). On SQLite, `create_all` also makes
+  `0010`'s indexes over the incomplete rows, but only with the table: a table
+  it made before this release gets them from `modulith migrate`, and without
+  them every page of `outbox failing` and `outbox dead-letter` reads the
+  completed rows too, and the last page the whole table.
 - In a single-process app, call `modulith.bootstrap()` and then
   `outbox.start()` in the lifespan's startup half. Bootstrap binds the store,
   and it is lazy: without the explicit call it first runs at the first

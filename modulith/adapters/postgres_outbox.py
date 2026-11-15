@@ -82,6 +82,7 @@ try:
         update,
     )
     from sqlalchemy import event as sa_event
+    from sqlalchemy.dialects import sqlite as sqlite_dialect
     from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
     from sqlalchemy.dialects.mysql import LONGBLOB as MySQLLongBlob
     from sqlalchemy.dialects.sqlite import DATETIME as SQLiteDateTime
@@ -645,6 +646,22 @@ def _counted(column: Any, dialect: str) -> Any:
     if dialect == "sqlite":
         valid = and_(func.typeof(column) == "integer", valid)
     return case((valid, column), else_=0)
+
+
+# SQLite uses a partial index only for a query that spells the values of the
+# index's WHERE clause, not one that binds them, so the last query of a listing
+# and revision 0010's index over the rows it reads share this text.
+_SQLITE_UNSET_PUBLISHED = str(
+    _readable(EventPublicationRow.published_at, "sqlite")
+    .is_(None)
+    .compile(dialect=sqlite_dialect.dialect(), compile_kwargs={"literal_binds": True})
+)
+Index(
+    "ix_event_publications_sqlite_unset",
+    EventPublicationRow.is_dead_lettered,
+    EventPublicationRow.id,
+    sqlite_where=text(f"completed_at IS NULL AND {_SQLITE_UNSET_PUBLISHED}"),
+).ddl_if(dialect="sqlite")
 
 
 def _published_by(cutoff: datetime, dialect: str) -> Any:
@@ -1346,7 +1363,8 @@ class PostgresPublicationStore:
                 # 0005's pending index and sorting those. Every version of both
                 # reads this index hint; MariaDB 11 and older ignore the optimizer
                 # hint ``NO_ORDER_INDEX``, and MySQL before 8.0.20 warns about it.
-                stmt = select(EventPublicationRow).where(*where, unset)
+                tail = text(_SQLITE_UNSET_PUBLISHED) if dialect == "sqlite" else unset
+                stmt = select(EventPublicationRow).where(*where, tail)
                 for mysql_family in ("mysql", "mariadb"):
                     stmt = stmt.with_hint(
                         EventPublicationRow, "IGNORE INDEX FOR ORDER BY (PRIMARY)", mysql_family
