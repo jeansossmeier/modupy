@@ -169,6 +169,8 @@ from ..config import (
     MAX_PAYLOAD_BYTES,
     _expected_groups_target,
     _redact_broker_url,
+    _refuse_misread_url,
+    _sqlalchemy_url,
     _validate_retry_backoff,
     _validate_sql_schema,
     retry_backoff_s,
@@ -749,9 +751,7 @@ def _is_sqlite_url(url: Any) -> bool:
 
 def _parse_url(url: Any) -> Any:
     """``make_url``, raising ConfigurationError for a URL it cannot parse."""
-    from sqlalchemy.engine import make_url
-
-    return _use_url(url, make_url)
+    return _use_url(url, _sqlalchemy_url)
 
 
 def _use_url(url: Any, attempt: Callable[[Any], _R]) -> _R:
@@ -914,6 +914,7 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
             busy_timeout_ms = maximum_timeout_ms
 
     def build(candidate: Any) -> Any:
+        candidate = _sqlalchemy_url(candidate)
         kwargs: dict[str, Any] = {}
         memory = sqlite and _is_sqlite_memory_url(candidate)
         if sqlite and not memory:
@@ -1285,6 +1286,8 @@ class DatabaseBroker:
                     "(or broker_options={'url': ...} / MODULITH_BROKER_URL) "
                     "or inject a pre-built engine=... for tests."
                 )
+            # Configuration refuses such a URL at load; a broker built in code must too.
+            _refuse_misread_url("DatabaseBroker url", url)
             # Lazy engine build (SQLAlchemy stays a soft dependency): applies
             # pooling / SQLite hardening from broker_options — see _create_engine.
             # Prefer a SQLAlchemy URL object over str(URL) when the path may

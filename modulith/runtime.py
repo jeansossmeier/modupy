@@ -35,6 +35,7 @@ from .config import (
     ConfigurationError,
     _redact_broker_url,
     _redact_urls,
+    _sqlalchemy_url,
     load_configuration,
 )
 from .discovery import detect_application_package
@@ -570,7 +571,7 @@ class Runtime:
         if bus is None:
             bus = self._event_bus
         try:
-            engine = create_async_engine(cfg.outbox_url)
+            engine = create_async_engine(_sqlalchemy_url(cfg.outbox_url))
         except (ImportError, ValueError, SQLAlchemyError) as exc:
             # An unknown dialect, an uninstalled driver or an unparsable URL.
             raise ConfigurationError(

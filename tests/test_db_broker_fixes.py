@@ -463,9 +463,9 @@ def test_a_broker_url_error_keeps_every_query_value_out_of_the_error_and_its_cha
 @pytest.mark.parametrize(
     "url",
     [
-        # "async" is in the driver's message, "10" in "base 10": neither value is at fault.
+        # "async" is in the driver's message, "nosuch" in the dialect's: neither value is at fault.
         "sqlite:///b.db?isolation_level=async",
-        "postgresql+asyncpg://app:pw@db:5432x/app?connect_timeout=10",
+        "nosuch+asyncpg://app:pw@db/app?application_name=nosuch",
         "postgresql+psycopg2://app:pw@db.example.com/app?sslmode=require",
     ],
 )
@@ -483,7 +483,7 @@ def test_an_in_memory_url_error_shows_the_url_as_configured() -> None:
     with pytest.raises(ConfigurationError) as caught:
         DatabaseBroker("sqlite+aiosqlite:///:memory:?detect_types=bad")
 
-    assert ":memory:?detect_types=" in str(caught.value)
+    assert ":memory:?***" in str(caught.value)
     assert "modulith-broker" not in str(caught.value)
 
 

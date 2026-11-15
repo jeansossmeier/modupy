@@ -37,7 +37,7 @@ from modulith.adapters.migrations.version_table import (
     read_revision_table,
 )
 from modulith.adapters.postgres_outbox import Base
-from modulith.config import _validate_sql_schema
+from modulith.config import _sqlalchemy_url, _validate_sql_schema
 
 logger = logging.getLogger("modulith.adapters.migrations.env")
 
@@ -108,7 +108,7 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     schema = _resolve_schema()
     section = config.get_section(config.config_ini_section) or {}
-    section["sqlalchemy.url"] = _resolve_url()
+    section["sqlalchemy.url"] = _sqlalchemy_url(_resolve_url())
     connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
     with connectable.connect() as connection:
         configure_kwargs: dict[str, Any] = {}
