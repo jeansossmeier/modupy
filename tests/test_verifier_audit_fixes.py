@@ -372,15 +372,18 @@ _INVENTORY_FILES = {
 }
 
 
-def _orders_violations(make_fake_app, orders: str, *, deny_all: bool = False) -> list[Violation]:
-    """The violations in ``orders``; *deny_all* declares
+def _orders_violations(
+    make_fake_app, orders: str, *, deny_all: bool = False, extra_files: dict[str, str] | None = None
+) -> list[Violation]:
+    """The violations in ``orders``, beside *extra_files*; *deny_all* declares
     ``declared_dependencies=()`` for it."""
     from modulith import manifest as manifest_module
     from modulith.manifest import Manifest
 
     manifest_module._reset_for_testing()
     make_fake_app(
-        {"orders": orders, "inventory": "def reserve(): ...\n"}, extra_files=_INVENTORY_FILES
+        {"orders": orders, "inventory": "def reserve(): ...\n"},
+        extra_files={**_INVENTORY_FILES, **(extra_files or {})},
     )
     if deny_all:
         manifest_module._manifests["fakeapp.orders"] = Manifest(
@@ -1346,6 +1349,273 @@ def test_a_class_shortcut_name_the_file_rebinds_is_not_fastapis(make_fake_app) -
         ("use-contracts", "fakeapp/orders/__init__.py:3")
     ]
     assert "imports type(s) Gadget, Item from inventory" in violations[0].message
+
+
+def test_a_model_base_is_the_class_its_name_holds_where_the_subclass_runs(make_fake_app) -> None:
+    """Python binds a class name at its ``class`` statement: a model defined
+    under ``if`` is the base of a class after it, and a plain class that takes
+    a model's name makes the classes after it plain ones."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from pydantic import BaseModel
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        if True:
+            class Base(BaseModel):
+                pass
+
+        class Params(Base):
+            alpha: Annotated[Alpha, Depends()]
+
+        class Shared(BaseModel):
+            pass
+
+        class Shared:
+            pass
+
+        class Paging(Shared):
+            bravo: Annotated[Bravo, Depends()]
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Bravo from inventory" in violations[0].message
+
+
+def test_a_name_the_app_re_exports_is_followed_to_its_import(make_fake_app) -> None:
+    """A name imported from the app's own code, relatively, by its package or
+    by star imports, is followed into the file that binds it: a re-export of
+    FastAPI's or pydantic's counts as theirs, a model defined there is a model,
+    and the file's own ``Depends`` is not FastAPI's. ``from fastapi import *``
+    binds the ``params`` module too."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import *
+        from fakeapp.orders.deps import Depends as Dep, Query as Q
+        from .deps import Body, Model, Shared
+        from .stars import *
+        from . import fastapi
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf, Hotel, India
+
+        def a(alpha: Annotated[Alpha, Dep()], bravo: Annotated[Bravo, Depends(), Q()], india: India = Need()): ...
+
+        def b(charlie: Annotated[Charlie, Depends()] = Body()): ...
+
+        def c(delta: Annotated[Delta, Depends(), params.Query()], golf: Golf = fastapi.Depends()): ...
+
+        class Params(Model):
+            echo: Annotated[Echo, Depends()]
+            foxtrot: Annotated[Foxtrot, Depends(), Body()]
+
+        class Paging(Shared):
+            hotel: Annotated[Hotel, Depends()]
+        """,
+        extra_files={
+            "orders/deps.py": "from fastapi import Body, Depends, Depends as Need, Query\n"
+            "from pydantic import BaseModel as Model\nfrom .base import Shared\n",
+            "orders/base.py": "from pydantic import BaseModel\n\nclass Shared(BaseModel): ...\n",
+            "orders/fastapi.py": "def Depends(): ...\n",
+            "orders/stars.py": "from .deps import *\n",
+        },
+    )
+
+    assert len(violations) == 1
+    assert (
+        "imports type(s) Bravo, Charlie, Delta, Foxtrot, Golf from inventory"
+        in violations[0].message
+    )
+
+
+def test_a_name_another_scope_binds_leaves_the_module_s_alone(make_fake_app) -> None:
+    """A name a function, class body or comprehension binds is that scope's:
+    the module's ``Depends``, ``Query``, ``BaseModel``, ``field`` and
+    ``dep = Depends()`` stay what they are for the code outside it."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from dataclasses import dataclass, field
+        from typing import Annotated
+
+        from fastapi import Depends, Query
+        from pydantic import BaseModel
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo
+
+        dep = Depends()
+
+        class Holder:
+            Query = None
+
+        def helper():
+            Depends = BaseModel = dep = 1
+            return [field for field in (Depends, BaseModel, dep)]
+
+        def a(alpha: Annotated[Alpha, Depends()], bravo: Annotated[Bravo, Depends(), Query()]): ...
+
+        def b(charlie: Charlie = dep): ...
+
+        class Params(BaseModel):
+            delta: Annotated[Delta, Depends()]
+
+        @dataclass
+        class Paging:
+            echo: Echo = field(default=Depends())
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Bravo from inventory" in violations[0].message
+
+
+def test_a_function_s_own_names_resolve_inside_it(make_fake_app) -> None:
+    """``Security`` imported inside a function is FastAPI's there, and a
+    function's own ``Depends`` hides the module's from the code inside it."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        def make_router():
+            from fastapi import Security
+
+            def a(alpha: Annotated[Alpha, Security()]): ...
+
+        def make_other():
+            Depends = object
+
+            def b(bravo: Annotated[Bravo, Depends()]): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Bravo from inventory" in violations[0].message
+
+
+def test_fastapi_reads_a_postponed_annotation_in_the_module_s_namespace(make_fake_app) -> None:
+    """Under ``from __future__ import annotations`` FastAPI resolves an
+    annotation in the module's globals, while a default runs where it stands:
+    a function's own ``Depends`` changes only the default."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from __future__ import annotations
+
+        from typing import Annotated
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        def make():
+            Depends = object
+
+            def a(alpha: Annotated[Alpha, Depends()]): ...
+
+            def b(bravo: Bravo = Depends()): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Bravo from inventory" in violations[0].message
+
+
+def test_a_module_marker_variable_counts_until_the_module_itself_rebinds_it(
+    make_fake_app,
+) -> None:
+    """A function's ``global`` rebinding runs only once it is called, so
+    ``q = Query()`` and ``dep = Depends()`` hold their markers for FastAPI;
+    a name the module's own code binds twice may hold either value, so it
+    still counts as a marker but is no sure class shortcut."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import sys
+        from typing import Annotated
+
+        from fastapi import Depends, Query
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta
+
+        q = Query()
+        dep = Depends()
+        either = Depends()
+        if sys.argv:
+            either = Query()
+
+        def reset():
+            global q, dep
+            q = dep = None
+
+        def a(alpha: Annotated[Alpha, Depends(), q], bravo: Bravo = dep): ...
+
+        def b(charlie: Annotated[Charlie, Depends(), either], delta: Annotated[Delta, either]): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Alpha, Charlie, Delta from inventory" in violations[0].message
+
+
+def test_each_kind_of_dependency_class_reads_its_own_field_helper(make_fake_app) -> None:
+    """A stdlib dataclass unwraps only ``dataclasses.field()`` and a NamedTuple
+    neither helper, so a pydantic ``Field()`` there is the default itself,
+    which FastAPI refuses beside ``Depends()``. ``@dataclass(init=False)``
+    gives ``__init__`` no fields, and ``pydantic.v1``'s ``BaseModel`` is a model."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from dataclasses import dataclass
+        from typing import Annotated, NamedTuple
+
+        from fastapi import Depends
+        from pydantic import Field
+        from pydantic.v1 import BaseModel
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta
+
+        @dataclass
+        class Params:
+            alpha: Annotated[Alpha, Depends()] = Field(default=None)
+
+        class Paging(NamedTuple):
+            bravo: Annotated[Bravo, Depends()] = Field(default=None)
+
+        @dataclass(init=False)
+        class Filters:
+            charlie: Annotated[Charlie, Depends()]
+
+        class Legacy(BaseModel):
+            delta: Annotated[Delta, Depends()]
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Alpha, Bravo, Charlie from inventory" in violations[0].message
+
+
+def test_a_union_nested_in_a_union_merges_into_it(make_fake_app) -> None:
+    """Python merges ``Union[G, Union[G]]`` into ``G``, which FastAPI calls, and
+    ``Union[G, Optional[G]]`` into ``Optional[G]``, which it does not."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Optional, Union
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        def a(alpha: Union[Alpha, Union[Alpha]] = Depends(), bravo: Union[Bravo, Optional[Bravo]] = Depends()): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Bravo from inventory" in violations[0].message
 
 
 def test_a_local_getattr_is_not_the_builtin(make_fake_app) -> None:

@@ -465,6 +465,8 @@ class _Scope:
     others: set[str] = field(default_factory=set)  # bound to anything else
     # ``global`` (True) and ``nonlocal`` (False) names
     declared: dict[str, bool] = field(default_factory=dict)
+    # name -> what each import of it binds it to, in source order (``_Names``')
+    imported: dict[str, list[str]] = field(default_factory=dict)
 
     def binder(self, name: str) -> _Scope | None:
         """The scope whose binding of *name* is read here, or None."""
@@ -483,7 +485,21 @@ class _Scope:
         return None
 
     def binds(self, name: str) -> bool:
-        return name in self.modules or name in self.aliases or name in self.others
+        return any(
+            name in names for names in (self.modules, self.aliases, self.others, self.imported)
+        )
+
+
+def _comprehension_parts(
+    node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp,
+) -> tuple[ast.expr, list[ast.expr]]:
+    """A comprehension's first iterable, which runs in the enclosing scope, and
+    its other parts, which run in the comprehension's own."""
+    inside: list[ast.expr] = []
+    for index, generator in enumerate(node.generators):
+        inside += [generator.target, *([generator.iter] if index else []), *generator.ifs]
+    inside += [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+    return node.generators[0].iter, inside
 
 
 class _ImportCollector(ast.NodeVisitor):
@@ -800,12 +816,8 @@ class _ImportCollector(ast.NodeVisitor):
     def _visit_comprehension(
         self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp
     ) -> None:
-        # The first iterable is evaluated in the enclosing scope, the rest in the comprehension's.
-        self.visit(node.generators[0].iter)
-        inside: list[ast.expr] = []
-        for index, generator in enumerate(node.generators):
-            inside += [generator.target, *([generator.iter] if index else []), *generator.ifs]
-        inside += [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+        first, inside = _comprehension_parts(node)
+        self.visit(first)
         self._visit_in_scope(inside, _Scope(self._scope, is_comprehension=True))
 
     visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _visit_comprehension
@@ -883,7 +895,7 @@ class _ImportCollector(ast.NodeVisitor):
             for alias in node.names:
                 if alias.name == "import_module":
                     self._import_module_aliases.add(alias.asname or alias.name)
-        target = self._resolve(node)
+        target = _import_from_target(node, self.file_package)
         type_only = self._type_only_depth > 0
         remaining = []
         for alias in node.names:
@@ -968,15 +980,6 @@ class _ImportCollector(ast.NodeVisitor):
 
     def _is_import_module(self, func: ast.expr) -> bool:
         return not (isinstance(func, ast.Name) and func.id == "__import__")
-
-    def _resolve(self, node: ast.ImportFrom) -> str:
-        if not node.level:  # absolute import
-            return node.module or ""
-        base_parts = self.file_package.split(".")
-        if node.level > 1:
-            base_parts = base_parts[: -(node.level - 1)]
-        base = ".".join(base_parts)
-        return f"{base}.{node.module}" if node.module else base
 
 
 def _parse_source(path: Path) -> ast.Module:
@@ -1213,20 +1216,27 @@ class _NameUsageCollector(ast.NodeVisitor):
     flag the former and leave the latter alone.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, package: str = "", files: dict[str, _Names | None] | None = None) -> None:
         self.runtime_names: set[str] = set()
         self._tc_aliases: set[str] = {"TYPE_CHECKING"}
-        self._origins: dict[str, str] = {}
-        self._module_calls: dict[str, ast.Call] = {}
-        self._field_classes: dict[ast.ClassDef, bool] = {}
-        # Whether the class being visited is one of ``_field_classes`` and a model, or None.
-        self._field_class: bool | None = None
+        # The file's package and the app's files read so far (see ``_Names``).
+        self._package, self._files = package, {} if files is None else files
+        self._names = _Names(ast.Module(body=[], type_ignores=[]), package, self._files)
+        self._scope = self._names.module
+        self._postponed = False  # ``from __future__ import annotations``
+        # The kind of the class being visited (see ``_Names._kind_of``), or None.
+        self._field_kind: str | None = None
 
     def visit_Module(self, node: ast.Module) -> None:
         # Read up front: FastAPI resolves a parameter's annotation once the module has run.
-        self._origins = _import_origins(node)
-        self._module_calls = _module_calls(node)
-        self._field_classes = _init_field_classes(node, self._origins)
+        self._names = _Names(node, self._package, self._files)
+        self._scope = self._names.module
+        self._postponed = any(
+            isinstance(stmt, ast.ImportFrom)
+            and stmt.module == "__future__"
+            and any(alias.name == "annotations" for alias in stmt.names)
+            for stmt in node.body
+        )
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -1256,12 +1266,15 @@ class _NameUsageCollector(ast.NodeVisitor):
         # except the class FastAPI's class shortcut calls for a parameter.
         if annotation is None:
             return
-        annotation = _unquoted(annotation)
-        for node in ast.walk(annotation):
+        unquoted = _unquoted(annotation)
+        for node in ast.walk(unquoted):
             for item in (_annotated_items(node) or [])[1:]:
                 self.visit(item)
+        # FastAPI resolves a postponed or quoted annotation in the module's globals.
+        postponed = self._postponed or unquoted is not annotation
+        scope = self._names.module if postponed else self._scope
         if parameter and (
-            called := _shortcut_called_type(annotation, default, self._origins, self._module_calls)
+            called := _shortcut_called_type(unquoted, default, self._names, scope, self._scope)
         ):
             self.visit(called)
 
@@ -1283,10 +1296,11 @@ class _NameUsageCollector(ast.NodeVisitor):
             if arg is not None:
                 self._visit_annotation(arg.annotation, defaults.get(arg), parameter=True)
         self._visit_annotation(node.returns)
-        outer, self._field_class = self._field_class, None
+        outer = self._scope, self._field_kind
+        self._scope, self._field_kind = self._names.scopes[node], None
         for stmt in node.body:
             self.visit(stmt)
-        self._field_class = outer
+        self._scope, self._field_kind = outer
 
     visit_FunctionDef = _visit_function
     visit_AsyncFunctionDef = _visit_function
@@ -1294,16 +1308,17 @@ class _NameUsageCollector(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         # A dataclass's, NamedTuple's or pydantic model's fields are the
         # parameters of its ``__init__``, which FastAPI reads for a dependency.
-        outer, self._field_class = self._field_class, self._field_classes.get(node)
+        outer = self._scope, self._field_kind
+        self._scope, self._field_kind = self._names.scopes[node], self._names.kinds[node]
         self.generic_visit(node)
-        self._field_class = outer
+        self._scope, self._field_kind = outer
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         # The annotation is a type position; the assigned value (if any) is runtime.
         parameter, default = (
             (False, None)
-            if self._field_class is None
-            else _init_parameter(node, self._field_class, self._origins)
+            if self._field_kind is None
+            else _init_parameter(node, self._field_kind, self._names, self._scope)
         )
         self._visit_annotation(node.annotation, default, parameter=parameter)
         if node.value is not None:
@@ -1333,9 +1348,11 @@ def _runtime_loaded_names_by_file(module: ModuleInfo) -> dict[Path, set[str]]:
     annotation-only import elsewhere in the module.
     """
 
-    def scan(_path: Path, _package: str, tree: ast.Module) -> set[str]:
+    files: dict[str, _Names | None] = {}
+
+    def scan(_path: Path, package: str, tree: ast.Module) -> set[str]:
         # Fresh collector per file: TYPE_CHECKING aliases are file-scoped.
-        collector = _NameUsageCollector()
+        collector = _NameUsageCollector(package, files)
         collector.visit(tree)
         return collector.runtime_names
 
@@ -1557,6 +1574,7 @@ def _before_getattr(node: ast.expr, length: int) -> int | None:
 
 
 _FASTAPI_MODULES = ("fastapi", "fastapi.params", "fastapi.param_functions")
+_PYDANTIC_MODULES = ("pydantic", "pydantic.v1")
 _CLASS_SHORTCUTS = tuple(
     f"{module}.{name}" for module in _FASTAPI_MODULES for name in ("Depends", "Security")
 )
@@ -1570,111 +1588,352 @@ _PARAMETER_MARKERS = (
     ),
     "fastapi.params.Param",
 )
-_PYDANTIC_FIELDS = ("pydantic.Field", "pydantic.fields.Field")
-_FIELD_FUNCTIONS = ("dataclasses.field", *_PYDANTIC_FIELDS)
-_DATACLASS_DECORATORS = ("dataclasses.dataclass", "pydantic.dataclasses.dataclass")
-_MODEL_BASES = ("pydantic.BaseModel", "pydantic.main.BaseModel")
+_PYDANTIC_FIELDS = tuple(
+    f"{module}.{name}" for module in _PYDANTIC_MODULES for name in ("Field", "fields.Field")
+)
+_DATACLASS_FIELDS = ("dataclasses.field",)
+_PYDANTIC_DATACLASSES = tuple(f"{module}.dataclasses.dataclass" for module in _PYDANTIC_MODULES)
+_DATACLASS_DECORATORS = ("dataclasses.dataclass",)
+_MODEL_BASES = tuple(
+    f"{module}.{name}" for module in _PYDANTIC_MODULES for name in ("BaseModel", "main.BaseModel")
+)
 _NAMED_TUPLE_BASES = ("typing.NamedTuple", "typing_extensions.NamedTuple")
 _IMPORT_ORIGINS = (
     *_PARAMETER_MARKERS,
-    *_FIELD_FUNCTIONS,
+    *_PYDANTIC_FIELDS,
+    *_DATACLASS_FIELDS,
+    *_PYDANTIC_DATACLASSES,
     *_DATACLASS_DECORATORS,
     *_MODEL_BASES,
     *_NAMED_TUPLE_BASES,
 )
+# What a star import of these modules binds besides their names in
+# ``_IMPORT_ORIGINS`` (FastAPI's modules define no ``__all__``).
+_STAR_EXTRAS = {
+    "fastapi": {"params": "fastapi.params", "param_functions": "fastapi.param_functions"},
+    "fastapi.param_functions": {"params": "fastapi.params"},
+    "fastapi.params": {"dataclass": "dataclasses.dataclass"},
+    "dataclasses": {"Field": "dataclasses.Field"},
+    "pydantic": {"dataclasses": "pydantic.dataclasses"},
+    "pydantic.v1": {"dataclasses": "pydantic.v1.dataclasses"},
+}
+# The field helpers whose default a field of each kind of class (see
+# ``_Names._kind_of``) has in its ``__init__``.
+_FIELD_HELPERS: dict[str, tuple[str, ...]] = {
+    "model": _PYDANTIC_FIELDS,
+    "pydantic": (*_DATACLASS_FIELDS, *_PYDANTIC_FIELDS),
+    "dataclass": _DATACLASS_FIELDS,
+    "tuple": (),
+}
 
 
-def _import_origins(tree: ast.Module) -> dict[str, str]:
-    """How *tree* spells each name of ``_IMPORT_ORIGINS`` (FastAPI's
-    parameter markers from the package or the ``params`` and
-    ``param_functions`` modules that define them, the field helpers of
-    ``dataclasses`` and pydantic, and what makes a class's fields its
-    ``__init__``'s parameters), each spelling mapped to that name, through
-    each name its imports bind, a star import's too (FastAPI's modules define
-    no ``__all__``; the others list these names in theirs). A name the file
-    also binds otherwise is not the import's, and a re-export by another
-    module is not seen."""
-    bound: list[tuple[str, str]] = []  # (name, what an import binds it to)
-    rebound: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            module = "" if node.level else node.module or ""
-            for alias in node.names:
-                if alias.name == "*":
-                    bound += [
-                        (origin.rpartition(".")[2], origin)
-                        for origin in _IMPORT_ORIGINS
-                        if module and origin.rpartition(".")[0] == module
-                    ]
-                else:
-                    bound.append((alias.asname or alias.name, f"{module}.{alias.name}"))
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                top = alias.name.partition(".")[0]
-                bound.append((alias.asname, alias.name) if alias.asname else (top, top))
-        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            rebound.add(node.name)
-        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
-            rebound.add(node.id)
-
-    def spellings(name: str, target: str) -> dict[str, str]:
-        return {
-            name + origin[len(target) :]: origin
-            for origin in _IMPORT_ORIGINS
-            if origin == target or origin.startswith(f"{target}.")
-        }
-
-    rebound.update(name for name, target in bound if not spellings(name, target))
-    return {
-        spelling: origin
-        for name, target in bound
-        if name not in rebound
-        for spelling, origin in spellings(name, target).items()
-    }
+def _import_from_target(node: ast.ImportFrom, package: str) -> str:
+    """The module *node* (``from <module> import ...``) imports from, a
+    relative one resolved against *package*, the importing file's."""
+    if not node.level:
+        return node.module or ""
+    base_parts = package.split(".")
+    if node.level > 1:
+        base_parts = base_parts[: -(node.level - 1)]
+    base = ".".join(base_parts)
+    return f"{base}.{node.module}" if node.module else base
 
 
-def _origin(node: ast.expr, origins: Mapping[str, str]) -> str | None:
-    """The name of ``_IMPORT_ORIGINS`` the dotted name *node* spells, by
-    *origins* (see ``_import_origins``), or None."""
-    return origins.get(".".join(_dotted_ast_name(node) or []))
+class _Names(ast.NodeVisitor):
+    """How the names of the file *tree* resolve, for ``_NameUsageCollector``:
+    each function, lambda, comprehension and class body is a ``_Scope`` of the
+    names it binds (an import's in ``imported``), as Python scopes them but
+    regardless of statement order, and each class has its kind (see
+    ``_kind_of``). *package* holds the file, the base of its relative imports.
+    A name the app's own code exports (from the file's top-level package) is
+    followed into the file that binds it; *files* holds each such file's
+    ``_Names`` by module, read once for every ``_Names`` that shares it."""
+
+    def __init__(self, tree: ast.Module, package: str, files: dict[str, _Names | None]) -> None:
+        self.package = package
+        self.files = files
+        self.module = self._scope = _Scope(None)
+        self.scopes: dict[ast.AST, _Scope] = {tree: self.module}
+        # (scope, name) of each name a scope binds other than by a ``class`` statement
+        self.not_classes: set[tuple[_Scope, str]] = set()
+        # how often the module's own code (not a function's ``global``) binds each name
+        self.module_bindings: Counter[str] = Counter()
+        self.module_calls: dict[str, list[ast.Call]] = {}  # each ``name = <call>`` of the module's
+        # Each class in source order, with the scope it runs in and the one it binds its name in.
+        self._classes: list[tuple[ast.ClassDef, _Scope, _Scope]] = []
+        self._stars: list[str] = []  # the app's own modules the file star-imports, in source order
+        self.generic_visit(tree)
+        # Python binds a class name at its ``class`` statement: a base is the class it holds there.
+        self.kinds: dict[ast.ClassDef, str | None] = {}
+        self._models: dict[tuple[_Scope, str], bool] = {}
+        for node, scope, binder in self._classes:
+            self.kinds[node] = kind = self._kind_of(node, scope)
+            self._models[(binder, node.name)] = kind == "model"
+
+    def origin(self, node: ast.expr, scope: _Scope) -> str | None:
+        """The name of ``_IMPORT_ORIGINS`` the dotted name *node* spells in
+        *scope*, through the imports it goes through (see ``_lookup``), or None."""
+        parts = _dotted_ast_name(node)
+        found = self._lookup(parts, scope) if parts else None
+        return found if isinstance(found, str) else None
+
+    def calls(
+        self, node: ast.expr | None, scope: _Scope
+    ) -> tuple[list[tuple[ast.Call, _Names, _Scope]], bool]:
+        """The calls *node* may hold in *scope*, each with the names and scope
+        its own names resolve in, and whether it surely holds the one: a call
+        is itself; a name a module binds by ``name = <call>`` holds each call
+        it is so assigned (FastAPI reads such a name in ``Annotated`` as its
+        value), surely when that module's own code binds it nowhere else."""
+        if isinstance(node, ast.Call):
+            return [(node, self, scope)], True
+        found = self._lookup([node.id], scope) if isinstance(node, ast.Name) else None
+        if not isinstance(found, tuple) or found[1] is not found[0].module:
+            return [], False
+        names, _, name = found
+        calls = names.module_calls.get(name, [])
+        sure = bool(calls) and names.module_bindings[name] == 1
+        return [(call, names, names.module) for call in calls], sure
+
+    def may_be(self, node: ast.expr | None, scope: _Scope, origins: Collection[str]) -> bool:
+        """Whether *node* may hold, in *scope*, a call of one of *origins* (see ``calls``)."""
+        found = self.calls(node, scope)[0]
+        return any(names.origin(call.func, where) in origins for call, names, where in found)
+
+    def is_class_shortcut(self, node: ast.expr | None, scope: _Scope) -> bool:
+        """Whether *node* surely holds, in *scope*, FastAPI's ``Depends()`` or
+        ``Security()`` with no dependency (or ``None``), which makes FastAPI
+        call the parameter's annotated class."""
+        found, sure = self.calls(node, scope)
+        if not sure or not self.may_be(node, scope, _CLASS_SHORTCUTS):
+            return False
+        call = found[0][0]
+        given = [*call.args[:1], *(k.value for k in call.keywords if k.arg == "dependency")]
+        return all(isinstance(value, ast.Constant) and value.value is None for value in given)
+
+    def _lookup(
+        self, parts: list[str], scope: _Scope, seen: frozenset[str] = frozenset()
+    ) -> str | tuple[_Names, _Scope, str] | None:
+        """Where the dotted name *parts* leads in *scope*: the name of
+        ``_IMPORT_ORIGINS`` its imports end at, or ``(names, binder, name)``
+        for a name *binder*, a scope of the file *names*, binds other than by
+        an import; None for anything else, such as a name its scope binds both
+        ways. An import of the app's own code, a star import too, is followed
+        into the file it names (*seen* holds what was followed so far)."""
+        binder = scope.binder(parts[0])
+        if binder is None:
+            return None if parts[0].startswith("_") else self._from_stars(parts, seen)
+        if parts[0] in binder.others:
+            alone = len(parts) == 1 and parts[0] not in binder.imported
+            return (self, binder, parts[0]) if alone else None
+        spelled = ".".join([binder.imported[parts[0]][-1], *parts[1:]])
+        if spelled in _IMPORT_ORIGINS:
+            return spelled
+        if not self._own(spelled) or spelled in seen:
+            return None
+        names = spelled.split(".")
+        for end in range(len(names) - 1, 0, -1):
+            if (found := self._file(".".join(names[:end]))) is not None:
+                return found._lookup(names[end:], found.module, seen | {spelled})
+        return None
+
+    def _from_stars(
+        self, parts: list[str], seen: frozenset[str]
+    ) -> str | tuple[_Names, _Scope, str] | None:
+        """Where *parts*, which no scope binds, leads through the app's own
+        modules the file star-imports, the last one first (see ``_lookup``)."""
+        for module in reversed(self._stars):
+            if (key := f"{module}.*") not in seen and (found := self._file(module)) is not None:
+                if (result := found._lookup(parts, found.module, seen | {key})) is not None:
+                    return result
+        return None
+
+    def _own(self, name: str) -> bool:
+        """Whether the dotted *name* is in the app's own code: its file's top-level package."""
+        root = self.package.partition(".")[0]
+        return bool(root) and name.partition(".")[0] == root
+
+    def _file(self, module: str) -> _Names | None:
+        """The names of the source file of the app's *module*, or None (see ``files``)."""
+        if module not in self.files:
+            self.files[module] = None  # also ends a cycle of imports
+            path = _module_file(module)
+            if path is None and (directory := _find_package_dir(module)) is not None:
+                path = directory / "__init__.py"
+            is_package = path is not None and path.name == "__init__.py"
+            package = module if is_package else module.rpartition(".")[0]
+            try:
+                if path is not None and path.is_file():
+                    self.files[module] = _Names(_parse_source(path), package, self.files)
+            except (OSError, SyntaxError, ValueError, RecursionError):
+                pass  # an unreadable file: nothing is followed into it
+        return self.files[module]
+
+    def _kind_of(self, node: ast.ClassDef, scope: _Scope) -> str | None:
+        """What makes the annotated fields of class *node*, which runs in
+        *scope*, its ``__init__``'s parameters: a base that is pydantic's
+        ``BaseModel`` or a model (``"model"``), ``NamedTuple`` (``"tuple"``), or
+        pydantic's (``"pydantic"``) or the standard library's (``"dataclass"``)
+        ``@dataclass``, not ``init=False``; None for any other class."""
+        if any(self._is_model(base, scope) for base in node.bases):
+            return "model"
+        if any(self.origin(base, scope) in _NAMED_TUPLE_BASES for base in node.bases):
+            return "tuple"
+        for decorator in node.decorator_list:
+            call = decorator if isinstance(decorator, ast.Call) else None
+            origin = self.origin(call.func if call else decorator, scope)
+            if origin in _PYDANTIC_DATACLASSES:
+                return "pydantic"
+            if origin in _DATACLASS_DECORATORS and not (call and _passes_false(call, "init")):
+                return "dataclass"
+        return None
+
+    def _is_model(self, base: ast.expr, scope: _Scope) -> bool:
+        """Whether class base *base* is, in *scope*, a pydantic model:
+        ``BaseModel``, or a name only ``class`` statements bind, the last one
+        read so far a model's (in another file: its last)."""
+        parts = _dotted_ast_name(base)
+        found = self._lookup(parts, scope) if parts else None
+        if not isinstance(found, tuple):
+            return found in _MODEL_BASES
+        names, binder, name = found
+        return (binder, name) not in names.not_classes and names._models.get((binder, name), False)
+
+    def _bind(
+        self,
+        name: str,
+        target: str | None = None,
+        *,
+        by_class: bool = False,
+        scope: _Scope | None = None,
+    ) -> _Scope:
+        """Bind *name* where code in *scope* (the one being visited) binds it,
+        to what an import binds it to (*target*) or to anything else, and
+        return the scope it lands in."""
+        start = scope = scope or self._scope
+        while (declared := scope.declared.get(name)) is not None and scope.parent is not None:
+            scope = self.module if declared else scope.parent  # ``global`` or ``nonlocal``
+            while scope.is_class and scope.parent is not None:
+                scope = scope.parent
+        if target is None:
+            scope.others.add(name)
+        else:
+            scope.imported.setdefault(name, []).append(target)
+        if not by_class:
+            self.not_classes.add((scope, name))
+        # A function's ``global`` binding runs only once it is called, after the module ran.
+        if scope is self.module and start is self.module:
+            self.module_bindings[name] += 1
+        return scope
+
+    def _visit_in(self, scope: _Scope, nodes: Collection[ast.AST]) -> None:
+        outer, self._scope = self._scope, scope
+        for node in nodes:
+            self.visit(node)
+        self._scope = outer
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if not isinstance(node.ctx, ast.Load):
+            self._bind(node.id)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        scope = self._scope
+        while scope.is_comprehension and scope.parent is not None:  # PEP 572
+            scope = scope.parent
+        self._bind(node.target.id, scope=scope)
+
+    def visit_Global(self, node: ast.Global | ast.Nonlocal) -> None:
+        self._scope.declared.update(dict.fromkeys(node.names, isinstance(node, ast.Global)))
+
+    visit_Nonlocal = visit_Global
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.name:
+            self._bind(node.name)
+        self.generic_visit(node)
+
+    def visit_match_case(self, node: ast.match_case) -> None:
+        for name in _capture_names(node.pattern):
+            self._bind(name)
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        target = node.targets[0]
+        if (
+            self._scope is self.module
+            and len(node.targets) == 1
+            and isinstance(target, ast.Name)
+            and isinstance(node.value, ast.Call)
+        ):
+            self.module_calls.setdefault(target.id, []).append(node.value)
+        self.generic_visit(node)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            head = alias.name.partition(".")[0]
+            self._bind(alias.asname or head, alias.name if alias.asname else head)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        module = _import_from_target(node, self.package)
+        for alias in node.names:
+            if alias.name != "*":
+                self._bind(alias.asname or alias.name, f"{module}.{alias.name}")
+                continue
+            for origin in _IMPORT_ORIGINS:
+                if origin.rpartition(".")[0] == module:
+                    self._bind(origin.rpartition(".")[2], origin)
+            for name, target in _STAR_EXTRAS.get(module, {}).items():
+                self._bind(name, target)
+            if self._own(module):
+                self._stars.append(module)
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
+        # Decorators, defaults and annotations run in the enclosing scope;
+        # the parameters and the body belong to the function's own.
+        args = node.args
+        params = [
+            param
+            for param in (*args.posonlyargs, *args.args, args.vararg, *args.kwonlyargs, args.kwarg)
+            if param is not None
+        ]
+        outside: list[ast.expr | None] = [*args.defaults, *args.kw_defaults]
+        if not isinstance(node, ast.Lambda):
+            self._bind(node.name)
+            outside += [*node.decorator_list, *(param.annotation for param in params), node.returns]
+        for expr in outside:
+            if expr is not None:
+                self.visit(expr)
+        scope = self.scopes[node] = _Scope(self._scope)
+        for param in params:
+            self._bind(param.arg, scope=scope)
+        self._visit_in(scope, node.body if isinstance(node.body, list) else [node.body])
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _visit_function
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for expr in (*node.decorator_list, *node.bases, *node.keywords):
+            self.visit(expr)
+        self._classes.append((node, self._scope, self._bind(node.name, by_class=True)))
+        scope = self.scopes[node] = _Scope(self._scope, is_class=True)
+        self._visit_in(scope, node.body)
+
+    def _visit_comprehension(
+        self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp
+    ) -> None:
+        first, inside = _comprehension_parts(node)
+        self.visit(first)
+        self._visit_in(_Scope(self._scope, is_comprehension=True), inside)
+
+    visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp = _visit_comprehension
 
 
-def _module_calls(tree: ast.Module) -> dict[str, ast.Call]:
-    """The call each name holds that *tree* binds once, by ``name = <call>``
-    in its body: FastAPI reads such a name in ``Annotated`` as that call's value."""
-    bound: Counter[str] = Counter()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
-            bound[node.id] += 1
-        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            bound[node.name] += 1
-        elif isinstance(node, ast.alias):
-            bound[(node.asname or node.name).partition(".")[0]] += 1
-        elif isinstance(node, ast.arg):
-            bound[node.arg] += 1
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            bound[node.name] += 1
-        elif isinstance(node, ast.match_case):
-            bound.update(_capture_names(node.pattern))
-    return {
-        stmt.targets[0].id: stmt.value
-        for stmt in tree.body
-        if isinstance(stmt, ast.Assign)
-        and len(stmt.targets) == 1
-        and isinstance(stmt.targets[0], ast.Name)
-        and isinstance(stmt.value, ast.Call)
-        and bound[stmt.targets[0].id] == 1
-    }
-
-
-def _is_class_shortcut(node: ast.Call | None, origins: Mapping[str, str]) -> bool:
-    """FastAPI's ``Depends()`` or ``Security()`` with no dependency (or
-    ``None``), which makes FastAPI call the parameter's annotated class.
-    *origins* maps the file's spellings to what they import (see ``_import_origins``)."""
-    if node is None or _origin(node.func, origins) not in _CLASS_SHORTCUTS:
-        return False
-    given = [*node.args[:1], *(k.value for k in node.keywords if k.arg == "dependency")]
-    return all(isinstance(value, ast.Constant) and value.value is None for value in given)
+def _passes_false(call: ast.Call, keyword: str) -> bool:
+    """Whether *call* passes ``keyword=False``."""
+    return any(
+        k.arg == keyword and isinstance(k.value, ast.Constant) and k.value.value is False
+        for k in call.keywords
+    )
 
 
 def _forward_references(annotation: ast.expr) -> list[tuple[str, int]]:
@@ -1695,46 +1954,21 @@ def _forward_references(annotation: ast.expr) -> list[tuple[str, int]]:
     return [text for child in children for text in _forward_references(child)]
 
 
-def _init_field_classes(tree: ast.Module, origins: Mapping[str, str]) -> dict[ast.ClassDef, bool]:
-    """The classes of *tree* whose annotated fields are their ``__init__``'s
-    parameters, each mapped to whether it is a pydantic model: one decorated
-    ``@dataclass`` (``dataclasses``' or pydantic's), or with a base that is
-    ``NamedTuple``, pydantic's ``BaseModel`` or a model the file defines.
-    *origins* maps the file's spellings to what they import (see ``_import_origins``)."""
-    found: dict[ast.ClassDef, bool] = {}
-    models: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
-        bases = [_origin(base, origins) for base in node.bases]
-        decorators = [d.func if isinstance(d, ast.Call) else d for d in node.decorator_list]
-        if any(base in _MODEL_BASES for base in bases) or any(
-            isinstance(base, ast.Name) and base.id in models for base in node.bases
-        ):
-            models.add(node.name)
-            found[node] = True
-        elif any(base in _NAMED_TUPLE_BASES for base in bases) or any(
-            _origin(d, origins) in _DATACLASS_DECORATORS for d in decorators
-        ):
-            found[node] = False
-    return found
-
-
 def _init_parameter(
-    node: ast.AnnAssign, model: bool, origins: Mapping[str, str]
+    node: ast.AnnAssign, kind: str, names: _Names, scope: _Scope
 ) -> tuple[bool, ast.expr | None]:
-    """Whether field *node* of a class whose fields are its ``__init__``'s
-    parameters is one (not a pydantic *model*'s private ``_`` field, nor a
-    dataclass's ``field(init=False)``), and the default it has there: a
-    ``field()``'s or ``Field()``'s ``default``, not the call."""
-    if not isinstance(node.target, ast.Name) or (model and node.target.id.startswith("_")):
+    """Whether field *node* of a class of *kind* (see
+    ``_NameUsageCollector._kind_of``) is a parameter of its ``__init__`` (not a
+    pydantic model's private ``_`` field, nor a dataclass's ``field(init=False)``),
+    and the default it has there: the default of a field helper of its kind
+    (``_FIELD_HELPERS``), not the call. *names* resolves the field's names in *scope*."""
+    if not isinstance(node.target, ast.Name) or (
+        kind == "model" and node.target.id.startswith("_")
+    ):
         return False, None
     value = node.value
-    if isinstance(value, ast.Call) and _origin(value.func, origins) in _FIELD_FUNCTIONS:
-        if not model and any(
-            k.arg == "init" and isinstance(k.value, ast.Constant) and k.value.value is False
-            for k in value.keywords
-        ):
+    if isinstance(value, ast.Call) and names.origin(value.func, scope) in _FIELD_HELPERS[kind]:
+        if kind != "model" and _passes_false(value, "init"):
             return False, None
         given = [*value.args[:1], *(k.value for k in value.keywords if k.arg == "default")]
         value = given[-1] if given else None
@@ -1758,54 +1992,58 @@ def _annotated_items(node: ast.AST) -> list[ast.expr] | None:
     return None
 
 
+def _union_members(node: ast.expr) -> list[ast.expr] | None:
+    """The members of ``Union[...]`` or of ``Optional[X]`` (``X`` and ``None``),
+    each nested one's merged in as Python does, or None for any other node."""
+    if not isinstance(node, ast.Subscript):
+        return None
+    name = (_dotted_ast_name(node.value) or [""])[-1]
+    if name not in ("Union", "Optional"):
+        return None
+    items = [*_subscript_items(node), *([ast.Constant(None)] if name == "Optional" else [])]
+    return [member for item in items for member in (_union_members(item) or [item])]
+
+
 def _shortcut_called_type(
     annotation: ast.expr,
     default: ast.expr | None,
-    origins: Mapping[str, str],
-    calls: Mapping[str, ast.Call],
+    names: _Names,
+    scope: _Scope,
+    default_scope: _Scope,
 ) -> ast.expr | None:
     """The class FastAPI calls for a parameter annotated *annotation* (unquoted)
     whose dependency is its class shortcut, or None. The parameter's marker is
     the last of FastAPI's markers in the metadata, an ``Annotated`` in the
-    first argument merged in and a ``Union`` of one type (repeated or not)
-    collapsed as Python does, or else a ``Depends`` or ``Security`` *default*;
-    FastAPI refuses a route with a marker in both, or with one in the metadata
-    and a pydantic ``Field()`` default. A marker is a call, or a name *calls*
-    holds one by (see ``_module_calls``); *origins* maps the file's spellings
-    to what they import (see ``_import_origins``). FastAPI calls a subscripted
-    type's generic, and no ``Optional`` or union; it never resolves a quoted
-    type inside the annotation."""
-
-    def call(node: ast.expr | None) -> ast.Call | None:
-        if isinstance(node, ast.Name):
-            node = calls.get(node.id, node)
-        return node if isinstance(node, ast.Call) else None
-
-    def origin(node: ast.expr | None) -> str | None:
-        return _origin(found.func, origins) if (found := call(node)) else None
-
+    first argument merged in and a ``Union`` of one type (repeated, nested or
+    not) collapsed as Python does, or else a ``Depends`` or ``Security``
+    *default*; FastAPI refuses a route with a marker in both, or with one in
+    the metadata and a pydantic ``Field()`` default. A marker is a call, or a
+    module name that may hold one, and the shortcut must surely be one (see
+    ``_Names.calls``). *names* resolves the annotation's names in *scope* and
+    the default's in *default_scope*. FastAPI calls a subscripted type's
+    generic, and no ``Optional`` or union; it never resolves a quoted type
+    inside the annotation."""
     called = annotation
     metadata: list[ast.expr] = []
     while True:
         if (items := _annotated_items(called)) is not None:
             called, metadata = items[0], [*items[1:], *metadata]
-        elif (
-            isinstance(called, ast.Subscript)
-            and (_dotted_ast_name(called.value) or [""])[-1] == "Union"
-            and len(members := {ast.dump(m): m for m in _subscript_items(called)}) == 1
-        ):
-            called = next(iter(members.values()))
+        elif (members := _union_members(called)) is not None and len(
+            unique := {ast.dump(member): member for member in members}
+        ) == 1:
+            called = next(iter(unique.values()))
         else:
             break
-    markers = [item for item in metadata if origin(item) in _PARAMETER_MARKERS]
-    if markers and origin(default) in (*_PARAMETER_MARKERS, *_PYDANTIC_FIELDS):
+    markers = [item for item in metadata if names.may_be(item, scope, _PARAMETER_MARKERS)]
+    if markers and names.may_be(default, default_scope, (*_PARAMETER_MARKERS, *_PYDANTIC_FIELDS)):
         return None
-    if not _is_class_shortcut(call(markers[-1] if markers else default), origins):
-        return None
-    if isinstance(called, ast.BinOp) or (
-        isinstance(called, ast.Subscript)
-        and (_dotted_ast_name(called.value) or [""])[-1] in ("Optional", "Union")
+    if not (
+        names.is_class_shortcut(markers[-1], scope)
+        if markers
+        else names.is_class_shortcut(default, default_scope)
     ):
+        return None
+    if isinstance(called, ast.BinOp) or _union_members(called) is not None:
         return None
     return called.value if isinstance(called, ast.Subscript) else called
 
