@@ -173,7 +173,7 @@ from ..config import (
     _validate_sql_schema,
     retry_backoff_s,
 )
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, log_charged_reclaim
+from ._consumer_protocol import RECLAIMED_MID_DISPATCH, log_charged_reclaim, log_dead_letter
 from ._dead_letter import DeadLetter
 from ._polling_consumer import PollingConsumer
 from ._state_path import default_state_directory, resolve_state_file
@@ -2533,24 +2533,35 @@ class DatabaseBroker:
         already reclaimed by a peer — or already moved to a terminal state — is
         a no-op instead of resurrecting a dead row or writing a stale attempt
         count.
+
+        A dead letter is logged at ERROR once its transaction commits, also
+        when a cancel lands after the commit was sent.
         """
         from sqlalchemy import select, update
 
         _, _, message = broker_schema()
+        dead: list[Any] = []
 
         async def op(conn: Any) -> bool:
+            dead.clear()
             current = (
                 await conn.execute(
-                    select(message.c.attempts).where(*_owned(message, row_id, consumer_name))
+                    select(
+                        message.c.attempts,
+                        message.c.event_type,
+                        message.c.target,
+                        message.c.consumer_group,
+                    ).where(*_owned(message, row_id, consumer_name))
                 )
-            ).scalar_one_or_none()
+            ).one_or_none()
             if current is None:
                 return False  # reclaimed by a peer or already terminal — late write is a no-op
-            new_attempts = current + 1
+            new_attempts = current.attempts + 1
             now = await self._now(conn)
             if new_attempts >= max_attempts:
                 status = "dead"
                 available_at = now
+                dead.append(current)
             else:
                 status = "pending"
                 available_at = now + timedelta(seconds=self._retry_delay(new_attempts))
@@ -2568,7 +2579,19 @@ class DatabaseBroker:
             )
             return True
 
-        return bool(await self._write(op))
+        def log_dead_letters() -> None:
+            for row in dead:
+                log_dead_letter(
+                    logger,
+                    row_id=row_id,
+                    event_type=str(row.event_type),
+                    target=str(row.target),
+                    group=str(row.consumer_group),
+                    attempts=row.attempts + 1,
+                    reason=error,
+                )
+
+        return bool(await self._write(op, on_commit=log_dead_letters))
 
     @_on_owning_loop
     async def dead_letter(self, row_id: str, error: str, *, consumer_name: str) -> None:

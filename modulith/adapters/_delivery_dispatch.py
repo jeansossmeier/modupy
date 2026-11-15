@@ -15,7 +15,7 @@ from typing import Any, Protocol, cast, runtime_checkable
 from .._consumer import is_foreign_event_type, listened_event_type_name
 from .._errors import exception_text
 from ..runtime import _PUBLISHER_MODULE_HEADER, _runtime
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, PollingBroker, log_dead_letter
+from ._consumer_protocol import RECLAIMED_MID_DISPATCH, PollingBroker
 
 _MAX_LEASE_EXTENSION_FACTOR = 10.0
 _MAX_MALFORMED_ROW_LOGS = 10
@@ -483,8 +483,7 @@ class DeliveryDispatch:
                 await self._release_interrupted(row_id, time.monotonic() - dispatched_at)
                 raise
             self._logger.warning("listener cancelled delivery for %s", row_id)
-            if await self._fail(row_id, "listener cancelled", target):
-                self._log_if_last_attempt(row, event_type, target, "listener cancelled")
+            await self._fail(row_id, "listener cancelled", target)
             return
         except Exception as exc:
             attempts = cast(int, row.get("attempts", 0))
@@ -495,8 +494,7 @@ class DeliveryDispatch:
                 attempts + 1,
                 error,
             )
-            if await self._fail(row_id, error, target):
-                self._log_if_last_attempt(row, event_type, target, error)
+            await self._fail(row_id, error, target)
             return
         await self._settle(row_id, self._ack(row_id, target))
 
@@ -513,26 +511,6 @@ class DeliveryDispatch:
             await self._release_interrupted(row_id, 0.0)
             raise
 
-    def _log_if_last_attempt(
-        self, row: dict[str, Any], event_type: str, target: str, error: str
-    ) -> None:
-        """Log at ERROR when the failure just recorded used the delivery's last attempt.
-
-        The broker's ``fail`` dead-letters a delivery once its attempts reach
-        ``max_attempts``, counted from the same ``attempts`` the claim returned.
-        """
-        attempts = cast(int, row.get("attempts", 0)) + 1
-        if attempts >= self._max_attempts:
-            log_dead_letter(
-                self._logger,
-                row_id=row["id"],
-                event_type=event_type,
-                target=target,
-                group=self._group,
-                attempts=attempts,
-                reason=error,
-            )
-
     async def _ack(self, row_id: str, target: str) -> None:
         started_at = time.monotonic()
         try:
@@ -545,11 +523,11 @@ class DeliveryDispatch:
         else:
             self._mark_broker_recovered("ack", target)
 
-    async def _fail(self, row_id: str, error: str, target: str) -> bool:
-        """Record a failed delivery; False when the claim was lost and nothing was written."""
+    async def _fail(self, row_id: str, error: str, target: str) -> None:
+        """Record a failed delivery; the broker logs a dead letter it writes."""
         started_at = time.monotonic()
         try:
-            recorded = await self._broker.fail(
+            await self._broker.fail(
                 row_id,
                 error[:_MAX_STORED_ERROR_CHARS],
                 consumer_name=self._consumer_name,
@@ -561,7 +539,6 @@ class DeliveryDispatch:
             self._mark_broker_failure("fail", target, exc, started_at)
             raise
         self._mark_broker_recovered("fail", target)
-        return recorded
 
     async def _dead_letter(self, row_id: str, reason: str, target: str) -> None:
         started_at = time.monotonic()

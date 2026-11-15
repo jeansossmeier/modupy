@@ -674,6 +674,54 @@ async def test_a_cancelled_last_attempt_is_logged_as_a_dead_letter(
     assert errors[0].endswith("dead-lettered after 1 attempt(s): listener cancelled")
 
 
+async def test_a_last_attempt_failure_cancelled_during_its_write_still_logs_its_dead_letter(
+    broker: ShmBroker, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def boom(_item: ConsumerEvent) -> None:
+        raise RuntimeError("listener failed")
+
+    bus = InMemoryEventBus()
+    bus.register(ConsumerEvent, boom)
+    serializer = JsonEventSerializer(allowed_event_types=[ConsumerEvent])
+    consumer = _consumer(broker, bus, serializer, max_attempts=1)
+    await broker.subscribe([TARGET], GROUP)
+    await broker.publish(
+        TARGET, serializer.serialize(ConsumerEvent("boom")), {"event_type": EVENT_TYPE}
+    )
+    row = (await broker.claim_batch(GROUP, batch_size=1, consumer_name="worker-1"))[0]
+    loop = asyncio.get_running_loop()
+    dispatch: asyncio.Future[None] | None = None
+
+    def cancel_at_commit(statement: str) -> None:
+        # Runs on the store's thread; the failure's write is the only one left.
+        if statement == "COMMIT" and dispatch is not None:
+            loop.call_soon_threadsafe(dispatch.cancel)
+
+    cold = cast(Any, broker)._cold
+
+    def trace(callback: Callable[[str], None] | None) -> None:
+        cold._store._conn.set_trace_callback(callback)
+
+    await loop.run_in_executor(cold._executor, trace, cancel_at_commit)
+    try:
+        dispatch = asyncio.ensure_future(consumer._dispatch_one(row))
+        with pytest.raises(asyncio.CancelledError):
+            await dispatch
+    finally:
+        await loop.run_in_executor(cold._executor, trace, None)
+
+    errors = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno >= logging.ERROR and "dead-lettered" in r.getMessage()
+    ]
+    assert _delivery_state(broker) == [("dead", 1)]
+    assert errors == [
+        f"delivery {row['id']} of {EVENT_TYPE} on {TARGET} for group {GROUP} "
+        "dead-lettered after 1 attempt(s): listener failed"
+    ]
+
+
 async def test_a_last_attempt_failing_after_a_peer_reclaimed_it_logs_no_dead_letter(
     broker: ShmBroker, caplog: pytest.LogCaptureFixture
 ) -> None:

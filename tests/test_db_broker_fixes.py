@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -465,6 +466,82 @@ async def _rows(broker: DatabaseBroker) -> list[tuple[Any, ...]]:
             select(message.c.status, message.c.attempts, message.c.claimed_by)
         )
         return [tuple(row) for row in result]
+
+
+@pytest.mark.parametrize(
+    ("cancel_on", "row_after"),
+    [
+        (None, ("dead", 1, None)),
+        ("before_cursor_execute", ("claimed", 0, "c1")),
+        ("commit", ("dead", 1, None)),
+    ],
+    ids=["not-cancelled", "cancelled-before-its-commit", "cancelled-at-its-commit"],
+)
+async def test_a_failed_last_attempt_logs_its_dead_letter_only_and_always_when_it_commits(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    cancel_on: str | None,
+    row_after: tuple[Any, ...],
+) -> None:
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{tmp_path / 'b.db'}")
+
+    async def listener(evt: Placed) -> None:
+        raise RuntimeError("listener failed")
+
+    bus = InMemoryEventBus()
+    bus.register(Placed, listener)
+    consumer = DatabaseConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=JsonEventSerializer(allowed_event_types=[Placed]),
+        consumer_name="c1",
+        group="modulith-billing",
+        targets=["orders.placed"],
+        max_attempts=1,
+    )
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    await broker.publish(
+        "orders.placed", JsonEventSerializer().serialize(Placed(1)), {"event_type": _PLACED}
+    )
+    [row] = await broker.claim_batch("modulith-billing", batch_size=1, consumer_name="c1")
+    dispatch: asyncio.Future[None] | None = None
+
+    # The listener's failure is the only write left: its UPDATE, then its commit.
+    def cancel_at_update(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if dispatch is not None and statement.startswith("UPDATE"):
+            dispatch.cancel()
+
+    def cancel_at_commit(_conn: Any) -> None:
+        if dispatch is not None:
+            dispatch.cancel()
+
+    cancel_dispatch: dict[str, Callable[..., None]] = {
+        "before_cursor_execute": cancel_at_update,
+        "commit": cancel_at_commit,
+    }
+    if cancel_on is not None:
+        sa_event.listen(broker.engine.sync_engine, cancel_on, cancel_dispatch[cancel_on])
+    try:
+        with caplog.at_level(logging.ERROR, logger="modulith.adapters.db"):
+            dispatch = asyncio.ensure_future(consumer._dispatch_one(row))
+            with contextlib.suppress(asyncio.CancelledError):
+                await dispatch
+        if cancel_on is not None:
+            sa_event.remove(broker.engine.sync_engine, cancel_on, cancel_dispatch[cancel_on])
+        rows = await _rows(broker)
+    finally:
+        await broker.close()
+
+    assert dispatch.cancelled() is (cancel_on is not None)
+    assert rows == [row_after]
+    logged = [r.getMessage() for r in caplog.records if "dead-lettered" in r.getMessage()]
+    if row_after[0] == "dead":
+        assert logged == [
+            f"delivery {row['id']} of {_PLACED} on orders.placed for group modulith-billing "
+            "dead-lettered after 1 attempt(s): listener failed"
+        ]
+    else:
+        assert logged == []
 
 
 async def test_consumer_never_reclaims_a_row_its_listener_still_runs_after_a_peer_charge(

@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 
 from ..config import retry_backoff_s
+from ._consumer_protocol import log_dead_letter
 from ._dead_letter import DeadLetter
 from ._shm_claims import owned_claim, owned_predicate
 from ._shm_publications import prune_expired_empty_publications
 from ._shm_schema import immediate_transaction
 from ._shm_types import ClaimToken
+
+logger = logging.getLogger("modulith.adapters.shm")
 
 
 def ack(
@@ -81,7 +85,11 @@ def fail(
     backoff_base: float,
     backoff_cap: float,
 ) -> bool:
-    """Retry with backoff or terminally fail one currently owned claim."""
+    """Retry with backoff or terminally fail one currently owned claim.
+
+    A dead letter is logged at ERROR once its transaction commits, on the
+    store's thread, so a cancel of the awaiting caller cannot skip the log.
+    """
     now = time.time()
     with immediate_transaction(conn):
         owned = owned_claim(conn, value, consumer_name)
@@ -89,7 +97,11 @@ def fail(
             return False
         token, owner = owned
         row = conn.execute(
-            f"SELECT attempts FROM shm_delivery WHERE {owned_predicate()}",
+            """
+            SELECT d.attempts, d.consumer_group, p.target, p.event_type
+            FROM shm_delivery d JOIN shm_publication p ON p.id = d.publication_id
+            WHERE d.id=? AND d.status='claimed' AND d.claimed_by=? AND d.claim_generation=?
+            """,
             (token.delivery_id, owner, token.generation),
         ).fetchone()
         if row is None:
@@ -115,7 +127,18 @@ def fail(
                 token.generation,
             ),
         )
-        return cursor.rowcount == 1
+        recorded = cursor.rowcount == 1
+    if recorded and dead:
+        log_dead_letter(
+            logger,
+            row_id=str(token),
+            event_type=str(row["event_type"]),
+            target=str(row["target"]),
+            group=str(row["consumer_group"]),
+            attempts=attempts,
+            reason=error,
+        )
+    return recorded
 
 
 def dead_letter(
