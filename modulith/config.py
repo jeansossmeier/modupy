@@ -22,12 +22,14 @@ import math
 import os
 import re
 import stat
+import struct
+import sys
 import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from ._claims import VALID_CLAIM_STRATEGIES
 from .brokers import _split_broker_target
@@ -308,9 +310,15 @@ def _redact_broker_url(url: object) -> str:
                 return "<redacted broker URL>"
             netloc = f"***@{host}"
 
-        query = [(key, "***") for key, _value in parse_qsl(parsed.query, keep_blank_values=True)]
-        fragment = "***" if parsed.fragment else ""
-        return urlunsplit((parsed.scheme, netloc, parsed.path, urlencode(query), fragment))
+        query = urlencode(
+            [(key, "***") for key, _value in parse_qsl(parsed.query, keep_blank_values=True)]
+        )
+        # Not urlunsplit: it drops an empty authority, turning sqlite:///a.db into sqlite:/a.db.
+        return (
+            f"{parsed.scheme}://{netloc}{parsed.path}"
+            + (f"?{query}" if query else "")
+            + ("#***" if parsed.fragment else "")
+        )
     except (TypeError, ValueError, UnicodeError):
         return "<redacted broker URL>"
 
@@ -324,8 +332,9 @@ def _redact_urls(text: str) -> str:
     """Redact every URL in an error message (see ``_redact_broker_url``).
 
     A raw password may hold anything but a line break: a space, a quote, a
-    "/", an "@", even "scheme://". So once a ":" follows a URL's user name,
-    its userinfo may end at any later "@" on the line. It reads as
+    "/", an "@", even "scheme://"; a user name anything but a "/", an "@"
+    included. So once a ":" follows a URL's user name, its userinfo may end
+    at any later "@" on the line. It reads as
     credentials only when the line holds one such "@" and the text after
     the ":" cannot be a port followed by words ("cache:6379. Ask
     ops@example.com"); otherwise the URL is masked whole through the last
@@ -361,17 +370,79 @@ def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int]:
     rest = text[start : len(text) if line_end < 0 else line_end]
     colon = rest.find(":")
     word = rest[: _word_end(rest)]
-    at = rest.find("@")
-    # A user name holds no "/", "?", "#", "[" or "@": no password follows one.
+    at = rest.find("@", colon + 1) if colon >= 0 else -1
     head = word[:colon] if 0 <= colon < len(word) else word
-    if colon < 0 or at < colon or head.startswith("[") or any(c in head for c in "/?#"):
+    # A password ends at an "@" after the ":". A user name may hold anything
+    # but a "/", where SQLAlchemy and urllib both end it.
+    if at < 0 or "/" in head:
         end = start + len(word)
         if not (_SCHEME.search(word) and "@" in rest[len(word) :]):
             return _redact_broker_url(text[match.start() : end]), end
-    elif colon < len(word) and rest.count("@") == 1 and not _may_be_a_port(rest[colon + 1 : at]):
+    # "?", "#" or "[" may also start a query, a fragment or an IPv6 host.
+    elif (
+        colon < len(word)
+        and rest.count("@") == 1
+        and not any(c in head for c in "?#[")
+        and not _may_be_a_port(rest[colon + 1 : at])
+    ):
         host = rest[at + 1 : _word_end(rest, at + 1)]
         return _redact_broker_url(f"{match.group()}***@{host}"), start + at + 1 + len(host)
     return "<redacted broker URL>", start + _word_end(rest, rest.rfind("@") + 1)
+
+
+_SQLALCHEMY_USERINFO = re.compile(r"[^:/]*(?::[^@]*)?@")
+_URLLIB_NETLOC_END = re.compile(r"[/?#]")
+
+
+def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
+    """Whether the driver of ``url`` would take part of its user name or
+    password for the host, port or path, which its errors then print.
+
+    redis-py (urllib) ends the userinfo at the first "/", "?" or "#".
+    SQLAlchemy ends a user name at a ":" or "/" and a password at its first
+    "@", and reads an "@" in the path only when the URL has no host, as a
+    SQLite file's has. An "@" after where the driver ends it means it went on.
+    """
+    rest = url.partition("://")[2]
+    if redis:
+        netloc_end = _URLLIB_NETLOC_END.search(rest)
+        return netloc_end is not None and "@" in rest[netloc_end.start() :]
+    userinfo = _SQLALCHEMY_USERINFO.match(rest)
+    if userinfo is None:
+        return "@" in rest and not rest.startswith("/")
+    return "@" in rest[userinfo.end() :]
+
+
+def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> None:
+    """Raise when ``url``'s driver would misread it, never quoting the URL."""
+    if isinstance(url, str) and "://" in url and _driver_misreads_userinfo(url, redis=redis):
+        raise ConfigurationError(
+            f"{setting} cannot be read as written: its driver would take part of the user "
+            "name or password for the host, port or path, and show it in its errors. "
+            'Percent-encode "@", "/", "?" and "#" in the user name and password '
+            '(%40, %2F, %3F, %23), and any other "@" in the URL.'
+        )
+
+
+def _validate_connection_urls(data: dict[str, Any], broker: object) -> None:
+    """Refuse the outbox URL and a built-in broker's URL when their driver
+    would misread them, every source the adapter reads included."""
+    _refuse_misread_url("outbox_url (env MODULITH_OUTBOX_URL)", data.get("outbox_url"))
+    if broker not in ("database", "redis-streams"):
+        return
+    options = data.get("broker_options") or {}
+    redis = broker == "redis-streams"
+    sources: list[tuple[str, object]] = [
+        ("MODULITH_BROKER_URL", os.environ.get("MODULITH_BROKER_URL")),
+        ("broker_options.url", options.get("url")),
+    ]
+    if redis:
+        sources.append(("REDIS_URL", os.environ.get("REDIS_URL")))
+    else:
+        sources.append(("MODULITH_BROKER_DSN", os.environ.get("MODULITH_BROKER_DSN")))
+        sources.append(("broker_options.dsn", options.get("dsn")))
+    for setting, url in sources:
+        _refuse_misread_url(setting, url, redis=redis)
 
 
 def _configured_broker_url(broker_options: object) -> str | None:
@@ -852,19 +923,32 @@ def _replaceable_directory(directories: tuple[Path, ...]) -> Path | None:
     return None
 
 
-def _others_may_write(path: Path, info: os.stat_result) -> bool:
+def _others_may_write(path: Path, info: os.stat_result, uid: int, gid: int) -> bool:
     """Whether a user but the owner may write to ``path`` by the state
-    directory's rules: through the mode bits, outside the current user's own
-    group, or an ACL entry. A sticky directory lets them replace only their
-    own entries."""
-    from .adapters._state_path import _acl_lets_others_write
+    directory's rules, for modulith run as ``uid``:``gid``: through the mode
+    bits, outside group ``gid``, or an ACL entry for another user or group.
+    A sticky directory lets them replace only their own entries."""
+    from .adapters._state_path import _ACL_GROUP, _ACL_MASK, _ACL_USER, _ACL_WRITE
 
     mode = info.st_mode
     if stat.S_ISDIR(mode) and mode & stat.S_ISVTX:
         return False
-    if mode & stat.S_IWOTH or (mode & stat.S_IWGRP and info.st_gid != os.getegid()):
+    if mode & stat.S_IWOTH or (mode & stat.S_IWGRP and info.st_gid != gid):
         return True
-    return _acl_lets_others_write(path)
+    if sys.platform != "linux":
+        return False
+    # _acl_lets_others_write's parse, which judges for the current user's ids.
+    try:
+        acl = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    except OSError:
+        return False
+    entries = [struct.unpack_from("<HHI", acl, offset) for offset in range(4, len(acl) - 7, 8)]
+    mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), _ACL_WRITE)
+    return any(
+        perm & mask & _ACL_WRITE
+        and ((tag == _ACL_USER and who not in {uid, 0}) or (tag == _ACL_GROUP and who != gid))
+        for tag, perm, who in entries
+    )
 
 
 def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
@@ -934,38 +1018,61 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
             if euid
             else ", not the current user (root)"
         )
-    # The advice names every change the checks above need, so following it
-    # does not meet a second refusal for the next symlink, file or directory.
+    # The advice names every change the checks above need, as they run for the
+    # user it says to run modulith as, so following it does not meet a second
+    # refusal for the next symlink, file or directory.
     holders = [(item, item.lstat()) for item in dict.fromkeys(directories)]
     foreign = [
         (item, info)
         for item, info in [*links, (target, opened), *holders]
         if info.st_uid not in {euid, 0}
     ]
-    writable = [
-        item for item, info in [(target, opened), *holders] if _others_may_write(item, info)
-    ]
-    names = " and ".join(
-        f"the symlink {item}" if stat.S_ISLNK(info.st_mode) else str(item) for item, info in foreign
-    )
-    chmod = "chmod go-w " + " ".join(map(str, writable))
+
+    def named(items: list[tuple[Path, os.stat_result]]) -> str:
+        return " and ".join(
+            f"the symlink {item}" if stat.S_ISLNK(info.st_mode) else str(item)
+            for item, info in items
+        )
+
+    def chmod(uid: int, gid: int) -> tuple[str, ...]:
+        return tuple(
+            str(item)
+            for item, info in [(target, opened), *holders]
+            if _others_may_write(item, info, uid, gid)
+        )
+
+    def after_chmod(items: tuple[str, ...], action: str) -> str:
+        return f"chmod go-w {' '.join(items)}, then {action}" if items else action
+
+    egid = os.getegid()
     if not foreign:
-        remedy = f"let only its owner write to it: {chmod}"
-        if len(writable) > 1:
-            remedy = f"let only their owners write to them: {chmod}"
+        items = chmod(euid, egid)
+        whose = "their owners write to them" if len(items) > 1 else "its owner write to it"
+        remedy = f"let only {whose}: chmod go-w {' '.join(items)}"
     elif euid:
-        remedy = f"make the current user or root own {names}"
+        action = f"make the current user or root own {named(foreign)}"
+        remedy = after_chmod(chmod(euid, egid), action)
     else:
-        options: list[str] = []
-        if len({info.st_uid for _, info in foreign}) == 1:
-            uid, gid = foreign[0][1].st_uid, foreign[0][1].st_gid
-            options.append(f"run modulith as its owner (in a container, --user {uid}:{gid})")
-        if not any(stat.S_ISDIR(info.st_mode) for _, info in foreign):
-            # Root is not told to take over the directories of another user's project.
-            options.append(f"make root own {names}")
-        remedy = " or ".join(options) or f"make root own {names}"
-    if foreign and writable:
-        remedy = f"{chmod}, then {remedy}"
+        options: list[tuple[tuple[str, ...], str]] = []
+        # Root is not told to take over the directories of another user's
+        # project, but to run modulith as their owner.
+        owners = [info.st_uid for _, info in foreign if stat.S_ISDIR(info.st_mode)]
+        uids = {info.st_uid for _, info in foreign}
+        runner = owners[0] if owners else uids.pop() if len(uids) == 1 else None
+        if runner is not None:
+            gid = next(info.st_gid for _, info in foreign if info.st_uid == runner)
+            user = f"(in a container, --user {runner}:{gid})"
+            others = [(item, info) for item, info in foreign if info.st_uid != runner]
+            action = f"run modulith as its owner {user}"
+            if others:
+                action = f"make uid {runner} own {named(others)}, then run modulith as uid {runner} {user}"
+            options.append((chmod(runner, gid), action))
+        if not owners:
+            options.append((chmod(euid, egid), f"make root own {named(foreign)}"))
+        if len({items for items, _ in options}) == 1:
+            remedy = after_chmod(options[0][0], " or ".join(action for _, action in options))
+        else:
+            remedy = " or ".join(after_chmod(items, action) for items, action in options)
     # No "run modulith from there": the working directory's own file is
     # trusted, so that would import this same file.
     raise ConfigurationError(
@@ -1564,6 +1671,7 @@ def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None
     _validate_broker_option_keys(
         data if broker_options_source is None else broker_options_source, selected_broker
     )
+    _validate_connection_urls(data, selected_broker)
     if selected_broker in _BUILTIN_BROKER_OPTION_KEYS:
         _validate_broker_env_names(selected_broker)
     payload_cap_maximum = _SHM_MAX_PAYLOAD_BYTES if selected_broker == "shm" else MAX_PAYLOAD_BYTES

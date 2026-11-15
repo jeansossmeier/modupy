@@ -2802,13 +2802,57 @@ def test_a_redis_server_that_refuses_connections_is_a_one_line_error(
 
 
 @pytest.mark.parametrize(
-    "url", ["redis://:SECa/SECb@127.0.0.1:1/0", "redis://:SECa SECb/x@127.0.0.1:1/0"]
+    ("setting", "url"),
+    [
+        # redis-py ends the netloc at a raw "/" and quotes the text before it
+        # in its port error, or reads digits there as the port of localhost.
+        ("REDIS_URL", "redis://:SECa/SECb@127.0.0.1:1/0"),
+        ("REDIS_URL", "redis://:SECa SECb/x@127.0.0.1:1/0"),
+        ("REDIS_URL", "redis://:54321/SECb@127.0.0.1:1/0"),
+        ("MODULITH_BROKER_URL", "redis://:54321?SECb@127.0.0.1:1/0"),
+    ],
 )
-def test_a_redis_url_redis_py_cannot_parse_is_a_one_line_error_without_the_password(
-    url: str, make_fake_app, monkeypatch
+def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_password(
+    setting: str, url: str, make_fake_app, monkeypatch
 ) -> None:
-    """redis-py ends the netloc at a raw ``/`` in the password and quotes the
-    text before it in its port error."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setenv(setting, url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(f"error: {setting} cannot be read as written"), result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "SEC" not in result.output
+    assert "54321" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        (
+            "http://127.0.0.1:1/0",
+            "Redis URL must specify one of the following schemes (redis://, rediss://, unix://)",
+        ),
+        (
+            "redis://127.0.0.1:1/0?socket_timeout=abc",
+            "Invalid value for 'socket_timeout' in connection URL",
+        ),
+        ("redis://[::1/0", "Invalid IPv6 URL"),
+        ("redis://127.0.0.1:99999/0", "Port out of range 0-65535"),
+        # The text taken for the port, here a password written without "@host",
+        # is left out.
+        ("redis://cache:SECa/0", "Port could not be cast to integer value"),
+    ],
+)
+def test_a_redis_url_redis_py_cannot_parse_shows_its_reason_in_one_line(
+    url: str, reason: str, make_fake_app, monkeypatch
+) -> None:
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
     monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
@@ -2819,9 +2863,106 @@ def test_a_redis_url_redis_py_cannot_parse_is_a_one_line_error_without_the_passw
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr.startswith("error: could not bootstrap the application: ValueError")
+    assert result.stderr == (
+        f"error: could not bootstrap the application: ValueError: {reason}. "
+        "Check the Redis broker URL.\n"
+    ), result.stderr
+    assert "SEC" not in result.output
+
+
+def test_a_redis_parse_error_that_may_quote_the_password_is_not_shown(
+    make_fake_app, monkeypatch
+) -> None:
+    """urllib quotes the whole netloc when NFKC normalization turns a character
+    into "/", "?", "#", "@" or ":" (here "℀" into "a/c")."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+    monkeypatch.setenv("REDIS_URL", "redis://:SECa℀SECb@127.0.0.1:1/0")
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(
+        "error: could not bootstrap the application: ValueError: the Redis broker URL cannot "
+        "be parsed"
+    ), result.stderr
     assert len(result.stderr.splitlines()) == 1, result.stderr
     assert "SEC" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "env"),
+    [
+        (["outbox", "status"], {"MODULITH_OUTBOX": "postgres"}),
+        (["broker", "dead-letter"], {"MODULITH_TOPOLOGY": "processes"}),
+        (["info"], {"MODULITH_TOPOLOGY": "processes"}),
+    ],
+)
+def test_a_database_url_sqlalchemy_would_misread_is_a_one_line_error_without_the_password(
+    command: list[str], env: dict[str, str], make_fake_app, monkeypatch
+) -> None:
+    """SQLAlchemy ends a password at its first "@" and reads the rest as the
+    host, which psycopg and PyMySQL quote when it does not resolve."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    url = "postgresql+psycopg://app:SECa@SECb@127.0.0.1:1/app"
+    setting = "outbox_url" if command[0] == "outbox" else "MODULITH_BROKER_URL"
+    monkeypatch.setenv("MODULITH_OUTBOX_URL" if setting == "outbox_url" else setting, url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, command)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(f"error: {setting}"), result.stderr
+    assert "Percent-encode" in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "SEC" not in result.output
+
+
+def test_migrate_refuses_a_url_sqlalchemy_would_misread_without_showing_it(
+    tmp_path, monkeypatch
+) -> None:
+    _migrate_project(tmp_path, monkeypatch)
+
+    result = runner.invoke(
+        app, ["migrate", "--url", "mysql+pymysql://app:SECa@SECb@127.0.0.1:1/app"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert result.stderr.startswith("error: --url cannot be read as written"), result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "SEC" not in result.output
+
+
+def test_migrate_under_a_held_sqlite_lock_is_one_line_with_the_lock_hint(
+    tmp_path, monkeypatch
+) -> None:
+    """As for the other commands that open a store: another process holding
+    the write lock past the busy wait is an operational condition."""
+    db = tmp_path / "app.db"
+    _migrate_project(tmp_path, monkeypatch)
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        result = runner.invoke(app, ["migrate", "--url", f"sqlite:///{db}?timeout=0.1"])
+    finally:
+        holder.close()
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(
+        "error: migration failed: the database is locked: OperationalError: "
+    ), result.stderr
+    assert result.stderr.endswith(
+        ". Another process holds its write lock past the busy wait; retry once it is done, "
+        "or stop that process.\n"
+    ), result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
 
 
 @pytest.mark.parametrize("command", [["outbox", "status"], ["outbox", "failing"]])
@@ -2971,30 +3112,65 @@ def test_outbox_status_adds_no_note_when_every_listener_is_registered(
     assert result.output.splitlines()[-1] == "no listener:   0"
 
 
+def _undefined_helper() -> None:
+    raise NameError("name 'undefined_helper' is not defined")
+
+
 @pytest.mark.parametrize(
-    ("identifier", "options"),
-    [("connect", {}), ("connect", {"once": True}), ("do_connect", {})],
-    ids=["connect", "connect-once", "do-connect"],
+    ("identifier", "options", "style"),
+    [
+        ("connect", {}, "plain"),
+        ("connect", {"once": True}, "plain"),
+        ("do_connect", {}, "plain"),
+        ("connect", {"named": True}, "plain"),
+        ("first_connect", {}, "plain"),
+        ("engine_connect", {}, "plain"),
+        ("checkout", {}, "plain"),
+        ("connect", {}, "helper"),
+        ("connect", {}, "wraps"),
+    ],
+    ids=[
+        "connect",
+        "connect-once",
+        "do-connect",
+        "connect-named",
+        "first-connect",
+        "engine-connect",
+        "pool-checkout",
+        "helper",
+        "wraps",
+    ],
 )
 def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
-    outbox_url_app, identifier: str, options: dict[str, bool]
+    outbox_url_app, identifier: str, options: dict[str, bool], style: str
 ) -> None:
     """The application's own ``connect`` listener (the usual SQLite PRAGMA
     hook) or ``do_connect`` one (SQLAlchemy's hook for a fresh token) runs
     while a connection opens, but its error is the application's bug, not a
-    database that could not be reached, however SQLAlchemy calls it:
-    ``once=True`` wraps it in a SQLAlchemy helper."""
+    database that could not be reached, however SQLAlchemy calls it
+    (``once=True`` and ``named=True`` wrap it in SQLAlchemy helpers) and
+    wherever in the application's code it raises."""
+    import functools
+
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
+    from sqlalchemy.pool import Pool
 
-    def hook(*_args: object) -> None:
+    def hook(*_args: object, **_kwargs: object) -> None:
+        if style == "helper":
+            _undefined_helper()
         raise NameError("name 'undefined_helper' is not defined")
 
-    event.listen(Engine, identifier, hook, **options)
+    def wrapper(*args: object, **kwargs: object) -> None:
+        hook(*args, **kwargs)
+
+    listener = functools.wraps(hook)(wrapper) if style == "wraps" else hook
+    target = Pool if identifier == "checkout" else Engine
+    event.listen(target, identifier, listener, **options)
     try:
         result = runner.invoke(app, ["outbox", "status"])
     finally:
-        event.remove(Engine, identifier, hook)
+        event.remove(target, identifier, listener)
 
     assert isinstance(result.exception, NameError), result.output
     assert "could not reach" not in result.output
@@ -3029,6 +3205,43 @@ def test_a_refused_connection_stays_one_line_with_healthy_connect_listeners(
     assert isinstance(result.exception, SystemExit), result.exception
     assert result.stderr.startswith("error: could not reach the database: ")
     assert len(result.stderr.splitlines()) == 1, result.stderr
+
+
+def test_a_refused_connection_through_a_third_party_connect_wrapper_stays_one_line(
+    make_fake_app, monkeypatch, tmp_path
+) -> None:
+    """Instrumentation libraries wrap the driver's connect function; the
+    refusal still raises in the driver, whichever package called it."""
+    import importlib
+
+    from conftest import _free_port
+
+    asyncpg = importlib.import_module("asyncpg")  # it ships no type information
+    (tmp_path / "wrapper_lib").mkdir()
+    (tmp_path / "wrapper_lib" / "instrumentor.py").write_text(
+        "import functools\n\n\n"
+        "def instrument(original):\n"
+        "    @functools.wraps(original)\n"
+        "    async def traced(*args, **kwargs):\n"
+        "        return await original(*args, **kwargs)\n\n"
+        "    return traced\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path / "wrapper_lib"))
+    monkeypatch.delitem(sys.modules, "instrumentor", raising=False)
+    instrumentor = importlib.import_module("instrumentor")
+    monkeypatch.setattr(asyncpg, "connect", instrumentor.instrument(asyncpg.connect))
+    _point_both_stores_at(
+        f"postgresql+asyncpg://alice:TOPSECRET@127.0.0.1:{_free_port()}/app", monkeypatch
+    )
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, ["outbox", "status"])
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith("error: could not reach the database: ")
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "TOPSECRET" not in result.output
 
 
 def test_a_locked_sqlite_store_is_a_one_line_error(outbox_url_app, monkeypatch, tmp_path) -> None:
@@ -4884,7 +5097,7 @@ def test_broker_commands_mask_query_string_secrets_in_the_store_they_name(
     assert result.exit_code == 1, result.output
     assert "no database broker tables" in result.output
     assert "hunter2" not in result.output
-    assert f"{db_file}?password=***" in result.output
+    assert f"{db_file}?password=%2A%2A%2A" in result.output
 
 
 def _seed_dead_delivery(url: str) -> str:
@@ -5545,96 +5758,46 @@ def test_migrate_reads_the_outbox_url_environment_variable(tmp_path, monkeypatch
     assert _sqlite_revision(db_file) == _packaged_head()
 
 
-def test_masked_url_hides_only_the_password() -> None:
-    from modulith.cli import _masked_url
+def test_the_database_broker_store_line_shows_no_part_of_a_password() -> None:
+    """SQLAlchemy ends a password at its first "@" and reads the rest as the host."""
+    from modulith.adapters.db_broker import DatabaseBroker
+    from modulith.cli import _store_location
 
-    masked = _masked_url("postgresql+psycopg://user:s3cret@db.example/app?sslmode=require")
+    broker = DatabaseBroker(
+        url="postgresql+asyncpg://app:SECa@SECb@127.0.0.1:1/app?access_key=SECc"
+    )
 
-    assert masked == "postgresql+psycopg://user:***@db.example/app?sslmode=require"
+    shown = _store_location(broker, "database")
 
-
-def test_masked_url_hides_query_parameter_password() -> None:
-    from modulith.cli import _masked_url
-
-    masked = _masked_url("postgresql+psycopg://user@db.example/app?password=secret&sslmode=require")
-
-    assert masked == "postgresql+psycopg://user@db.example/app?password=***&sslmode=require"
-    assert "secret" not in masked
-    assert "sslmode=require" in masked
-
-
-def test_masked_url_hides_secret_query_parameters() -> None:
-    from modulith.cli import _masked_url
-
-    test_cases = [
-        ("postgresql://host/db?token=abc123", "token=***"),
-        ("postgresql://host/db?secret=xyz", "secret=***"),
-        ("postgresql://host/db?apikey=key123", "apikey=***"),
-        ("postgresql://host/db?api_key=key456", "api_key=***"),
-        ("postgresql://host/db?passwd=pass123", "passwd=***"),
-        ("postgresql://host/db?pwd=pass456", "pwd=***"),
-        ("postgresql://host/db?PASSWORD=upper", "PASSWORD=***"),
-        ("postgresql://host/db?Token=mixed", "Token=***"),
-        ("postgresql://host/db?sslpassword=keypass", "sslpassword=***"),
-    ]
-
-    for url, expected_hidden in test_cases:
-        masked = _masked_url(url)
-        assert expected_hidden in masked, f"Failed for {url}"
-
-
-def test_masked_url_keeps_non_secret_query_parameters_visible() -> None:
-    from modulith.cli import _masked_url
-
-    masked = _masked_url("postgresql://user@host/db?password=secret&sslmode=require&pool_size=10")
-
-    assert "password=***" in masked
-    assert "sslmode=require" in masked
-    assert "pool_size=10" in masked
-    assert "secret" not in masked
-    assert "require" in masked
-    assert "10" in masked
+    assert [secret for secret in ("SECa", "SECb", "SECc") if secret in shown] == [], shown
 
 
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
+        ("sqlite+aiosqlite:///relative.db", "sqlite+aiosqlite:///relative.db"),
+        ("sqlite+aiosqlite:////abs/path.db", "sqlite+aiosqlite:////abs/path.db"),
+        ("sqlite+aiosqlite://", "sqlite+aiosqlite://"),
         (
             "sqlite+aiosqlite:///relative.db?password=secret",
-            "sqlite+aiosqlite:///relative.db?password=***",
+            "sqlite+aiosqlite:///relative.db?password=%2A%2A%2A",
         ),
-        ("sqlite+aiosqlite:///relative.db", "sqlite+aiosqlite:///relative.db"),
+        # A "#" ends the path; what follows it, the query included, is hidden.
+        ("sqlite+aiosqlite:///a#b.db?password=secret", "sqlite+aiosqlite:///a#***"),
         (
-            "sqlite+aiosqlite:////abs/path.db?password=secret",
-            "sqlite+aiosqlite:////abs/path.db?password=***",
-        ),
-        ("sqlite+aiosqlite://", "sqlite+aiosqlite://"),
-        ("sqlite+aiosqlite://?password=secret", "sqlite+aiosqlite://?password=***"),
-        (
-            "postgresql+psycopg://user:s3cret@db.example:5432/app?token=abc&sslmode=require",
-            "postgresql+psycopg://user:***@db.example:5432/app?sslmode=require&token=***",
-        ),
-        (
-            "redis://user:s3cret@cache.example:6379/0?password=secret",
-            "redis://user:***@cache.example:6379/0?password=***",
+            "postgresql+psycopg://user:s3cret@db.example:5432/app?access_key=abc&sslmode=require",
+            "postgresql+psycopg://***@db.example:5432/app?access_key=%2A%2A%2A&sslmode=%2A%2A%2A",
         ),
     ],
 )
-def test_masked_url_keeps_the_url_form_and_hides_secrets(url: str, expected: str) -> None:
-    from modulith.cli import _masked_url
+def test_the_store_and_migrate_lines_keep_the_url_form_and_hide_every_secret(
+    url: str, expected: str
+) -> None:
+    """The database broker's store line and `migrate`'s success line hide the user
+    name and every query value, whatever its key is named."""
+    from modulith.cli import _redact_broker_url
 
-    assert _masked_url(url) == expected
-
-
-def test_masked_url_hides_query_secrets_after_a_hash_in_the_file_name() -> None:
-    """SQLAlchemy 2.0 renders the ``#`` as is and 2.1 as ``%23``; either way the
-    query after it is masked."""
-    from modulith.cli import _masked_url
-
-    masked = _masked_url("sqlite+aiosqlite:///a#b.db?password=secret")
-
-    assert "secret" not in masked
-    assert masked.endswith("b.db?password=***")
+    assert _redact_broker_url(url) == expected
 
 
 def test_migrate_failure_reports_an_error_without_leaking_the_password(

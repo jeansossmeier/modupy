@@ -579,10 +579,16 @@ def test_inferred_broker_warning_redacts_adversarial_urls(
 ) -> None:
     import logging
 
+    refused = ""
     with caplog.at_level(logging.WARNING, logger="modulith.config"):
-        load_configuration(topology="processes", broker_options={"url": url})
+        try:
+            load_configuration(topology="processes", broker_options={"url": url})
+        except ConfigurationError as exc:
+            # A URL SQLAlchemy would misread ("@@db") is refused instead of announced.
+            refused = str(exc)
 
-    joined = " ".join(record.getMessage() for record in caplog.records)
+    joined = " ".join(record.getMessage() for record in caplog.records) + refused
+    assert joined
     for secret in secrets:
         assert secret not in joined
 
@@ -675,6 +681,23 @@ def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
 
 
 @pytest.mark.parametrize(
+    "user",
+    ["admin@srv", "us?er", "u#x", "[u", "a@b?c#d"],
+)
+@pytest.mark.parametrize("password", ["SECa SECb", "SECa'SECb", 'SECa"SECb'])
+def test_a_url_in_a_message_loses_its_password_whatever_its_user_name_holds(
+    user: str, password: str
+) -> None:
+    """SQLAlchemy reads a raw "@", "?", "#" or "[" in a user name (Azure's
+    ``admin@server`` form among them)."""
+    from modulith.config import _redact_urls
+
+    text = f"connect to postgresql+asyncpg://{user}:{password}@db/app failed"
+
+    assert _redact_urls(text) == "connect to <redacted broker URL> failed"
+
+
+@pytest.mark.parametrize(
     ("text", "redacted"),
     [
         (
@@ -707,10 +730,12 @@ def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
             "redis://cache:6379 refused, see git@github.com/org/repo",
             "<redacted broker URL>",
         ),
+        # A user name may start with "[", so this reads as "[2001" and a password.
         (
             "could not connect to redis://[2001:db8::1]:6379 ; ask ops@example.com",
-            "could not connect to redis://[2001:db8::1]:6379 ; ask ops@example.com",
+            "could not connect to <redacted broker URL>",
         ),
+        ("could not connect to redis://[2001:db8::1]:6379 refused", None),
         ("copy redis://cache to redis://:pw@standby:6379/1", "copy <redacted broker URL>"),
         (
             "redis://alice@cache is down, ping admin@corp",
@@ -775,6 +800,104 @@ def test_a_raw_password_s_tail_is_never_shown_whatever_follows_its_first_word(
     from modulith.config import _redact_urls
 
     assert _redact_urls(text) == redacted
+
+
+_PROCESSES_DATABASE = {"topology": "processes", "broker": "database"}
+_PROCESSES_REDIS = {"topology": "processes", "broker": "redis-streams"}
+
+
+@pytest.mark.parametrize(
+    ("setting", "overrides", "env"),
+    [
+        # SQLAlchemy ends a password at its first "@" and reads the rest as the host.
+        ("outbox_url", {"outbox_url": "postgresql+psycopg://app:SECa@SECb@db/app"}, {}),
+        ("outbox_url", {}, {"MODULITH_OUTBOX_URL": "mysql+aiomysql://app:SECa@SECb@db/app"}),
+        (
+            "broker_options.url",
+            {
+                **_PROCESSES_DATABASE,
+                "broker_options": {"url": "postgresql+asyncpg://a:SECa@SECb@h/d"},
+            },
+            {},
+        ),
+        (
+            "MODULITH_BROKER_URL",
+            {"topology": "processes"},
+            {"MODULITH_BROKER_URL": "postgresql+psycopg://app:SECa@SECb@db/app"},
+        ),
+        (
+            "MODULITH_BROKER_DSN",
+            _PROCESSES_DATABASE,
+            {"MODULITH_BROKER_DSN": "mysql+pymysql://app:SECa@SECb@db/app"},
+        ),
+        (
+            "broker_options.dsn",
+            {**_PROCESSES_DATABASE, "broker_options": {"dsn": "mysql+aiomysql://a:SECa@SECb@h/d"}},
+            {},
+        ),
+        # SQLAlchemy ends a user name at a "/", reading it as the host.
+        ("outbox_url", {"outbox_url": "postgresql+psycopg://SECa/SECb:pw@db/app"}, {}),
+        # redis-py ends the userinfo at the first "/", "?" or "#".
+        ("REDIS_URL", _PROCESSES_REDIS, {"REDIS_URL": "redis://:54321/SECb@cache:6379/0"}),
+        (
+            "MODULITH_BROKER_URL",
+            _PROCESSES_REDIS,
+            {"MODULITH_BROKER_URL": "redis://:54321?SECb@cache:6379/0"},
+        ),
+        (
+            "broker_options.url",
+            {**_PROCESSES_REDIS, "broker_options": {"url": "rediss://u:SECa#SECb@cache:6379/0"}},
+            {},
+        ),
+        (
+            "broker_options.url",
+            {**_PROCESSES_REDIS, "broker_options": {"url": "unix://:SECa/SECb@/run/redis.sock"}},
+            {},
+        ),
+    ],
+)
+def test_a_url_whose_driver_would_misread_its_password_is_refused_without_showing_it(
+    setting: str,
+    overrides: dict[str, object],
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The driver would print the part it took for the host or port in its errors."""
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration(**overrides)
+
+    message = str(excinfo.value)
+    assert message.startswith(setting), message
+    assert "percent-encode" in message.lower()
+    assert [part for part in ("SECa", "SECb", "54321") if part in message] == [], message
+    assert "\n" not in message
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # SQLAlchemy ends a password at an "@" only, and a user name at a ":".
+        {"outbox_url": "postgresql+asyncpg://app:a/b+c=@db/app"},
+        {"outbox_url": "postgresql+asyncpg://app:p?q#r s@db/app"},
+        {"outbox_url": "postgresql+asyncpg://admin@srv:pw@db/app"},
+        {"outbox_url": "postgresql+asyncpg://app:SECa%40SECb@db/app"},
+        {"outbox_url": "sqlite+aiosqlite:////home/me@corp/app.db"},
+        {"outbox_url": "postgresql+asyncpg:///app?host=/run/postgresql&user=me@corp"},
+        {**_PROCESSES_DATABASE, "broker_options": {"url": "mysql+aiomysql://app:a/b?c@db/app"}},
+        # urllib ends a password at the last "@" before the host.
+        {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:SECa@SECb@cache:6379/0"}},
+        {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:SECa%2FSECb@cache:6379/0"}},
+        {**_PROCESSES_REDIS, "broker_options": {"url": "unix://:pw@/run/redis.sock?db=0"}},
+        # A third-party broker parses its own URL.
+        {"topology": "processes", "broker": "nats", "broker_options": {"url": "nats://u:a/b@h"}},
+    ],
+)
+def test_a_url_its_driver_reads_whole_is_accepted(overrides: dict[str, object]) -> None:
+    load_configuration(**overrides)
 
 
 @pytest.mark.parametrize(
@@ -2485,11 +2608,12 @@ def test_a_symlink_on_the_way_in_a_directory_other_users_can_write_is_refused(
     assert not (tmp_path / "EXECUTED").exists()
 
 
-def _grant_write_by_acl(path: Path, uid: int) -> None:
-    """Give ``uid`` write access to ``path`` through a POSIX ACL entry."""
+def _grant_write_by_acl(path: Path, uid: int, kind: str = "u") -> None:
+    """Give ``uid`` (a group's id for ``kind`` "g") write access to ``path``
+    through a POSIX ACL entry."""
     try:
         result = subprocess.run(
-            ["setfacl", "-m", f"u:{uid}:rwx", str(path)], capture_output=True, text=True
+            ["setfacl", "-m", f"{kind}:{uid}:rwx", str(path)], capture_output=True, text=True
         )
     except FileNotFoundError:
         pytest.skip("setfacl is not installed")
@@ -2590,6 +2714,137 @@ def test_the_ownership_advice_names_every_symlink_file_and_directory_to_take_ove
         f"otherwise make the current user or root own the symlink {project / 'pyproject.toml'}"
         f" and {target} and {project}."
     ) in str(excinfo.value)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+def test_root_s_advice_to_run_as_the_owner_checks_group_write_in_that_owner_s_group(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Group-writable passes only in the group of whoever runs modulith, so
+    the chmod root is told to run first is the one the owner's run needs: the
+    directory in root's group, not the file in the owner's."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    shared = next((gid for gid in os.getgroups() if gid != os.getgid()), None)
+    if shared is None:
+        pytest.skip("needs a supplementary group to give the directory")
+    workdir = _planted_project(tmp_path)
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.chmod(0o664)
+    os.chown(tmp_path, -1, shared)
+    tmp_path.chmod(0o775)
+    monkeypatch.chdir(workdir)
+    # Root, in the directory's group.
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: shared)
+    owner = pyproject.stat()
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    assert (
+        f"otherwise chmod go-w {tmp_path}, then run modulith as its owner "
+        f"(in a container, --user {owner.st_uid}:{owner.st_gid})."
+    ) in str(excinfo.value)
+    tmp_path.chmod(0o755)
+    monkeypatch.undo()
+    monkeypatch.chdir(workdir)
+    assert (os.geteuid(), os.getegid()) == (owner.st_uid, owner.st_gid)
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ACLs")
+def test_root_s_advice_to_run_as_the_owner_checks_acl_entries_for_that_owner(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An ACL entry for root's own group passes root's check but not the
+    check of the owner modulith is told to run as, so the advice says to
+    chmod it away."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    shared = next((gid for gid in os.getgroups() if gid != os.getgid()), None)
+    if shared is None:
+        pytest.skip("needs a supplementary group to name in the ACL entry")
+    workdir = _planted_project(tmp_path)
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.chmod(0o644)
+    _grant_write_by_acl(pyproject, shared, "g")
+    monkeypatch.chdir(workdir)
+    # Root, in the group the entry names.
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: shared)
+    owner = pyproject.stat()
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+
+    assert (
+        f"otherwise chmod go-w {pyproject}, then run modulith as its owner "
+        f"(in a container, --user {owner.st_uid}:{owner.st_gid})."
+    ) in str(excinfo.value)
+    pyproject.chmod(0o644)
+    monkeypatch.undo()
+    monkeypatch.chdir(workdir)
+    assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+@pytest.mark.parametrize("top_owner", ["root", "the symlink's owner"])
+def test_root_is_never_told_to_own_another_user_s_directory(
+    top_owner: str, tmp_path: Path, monkeypatch
+) -> None:
+    """A symlink of one user into another user's directory: root is told to
+    run modulith as a directory's owner once that user owns the rest, and
+    following that advice meets no second refusal."""
+    from modulith.config import _reject_untrusted_pyproject
+
+    other = tmp_path / "other"
+    other.mkdir()
+    other.chmod(0o755)
+    target = other / "real.toml"
+    target.write_text(_PLANTED)
+    target.chmod(0o664)
+    link = tmp_path / "pyproject.toml"
+    link.symlink_to(target)
+    mine, my_group, theirs = os.getuid(), os.getgid(), os.getuid() + 1
+    owners = {other: (theirs, theirs), target: (theirs, theirs)}
+    if top_owner == "root":
+        owners[tmp_path] = (0, 0)
+    real_lstat = Path.lstat
+
+    def lstat(path: Path) -> os.stat_result:
+        # As the accounts in ``owners`` own them; chown would need root.
+        info = real_lstat(path)
+        if path not in owners:
+            return info
+        return os.stat_result((*info[:4], *owners[path], *info[6:10]))
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _reject_untrusted_pyproject(link, lstat(target))
+
+    message = str(excinfo.value)
+    assert "make root own" not in message
+    if top_owner == "root":
+        runner = (theirs, theirs)
+        remedy = f"make uid {theirs} own the symlink {link}, then "
+        owners[link] = runner
+    else:
+        # Taking the file over keeps its group, outside the one modulith runs in.
+        runner = (mine, my_group)
+        remedy = f"chmod go-w {target}, then make uid {mine} own {target} and {other}, then "
+        owners.update({target: (mine, theirs), other: (mine, theirs)})
+        target.chmod(0o644)
+    assert (
+        f"otherwise {remedy}run modulith as uid {runner[0]} "
+        f"(in a container, --user {runner[0]}:{runner[1]})."
+    ) in message
+    monkeypatch.setattr(os, "geteuid", lambda: runner[0])
+    monkeypatch.setattr(os, "getegid", lambda: runner[1])
+    _reject_untrusted_pyproject(link, lstat(target))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")

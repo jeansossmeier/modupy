@@ -63,7 +63,9 @@ from .config import (
     ConfigurationError,
     _find_pyproject,
     _read_pyproject_bytes,
+    _redact_broker_url,
     _redact_urls,
+    _refuse_misread_url,
     load_configuration,
 )
 from .discovery import _detect_from_pyproject_name
@@ -187,6 +189,19 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
         _inspection_bootstrap.reset(token)
 
 
+_PORT_CAST_ERROR = "Port could not be cast to integer value"
+# redis-py's and urllib's errors for a URL they cannot parse that quote no part
+# of it. Any other, such as urllib's for a character NFKC normalization turns
+# into a delimiter, may quote the password.
+_REDIS_URL_ERRORS = (
+    "Redis URL must specify one of the following schemes",
+    "Invalid value for '",
+    "Invalid IPv6 URL",
+    "Port out of range",
+    _PORT_CAST_ERROR,
+)
+
+
 def _ensure_bootstrapped_or_exit() -> Runtime:
     """Bootstrap an already-configured runtime, exiting 1 on configuration errors.
 
@@ -217,14 +232,21 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
         )
         raise typer.Exit(code=1) from None
     except ValueError as exc:
-        # redis-py's error for a URL it cannot parse quotes the text it took
-        # for the port, which may be part of a raw password, so it is not shown.
         if not _raised_by_library_for_modulith(exc, ("redis.", "urllib.")):
             raise
+        reason = str(exc)
+        if reason.startswith(_PORT_CAST_ERROR):
+            # It quotes the text taken for the port: a password written without "@host".
+            reason = _PORT_CAST_ERROR
+        if reason.startswith(_REDIS_URL_ERRORS):
+            reason = f"{reason.rstrip('.')}. Check the Redis broker URL"
+        else:
+            reason = (
+                "the Redis broker URL cannot be parsed. Check its host and port, and "
+                "percent-encode its user name and password"
+            )
         typer.echo(
-            f"error: could not bootstrap the application: {type(exc).__name__}: the Redis "
-            "broker URL cannot be parsed. Check its host and port, and percent-encode "
-            'a "/", "?", "#" or "@" in its password.',
+            f"error: could not bootstrap the application: {type(exc).__name__}: {reason}.",
             err=True,
         )
         raise typer.Exit(code=1) from None
@@ -291,9 +313,10 @@ def _raised_by_library_for_modulith(
     return False
 
 
-# The packages whose frames make up opening a connection: the standard library,
-# SQLAlchemy, the database drivers the extras install, Redis and modulith.
-_CONNECTING_PACKAGES = sys.stdlib_module_names | {
+# The packages besides the standard library whose frames make up opening a
+# connection: SQLAlchemy, the database drivers the extras install, Redis and
+# modulith.
+_CONNECTING_PACKAGES = {
     "sqlalchemy",
     "asyncpg",
     "aiomysql",
@@ -308,10 +331,22 @@ _CONNECTING_PACKAGES = sys.stdlib_module_names | {
 
 
 def _runs_application_code(frames: list[tuple[str, str]]) -> bool:
-    """Whether a frame belongs to none of ``_CONNECTING_PACKAGES``, such as
-    the application's ``connect`` or ``do_connect`` listener, however
-    SQLAlchemy calls it (``once=True`` wraps it in a helper of its own)."""
-    return any(module.partition(".")[0] not in _CONNECTING_PACKAGES for module, _ in frames)
+    """Whether the innermost frame outside the standard library belongs to
+    none of ``_CONNECTING_PACKAGES``, as when the application's ``connect``
+    or ``do_connect`` listener raises, however SQLAlchemy calls it. A refused
+    connection raises in the driver, even through a package that wraps the
+    driver's connect function, as instrumentation libraries do."""
+    for module, _ in reversed(frames):
+        package = module.partition(".")[0]
+        if package not in sys.stdlib_module_names:
+            return package not in _CONNECTING_PACKAGES
+    return False
+
+
+_SQLITE_LOCKED_HINT = (
+    "Another process holds its write lock past the busy wait; retry once it is done, "
+    "or stop that process."
+)
 
 
 def _store_failure(exc: Exception) -> str | None:
@@ -322,9 +357,9 @@ def _store_failure(exc: Exception) -> str | None:
     Reaching the server means opening a connection, so only an error raised
     by a library while one is being opened counts: a refused or failed
     connect, a URL query option the driver rejects (asyncpg raises
-    TypeError), or a failure in the dialect's first queries. An error with
-    the application's own code on the stack, such as a ``connect`` or
-    ``do_connect`` listener SQLAlchemy runs, is the application's.
+    TypeError), or a failure in the dialect's first queries. An error raised
+    in the application's own code, such as a ``connect`` or ``do_connect``
+    listener SQLAlchemy runs, is the application's.
     A SQLite lock held past the busy wait is an operational condition too.
     """
     from .adapters.db_broker import _is_sqlite_locked
@@ -341,10 +376,7 @@ def _store_failure(exc: Exception) -> str | None:
     if (isinstance(exc, sqlite3.OperationalError) and "is locked" in str(exc)) or (
         isinstance(exc, _with_sqlalchemy_errors()) and _is_sqlite_locked(exc)
     ):
-        return (
-            f"the database is locked: {detail}. Another process holds its write lock "
-            "past the busy wait; retry once it is done, or stop that process."
-        )
+        return f"the database is locked: {detail}. {_SQLITE_LOCKED_HINT}"
     frames = _traceback_frames(exc)
     connecting = next((i for i, frame in enumerate(frames) if frame in _CONNECTING_FRAMES), None)
     if (
@@ -1928,7 +1960,7 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
 def _store_location(broker: Any, scheme: str) -> str:
     """Where a broker command says its store is; a database URL has its secrets masked."""
     location: str = broker.store_location
-    return _masked_url(location) if scheme == "database" else location
+    return _redact_broker_url(location) if scheme == "database" else location
 
 
 def _plain_seconds(value: float) -> str:
@@ -2515,32 +2547,6 @@ def _migration_url(url: str) -> str:
     return f"{scheme}{separator}{rest}"
 
 
-def _masked_url(url: str) -> str:
-    from urllib.parse import parse_qsl, urlparse
-
-    from sqlalchemy.engine import make_url
-
-    masked_base = make_url(url).render_as_string(hide_password=True)
-
-    # A database URL has no fragment; a "#" belongs to the database name, and
-    # treating it as one would hide the query, secrets included, from masking.
-    parsed = urlparse(masked_base, allow_fragments=False)
-    if not parsed.query:
-        return masked_base
-
-    secret_words = ("password", "passwd", "pwd", "secret", "token", "apikey", "api_key")
-    params = parse_qsl(parsed.query, keep_blank_values=True)
-
-    masked_params = [
-        (k, "***" if any(word in k.lower() for word in secret_words) else v) for k, v in params
-    ]
-
-    new_query = "&".join(f"{k}={v}" for k, v in masked_params)
-    # Swap the query in place: urlunparse drops the empty authority, turning
-    # sqlite:///relative.db into sqlite:/relative.db.
-    return masked_base.replace(f"?{parsed.query}", f"?{new_query}", 1)
-
-
 @app.command()
 def migrate(
     revision: str = typer.Argument("head", help="Target revision (default: head)"),
@@ -2573,6 +2579,7 @@ def migrate(
         raise typer.Exit(code=1) from None
 
     try:
+        _refuse_misread_url("--url", url)
         target = _migration_url(url or load_configuration().outbox_url or "")
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
@@ -2593,9 +2600,17 @@ def migrate(
     # ImportError: the URL names a driver that is not installed; ValueError:
     # SQLAlchemy could not parse its port.
     except (CommandError, SQLAlchemyError, ConfigurationError, ImportError, ValueError) as exc:
-        typer.echo(f"error: migration failed: {_redact_urls(str(exc))}", err=True)
+        from .adapters.db_broker import _is_sqlite_locked
+
+        # SQLAlchemy appends the statement and a link on lines of their own.
+        detail = _redact_urls(str(exc)).partition("\n")[0]
+        if _is_sqlite_locked(exc):
+            detail = (
+                f"the database is locked: {type(exc).__name__}: {detail}. {_SQLITE_LOCKED_HINT}"
+            )
+        typer.echo(f"error: migration failed: {detail}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(f"migrated {_masked_url(target)} to {revision}")
+    typer.echo(f"migrated {_redact_broker_url(target)} to {revision}")
 
 
 # ---------------------------------------------------------------------------
