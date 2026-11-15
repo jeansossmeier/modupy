@@ -114,8 +114,7 @@ def test_postgres_refuses_a_raw_at_sign_in_the_password_and_logs_in_once_encoded
     )
 
     migrated = _assert_ok(_modulith(project, "migrate", "--url", f"postgresql+psycopg://{encoded}"))
-    # A URL holding more than one "@" is masked whole.
-    assert "migrated <redacted broker URL> to head" in migrated
+    assert f"migrated postgresql+psycopg://***@{server}/{database} to head" in migrated
     _assert_ok(
         _modulith(
             project,

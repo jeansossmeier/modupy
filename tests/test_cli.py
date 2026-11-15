@@ -2810,6 +2810,8 @@ def test_a_redis_server_that_refuses_connections_is_a_one_line_error(
         ("REDIS_URL", "redis://:SECa SECb/x@127.0.0.1:1/0"),
         ("REDIS_URL", "redis://:54321/SECb@127.0.0.1:1/0"),
         ("MODULITH_BROKER_URL", "redis://:54321?SECb@127.0.0.1:1/0"),
+        # A password written without "@host" after it is read as the port.
+        ("REDIS_URL", "redis://cache:SECa/0"),
     ],
 )
 def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_password(
@@ -2832,22 +2834,29 @@ def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_pass
     assert "54321" not in result.output
 
 
+_CHECK_REDIS_URL = "Check the Redis broker URL"
+_ENCODE_BRACKETS = (
+    f'Invalid IPv6 URL. {_CHECK_REDIS_URL}, and percent-encode "[" and "]" in its '
+    "user name and password"
+)
+
+
 @pytest.mark.parametrize(
     ("url", "reason"),
     [
         (
             "http://127.0.0.1:1/0",
-            "Redis URL must specify one of the following schemes (redis://, rediss://, unix://)",
+            "Redis URL must specify one of the following schemes (redis://, rediss://, "
+            f"unix://). {_CHECK_REDIS_URL}",
         ),
         (
             "redis://127.0.0.1:1/0?socket_timeout=abc",
-            "Invalid value for 'socket_timeout' in connection URL",
+            f"Invalid value for 'socket_timeout' in connection URL. {_CHECK_REDIS_URL}",
         ),
-        ("redis://[::1/0", "Invalid IPv6 URL"),
-        ("redis://127.0.0.1:99999/0", "Port out of range 0-65535"),
-        # The text taken for the port, here a password written without "@host",
-        # is left out.
-        ("redis://cache:SECa/0", "Port could not be cast to integer value"),
+        ("redis://[::1/0", _ENCODE_BRACKETS),
+        # urllib says the same for a raw "[" in a password.
+        ("redis://:SECa[SECb@127.0.0.1:1/0", _ENCODE_BRACKETS),
+        ("redis://127.0.0.1:99999/0", f"Port out of range 0-65535. {_CHECK_REDIS_URL}"),
     ],
 )
 def test_a_redis_url_redis_py_cannot_parse_shows_its_reason_in_one_line(
@@ -2864,8 +2873,7 @@ def test_a_redis_url_redis_py_cannot_parse_shows_its_reason_in_one_line(
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
     assert result.stderr == (
-        f"error: could not bootstrap the application: ValueError: {reason}. "
-        "Check the Redis broker URL.\n"
+        f"error: could not bootstrap the application: ValueError: {reason}.\n"
     ), result.stderr
     assert "SEC" not in result.output
 
@@ -2924,14 +2932,54 @@ def test_a_database_url_sqlalchemy_would_misread_is_a_one_line_error_without_the
     assert "SEC" not in result.output
 
 
+@pytest.mark.parametrize(
+    ("command", "env"),
+    [
+        (["outbox", "status"], {"MODULITH_OUTBOX": "postgres"}),
+        (["broker", "dead-letter"], {"MODULITH_TOPOLOGY": "processes"}),
+        (["info"], {"MODULITH_TOPOLOGY": "processes"}),
+    ],
+)
+@pytest.mark.parametrize(
+    "url", ["postgresql+asyncpg://app:SECa", "mysql+aiomysql://app:SECa SECb/app"]
+)
+def test_a_database_url_whose_port_is_not_a_number_is_a_one_line_error_without_it(
+    url: str, command: list[str], env: dict[str, str], make_fake_app, monkeypatch
+) -> None:
+    """SQLAlchemy reads a password written without "@host" as the port and
+    quotes it in its ``int()`` error."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    setting = "outbox_url" if command[0] == "outbox" else "MODULITH_BROKER_URL"
+    monkeypatch.setenv("MODULITH_OUTBOX_URL" if setting == "outbox_url" else setting, url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, command)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(f"error: {setting}"), result.stderr
+    assert "port is not a number" in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "SEC" not in result.output
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "mysql+pymysql://app:SECa@SECb@127.0.0.1:1/app",
+        # A port that is not a number, here a password written without "@host".
+        "postgresql+psycopg://app:SECa",
+        "postgresql://alice:s3cret@127.0.0.1:SECa/db",
+    ],
+)
 def test_migrate_refuses_a_url_sqlalchemy_would_misread_without_showing_it(
-    tmp_path, monkeypatch
+    url: str, tmp_path, monkeypatch
 ) -> None:
     _migrate_project(tmp_path, monkeypatch)
 
-    result = runner.invoke(
-        app, ["migrate", "--url", "mysql+pymysql://app:SECa@SECb@127.0.0.1:1/app"]
-    )
+    result = runner.invoke(app, ["migrate", "--url", url])
 
     assert result.exit_code == 1, result.output
     assert result.stderr.startswith("error: --url cannot be read as written"), result.stderr
@@ -3128,6 +3176,9 @@ def _undefined_helper() -> None:
         ("checkout", {}, "plain"),
         ("connect", {}, "helper"),
         ("connect", {}, "wraps"),
+        ("connect", {}, "sql"),
+        ("connect", {"once": True}, "sql"),
+        ("first_connect", {}, "sql"),
     ],
     ids=[
         "connect",
@@ -3139,6 +3190,9 @@ def _undefined_helper() -> None:
         "pool-checkout",
         "helper",
         "wraps",
+        "sql",
+        "connect-once-sql",
+        "first-connect-sql",
     ],
 )
 def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
@@ -3148,17 +3202,22 @@ def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
     hook) or ``do_connect`` one (SQLAlchemy's hook for a fresh token) runs
     while a connection opens, but its error is the application's bug, not a
     database that could not be reached, however SQLAlchemy calls it
-    (``once=True`` and ``named=True`` wrap it in SQLAlchemy helpers) and
-    wherever in the application's code it raises."""
+    (``once=True`` and ``named=True`` wrap it in SQLAlchemy helpers),
+    wherever in the application's code it raises, and when its own SQL
+    fails in the driver."""
     import functools
+    import gc
 
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
+    from sqlalchemy.exc import DBAPIError, SAWarning
     from sqlalchemy.pool import Pool
 
-    def hook(*_args: object, **_kwargs: object) -> None:
+    def hook(*args: Any, **_kwargs: object) -> None:
         if style == "helper":
             _undefined_helper()
+        if style == "sql":
+            args[0].cursor().execute("SELECT nosuchfunc()")
         raise NameError("name 'undefined_helper' is not defined")
 
     def wrapper(*args: object, **kwargs: object) -> None:
@@ -3172,8 +3231,15 @@ def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
     finally:
         event.remove(target, identifier, listener)
 
-    assert isinstance(result.exception, NameError), result.output
+    expected = DBAPIError if style == "sql" else NameError
+    assert isinstance(result.exception, expected), result.output
     assert "could not reach" not in result.output
+    if identifier == "engine_connect":
+        # SQLAlchemy never returns the connection that Connection() checked out
+        # when an engine_connect listener raises; collect it here, not in a later test.
+        with pytest.warns(SAWarning, match="non-checked-in connection"):
+            del result
+            gc.collect()
 
 
 def test_a_refused_connection_stays_one_line_with_healthy_connect_listeners(
@@ -5097,7 +5163,7 @@ def test_broker_commands_mask_query_string_secrets_in_the_store_they_name(
     assert result.exit_code == 1, result.output
     assert "no database broker tables" in result.output
     assert "hunter2" not in result.output
-    assert f"{db_file}?password=%2A%2A%2A" in result.output
+    assert f"{db_file}?***" in result.output
 
 
 def _seed_dead_delivery(url: str) -> str:
@@ -5760,16 +5826,33 @@ def test_migrate_reads_the_outbox_url_environment_variable(tmp_path, monkeypatch
 
 def test_the_database_broker_store_line_shows_no_part_of_a_password() -> None:
     """SQLAlchemy ends a password at its first "@" and reads the rest as the host."""
+    from sqlalchemy.engine import make_url
+
     from modulith.adapters.db_broker import DatabaseBroker
     from modulith.cli import _store_location
 
+    # A URL object, as code may build one: the string form is refused at load.
     broker = DatabaseBroker(
-        url="postgresql+asyncpg://app:SECa@SECb@127.0.0.1:1/app?access_key=SECc"
+        url=make_url("postgresql+asyncpg://app:SECa@SECb@127.0.0.1:1/app?access_key=SECc")
     )
 
     shown = _store_location(broker, "database")
 
     assert [secret for secret in ("SECa", "SECb", "SECc") if secret in shown] == [], shown
+
+
+def test_the_database_broker_store_line_names_a_database_holding_an_at() -> None:
+    """The engine holds the database name decoded ("%40" is an "@"), which
+    SQLAlchemy 2.0 renders raw; the line still shows the host and database."""
+    from sqlalchemy.engine import make_url
+
+    from modulith.adapters.db_broker import DatabaseBroker
+    from modulith.cli import _store_location
+
+    url = make_url("postgresql+asyncpg://adm@srv:SECa/b@127.0.0.1:1/x").set(database="app@db")
+    broker = DatabaseBroker(url=url)
+
+    assert _store_location(broker, "database") == "postgresql+asyncpg://***@127.0.0.1:1/app%40db"
 
 
 @pytest.mark.parametrize(
@@ -5778,26 +5861,61 @@ def test_the_database_broker_store_line_shows_no_part_of_a_password() -> None:
         ("sqlite+aiosqlite:///relative.db", "sqlite+aiosqlite:///relative.db"),
         ("sqlite+aiosqlite:////abs/path.db", "sqlite+aiosqlite:////abs/path.db"),
         ("sqlite+aiosqlite://", "sqlite+aiosqlite://"),
-        (
-            "sqlite+aiosqlite:///relative.db?password=secret",
-            "sqlite+aiosqlite:///relative.db?password=%2A%2A%2A",
-        ),
+        ("sqlite+aiosqlite:///relative.db?password=secret", "sqlite+aiosqlite:///relative.db?***"),
         # A "#" ends the path; what follows it, the query included, is hidden.
         ("sqlite+aiosqlite:///a#b.db?password=secret", "sqlite+aiosqlite:///a#***"),
         (
             "postgresql+psycopg://user:s3cret@db.example:5432/app?access_key=abc&sslmode=require",
-            "postgresql+psycopg://***@db.example:5432/app?access_key=%2A%2A%2A&sslmode=%2A%2A%2A",
+            "postgresql+psycopg://***@db.example:5432/app?***",
         ),
+        # A raw "&" in a secret value would show its tail as a key.
+        ("redis://cache:6379/0?password=SECa&SECb", "redis://cache:6379/0?***"),
     ],
 )
 def test_the_store_and_migrate_lines_keep_the_url_form_and_hide_every_secret(
     url: str, expected: str
 ) -> None:
     """The database broker's store line and `migrate`'s success line hide the user
-    name and every query value, whatever its key is named."""
+    name and the whole query."""
     from modulith.cli import _redact_broker_url
 
     assert _redact_broker_url(url) == expected
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        # A raw "/", "?" or "#" in the password, an "@" in the user name.
+        (
+            "postgresql+asyncpg://adm@srv:SECa/SECb?SECc#SECd@db.example.com:5432/app",
+            "postgresql+psycopg://***@db.example.com:5432/app",
+        ),
+        (
+            "mysql+aiomysql://app:SECa/SECb@db.example.com/app",
+            "mysql+pymysql://***@db.example.com/app",
+        ),
+        (
+            "postgresql+psycopg://app:SECa@db.example.com/app%40x?sslmode=require",
+            "postgresql+psycopg://***@db.example.com/app%40x?***",
+        ),
+    ],
+)
+def test_migrate_s_success_line_names_the_host_and_database_it_migrated(
+    url: str, shown: str, monkeypatch
+) -> None:
+    """Every URL the --url refusal lets through keeps its host and database."""
+    upgraded: list[str] = []
+    monkeypatch.setattr(
+        "alembic.command.upgrade", lambda config, revision: upgraded.append(revision)
+    )
+
+    result = runner.invoke(app, ["migrate", "--url", url])
+
+    assert result.exit_code == 0, result.output
+    assert upgraded == ["head"]
+    assert result.output == f"migrated {shown} to head\n"
+    assert "SEC" not in result.output
+    assert "adm" not in result.output
 
 
 def test_migrate_failure_reports_an_error_without_leaking_the_password(
@@ -5822,11 +5940,10 @@ def test_migrate_failure_reports_an_error_without_leaking_the_password(
     ("url", "named"),
     [
         ("postgresql+pg8000://alice:s3cret@127.0.0.1:1/db", "pg8000"),
-        ("postgresql://alice:s3cret@127.0.0.1:notaport/db", "notaport"),
     ],
-    ids=["missing-driver", "bad-port"],
+    ids=["missing-driver"],
 )
-def test_migrate_reports_a_missing_driver_or_a_bad_port_in_one_line(
+def test_migrate_reports_a_missing_driver_in_one_line(
     url: str, named: str, tmp_path, monkeypatch
 ) -> None:
     import importlib.util

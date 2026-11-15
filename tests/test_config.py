@@ -593,13 +593,13 @@ def test_inferred_broker_warning_redacts_adversarial_urls(
         assert secret not in joined
 
 
-def test_broker_url_redaction_masks_all_userinfo_query_values_and_fragment() -> None:
+def test_broker_url_redaction_masks_all_userinfo_the_query_and_fragment() -> None:
     redacted = _redact_broker_url(
         "postgresql://alice:password@db/prod"
         "?sslmode=verify-full&application_name=orders#client-certificate"
     )
 
-    assert redacted == ("postgresql://***@db/prod?sslmode=%2A%2A%2A&application_name=%2A%2A%2A#***")
+    assert redacted == "postgresql://***@db/prod?***#***"
 
 
 @pytest.mark.parametrize(
@@ -689,12 +689,15 @@ def test_a_url_in_a_message_loses_its_password_whatever_its_user_name_holds(
     user: str, password: str
 ) -> None:
     """SQLAlchemy reads a raw "@", "?", "#" or "[" in a user name (Azure's
-    ``admin@server`` form among them)."""
+    ``admin@server`` form among them). urllib reads a "?" or "#" there as the
+    start of a query or fragment, which may run on past a space, so the rest
+    of the message is masked too."""
     from modulith.config import _redact_urls
 
     text = f"connect to postgresql+asyncpg://{user}:{password}@db/app failed"
 
-    assert _redact_urls(text) == "connect to <redacted broker URL> failed"
+    tail = "" if "?" in user or "#" in user else " failed"
+    assert _redact_urls(text) == f"connect to <redacted broker URL>{tail}"
 
 
 @pytest.mark.parametrize(
@@ -802,6 +805,69 @@ def test_a_raw_password_s_tail_is_never_shown_whatever_follows_its_first_word(
     assert _redact_urls(text) == redacted
 
 
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        # A query value may hold a quote, a space, an "&" or a line break.
+        (
+            "connect to postgresql+psycopg://app@db/app?password=SECa'SECb failed",
+            "connect to postgresql+psycopg://***@db/app?***",
+        ),
+        (
+            'connect to postgresql+psycopg://app@db/app?password=SECa"SECb failed',
+            "connect to postgresql+psycopg://***@db/app?***",
+        ),
+        (
+            "connect to postgresql+psycopg://app@db/app?password=SECa SECb failed",
+            "connect to postgresql+psycopg://***@db/app?***",
+        ),
+        (
+            "connect to postgresql+psycopg://app@db/app?password=SECa&SECb failed",
+            "connect to postgresql+psycopg://***@db/app?***",
+        ),
+        ("redis://cache/0?password=SECa\nSECb failed", "redis://cache/0?***"),
+        # ... or an "@": the URL is masked whole, its query with it.
+        (
+            "connect to redis://cache:6379/0?password=SECa@ SECb failed",
+            "connect to <redacted broker URL>",
+        ),
+        ("connect to redis://cache?password=:@-\nSECb failed", "connect to <redacted broker URL>"),
+        # A path may hold a space.
+        (
+            "Error connecting to unix:///run/my redis/r.sock?password=SECa failed",
+            "Error connecting to unix:///run/my redis/r.sock?***",
+        ),
+        # A later URL's query is its own: the first URL's text stays shown.
+        (
+            "unix://cache/app then redis://alice:SECa@primary:0?host=x",
+            "unix://cache/app then redis://***@primary:0?***",
+        ),
+        # A password may hold a line break, after a user name with a space too.
+        (
+            "connect to redis://:SECa\nSECb@cache:6379 failed",
+            "connect to redis://***@cache:6379 failed",
+        ),
+        (
+            "connect to postgresql+asyncpg://my user:SECa\nSECb@db.example.com failed",
+            "connect to <redacted broker URL> failed",
+        ),
+        ("rediss://cache/app,redis://my user:SECa\nSECb@db failed", "<redacted broker URL> failed"),
+        (
+            "connect to redis://:SECa@x\nSECb@cache:6379 failed",
+            "connect to <redacted broker URL> failed",
+        ),
+        # A "?" past the host with nothing after it hides nothing.
+        ("connect to redis://cache:6379 refused. Is it up?", None),
+    ],
+)
+def test_a_secret_is_masked_past_a_space_quote_ampersand_or_line_break(
+    text: str, redacted: str | None
+) -> None:
+    from modulith.config import _redact_urls
+
+    assert _redact_urls(text) == (text if redacted is None else redacted)
+
+
 _PROCESSES_DATABASE = {"topology": "processes", "broker": "database"}
 _PROCESSES_REDIS = {"topology": "processes", "broker": "redis-streams"}
 
@@ -892,12 +958,122 @@ def test_a_url_whose_driver_would_misread_its_password_is_refused_without_showin
         {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:SECa@SECb@cache:6379/0"}},
         {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:SECa%2FSECb@cache:6379/0"}},
         {**_PROCESSES_REDIS, "broker_options": {"url": "unix://:pw@/run/redis.sock?db=0"}},
+        # A port SQLAlchemy and redis-py read as a number, or none.
+        {"outbox_url": "postgresql+asyncpg://db:5432/app"},
+        {"outbox_url": "postgresql+asyncpg://app:pw@[::1]:5432/app"},
+        {"outbox_url": "postgresql+asyncpg://app:pw@db:/app"},
+        {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:pw@[::1]:6379/0"}},
         # A third-party broker parses its own URL.
         {"topology": "processes", "broker": "nats", "broker_options": {"url": "nats://u:a/b@h"}},
     ],
 )
 def test_a_url_its_driver_reads_whole_is_accepted(overrides: dict[str, object]) -> None:
     load_configuration(**overrides)
+
+
+@pytest.mark.parametrize(
+    ("setting", "overrides", "env"),
+    [
+        # The host is missing, so SQLAlchemy and urllib read the password as the port.
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:SECa"}, {}),
+        ("outbox_url", {}, {"MODULITH_OUTBOX_URL": "mysql+aiomysql://app:SECa/app"}),
+        ("outbox_url", {"outbox_url": "postgresql+psycopg://app:SECa SECb"}, {}),
+        (
+            "MODULITH_BROKER_URL",
+            {"topology": "processes"},
+            {"MODULITH_BROKER_URL": "postgresql+asyncpg://app:SECa"},
+        ),
+        ("REDIS_URL", _PROCESSES_REDIS, {"REDIS_URL": "redis://cache:SECa/0"}),
+        (
+            "broker_options.url",
+            {**_PROCESSES_REDIS, "broker_options": {"url": "rediss://app:SECa"}},
+            {},
+        ),
+    ],
+)
+def test_a_url_whose_port_is_not_a_number_is_refused_without_showing_it(
+    setting: str,
+    overrides: dict[str, object],
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The driver's error quotes the text it took for the port."""
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration(**overrides)
+
+    message = str(excinfo.value)
+    assert message.startswith(setting), message
+    assert "cannot be read as written: its port is not a number" in message
+    assert "SEC" not in message, message
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+psycopg://app:p%40w@db:5432/d%40b?options=%40x",
+        "mysql+pymysql://app@db/d%40b",
+        "sqlite+aiosqlite:////srv/d%40b.db",
+    ],
+)
+def test_the_engine_url_has_its_database_name_percent_decoded_on_any_sqlalchemy(url: str) -> None:
+    """SQLAlchemy 2.1 decodes "%40" in the database name and 2.0 does not,
+    yet a raw "@" there is refused, so both must decode it."""
+    from modulith.config import _sqlalchemy_url
+
+    parsed = _sqlalchemy_url(url)
+
+    assert parsed.database.endswith(("d@b", "d@b.db")), parsed.database
+    assert "%" not in (parsed.password or ""), parsed.password
+    assert list(parsed.query.values()) in ([], ["@x"])
+    assert _sqlalchemy_url(parsed) is parsed
+
+
+@pytest.mark.parametrize(
+    "url", ["postgresql+asyncpg://app:SECa", "mysql+aiomysql://app:SECa SECb/app"]
+)
+def test_the_engine_url_names_a_port_that_is_not_a_number_without_its_text(url: str) -> None:
+    import traceback
+
+    from modulith.config import _sqlalchemy_url
+
+    with pytest.raises(ValueError, match=r"^the URL's port is not a number$") as excinfo:
+        _sqlalchemy_url(url)
+
+    assert "SEC" not in "".join(traceback.format_exception(excinfo.value))
+
+
+def _decoded_database_url() -> object:
+    """A URL object holding a decoded "@" in its database name, as an engine
+    built from ``_sqlalchemy_url`` holds it on any SQLAlchemy."""
+    from sqlalchemy.engine import make_url
+
+    return make_url("postgresql+asyncpg://adm@srv:SECa/b@db:5432/x").set(database="app@db")
+
+
+@pytest.mark.parametrize(
+    ("url", "rendered"),
+    [
+        (
+            "postgresql+asyncpg://adm@srv:SECa/b@db:5432/app%40db?sslmode=require",
+            "postgresql+asyncpg://adm%40srv:***@db:5432/app%40db?sslmode=require",
+        ),
+        ("decoded", "postgresql+asyncpg://adm%40srv:***@db:5432/app%40db"),
+        ("sqlite+aiosqlite:////srv/a%25b c.db", "sqlite+aiosqlite:////srv/a%25b c.db"),
+        ("not a url", "not a url"),
+    ],
+)
+def test_a_rendered_url_percent_encodes_its_database_name_on_any_sqlalchemy(
+    url: str, rendered: str
+) -> None:
+    """SQLAlchemy 2.0 renders a decoded "@" in the database name raw, where it
+    would read as the end of a password; 2.1 percent-encodes it."""
+    from modulith.config import _rendered_url
+
+    assert _rendered_url(_decoded_database_url() if url == "decoded" else url) == rendered
 
 
 @pytest.mark.parametrize(
@@ -2757,9 +2933,9 @@ def test_root_s_advice_to_run_as_the_owner_checks_group_write_in_that_owner_s_gr
 def test_root_s_advice_to_run_as_the_owner_checks_acl_entries_for_that_owner(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """An ACL entry for root's own group passes root's check but not the
-    check of the owner modulith is told to run as, so the advice says to
-    chmod it away."""
+    """An ACL entry for root's own group, on a directory that group owns,
+    passes root's check but not the check of the owner modulith is told to
+    run as, so the advice says to chmod it away."""
     if os.getuid() == 0:
         pytest.skip("the files this test writes must belong to a user other than root")
     shared = next((gid for gid in os.getgroups() if gid != os.getgid()), None)
@@ -2768,7 +2944,10 @@ def test_root_s_advice_to_run_as_the_owner_checks_acl_entries_for_that_owner(
     workdir = _planted_project(tmp_path)
     pyproject = tmp_path / "pyproject.toml"
     pyproject.chmod(0o644)
-    _grant_write_by_acl(pyproject, shared, "g")
+    # On the file itself, the entry's group-write bit fails root's check too.
+    os.chown(tmp_path, -1, shared)
+    tmp_path.chmod(0o755)
+    _grant_write_by_acl(tmp_path, shared, "g")
     monkeypatch.chdir(workdir)
     # Root, in the group the entry names.
     monkeypatch.setattr(os, "geteuid", lambda: 0)
@@ -2779,10 +2958,10 @@ def test_root_s_advice_to_run_as_the_owner_checks_acl_entries_for_that_owner(
         load_configuration()
 
     assert (
-        f"otherwise chmod go-w {pyproject}, then run modulith as its owner "
+        f"otherwise chmod go-w {tmp_path}, then run modulith as its owner "
         f"(in a container, --user {owner.st_uid}:{owner.st_gid})."
     ) in str(excinfo.value)
-    pyproject.chmod(0o644)
+    tmp_path.chmod(0o755)
     monkeypatch.undo()
     monkeypatch.chdir(workdir)
     assert load_configuration().package == "planted"

@@ -66,6 +66,7 @@ from .config import (
     _redact_broker_url,
     _redact_urls,
     _refuse_misread_url,
+    _rendered_url,
     load_configuration,
 )
 from .discovery import _detect_from_pyproject_name
@@ -240,6 +241,9 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
             reason = _PORT_CAST_ERROR
         if reason.startswith(_REDIS_URL_ERRORS):
             reason = f"{reason.rstrip('.')}. Check the Redis broker URL"
+            if reason.startswith("Invalid IPv6 URL"):
+                # urllib says so for a raw "[" or "]" in the password too.
+                reason += ', and percent-encode "[" and "]" in its user name and password'
         else:
             reason = (
                 "the Redis broker URL cannot be parsed. Check its host and port, and "
@@ -331,11 +335,25 @@ _CONNECTING_PACKAGES = {
 
 
 def _runs_application_code(frames: list[tuple[str, str]]) -> bool:
-    """Whether the innermost frame outside the standard library belongs to
-    none of ``_CONNECTING_PACKAGES``, as when the application's ``connect``
-    or ``do_connect`` listener raises, however SQLAlchemy calls it. A refused
+    """Whether the application's code ran: a listener SQLAlchemy dispatched
+    belongs to none of ``_CONNECTING_PACKAGES``, as when the application's
+    ``connect`` listener runs SQL that fails in the driver, or the innermost
+    frame outside the standard library does, as when its ``connect`` or
+    ``do_connect`` listener raises, however SQLAlchemy calls it. A refused
     connection raises in the driver, even through a package that wraps the
     driver's connect function, as instrumentation libraries do."""
+    dispatching = False
+    for module, _ in frames:
+        package = module.partition(".")[0]
+        if package in sys.stdlib_module_names:
+            continue
+        if module.startswith("sqlalchemy.event."):
+            dispatching = True
+        # SQLAlchemy may wrap a listener in a helper of its own (once=True).
+        elif not module.startswith("sqlalchemy.util."):
+            if dispatching and package not in _CONNECTING_PACKAGES:
+                return True
+            dispatching = False
     for module, _ in reversed(frames):
         package = module.partition(".")[0]
         if package not in sys.stdlib_module_names:
@@ -1960,7 +1978,7 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
 def _store_location(broker: Any, scheme: str) -> str:
     """Where a broker command says its store is; a database URL has its secrets masked."""
     location: str = broker.store_location
-    return _redact_broker_url(location) if scheme == "database" else location
+    return _redact_broker_url(_rendered_url(location)) if scheme == "database" else location
 
 
 def _plain_seconds(value: float) -> str:
@@ -2610,7 +2628,9 @@ def migrate(
             )
         typer.echo(f"error: migration failed: {detail}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(f"migrated {_redact_broker_url(target)} to {revision}")
+    # As the store line does: SQLAlchemy's own rendering percent-encodes the
+    # user name, which the refusal above made it read as written.
+    typer.echo(f"migrated {_redact_broker_url(_rendered_url(target))} to {revision}")
 
 
 # ---------------------------------------------------------------------------

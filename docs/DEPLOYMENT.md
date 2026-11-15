@@ -107,9 +107,12 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 `MODULITH_OUTBOX_URL`, which overrides the file. Write an `@` in the password
 as `%40`: SQLAlchemy ends a password at its first `@` and takes the rest for
 the host, which the driver's errors would print, so modupy refuses such a URL
-at startup, naming the setting but not the URL. The same holds for the
-database broker's URL; a Redis broker URL is refused for a raw `/`, `?` or
-`#` before its `@` (`%2F`, `%3F`, `%23`), where redis-py ends the password.
+at startup, naming the setting but not the URL. Write an `@` in the database
+name as `%40` too. The same holds for the database broker's URL; a Redis
+broker URL is refused for a raw `/`, `?` or `#` before its `@` (`%2F`, `%3F`,
+`%23`), where redis-py ends the password. A URL whose port is not a number is
+refused the same way, because the driver's error quotes it: that is what a
+password written without `@host` after it becomes.
 
 - modupy builds a `PostgresPublicationStore` on its own engine for that URL
   and binds it in every process: the single-process server, each
@@ -155,7 +158,7 @@ database broker's URL; a Redis broker URL is refused for a raw `/`, `?` or
   by default, swapping the async driver for the sync one Alembic runs on
   (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`, `+aiomysql`
   and `+asyncmy` `+pymysql`), and prints the target with its user name,
-  password and query values masked. A driver that is not installed or an
+  password and query masked. A driver that is not installed or an
   unparsable URL fails in one line with exit 1. The same
   migration chain also creates the `broker_*` tables of the database broker,
   which stay unused unless you select that broker.
@@ -1684,7 +1687,7 @@ Step 6 depends on the broker:
   `modulith broker drop-group modulith-<module>` with the same broker
   configuration and environment as the service. It first prints the store
   it acts on (the SHM SQLite path, or the database URL with its user name,
-  password and query values masked) and exits non-zero without creating anything when that store or
+  password and query masked) and exits non-zero without creating anything when that store or
   its broker tables do not exist. It removes the group's subscriptions and
   deletes its pending and claimed messages (they are not delivered); the
   next prune reclaims the publications they held. On the SHM broker, a
