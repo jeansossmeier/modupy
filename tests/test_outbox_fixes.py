@@ -1679,7 +1679,7 @@ async def _assert_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
 
 
 @pytest.mark.parametrize(
-    "lease_until", ["'2000-01-01 00:00:00.000000'", "'9000-01-01 00:00:00.000000'"]
+    "lease_until", ["'2000-01-01 00:00:00.000000'", "'9000-01-01 00:00:00.000000'", "'garbage'"]
 )
 async def test_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
     engine: Any, lease_until: str
