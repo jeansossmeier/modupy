@@ -2933,9 +2933,9 @@ def test_root_s_advice_to_run_as_the_owner_checks_group_write_in_that_owner_s_gr
 def test_root_s_advice_to_run_as_the_owner_checks_acl_entries_for_that_owner(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """An ACL entry for root's own group passes root's check but not the
-    check of the owner modulith is told to run as, so the advice says to
-    chmod it away."""
+    """An ACL entry for root's own group, on a directory that group owns,
+    passes root's check but not the check of the owner modulith is told to
+    run as, so the advice says to chmod it away."""
     if os.getuid() == 0:
         pytest.skip("the files this test writes must belong to a user other than root")
     shared = next((gid for gid in os.getgroups() if gid != os.getgid()), None)
@@ -2944,7 +2944,10 @@ def test_root_s_advice_to_run_as_the_owner_checks_acl_entries_for_that_owner(
     workdir = _planted_project(tmp_path)
     pyproject = tmp_path / "pyproject.toml"
     pyproject.chmod(0o644)
-    _grant_write_by_acl(pyproject, shared, "g")
+    # On the file itself, the entry's group-write bit fails root's check too.
+    os.chown(tmp_path, -1, shared)
+    tmp_path.chmod(0o755)
+    _grant_write_by_acl(tmp_path, shared, "g")
     monkeypatch.chdir(workdir)
     # Root, in the group the entry names.
     monkeypatch.setattr(os, "geteuid", lambda: 0)
@@ -2955,10 +2958,10 @@ def test_root_s_advice_to_run_as_the_owner_checks_acl_entries_for_that_owner(
         load_configuration()
 
     assert (
-        f"otherwise chmod go-w {pyproject}, then run modulith as its owner "
+        f"otherwise chmod go-w {tmp_path}, then run modulith as its owner "
         f"(in a container, --user {owner.st_uid}:{owner.st_gid})."
     ) in str(excinfo.value)
-    pyproject.chmod(0o644)
+    tmp_path.chmod(0o755)
     monkeypatch.undo()
     monkeypatch.chdir(workdir)
     assert load_configuration().package == "planted"
