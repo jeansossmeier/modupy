@@ -481,9 +481,16 @@ events to the listener, with the value unchanged:
   `dict` field, where 0.13.2 refused them already, and two float `NaN` keys
   (each written `"NaN"`) anywhere; or two the key type
   decodes as one key, such as `"07"` and `"7"` in a `dict[int, X]` (or
-  `dict[Optional[int], X]`, or a `Mapping[int, X]`), `"1.0"` and `"1"` in a
+  `dict[Optional[int], X]`), `"1.0"` and `"1"` in a
   `dict[float, X]` or `dict[Decimal, X]`, a dashed and an undashed UUID
-  string in a `dict[UUID, X]`, or `"01"` and `"1"` in a `dict[int | str, X]`.
+  string in a `dict[UUID, X]`, or `"01"` and `"1"` in a `dict[int | str, X]`,
+  wherever decode reads the key type: in an abstract collection too,
+  whatever class it names (a `Mapping[int, X]`, a `Mapping[int, Item]` or
+  `Mapping[int, Item | int]` for a dataclass `Item`, a
+  `Sequence[dict[int, Item]]`), and in a `TypedDict` (its `dict[int, int]`
+  field). Such a dict is still sent only under `Any`, `object` or no
+  annotation, or inside an annotated class that is neither a dataclass nor
+  a `TypedDict`, where decode reads no key type.
   What 0.13.2 consumers delivered, and what this release's consumers do
   with such a stored row (see below):
   - Two keys JSON wrote as one string: the dict with one entry, the last.
@@ -493,8 +500,8 @@ events to the listener, with the value unchanged:
     of the two entries dropped. This release's consumers raise on the row,
     so it dead-letters: drain such rows before upgrading.
   - Two keys the key type decodes as one, in a `Mapping`, `MutableMapping`,
-    `defaultdict` or `OrderedDict` field or in a dict inside a `Sequence`:
-    both entries, with their string keys. This release's consumers deliver
+    `defaultdict` or `OrderedDict` field, in a dict inside a `Sequence` or
+    in a `TypedDict`: both entries, with their string keys. This release's consumers deliver
     the row the same way, with a WARNING.
 - In a field declared as a dataclass, or in an item, a value or a
   `TypedDict` key declared as one, a value of a subclass of it that
@@ -630,7 +637,7 @@ Rows already stored decode as before, except:
   or another `dict`) raises `ValueError` naming both, so the consumer
   dead-letters the row, where 0.13.2 delivered the dict with one entry
   dropped. In any abstract collection (a `Mapping[int, X]`, a
-  `Sequence[dict[int, X]]`), such a row is delivered as its parsed JSON,
+  `Sequence[dict[int, X]]`) or a `TypedDict`, such a row is delivered as its parsed JSON,
   both entries with their string keys, as 0.13.2 delivered it, with one
   WARNING per annotation.
 - A nested subclass tag naming a class that `@dataclass` did not decorate

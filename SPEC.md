@@ -428,13 +428,17 @@ Fields decode by their annotations:
   and under any annotation, and two the key annotation decodes as one key
   (`"07"` and `"7"` in a `dict[int, X]`, a dashed and an undashed UUID
   string in a `dict[UUID, X]`, `"01"` and `"1"` in a `dict[int | str, X]`)
-  wherever a value its decode rejects is refused (above), in an abstract
-  collection that names no class but Enums and plain types too. 0.13.2 sent
+  wherever decode reads the key annotation: in any abstract collection,
+  whatever class it names, and in a `TypedDict` too, though decode delivers
+  such a stored value there as parsed JSON (above). Only under `Any`,
+  `object` or no annotation, or in a dict under an annotated class that is
+  not a dataclass, which decode hands over as is, is it sent. 0.13.2 sent
   such a dict, except one with a `UUID`, Enum, `date` or `Decimal` key
   directly under `Any` or in a bare `dict` field, which it refused. Two keys
   JSON wrote as one string arrived as one entry, the last. Two the key
   annotation decodes as one arrived as one entry in a concrete `dict` and as
-  both, with their string keys, in an abstract collection (above).
+  both, with their string keys, in an abstract collection or a `TypedDict`
+  (above).
 - Decode never truncates or drops a value: an `int` field holding `1.5`
   decodes as `1.5`, a fixed-length tuple keeps items past its declared
   length, in their JSON form like `Any`, and a concrete `dict` whose keys its

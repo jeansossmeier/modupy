@@ -17,6 +17,7 @@ import types
 import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import (
+    Callable,
     Collection,
     Iterable,
     Mapping,
@@ -703,6 +704,102 @@ def test_two_keys_an_abstract_collection_decodes_as_one_fail_at_serialize_but_st
 
     assert getattr(restored, name) == value
     assert "did not decode by its annotations" in caplog.text
+
+
+@dataclass(frozen=True)
+class Slot:
+    a: int
+
+
+class SlotTable(TypedDict):
+    m: dict[int, int]
+
+
+@dataclass(frozen=True)
+class ClassNamedParsedKeys:
+    mapping: Mapping[int, Slot] = field(default_factory=dict)
+    either: Mapping[int, Slot | int] = field(default_factory=dict)
+    nested: Sequence[dict[int, Slot]] = field(default_factory=list)
+    typed: SlotTable = field(default_factory=lambda: SlotTable(m={}))
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "stored", "nearest"),
+    [
+        ("mapping", {"+7": Slot(1), "7": Slot(2)}, {"+7": {"a": 1}, "7": {"a": 2}}, "mapping"),
+        ("either", {"+7": Slot(1), "7": 2}, {"+7": {"a": 1}, "7": 2}, "either"),
+        ("nested", [{"+7": Slot(1), "7": Slot(2)}], [{"+7": {"a": 1}, "7": {"a": 2}}], "nested"),
+        ("typed", {"m": {"+7": 1, "7": 2}}, {"m": {"+7": 1, "7": 2}}, "m"),
+    ],
+)
+def test_two_keys_a_class_named_collection_or_typeddict_reads_as_one_fail_at_serialize(
+    name: str,
+    value: Any,
+    stored: Any,
+    nearest: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Their decode reads the keys by the key type, as a Mapping[int, int]'s does,
+    and keeps a stored row's parsed JSON, both entries, when two read as one."""
+    with pytest.raises(TypeError, match="would decode both as 7") as excinfo:
+        JsonEventSerializer().serialize(ClassNamedParsedKeys(**{name: value}))
+    assert f" in field {nearest!r} of {_fqcn(ClassNamedParsedKeys)}: " in str(excinfo.value)
+    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+
+    with caplog.at_level(logging.WARNING, logger="modulith.serializers"):
+        restored = JsonEventSerializer(allowed_event_types=[ClassNamedParsedKeys]).deserialize(
+            json.dumps({name: stored}).encode(), _fqcn(ClassNamedParsedKeys)
+        )
+
+    assert getattr(restored, name) == stored
+    assert "_MergedKeys" in caplog.text
+
+
+class PlainTable:
+    m: dict[int, int]
+
+
+@dataclass(frozen=True)
+class IntTable:
+    m: dict[int, int]
+
+
+@dataclass(frozen=True)
+class UnreadKeys:
+    anything: Any = None
+    plain: PlainTable | None = None
+    either: Sequence[dict[int, Slot] | dict[str, Slot]] = field(default_factory=list)
+
+
+@pytest.mark.parametrize(
+    ("event", "keys_of"),
+    [
+        (
+            UnreadKeys(anything=IntTable(m={"+7": 1, "7": 2})),  # type: ignore[dict-item]
+            lambda restored: restored.anything["m"],
+        ),
+        (
+            UnreadKeys(plain={"m": {"+7": 1, "7": 2}}),  # type: ignore[arg-type]
+            lambda restored: restored.plain["m"],
+        ),
+        (
+            UnreadKeys(either=[{"+7": Slot(1), "7": Slot(2)}]),
+            lambda restored: restored.either[0],
+        ),
+    ],
+    ids=["dataclass-under-any", "dict-under-a-plain-class", "a-str-keyed-member-takes-it"],
+)
+def test_two_keys_no_consumer_reads_by_the_key_type_are_still_sent(
+    event: UnreadKeys, keys_of: Callable[[Any], dict[str, Any]]
+) -> None:
+    """Decode hands these over as parsed JSON, or by a member that keeps the
+    string keys, so both entries arrive."""
+    serializer = JsonEventSerializer(allowed_event_types=[UnreadKeys])
+
+    restored = serializer.deserialize(serializer.serialize(event), _fqcn(UnreadKeys))
+
+    assert set(keys_of(restored)) == {"+7", "7"}
 
 
 # ---------------------------------------------------------------------------

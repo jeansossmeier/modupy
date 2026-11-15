@@ -47,10 +47,11 @@ such as a ``UUID`` and its string or two ``NaN`` floats), one its declared
 type's decode would reject (``Decimal("1.5")`` in an ``int`` field, a
 non-member in an Enum field, an int or a dict in a ``UUID`` field, a
 dataclass or dict whose fields its declared dataclass does not take, a dict
-key a key type that is no union would not parse back, two dict keys its key
-type decodes as one such as ``"07"`` and ``"7"`` in a ``dict[int, X]``),
-also under ``Optional`` or in an abstract collection that names no class
-but Enums and plain types, a subclass of a declared dataclass that neither
+key a key type that is no union would not parse back), also under
+``Optional`` or in an abstract collection that names no class but Enums and
+plain types, two dict keys its key type decodes as one such as ``"07"`` and
+``"7"`` in a ``dict[int, X]``, in any abstract collection or ``TypedDict``
+too, a subclass of a declared dataclass that neither
 ``@dataclass`` decorated itself nor ``@event`` marks, in any container, a
 virtual subclass, an ``InitVar`` without a default, or a non-dataclass event
 whose constructor rejects its attributes. A few of these 0.13.2 sent and
@@ -593,7 +594,7 @@ def _check_buildable(obj: Any, hint: type) -> None:
 
 
 def _encode_field(
-    name: str, value: Any, hint: Any, tag_unions: bool = True, checked: bool = True
+    name: str, value: Any, hint: Any, tag_unions: bool = True, checked: bool | None = True
 ) -> Any:
     try:
         return _to_jsonable_typed(value, hint, tag_unions, checked)
@@ -603,23 +604,29 @@ def _encode_field(
         raise exc.at(field=name) from None
 
 
-def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bool = True) -> Any:
+def _to_jsonable_typed(
+    obj: Any, hint: Any, tag_unions: bool = True, checked: bool | None = True
+) -> Any:
     """Encode values using their annotations where JSON loses type identity.
 
     Union members and subclass instances in a field declared as their base
     class are wrapped as ``{_UNION_TAG: <tag>, "value": ...}``. Inside an
     abstract collection (``tag_unions`` false) union values carry no tag, the
     bytes modulith 0.13.2 wrote there. Where decode raises on a value it
-    cannot rebuild (``checked``: not under ``Any`` or no annotation, nor
-    inside a ``TypedDict`` or an abstract collection that may hold a
-    dataclass, which deliver such a value as parsed JSON), a value of
-    another type than its annotation that decode would reject (``"abc"`` in
-    an ``int`` field, a non-member in an Enum field, a dataclass whose fields
-    its declared dataclass does not take) raises ``TypeError`` here instead.
+    cannot rebuild (``checked`` true), a value of another type than its
+    annotation that decode would reject (``"abc"`` in an ``int`` field, a
+    non-member in an Enum field, a dataclass whose fields its declared
+    dataclass does not take) raises ``TypeError`` here instead. Inside a
+    ``TypedDict`` or an abstract collection that may hold a dataclass
+    (``checked`` false), decode reads the value by its annotations but
+    delivers one it cannot rebuild as parsed JSON, so only two dict keys its
+    key type reads as one are refused. Under ``Any`` or no annotation, and in
+    a dict under a class that is neither a dataclass nor a ``TypedDict``
+    (``checked`` None), decode reads nothing by annotation.
     """
     hint = _unwrap_alias(hint)
     if hint is None or hint is Any or hint is object:
-        checked = False  # decode hands a value with no type over as parsed JSON
+        checked = None  # decode hands a value with no type over as parsed JSON
         if hint is not None and isinstance(obj, dict):  # 0.13.2's bytes: values by own type
             return _sortable(
                 {
@@ -655,7 +662,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 or members[0]
             )
             if not tag_unions:  # untagged: decode tries every member, so check them all
-                encoded = _to_jsonable_typed(obj, member, tag_unions, False)
+                encoded = _to_jsonable_typed(obj, member, tag_unions, checked and False)
                 if checked:
                     _check_decodes(obj, encoded, hint)
                 return encoded
@@ -687,7 +694,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
         # A key of the key type's own class decodes as itself; a union key as the
         # first member that parses its string, which may be another key's.
         union_key = typing.get_origin(key_type) in (Union, types.UnionType)
-        reread = checked and key_type is not Any and key_type is not object
+        reread = checked is not None and key_type is not Any and key_type is not object
         encoded = {}
         decoded: dict[Any, Any] = {}
         for key, value in obj.items():
@@ -698,10 +705,11 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 try:
                     decoded[key] = _coerce_key(text, key_hint)
                 except Exception as exc:
-                    raise _RefusedValue(
-                        f"dict key {key!r}",
-                        f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
-                    ) from None
+                    if checked:  # else decode keeps the parsed JSON of a key it cannot read
+                        raise _RefusedValue(
+                            f"dict key {key!r}",
+                            f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
+                        ) from None
             encoded[wire_key] = _to_jsonable_typed(value, value_hint, tag_unions, checked)
         merged = _merged_keys(obj, lambda key: decoded.get(key, key)) if decoded else None
         if merged is not None:
@@ -718,11 +726,11 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
             dataclasses.is_dataclass(hint) or hint in _DECODE_MAY_REJECT or issubclass(hint, Enum)
         )
         hints = _event_hints(hint)
+        # A TypedDict's values decode by its annotations, kept as parsed JSON on failure.
+        read = rebuilt if dataclasses.is_dataclass(hint) or typing.is_typeddict(hint) else None
         encoded = _sortable(
             {
-                _encode_dict_key(key): _encode_field(
-                    key, value, hints.get(key), tag_unions, rebuilt
-                )
+                _encode_dict_key(key): _encode_field(key, value, hints.get(key), tag_unions, read)
                 for key, value in obj.items()
             },
             obj,
