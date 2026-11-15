@@ -827,13 +827,13 @@ class PostgresPublicationStore:
         # seen, mirroring db_broker.py's DatabaseBroker._used_loop_ref.
         self._used_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._cross_loop_warned = False
-        # With a loop-bound driver, the loop whose pooled connections another
-        # loop must not touch, and the process it was seen in (see
-        # _claim_pool). A loop that opens a connection outside the store (the
-        # application's own sessions on a shared engine) claims the pool too.
-        self._owner_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
-        self._owner_pid = 0
-        self._owner_lock = threading.Lock()
+        # With a loop-bound driver, the loops whose connections may be in the
+        # pool, and the process they were seen in (see _claim_pool). A loop
+        # that opens a connection outside the store (the application's own
+        # sessions on a shared engine) is one too.
+        self._claimants: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+        self._claimants_pid = os.getpid()
+        self._claimants_lock = threading.Lock()
         self._connect_listener_target: Any = None
         if engine.dialect.driver in _LOOP_BOUND_DRIVERS:
             self._connect_listener_target = engine.sync_engine
@@ -872,31 +872,41 @@ class PostgresPublicationStore:
             sa_event.listen(Session, name, hook)
         _hook_installed = True
 
+    def _claimants_here(self) -> weakref.WeakSet[asyncio.AbstractEventLoop]:
+        """The claimants seen in this process; call with the lock held. In a
+        forked child no thread runs the parent's loops, though their copies
+        still say they run, so they are forgotten there."""
+        if self._claimants_pid != os.getpid():
+            self._claimants = weakref.WeakSet()
+            self._claimants_pid = os.getpid()
+        return self._claimants
+
     def _claim_pool(self, loop: asyncio.AbstractEventLoop) -> asyncio.AbstractEventLoop | None:
-        """Make ``loop`` the owner of this store's pooled connections, unless
-        another loop that still runs in this process owns them: return that
-        loop then. An owner that has stopped, been collected, or was seen
-        before a fork gives way, as no thread can be using its connections."""
-        pid = os.getpid()
-        with self._owner_lock:
-            owner = self._owner_loop_ref() if self._owner_loop_ref is not None else None
-            if owner is not None and self._owner_pid == pid:
-                if owner is loop:
-                    return None
-                if owner.is_running():
-                    return owner
-            self._owner_loop_ref = weakref.ref(loop)
-            self._owner_pid = pid
+        """Record ``loop`` as a claimant of this store's pooled connections,
+        unless another claimant still runs: return that loop then. A claimant
+        is forgotten once it is closed or collected, not when it stops: a
+        stopped loop can run again and read its connections' sockets while
+        another loop uses them."""
+        with self._claimants_lock:
+            claimants = self._claimants_here()
+            for other in list(claimants):
+                if other.is_closed():
+                    claimants.discard(other)
+                elif other is not loop and other.is_running():
+                    return other
+            claimants.add(loop)
             return None
 
     def _note_connecting_loop(self, dbapi_connection: Any, connection_record: Any) -> None:
         """Pool ``connect`` listener for a loop-bound driver: the loop that
-        opens a connection claims the pool (see ``_claim_pool``)."""
+        opens a connection becomes a claimant, even while another one runs
+        (see ``_claim_pool``)."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._claim_pool(loop)
+        with self._claimants_lock:
+            self._claimants_here().add(loop)
 
     def _remove_connect_listener(self) -> None:
         target, self._connect_listener_target = self._connect_listener_target, None
@@ -907,16 +917,16 @@ class PostgresPublicationStore:
         """Refuse a call from a second loop, or warn once about it.
 
         asyncpg, aiomysql and asyncmy connections only work on the loop that
-        opened them. While another loop that owns this store's pooled
-        connections still runs (on another thread), a call from this loop is
-        refused with ``RuntimeError`` before it touches the pool: using one
-        would race the owning loop, and asyncpg can then crash the process
-        instead of raising. The owner is the loop that last made a store call
-        or opened a pooled connection while no other owner ran (see
-        ``_claim_pool``); connections opened before the store existed are not
-        seen. Once the owner has stopped, a call from another loop goes ahead,
-        and a pooled connection the stopped loop opened fails its first query
-        with ``RuntimeError: ... attached to a different loop``. On SQLite the
+        opened them. While another loop that made a store call or opened a
+        pooled connection still runs (on another thread), a call from this
+        loop is refused with ``RuntimeError`` before it touches the pool: using
+        one of that loop's connections would race it, and asyncpg can then
+        crash the process instead of raising. Such a loop counts until it is
+        closed (see ``_claim_pool``); connections opened before the store
+        existed are not seen. While it is stopped, a call from another loop
+        goes ahead, and a pooled connection the stopped loop opened fails its
+        first query with ``RuntimeError: ... attached to a different loop``; if
+        it runs again, calls from either loop are refused. On SQLite the
         ``AsyncAdaptedQueue`` binds to whichever loop first blocks on it, and
         another loop that later waits for a free connection raises
         ``RuntimeError: <Queue ...> is bound to a different event loop``. The

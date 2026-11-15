@@ -445,11 +445,13 @@ the process with asyncpg. So while another loop that called the store, or
 opened a connection on its engine after the store was created, still runs, a
 store read, write, claim or advisory lock from this loop raises
 `RuntimeError: ... this call from a second loop is refused` before it touches
-a pooled connection. Once that loop has stopped (and in a forked child, where
-no thread runs the parent's loops), a call from another loop goes ahead and
-takes the pool over; the first query it runs on a pooled connection the
-stopped loop opened raises `RuntimeError: ... attached to a different loop`,
-even when the pool has idle connections. Connections opened before the store
+a pooled connection. While that loop is stopped (and in a forked child, where
+no thread runs the parent's loops), a call from another loop goes ahead; the
+first query it runs on a pooled connection the stopped loop opened raises
+`RuntimeError: ... attached to a different loop`, even when the pool has idle
+connections. A stopped loop counts again when it runs again, until it is
+closed: while it and a loop that called the store in its pause both run, store
+calls from either are refused. Connections opened before the store
 was created are not seen, so a call from another loop can still reach one
 while the loop that opened it runs, which with asyncpg can crash the process:
 create the store before its engine opens a connection (the engine modupy

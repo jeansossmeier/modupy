@@ -393,10 +393,11 @@ before you flush, as `place_order` in the
     while a loop that called the store, or opened a connection on its engine
     after the store was created, runs, a store call from the other loop raises
     `RuntimeError: ... this call from a second loop is refused` before it
-    touches a pooled connection; after that loop stops, the first query one
-    loop runs on a connection the other loop opened raises
+    touches a pooled connection; while that loop is stopped, the first query
+    one loop runs on a connection the other loop opened raises
     `RuntimeError: ... attached to a different loop`, even with idle
-    connections in the pool. psycopg connections work from any loop. On SQLite,
+    connections in the pool, and once it runs again calls are refused again
+    until it is closed. psycopg connections work from any loop. On SQLite,
     connections work from any loop, but once every pooled connection is
     checked out, a loop that waits for one after another loop already has
     raises `RuntimeError: <Queue> is bound to a different event loop`.

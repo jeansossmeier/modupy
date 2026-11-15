@@ -937,9 +937,9 @@ _UNREACHABLE_ASYNCPG = "postgresql+asyncpg://user:pw@127.0.0.1:1/db"
 
 async def test_a_stopped_first_loop_gives_way_to_the_loop_that_now_runs() -> None:
     """A loop that called the store and then stopped, but is still alive,
-    hands the pool to the next loop that uses it. While that loop runs, a
-    call from a third loop is refused instead of reaching connections the
-    running loop opened, where asyncpg could crash the process."""
+    does not block the next loop that uses it. While that loop runs, a call
+    from a third loop is refused instead of reaching connections the running
+    loop opened, where asyncpg could crash the process."""
     pytest.importorskip("asyncpg")
     engine = create_async_engine(_UNREACHABLE_ASYNCPG)
     store = PostgresPublicationStore(engine=engine)
@@ -962,6 +962,53 @@ async def test_a_stopped_first_loop_gives_way_to_the_loop_that_now_runs() -> Non
     finally:
         _stop_loop_on_a_thread(running, thread)
         stopped.close()
+        await store.dispose()
+        await engine.dispose()
+
+
+async def test_a_stopped_loop_that_runs_again_is_refused_while_the_loop_that_took_over_runs() -> (
+    None
+):
+    """A stopped loop's connections stay in the pool, and once it runs again
+    its thread reads their sockets. While it and the loop that used the store
+    in its pause both run, calls from either are refused; once it is closed,
+    the other loop's calls go ahead."""
+    pytest.importorskip("asyncpg")
+    engine = create_async_engine(_UNREACHABLE_ASYNCPG)
+    store = PostgresPublicationStore(engine=engine)
+    paused = asyncio.new_event_loop()
+    resumed = threading.Thread(target=paused.run_forever, daemon=True)
+    took_over, thread = _start_loop_on_a_thread()
+
+    def on(loop: asyncio.AbstractEventLoop) -> Any:
+        return asyncio.wrap_future(asyncio.run_coroutine_threadsafe(store.count_open(), loop))
+
+    try:
+
+        def call_then_stop() -> None:
+            with contextlib.suppress(OSError, OperationalError):
+                paused.run_until_complete(store.count_open())
+
+        caller = threading.Thread(target=call_then_stop)
+        caller.start()
+        caller.join(timeout=10)
+        assert not paused.is_running() and not paused.is_closed()
+        with pytest.raises((OSError, OperationalError)):
+            await on(took_over)
+        resumed.start()
+        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
+            await on(paused)
+        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
+            await on(took_over)
+        _stop_loop_on_a_thread(paused, resumed)
+        with pytest.raises((OSError, OperationalError)):
+            await on(took_over)
+    finally:
+        _stop_loop_on_a_thread(took_over, thread)
+        if resumed.is_alive():
+            _stop_loop_on_a_thread(paused, resumed)
+        elif not paused.is_closed():
+            paused.close()
         await store.dispose()
         await engine.dispose()
 
@@ -1105,6 +1152,66 @@ async def test_a_second_loop_leaves_the_first_loops_aiomysql_connections_alone(
     mysql_url: str,
 ) -> None:
     await _assert_a_second_loop_leaves_the_first_loops_connections_alone(mysql_url)
+
+
+async def _assert_a_loop_that_connects_while_the_store_runs_elsewhere_is_seen(url: str) -> None:
+    """The store's loop calls it, then disposes the engine's idle connections;
+    another loop opens a connection on the engine itself (the application's
+    own sessions) and keeps running. While it runs, store calls from the
+    store's loop and from the test's loop are refused instead of taking its
+    connection."""
+    store_loop, store_thread = _start_loop_on_a_thread()
+    other, other_thread = _start_loop_on_a_thread()
+
+    def on(loop: asyncio.AbstractEventLoop, coro: Any) -> Any:
+        return asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, loop))
+
+    engine = create_async_engine(url)
+    store = PostgresPublicationStore(engine=engine)
+    try:
+
+        async def set_up() -> int:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            count = await store.count_open()
+            await engine.dispose()
+            return count
+
+        async def connect() -> None:
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+
+        assert await on(store_loop, set_up()) == 0
+        await on(other, connect())
+        assert cast(Any, engine.sync_engine.pool).checkedin() == 1
+        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
+            await on(store_loop, store.count_open())
+        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
+            await store.count_open()
+    finally:
+        await on(other, engine.dispose())
+        _stop_loop_on_a_thread(other, other_thread)
+
+        async def close() -> None:
+            await store.dispose()
+            await engine.dispose()
+
+        await on(store_loop, close())
+        _stop_loop_on_a_thread(store_loop, store_thread)
+
+
+@pytest.mark.integration
+async def test_a_loop_that_opens_asyncpg_connections_while_the_store_runs_elsewhere_is_seen(
+    postgres_url: str,
+) -> None:
+    await _assert_a_loop_that_connects_while_the_store_runs_elsewhere_is_seen(postgres_url)
+
+
+@pytest.mark.integration
+async def test_a_loop_that_opens_aiomysql_connections_while_the_store_runs_elsewhere_is_seen(
+    mysql_url: str,
+) -> None:
+    await _assert_a_loop_that_connects_while_the_store_runs_elsewhere_is_seen(mysql_url)
 
 
 # ---------------------------------------------------------------------------
