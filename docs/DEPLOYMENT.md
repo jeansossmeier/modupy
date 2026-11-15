@@ -620,6 +620,8 @@ MODULITH_BROKER=database \
 
 > **Single-host only.** All workers must access the same SQLite file, so this mode works only on a single machine: the broker runs the file in WAL mode, which does not work over a network filesystem. For multi-host deployments, use Postgres or Redis instead.
 
+**In memory.** In a single process, such as a test, the broker also takes an in-memory SQLite URL: `sqlite+aiosqlite://`, `sqlite+aiosqlite:///:memory:`, or a SQLite URI with `mode=memory` and `uri=true` (or `uri=1`). Each gives the broker a database of its own that lasts as long as the broker, also when a cancelled call makes it replace its connection. Outside URI mode SQLite ignores `cache=shared`, so `?cache=shared` alone changes nothing. Only a shared-cache URI, such as `sqlite+aiosqlite:///file:events?mode=memory&cache=shared&uri=true`, is opened as given, so every broker in the process with that URL uses the same database. `--topology processes` refuses an in-memory URL, since each worker would get a database of its own.
+
 Adopting the packaged Alembic migrations after the broker has already
 self-bootstrapped its own tables is supported: `modulith migrate --url <broker
 url>` (or the raw `alembic upgrade head`) stamps

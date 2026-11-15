@@ -142,12 +142,14 @@ import os
 import random
 import re
 import threading
+import traceback
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Concatenate, ParamSpec, TypeVar, cast
+from typing import Any, Concatenate, NoReturn, ParamSpec, TypeVar, cast
+from urllib.parse import parse_qsl, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from modulith import (
@@ -446,6 +448,15 @@ def _is_sqlite_locked(exc: BaseException) -> bool:
     return "database is locked" in message or "database table is locked" in message
 
 
+def _is_sqlite_table_locked(exc: BaseException) -> bool:
+    """True for a shared-cache table lock ('database table is locked',
+    SQLITE_LOCKED), which SQLite reports at once instead of waiting out
+    ``busy_timeout`` as it does for SQLITE_BUSY."""
+    orig = getattr(exc, "orig", None)
+    message = (str(orig) if orig is not None else str(exc)).lower()
+    return _is_sqlite_locked(exc) and "database table is locked" in message
+
+
 def _is_already_exists(exc: BaseException) -> bool:
     """True for a 'relation/table already exists' DDL error across the three
     supported dialects — the benign loser of a cross-process CREATE TABLE race.
@@ -718,7 +729,7 @@ def _parse_url(url: Any) -> Any:
     try:
         return make_url(url)
     except (ValueError, SQLAlchemyError) as exc:
-        raise _unusable_url_error(url, exc) from exc
+        _raise_unusable_url(url, exc)
 
 
 def _is_sqlite_memory_url(url: Any) -> bool:
@@ -734,13 +745,22 @@ def _is_sqlite_memory_url(url: Any) -> bool:
         return False
     if parsed.database in (None, "", ":memory:"):
         return True
-
-    uri_enabled = str(parsed.query.get("uri", "")).lower() == "true"
-    if not uri_enabled:
+    if not _sqlite_uri_mode(parsed):
         return False
     return (
         parsed.database == "file::memory:" or str(parsed.query.get("mode", "")).lower() == "memory"
     )
+
+
+def _sqlite_uri_mode(parsed: Any) -> bool:
+    """Whether SQLAlchemy opens this parsed SQLite URL as a SQLite URI: it reads
+    the ``uri`` query value as a boolean, so ``1`` and ``yes`` count too."""
+    from sqlalchemy.util import asbool
+
+    try:
+        return bool(asbool(parsed.query.get("uri", False)))
+    except ValueError:
+        return False  # SQLAlchemy refuses the value when it builds the engine
 
 
 _SQLITE_SYNCHRONOUS_MODES = frozenset({"OFF", "NORMAL", "FULL", "EXTRA"})
@@ -889,7 +909,7 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         engine = create_async_engine(url, **kwargs)
     except (ImportError, ValueError, SQLAlchemyError) as exc:
         # An unknown dialect, or a driver that is not installed or not async.
-        raise _unusable_url_error(url, exc) from exc
+        _raise_unusable_url(url, exc)
     if memory:
         _hold_memory_database(engine)
     if sqlite:
@@ -902,28 +922,40 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
     return engine
 
 
-def _unusable_url_error(url: Any, exc: Exception) -> ConfigurationError:
-    """Report a broker URL no engine can be built for, credentials masked."""
+def _raise_unusable_url(url: Any, exc: Exception) -> NoReturn:
+    """Report a broker URL no engine can be built for, credentials masked, as a
+    ConfigurationError caused by ``exc``.
+
+    A query value can hold a secret, so an ``exc`` that repeats one is named by
+    its parameter instead, and left out of the chain.
+    """
     from sqlalchemy.engine import URL
 
     raw = url.render_as_string(hide_password=True) if isinstance(url, URL) else url
     shown = _redact_broker_url(raw)
     detail = str(exc).replace(raw, shown) if isinstance(raw, str) else str(exc)
-    return ConfigurationError(
+    try:
+        query = parse_qsl(urlsplit(raw).query, keep_blank_values=True)
+    except (TypeError, ValueError):
+        query = []
+    echoed = sorted({key for key, value in query if value and value in detail})
+    if echoed:
+        detail = f"query parameter {', '.join(echoed)} has a value it cannot use"
+    raise ConfigurationError(
         f"broker URL {shown} cannot be used ({type(exc).__name__}: {detail}). Set an async "
         "SQLAlchemy URL such as postgresql+asyncpg://... (broker_options url / "
         "MODULITH_BROKER_URL) and install its driver."
-    )
+    ) from (None if echoed else exc)
 
 
 def _shared_memory_url(url: Any) -> Any:
     """Name a private in-memory SQLite database, unique to this engine, so every
-    connection the pool opens reaches the same one. A URL that already asks for
-    a shared cache keeps the database it names."""
+    connection the pool opens reaches the same one. A shared-cache URI keeps the
+    database it names; outside URI mode SQLite ignores ``cache=shared``."""
     from sqlalchemy.engine import make_url
 
     parsed = make_url(url)
-    if str(parsed.query.get("cache", "")).lower() == "shared":
+    if _sqlite_uri_mode(parsed) and str(parsed.query.get("cache", "")).lower() == "shared":
         return parsed
     return parsed.set(database=f"file:modulith-broker-{uuid4().hex}").update_query_dict(
         {"mode": "memory", "cache": "shared", "uri": "true"}
@@ -938,7 +970,9 @@ def _hold_memory_database(engine: Any) -> None:
     it does when a call is cancelled mid-statement. The pool's next connection
     would then open an empty database, losing every queued row and
     subscription. This idle connection outside the pool keeps the database, so
-    a cancelled call only rolls back its own transaction, as on a file.
+    a cancelled call only rolls back its own transaction, as on a file, and
+    ``DatabaseBroker._write`` makes that rollback, and the table locks it held,
+    end before the cancellation propagates.
     """
     import sqlite3
 
@@ -1455,7 +1489,12 @@ class DatabaseBroker:
                     )
                     await retry_delay()
 
-    async def _write(self, operation: Callable[[Any], Awaitable[Any]]) -> Any:
+    async def _write(
+        self,
+        operation: Callable[[Any], Awaitable[Any]],
+        *,
+        on_commit: Callable[[], None] | None = None,
+    ) -> Any:
         """Run ``operation(conn)`` inside one transaction, retrying a transient
         SQLite lock up to ``_SQLITE_BUSY_MAX_RETRIES`` times with backoff,
         bounded by ``_SQLITE_BUSY_TOTAL_BUDGET_S`` wall time.
@@ -1463,9 +1502,16 @@ class DatabaseBroker:
         Each attempt is a fresh transaction (``engine.begin()`` rolls back on
         the raised lock error), so a retry re-runs the whole operation from a
         clean state — safe for the SELECT-then-write claim path. Non-lock
-        errors propagate immediately; ``CancelledError`` is never swallowed.
+        errors propagate immediately; ``CancelledError`` is never swallowed, and
+        a cancelled attempt's transaction rolls back, releasing the SQLite lock,
+        before it propagates.
         On Postgres / MySQL ``_is_sqlite_locked`` never matches, so this is a
         plain single-attempt transaction there.
+
+        ``on_commit`` runs once the transaction has committed. It also runs when
+        a cancel lands after ``operation`` returned, during the commit or the
+        connection's return to the pool: the commit was already sent, and the
+        cancel cannot take it back.
 
         The wall budget covers waiting for the lock — on the transaction or a
         statement inside it — and the geometric backoff sleeps, but NOT the
@@ -1484,10 +1530,23 @@ class DatabaseBroker:
         which of the two happens depends on when the driver defers ``BEGIN``,
         and the caller should not see the outcome change with it. Exhausting
         ``_SQLITE_BUSY_MAX_RETRIES`` first keeps raising the driver's own error.
+        A shared-cache table lock never reaches that cap: SQLite reports it
+        without waiting ``busy_timeout``, so its retries would spend the cap in
+        milliseconds, and only the wall budget ends them.
         """
         if not self._is_sqlite:
-            async with self._engine.begin() as conn:
-                return await operation(conn)
+            committing = False
+            try:
+                async with self._engine.begin() as conn:
+                    result = await operation(conn)
+                    committing = True
+            except asyncio.CancelledError:
+                if committing and on_commit is not None:
+                    on_commit()
+                raise
+            if on_commit is not None:
+                on_commit()
+            return result
 
         from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
@@ -1500,6 +1559,7 @@ class DatabaseBroker:
         )
         while True:
             attempt += 1
+            committing = False
             try:
                 async with AsyncExitStack() as stack:
                     queued_at = loop.time()
@@ -1514,26 +1574,38 @@ class DatabaseBroker:
                             "SQLite file; an in-memory database has exactly one)"
                         ) from exc
                     deadline += loop.time() - queued_at
-                    return await operation(conn)
-            except asyncio.CancelledError:
+                    result = await operation(conn)
+                    committing = True
+            except asyncio.CancelledError as exc:
+                # A statement cut mid-run keeps its driver cursor, and with it the
+                # transaction and the SQLite lock, referenced from the traceback's
+                # frames, in a cycle only the garbage collector would free.
+                traceback.clear_frames(exc.__traceback__)
+                if committing and on_commit is not None:
+                    on_commit()
                 raise
             except Exception as exc:
                 if not _is_sqlite_locked(exc):
                     raise
                 if loop.time() >= deadline:
                     raise TimeoutError(lock_timeout) from exc
-                if attempt >= _SQLITE_BUSY_MAX_RETRIES:
+                if attempt < _SQLITE_BUSY_MAX_RETRIES:
+                    logger.warning(
+                        "SQLite busy on write (attempt %d/%d) — retrying",
+                        attempt,
+                        _SQLITE_BUSY_MAX_RETRIES,
+                    )
+                elif not _is_sqlite_table_locked(exc):
                     raise
-                logger.warning(
-                    "SQLite busy on write (attempt %d/%d) — retrying",
-                    attempt,
-                    _SQLITE_BUSY_MAX_RETRIES,
-                )
                 try:
                     async with asyncio.timeout_at(deadline):
                         await asyncio.sleep(_sqlite_busy_delay(attempt))
                 except TimeoutError:
                     raise TimeoutError(lock_timeout) from exc
+            else:
+                if on_commit is not None:
+                    on_commit()
+                return result
 
     async def _write_target_locked(
         self,
@@ -2243,17 +2315,19 @@ class DatabaseBroker:
                 row["dispatch_started"] = False
             return claimed_rows
 
-        rows: list[dict[str, Any]] = await self._write(op)
-        for row, attempts, retry_in_s in charges:
-            log_charged_reclaim(
-                logger,
-                group=group,
-                row_id=str(row["id"]),
-                event_type=str(row["event_type"]),
-                target=str(row["target"]),
-                attempts=attempts,
-                retry_in_s=retry_in_s,
-            )
+        def log_charges() -> None:
+            for row, attempts, retry_in_s in charges:
+                log_charged_reclaim(
+                    logger,
+                    group=group,
+                    row_id=str(row["id"]),
+                    event_type=str(row["event_type"]),
+                    target=str(row["target"]),
+                    attempts=attempts,
+                    retry_in_s=retry_in_s,
+                )
+
+        rows: list[dict[str, Any]] = await self._write(op, on_commit=log_charges)
         return rows
 
     @_on_owning_loop
