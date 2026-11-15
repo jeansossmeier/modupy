@@ -3197,10 +3197,11 @@ def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
     wherever in the application's code it raises, and when its own SQL
     fails in the driver."""
     import functools
+    import gc
 
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
-    from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.exc import DBAPIError, SAWarning
     from sqlalchemy.pool import Pool
 
     def hook(*args: Any, **_kwargs: object) -> None:
@@ -3224,6 +3225,12 @@ def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
     expected = DBAPIError if style == "sql" else NameError
     assert isinstance(result.exception, expected), result.output
     assert "could not reach" not in result.output
+    if identifier == "engine_connect":
+        # SQLAlchemy never returns the connection that Connection() checked out
+        # when an engine_connect listener raises; collect it here, not in a later test.
+        with pytest.warns(SAWarning, match="non-checked-in connection"):
+            del result
+            gc.collect()
 
 
 def test_a_refused_connection_stays_one_line_with_healthy_connect_listeners(
