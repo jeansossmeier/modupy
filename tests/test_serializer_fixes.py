@@ -10,6 +10,7 @@ import abc
 import gc
 import json
 import logging
+import math
 import subprocess
 import sys
 import types
@@ -590,6 +591,44 @@ def test_two_dict_keys_written_as_one_fail_at_serialize(event: Any, nearest: str
         JsonEventSerializer().serialize(event)
 
     assert f" in field {nearest!r} of {_fqcn(type(event))}: " in str(excinfo.value)
+
+
+@dataclass(frozen=True)
+class FloatKeyed:
+    by: dict[float, int] = field(default_factory=dict)
+    mapped: Mapping[float, int] = field(default_factory=dict)
+
+
+def _two_nans() -> dict[float, int]:
+    """Two NaN keys: NaN equals no float, itself included, so a dict keeps both."""
+    return {float("nan"): 1, float("nan"): 2}
+
+
+@pytest.mark.parametrize(
+    ("event", "nearest"),
+    [
+        (AnythingGoes(_two_nans()), "anything"),
+        (AnythingGoes({"k": _two_nans()}), "k"),
+        (BareKeyed(_two_nans()), "by"),
+        (FloatKeyed(by=_two_nans()), "by"),
+        (FloatKeyed(mapped=_two_nans()), "mapped"),
+    ],
+    ids=["under-any", "nested-under-any", "bare-dict", "float-keyed", "mapping"],
+)
+def test_two_nan_dict_keys_json_writes_as_one_fail_at_serialize(event: Any, nearest: str) -> None:
+    with pytest.raises(TypeError, match="so one entry would be lost") as excinfo:
+        JsonEventSerializer().serialize(event)
+
+    assert f" in field {nearest!r} of {_fqcn(type(event))}: " in str(excinfo.value)
+
+
+def test_float_keys_json_writes_apart_still_round_trip() -> None:
+    restored = _round_trip(FloatKeyed(by={math.inf: 1, -math.inf: 2, -0.0: 3, math.nan: 4}))
+
+    assert sorted(restored.by.values()) == [1, 2, 3, 4]
+    assert {math.inf, -math.inf, -0.0} <= restored.by.keys()
+    assert math.copysign(1.0, next(k for k, v in restored.by.items() if v == 3)) == -1.0
+    assert math.isnan(next(k for k, v in restored.by.items() if v == 4))
 
 
 @dataclass(frozen=True)

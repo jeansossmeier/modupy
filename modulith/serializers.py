@@ -43,18 +43,18 @@ a ``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
 field, only for an event no consumer of this release could decode: a value
 JSON cannot hold (a ``time``, ``bytes``, a dict whose keys do not sort
 together such as ``1`` and ``"a"``, or two of whose keys JSON writes as one,
-such as a ``UUID`` and its string), one its declared type's decode would
-reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
-field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
-fields its declared dataclass does not take, a dict key a key type that is
-no union would not parse back, two dict keys its key type decodes as one
-such as ``"07"`` and ``"7"`` in a ``dict[int, X]``), also under ``Optional``
-or in an abstract collection that names no class but Enums and plain types,
-a subclass of a declared dataclass that neither ``@dataclass`` decorated
-itself nor ``@event`` marks, in any container, a virtual subclass, an
-``InitVar`` without a default, or a non-dataclass event whose constructor
-rejects its attributes. A few of these 0.13.2 sent and delivered; MIGRATION_GUIDE.md
-lists them.
+such as a ``UUID`` and its string or two ``NaN`` floats), one its declared
+type's decode would reject (``Decimal("1.5")`` in an ``int`` field, a
+non-member in an Enum field, an int or a dict in a ``UUID`` field, a
+dataclass or dict whose fields its declared dataclass does not take, a dict
+key a key type that is no union would not parse back, two dict keys its key
+type decodes as one such as ``"07"`` and ``"7"`` in a ``dict[int, X]``),
+also under ``Optional`` or in an abstract collection that names no class
+but Enums and plain types, a subclass of a declared dataclass that neither
+``@dataclass`` decorated itself nor ``@event`` marks, in any container, a
+virtual subclass, an ``InitVar`` without a default, or a non-dataclass event
+whose constructor rejects its attributes. A few of these 0.13.2 sent and
+delivered; MIGRATION_GUIDE.md lists them.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -277,7 +277,8 @@ def _encode_dict_key(key: Any) -> Any:
     module's generic "keys must be str, int, float, bool or None".
     """
     if key is None or isinstance(key, (bool, int, float, str)):
-        return key
+        # JSON writes every NaN "NaN": one object for all makes two NaN keys collide
+        return _NAN if isinstance(key, float) and key != key else key
     if isinstance(key, (datetime, date)):
         return key.isoformat()
     if isinstance(key, UUID):
@@ -287,6 +288,9 @@ def _encode_dict_key(key: Any) -> Any:
     if isinstance(key, Enum):
         return _encode_dict_key(key.value)
     raise _RefusedValue(f"dict key of type {type(key).__name__}", "JSON has no form for it")
+
+
+_NAN = float("nan")
 
 
 def _hint_tag(hint: Any) -> str:

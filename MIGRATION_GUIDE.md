@@ -478,7 +478,8 @@ events to the listener, with the value unchanged:
 - A dict two of whose keys would arrive as one: two JSON writes as one
   string, such as a `UUID` and its string, an Enum member and its value or a
   `date` and its ISO string, anywhere but directly under `Any` or in a bare
-  `dict` field, where 0.13.2 refused them already; or two the key type
+  `dict` field, where 0.13.2 refused them already, and two float `NaN` keys
+  (each written `"NaN"`) anywhere; or two the key type
   decodes as one key, such as `"07"` and `"7"` in a `dict[int, X]` (or
   `dict[Optional[int], X]`, or a `Mapping[int, X]`), `"1.0"` and `"1"` in a
   `dict[float, X]` or `dict[Decimal, X]`, a dashed and an undashed UUID

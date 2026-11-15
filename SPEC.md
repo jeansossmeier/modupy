@@ -407,12 +407,13 @@ Fields decode by their annotations:
 - Two dict keys that would arrive as one make `serialize` raise `TypeError`
   naming both, the event type and the nearest field: two JSON writes as one
   string (a `UUID` and its string, an Enum member and its value, a `date` and
-  its ISO string), at any depth and under any annotation, and two the key
-  annotation decodes as one key (`"07"` and `"7"` in a `dict[int, X]`, a
-  dashed and an undashed UUID string in a `dict[UUID, X]`, `"01"` and `"1"`
-  in a `dict[int | str, X]`) wherever a value its decode rejects is refused
-  (above), in an abstract collection that names no class but Enums and
-  plain types too. 0.13.2 sent such a dict, except one with a non-string key
+  its ISO string, two float `NaN` keys, each written `"NaN"`), at any depth
+  and under any annotation, and two the key annotation decodes as one key
+  (`"07"` and `"7"` in a `dict[int, X]`, a dashed and an undashed UUID
+  string in a `dict[UUID, X]`, `"01"` and `"1"` in a `dict[int | str, X]`)
+  wherever a value its decode rejects is refused (above), in an abstract
+  collection that names no class but Enums and plain types too. 0.13.2 sent
+  such a dict, except one with a `UUID`, Enum, `date` or `Decimal` key
   directly under `Any` or in a bare `dict` field, which it refused. Two keys
   JSON wrote as one string arrived as one entry, the last. Two the key
   annotation decodes as one arrived as one entry in a concrete `dict` and as
