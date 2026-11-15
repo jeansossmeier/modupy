@@ -65,6 +65,7 @@ from .config import (
     _read_pyproject_bytes,
     _redact_broker_url,
     _redact_urls,
+    _refuse_misread_url,
     load_configuration,
 )
 from .discovery import _detect_from_pyproject_name
@@ -2548,6 +2549,7 @@ def migrate(
         raise typer.Exit(code=1) from None
 
     try:
+        _refuse_misread_url("--url", url)
         target = _migration_url(url or load_configuration().outbox_url or "")
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)

@@ -388,6 +388,61 @@ def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int]:
     return "<redacted broker URL>", start + _word_end(rest, rest.rfind("@") + 1)
 
 
+_SQLALCHEMY_USERINFO = re.compile(r"[^:/]*(?::[^@]*)?@")
+_URLLIB_NETLOC_END = re.compile(r"[/?#]")
+
+
+def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
+    """Whether the driver of ``url`` would take part of its user name or
+    password for the host, port or path, which its errors then print.
+
+    redis-py (urllib) ends the userinfo at the first "/", "?" or "#".
+    SQLAlchemy ends a user name at a ":" or "/" and a password at its first
+    "@", and reads an "@" in the path only when the URL has no host, as a
+    SQLite file's has. An "@" after where the driver ends it means it went on.
+    """
+    rest = url.partition("://")[2]
+    if redis:
+        netloc_end = _URLLIB_NETLOC_END.search(rest)
+        return netloc_end is not None and "@" in rest[netloc_end.start() :]
+    userinfo = _SQLALCHEMY_USERINFO.match(rest)
+    if userinfo is None:
+        return "@" in rest and not rest.startswith("/")
+    return "@" in rest[userinfo.end() :]
+
+
+def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> None:
+    """Raise when ``url``'s driver would misread it, never quoting the URL."""
+    if isinstance(url, str) and "://" in url and _driver_misreads_userinfo(url, redis=redis):
+        raise ConfigurationError(
+            f"{setting} cannot be read as written: its driver would take part of the user "
+            "name or password for the host, port or path, and show it in its errors. "
+            'Percent-encode "@", "/", "?" and "#" in the user name and password '
+            '(%40, %2F, %3F, %23), and any other "@" in the URL.'
+        )
+
+
+def _validate_connection_urls(data: dict[str, Any], broker: object) -> None:
+    """Refuse the outbox URL and a built-in broker's URL when their driver
+    would misread them, every source the adapter reads included."""
+    _refuse_misread_url("outbox_url (env MODULITH_OUTBOX_URL)", data.get("outbox_url"))
+    if broker not in ("database", "redis-streams"):
+        return
+    options = data.get("broker_options") or {}
+    redis = broker == "redis-streams"
+    sources: list[tuple[str, object]] = [
+        ("MODULITH_BROKER_URL", os.environ.get("MODULITH_BROKER_URL")),
+        ("broker_options.url", options.get("url")),
+    ]
+    if redis:
+        sources.append(("REDIS_URL", os.environ.get("REDIS_URL")))
+    else:
+        sources.append(("MODULITH_BROKER_DSN", os.environ.get("MODULITH_BROKER_DSN")))
+        sources.append(("broker_options.dsn", options.get("dsn")))
+    for setting, url in sources:
+        _refuse_misread_url(setting, url, redis=redis)
+
+
 def _configured_broker_url(broker_options: object) -> str | None:
     """Return the effective connection URL while preserving URL/DSN precedence."""
     env_url = _env_str("MODULITH_BROKER_URL")
@@ -1578,6 +1633,7 @@ def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None
     _validate_broker_option_keys(
         data if broker_options_source is None else broker_options_source, selected_broker
     )
+    _validate_connection_urls(data, selected_broker)
     if selected_broker in _BUILTIN_BROKER_OPTION_KEYS:
         _validate_broker_env_names(selected_broker)
     payload_cap_maximum = _SHM_MAX_PAYLOAD_BYTES if selected_broker == "shm" else MAX_PAYLOAD_BYTES

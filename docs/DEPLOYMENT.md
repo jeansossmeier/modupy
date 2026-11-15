@@ -104,7 +104,12 @@ outbox_url = "postgresql+asyncpg://app@localhost/mydb"  # set MODULITH_OUTBOX_UR
 ```
 
 A committed `pyproject.toml` should carry no password. Put the full URL in
-`MODULITH_OUTBOX_URL`, which overrides the file.
+`MODULITH_OUTBOX_URL`, which overrides the file. Write an `@` in the password
+as `%40`: SQLAlchemy ends a password at its first `@` and takes the rest for
+the host, which the driver's errors would print, so modupy refuses such a URL
+at startup, naming the setting but not the URL. The same holds for the
+database broker's URL; a Redis broker URL is refused for a raw `/`, `?` or
+`#` before its `@` (`%2F`, `%3F`, `%23`), where redis-py ends the password.
 
 - modupy builds a `PostgresPublicationStore` on its own engine for that URL
   and binds it in every process: the single-process server, each

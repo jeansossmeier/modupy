@@ -2802,24 +2802,78 @@ def test_a_redis_server_that_refuses_connections_is_a_one_line_error(
 
 
 @pytest.mark.parametrize(
-    "url", ["redis://:SECa/SECb@127.0.0.1:1/0", "redis://:SECa SECb/x@127.0.0.1:1/0"]
+    ("setting", "url"),
+    [
+        # redis-py ends the netloc at a raw "/" and quotes the text before it
+        # in its port error, or reads digits there as the port of localhost.
+        ("REDIS_URL", "redis://:SECa/SECb@127.0.0.1:1/0"),
+        ("REDIS_URL", "redis://:SECa SECb/x@127.0.0.1:1/0"),
+        ("REDIS_URL", "redis://:54321/SECb@127.0.0.1:1/0"),
+        ("MODULITH_BROKER_URL", "redis://:54321?SECb@127.0.0.1:1/0"),
+    ],
 )
-def test_a_redis_url_redis_py_cannot_parse_is_a_one_line_error_without_the_password(
-    url: str, make_fake_app, monkeypatch
+def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_password(
+    setting: str, url: str, make_fake_app, monkeypatch
 ) -> None:
-    """redis-py ends the netloc at a raw ``/`` in the password and quotes the
-    text before it in its port error."""
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
     monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
-    monkeypatch.setenv("REDIS_URL", url)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setenv(setting, url)
     make_fake_app({"orders": ""})
 
     result = runner.invoke(app, ["broker", "dead-letter"])
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr.startswith("error: could not bootstrap the application: ValueError")
+    assert result.stderr.startswith(f"error: {setting} cannot be read as written"), result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "SEC" not in result.output
+    assert "54321" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "env"),
+    [
+        (["outbox", "status"], {"MODULITH_OUTBOX": "postgres"}),
+        (["broker", "dead-letter"], {"MODULITH_TOPOLOGY": "processes"}),
+        (["info"], {"MODULITH_TOPOLOGY": "processes"}),
+    ],
+)
+def test_a_database_url_sqlalchemy_would_misread_is_a_one_line_error_without_the_password(
+    command: list[str], env: dict[str, str], make_fake_app, monkeypatch
+) -> None:
+    """SQLAlchemy ends a password at its first "@" and reads the rest as the
+    host, which psycopg and PyMySQL quote when it does not resolve."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    url = "postgresql+psycopg://app:SECa@SECb@127.0.0.1:1/app"
+    setting = "outbox_url" if command[0] == "outbox" else "MODULITH_BROKER_URL"
+    monkeypatch.setenv("MODULITH_OUTBOX_URL" if setting == "outbox_url" else setting, url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, command)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(f"error: {setting}"), result.stderr
+    assert "Percent-encode" in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "SEC" not in result.output
+
+
+def test_migrate_refuses_a_url_sqlalchemy_would_misread_without_showing_it(
+    tmp_path, monkeypatch
+) -> None:
+    _migrate_project(tmp_path, monkeypatch)
+
+    result = runner.invoke(
+        app, ["migrate", "--url", "mysql+pymysql://app:SECa@SECb@127.0.0.1:1/app"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert result.stderr.startswith("error: --url cannot be read as written"), result.stderr
     assert len(result.stderr.splitlines()) == 1, result.stderr
     assert "SEC" not in result.output
 
