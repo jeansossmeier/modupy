@@ -150,6 +150,40 @@ def test_a_sqlite_uri_whose_decoded_file_exists_or_whose_old_one_does_not_is_ope
     assert parsed.database == f"file:{tmp_path}/p%40.db"
 
 
+@pytest.mark.parametrize(
+    ("old", "path", "fix"),
+    [
+        ("lit%40.db", "{}/lit%40.db", '; write a literal "%" as "%25"'),
+        (
+            "p%40.db",
+            "file:{}/p%2540.db?mode=rwc&uri=true",
+            ', and SQLite decodes a URI\'s path once more; write each "%" in the path as "%25"',
+        ),
+    ],
+)
+def test_a_sqlite_url_warns_once_when_the_file_it_named_before_exists_beside_the_one_it_opens(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, old: str, path: str, fix: str
+) -> None:
+    """With both files on disk the decoded one opened without a word, and the
+    URL printed after it reads like the other file's name."""
+    from modulith.config import _sqlalchemy_url
+
+    new = old.replace("%40", "@")
+    (tmp_path / old).write_bytes(b"")
+    (tmp_path / new).write_bytes(b"")
+
+    with caplog.at_level("WARNING", logger="modulith.config"):
+        for _ in range(2):
+            _sqlalchemy_url(f"sqlite+aiosqlite:///{path.format(tmp_path)}")
+
+    assert [r.getMessage() for r in caplog.records] == [
+        f"the SQLite URL opens {tmp_path / new}, and {tmp_path / old} exists too: "
+        '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 reads '
+        f"it{fix} to open that file instead"
+    ]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([old, new])
+
+
 def test_checking_the_file_a_sqlite_url_opens_adds_no_warning(tmp_path: Path) -> None:
     """The engine warns once of a query argument SQLite ignores; the check must not warn again."""
     import warnings

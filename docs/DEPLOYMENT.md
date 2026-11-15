@@ -138,7 +138,8 @@ either version: on 2.0, 0.13.2 opened `file:p%2540.db` as `p%40.db`, and
 modupy now opens `p@.db`. A SQLite URL whose decoded path names a file that
 does not exist, while the path as written names one, is refused at startup
 rather than opened as a new, empty store; in URI mode both are the file SQLite
-opens.
+opens. When both files exist, modupy opens the decoded one and logs a WARNING
+naming both, once per process.
 
 - modupy builds a `PostgresPublicationStore` on its own engine for that URL
   and binds it in every process: the single-process server, each

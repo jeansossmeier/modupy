@@ -511,6 +511,11 @@ def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> No
         )
 
 
+# (opened, also existing) SQLite files already announced in this process: one
+# boot builds several engines from the same URL.
+_announced_sqlite_files: set[tuple[str, str]] = set()
+
+
 def _sqlalchemy_url(url: Any) -> Any:
     """``make_url``, reading a URL string as SQLAlchemy 2.1 does on 2.0 too: with
     its database name percent-decoded, so "%40" there is an "@". A port that is
@@ -518,8 +523,8 @@ def _sqlalchemy_url(url: Any) -> Any:
     does not: a password written without "@host" after it is read as the port.
     A SQLite URL whose decoded path names a file that does not exist, while
     the path as written names one, raises a ConfigurationError: SQLite would
-    create it empty. In URI mode both are the file SQLite opens, which
-    decodes the path once more."""
+    create it empty. When both exist, it logs a WARNING once per process. In
+    URI mode both are the file SQLite opens, which decodes the path once more."""
     from sqlalchemy.engine import make_url
 
     if not isinstance(url, str):
@@ -538,17 +543,25 @@ def _sqlalchemy_url(url: Any) -> Any:
         written = _sqlalchemy_url_as_written(url).database
     if written and parsed.database != written and parsed.get_backend_name() == "sqlite":
         new, old = _sqlite_file(parsed), _sqlite_file(parsed.set(database=written))
-        if new and old and new != old and os.path.exists(old[0]) and not os.path.exists(new[0]):
+        if new and old and new != old and os.path.exists(old[0]):
             fix = (
                 ', and SQLite decodes a URI\'s path once more; write each "%" in the path as'
                 if new[1]
                 else '; write a literal "%" as'
             )
-            raise ConfigurationError(
-                f"the SQLite file {new[0]} does not exist, but {old[0]} does: "
+            reason = (
                 '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
                 f'reads it{fix} "%25" to open that file'
             )
+            if not os.path.exists(new[0]):
+                raise ConfigurationError(
+                    f"the SQLite file {new[0]} does not exist, but {old[0]} does: {reason}"
+                )
+            if (new[0], old[0]) not in _announced_sqlite_files:
+                _announced_sqlite_files.add((new[0], old[0]))
+                logger.warning(
+                    "the SQLite URL opens %s, and %s exists too: %s instead", new[0], old[0], reason
+                )
     return parsed
 
 
