@@ -401,11 +401,11 @@ listener belongs to the module whose import
 registered it, which can be another module that imported the function, and a
 worker imports only its own modules, so it leaves a listener whose code still
 exists to `status`, and also one whose code it cannot judge without running
-it. Only the module the id names counts: a dotted path below a package is
-looked up as a submodule's file first, even when the package binds the same
-name, and, when there is no such file or it binds nothing of the name that
-follows, as a class the package defines, so nothing in a package hides its
-submodules' listeners and no submodule file hides its package's classes.
+it. Only the module the id names counts: a dotted path below a package names
+a submodule's file or a class the package defines, and the code exists when
+either has it, so nothing in a package hides its submodules' listeners and no
+submodule file hides its package's classes. A namespace package (a directory
+without `__init__.py`) binds nothing but its submodules.
 Left to
 `status` then: a nested function or lambda; a function or class directly in
 a module that defines a module-level `__getattr__`; and, in a module read
@@ -419,8 +419,9 @@ class binds other than by `def` or `class`, anything in a module that names
 `exec`, `eval` or `__builtins__`, imports the builtins module, or names
 `globals`, `vars`, `locals`, `setattr`, `__import__` or `import_module`
 other than to call it (`ns = globals`), a module that is not a `.py` source
-file (an extension, bytecode only, a namespace package), and a file it
-cannot read or parse.
+file (an extension, bytecode only), a namespace package with no submodule of
+the name that follows, a file it cannot read or parse, and a lookup that
+fails, such as an import hook that raises.
 During a rolling
 deploy a worker still on the old code reports a new listener's rows this way
 until the new worker delivers them. Rows of a listener that is gone stay until

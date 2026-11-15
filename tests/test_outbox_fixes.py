@@ -1089,6 +1089,115 @@ async def test_a_submodule_file_that_binds_nothing_of_a_listener_leaves_it_to_it
     assert reported == {lid for lid, gone in _SHADOWCLS_LISTENERS.items() if gone}
 
 
+_NSDIR_PACKAGE = """
+    class Ns:
+        async def on_ns(self, event):
+            pass
+
+    class Part:
+        class Inner:
+            async def on_inner(self, event):
+                pass
+"""
+
+# The same layout in the hosted package and in a subpackage it never imports:
+# ``Ns/`` and ``pure/`` are directories without ``__init__.py``.
+_NSDIR_FILES = {
+    "__init__.py": "",
+    **{
+        f"{package}{relpath}": source
+        for package in ("orders/", "orders/unloaded/")
+        for relpath, source in {
+            "__init__.py": _NSDIR_PACKAGE,
+            "Ns/other.py": "x = 1\n",
+            "Part.py": "class Inner:\n    pass\n",
+            "pure/mod.py": "async def on_m(event):\n    pass\n",
+        }.items()
+    },
+}
+
+# Listener id -> whether a worker hosting nsdirpkg.orders reports it.
+_NSDIR_LISTENERS = {
+    "nsdirpkg.orders.on_gone": True,
+    **{
+        lid.format(p=package): gone
+        for package in ("nsdirpkg.orders", "nsdirpkg.orders.unloaded")
+        for lid, gone in {
+            "nsdirpkg.orders:{p}.Ns.on_ns": False,
+            "{p}.Ns.other.x": False,
+            "{p}.Ns.other.gone": True,
+            "nsdirpkg.orders:{p}.Part.Inner.on_inner": False,
+            "nsdirpkg.orders:{p}.Part.Inner.on_gone": True,
+            "{p}.pure.mod.on_m": False,
+            "{p}.pure.mod.on_gone": True,
+        }.items()
+    },
+}
+
+
+async def test_a_namespace_directory_is_judged_by_its_files(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A directory without ``__init__.py`` below a package the worker never
+    imported made the lookup raise ``KeyError`` (CPython builds such a
+    namespace portion's path from its parent in ``sys.modules``), so every
+    sweep failed with a traceback and reported nothing. Below any package, a
+    function gone from a ``.py`` file in such a directory was not reported,
+    although a namespace package binds nothing else. And a submodule file
+    that defines the next name of a path but not the rest (``Part.py``
+    defining ``Inner`` without ``on_inner``) hid the package's own class of
+    that path. Now a namespace directory is judged by its files, and an id
+    names existing code when its file or its package has it."""
+    reported = await _reported_by_a_worker(
+        engine, caplog, tmp_path, monkeypatch, "nsdirpkg.orders", _NSDIR_FILES, _NSDIR_LISTENERS
+    )
+
+    assert reported == {lid for lid, gone in _NSDIR_LISTENERS.items() if gone}
+
+
+async def test_a_lookup_that_raises_counts_as_code_it_cannot_judge(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An import hook that raised while the worker looked for a listener's
+    file failed the whole sweep, every minute. The lookup's error now leaves
+    that listener to ``outbox status``, as code only running it could judge."""
+    package = tmp_path / "hookpkg" / "orders"
+    package.mkdir(parents=True)
+    (tmp_path / "hookpkg" / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module("hookpkg.orders")
+    for name in ("hookpkg", "hookpkg.orders"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
+
+    def failing_hook(path: str) -> Any:
+        if path == str(package):
+            raise RuntimeError("the hook failed")
+        raise ImportError(path)
+
+    monkeypatch.setattr(sys, "path_hooks", [failing_hook, *sys.path_hooks])
+    monkeypatch.setattr(sys, "path_importer_cache", {})
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("hookpkg.orders")
+    await store.save(_pub(1))
+    await store.save(_pub(2, listener="hookpkg.orders.handlers.on_x"))
+
+    with caplog.at_level(logging.DEBUG, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+    assert _unknown_listener_warnings(caplog) == []
+    assert "cannot judge listener hookpkg.orders.handlers.on_x" in caplog.text
+
+
 async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
     engine: Any,
     caplog: pytest.LogCaptureFixture,
