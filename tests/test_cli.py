@@ -2939,6 +2939,32 @@ def test_migrate_refuses_a_url_sqlalchemy_would_misread_without_showing_it(
     assert "SEC" not in result.output
 
 
+def test_migrate_under_a_held_sqlite_lock_is_one_line_with_the_lock_hint(
+    tmp_path, monkeypatch
+) -> None:
+    """As for the other commands that open a store: another process holding
+    the write lock past the busy wait is an operational condition."""
+    db = tmp_path / "app.db"
+    _migrate_project(tmp_path, monkeypatch)
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        result = runner.invoke(app, ["migrate", "--url", f"sqlite:///{db}?timeout=0.1"])
+    finally:
+        holder.close()
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(
+        "error: migration failed: the database is locked: OperationalError: "
+    ), result.stderr
+    assert result.stderr.endswith(
+        ". Another process holds its write lock past the busy wait; retry once it is done, "
+        "or stop that process.\n"
+    ), result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+
+
 @pytest.mark.parametrize("command", [["outbox", "status"], ["outbox", "failing"]])
 def test_an_outbox_that_was_never_migrated_says_to_run_migrate(
     command: list[str], make_fake_app, monkeypatch, tmp_path

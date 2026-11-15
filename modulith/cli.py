@@ -343,6 +343,12 @@ def _runs_application_code(frames: list[tuple[str, str]]) -> bool:
     return False
 
 
+_SQLITE_LOCKED_HINT = (
+    "Another process holds its write lock past the busy wait; retry once it is done, "
+    "or stop that process."
+)
+
+
 def _store_failure(exc: Exception) -> str | None:
     """One line for a store whose tables were never created or whose server
     could not be reached, or None for any other error, such as a modulith
@@ -370,10 +376,7 @@ def _store_failure(exc: Exception) -> str | None:
     if (isinstance(exc, sqlite3.OperationalError) and "is locked" in str(exc)) or (
         isinstance(exc, _with_sqlalchemy_errors()) and _is_sqlite_locked(exc)
     ):
-        return (
-            f"the database is locked: {detail}. Another process holds its write lock "
-            "past the busy wait; retry once it is done, or stop that process."
-        )
+        return f"the database is locked: {detail}. {_SQLITE_LOCKED_HINT}"
     frames = _traceback_frames(exc)
     connecting = next((i for i, frame in enumerate(frames) if frame in _CONNECTING_FRAMES), None)
     if (
@@ -2597,7 +2600,15 @@ def migrate(
     # ImportError: the URL names a driver that is not installed; ValueError:
     # SQLAlchemy could not parse its port.
     except (CommandError, SQLAlchemyError, ConfigurationError, ImportError, ValueError) as exc:
-        typer.echo(f"error: migration failed: {_redact_urls(str(exc))}", err=True)
+        from .adapters.db_broker import _is_sqlite_locked
+
+        # SQLAlchemy appends the statement and a link on lines of their own.
+        detail = _redact_urls(str(exc)).partition("\n")[0]
+        if _is_sqlite_locked(exc):
+            detail = (
+                f"the database is locked: {type(exc).__name__}: {detail}. {_SQLITE_LOCKED_HINT}"
+            )
+        typer.echo(f"error: migration failed: {detail}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"migrated {_redact_broker_url(target)} to {revision}")
 
