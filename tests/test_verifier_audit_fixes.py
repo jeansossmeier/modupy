@@ -1746,7 +1746,8 @@ def test_a_file_many_modules_follow_is_parsed_once_per_run(
     make_fake_app, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Six modules take ``Dep`` from one shared file. Each module's check read
-    that file again, so a shared file was parsed once per module in a run."""
+    that file again, so a shared file was parsed once per module in a run. A
+    new run reads it again, so it sees the file as it is then."""
     from modulith.manager import create_plugin_manager
 
     uses = "from typing import Annotated\nfrom fakeapp.common.markers import Dep\n"
@@ -1769,11 +1770,21 @@ def test_a_file_many_modules_follow_is_parsed_once_per_run(
     monkeypatch.setattr(verifier, "_parse_source", counting)
     mods = [*(_module(f"m{n}") for n in range(6)), _module("inventory")]
 
-    violations = verifier.collect_violations(
-        mods, create_plugin_manager(load_entrypoints=False, load_builtins=True)
-    )
+    plugins = create_plugin_manager(load_entrypoints=False, load_builtins=True)
+
+    violations = verifier.collect_violations(mods, plugins)
 
     assert violations == []
+    assert [path.name for path in parsed].count("markers.py") == 1
+
+    next(path for path in parsed if path.name == "markers.py").write_text("Dep = object\n")
+    parsed.clear()
+
+    violations = verifier.collect_violations(mods, plugins)
+
+    assert sorted(v.message.split(" from ")[0] for v in violations) == [
+        f"m{n} imports type(s) Item" for n in range(6)
+    ]
     assert [path.name for path in parsed].count("markers.py") == 1
 
 
