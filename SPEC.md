@@ -434,9 +434,11 @@ Fields decode by their annotations:
   string in a `dict[UUID, X]`, `"01"` and `"1"` in a `dict[int | str, X]`)
   wherever decode reads the key annotation: in any abstract collection,
   whatever class it names, and in a `TypedDict` too, though decode delivers
-  such a stored value there as parsed JSON (above). Only under `Any`,
+  such a stored value there as parsed JSON (above), as it does where a
+  union holds the dict and no member decodes it. Only under `Any`,
   `object` or no annotation, or in a dict under an annotated class that is
-  not a dataclass, which decode hands over as is, is it sent. 0.13.2 sent
+  neither a dataclass nor a `TypedDict`, which decode hands over as is, is
+  it sent. 0.13.2 sent
   such a dict, except one with a `UUID`, Enum, `date` or `Decimal` key
   directly under `Any` or in a bare `dict` field, which it refused. Two keys
   JSON wrote as one string arrived as one entry, the last. Two the key

@@ -674,6 +674,8 @@ class AbstractParsedKeys:
     ids: Mapping[UUID, str] = field(default_factory=dict)
     nested: Sequence[dict[int, str]] = field(default_factory=list)
     inner: dict[str, Mapping[int, str]] = field(default_factory=dict)
+    either: Sequence[dict[int, str] | int] = field(default_factory=list)
+    listed: Sequence[list[dict[int, str]] | int] = field(default_factory=list)
 
 
 @pytest.mark.parametrize(
@@ -686,12 +688,16 @@ class AbstractParsedKeys:
         ("ids", {str(_ID): "a", _ID.hex: "b"}),
         ("nested", [{"07": "a", "7": "b"}]),
         ("inner", {"k": {"07": "a", "7": "b"}}),
+        ("either", [{"07": "a", "7": "b"}]),
+        ("listed", [[{"07": "a", "7": "b"}]]),
     ],
 )
 def test_two_keys_an_abstract_collection_decodes_as_one_fail_at_serialize_but_stored_keep_both(
     name: str, value: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """0.13.2 delivered a stored abstract collection as its parsed JSON, both entries kept."""
+    """0.13.2 delivered a stored abstract collection as its parsed JSON, both entries
+    kept, also in a union whose other members reject the dict, where the row
+    dead-lettered with their TypeError."""
     with pytest.raises(TypeError, match="would decode both as"):
         JsonEventSerializer().serialize(AbstractParsedKeys(**{name: value}))
     monkeypatch.setattr(serializers, "_kept_json_warned", set())
@@ -754,6 +760,41 @@ def test_two_keys_a_class_named_collection_or_typeddict_reads_as_one_fail_at_ser
 
     assert getattr(restored, name) == stored
     assert "_MergedKeys" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("event_type", "name", "value", "stored", "delivered"),
+    [
+        (ParsedKeys, "ints", {"07": "a", "7": "b"}, {"07": "a", "7": "b"}, False),
+        (AbstractParsedKeys, "mapping", {"07": "a", "7": "b"}, {"07": "a", "7": "b"}, True),
+        (
+            ClassNamedParsedKeys,
+            "mapping",
+            {"+7": Slot(1), "7": Slot(2)},
+            {"+7": {"a": 1}, "7": {"a": 2}},
+            True,
+        ),
+        (ClassNamedParsedKeys, "typed", {"m": {"+7": 1, "7": 2}}, {"m": {"+7": 1, "7": 2}}, True),
+    ],
+    ids=["dict", "mapping", "class-named-mapping", "typeddict"],
+)
+def test_refusing_two_keys_read_as_one_says_what_a_consumer_does_with_them(
+    event_type: type, name: str, value: Any, stored: Any, delivered: bool
+) -> None:
+    """In an abstract collection or a TypedDict a consumer keeps both entries, as
+    parsed JSON, so "one entry would be lost" was false there."""
+    with pytest.raises(TypeError) as excinfo:
+        JsonEventSerializer().serialize(event_type(**{name: value}))
+    consumer = JsonEventSerializer(allowed_event_types=[event_type])
+    row = json.dumps({name: stored}).encode()  # as modulith 0.13.2 wrote it
+
+    if delivered:
+        assert "and so deliver it undecoded, as parsed JSON" in str(excinfo.value)
+        assert getattr(consumer.deserialize(row, _fqcn(event_type)), name) == stored
+    else:
+        assert "unable to keep both entries, refuse the event" in str(excinfo.value)
+        with pytest.raises(ValueError, match="both decode as"):
+            consumer.deserialize(row, _fqcn(event_type))
 
 
 class PlainTable:

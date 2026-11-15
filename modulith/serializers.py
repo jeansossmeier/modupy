@@ -731,14 +731,21 @@ def _to_jsonable_typed(
                             f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
                         ) from None
             encoded[wire_key] = _to_jsonable_typed(value, value_hint, tag_unions, checked)
+        _sortable(encoded, obj)  # first: two keys JSON writes as one lose an entry anywhere
         merged = _merged_keys(obj, lambda key: decoded.get(key, key)) if decoded else None
         if merged is not None:
             first, second, one = merged
+            # an abstract collection or a TypedDict keeps the parsed JSON (_decode_or_keep)
+            outcome = (
+                "and, unable to keep both entries, refuse the event"
+                if checked and tag_unions
+                else "and so deliver it undecoded, as parsed JSON"
+            )
             raise _RefusedValue(
                 f"dict keys {first!r} and {second!r}",
-                f"a consumer would decode both as {one!r}, so one entry would be lost",
+                f"a consumer would decode both as {one!r} {outcome}",
             )
-        return _sortable(encoded, obj)
+        return encoded
     if isinstance(hint, type) and isinstance(obj, dict):
         # Decode builds a dataclass from the dict and rejects it in a field it
         # parses (an int, a UUID, an Enum); any other class gets it as parsed JSON.
@@ -1188,16 +1195,28 @@ def _coerce(value: Any, hint: Any) -> Any:
         # it decodes to with no string parsed into a number or bool, so
         # int | str keeps "7" a string; else, as in 0.13.2, the first member
         # that decodes it. A value no member decodes raises, never reaching
-        # the listener raw.
+        # the listener raw: two keys read as one when they are why, which an
+        # abstract collection keeps as parsed JSON (see _decode_or_keep).
         found, result = _coerce_fitting(value, members)
         if found:
             return result
-        for member in members[:-1]:
+        why: _MergedKeys | None = None
+        try:
+            for member in members[:-1]:
+                try:
+                    return _coerce(value, member)
+                except _MergedKeys as exc:
+                    why = exc
+                except (ValueError, TypeError):
+                    continue
             try:
-                return _coerce(value, member)
+                return _coerce(value, members[-1])
             except (ValueError, TypeError):
-                continue
-        return _coerce(value, members[-1])
+                if why is None:
+                    raise
+                raise why from None
+        finally:
+            why = None  # the raised error's traceback holds this frame
 
     # Parameterized containers: recurse into element/value types so rich inner
     # types survive the round-trip (list[datetime], dict[str, Decimal],
