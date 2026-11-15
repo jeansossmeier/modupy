@@ -468,10 +468,15 @@ values the same way, so a value that reads as unset never holds a row back:
 a publish time that reads as unset passes the age filter; the backoff waits
 from the publish time when the last attempt time reads as unset, and not at
 all when both do or the count reads as 0; and a lease expiry (`claim_until`)
-that reads as unset holds nothing, so the next sweep claims the row and
-`outbox retry` delivers it. The row is then delivered, charged and
-dead-lettered like any other. A real time far in the future still holds the
-row until then. `outbox failing` and `outbox dead-letter` list the rows whose
+that reads as unset holds nothing, so the next sweep claims the row,
+charging a delivery that claim cut off as it does for a lapsed lease.
+`outbox retry` delivers such a row when it carries no claim token. The store
+writes a token with every lease, so the command leaves a row with one to the
+sweep, as it does a row whose lease lapsed: taking it over would drop that
+charge. It says the row is held and exits 1. The row is then delivered,
+charged and dead-lettered like any other. A real time far in the future still
+holds the row until then. `outbox failing` and `outbox dead-letter` list the
+rows whose
 publish time reads as unset after the others, and `failing` leaves out a row
 whose count reads as 0, as it does a row never attempted (`status` counts it
 as incomplete). The `archive` completion mode gives the archived copy of a

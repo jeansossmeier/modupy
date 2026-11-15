@@ -1454,9 +1454,9 @@ class PostgresPublicationStore:
         """Claim one row with the same lease-conditional UPDATE as
         ``claim_batch`` and commit. Returns the claimed publication carrying
         its ``claim_token``, or None when the row is completed, dead-lettered,
-        gone, or claimed by anyone — a lapsed claim is left to ``claim_batch``,
-        which charges it. The caller delivers the row at once, so the claim
-        marks its dispatch as started."""
+        gone, or claimed by anyone — a lapsed claim, or one whose lease reads
+        as unset, is left to ``claim_batch``, which charges it. The caller
+        delivers the row at once, so the claim marks its dispatch as started."""
         now = datetime.now(UTC)
         until = now + timedelta(seconds=lease_seconds)
         token = uuid4().hex

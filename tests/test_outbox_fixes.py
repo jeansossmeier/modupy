@@ -1508,6 +1508,72 @@ async def test_a_mysql_lease_the_store_cannot_read_holds_nothing(
         )
 
 
+async def _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+    engine: Any, stored: str
+) -> None:
+    """The store writes a claim token with every lease. A claim whose lease
+    another writer stored unreadably holds nothing, so the next sweep claims
+    the row and charges the delivery that claim cut off, as it does for a
+    lapsed lease. ``outbox retry`` leaves such a row to the sweep and answers
+    "held": its own claim would mark the delivery started afresh and drop
+    that charge."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        claim_strategy="lease",
+        max_retry_backoff_seconds=0.05,
+        start_loop=False,
+    )
+    _bootstrap_with_listener(record)
+    publication = _pub(1, published_at=datetime.now(UTC) - timedelta(minutes=9))
+    await store.save(publication)
+    await _store_raw(
+        engine,
+        f"claim_token = 'cut-off', dispatch_started = true, claim_until = {stored}",
+        publication.id,
+    )
+
+    assert await outbox.force_retry(publication.id) == "held"
+    assert received == []
+    await outbox._sweep(timedelta(0))
+    charged = await store.find_by_id(publication.id)
+    assert charged is not None
+    assert (charged.attempt_count, charged.last_error) == (1, postgres_outbox._INTERRUPTED_DELIVERY)
+
+    async def delivered() -> bool:
+        await outbox._sweep(timedelta(0))
+        return received == [1]
+
+    await _wait_for(delivered)
+
+
+@pytest.mark.parametrize("stored", ["'garbage'", "'9999-01-01T00:00:00'"])
+async def test_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+    engine: Any, stored: str
+) -> None:
+    await _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(engine, stored)
+
+
+@pytest.mark.integration
+async def test_a_postgres_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+    pg_engine: Any,
+) -> None:
+    await _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+        pg_engine, "'infinity'"
+    )
+
+
+@pytest.mark.integration
+async def test_a_mysql_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+    mysql_url: str,
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+            mysql_engine, "'9999-00-15 00:00:00'"
+        )
+
+
 def _sqlite_timestamp_shapes() -> list[Any]:
     """Values another writer can store around the form the store writes, and
     random edits of that form."""
