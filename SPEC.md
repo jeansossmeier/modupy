@@ -377,9 +377,19 @@ Fields decode by their annotations:
   string `"null"`. A key no member of a union or `Optional` key type decodes
   is sent and reaches the listener as its string, as in 0.13.2 (`"abc"` or
   `1.5` in a `dict[Optional[int], X]`, `"bogus"` in a `dict[UUID | int, X]`).
+- Two dict keys that would arrive as one make `serialize` raise `TypeError`
+  naming both, the event type and the nearest field: two JSON writes as one
+  string (a `UUID` and its string, an Enum member and its value, a `date` and
+  its ISO string), at any depth and under any annotation, and two the key
+  annotation decodes as one key (`"07"` and `"7"` in a `dict[int, X]`, a
+  dashed and an undashed UUID string in a `dict[UUID, X]`, `"01"` and `"1"`
+  in a `dict[int | str, X]`) wherever that dict's decode raises (above).
+  0.13.2 sent such a dict, and its consumers kept one of the two entries.
 - Decode never truncates or drops a value: an `int` field holding `1.5`
-  decodes as `1.5`, and a fixed-length tuple keeps items past its declared
-  length, in their JSON form like `Any`. In a union of members of one class,
+  decodes as `1.5`, a fixed-length tuple keeps items past its declared
+  length, in their JSON form like `Any`, and a dict whose keys its key
+  annotation decodes as one key raises `ValueError` naming both instead of
+  keeping one. In a union of members of one class,
   such as `list[int] | list[str]`, the tag names the first member whose items
   the value matches, and a stored value 0.13.2 tagged with another member of
   that class (it always named the first) decodes as the member whose items

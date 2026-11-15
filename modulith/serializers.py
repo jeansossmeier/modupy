@@ -42,15 +42,17 @@ a ``None`` key of an ``Optional[str]``-keyed dict as ``"null"``.
 ``serialize`` raises ``TypeError``, naming the event type and the nearest
 field, only for an event no consumer of this release could decode: a value
 JSON cannot hold (a ``time``, ``bytes``, a dict whose keys do not sort
-together such as ``1`` and ``"a"``), one its declared type's decode would
+together such as ``1`` and ``"a"``, or two of whose keys JSON writes as one,
+such as a ``UUID`` and its string), one its declared type's decode would
 reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
 field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
 fields its declared dataclass does not take, a dict key a key type that is
-no union would not parse back), also under ``Optional`` or in an abstract
-collection that names no class but Enums and plain types, a virtual subclass, an
-``InitVar`` without a default, or a non-dataclass event whose constructor
-rejects its attributes. A few of these 0.13.2 sent and delivered;
-MIGRATION_GUIDE.md lists them.
+no union would not parse back, two dict keys its key type decodes as one
+such as ``"07"`` and ``"7"`` in a ``dict[int, X]``), also under ``Optional``
+or in an abstract collection that names no class but Enums and plain types,
+a virtual subclass, an ``InitVar`` without a default, or a non-dataclass
+event whose constructor rejects its attributes. A few of these 0.13.2 sent
+and delivered; MIGRATION_GUIDE.md lists them.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -225,12 +227,31 @@ def _to_jsonable(obj: Any) -> Any:
     if isinstance(obj, (list, tuple, set, frozenset)):
         return [_to_jsonable(v) for v in obj]
     if isinstance(obj, dict):
-        return _sortable({_encode_dict_key(k): _to_jsonable(v) for k, v in obj.items()})
+        return _sortable({_encode_dict_key(k): _to_jsonable(v) for k, v in obj.items()}, obj)
     raise _RefusedValue(type(obj).__name__, "JSON has no form for it")
 
 
-def _sortable(encoded: dict[Any, Any]) -> dict[Any, Any]:
-    """``encoded``, refused when its keys do not sort together, as ``serialize`` writes them sorted."""
+def _merged_keys(keys: Iterable[Any], read: Callable[[Any], Any]) -> tuple[Any, Any, Any] | None:
+    """The first two of ``keys`` that ``read`` turns into one key, and that key, else None."""
+    seen: dict[Any, Any] = {}
+    for key in keys:
+        one = read(key)
+        first = seen.setdefault(one, key)
+        if first is not key:
+            return first, key, one
+    return None
+
+
+def _sortable(encoded: dict[Any, Any], source: dict[Any, Any]) -> dict[Any, Any]:
+    """``encoded``, ``source`` with its keys encoded, refused when two keys are
+    written as one or the keys do not sort together, as ``serialize`` writes them sorted."""
+    merged = _merged_keys(source, _encode_dict_key) if len(encoded) < len(source) else None
+    if merged is not None:
+        first, second, wire = merged
+        raise _RefusedValue(
+            f"dict keys {first!r} and {second!r}",
+            f"both are written as {wire!r}, so one entry would be lost",
+        )
     try:
         sorted(encoded)
     except TypeError as exc:
@@ -545,7 +566,8 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 {
                     _encode_dict_key(key): _encode_field(key, value, None, tag_unions, checked)
                     for key, value in obj.items()
-                }
+                },
+                obj,
             )
         hint = None
     origin = typing.get_origin(hint)
@@ -602,21 +624,34 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
         return [_to_jsonable_typed(value, item_hint, tag_unions, checked) for value in obj]
     if origin is dict and isinstance(obj, dict) and len(typing.get_args(hint)) == 2:
         key_hint, value_hint = typing.get_args(hint)
+        key_type = _unwrap_alias(key_hint)
+        # A key of the key type's own class decodes as itself; a union key as the
+        # first member that parses its string, which may be another key's.
+        union_key = typing.get_origin(key_type) in (Union, types.UnionType)
+        reread = checked and key_type is not Any and key_type is not object
         encoded = {}
+        decoded: dict[Any, Any] = {}
         for key, value in obj.items():
             wire_key = _encode_dict_key(key)
-            if checked and (isinstance(key, bool) or not _fits(key, key_hint)):
+            if reread and (union_key or type(key) is not key_type):
                 # json.dumps writes the key as a string, which decode parses by key_hint
                 (text,) = json.loads(json.dumps({wire_key: None}))
                 try:
-                    _coerce_key(text, key_hint)
+                    decoded[key] = _coerce_key(text, key_hint)
                 except Exception as exc:
                     raise _RefusedValue(
                         f"dict key {key!r}",
                         f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
                     ) from None
             encoded[wire_key] = _to_jsonable_typed(value, value_hint, tag_unions, checked)
-        return _sortable(encoded)
+        merged = _merged_keys(obj, lambda key: decoded.get(key, key)) if decoded else None
+        if merged is not None:
+            first, second, one = merged
+            raise _RefusedValue(
+                f"dict keys {first!r} and {second!r}",
+                f"a consumer would decode both as {one!r}, so one entry would be lost",
+            )
+        return _sortable(encoded, obj)
     if isinstance(hint, type) and isinstance(obj, dict):
         # Decode builds a dataclass from the dict and rejects it in a field it
         # parses (an int, a UUID, an Enum); any other class gets it as parsed JSON.
@@ -630,7 +665,8 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                     key, value, hints.get(key), tag_unions, rebuilt
                 )
                 for key, value in obj.items()
-            }
+            },
+            obj,
         )
         if rebuilt:
             _check_decodes(obj, encoded, hint)
@@ -1058,7 +1094,19 @@ def _coerce(value: Any, hint: Any) -> Any:
     if origin is dict:
         args = typing.get_args(hint)
         if len(args) == 2 and isinstance(value, dict):
-            return {_coerce_key(k, args[0]): _coerce(v, args[1]) for k, v in value.items()}
+            decoded = {_coerce_key(k, args[0]): _coerce(v, args[1]) for k, v in value.items()}
+            merged = (
+                _merged_keys(value, lambda key: _coerce_key(key, args[0]))
+                if len(decoded) < len(value)
+                else None
+            )
+            if merged is not None:
+                first, second, one = merged
+                raise ValueError(
+                    f"dict keys {first!r} and {second!r} both decode as {one!r} under "
+                    f"{_hint_name(args[0])}; refusing to drop one entry"
+                )
+            return decoded
         return value
 
     if hint is datetime:
@@ -1159,7 +1207,7 @@ def _instance_attrs(event: Any) -> dict[str, Any]:
                 names.append(name)
     if not names:
         raise TypeError(
-            f"cannot serialize {type(event).__name__}: it is not a dataclass and "
+            f"cannot serialize {_event_type_name(type(event))}: it is not a dataclass and "
             "exposes no __dict__ or __slots__ instance attributes"
         )
     return {name: getattr(event, name) for name in names if hasattr(event, name)}

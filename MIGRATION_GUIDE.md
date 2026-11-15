@@ -475,6 +475,16 @@ events to the listener, with the value unchanged:
   0.13.2 consumers delivered the parsed JSON; this release decodes such a
   collection like a `list` or `dict` (see below), so its consumers raise on
   it.
+- A dict two of whose keys would arrive as one: two JSON writes as one
+  string, such as a `UUID` and its string or an Enum member and its value,
+  under `Any` or a bare `dict` below the field itself, in a `dict[Any, X]` or
+  in a `dict[UUID | str, X]`; or two the key type decodes as one key, such as
+  `"07"` and `"7"` in a `dict[int, X]` (or `dict[Optional[int], X]`), `"1.0"`
+  and `"1"` in a `dict[float, X]` or `dict[Decimal, X]`, a dashed and an
+  undashed UUID string in a `dict[UUID, X]`, or `"01"` and `"1"` in a
+  `dict[int | str, X]`. 0.13.2 consumers delivered the dict with one of the
+  two entries dropped; this release's consumers raise on such a stored dict
+  (see below).
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
@@ -555,6 +565,12 @@ Rows already stored decode as before, except:
   consumer dead-letters it, instead of reaching the listener as a `str` or
   `dict`. Deploy consumers that know a new Enum member or field before
   producers that send it.
+- A dict whose keys its key type decodes as one key (`"07"` and `"7"` in a
+  `dict[int, X]`) raises `ValueError` naming both, so the consumer
+  dead-letters the row, where 0.13.2 delivered the dict with one entry
+  dropped. Inside an abstract collection that names a class other than an
+  Enum, or a `TypedDict`, such a dict is delivered as parsed JSON, with one
+  WARNING per annotation, instead.
 
 A `JsonEventSerializer` without `allowed_event_types` now refuses, with
 `TypeError`, an `event_type` in a standard-library module before importing
