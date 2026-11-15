@@ -485,12 +485,15 @@ events to the listener, with the value unchanged:
   `dict[int | str, X]`. 0.13.2 consumers delivered the dict with one of the
   two entries dropped; this release's consumers raise on such a stored dict
   (see below).
-- In a field declared as a dataclass, a value of a subclass of it that
+- In a field declared as a dataclass, or in an item, a value or a
+  `TypedDict` key declared as one, a value of a subclass of it that
   `@dataclass` did not decorate itself and that is not marked `@event`,
-  itself or through a base (`class Premium(Plan): pass`), outside an abstract
-  collection that names a class other than an Enum, a `TypedDict` and `Any`.
-  0.13.2 wrote its subclass tag and its consumers built it, running the
-  subclass's own code; this release's consumers refuse that tag (see below).
+  itself or through a base (`class Premium(Plan): pass`). 0.13.2 wrote its
+  subclass tag and its consumers built it, running the subclass's own code;
+  in an abstract collection (`Sequence[Plan]`, `Mapping[str, Plan]`) it wrote
+  the dict of its fields and its consumers delivered that dict, and in a
+  `TypedDict` its consumers delivered the tagged dict. This release's
+  consumers refuse that tag (see below).
   Decorate such a subclass `@dataclass`, which changes neither its tag nor
   its fields, before upgrading consumers, so stored rows keep decoding.
 
@@ -538,9 +541,10 @@ reads them differently:
   dataclass field already used,
   `{"__modulith_union_type__": "<module>.<qualname>", "value": {...}}`. A
   0.13.2 consumer hands its listener that tagged dict instead of the dict of
-  fields. Under a declared class that is not a dataclass, a subclass
-  `@dataclass` did not decorate itself and no `@event` marks is still sent
-  untagged, since no consumer builds it from its tag.
+  fields. A subclass `@dataclass` did not decorate itself and no `@event`
+  marks is refused under a declared dataclass (see "Find these before
+  upgrading") and still sent untagged under a declared class that is not a
+  dataclass, since no consumer builds it from its tag.
 - In a union of members of one class, such as `list[int] | list[str]`, the
   tag names the member the items match, so `["1", "2"]` is tagged
   `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of

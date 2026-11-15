@@ -48,12 +48,12 @@ reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
 field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
 fields its declared dataclass does not take, a dict key a key type that is
 no union would not parse back, two dict keys its key type decodes as one
-such as ``"07"`` and ``"7"`` in a ``dict[int, X]``, a subclass of a declared
-dataclass that neither ``@dataclass`` decorated itself nor ``@event``
-marks), also under ``Optional`` or in an abstract collection that names no
-class but Enums and plain types, a virtual subclass, an ``InitVar`` without
-a default, or a non-dataclass event whose constructor rejects its
-attributes. A few of these 0.13.2 sent and delivered; MIGRATION_GUIDE.md
+such as ``"07"`` and ``"7"`` in a ``dict[int, X]``), also under ``Optional``
+or in an abstract collection that names no class but Enums and plain types,
+a subclass of a declared dataclass that neither ``@dataclass`` decorated
+itself nor ``@event`` marks, in any container, a virtual subclass, an
+``InitVar`` without a default, or a non-dataclass event whose constructor
+rejects its attributes. A few of these 0.13.2 sent and delivered; MIGRATION_GUIDE.md
 lists them.
 
 Applications that need a different format implement the
@@ -544,10 +544,11 @@ def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
         ) from None
 
 
-def _check_buildable(obj: Any, hint: type, checked: bool) -> None:
+def _check_buildable(obj: Any, hint: type) -> None:
     """Refuse ``obj``, a subclass instance under its dataclass ``hint``, when decode
-    would refuse to build its class from the subclass tag."""
-    if checked and not _builds_as_event(type(obj)):
+    would refuse to build its class from the subclass tag: in every container, as
+    one that keeps what it cannot decode as parsed JSON would keep the tag wrapper."""
+    if not _builds_as_event(type(obj)):
         raise _RefusedValue(
             type(obj).__qualname__,
             f"it is a subclass of {hint.__qualname__} that is neither a dataclass nor marked "
@@ -707,7 +708,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                 "or an __instancecheck__ override), so a decoder could never find its class; "
                 "make it inherit from the declared type or declare a Union that names it",
             )
-        _check_buildable(obj, hint, checked)
+        _check_buildable(obj, hint)
         return {
             _UNION_TAG: _hint_tag(type(obj)),
             "value": _to_jsonable_typed(obj, type(obj), tag_unions, checked),

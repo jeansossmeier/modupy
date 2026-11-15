@@ -864,6 +864,39 @@ def test_a_nested_subclass_no_consumer_would_build_fails_at_serialize() -> None:
     assert f" in field 'item' of {_fqcn(HoldsData)}: " in str(excinfo.value)
 
 
+class HoldsDataTyped(TypedDict):
+    item: DataBase
+
+
+@dataclass
+class HoldsDataInCollections:
+    items: Sequence[DataBase] = field(default_factory=list)
+    by_key: Mapping[str, DataBase] = field(default_factory=dict)
+    either: Sequence[DataBase | int] = field(default_factory=list)
+    typed: HoldsDataTyped | None = None
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "nearest"),
+    [
+        ("items", [UndecoratedChild("p")], "items"),
+        ("by_key", {"k": UndecoratedChild("p")}, "by_key"),
+        ("either", [UndecoratedChild("p")], "either"),
+        ("typed", {"item": UndecoratedChild("p")}, "item"),
+    ],
+    ids=["sequence", "mapping", "sequence-of-union", "typeddict"],
+)
+def test_a_nested_subclass_no_consumer_would_build_fails_at_serialize_in_every_container(
+    name: str, value: Any, nearest: str
+) -> None:
+    """Decode keeps such a value's parsed JSON there, so it would hand the listener
+    the internal tag wrapper instead of the value."""
+    with pytest.raises(TypeError, match="decorate it @dataclass") as excinfo:
+        JsonEventSerializer().serialize(HoldsDataInCollections(**{name: value}))
+
+    assert f" in field {nearest!r} of {_fqcn(HoldsDataInCollections)}: " in str(excinfo.value)
+
+
 def test_a_subclass_decode_would_not_build_goes_untagged_under_a_plain_base_as_in_0_13_2() -> None:
     wire = JsonEventSerializer().serialize(HoldsData(shape=PlainCircle(Decimal("1"))))
 

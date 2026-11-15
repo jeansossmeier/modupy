@@ -328,8 +328,10 @@ Fields decode by their annotations:
   with `allowed_event_types` or without: `@dataclass` decorated it itself, or
   it or a base is marked `@event`. Any other raises `TypeError` before any of
   its code runs. `serialize` refuses such a value under a declared dataclass
-  with `TypeError` where that decode would fail the consumer (the upgrade
-  notes list it; decorate the subclass `@dataclass`), and sends one under a
+  with `TypeError` in every container, an abstract collection and a
+  `TypedDict` included, where decode would otherwise hand the listener the
+  tagged dict (the upgrade notes list it; decorate the subclass
+  `@dataclass`), and sends one under a
   declared class that is not a dataclass untagged, as 0.13.2 did, so it
   reaches the listener as the dict of its fields.
   Serializing a value that is only a virtual subclass of the declared class
