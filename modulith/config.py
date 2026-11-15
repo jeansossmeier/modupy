@@ -29,7 +29,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from ._claims import VALID_CLAIM_STRATEGIES
 from .brokers import _split_broker_target
@@ -391,6 +391,7 @@ def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int]:
 
 
 _SQLALCHEMY_USERINFO = re.compile(r"[^:/]*(?::[^@]*)?@")
+_SQLALCHEMY_PORT = re.compile(r"(?:\[[^/?]+\]|[^/:?]+)?(?::([^/?]*))?")
 _URLLIB_NETLOC_END = re.compile(r"[/?#]")
 
 
@@ -413,15 +414,60 @@ def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
     return "@" in rest[userinfo.end() :]
 
 
+def _port_is_a_number(url: str, *, redis: bool) -> bool:
+    """Whether the text ``url``'s driver reads as the port, if any, is a number.
+    A password written without "@host" after it is read as the port."""
+    rest = url.partition("://")[2]
+    if redis:
+        host = _URLLIB_NETLOC_END.split(rest, 1)[0].rpartition("@")[2]
+        _, bracket, bracketed = host.partition("[")
+        port = (bracketed.partition("]")[2] if bracket else host).partition(":")[2]
+        return not port or (port.isdigit() and port.isascii())
+    userinfo = _SQLALCHEMY_USERINFO.match(rest)
+    host_and_port = _SQLALCHEMY_PORT.match(rest, userinfo.end() if userinfo else 0)
+    assert host_and_port is not None  # every part of it is optional
+    port = host_and_port[1]
+    try:
+        int(port or 0)
+    except ValueError:
+        return False
+    return True
+
+
 def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> None:
     """Raise when ``url``'s driver would misread it, never quoting the URL."""
-    if isinstance(url, str) and "://" in url and _driver_misreads_userinfo(url, redis=redis):
+    if not (isinstance(url, str) and "://" in url):
+        return
+    if _driver_misreads_userinfo(url, redis=redis):
         raise ConfigurationError(
             f"{setting} cannot be read as written: its driver would take part of the user "
             "name or password for the host, port or path, and show it in its errors. "
             'Percent-encode "@", "/", "?" and "#" in the user name and password '
-            '(%40, %2F, %3F, %23), and any other "@" in the URL.'
+            '(%40, %2F, %3F, %23), and an "@" after the host as %40.'
         )
+    if not _port_is_a_number(url, redis=redis):
+        raise ConfigurationError(
+            f"{setting} cannot be read as written: its port is not a number, and its driver "
+            'would show that text in its errors. A password needs "@" and the host after it.'
+        )
+
+
+def _sqlalchemy_url(url: Any) -> Any:
+    """``make_url``, reading a URL string as SQLAlchemy 2.1 does on 2.0 too: with
+    its database name percent-decoded, so "%40" there is an "@". A port that is
+    not a number raises a ValueError that leaves its text out, as SQLAlchemy's
+    does not: a password written without "@host" after it is read as the port."""
+    from sqlalchemy.engine import make_url
+
+    if not isinstance(url, str):
+        return make_url(url)
+    try:
+        parsed = make_url(url)
+    except ValueError:
+        raise ValueError("the URL's port is not a number") from None
+    if parsed.database and make_url("sqlite:///%25").database == "%25":
+        parsed = parsed.set(database=unquote(parsed.database))
+    return parsed
 
 
 def _validate_connection_urls(data: dict[str, Any], broker: object) -> None:

@@ -892,12 +892,92 @@ def test_a_url_whose_driver_would_misread_its_password_is_refused_without_showin
         {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:SECa@SECb@cache:6379/0"}},
         {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:SECa%2FSECb@cache:6379/0"}},
         {**_PROCESSES_REDIS, "broker_options": {"url": "unix://:pw@/run/redis.sock?db=0"}},
+        # A port SQLAlchemy and redis-py read as a number, or none.
+        {"outbox_url": "postgresql+asyncpg://db:5432/app"},
+        {"outbox_url": "postgresql+asyncpg://app:pw@[::1]:5432/app"},
+        {"outbox_url": "postgresql+asyncpg://app:pw@db:/app"},
+        {**_PROCESSES_REDIS, "broker_options": {"url": "redis://:pw@[::1]:6379/0"}},
         # A third-party broker parses its own URL.
         {"topology": "processes", "broker": "nats", "broker_options": {"url": "nats://u:a/b@h"}},
     ],
 )
 def test_a_url_its_driver_reads_whole_is_accepted(overrides: dict[str, object]) -> None:
     load_configuration(**overrides)
+
+
+@pytest.mark.parametrize(
+    ("setting", "overrides", "env"),
+    [
+        # The host is missing, so SQLAlchemy and urllib read the password as the port.
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:SECa"}, {}),
+        ("outbox_url", {}, {"MODULITH_OUTBOX_URL": "mysql+aiomysql://app:SECa/app"}),
+        ("outbox_url", {"outbox_url": "postgresql+psycopg://app:SECa SECb"}, {}),
+        (
+            "MODULITH_BROKER_URL",
+            {"topology": "processes"},
+            {"MODULITH_BROKER_URL": "postgresql+asyncpg://app:SECa"},
+        ),
+        ("REDIS_URL", _PROCESSES_REDIS, {"REDIS_URL": "redis://cache:SECa/0"}),
+        (
+            "broker_options.url",
+            {**_PROCESSES_REDIS, "broker_options": {"url": "rediss://app:SECa"}},
+            {},
+        ),
+    ],
+)
+def test_a_url_whose_port_is_not_a_number_is_refused_without_showing_it(
+    setting: str,
+    overrides: dict[str, object],
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The driver's error quotes the text it took for the port."""
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration(**overrides)
+
+    message = str(excinfo.value)
+    assert message.startswith(setting), message
+    assert "cannot be read as written: its port is not a number" in message
+    assert "SEC" not in message, message
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+psycopg://app:p%40w@db:5432/d%40b?options=%40x",
+        "mysql+pymysql://app@db/d%40b",
+        "sqlite+aiosqlite:////srv/d%40b.db",
+    ],
+)
+def test_the_engine_url_has_its_database_name_percent_decoded_on_any_sqlalchemy(url: str) -> None:
+    """SQLAlchemy 2.1 decodes "%40" in the database name and 2.0 does not,
+    yet a raw "@" there is refused, so both must decode it."""
+    from modulith.config import _sqlalchemy_url
+
+    parsed = _sqlalchemy_url(url)
+
+    assert parsed.database.endswith(("d@b", "d@b.db")), parsed.database
+    assert "%" not in (parsed.password or ""), parsed.password
+    assert list(parsed.query.values()) in ([], ["@x"])
+    assert _sqlalchemy_url(parsed) is parsed
+
+
+@pytest.mark.parametrize(
+    "url", ["postgresql+asyncpg://app:SECa", "mysql+aiomysql://app:SECa SECb/app"]
+)
+def test_the_engine_url_names_a_port_that_is_not_a_number_without_its_text(url: str) -> None:
+    import traceback
+
+    from modulith.config import _sqlalchemy_url
+
+    with pytest.raises(ValueError, match=r"^the URL's port is not a number$") as excinfo:
+        _sqlalchemy_url(url)
+
+    assert "SEC" not in "".join(traceback.format_exception(excinfo.value))
 
 
 @pytest.mark.parametrize(

@@ -2810,6 +2810,8 @@ def test_a_redis_server_that_refuses_connections_is_a_one_line_error(
         ("REDIS_URL", "redis://:SECa SECb/x@127.0.0.1:1/0"),
         ("REDIS_URL", "redis://:54321/SECb@127.0.0.1:1/0"),
         ("MODULITH_BROKER_URL", "redis://:54321?SECb@127.0.0.1:1/0"),
+        # A password written without "@host" after it is read as the port.
+        ("REDIS_URL", "redis://cache:SECa/0"),
     ],
 )
 def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_password(
@@ -2845,9 +2847,6 @@ def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_pass
         ),
         ("redis://[::1/0", "Invalid IPv6 URL"),
         ("redis://127.0.0.1:99999/0", "Port out of range 0-65535"),
-        # The text taken for the port, here a password written without "@host",
-        # is left out.
-        ("redis://cache:SECa/0", "Port could not be cast to integer value"),
     ],
 )
 def test_a_redis_url_redis_py_cannot_parse_shows_its_reason_in_one_line(
@@ -2924,14 +2923,54 @@ def test_a_database_url_sqlalchemy_would_misread_is_a_one_line_error_without_the
     assert "SEC" not in result.output
 
 
+@pytest.mark.parametrize(
+    ("command", "env"),
+    [
+        (["outbox", "status"], {"MODULITH_OUTBOX": "postgres"}),
+        (["broker", "dead-letter"], {"MODULITH_TOPOLOGY": "processes"}),
+        (["info"], {"MODULITH_TOPOLOGY": "processes"}),
+    ],
+)
+@pytest.mark.parametrize(
+    "url", ["postgresql+asyncpg://app:SECa", "mysql+aiomysql://app:SECa SECb/app"]
+)
+def test_a_database_url_whose_port_is_not_a_number_is_a_one_line_error_without_it(
+    url: str, command: list[str], env: dict[str, str], make_fake_app, monkeypatch
+) -> None:
+    """SQLAlchemy reads a password written without "@host" as the port and
+    quotes it in its ``int()`` error."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    setting = "outbox_url" if command[0] == "outbox" else "MODULITH_BROKER_URL"
+    monkeypatch.setenv("MODULITH_OUTBOX_URL" if setting == "outbox_url" else setting, url)
+    make_fake_app({"orders": ""})
+
+    result = runner.invoke(app, command)
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.stderr.startswith(f"error: {setting}"), result.stderr
+    assert "port is not a number" in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "SEC" not in result.output
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "mysql+pymysql://app:SECa@SECb@127.0.0.1:1/app",
+        # A port that is not a number, here a password written without "@host".
+        "postgresql+psycopg://app:SECa",
+        "postgresql://alice:s3cret@127.0.0.1:SECa/db",
+    ],
+)
 def test_migrate_refuses_a_url_sqlalchemy_would_misread_without_showing_it(
-    tmp_path, monkeypatch
+    url: str, tmp_path, monkeypatch
 ) -> None:
     _migrate_project(tmp_path, monkeypatch)
 
-    result = runner.invoke(
-        app, ["migrate", "--url", "mysql+pymysql://app:SECa@SECb@127.0.0.1:1/app"]
-    )
+    result = runner.invoke(app, ["migrate", "--url", url])
 
     assert result.exit_code == 1, result.output
     assert result.stderr.startswith("error: --url cannot be read as written"), result.stderr
@@ -5822,11 +5861,10 @@ def test_migrate_failure_reports_an_error_without_leaking_the_password(
     ("url", "named"),
     [
         ("postgresql+pg8000://alice:s3cret@127.0.0.1:1/db", "pg8000"),
-        ("postgresql://alice:s3cret@127.0.0.1:notaport/db", "notaport"),
     ],
-    ids=["missing-driver", "bad-port"],
+    ids=["missing-driver"],
 )
-def test_migrate_reports_a_missing_driver_or_a_bad_port_in_one_line(
+def test_migrate_reports_a_missing_driver_in_one_line(
     url: str, named: str, tmp_path, monkeypatch
 ) -> None:
     import importlib.util

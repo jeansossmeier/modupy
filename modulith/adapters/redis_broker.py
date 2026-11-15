@@ -110,6 +110,7 @@ from ..config import (
     DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     MAX_PAYLOAD_BYTES,
     MAX_REDIS_STREAM_LEN,
+    _refuse_misread_url,
     _validate_retry_backoff,
 )
 from ._dead_letter import DeadLetter, DeadLetterRetryRefused
@@ -240,6 +241,8 @@ class RedisStreamsBroker:
                     "Install the extra: pip install 'modupy[redis]'"
                 ) from exc
 
+            # Configuration refuses such a URL at load; a broker built in code must too.
+            _refuse_misread_url("RedisStreamsBroker url", url, redis=True)
             # XREADGROUP BLOCK is a server-side timeout: without a socket
             # timeout, a hung server or half-open connection stalls a read
             # forever. redis-py lets query options in the URL override these.

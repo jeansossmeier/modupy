@@ -219,6 +219,26 @@ def test_missing_redis_dependency_names_the_extra(monkeypatch: pytest.MonkeyPatc
         RedisStreamsBroker(url="redis://localhost:6379")
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        # redis-py ends the userinfo at the first "/", "?" or "#".
+        "redis://:54321/SECb@127.0.0.1:1/0",
+        "redis://:54321?SECb@127.0.0.1:1/0",
+        # A password written without "@host" after it is read as the port.
+        "redis://cache:SECa/0",
+    ],
+)
+def test_a_broker_built_in_code_refuses_a_url_redis_py_would_misread(url: str) -> None:
+    """Configuration refuses these at load; a plugin may build the broker itself."""
+    with pytest.raises(
+        ConfigurationError, match="RedisStreamsBroker url cannot be read"
+    ) as excinfo:
+        RedisStreamsBroker(url=url)
+
+    assert [part for part in ("SECa", "SECb", "54321") if part in str(excinfo.value)] == []
+
+
 # ---------------------------------------------------------------------------
 # consumer group lifecycle + crash recovery
 # ---------------------------------------------------------------------------
