@@ -4134,6 +4134,60 @@ async def test_max_overflow_env_override_reaches_engine(monkeypatch: Any) -> Non
         await engine.dispose()
 
 
+@pytest.mark.parametrize(
+    ("options", "env", "pre_ping"),
+    [
+        ({}, None, True),
+        ({"pool_pre_ping": True}, None, True),
+        ({"pool_pre_ping": False}, None, False),
+        ({}, "false", False),
+        ({}, "False", False),  # how `modulith run` hands a TOML false to its workers
+        ({"pool_pre_ping": False}, " YES ", True),  # the environment wins
+    ],
+)
+async def test_pool_pre_ping_turns_the_connection_check_off(
+    monkeypatch: Any, options: dict[str, Any], env: str | None, pre_ping: bool
+) -> None:
+    """A server URL's engine tests a pooled connection at checkout unless
+    ``pool_pre_ping`` or ``MODULITH_BROKER_POOL_PRE_PING`` is false. Before,
+    both were ignored and only an engine of one's own could turn it off."""
+    pytest.importorskip("asyncpg", reason="needs the modupy[postgres] extra (asyncpg)")
+    if env is None:
+        monkeypatch.delenv("MODULITH_BROKER_POOL_PRE_PING", raising=False)
+    else:
+        monkeypatch.setenv("MODULITH_BROKER_POOL_PRE_PING", env)
+    engine = _create_engine("postgresql+asyncpg://user:pass@localhost/db", options)
+    try:
+        assert engine.sync_engine.pool._pre_ping is pre_ping
+    finally:
+        await engine.dispose()
+
+
+async def test_pool_pre_ping_does_not_apply_to_sqlite(tmp_path: Path) -> None:
+    engine = _create_engine(f"sqlite+aiosqlite:///{tmp_path / 'b.db'}", {"pool_pre_ping": True})
+    try:
+        assert engine.sync_engine.pool._pre_ping is False
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("value", ["maybe", "on", 1, 0, 1.0])
+def test_pool_pre_ping_rejects_a_non_boolean_naming_the_option(
+    monkeypatch: Any, value: object
+) -> None:
+    from modulith import ConfigurationError
+
+    pytest.importorskip("asyncpg", reason="needs the modupy[postgres] extra (asyncpg)")
+    monkeypatch.delenv("MODULITH_BROKER_POOL_PRE_PING", raising=False)
+    match = r"pool_pre_ping \(MODULITH_BROKER_POOL_PRE_PING\) must be true or false"
+    with pytest.raises(ConfigurationError, match=match):
+        _create_engine("postgresql+asyncpg://user:pass@localhost/db", {"pool_pre_ping": value})
+    if isinstance(value, str):
+        monkeypatch.setenv("MODULITH_BROKER_POOL_PRE_PING", value)
+        with pytest.raises(ConfigurationError, match=match):
+            _create_engine("postgresql+asyncpg://user:pass@localhost/db", {})
+
+
 async def test_busy_timeout_env_override_reaches_sqlite(tmp_path: Path, monkeypatch: Any) -> None:
     """A configured wait larger than the write budget is capped."""
     from sqlalchemy import text

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -1099,6 +1100,190 @@ async def test_a_pooled_connection_the_server_closed_does_not_fail_the_next_call
         assert [row["payload"] for row in rows] == [payload]
     finally:
         await broker.close()
+
+
+class _Proxy:
+    """A TCP proxy to the test database that holds every byte while ``hold()``
+    is in effect and counts the chunks clients send (``client_writes``)."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self._target = (host, port)
+        self._open = asyncio.Event()
+        self._open.set()
+        self._handlers: set[asyncio.Task[None]] = set()
+        self.client_writes = 0
+
+    async def __aenter__(self) -> _Proxy:
+        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self._server.close()
+        for handler in self._handlers:
+            handler.cancel()
+        await asyncio.gather(*self._handlers, return_exceptions=True)
+        await self._server.wait_closed()
+
+    def hold(self) -> None:
+        self._open.clear()
+
+    def release(self) -> None:
+        self._open.set()
+
+    def url(self, url: Any) -> str:
+        return cast(
+            str, url.set(host="127.0.0.1", port=self.port).render_as_string(hide_password=False)
+        )
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._handlers.add(cast("asyncio.Task[None]", asyncio.current_task()))
+        server_reader, server_writer = await asyncio.open_connection(*self._target)
+        try:
+            await asyncio.gather(
+                self._pipe(reader, server_writer, from_client=True),
+                self._pipe(server_reader, writer, from_client=False),
+            )
+        finally:
+            writer.close()
+            server_writer.close()
+
+    async def _pipe(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, from_client: bool
+    ) -> None:
+        with suppress(OSError):
+            while data := await reader.read(65536):
+                await self._open.wait()
+                self.client_writes += from_client
+                writer.write(data)
+                await writer.drain()
+        writer.close()
+
+
+def _driver_url(broker_engine: Any, driver: str | None) -> Any:
+    if driver is None:
+        return broker_engine.url
+    if broker_engine.dialect.name != "postgresql":
+        pytest.skip(f"{driver} is a PostgreSQL driver")
+    return broker_engine.url.set(drivername=f"postgresql+{driver}")
+
+
+def _one_slot(broker_engine: Any) -> dict[str, Any]:
+    """Broker engine options for a pool of one connection in the test's schema."""
+    schema = (broker_engine.get_execution_options().get("schema_translate_map") or {}).get(None)
+    return {"pool_size": 1, "max_overflow": 0, **({"schema": schema} if schema else {})}
+
+
+@pytest.mark.parametrize("driver", [None, "psycopg"])
+async def test_a_call_cancelled_during_the_connection_check_frees_its_pool_slot(
+    broker_engine: Any, driver: str | None
+) -> None:
+    """A request timeout (an anyio cancel scope) that expires while the pool
+    checks a connection cancels the call and frees its slot at once. On
+    SQLAlchemy 2.0 the scope cancelled again inside the close of that
+    connection, which left the slot checked out until the garbage collector
+    found it: with one slot, the next call waited pool_timeout and failed.
+    psycopg before 3.3.9 raised ProgrammingError in place of the cancel."""
+    import anyio
+
+    url = _driver_url(broker_engine, driver)
+    async with _Proxy(url.host, url.port) as proxy:
+        broker = DatabaseBroker(proxy.url(url), engine_options=_one_slot(broker_engine))
+        pool = broker.engine.sync_engine.pool
+        try:
+            await broker.subscribe([_TARGET], "g")
+            gc.collect()
+            gc.disable()  # the collector frees a stranded slot whenever it runs
+            try:
+                proxy.hold()
+                with anyio.move_on_after(0.3) as scope:
+                    await broker.subscribe([_TARGET], "g")
+                proxy.release()
+                assert scope.cancelled_caught
+                assert pool.checkedout() == 0
+            finally:
+                gc.enable()
+            await asyncio.wait_for(broker.subscribe([_TARGET], "g"), 10)
+        finally:
+            proxy.release()
+            await broker.close()
+
+
+@pytest.mark.parametrize("driver", [None, "psycopg"])
+async def test_a_call_cancelled_while_the_pool_drops_a_closed_connection_frees_its_slot(
+    broker_engine: Any, driver: str | None
+) -> None:
+    """The check finds that the server closed the pooled connection, and the
+    caller's cancel scope, already cancelled, is delivered inside the close of
+    that connection: the slot is free at once. On SQLAlchemy 2.0 and 2.1 alike
+    it stayed checked out until the garbage collector found it."""
+    import anyio
+    from sqlalchemy import text
+
+    url = _driver_url(broker_engine, driver)
+    broker = DatabaseBroker(url, engine_options=_one_slot(broker_engine))
+    pool = broker.engine.sync_engine.pool
+    postgres = url.get_backend_name() == "postgresql"
+    try:
+        await broker.subscribe([_TARGET], "g")
+        async with broker.engine.connect() as conn:
+            session = (
+                await conn.execute(
+                    text("SELECT pg_backend_pid()" if postgres else "SELECT CONNECTION_ID()")
+                )
+            ).scalar_one()
+        async with broker_engine.connect() as admin:
+            await admin.execute(
+                text(f"SELECT pg_terminate_backend({session})" if postgres else f"KILL {session}")
+            )
+            await admin.commit()
+        await asyncio.sleep(0.3)  # the driver reads the server's close
+        gc.collect()
+        gc.disable()  # the collector frees a stranded slot whenever it runs
+        try:
+            with anyio.CancelScope() as scope:
+                scope.cancel()
+                await broker.subscribe([_TARGET], "g")
+            assert scope.cancelled_caught
+            assert pool.checkedout() == 0
+        finally:
+            gc.enable()
+        await asyncio.wait_for(broker.subscribe([_TARGET], "g"), 10)
+    finally:
+        await broker.close()
+
+
+@pytest.mark.parametrize("driver", [None, "psycopg"])
+async def test_the_connection_check_costs_one_round_trip(
+    broker_engine: Any, driver: str | None
+) -> None:
+    """Testing a pooled connection at checkout costs one round trip on every
+    driver. SQLAlchemy's own asyncpg test costs three (it wraps its query in
+    BEGIN and ROLLBACK), which cut the broker's throughput by 41% at a 1 ms
+    round trip."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    url = _driver_url(broker_engine, driver)
+    async with _Proxy(url.host, url.port) as proxy:
+        checked = DatabaseBroker(proxy.url(url), engine_options={"pool_size": 1, "max_overflow": 0})
+        unchecked = create_async_engine(proxy.url(url), pool_size=1, max_overflow=0)
+
+        async def writes_per_checkout(engine: Any) -> float:
+            async with engine.connect():  # opens the pool's one connection, unchecked
+                pass
+            before = proxy.client_writes
+            for _ in range(10):
+                async with engine.connect():
+                    pass
+            return (proxy.client_writes - before) / 10
+
+        try:
+            assert await writes_per_checkout(checked.engine) - await writes_per_checkout(
+                unchecked
+            ) == pytest.approx(1)
+        finally:
+            await checked.close()
+            await unchecked.dispose()
 
 
 @pytest.mark.parametrize("broker_engine", ["mysql"], indirect=True)

@@ -127,8 +127,10 @@ is refused at startup rather than opened as a new, empty store.
   and binds it in every process: the single-process server, each
   process-topology worker, and the `modulith outbox ...` commands. On
   PostgreSQL and MySQL that engine tests a pooled connection each time it
-  takes one (`pool_pre_ping`) and replaces one the server has closed, so the
-  first sweep after a database restart does not fail.
+  takes one and replaces one the server has closed, so the first sweep after
+  a database restart does not fail. The test costs what it costs the database
+  broker (see **Closed connections** in
+  [A. SQLite Database Broker](#a-sqlite-database-broker-zero-infrastructure)).
 - A store the application binds with `outbox.configure()` before bootstrap
   wins, and no second store is built.
 - The settings in `[tool.modulith.outbox_options]` apply to that store:
@@ -152,6 +154,11 @@ is refused at startup rather than opened as a new, empty store.
   same effect with a `connect` listener running `PRAGMA journal_mode=WAL`
   (see the Cookbook), or by setting WAL once on the file with
   `sqlite3 app.db 'PRAGMA journal_mode=WAL'`.
+- `pool_pre_ping = false` in the same table turns off the connection test of a
+  PostgreSQL or MySQL `outbox_url` engine: the first sweep after a database
+  restart then fails, as does the first lock attempt under
+  `claim_strategy = "advisory_lock"`, and the ones after them reconnect. Like
+  `sqlite_wal`, it is ignored for the databases it does not apply to.
 - The deserialization allowlist is the event types of the process's own
   listeners.
 - The binding needs module discovery (`auto_discover`, the default) outside a
@@ -743,12 +750,26 @@ This has two consequences:
 modupy logs one warning the first time a call arrives from a second loop.
 
 **Closed connections.** On PostgreSQL and MySQL, the engine modupy builds from
-the broker URL tests a pooled connection each time a call takes it
-(`pool_pre_ping`, one round trip) and replaces one the server has closed. So
-neither a database restart nor, on SQLAlchemy 2.0, a call cancelled while its
-connection was being discarded fails the next call. An engine you build
-yourself and pass as `DatabaseBroker(engine=...)` is used as you built it;
-give `create_async_engine` `pool_pre_ping=True` for the same.
+the broker URL tests a pooled connection each time a call takes it and
+replaces one the server has closed, so the first call after a database
+restart does not fail. The test is one round trip to the database: on
+asyncpg, a `SELECT 1` modupy sends outside a transaction (SQLAlchemy's own
+test wraps its query in `BEGIN` and `ROLLBACK`, three round trips); on
+psycopg and aiomysql, SQLAlchemy's own. Measured on SQLAlchemy 2.0 and 2.1,
+it adds 2 to 4 ms to each call over a network with a 1 ms round trip, and
+under 1 ms with the database on the same host.
+`broker_options.pool_pre_ping = false` (`MODULITH_BROKER_POOL_PRE_PING=false`)
+turns the test off: the first call on a connection the server has closed then
+fails, and the calls after it reconnect. A call cancelled while the pool tests
+or closes its connection, such as by a request timeout, gives the
+connection's pool slot back at once, so the next call does not wait out
+`pool_timeout` and fail. The `postgres` extra requires psycopg 3.3.9 or newer
+because, on SQLAlchemy 2.0, older releases raise `ProgrammingError` there in
+place of the cancel. An engine you build yourself and pass as
+`DatabaseBroker(engine=...)` is used as you built it:
+`create_async_engine(..., pool_pre_ping=True)` runs SQLAlchemy's own test,
+three round trips on asyncpg, and a call cancelled during it can hold its
+pool slot until the garbage collector runs.
 
 The database broker needs `FOR UPDATE SKIP LOCKED` to claim messages: MySQL
 8.0.1 or newer, or MariaDB 10.6 or newer. A consumer connected to an older
@@ -891,6 +912,7 @@ The values below are examples; the defaults are shown beside each variable.
 export MODULITH_BROKER_BATCH_SIZE=200             # rows claimed per poll (default 100)
 export MODULITH_BROKER_DISPATCH_CONCURRENCY=20    # rows dispatched in parallel per batch (default 10)
 export MODULITH_BROKER_POLL_INTERVAL_MS=50        # idle poll cadence in ms (default 20); higher polls less often
+export MODULITH_BROKER_POOL_PRE_PING=false        # test a pooled connection at checkout (default true); see Closed connections
 ```
 
 ### Sizing the Default SHM Store

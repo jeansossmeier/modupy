@@ -1349,7 +1349,7 @@ _POSITIVE_SECONDS_KEYS = (
 )
 _POSITIVE_INTEGER_KEYS = ("claim_batch_size", "dead_letter_after_attempts")
 _OUTBOX_OPTION_KEYS = frozenset(
-    {"claim_strategy", "completion_mode", "sqlite_wal"}
+    {"claim_strategy", "completion_mode", "sqlite_wal", "pool_pre_ping"}
     | set(_POSITIVE_SECONDS_KEYS)
     | set(_POSITIVE_INTEGER_KEYS)
 )
@@ -1359,10 +1359,11 @@ def _validate_outbox_options(options: dict[str, Any]) -> None:
     """Validate the keys of [tool.modulith.outbox_options] that
     ``Runtime.bind_configured_outbox`` forwards to ``outbox.configure()``
     (claim, retry, dead-letter and completion settings), plus the
-    ``sqlite_wal`` flag it applies to a SQLite engine, when present.
-    ``sqlite_wal`` is not checked against ``outbox_url``: any other database
-    ignores it, so one pyproject can serve a SQLite development setup and a
-    Postgres deployment. Any other key is rejected with a "did you mean" hint:
+    ``sqlite_wal`` flag it applies to a SQLite engine and the ``pool_pre_ping``
+    flag it applies to a PostgreSQL or MySQL one, when present. Neither is
+    checked against ``outbox_url``: the other databases ignore each, so one
+    pyproject can serve a SQLite development setup and a Postgres deployment.
+    Any other key is rejected with a "did you mean" hint:
     a misspelled or obsolete tuning key would otherwise be dropped silently.
     """
     unknown = {str(key) for key in options} - _OUTBOX_OPTION_KEYS
@@ -1406,10 +1407,11 @@ def _validate_outbox_options(options: dict[str, Any]) -> None:
                 raise ConfigurationError(
                     f"outbox_options.{key} must be a positive integer, got {value!r}"
                 )
-    if "sqlite_wal" in options and type(options["sqlite_wal"]) is not bool:
-        raise ConfigurationError(
-            f"outbox_options.sqlite_wal must be true or false, got {options['sqlite_wal']!r}"
-        )
+    for key in ("sqlite_wal", "pool_pre_ping"):
+        if key in options and type(options[key]) is not bool:
+            raise ConfigurationError(
+                f"outbox_options.{key} must be true or false, got {options[key]!r}"
+            )
 
 
 _REDIS_STREAM_LEN_OPTIONS = frozenset({"max_stream_len", "dlq_max_stream_len"})
@@ -1510,6 +1512,10 @@ def _validate_database_broker_options(options: dict[str, Any]) -> None:
             raise ConfigurationError(
                 f"broker_options.busy_timeout_ms must be a positive integer, got {value!r}"
             )
+    if "pool_pre_ping" in options and type(options["pool_pre_ping"]) is not bool:
+        raise ConfigurationError(
+            f"broker_options.pool_pre_ping must be true or false, got {options['pool_pre_ping']!r}"
+        )
     if "schema" in options:
         _validate_sql_schema(options["schema"], option_name="broker_options.schema")
     for name in (
@@ -1558,6 +1564,7 @@ _BUILTIN_BROKER_OPTION_KEYS = {
         "completion_mode",
         "pool_size",
         "max_overflow",
+        "pool_pre_ping",
         "busy_timeout_ms",
         "sqlite_synchronous",
         "no_subscriber_policy",
