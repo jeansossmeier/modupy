@@ -57,12 +57,13 @@ def test_alembic_upgrade_creates_schema(tmp_path: Path) -> None:
     # 0005's archive-purge index. Its siblings ``ix_event_publications_claim_order``
     # and ``ix_event_publications_pending_scan`` are deliberately absent here:
     # the first is a functional + partial index 0005 creates only on Postgres,
-    # the second a plain composite index only on MySQL/MariaDB — SQLite never
-    # gets either. tests/test_migration_postgres.py asserts the Postgres half;
-    # tests/test_migration_mysql.py asserts the MySQL half.
+    # the second a plain composite index only on MySQL/MariaDB — SQLite gets
+    # 0010's partial pending index instead. tests/test_migration_postgres.py
+    # asserts the Postgres half; tests/test_migration_mysql.py the MySQL half.
     assert "ix_event_publications_archive_completed_at" in _objects(db, "index")
     assert "ix_event_publications_claim_order" not in _objects(db, "index")
     assert "ix_event_publications_pending_scan" not in _objects(db, "index")
+    assert "ix_event_publications_sqlite_pending" in _objects(db, "index")
 
 
 def test_alembic_upgrade_creates_broker_schema(tmp_path: Path) -> None:
@@ -109,7 +110,7 @@ async def test_alembic_upgrade_head_after_broker_self_bootstrap(tmp_path: Path) 
         versions = {r[0] for r in conn.execute("SELECT version_num FROM modulith_alembic_version")}
     finally:
         conn.close()
-    assert versions == {"0009_outbox_ts_microseconds"}
+    assert versions == {"0010_outbox_sqlite_pending"}
 
     tables = _objects(db, "table")
     assert "event_publications" in tables
@@ -198,6 +199,34 @@ def test_trace_context_columns_are_added_and_dropped_by_their_migration(tmp_path
 
     command.upgrade(cfg, "head")
     assert "trace_context" in _columns(db, "event_publications")
+
+
+def test_the_sqlite_pending_index_is_added_and_dropped_by_its_migration(tmp_path: Path) -> None:
+    db = tmp_path / "sqlite-pending.db"
+    cfg = _cfg(db)
+
+    def pending_index() -> str | None:
+        conn = sqlite3.connect(db)
+        try:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'ix_event_publications_sqlite_pending'"
+            ).fetchone()
+        finally:
+            conn.close()
+        return None if row is None else " ".join(row[0].split())
+
+    command.upgrade(cfg, "head")
+    assert pending_index() == (
+        "CREATE INDEX ix_event_publications_sqlite_pending ON event_publications"
+        " (is_dead_lettered, published_at) WHERE completed_at IS NULL"
+    )
+
+    command.downgrade(cfg, "0009_outbox_ts_microseconds")
+    assert pending_index() is None
+    assert "idx_pending" in _objects(db, "index")
+
+    command.upgrade(cfg, "head")
+    assert pending_index() is not None
 
 
 def test_trace_context_migration_keeps_rows_written_before_it(tmp_path: Path) -> None:
@@ -434,6 +463,7 @@ def test_alembic_offline_mode_emits_full_ddl(tmp_path: Path, capsys) -> None:
     assert "CREATE TABLE event_publications (" in ddl
     assert "CREATE TABLE event_publications_archive (" in ddl
     assert "idx_pending" in ddl
+    assert "ix_event_publications_sqlite_pending" in ddl
     # The broker revisions also render offline, including replay tables.
     assert "CREATE TABLE broker_subscription (" in ddl
     assert "CREATE TABLE broker_message (" in ddl
@@ -481,8 +511,9 @@ def test_alembic_offline_mode_emits_mysql_ddl_without_a_connection(capsys) -> No
     # sweep queries filter on these columns, and the leading ``completed_at``
     # narrows the scan to pending rows.
     assert "ix_event_publications_pending_scan" in ddl
-    # The Postgres half must NOT leak onto MySQL.
+    # The Postgres and SQLite halves must NOT leak onto MySQL.
     assert "ix_event_publications_claim_order" not in ddl
+    assert "ix_event_publications_sqlite_pending" not in ddl
     assert "CREATE TABLE broker_subscription (" in ddl
 
 
@@ -526,7 +557,7 @@ def test_alembic_rejects_invalid_schema_before_opening_a_connection(
     assert not db.exists()
 
 
-HEAD = "0009_outbox_ts_microseconds"
+HEAD = "0010_outbox_sqlite_pending"
 BUSINESS_REVISION = "business_rev_1"
 
 
@@ -631,6 +662,7 @@ def test_upgrade_moves_a_legacy_mid_chain_revision_then_continues_from_it(
         "0006_broker_dispatch_started -> 0007_outbox_dispatch_started",
         "0007_outbox_dispatch_started -> 0008_outbox_trace_context",
         "0008_outbox_trace_context -> 0009_outbox_ts_microseconds",
+        "0009_outbox_ts_microseconds -> 0010_outbox_sqlite_pending",
     ]
     assert "alembic_version" not in _objects(db, "table")
     assert _versions(db, "modulith_alembic_version") == {HEAD}

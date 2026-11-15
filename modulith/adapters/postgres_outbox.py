@@ -1293,17 +1293,16 @@ class PostgresPublicationStore:
                         rows += (await s.execute(tied)).scalars().all()
                     rows = sorted(set(rows), key=lambda r: (r.published_at, r.id))[:limit]
             if len(rows) < limit:
-                # MySQL would walk the primary key for ``ORDER BY id LIMIT``
-                # instead of reading only incomplete rows from migration 0005's
-                # pending index and sorting those. A server without the hint
-                # (MySQL before 8.0.20) takes it as a comment.
-                stmt = (
-                    select(EventPublicationRow)
-                    .where(*where, unset)
-                    .prefix_with(
-                        "/*+ NO_ORDER_INDEX(event_publications PRIMARY) */", dialect="mysql"
+                # MySQL and MariaDB would walk the primary key for ``ORDER BY id
+                # LIMIT`` instead of reading only incomplete rows from migration
+                # 0005's pending index and sorting those. Every version of both
+                # reads this index hint; MariaDB 11 and older ignore the optimizer
+                # hint ``NO_ORDER_INDEX``, and MySQL before 8.0.20 warns about it.
+                stmt = select(EventPublicationRow).where(*where, unset)
+                for mysql_family in ("mysql", "mariadb"):
+                    stmt = stmt.with_hint(
+                        EventPublicationRow, "IGNORE INDEX FOR ORDER BY (PRIMARY)", mysql_family
                     )
-                )
                 if after_id is not None and after_at is None:
                     stmt = stmt.where(EventPublicationRow.id > after_id)
                 stmt = stmt.order_by(EventPublicationRow.id).limit(limit - len(rows))

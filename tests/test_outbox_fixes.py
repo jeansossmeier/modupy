@@ -13,6 +13,7 @@ import importlib.machinery
 import logging
 import os
 import random
+import sqlite3
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -23,6 +24,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -30,7 +33,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 from sqlalchemy import column, func, insert, literal_column, select, table, text, update
 from sqlalchemy import event as sa_event
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from modulith import EventPublication, event, hookimpl
@@ -2073,6 +2076,104 @@ async def test_a_mysql_listing_reads_only_incomplete_rows_for_unset_publish_time
     for plan in plans:
         assert "using PRIMARY" not in plan, plan
         assert "ix_event_publications_pending_scan" in plan, plan
+
+
+class _NoRows:
+    def scalars(self) -> _NoRows:
+        return self
+
+    def all(self) -> list[Any]:
+        return []
+
+
+@pytest.mark.parametrize("scheme", ["mysql+aiomysql", "mariadb+aiomysql"])
+async def test_a_listing_tells_mysql_and_mariadb_not_to_walk_the_primary_key(
+    scheme: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The query for the rows whose publish time reads as unset carried the
+    optimizer hint ``NO_ORDER_INDEX``, which MariaDB 10.6 and 11.8 ignore,
+    MySQL before 8.0.20 warns about, and SQLAlchemy sends to neither under a
+    ``mariadb://`` URL, so there the server walked the whole table along its
+    primary key. It now carries an index hint both dialects send and every
+    version reads. The SQL is recorded where the session would send it."""
+    engine = create_async_engine(f"{scheme}://user:pw@127.0.0.1:1/outbox")
+    sent: list[str] = []
+
+    async def record_sql(session: AsyncSession, statement: Any, *args: Any, **kw: Any) -> _NoRows:
+        sent.append(" ".join(str(statement.compile(dialect=engine.dialect)).split()))
+        return _NoRows()
+
+    monkeypatch.setattr(AsyncSession, "execute", record_sql)
+    store = PostgresPublicationStore(engine=engine)
+    await store.find_failing(limit=100)
+    await store.find_dead_lettered(limit=100)
+    await engine.dispose()
+
+    tails = [sql for sql in sent if sql.endswith("ORDER BY event_publications.id LIMIT %s")]
+    assert len(tails) == 2, sent
+    for sql in tails:
+        assert "FROM event_publications IGNORE INDEX FOR ORDER BY (PRIMARY) WHERE" in sql, sql
+        assert "/*+" not in sql, sql
+
+
+async def test_a_sqlite_listing_reads_only_incomplete_rows_for_unset_publish_times(
+    tmp_path: Path,
+) -> None:
+    """A listing's last page asks for the rows whose publish time reads as
+    unset, by id. SQLite's ``idx_pending`` holds every row's publish time,
+    completed rows too, so SQLite served that query by walking the whole
+    table along its primary key: seven seconds at a million rows. Migration
+    0010 indexes only the incomplete rows on SQLite, and the query now reads
+    those alone."""
+    db = tmp_path / "outbox.db"
+    migrations = Config()
+    migrations.set_main_option(
+        "script_location", str(Path(postgres_outbox.__file__).parent / "migrations")
+    )
+    migrations.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
+    command.upgrade(migrations, "head")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO event_publications (id, event_type, payload, listener, published_at,"
+            " completed_at, attempt_count, is_dead_lettered, dispatch_started)"
+            " WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM seq WHERE i < 19999)"
+            " SELECT lower(hex(randomblob(16))), 'x.Y', X'7B7D', 'app.on_y',"
+            " datetime('2026-01-01', '+' || i || ' seconds') || '.000000',"
+            " CASE WHEN i % 5 = 0 THEN NULL ELSE '2026-02-01 00:00:00.000000' END,"
+            " 1, i % 15 = 0, 0 FROM seq"
+        )
+        conn.execute(
+            "UPDATE event_publications SET published_at = 'garbage' WHERE id IN"
+            " (SELECT id FROM event_publications WHERE completed_at IS NULL LIMIT 3)"
+        )
+    plans: list[str] = []
+
+    def explain(conn: Any, cursor: Any, statement: str, parameters: Any, *args: Any) -> None:
+        sql = " ".join(statement.split())
+        if "END IS NULL" in sql and sql.endswith("ORDER BY event_publications.id LIMIT ? OFFSET ?"):
+            cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters)
+            plans.append(" | ".join(str(row[-1]) for row in cursor.fetchall()))
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db}", poolclass=NullPool)
+    sa_event.listen(engine.sync_engine, "before_cursor_execute", explain)
+    store = PostgresPublicationStore(engine=engine)
+    listed = []
+    for listing in (store.find_failing, store.find_dead_lettered):
+        after, seen = None, 0
+        while True:
+            page = await listing(after=after, limit=100)
+            seen += len(page)
+            if len(page) < 100:
+                break
+            after = (page[-1].published_at, page[-1].id)
+        listed.append(seen)
+    await engine.dispose()
+
+    assert listed == [2666, 1334]
+    assert len(plans) == 2
+    for plan in plans:
+        assert "ix_event_publications_sqlite_pending" in plan, plan
+        assert "sqlite_autoindex" not in plan, plan
 
 
 _TIED_SECOND = datetime(2026, 1, 1, 5, tzinfo=UTC)

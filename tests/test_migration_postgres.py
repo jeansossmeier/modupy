@@ -152,8 +152,9 @@ def test_alembic_upgrade_head_on_real_postgres(clean_pg) -> None:
     # express the partial expression index, so the column-metadata drift guards
     # below are blind to them dropping out of the chain.
     assert "ix_event_publications_claim_order" in indexes
-    # The MySQL-only sibling must not leak onto Postgres.
+    # The MySQL-only and SQLite-only siblings must not leak onto Postgres.
     assert "ix_event_publications_pending_scan" not in indexes
+    assert "ix_event_publications_sqlite_pending" not in indexes
     archive_indexes = {ix["name"] for ix in insp.get_indexes("event_publications_archive")}
     assert "ix_event_publications_archive_completed_at" in archive_indexes
 
@@ -214,7 +215,7 @@ def test_upgrade_head_adopts_outbox_tables_made_by_create_all_on_real_postgres(
 
     with engine.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM modulith_alembic_version"))
-        assert version.scalar_one() == "0009_outbox_ts_microseconds"
+        assert version.scalar_one() == "0010_outbox_sqlite_pending"
         kept = conn.execute(
             text("SELECT claim_owner, dispatch_started, trace_context FROM event_publications")
         ).one()
@@ -387,7 +388,7 @@ def test_upgrade_moves_a_legacy_revision_inside_the_named_schema(
             )
         )
         conn.execute(
-            text(f"INSERT INTO \"{schema}\".alembic_version VALUES ('0009_outbox_ts_microseconds')")
+            text(f"INSERT INTO \"{schema}\".alembic_version VALUES ('0010_outbox_sqlite_pending')")
         )
 
     command.upgrade(cfg, "head")
@@ -397,7 +398,7 @@ def test_upgrade_moves_a_legacy_revision_inside_the_named_schema(
     with engine.connect() as conn:
         assert conn.execute(
             text(f'SELECT version_num FROM "{schema}".modulith_alembic_version')
-        ).scalar_one() == ("0009_outbox_ts_microseconds")
+        ).scalar_one() == ("0010_outbox_sqlite_pending")
     assert "modulith_alembic_version" not in inspect(engine).get_table_names(schema="public")
 
 
@@ -428,7 +429,7 @@ def test_upgrade_leaves_a_business_0001_initial_beside_create_all_tables_on_real
     command.upgrade(_cfg(url), "head")
 
     assert _versions(engine, "alembic_version") == {"0001_initial"}
-    assert _versions(engine, "modulith_alembic_version") == {"0009_outbox_ts_microseconds"}
+    assert _versions(engine, "modulith_alembic_version") == {"0010_outbox_sqlite_pending"}
 
 
 @pytest.mark.parametrize(
@@ -442,7 +443,7 @@ def test_upgrade_moves_a_legacy_revision_on_real_postgres(clean_pg, revision: st
     command.upgrade(_cfg(url), "head")
 
     assert "alembic_version" not in inspect(engine).get_table_names()
-    assert _versions(engine, "modulith_alembic_version") == {"0009_outbox_ts_microseconds"}
+    assert _versions(engine, "modulith_alembic_version") == {"0010_outbox_sqlite_pending"}
 
 
 def test_enabling_named_schema_refuses_to_abandon_public_migration_history(
