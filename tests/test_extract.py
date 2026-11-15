@@ -1876,14 +1876,19 @@ def _purelib(python: Path) -> Path:
 
 
 def _emulate_windows_site_packages(python: Path) -> None:
-    """Make the venv's ``site.getsitepackages()`` list each prefix itself, as CPython does on nt."""
-    (_purelib(python) / "sitecustomize.py").write_text(
+    """Make the venv's ``site.getsitepackages()`` list each prefix itself, as CPython does on nt.
+
+    A ``.pth`` file applies the patch: a ``sitecustomize`` in the venv would be
+    hidden by one in the standard library, which Debian's Python ships."""
+    purelib = _purelib(python)
+    (purelib / "_nt_site_packages.py").write_text(
         "import os, site\n"
         "def getsitepackages(prefixes=None):\n"
         "    return [p for prefix in (prefixes or site.PREFIXES)\n"
         "            for p in (prefix, os.path.join(prefix, 'Lib', 'site-packages'))]\n"
         "site.getsitepackages = getsitepackages\n"
     )
+    (purelib / "_nt_site_packages.pth").write_text("import _nt_site_packages\n")
     listed = _run_python(python, "import site, sys; print(sys.prefix in site.getsitepackages())")
     assert listed == "True"
 
