@@ -1399,6 +1399,76 @@ def test_a_slots_dataclass_subclass_decodes_while_the_class_it_replaced_is_uncol
     assert restored.twin == kid(x=1, y=2)
 
 
+def _make_slots_kid() -> Any:
+    @dataclass(slots=True)
+    class SlotsKid(TwinBase):
+        y: int = 0
+
+    return SlotsKid
+
+
+@pytest.mark.parametrize("binding", ["function-local", "nothing", "another-name", "another-object"])
+def test_a_slots_dataclass_subclass_its_module_does_not_bind_decodes_before_gc(
+    monkeypatch: pytest.MonkeyPatch, binding: str
+) -> None:
+    """With no class bound under the qualname to prefer, the tie is settled by
+    one gc cycle, which frees the class @dataclass(slots=True) replaced."""
+    module = types.ModuleType("unbound_slots_" + binding.replace("-", "_"))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    namespace = {
+        "__module__": module.__name__,
+        "__qualname__": "Kid",
+        "__annotations__": {"y": int},
+    }
+    gc.disable()
+    try:
+        if binding == "function-local":
+            kid = _make_slots_kid()
+        else:
+            kid = dataclass(slots=True)(type("Kid", (TwinBase,), namespace | {"y": 0}))
+        if binding == "another-name":
+            module.Alias = kid  # type: ignore[attr-defined]
+        if binding == "another-object":
+            module.Kid = None  # type: ignore[attr-defined]
+        tag = _fqcn(kid)
+        carriers = sum(1 for c in type.__subclasses__(TwinBase) if _fqcn(c) == tag)
+        serializer = JsonEventSerializer(allowed_event_types=[TwinHolder])
+        wire = serializer.serialize(TwinHolder(twin=kid(x=1, y=2)))
+        restored = serializer.deserialize(wire, _fqcn(TwinHolder))
+    finally:
+        gc.enable()
+
+    assert carriers == 2
+    assert type(restored.twin) is kid
+    assert restored.twin == kid(x=1, y=2)
+
+
+def test_a_tag_two_live_classes_carry_costs_one_gc_cycle_however_often_it_is_decoded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tag comes from an untrusted payload, so repeating it must not make every
+    decode collect garbage."""
+    twins = [_make_twin(), _make_twin()]
+    payload = (
+        b'{"twin":{"__modulith_union_type__":"' + _fqcn(twins[0]).encode() + b'","value":{"x":1}}}'
+    )
+    collect = gc.collect
+    collections: list[object] = []
+
+    def counting_collect(*args: int) -> int:
+        collections.append(args)
+        return collect(*args)
+
+    monkeypatch.setattr(gc, "collect", counting_collect)
+    serializer = JsonEventSerializer(allowed_event_types=[TwinHolder])
+
+    for _ in range(3):
+        with pytest.raises(ValueError, match="carried by 2 subclasses"):
+            serializer.deserialize(payload, _fqcn(TwinHolder))
+
+    assert len(collections) == 1
+
+
 @dataclass
 class FanBase:
     x: int = 0

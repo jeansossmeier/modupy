@@ -233,10 +233,14 @@ whatever a listener changes in it. That includes the copy a worker hosting
 several modules sends only to retry one of its listeners that failed. That
 copy is checked only once a listener has failed: its target, its size and any
 error encoding it raised other than the wire format's refusal (an unset
-`field(init=False)`, nesting past the recursion limit) then fail the publish
-after the listeners ran, in place of the listener's error, and never a
-publish whose listeners all succeed. One the wire format refuses stays with
-the worker's listeners, with a WARNING.
+`field(init=False)`, nesting past the recursion limit, any `BaseException`
+code run while encoding raises, `CancelledError` included) then fail the
+publish after the listeners ran, in place of the listener's error, and never a
+publish whose listeners all succeed. Only a `KeyboardInterrupt` or
+`SystemExit` raised while encoding it stops the publish at once, before any
+listener runs. Encoding never awaits, so a cancel of the publishing task still
+lands at its next await. One the wire format refuses stays with the worker's
+listeners, with a WARNING.
 
 `event_type` is the fully-qualified class name recorded on the publication.
 Treat it as untrusted input whenever payloads can originate outside the
@@ -332,10 +336,15 @@ Fields decode by their annotations:
   defining the subclass in the consumer (a process worker imports only the
   contracts package and its own module) to keep the subclass type. When the
   fields do not fit, decoding raises `TypeError`. A tag that more than one
-  imported subclass carries raises `ValueError` naming the candidates,
-  unless one of them is the class its module binds under its qualname: that
-  one is decoded (`@dataclass(slots=True)` returns a new class and leaves
-  the one it replaced among the subclasses until garbage collection). The
+  imported subclass carries decodes as the one its module binds under its
+  qualname, as a top-level `event_type` resolves: after a redefinition or an
+  `importlib.reload`, the newest class, even for a payload an older one
+  wrote. With none of them bound there, decode runs one garbage collection,
+  which frees any that only lingers (`@dataclass(slots=True)` returns a new
+  class and leaves the one it replaced among the subclasses until one runs),
+  at most once per set of live classes, so a repeated tag cannot make every
+  decode collect; several still alive raise `ValueError` naming the
+  candidates, since decoding one could hand back the wrong class. The
   subclass a tag names must pass the check an unlisted `event_type` does,
   with `allowed_event_types` or without: `@dataclass` decorated it itself, or
   it or a base is marked `@event`. Any other raises `TypeError` before any of
@@ -419,13 +428,17 @@ Fields decode by their annotations:
   and under any annotation, and two the key annotation decodes as one key
   (`"07"` and `"7"` in a `dict[int, X]`, a dashed and an undashed UUID
   string in a `dict[UUID, X]`, `"01"` and `"1"` in a `dict[int | str, X]`)
-  wherever a value its decode rejects is refused (above), in an abstract
-  collection that names no class but Enums and plain types too. 0.13.2 sent
+  wherever decode reads the key annotation: in any abstract collection,
+  whatever class it names, and in a `TypedDict` too, though decode delivers
+  such a stored value there as parsed JSON (above). Only under `Any`,
+  `object` or no annotation, or in a dict under an annotated class that is
+  not a dataclass, which decode hands over as is, is it sent. 0.13.2 sent
   such a dict, except one with a `UUID`, Enum, `date` or `Decimal` key
   directly under `Any` or in a bare `dict` field, which it refused. Two keys
   JSON wrote as one string arrived as one entry, the last. Two the key
   annotation decodes as one arrived as one entry in a concrete `dict` and as
-  both, with their string keys, in an abstract collection (above).
+  both, with their string keys, in an abstract collection or a `TypedDict`
+  (above).
 - Decode never truncates or drops a value: an `int` field holding `1.5`
   decodes as `1.5`, a fixed-length tuple keeps items past its declared
   length, in their JSON form like `Any`, and a concrete `dict` whose keys its

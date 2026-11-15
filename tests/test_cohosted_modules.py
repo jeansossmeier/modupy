@@ -12,10 +12,14 @@ a fake broker, as ``test_cross_process`` does for one module per worker.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import json
 import logging
 import sys
+import weakref
 from dataclasses import dataclass
+from typing import NoReturn
 
 import pytest
 
@@ -690,6 +694,7 @@ async def test_the_retry_copy_fails_no_publish_whose_listeners_succeed(
 
 
 _ENCODE_ERROR_ORDERS = """
+        import asyncio
         from dataclasses import dataclass, field
         from typing import Any
         from modulith import event, listener
@@ -707,10 +712,13 @@ _ENCODE_ERROR_ORDERS = """
 
         seen = []
         failing = []
+        hanging = []
 
         @listener
         async def on_unset(evt: Unset) -> None:
             seen.append(evt)
+            if hanging:
+                await asyncio.Event().wait()
             if failing:
                 raise RuntimeError("listener failed")
 
@@ -722,16 +730,22 @@ _ENCODE_ERROR_ORDERS = """
     """
 
 
-@pytest.mark.parametrize("listener_fails", [False, True], ids=["listeners-succeed", "one-fails"])
-@pytest.mark.parametrize(
-    ("problem", "error"),
-    [("unset-init-false", AttributeError), ("past-the-recursion-limit", RecursionError)],
-)
-async def test_an_encode_error_of_the_retry_copy_surfaces_only_once_a_listener_fails(
-    make_fake_app, problem: str, error: type[Exception], listener_fails: bool
-) -> None:
-    """Whatever the encode raises, not only the TypeError or ValueError of a value
-    with no JSON form: a publish none of its listeners fails is one 0.13.2 completed."""
+class _NotAnException(BaseException):
+    pass
+
+
+class _RaisingDict(dict[str, int]):
+    """A dict whose ``items()`` raises, as user code the encode runs may."""
+
+    def __init__(self, error: type[BaseException]) -> None:
+        super().__init__(a=1)
+        self.error = error
+
+    def items(self) -> NoReturn:
+        raise self.error("raised while encoding")
+
+
+def _host_encode_error_orders(make_fake_app):
     make_fake_app({"orders": _ENCODE_ERROR_ORDERS, "billing": _IDLE_BILLING})
     configure(package="fakeapp", topology="processes", broker="testbroker")
     _runtime.ensure_bootstrapped()
@@ -740,12 +754,37 @@ async def test_an_encode_error_of_the_retry_copy_surfaces_only_once_a_listener_f
     import fakeapp.billing  # noqa: F401
     import fakeapp.orders as orders
 
+    return orders, fake
+
+
+@pytest.mark.parametrize("listener_fails", [False, True], ids=["listeners-succeed", "one-fails"])
+@pytest.mark.parametrize(
+    ("problem", "error"),
+    [
+        ("unset-init-false", AttributeError),
+        ("past-the-recursion-limit", RecursionError),
+        ("not-an-exception", _NotAnException),
+        ("cancelled-error", asyncio.CancelledError),
+    ],
+)
+async def test_an_encode_error_of_the_retry_copy_surfaces_only_once_a_listener_fails(
+    make_fake_app, problem: str, error: type[BaseException], listener_fails: bool
+) -> None:
+    """Whatever the encode raises, not only the TypeError or ValueError of a value
+    with no JSON form, and a BaseException user code raises while encoding too:
+    a publish none of its listeners fails is one 0.13.2 completed."""
+    orders, fake = _host_encode_error_orders(make_fake_app)
     if listener_fails:
         orders.failing.append(True)
     nested: list[object] = []
     for _ in range(sys.getrecursionlimit() * 2):
         nested = [nested]
-    published = orders.Unset(note="n") if problem == "unset-init-false" else orders.Deep(nested)
+    if problem == "unset-init-false":
+        published = orders.Unset(note="n")
+    elif problem == "past-the-recursion-limit":
+        published = orders.Deep(nested)
+    else:
+        published = orders.Deep(_RaisingDict(error))
 
     if listener_fails:
         with pytest.raises(error):
@@ -755,6 +794,81 @@ async def test_an_encode_error_of_the_retry_copy_surfaces_only_once_a_listener_f
 
     assert orders.seen == [published]
     assert fake.published == []
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
+async def test_an_interrupt_while_encoding_the_retry_copy_stops_the_publish_at_once(
+    make_fake_app, error: type[BaseException]
+) -> None:
+    """Those ask the process to stop, so the retry copy does not hold them."""
+    orders, fake = _host_encode_error_orders(make_fake_app)
+
+    with pytest.raises(error):
+        await _runtime.publish(orders.Deep(_RaisingDict(error)))
+
+    assert orders.seen == []
+    assert fake.published == []
+
+
+class _CancellingDict(dict[str, int]):
+    """A dict whose ``items()`` cancels the task encoding it, then raises CancelledError."""
+
+    def items(self) -> NoReturn:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        raise asyncio.CancelledError
+
+
+async def test_a_cancel_requested_while_encoding_the_retry_copy_still_cancels_the_publish(
+    make_fake_app,
+) -> None:
+    """Encoding never awaits, so a cancel requested while it runs lands at the
+    publish's next await: the retry copy holding the CancelledError the encode
+    raised swallows no cancel."""
+    orders, fake = _host_encode_error_orders(make_fake_app)
+
+    task = asyncio.ensure_future(_runtime.publish(orders.Deep(_CancellingDict(a=1))))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert task.cancelled()
+    assert orders.seen == []
+    assert fake.published == []
+
+
+@pytest.mark.parametrize("ending", ["listeners-succeed", "one-fails", "cancelled"])
+async def test_a_publish_frees_its_event_at_once_when_its_retry_copy_failed_to_encode(
+    make_fake_app, ending: str
+) -> None:
+    """The kept encode error's traceback reaches the publish's own frames, so a
+    frame still holding the error would keep the event alive until a gc cycle;
+    0.13.2 freed it at once."""
+    orders, _ = _host_encode_error_orders(make_fake_app)
+    if ending == "one-fails":
+        orders.failing.append(True)
+    if ending == "cancelled":
+        orders.hanging.append(True)
+    published = orders.Unset(note="n")
+    freed = weakref.ref(published)
+
+    gc.disable()
+    try:
+        task = asyncio.ensure_future(_runtime.publish(published))
+        del published
+        if ending == "cancelled":
+            while not orders.seen:
+                await asyncio.sleep(0)
+            task.cancel()
+        with contextlib.suppress(AttributeError, asyncio.CancelledError):
+            await task
+        del task
+        orders.seen.clear()
+        for _ in range(3):  # the finished gather's done callbacks
+            await asyncio.sleep(0)
+        assert freed() is None
+    finally:
+        gc.enable()
 
 
 def test_only_a_shared_worker_leaves_a_failed_module_out_of_the_header() -> None:

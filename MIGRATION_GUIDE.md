@@ -481,9 +481,16 @@ events to the listener, with the value unchanged:
   `dict` field, where 0.13.2 refused them already, and two float `NaN` keys
   (each written `"NaN"`) anywhere; or two the key type
   decodes as one key, such as `"07"` and `"7"` in a `dict[int, X]` (or
-  `dict[Optional[int], X]`, or a `Mapping[int, X]`), `"1.0"` and `"1"` in a
+  `dict[Optional[int], X]`), `"1.0"` and `"1"` in a
   `dict[float, X]` or `dict[Decimal, X]`, a dashed and an undashed UUID
-  string in a `dict[UUID, X]`, or `"01"` and `"1"` in a `dict[int | str, X]`.
+  string in a `dict[UUID, X]`, or `"01"` and `"1"` in a `dict[int | str, X]`,
+  wherever decode reads the key type: in an abstract collection too,
+  whatever class it names (a `Mapping[int, X]`, a `Mapping[int, Item]` or
+  `Mapping[int, Item | int]` for a dataclass `Item`, a
+  `Sequence[dict[int, Item]]`), and in a `TypedDict` (its `dict[int, int]`
+  field). Such a dict is still sent only under `Any`, `object` or no
+  annotation, or inside an annotated class that is neither a dataclass nor
+  a `TypedDict`, where decode reads no key type.
   What 0.13.2 consumers delivered, and what this release's consumers do
   with such a stored row (see below):
   - Two keys JSON wrote as one string: the dict with one entry, the last.
@@ -493,8 +500,8 @@ events to the listener, with the value unchanged:
     of the two entries dropped. This release's consumers raise on the row,
     so it dead-letters: drain such rows before upgrading.
   - Two keys the key type decodes as one, in a `Mapping`, `MutableMapping`,
-    `defaultdict` or `OrderedDict` field or in a dict inside a `Sequence`:
-    both entries, with their string keys. This release's consumers deliver
+    `defaultdict` or `OrderedDict` field, in a dict inside a `Sequence` or
+    in a `TypedDict`: both entries, with their string keys. This release's consumers deliver
     the row the same way, with a WARNING.
 - In a field declared as a dataclass, or in an item, a value or a
   `TypedDict` key declared as one, a value of a subclass of it that
@@ -541,11 +548,13 @@ repeat a listener's side effects. Two copies still fail after the listeners,
 as in 0.13.2: one a broker you build in code with a smaller cap of its own
 refuses at the send, and the copy a worker hosting several modules sends only
 to retry a failed listener. That copy is encoded before the listeners, but its
-target, its size and any error encoding it raised are checked only once a
-listener has failed, so they fail that publish after the listeners ran, in
-place of the listener's error, and never a publish whose listeners all
-succeed; one the JSON wire format refuses stays with the worker's listeners,
-with a WARNING. The broker
+target, its size and any error encoding it raised (a `BaseException` such as
+`CancelledError` included) are checked only once a listener has failed, so
+they fail that publish after the listeners ran, in place of the listener's
+error, and never a publish whose listeners all succeed; one the JSON wire
+format refuses stays with the worker's listeners, with a WARNING. A
+`KeyboardInterrupt` or `SystemExit` raised while encoding it stops the publish
+at once, before any listener runs. The broker
 copy of a publish outside a transaction is now the event as published: 0.13.2
 encoded it after the local listeners ran, so a listener that changed a
 mutable event changed what other processes received, in the copy a worker
@@ -587,6 +596,15 @@ Rows already stored decode as before, except:
   except on two keys its key type decodes as one (see below).
 - A `date` field holding a `datetime`, and an Enum whose member values JSON
   lacks, now decode where 0.13.2 raised.
+- A nested subclass tag that two imported subclasses carry now decodes where
+  0.13.2 raised `ValueError` ("carried by 2 subclasses"), as the one its
+  module binds under its qualname, or else as the only one left after one
+  garbage collection. So a `@dataclass(slots=True)` subclass decodes before
+  a gc cycle frees the class it replaced (0.13.2 raised until one ran), and
+  after a redefinition or `importlib.reload` the newest class decodes, even
+  for a payload an older one wrote (0.13.2 raised even after a gc cycle).
+  Several live classes, none bound there (a class a function defines, made
+  twice and both kept), still raise.
 - A `datetime` or `date` string with hour 24 raises `ValueError` on every
   Python version, so the consumer dead-letters the row, where a 0.13.2
   consumer on Python 3.14 delivered the next midnight (on 3.11 to 3.13 it
@@ -619,7 +637,7 @@ Rows already stored decode as before, except:
   or another `dict`) raises `ValueError` naming both, so the consumer
   dead-letters the row, where 0.13.2 delivered the dict with one entry
   dropped. In any abstract collection (a `Mapping[int, X]`, a
-  `Sequence[dict[int, X]]`), such a row is delivered as its parsed JSON,
+  `Sequence[dict[int, X]]`) or a `TypedDict`, such a row is delivered as its parsed JSON,
   both entries with their string keys, as 0.13.2 delivered it, with one
   WARNING per annotation.
 - A nested subclass tag naming a class that `@dataclass` did not decorate
