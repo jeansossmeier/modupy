@@ -1787,10 +1787,12 @@ class _Names(ast.NodeVisitor):
         # the app's own modules the file star-imports, numbered in source order as ``_bound``'s
         self._stars: list[tuple[int, str]] = []
         # (scope, name) of each module name a function's code (in *scope*) rebinds by ``global``,
-        # each function's body with the function's name, and every name and attribute the file reads
+        # each function's body with the function's name and whether it is a method, and every
+        # name and attribute name the file reads
         self._globals: set[tuple[_Scope, str]] = set()
-        self._function_names: dict[_Scope, str] = {}
+        self._function_names: dict[_Scope, tuple[str, bool]] = {}
         self._loads: set[str] = set()
+        self._attribute_loads: set[str] = set()
         # the dotted target of each ``from M import name``, with the index of ``name`` in it
         self._from_imports: dict[str, int] = {}
         self._tree = tree
@@ -1870,7 +1872,8 @@ class _Names(ast.NodeVisitor):
         """Whether a function's ``global`` statement may rebind the module's
         *name* before code in *scope* reads it: code in that function, or in
         one inside it, once it ran, and any code once the function was called,
-        which only a function the file's code names can be."""
+        which only a function the file's code names can be: by its name, or a
+        method by an attribute of that name."""
         for where, rebound in self._globals:
             if rebound != name:
                 continue
@@ -1880,7 +1883,8 @@ class _Names(ast.NodeVisitor):
             named = False
             around: _Scope | None = where
             while around is not None and not named:
-                named = self._function_names.get(around) in self._loads
+                function, method = self._function_names.get(around, ("", False))
+                named = function in self._loads or (method and function in self._attribute_loads)
                 around = around.parent
             if outer is where or named:
                 return True
@@ -2156,7 +2160,7 @@ class _Names(ast.NodeVisitor):
             self._loads.add(node.id)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        self._loads.add(node.attr)
+        self._attribute_loads.add(node.attr)
         self.generic_visit(node)
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
@@ -2229,7 +2233,7 @@ class _Names(ast.NodeVisitor):
                 self.visit(expr)
         scope = self.scopes[node] = _Scope(self._scope)
         if not isinstance(node, ast.Lambda):
-            self._function_names[scope] = node.name
+            self._function_names[scope] = node.name, self._scope.is_class
         for param in params:
             self._bind(param.arg, scope=scope)
         self._visit_in(scope, node.body if isinstance(node.body, list) else [node.body])

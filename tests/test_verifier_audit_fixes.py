@@ -2330,3 +2330,37 @@ def test_the_follow_limit_is_100_files_for_imports_and_model_bases_alike(
 # ---------------------------------------------------------------------------
 # What a module holds once it ran: __all__ verify cannot read, del, submodules
 # ---------------------------------------------------------------------------
+
+
+def test_a_global_rebinding_counts_once_the_file_names_that_function(make_fake_app) -> None:
+    """Any attribute read of a function's name counted as naming it, so an
+    unrelated ``C.reset`` made ``reset``'s ``global`` rebinding count. Only
+    a method is named by an attribute of its name."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        def reset():
+            global Depends
+            Depends = object
+
+        class C:
+            reset = 1
+
+            def swap(self):
+                global Security
+                Security = object
+
+        C.reset
+        C().swap()
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, Security()]): ...
+        """,
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Bravo"]
