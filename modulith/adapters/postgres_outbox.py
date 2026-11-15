@@ -297,6 +297,11 @@ _hook_installed = False
 # engine-closed) store as the dispatch target.
 _store_stack: list[PostgresPublicationStore] = []
 
+# Drivers whose connections are bound to the event loop that opened them.
+# Using one from another thread's loop races that loop's transport; asyncpg's
+# C protocol can crash the interpreter (SIGSEGV) instead of raising.
+_LOOP_BOUND_DRIVERS = frozenset({"asyncpg", "aiomysql", "asyncmy"})
+
 
 def _schedule_after_commit_dispatch(session: Session) -> None:
     """Sync after-commit callback: schedule dispatch of queued publications.
@@ -820,6 +825,9 @@ class PostgresPublicationStore:
         # seen, mirroring db_broker.py's DatabaseBroker._used_loop_ref.
         self._used_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._cross_loop_warned = False
+        # A loop that opens a pooled connection outside the store (the
+        # application's own sessions on a shared engine) owns it too.
+        sa_event.listen(engine.sync_engine, "connect", self._note_connecting_loop)
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite
         # (tests) has no row locking and would reject the clause, so gate on it.
         self._supports_skip_locked = engine.dialect.name == "postgresql"
@@ -854,17 +862,31 @@ class PostgresPublicationStore:
             sa_event.listen(Session, name, hook)
         _hook_installed = True
 
-    def _check_cross_loop_usage(self) -> None:
-        """Warn once when this store's engine is used from a second loop.
+    def _note_connecting_loop(self, dbapi_connection: Any, connection_record: Any) -> None:
+        """Pool ``connect`` listener: the first loop to open a connection
+        counts as the loop that uses this store's engine."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._used_loop_ref is None or self._used_loop_ref() is None:
+            self._used_loop_ref = weakref.ref(loop)
 
-        Behaviour is unchanged either way. asyncpg and aiomysql connections
-        only work on the loop that opened them, so a pooled connection checked
-        out by another loop fails its first query with ``RuntimeError: ...
-        attached to a different loop``, idle pool or not. On SQLite the
-        ``AsyncAdaptedQueue`` binds to whichever loop first blocks on it, and
-        another loop that later waits for a free connection raises
-        ``RuntimeError: <Queue ...> is bound to a different event loop``. This surfaces the hazard
-        early instead of leaving it to those opaque failures.
+    def _check_cross_loop_usage(self) -> None:
+        """Refuse or warn once when this store's engine is used from a second loop.
+
+        asyncpg, aiomysql and asyncmy connections only work on the loop that
+        opened them. While that loop still runs (on another thread), a call
+        from this loop is refused with ``RuntimeError`` before it touches a
+        pooled connection: using one would race the owning loop, and asyncpg
+        can then crash the process instead of raising. Once the first loop has
+        stopped, the call goes ahead and a pooled connection that loop opened
+        fails its first query with ``RuntimeError: ... attached to a different
+        loop``. On SQLite the ``AsyncAdaptedQueue`` binds to whichever loop
+        first blocks on it, and another loop that later waits for a free
+        connection raises ``RuntimeError: <Queue ...> is bound to a different
+        event loop``. The warning surfaces those hazards early instead of
+        leaving them to opaque failures.
         """
         loop = asyncio.get_running_loop()
         if self._used_loop_ref is None:
@@ -873,6 +895,15 @@ class PostgresPublicationStore:
         bound_loop = self._used_loop_ref()
         if bound_loop is loop:
             return
+        driver = self._engine.dialect.driver
+        if bound_loop is not None and bound_loop.is_running() and driver in _LOOP_BOUND_DRIVERS:
+            raise RuntimeError(
+                "PostgresPublicationStore engine is in use on another running event "
+                f"loop, and {driver} connections only work on the loop that opened "
+                "them, so this call from a second loop is refused. Keep every "
+                "publish and dispatch for one store on one loop (await publish() "
+                "rather than publish_sync())."
+            )
         if bound_loop is None:
             # The first loop is gone, yet the pool's connections still belong
             # to it: this is another loop, so track the new one.
@@ -881,9 +912,9 @@ class PostgresPublicationStore:
             logger.warning(
                 "PostgresPublicationStore engine first used on one event loop is "
                 "now used from another. Unlike the database broker, the store "
-                "does not hand calls to the loop that owns its engine. On "
-                "Postgres and MySQL, the next query on a connection another "
-                "loop opened raises 'attached to a different loop'; on SQLite, "
+                "does not hand calls to the loop that owns its engine. Through "
+                "asyncpg, aiomysql or asyncmy, the next query on a connection "
+                "another loop opened raises 'attached to a different loop'; on SQLite, "
                 "a loop that has to wait for a free connection after another "
                 "loop did raises 'Queue is bound to a different event loop'. "
                 "Keep every publish and dispatch for one store on one loop "
@@ -1633,6 +1664,7 @@ class PostgresPublicationStore:
                 f"{self._engine.dialect.name!r}"
             )
         lock_key = publication_id.int & 0x7FFFFFFFFFFFFFFF  # fit signed bigint
+        self._check_cross_loop_usage()
         try:
             conn = await self._lock_connection_engine().connect()
         except PoolTimeoutError as exc:
@@ -1922,6 +1954,9 @@ class PostgresPublicationStore:
         """
         global _active_store, _hook_installed
         self._disposed = True
+        sync_engine = self._engine.sync_engine
+        if sa_event.contains(sync_engine, "connect", self._note_connecting_loop):
+            sa_event.remove(sync_engine, "connect", self._note_connecting_loop)
         if self in _store_stack:
             _store_stack.remove(self)
         if _active_store is self:

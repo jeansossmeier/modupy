@@ -263,10 +263,13 @@ Three sharp edges (the first two from `wrap_sync_listener`'s contract):
   resources; give each listener its own session/lock.
 - `publish_sync()` runs on its own persistent daemon-thread loop.
   - **Outbox:** if the outbox is also driven with `await publish()` on the
-    app's own loop, the same `AsyncEngine` is shared across two loops. On
-    Postgres and MySQL the first query one loop runs on a pooled connection the
-    other loop opened raises `RuntimeError: ... attached to a different loop`;
-    no pool exhaustion is needed. On SQLite, connections work from any loop,
+    app's own loop, the same `AsyncEngine` is shared across two loops. With
+    asyncpg, aiomysql or asyncmy, while the loop that first used the store or
+    its engine runs, a store call from the other loop raises `RuntimeError: ... this call
+    from a second loop is refused`; after that loop stops, the first query one
+    loop runs on a pooled connection the other loop opened raises
+    `RuntimeError: ... attached to a different loop`; no pool exhaustion is
+    needed. psycopg connections work from any loop. On SQLite, connections work from any loop,
     but once every pooled connection is checked out, a loop that waits for one
     after another loop already has raises `RuntimeError: <Queue> is bound to a
     different event loop`. The outbox store, unlike the database broker, does

@@ -705,6 +705,8 @@ async def test_skip_locked_enabled_only_on_postgres() -> None:
 
     class _StubEngine:
         dialect = _StubDialect()
+        # The store listens for new connections on it; nothing connects.
+        sync_engine = create_engine("sqlite://")
 
     assert PostgresPublicationStore(engine=_StubEngine())._supports_skip_locked is True
 
@@ -957,6 +959,8 @@ async def test_try_lock_publication_closes_connection_on_execute_error(
 
     class _StubEngine:
         dialect = _StubDialect()
+        # The store listens for new connections on it; nothing connects.
+        sync_engine = create_engine("sqlite://")
 
         def __init__(self) -> None:
             self.conn = _RaisingConn()
@@ -1012,6 +1016,8 @@ async def test_try_lock_publication_does_not_leave_an_open_transaction(
 
     class _StubEngine:
         dialect = _StubDialect()
+        # The store listens for new connections on it; nothing connects.
+        sync_engine = create_engine("sqlite://")
 
         def __init__(self) -> None:
             self.conn = _FakeConn()

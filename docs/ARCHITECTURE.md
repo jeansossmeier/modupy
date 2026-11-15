@@ -385,10 +385,13 @@ before you flush, as `place_order` in the
     retry loop and its crash sweep start at the first publish made inside a
     bound session, as after `modulith.bootstrap()` from sync code.
   - **Outbox:** an outbox `AsyncEngine` also driven by `await publish()` on the
-    app loop is shared across both loops. On Postgres and MySQL the first query
-    one loop runs on a connection the other loop opened raises `RuntimeError:
-    ... attached to a different loop`, even with idle connections in the pool;
-    an asyncpg connection is then unusable from its own loop too. On SQLite,
+    app loop is shared across both loops. With asyncpg, aiomysql or asyncmy,
+    while the loop that first used the store or its engine runs, a store call from the other
+    loop raises `RuntimeError: ... this call from a second loop is refused`
+    before it touches a pooled connection; after that loop stops, the first
+    query one loop runs on a connection the other loop opened raises
+    `RuntimeError: ... attached to a different loop`, even with idle
+    connections in the pool. psycopg connections work from any loop. On SQLite,
     connections work from any loop, but once every pooled connection is
     checked out, a loop that waits for one after another loop already has
     raises `RuntimeError: <Queue> is bound to a different event loop`.

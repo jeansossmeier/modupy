@@ -432,20 +432,24 @@ refused with a `ConfigurationError`.
 **One event loop per engine.** Drive one `PostgresPublicationStore`/outbox
 `AsyncEngine` from a single event loop. `await publish()` on the app loop and
 `publish_sync()` (which runs on a daemon-thread loop — see below) share the
-same engine across two loops. asyncpg and aiomysql connections only work on
-the loop that opened them, so on Postgres and MySQL the first query a loop
-runs on a pooled connection the other loop opened raises `RuntimeError: ...
-attached to a different loop`, even when the pool has idle connections; an
-asyncpg connection is then also unusable from its own loop (`InterfaceError:
-cannot perform operation: another operation is in progress`). On SQLite,
+same engine across two loops. asyncpg, aiomysql and asyncmy connections only
+work on the loop that opened them, and using one from another thread can crash
+the process with asyncpg. So while the loop that first used the store, or
+first opened a connection on its engine once the store existed, still runs, a
+store call from another loop raises `RuntimeError: ... this call from a
+second loop is refused` before it touches a pooled connection. Once that loop
+has stopped, a call from another loop goes ahead, and the first query it runs
+on a pooled connection the stopped loop opened raises `RuntimeError: ...
+attached to a different loop`, even when the pool has idle connections.
+psycopg connections work from any loop. On SQLite,
 connections work from any loop, but the pool's wait queue belongs to the first
 loop that ever waited for a free connection. Another loop that later has to
 wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
 waiting happens only once every pooled and overflow connection is checked
-out, so the SQLite failure depends on load. modupy logs one warning the
-first time a second loop uses the engine. Keep every publish for one outbox
-engine on one loop; a larger pool only delays the SQLite failure and does not
-help on Postgres or MySQL. Unlike the outbox store,
+out, so the SQLite failure depends on load. Except when it refuses the call,
+modupy logs one warning the first time a second loop uses the engine. Keep
+every publish for one outbox engine on one loop; a larger pool only delays the
+SQLite failure and does not help with asyncpg, aiomysql or asyncmy. Unlike the outbox store,
 the database broker hands a call from another loop to the loop that owns its
 engine; see [A. SQLite Database Broker](#a-sqlite-database-broker-zero-infrastructure).
 This also applies to the store bound from `outbox_url`.
