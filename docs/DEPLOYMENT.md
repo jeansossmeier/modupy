@@ -108,20 +108,37 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 as `%40`: SQLAlchemy ends a password at its first `@` and takes the rest for
 the host, which the driver's errors would print, so modupy refuses such a URL
 at startup, naming the setting but not the URL. Write an `@` in the database
-name or a query value as `%40` too, and a `?` in the password as `%3F`:
-without a password, SQLAlchemy reads `host:port/db?...` up to an `@` as the
-user name and password, and the rest as the host. The same holds for the
-database broker's URL; a Redis broker URL is refused for a raw `/`, `?` or
-`#` before its `@` (`%2F`, `%3F`, `%23`), where redis-py ends the password.
-A URL whose port is not a number is refused the same way, because the
-driver's error quotes it: that is what a password written without `@host`
-after it becomes.
+name or a query value as `%40` too: without a password, SQLAlchemy reads
+`host:port/db?...` up to an `@` as the user name and password, and the rest
+as the host. A URL that reads the same as such a misread one is refused too,
+so also write a `?` in the password as `%3F`, a `/` that starts the password
+or follows its leading digits (`8/x`) as `%2F`, and a `?`, `#` or `[` in the
+user name as `%3F`, `%23` or `%5B`. Any other `/`, `#` or space in the
+password works as written. The same holds for the database broker's URL; a
+Redis broker URL is refused for a raw `/`, `?` or `#` before its `@` (`%2F`,
+`%3F`, `%23`), where redis-py ends the password. A URL whose port is not a
+number is refused the same way, because the driver's error quotes it: that
+is what a password written without `@host` after it becomes.
+
+One misread passes the check: with no password, a port that is not a
+number, such as an unexpanded `${DB_PORT}`, and an `@` in the path,
+`postgresql+asyncpg://h:${DB_PORT}/d@b` reads as user `h`, password
+`${DB_PORT}/d` and host `b`, just as `app:x/TOPSECRET@db` reads as a
+password holding a `/`. Nothing in the URL tells the two apart, so the
+driver reports host `b` unreachable instead of modupy refusing the port.
+No part of a password or query value shows, since a `?` before that `@` is
+refused.
 
 modupy decodes `%xx` in a database name or SQLite path on SQLAlchemy 2.0 as
 2.1 does, so on either version write a literal `%` there as `%25`: on 2.0,
-modupy 0.13.2 opened `lit%40.db` as written, and now opens `lit@.db`. A SQLite
-path whose decoded file does not exist while the path as written names one
-is refused at startup rather than opened as a new, empty store.
+modupy 0.13.2 opened `lit%40.db` as written, and now opens `lit@.db`. In URI
+mode (`uri=true`), SQLite decodes a `file:` path once more, up to its first raw
+`?` or `#`, so there write a literal `%` as `%2525` and a `?` as `%253F`, on
+either version: on 2.0, 0.13.2 opened `file:p%2540.db` as `p%40.db`, and
+modupy now opens `p@.db`. A SQLite URL whose decoded path names a file that
+does not exist, while the path as written names one, is refused at startup
+rather than opened as a new, empty store; in URI mode both are the file SQLite
+opens.
 
 - modupy builds a `PostgresPublicationStore` on its own engine for that URL
   and binds it in every process: the single-process server, each

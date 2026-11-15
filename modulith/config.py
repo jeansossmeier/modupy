@@ -25,6 +25,7 @@ import stat
 import struct
 import sys
 import tomllib
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -428,8 +429,9 @@ def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
     redis-py (urllib) ends the userinfo at the first "/", "?" or "#", so an
     "@" after it means the password went on. SQLAlchemy ends a user name at a
     ":" or "/" and a password at its first "@": an "@" after that means the
-    password went on, except where a SQLite file's path or a socket URL's
-    query starts the URL. Without a password, SQLAlchemy reads the host's
+    password went on, unless SQLAlchemy reads neither a host nor a password,
+    as in a SQLite file's path or a socket URL: no reading puts a secret in a
+    host it does not read. Without a password, SQLAlchemy reads the host's
     port, path or query up to a later "@" as one, and the host and its query
     or fragment as the user name: a "?" there, a password of digits up to a
     "/", or a "#" or "[" in the user name may be that text.
@@ -448,7 +450,7 @@ def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
         return False
     user, password = raw.username or "", raw.password or ""
     userinfo_ats = user.count("@") + 1 if raw.username is not None else 0
-    if url.count("@") > userinfo_ats and (raw.username is not None or raw.host):
+    if url.count("@") > userinfo_ats and (raw.host or raw.password is not None):
         return True
     return (
         "?" in password
@@ -497,7 +499,8 @@ def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> No
         raise ConfigurationError(
             f"{setting} cannot be read as written: its driver would take part of the user "
             "name or password for the host, port or path, or the reverse, and show it in its "
-            'errors. Percent-encode "@", "/", "?" and "#" in the user name and password '
+            "errors, or the URL cannot be told apart from one its driver would misread so. "
+            'Percent-encode "@", "/", "?" and "#" in the user name and password '
             '(%40, %2F, %3F, %23), a "[" in the user name as %5B, and an "@" after the host '
             "as %40."
         )
@@ -513,8 +516,10 @@ def _sqlalchemy_url(url: Any) -> Any:
     its database name percent-decoded, so "%40" there is an "@". A port that is
     not a number raises a ValueError that leaves its text out, as SQLAlchemy's
     does not: a password written without "@host" after it is read as the port.
-    A SQLite path whose decoded file does not exist while the path as written
-    names one raises a ConfigurationError: SQLite would create it empty."""
+    A SQLite URL whose decoded path names a file that does not exist, while
+    the path as written names one, raises a ConfigurationError: SQLite would
+    create it empty. In URI mode both are the file SQLite opens, which
+    decodes the path once more."""
     from sqlalchemy.engine import make_url
 
     if not isinstance(url, str):
@@ -531,21 +536,45 @@ def _sqlalchemy_url(url: Any) -> Any:
         parsed = parsed.set(database=unquote(written))
     elif written and "%" in url:
         written = _sqlalchemy_url_as_written(url).database
-    if (
-        written
-        and parsed.database
-        and written != parsed.database
-        and parsed.get_backend_name() == "sqlite"
-        and "uri" not in parsed.query  # SQLite decodes a URI's path itself
-        and os.path.exists(written)
-        and not os.path.exists(parsed.database)
-    ):
-        raise ConfigurationError(
-            f"the SQLite file {parsed.database} does not exist, but {written} does: "
-            '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
-            'reads it; write a literal "%" as "%25" to open that file'
-        )
+    if written and parsed.database != written and parsed.get_backend_name() == "sqlite":
+        new, old = _sqlite_file(parsed), _sqlite_file(parsed.set(database=written))
+        if new and old and new != old and os.path.exists(old[0]) and not os.path.exists(new[0]):
+            fix = (
+                ', and SQLite decodes a URI\'s path once more; write each "%" in the path as'
+                if new[1]
+                else '; write a literal "%" as'
+            )
+            raise ConfigurationError(
+                f"the SQLite file {new[0]} does not exist, but {old[0]} does: "
+                '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
+                f'reads it{fix} "%25" to open that file'
+            )
     return parsed
+
+
+def _sqlite_file(parsed: Any) -> tuple[str, bool] | None:
+    """The file SQLite opens for the SQLite URL ``parsed``, and whether SQLite
+    decoded its name: SQLAlchemy hands a URI's path over after "file:", and
+    SQLite decodes it up to a raw "?" or "#". None for a URI in memory or a URL
+    SQLAlchemy refuses."""
+    from sqlalchemy.exc import SAWarning, SQLAlchemyError
+
+    try:
+        with warnings.catch_warnings():
+            # The engine warns of a query argument SQLite ignores; it would warn twice.
+            warnings.simplefilter("ignore", SAWarning)
+            (name,), options = parsed.get_dialect()().create_connect_args(parsed)
+    except (ImportError, ValueError, SQLAlchemyError):
+        return None
+    if not (options.get("uri") and name.startswith("file:")):
+        return name, False
+    if parsed.query.get("mode") == "memory":
+        return None
+    path = name[len("file:") :]
+    if path.startswith("//"):  # an authority, which SQLite allows only empty or "localhost"
+        path = "/" + path[2:].partition("/")[2]
+    path = _QUERY_START.split(path, maxsplit=1)[0]
+    return unquote(path, errors="surrogateescape").partition("\0")[0], True
 
 
 def _sqlalchemy_decodes_database() -> bool:
