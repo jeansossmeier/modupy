@@ -59,6 +59,7 @@ from modulith.adapters.db_broker import (
     DatabaseConsumer,
     _broker_opt,
     _create_engine,
+    _create_server_engine,
     _delivery_message_id,
     _is_already_exists,
     _is_pg_namespace_unique_race,
@@ -4186,6 +4187,31 @@ def test_pool_pre_ping_rejects_a_non_boolean_naming_the_option(
         monkeypatch.setenv("MODULITH_BROKER_POOL_PRE_PING", value)
         with pytest.raises(ConfigurationError, match=match):
             _create_engine("postgresql+asyncpg://user:pass@localhost/db", {})
+
+
+@pytest.mark.parametrize("driver", ["aiomysql", "asyncmy"])
+async def test_the_mysql_connection_check_passes_reconnect_false(driver: str) -> None:
+    """SQLAlchemy before 2.0.50 adapts the driver's ping as ``ping(reconnect)``
+    with no default, and its own check calls ``ping()`` once PyMySQL 1.2 is
+    installed: every check of a pooled MySQL connection raised ``TypeError``,
+    so most broker calls failed. modupy's check passes ``reconnect=False``."""
+    pytest.importorskip(driver, reason=f"needs the {driver} driver")
+
+    class Adapter:  # SQLAlchemy 2.0.49's aiomysql and asyncmy connection adapters
+        def __init__(self) -> None:
+            self.reconnects: list[bool] = []
+
+        def ping(self, reconnect: bool) -> None:
+            self.reconnects.append(reconnect)
+
+    engine = _create_server_engine(f"mysql+{driver}://user:pass@localhost/db", True)
+    try:
+        adapter = Adapter()
+        dialect: Any = engine.dialect
+        assert dialect.do_ping(adapter) is True
+        assert adapter.reconnects == [False]
+    finally:
+        await engine.dispose()
 
 
 async def test_busy_timeout_env_override_reaches_sqlite(tmp_path: Path, monkeypatch: Any) -> None:

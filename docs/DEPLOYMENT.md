@@ -794,9 +794,11 @@ replaces one the server has closed, so the first call after a database
 restart does not fail. The test is one round trip to the database: on
 asyncpg, a `SELECT 1` modupy sends outside a transaction (SQLAlchemy's own
 test wraps its query in `BEGIN` and `ROLLBACK`, three round trips); on
-psycopg and aiomysql, SQLAlchemy's own. Measured on SQLAlchemy 2.0 and 2.1,
-it adds 2 to 4 ms to each call over a network with a 1 ms round trip, and
-under 1 ms with the database on the same host.
+psycopg, SQLAlchemy's own; on aiomysql and asyncmy, the driver's ping, called
+as every SQLAlchemy 2 release accepts (SQLAlchemy's own test, before 2.0.50,
+fails with `TypeError` once PyMySQL 1.2 is installed). Measured on SQLAlchemy
+2.0 and 2.1, it adds 2 to 4 ms to each call over a network with a 1 ms round
+trip, and under 1 ms with the database on the same host.
 `broker_options.pool_pre_ping = false` (`MODULITH_BROKER_POOL_PRE_PING=false`)
 turns the test off: the first call on a connection the server has closed then
 fails, and the calls after it reconnect. A call cancelled while the pool tests

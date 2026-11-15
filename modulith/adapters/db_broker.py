@@ -913,7 +913,10 @@ def _create_server_engine(url: Any, pre_ping: bool, **kwargs: Any) -> Any:
     trip, ``SELECT 1`` as a simple query outside a transaction, where
     SQLAlchemy's opens and rolls back a transaction around its query (three);
     when it fails, SQLAlchemy's own test runs and tells a closed connection
-    from any other error.
+    from any other error. On aiomysql and asyncmy the test is the driver's
+    ping, called with ``reconnect=False`` as every SQLAlchemy 2 release
+    accepts: SQLAlchemy before 2.0.50 calls it with no argument once PyMySQL
+    1.2 is installed, which its own adapters refuse with ``TypeError``.
     """
     from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -932,6 +935,13 @@ def _create_server_engine(url: Any, pre_ping: bool, **kwargs: Any) -> Any:
             return True
 
         dialect.do_ping = do_ping
+    elif pre_ping and dialect.driver in ("aiomysql", "asyncmy"):
+
+        def mysql_ping(dbapi_connection: Any) -> bool:
+            dbapi_connection.ping(False)
+            return True
+
+        dialect.do_ping = mysql_ping
     return engine
 
 
