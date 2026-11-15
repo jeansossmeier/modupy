@@ -1983,3 +1983,66 @@ def test_a_postponed_field_annotation_resolves_where_its_class_reads_it(make_fak
     assert [v.message.split(" from ")[0] for v in violations] == [
         "orders imports type(s) Delta, Echo, Foxtrot, Golf, Hotel, India"
     ]
+
+
+# ---------------------------------------------------------------------------
+# A star import takes what Python's takes, and a package's own name comes first
+# ---------------------------------------------------------------------------
+
+
+def test_a_star_import_takes_the_names_python_takes(make_fake_app) -> None:
+    """A star import of the app's own module read every name it binds, and
+    the last such star that bound a name won over any import. Python takes
+    only the names a literal ``__all__`` lists (a ``_`` name too, a tuple,
+    ``+=`` or one built some other way, read as none), and a star after an
+    import rebinds the name. ``from .sub import deps`` reads the package's
+    own ``deps`` before its submodule, unless the package imports that."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import *
+        from fakeapp.inventory.models import (
+            Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf, Hotel,
+        )
+
+        from .omits import *
+        from .listed import *
+        from .grown import *
+        from .computed import *
+        from .shown import *
+        from .hidden import *
+        from .rebinds import *
+        from .sub import deps
+        from .sub2 import mod
+
+        def a(alpha: Annotated[Alpha, Omitted()]): ...
+        def b(bravo: Annotated[Bravo, _Private()]): ...
+        def c(charlie: Annotated[Charlie, Grown()]): ...
+        def d(delta: Annotated[Delta, Computed()]): ...
+        def e(echo: Annotated[Echo, Shown()]): ...
+        def f(foxtrot: Annotated[Foxtrot, Security()]): ...
+        def g(golf: Annotated[Golf, deps.Depends()]): ...
+        def h(hotel: Annotated[Hotel, mod.Depends()]): ...
+        """,
+        extra_files={
+            "orders/omits.py": "from fastapi import Depends as Omitted, Query\n__all__ = ['Query']\n",
+            "orders/listed.py": "from fastapi import Depends as _Private\n__all__ = ('_Private',)\n",
+            "orders/grown.py": "from fastapi import Depends as Grown, Query\n"
+            "__all__ = ['Query']\n__all__ += ['Grown']\n",
+            "orders/computed.py": "from fastapi import Depends as Computed\n"
+            "__all__ = [name for name in dir() if not name.startswith('_')]\n",
+            "orders/shown.py": "from fastapi import Depends as Shown\n",
+            "orders/hidden.py": "Shown = object\n__all__ = []\n",
+            "orders/rebinds.py": "Security = object\n",
+            "orders/sub/__init__.py": "class deps:\n    Depends = staticmethod(lambda: None)\n",
+            "orders/sub/deps.py": "from fastapi import Depends\n",
+            "orders/sub2/__init__.py": "from . import mod\n",
+            "orders/sub2/mod.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Alpha, Foxtrot, Golf"
+    ]
