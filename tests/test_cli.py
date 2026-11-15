@@ -5826,11 +5826,14 @@ def test_migrate_reads_the_outbox_url_environment_variable(tmp_path, monkeypatch
 
 def test_the_database_broker_store_line_shows_no_part_of_a_password() -> None:
     """SQLAlchemy ends a password at its first "@" and reads the rest as the host."""
+    from sqlalchemy.engine import make_url
+
     from modulith.adapters.db_broker import DatabaseBroker
     from modulith.cli import _store_location
 
+    # A URL object, as code may build one: the string form is refused at load.
     broker = DatabaseBroker(
-        url="postgresql+asyncpg://app:SECa@SECb@127.0.0.1:1/app?access_key=SECc"
+        url=make_url("postgresql+asyncpg://app:SECa@SECb@127.0.0.1:1/app?access_key=SECc")
     )
 
     shown = _store_location(broker, "database")
