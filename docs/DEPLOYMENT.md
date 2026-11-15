@@ -377,7 +377,9 @@ modulith outbox dead-letter         # inspect stuck events
 
 `retry` delivers the row at once, ignoring its backoff, under the same claim or
 advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
-budget, and a claim left on it is released: the store releases a row's claim
+budget, also one the SQL store dead-lettered before `dead_letter_after_attempts`
+was raised past its count (the store keeps the flag, and the sweep never takes
+such a row), and a claim left on it is released: the store releases a row's claim
 whenever a claimed delivery dead-letters it, so one still there was left by a
 delivery under another claim strategy or by another writer, and the command
 delivers the row. A row another dispatcher holds is left to its holder: the
@@ -515,9 +517,10 @@ all when both do or the count reads as 0; and a lease expiry (`claim_until`)
 that reads as unset holds nothing, so the next sweep claims the row,
 charging a delivery that claim cut off as it does for a lapsed lease.
 `outbox retry` delivers such a row when it carries no claim token. The store
-writes a token with every lease, so the command leaves a row with one to the
-sweep, as it does a row whose lease lapsed: taking it over would drop that
-charge. It says the row is held and exits 1. The row is then delivered,
+writes a token with every lease, so the command leaves a failing row with one
+to the sweep, as it does a row whose lease lapsed: taking it over would drop
+that charge. It says the row is held and exits 1. A dead-lettered row with one
+is delivered instead, since its reopen releases the claim. The row is then delivered,
 charged and dead-lettered like any other. A real time far in the future still
 holds the row until then. `outbox failing` and `outbox dead-letter` list the
 rows whose

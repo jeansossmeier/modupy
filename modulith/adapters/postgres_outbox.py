@@ -1361,6 +1361,19 @@ class PostgresPublicationStore:
             row = await s.get(EventPublicationRow, publication_id)
             return _row_to_pub(row) if row is not None else None
 
+    async def is_dead_lettered(self, publication_id: UUID) -> bool:
+        """Whether the row carries the dead-letter flag, used by
+        ``force_retry``. A write sets the flag from the threshold of its
+        time, so a row dead-lettered before the threshold was raised keeps
+        it, and the sweep never takes it, until a retry reopens it."""
+        async with self._open_session() as s:
+            flag = await s.scalar(
+                select(EventPublicationRow.is_dead_lettered).where(
+                    EventPublicationRow.id == publication_id
+                )
+            )
+            return bool(flag)
+
     # ----- claim_strategy="lease" — atomic claim + token fencing ----------
 
     async def claim_batch(

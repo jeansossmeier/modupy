@@ -1815,6 +1815,72 @@ async def test_retry_delivers_a_mysql_dead_lettered_row_a_claim_was_left_on(
         )
 
 
+async def _assert_retry_reopens_by_the_stored_dead_letter_flag(engine: Any, lapsed: str) -> None:
+    """A row the store dead-lettered at 5 attempts keeps its flag once
+    ``dead_letter_after_attempts`` is raised to 10, and the sweep never takes
+    it, but ``outbox retry`` reopened only a row whose count reached the
+    threshold: the claim refused the flagged row, the command answered
+    "held" and delivered nothing. It now reopens by the store's flag. A
+    failing row past a lowered threshold, which the store has not flagged,
+    had its count reset to 0 before the command answered "held"; it now
+    keeps its count, as the store does not count it dead-lettered."""
+    dead = _pub(1, attempt_count=5, last_error="boom", last_attempt_at=datetime.now(UTC))
+    failing = _pub(2, attempt_count=7, last_error="boom", last_attempt_at=datetime.now(UTC))
+    for threshold, publication in ((5, dead), (10, failing)):
+        store = PostgresPublicationStore(engine=engine, dead_letter_after_attempts=threshold)
+        await store.save(publication)
+    await _store_raw(
+        engine,
+        f"claim_owner = 'gone', claim_token = 'left', dispatch_started = true, claim_until = {lapsed}",
+        failing.id,
+    )
+
+    for threshold, publication, outcome, attempts in (
+        (10, dead, "retried", None),
+        (5, failing, "held", 7),
+    ):
+        _runtime._reset_for_testing()
+        outbox._reset_for_testing()
+        store = PostgresPublicationStore(engine=engine)
+        outbox.configure(
+            store,
+            JsonEventSerializer(),
+            claim_strategy="lease",
+            start_loop=False,
+            dead_letter_after_attempts=threshold,
+        )
+        _bootstrap_with_listener(record)
+        assert await outbox.force_retry(publication.id) == outcome
+        row = await store.find_by_id(publication.id)
+        assert row is not None
+        if attempts is None:
+            assert row.completed_at is not None
+        else:
+            assert (row.completed_at, row.attempt_count) == (None, attempts)
+    assert received == [1]
+
+
+async def test_retry_reopens_by_the_stored_dead_letter_flag(engine: Any) -> None:
+    await _assert_retry_reopens_by_the_stored_dead_letter_flag(
+        engine, "'2000-01-01 00:00:00.000000'"
+    )
+
+
+@pytest.mark.integration
+async def test_retry_reopens_by_the_stored_postgres_dead_letter_flag(pg_engine: Any) -> None:
+    await _assert_retry_reopens_by_the_stored_dead_letter_flag(
+        pg_engine, "'2000-01-01 00:00:00+00'"
+    )
+
+
+@pytest.mark.integration
+async def test_retry_reopens_by_the_stored_mysql_dead_letter_flag(mysql_url: str) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_retry_reopens_by_the_stored_dead_letter_flag(
+            mysql_engine, "'2000-01-01 00:00:00'"
+        )
+
+
 def _sqlite_timestamp_shapes() -> list[Any]:
     """Values another writer can store around the form the store writes, and
     random edits of that form."""
