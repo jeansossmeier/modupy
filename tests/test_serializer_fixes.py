@@ -25,7 +25,7 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field, make_dataclass
+from dataclasses import InitVar, dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -469,6 +469,67 @@ def test_non_dataclass_event_its_constructor_cannot_rebuild_fails_at_serialize(
         JsonEventSerializer().serialize(event)
 
 
+@dataclass(frozen=True)
+class MixedKeys:
+    by: dict[Any, int]
+
+
+@dataclass(frozen=True)
+class HoldsMixedKeys:
+    inner: MixedKeys
+
+
+@dataclass(frozen=True)
+class AnythingGoes:
+    anything: Any
+
+
+@dataclass
+class Seeded:
+    name: str
+    seed: InitVar[int]
+
+
+@dataclass
+class HoldsSeeded:
+    inner: Seeded
+
+
+@pytest.mark.parametrize(
+    ("event", "nearest"),
+    [
+        (MixedKeys({1: 1, "a": 2}), "by"),
+        (HoldsMixedKeys(MixedKeys({1: 1, "a": 2})), "by"),
+        (AnythingGoes({"k": {None: 1, "a": 2}}), "k"),
+        (DerivedAttribute("o-1"), "_created"),
+        (DroppedParameter("o-1", "n"), "note"),
+        (Seeded("n", seed=1), "seed"),
+        (HoldsSeeded(Seeded("n", seed=1)), "seed"),
+    ],
+    ids=[
+        "unsortable-keys",
+        "unsortable-nested",
+        "unsortable-under-any",
+        "extra-attribute",
+        "missing-parameter",
+        "initvar",
+        "initvar-nested",
+    ],
+)
+def test_a_refusal_names_the_event_type_and_the_nearest_field(event: Any, nearest: str) -> None:
+    with pytest.raises(TypeError) as excinfo:
+        JsonEventSerializer().serialize(event)
+
+    assert f" in field {nearest!r} of {_fqcn(type(event))}: " in str(excinfo.value)
+
+
+def test_a_dict_under_any_writes_a_rich_key_as_its_string_at_the_top_too() -> None:
+    key = UUID(int=1)
+
+    assert _round_trip(AnythingGoes({key: 1})).anything == {str(key): 1}
+    assert _round_trip(AnythingGoes({"k": {key: 1}})).anything == {"k": {str(key): 1}}
+
+
 # ---------------------------------------------------------------------------
 # Without an allowlist, event_type must name a class outside the standard
 # library
@@ -562,6 +623,96 @@ def test_unrestricted_deserialize_refuses_a_class_that_is_no_event_before_buildi
         JsonEventSerializer().deserialize(payload.encode(), _fqcn(AppFileHandler))
 
     assert victim.read_text() == "kept"
+
+
+@dataclass
+class DataBase:
+    path: str
+
+
+class TruncatingChild(DataBase):
+    def __init__(self, path: str) -> None:
+        Path(path).write_text("")
+        super().__init__(path)
+
+
+class UndecoratedChild(DataBase):
+    pass
+
+
+@pytest.mark.parametrize("cls", [TruncatingChild, UndecoratedChild], ids=["own-init", "no-init"])
+def test_unrestricted_deserialize_builds_a_dataclass_only_when_dataclass_processed_it(
+    cls: type, tmp_path: Path
+) -> None:
+    """A subclass the decorator did not process can add construction code without
+    an __init__ (a __post_init__, a __setattr__), so it is no dataclass here."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("kept")
+    payload = json.dumps({"path": str(victim)})
+
+    with (
+        pytest.warns(RuntimeWarning),
+        pytest.raises(TypeError, match="neither a dataclass nor marked @event"),
+    ):
+        JsonEventSerializer().deserialize(payload.encode(), _fqcn(cls))
+
+    assert victim.read_text() == "kept"
+
+
+@event
+@dataclass
+class MarkedBase:
+    path: str
+
+
+class UndecoratedMarkedChild(MarkedBase):
+    pass
+
+
+def test_unrestricted_deserialize_builds_an_undecorated_subclass_of_an_event() -> None:
+    with pytest.warns(RuntimeWarning):
+        decoded = JsonEventSerializer().deserialize(b'{"path":"p"}', _fqcn(UndecoratedMarkedChild))
+
+    assert type(decoded) is UndecoratedMarkedChild
+    assert decoded.path == "p"
+
+
+_meta_lookups: list[str] = []
+
+
+class _RecordingMeta(type):
+    def __getattribute__(cls, name: str) -> Any:
+        _meta_lookups.append(name)
+        return type.__getattribute__(cls, name)
+
+    def __getattr__(cls, name: str) -> Any:
+        if name == "__dataclass_fields__":
+            return {}
+        raise AttributeError(name)
+
+
+class MetaclassClaimsFields(metaclass=_RecordingMeta):
+    def __init__(self, **kwargs: Any) -> None:
+        raise AssertionError("built")
+
+    class Nested:
+        pass
+
+
+@pytest.mark.parametrize(
+    "cls", [MetaclassClaimsFields, MetaclassClaimsFields.Nested], ids=["itself", "nested-in-it"]
+)
+def test_unrestricted_deserialize_runs_no_class_code_before_refusing_a_class(cls: type) -> None:
+    event_type = _fqcn(cls)
+    _meta_lookups.clear()
+
+    with (
+        pytest.warns(RuntimeWarning),
+        pytest.raises(TypeError, match="neither a dataclass nor marked @event"),
+    ):
+        JsonEventSerializer().deserialize(b"{}", event_type)
+
+    assert _meta_lookups == []
 
 
 class UnmarkedPlain:

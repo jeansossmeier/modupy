@@ -224,7 +224,9 @@ The configured serializer governs outbox **storage** only. Broker
 **transport** is not pluggable: the wire format is fixed JSON
 (`JsonEventSerializer`), spoken identically by the direct publish path, the
 durable broker-route path, and the cross-process worker consumer — so a
-binary storage serializer (Avro, Protobuf) never leaks onto the wire.
+binary storage serializer (Avro, Protobuf) never leaks onto the wire. A
+publish whose broker route the wire format refuses fails before any local
+listener runs, outside a transaction as inside one.
 
 `event_type` is the fully-qualified class name recorded on the publication.
 Treat it as untrusted input whenever payloads can originate outside the
@@ -240,7 +242,11 @@ named like a standard-library module must therefore be listed), and one that
 resolves to anything but a class (a function), to a class the standard
 library defines that another module re-exports, or to a class that is
 neither a dataclass nor marked `@event` (a template engine, a file handler),
-raises `TypeError` before it is called. Any other module named by
+raises `TypeError` before any of its code runs, a metaclass's included. A
+subclass of a dataclass counts as a dataclass only when `@dataclass`
+decorated it too, since it can add construction code (an `__init__`, a
+`__post_init__`, a `__setattr__`); a subclass of an `@event` class counts as
+marked. Any other module named by
 `event_type` is still imported, running its import-time code, and any
 dataclass or `@event` class in it is instantiated with the payload's keys:
 the allowlist is the guard for untrusted payloads.
@@ -265,7 +271,7 @@ Fields decode by their annotations:
   on the instance after `__init__` ran, coerced by its annotation (assigned
   with `object.__setattr__`, so a frozen dataclass works too). An `InitVar`
   is not a field and its value is not stored: `serialize` raises `TypeError`
-  naming the class and field for an `InitVar` without a default, so the
+  naming the event type, the `InitVar` and its class for one without a default, so the
   failure surfaces at publish time rather than in the consuming process. An
   `InitVar` with a default is accepted and takes that default on decode. This
   applies to nested dataclasses too.
@@ -350,7 +356,7 @@ Fields decode by their annotations:
   field, an unparseable string or a dict in a `datetime`, `date`, `UUID`,
   `Decimal`, `int` or `float` field, an int, list or bool in a `UUID` field,
   a dataclass or dict whose fields its declared dataclass does not take, a
-  dict key its key type would not parse back), `serialize` raises
+  dict key a key type that is no union would not parse back), `serialize` raises
   `TypeError` instead, whatever error the decode would raise, naming the
   event type and the nearest field. That holds in an `Optional[X]` field and
   in an abstract collection that names no class but Enums and plain types
@@ -368,7 +374,9 @@ Fields decode by their annotations:
   as the `str` `"1"`, as in 0.13.2), and the `"null"` a `None` key becomes
   decodes back to `None` when the key type is optional and no other member
   takes it. An `Optional[str]` key cannot tell the two apart and keeps the
-  string `"null"`.
+  string `"null"`. A key no member of a union or `Optional` key type decodes
+  is sent and reaches the listener as its string, as in 0.13.2 (`"abc"` or
+  `1.5` in a `dict[Optional[int], X]`, `"bogus"` in a `dict[UUID | int, X]`).
 - Decode never truncates or drops a value: an `int` field holding `1.5`
   decodes as `1.5`, and a fixed-length tuple keeps items past its declared
   length, in their JSON form like `Any`. In a union of members of one class,

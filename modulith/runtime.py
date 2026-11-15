@@ -720,7 +720,12 @@ class Runtime:
         return outbox._store is not None and outbox._bound_session() is not None
 
     async def _route_to_broker_guarded(
-        self, event: Any, *, has_local_handler: bool, failed_modules: Collection[str] = ()
+        self,
+        event: Any,
+        *,
+        has_local_handler: bool,
+        failed_modules: Collection[str] = (),
+        route: tuple[str, bytes] | None = None,
     ) -> None:
         """``_maybe_route_to_broker`` + publish-span cleanup on failure.
 
@@ -730,7 +735,10 @@ class Runtime:
         """
         try:
             await self._maybe_route_to_broker(
-                event, has_local_handler=has_local_handler, failed_modules=failed_modules
+                event,
+                has_local_handler=has_local_handler,
+                failed_modules=failed_modules,
+                route=route,
             )
         except BaseException as exc:
             self._fire_publish_error(event, exc)
@@ -841,6 +849,15 @@ class Runtime:
             pm.hook.modulith_after_event_published(event=event, publication=publish_pub)
             return
 
+        # Resolve the route and its wire payload before any listener runs, as
+        # the transactional path does: a route the wire refuses then fails the
+        # publish before a listener's side effect, which a retry would repeat.
+        try:
+            route = self._direct_route(event, has_local_handler=True)
+        except BaseException as exc:
+            self._fire_publish_error(event, exc)
+            raise
+
         try:
             failures = await self._run_listeners(
                 event, handlers, payload=payload, event_type=event_type
@@ -862,11 +879,13 @@ class Runtime:
         # below) must not suppress it. No-op unless the event resolves to a
         # remote target (see _maybe_route_to_broker).
         failed = {self._listener_owners.get(h, self._hosted_module) for h, _ in failures}
-        await self._route_to_broker_guarded(
-            event,
-            has_local_handler=True,
-            failed_modules={module for module in failed if module is not None},
-        )
+        failed_modules = {module for module in failed if module is not None}
+        if route is not None or failed_modules:
+            # Without a route resolved above, only a failed co-hosted listener
+            # can still need one: the broker copy its module's consumer retries.
+            await self._route_to_broker_guarded(
+                event, has_local_handler=True, failed_modules=failed_modules, route=route
+            )
 
         pm.hook.modulith_after_event_published(event=event, publication=publish_pub)
 
@@ -1144,8 +1163,27 @@ class Runtime:
                 )
             return None
 
+    def _direct_route(
+        self, event: Any, *, has_local_handler: bool, listener_failed: bool = False
+    ) -> tuple[str, bytes] | None:
+        """The broker target and wire payload of a direct publish, or None when
+        the event stays in-process (``_broker_route_target``, ``_wire_payload``)."""
+        route = self._broker_route_target(
+            event, has_local_handler=has_local_handler, listener_failed=listener_failed
+        )
+        if route is None:
+            return None
+        target, optional = route
+        payload = self._wire_payload(event, optional=optional)
+        return None if payload is None else (target, payload)
+
     async def _maybe_route_to_broker(
-        self, event: Any, *, has_local_handler: bool, failed_modules: Collection[str] = ()
+        self,
+        event: Any,
+        *,
+        has_local_handler: bool,
+        failed_modules: Collection[str] = (),
+        route: tuple[str, bytes] | None = None,
     ) -> None:
         """Send an event to the broker when it crosses processes (direct path).
 
@@ -1154,17 +1192,17 @@ class Runtime:
         runtime persists the route via ``outbox.persist_broker_route`` instead
         and the send happens after commit (see ``publish``). ``failed_modules``
         are the hosted modules whose listener just raised (see
-        ``publisher_modules``).
+        ``publisher_modules``). ``route`` is the target and payload
+        ``_direct_route`` resolved before the listeners ran; without one it is
+        resolved here.
         """
-        route = self._broker_route_target(
-            event, has_local_handler=has_local_handler, listener_failed=bool(failed_modules)
-        )
         if route is None:
-            return
-        target, optional = route
-        payload = self._wire_payload(event, optional=optional)
-        if payload is None:
-            return
+            route = self._direct_route(
+                event, has_local_handler=has_local_handler, listener_failed=bool(failed_modules)
+            )
+            if route is None:
+                return
+        target, payload = route
         registry = self._broker_registry
         assert registry is not None  # _broker_route_target resolved a target
 
