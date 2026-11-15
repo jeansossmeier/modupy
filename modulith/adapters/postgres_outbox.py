@@ -45,7 +45,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import threading
 import weakref
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
@@ -825,9 +827,17 @@ class PostgresPublicationStore:
         # seen, mirroring db_broker.py's DatabaseBroker._used_loop_ref.
         self._used_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._cross_loop_warned = False
-        # A loop that opens a pooled connection outside the store (the
-        # application's own sessions on a shared engine) owns it too.
-        sa_event.listen(engine.sync_engine, "connect", self._note_connecting_loop)
+        # With a loop-bound driver, the loop whose pooled connections another
+        # loop must not touch, and the process it was seen in (see
+        # _claim_pool). A loop that opens a connection outside the store (the
+        # application's own sessions on a shared engine) claims the pool too.
+        self._owner_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
+        self._owner_pid = 0
+        self._owner_lock = threading.Lock()
+        self._connect_listener_target: Any = None
+        if engine.dialect.driver in _LOOP_BOUND_DRIVERS:
+            self._connect_listener_target = engine.sync_engine
+            sa_event.listen(engine.sync_engine, "connect", self._note_connecting_loop)
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite
         # (tests) has no row locking and would reject the clause, so gate on it.
         self._supports_skip_locked = engine.dialect.name == "postgresql"
@@ -862,41 +872,61 @@ class PostgresPublicationStore:
             sa_event.listen(Session, name, hook)
         _hook_installed = True
 
+    def _claim_pool(self, loop: asyncio.AbstractEventLoop) -> asyncio.AbstractEventLoop | None:
+        """Make ``loop`` the owner of this store's pooled connections, unless
+        another loop that still runs in this process owns them: return that
+        loop then. An owner that has stopped, been collected, or was seen
+        before a fork gives way, as no thread can be using its connections."""
+        pid = os.getpid()
+        with self._owner_lock:
+            owner = self._owner_loop_ref() if self._owner_loop_ref is not None else None
+            if owner is not None and self._owner_pid == pid:
+                if owner is loop:
+                    return None
+                if owner.is_running():
+                    return owner
+            self._owner_loop_ref = weakref.ref(loop)
+            self._owner_pid = pid
+            return None
+
     def _note_connecting_loop(self, dbapi_connection: Any, connection_record: Any) -> None:
-        """Pool ``connect`` listener: the first loop to open a connection
-        counts as the loop that uses this store's engine."""
+        """Pool ``connect`` listener for a loop-bound driver: the loop that
+        opens a connection claims the pool (see ``_claim_pool``)."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        if self._used_loop_ref is None or self._used_loop_ref() is None:
-            self._used_loop_ref = weakref.ref(loop)
+        self._claim_pool(loop)
+
+    def _remove_connect_listener(self) -> None:
+        target, self._connect_listener_target = self._connect_listener_target, None
+        if target is not None and sa_event.contains(target, "connect", self._note_connecting_loop):
+            sa_event.remove(target, "connect", self._note_connecting_loop)
 
     def _check_cross_loop_usage(self) -> None:
-        """Refuse or warn once when this store's engine is used from a second loop.
+        """Refuse a call from a second loop, or warn once about it.
 
         asyncpg, aiomysql and asyncmy connections only work on the loop that
-        opened them. While that loop still runs (on another thread), a call
-        from this loop is refused with ``RuntimeError`` before it touches a
-        pooled connection: using one would race the owning loop, and asyncpg
-        can then crash the process instead of raising. Once the first loop has
-        stopped, the call goes ahead and a pooled connection that loop opened
-        fails its first query with ``RuntimeError: ... attached to a different
-        loop``. On SQLite the ``AsyncAdaptedQueue`` binds to whichever loop
-        first blocks on it, and another loop that later waits for a free
-        connection raises ``RuntimeError: <Queue ...> is bound to a different
-        event loop``. The warning surfaces those hazards early instead of
-        leaving them to opaque failures.
+        opened them. While another loop that owns this store's pooled
+        connections still runs (on another thread), a call from this loop is
+        refused with ``RuntimeError`` before it touches the pool: using one
+        would race the owning loop, and asyncpg can then crash the process
+        instead of raising. The owner is the loop that last made a store call
+        or opened a pooled connection while no other owner ran (see
+        ``_claim_pool``); connections opened before the store existed are not
+        seen. Once the owner has stopped, a call from another loop goes ahead,
+        and a pooled connection the stopped loop opened fails its first query
+        with ``RuntimeError: ... attached to a different loop``. On SQLite the
+        ``AsyncAdaptedQueue`` binds to whichever loop first blocks on it, and
+        another loop that later waits for a free connection raises
+        ``RuntimeError: <Queue ...> is bound to a different event loop``. The
+        warning, the first time a store call comes from a loop other than the
+        first one that made a store call, surfaces those hazards early instead
+        of leaving them to opaque failures.
         """
         loop = asyncio.get_running_loop()
-        if self._used_loop_ref is None:
-            self._used_loop_ref = weakref.ref(loop)
-            return
-        bound_loop = self._used_loop_ref()
-        if bound_loop is loop:
-            return
         driver = self._engine.dialect.driver
-        if bound_loop is not None and bound_loop.is_running() and driver in _LOOP_BOUND_DRIVERS:
+        if driver in _LOOP_BOUND_DRIVERS and self._claim_pool(loop) is not None:
             raise RuntimeError(
                 "PostgresPublicationStore engine is in use on another running event "
                 f"loop, and {driver} connections only work on the loop that opened "
@@ -904,6 +934,12 @@ class PostgresPublicationStore:
                 "publish and dispatch for one store on one loop (await publish() "
                 "rather than publish_sync())."
             )
+        if self._used_loop_ref is None:
+            self._used_loop_ref = weakref.ref(loop)
+            return
+        bound_loop = self._used_loop_ref()
+        if bound_loop is loop:
+            return
         if bound_loop is None:
             # The first loop is gone, yet the pool's connections still belong
             # to it: this is another loop, so track the new one.
@@ -1954,9 +1990,7 @@ class PostgresPublicationStore:
         """
         global _active_store, _hook_installed
         self._disposed = True
-        sync_engine = self._engine.sync_engine
-        if sa_event.contains(sync_engine, "connect", self._note_connecting_loop):
-            sa_event.remove(sync_engine, "connect", self._note_connecting_loop)
+        self._remove_connect_listener()
         if self in _store_stack:
             _store_stack.remove(self)
         if _active_store is self:
@@ -1989,6 +2023,7 @@ def _reset_for_testing() -> None:
     for store in _store_stack:
         for task in list(store._inflight):
             _cancel_task_threadsafe(task)
+        store._remove_connect_listener()
     _store_stack.clear()
     _active_store = None
     if _hook_installed:

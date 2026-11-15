@@ -15,6 +15,7 @@ import gc
 import importlib.util
 import json
 import logging
+import os
 import threading
 import warnings
 from dataclasses import dataclass
@@ -928,6 +929,127 @@ async def test_a_second_loop_is_refused_while_a_loop_bound_drivers_first_loop_ru
             _stop_loop_on_a_thread(first, thread)
         await store.dispose()
         await engine.dispose()
+    assert not sa_event.contains(engine.sync_engine, "connect", store._note_connecting_loop)
+
+
+_UNREACHABLE_ASYNCPG = "postgresql+asyncpg://user:pw@127.0.0.1:1/db"
+
+
+async def test_a_stopped_first_loop_gives_way_to_the_loop_that_now_runs() -> None:
+    """A loop that called the store and then stopped, but is still alive,
+    hands the pool to the next loop that uses it. While that loop runs, a
+    call from a third loop is refused instead of reaching connections the
+    running loop opened, where asyncpg could crash the process."""
+    pytest.importorskip("asyncpg")
+    engine = create_async_engine(_UNREACHABLE_ASYNCPG)
+    store = PostgresPublicationStore(engine=engine)
+    stopped = asyncio.new_event_loop()
+    running, thread = _start_loop_on_a_thread()
+    try:
+
+        def call_then_stop() -> None:
+            with contextlib.suppress(OSError, OperationalError):
+                stopped.run_until_complete(store.count_open())
+
+        caller = threading.Thread(target=call_then_stop)
+        caller.start()
+        caller.join(timeout=10)
+        assert not stopped.is_running() and not stopped.is_closed()
+        with pytest.raises((OSError, OperationalError)):
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(store.count_open(), running))
+        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
+            await store.count_open()
+    finally:
+        _stop_loop_on_a_thread(running, thread)
+        stopped.close()
+        await store.dispose()
+        await engine.dispose()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_is_not_refused_over_its_parents_running_loop() -> None:
+    """In a child forked while the store's loop runs on a thread, the copy of
+    that loop still reports running, though no thread runs it there. The
+    child's own loop is let through, and fails to connect to port 1."""
+    pytest.importorskip("asyncpg")
+    engine = create_async_engine(_UNREACHABLE_ASYNCPG)
+    store = PostgresPublicationStore(engine=engine)
+    running, thread = _start_loop_on_a_thread()
+    try:
+        with pytest.raises((OSError, OperationalError)):
+            asyncio.run_coroutine_threadsafe(store.count_open(), running).result(10)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+            pid = os.fork()
+        if pid == 0:
+            code = 3
+            try:
+                engine.sync_engine.dispose(close=False)
+                asyncio.run(store.count_open())
+            except RuntimeError:
+                code = 2
+            except (OSError, OperationalError):
+                code = 0
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0, "0 = let through, 2 = refused"
+    finally:
+
+        async def close() -> None:
+            await store.dispose()
+            await engine.dispose()
+
+        asyncio.run_coroutine_threadsafe(close(), running).result(10)
+        _stop_loop_on_a_thread(running, thread)
+
+
+async def _assert_a_setup_loop_is_not_a_second_loop(url: str, caplog: Any) -> None:
+    """A setup loop creates the tables on the engine and disposes it before
+    the serving loop's first store call: only one loop ever called the
+    store, so the call is neither refused nor warned about."""
+    engine = create_async_engine(url)
+    store = PostgresPublicationStore(engine=engine)
+    try:
+
+        async def set_up() -> None:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            await engine.dispose()
+
+        setup = threading.Thread(target=_run_on_new_loop, args=(set_up,))
+        setup.start()
+        setup.join(timeout=30)
+        assert not setup.is_alive()
+        with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
+            assert await store.count_open() == 0
+        assert [r for r in caplog.records if _CROSS_LOOP_MSG in r.getMessage()] == []
+    finally:
+        await store.dispose()
+        await engine.dispose()
+
+
+async def test_a_setup_loop_that_only_used_the_engine_is_not_a_second_loop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _assert_a_setup_loop_is_not_a_second_loop(
+        f"sqlite+aiosqlite:///{tmp_path / 'outbox.db'}", caplog
+    )
+
+
+@pytest.mark.integration
+async def test_an_asyncpg_setup_loop_that_only_used_the_engine_is_not_a_second_loop(
+    postgres_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    await _assert_a_setup_loop_is_not_a_second_loop(postgres_url, caplog)
+
+
+def test_reset_for_testing_removes_the_connect_listener_of_a_store_never_disposed() -> None:
+    pytest.importorskip("asyncpg")
+    engine = create_async_engine(_UNREACHABLE_ASYNCPG)
+    store = PostgresPublicationStore(engine=engine)
+    assert sa_event.contains(engine.sync_engine, "connect", store._note_connecting_loop)
+    postgres_outbox._reset_for_testing()
     assert not sa_event.contains(engine.sync_engine, "connect", store._note_connecting_loop)
 
 

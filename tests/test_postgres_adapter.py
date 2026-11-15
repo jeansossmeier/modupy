@@ -702,6 +702,7 @@ async def test_skip_locked_enabled_only_on_postgres() -> None:
 
     class _StubDialect:
         name = "postgresql"
+        driver = "asyncpg"
 
     class _StubEngine:
         dialect = _StubDialect()
@@ -939,6 +940,7 @@ async def test_try_lock_publication_closes_connection_on_execute_error(
 
     class _StubDialect:
         name = "postgresql"
+        driver = "asyncpg"
 
     class _RaisingConn:
         def __init__(self) -> None:
@@ -991,6 +993,7 @@ async def test_try_lock_publication_does_not_leave_an_open_transaction(
 
     class _StubDialect:
         name = "postgresql"
+        driver = "asyncpg"
 
     class _FakeConn:
         def __init__(self) -> None:
