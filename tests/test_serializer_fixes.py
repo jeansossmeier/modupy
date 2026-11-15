@@ -25,7 +25,7 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field, make_dataclass
+from dataclasses import InitVar, dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -467,6 +467,67 @@ def test_non_dataclass_event_its_constructor_cannot_rebuild_fails_at_serialize(
 ) -> None:
     with pytest.raises(TypeError, match=match):
         JsonEventSerializer().serialize(event)
+
+
+@dataclass(frozen=True)
+class MixedKeys:
+    by: dict[Any, int]
+
+
+@dataclass(frozen=True)
+class HoldsMixedKeys:
+    inner: MixedKeys
+
+
+@dataclass(frozen=True)
+class AnythingGoes:
+    anything: Any
+
+
+@dataclass
+class Seeded:
+    name: str
+    seed: InitVar[int]
+
+
+@dataclass
+class HoldsSeeded:
+    inner: Seeded
+
+
+@pytest.mark.parametrize(
+    ("event", "nearest"),
+    [
+        (MixedKeys({1: 1, "a": 2}), "by"),
+        (HoldsMixedKeys(MixedKeys({1: 1, "a": 2})), "by"),
+        (AnythingGoes({"k": {None: 1, "a": 2}}), "k"),
+        (DerivedAttribute("o-1"), "_created"),
+        (DroppedParameter("o-1", "n"), "note"),
+        (Seeded("n", seed=1), "seed"),
+        (HoldsSeeded(Seeded("n", seed=1)), "seed"),
+    ],
+    ids=[
+        "unsortable-keys",
+        "unsortable-nested",
+        "unsortable-under-any",
+        "extra-attribute",
+        "missing-parameter",
+        "initvar",
+        "initvar-nested",
+    ],
+)
+def test_a_refusal_names_the_event_type_and_the_nearest_field(event: Any, nearest: str) -> None:
+    with pytest.raises(TypeError) as excinfo:
+        JsonEventSerializer().serialize(event)
+
+    assert f" in field {nearest!r} of {_fqcn(type(event))}: " in str(excinfo.value)
+
+
+def test_a_dict_under_any_writes_a_rich_key_as_its_string_at_the_top_too() -> None:
+    key = UUID(int=1)
+
+    assert _round_trip(AnythingGoes({key: 1})).anything == {str(key): 1}
+    assert _round_trip(AnythingGoes({"k": {key: 1}})).anything == {"k": {str(key): 1}}
 
 
 # ---------------------------------------------------------------------------

@@ -271,7 +271,7 @@ Fields decode by their annotations:
   on the instance after `__init__` ran, coerced by its annotation (assigned
   with `object.__setattr__`, so a frozen dataclass works too). An `InitVar`
   is not a field and its value is not stored: `serialize` raises `TypeError`
-  naming the class and field for an `InitVar` without a default, so the
+  naming the event type, the `InitVar` and its class for one without a default, so the
   failure surfaces at publish time rather than in the consuming process. An
   `InitVar` with a default is accepted and takes that default on decode. This
   applies to nested dataclasses too.

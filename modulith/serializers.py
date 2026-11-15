@@ -46,8 +46,8 @@ together such as ``1`` and ``"a"``), one its declared type's decode would
 reject (``Decimal("1.5")`` in an ``int`` field, a non-member in an Enum
 field, an int or a dict in a ``UUID`` field, a dataclass or dict whose
 fields its declared dataclass does not take, a dict key a key type that is
-no union would not parse back), also under ``Optional`` or in an abstract collection that
-names no class but Enums and plain types, a virtual subclass, an
+no union would not parse back), also under ``Optional`` or in an abstract
+collection that names no class but Enums and plain types, a virtual subclass, an
 ``InitVar`` without a default, or a non-dataclass event whose constructor
 rejects its attributes. A few of these 0.13.2 sent and delivered;
 MIGRATION_GUIDE.md lists them.
@@ -168,11 +168,11 @@ def _stored_fields(obj: Any) -> tuple[dataclasses.Field[Any], ...]:
             and pseudo.default is dataclasses.MISSING
             and pseudo.default_factory is dataclasses.MISSING
         ):
-            raise TypeError(
-                f"cannot JSON-serialize {type(obj).__name__}: InitVar field "
-                f"{pseudo.name!r} has no default, so its value is not stored and the "
-                "event could not be rebuilt on decode; give it a default or make it a "
-                "regular field"
+            raise _RefusedValue(
+                "InitVar",
+                f"it has no default, so its value is not stored and {type(obj).__qualname__} "
+                "could not be rebuilt on decode; give it a default or make it a regular field",
+                field=pseudo.name,
             )
     return dataclasses.fields(obj)
 
@@ -225,8 +225,20 @@ def _to_jsonable(obj: Any) -> Any:
     if isinstance(obj, (list, tuple, set, frozenset)):
         return [_to_jsonable(v) for v in obj]
     if isinstance(obj, dict):
-        return {_encode_dict_key(k): _to_jsonable(v) for k, v in obj.items()}
+        return _sortable({_encode_dict_key(k): _to_jsonable(v) for k, v in obj.items()})
     raise _RefusedValue(type(obj).__name__, "JSON has no form for it")
+
+
+def _sortable(encoded: dict[Any, Any]) -> dict[Any, Any]:
+    """``encoded``, refused when its keys do not sort together, as ``serialize`` writes them sorted."""
+    try:
+        sorted(encoded)
+    except TypeError as exc:
+        kinds = " and ".join(sorted({type(key).__name__ for key in encoded}))
+        raise _RefusedValue(
+            f"a dict with {kinds} keys", f"they do not sort together ({exc})"
+        ) from None
+    return encoded
 
 
 def _encode_dict_key(key: Any) -> Any:
@@ -529,10 +541,12 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
     if hint is None or hint is Any or hint is object:
         checked = False  # decode hands a value with no type over as parsed JSON
         if hint is not None and isinstance(obj, dict):  # 0.13.2's bytes: values by own type
-            return {
-                key: _encode_field(key, value, None, tag_unions, checked)
-                for key, value in obj.items()
-            }
+            return _sortable(
+                {
+                    _encode_dict_key(key): _encode_field(key, value, None, tag_unions, checked)
+                    for key, value in obj.items()
+                }
+            )
         hint = None
     origin = typing.get_origin(hint)
     if origin is Union or origin is types.UnionType:
@@ -602,7 +616,7 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
                         f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
                     ) from None
             encoded[wire_key] = _to_jsonable_typed(value, value_hint, tag_unions, checked)
-        return encoded
+        return _sortable(encoded)
     if isinstance(hint, type) and isinstance(obj, dict):
         # Decode builds a dataclass from the dict and rejects it in a field it
         # parses (an int, a UUID, an Enum); any other class gets it as parsed JSON.
@@ -610,10 +624,14 @@ def _to_jsonable_typed(obj: Any, hint: Any, tag_unions: bool = True, checked: bo
             dataclasses.is_dataclass(hint) or hint in _DECODE_MAY_REJECT or issubclass(hint, Enum)
         )
         hints = _event_hints(hint)
-        encoded = {
-            key: _encode_field(key, value, hints.get(key), tag_unions, rebuilt)
-            for key, value in obj.items()
-        }
+        encoded = _sortable(
+            {
+                _encode_dict_key(key): _encode_field(
+                    key, value, hints.get(key), tag_unions, rebuilt
+                )
+                for key, value in obj.items()
+            }
+        )
         if rebuilt:
             _check_decodes(obj, encoded, hint)
         return encoded
@@ -1163,12 +1181,35 @@ def _check_rebuildable(cls: type, attrs: dict[str, Any]) -> None:
     try:
         signature.bind(**attrs)
     except TypeError as exc:
-        raise TypeError(
-            f"cannot JSON-serialize {cls.__name__}: deserialize rebuilds it as "
-            f"{cls.__name__}(**attributes), and its constructor rejects those attributes "
-            f"({exc}); make each instance attribute an __init__ parameter of the same "
-            "name, or make the event a dataclass"
+        raise _RefusedValue(
+            cls.__qualname__,
+            f"deserialize rebuilds it as {cls.__qualname__}(**attributes), and its "
+            f"constructor rejects those attributes ({exc}); make each instance attribute an "
+            "__init__ parameter of the same name, or make the event a dataclass",
+            field=_unbound_name(signature, attrs),
         ) from None
+
+
+def _unbound_name(signature: inspect.Signature, attrs: dict[str, Any]) -> str | None:
+    """The attribute ``cls(**attrs)`` cannot pass by name, else the required
+    parameter no attribute fills."""
+    params = signature.parameters
+    takes_any = any(p.kind is p.VAR_KEYWORD for p in params.values())
+    for name in attrs:
+        if name in params:
+            if params[name].kind is inspect.Parameter.POSITIONAL_ONLY:
+                return name
+        elif not takes_any:
+            return name
+    variadic = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    return next(
+        (
+            name
+            for name, p in params.items()
+            if name not in attrs and p.default is p.empty and p.kind not in variadic
+        ),
+        None,
+    )
 
 
 class JsonEventSerializer:
@@ -1254,21 +1295,17 @@ class JsonEventSerializer:
         Keys are sorted for stable, diffable output in the outbox table.
         """
         cls = type(event)
-        if dataclasses.is_dataclass(event) and not isinstance(event, type):
-            raw = {f.name: getattr(event, f.name) for f in _stored_fields(event)}
-        else:
-            raw = _instance_attrs(event)
-            _check_rebuildable(cls, raw)
-        hints = _event_hints(cls)
         try:
+            if dataclasses.is_dataclass(event) and not isinstance(event, type):
+                raw = {f.name: getattr(event, f.name) for f in _stored_fields(event)}
+            else:
+                raw = _instance_attrs(event)
+                _check_rebuildable(cls, raw)
+            hints = _event_hints(cls)
             encoded = {key: _encode_field(key, value, hints.get(key)) for key, value in raw.items()}
         except _RefusedValue as exc:
             raise TypeError(str(exc.at(event=_event_type_name(cls)))) from None
-        try:
-            text = json.dumps(encoded, separators=(",", ":"), sort_keys=True)
-        except TypeError as exc:  # sort_keys: a dict's keys do not sort together
-            raise TypeError(f"cannot JSON-serialize {_event_type_name(cls)}: {exc}") from None
-        return text.encode("utf-8")
+        return json.dumps(encoded, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
     def check_payload_size(self, data: bytes, operation: str) -> None:
         """Raise ``ConfigurationError`` when ``data`` exceeds ``max_payload_bytes``.
