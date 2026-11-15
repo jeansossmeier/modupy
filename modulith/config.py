@@ -511,7 +511,9 @@ def _sqlalchemy_url(url: Any) -> Any:
     """``make_url``, reading a URL string as SQLAlchemy 2.1 does on 2.0 too: with
     its database name percent-decoded, so "%40" there is an "@". A port that is
     not a number raises a ValueError that leaves its text out, as SQLAlchemy's
-    does not: a password written without "@host" after it is read as the port."""
+    does not: a password written without "@host" after it is read as the port.
+    A SQLite path whose decoded file does not exist while the path as written
+    names one raises a ConfigurationError: SQLite would create it empty."""
     from sqlalchemy.engine import make_url
 
     if not isinstance(url, str):
@@ -523,8 +525,25 @@ def _sqlalchemy_url(url: Any) -> Any:
     if parsed is None:
         # Raised outside the handler, so SQLAlchemy's error is not its __context__.
         raise ValueError("the URL's port is not a number")
-    if parsed.database and not _sqlalchemy_decodes_database():
-        parsed = parsed.set(database=unquote(parsed.database))
+    written = parsed.database
+    if written and not _sqlalchemy_decodes_database():
+        parsed = parsed.set(database=unquote(written))
+    elif written and "%" in url:
+        written = _sqlalchemy_url_as_written(url).database
+    if (
+        written
+        and parsed.database
+        and written != parsed.database
+        and parsed.get_backend_name() == "sqlite"
+        and "uri" not in parsed.query  # SQLite decodes a URI's path itself
+        and os.path.exists(written)
+        and not os.path.exists(parsed.database)
+    ):
+        raise ConfigurationError(
+            f"the SQLite file {parsed.database} does not exist, but {written} does: "
+            '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
+            'reads it; write a literal "%" as "%25" to open that file'
+        )
     return parsed
 
 

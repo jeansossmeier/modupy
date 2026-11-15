@@ -78,3 +78,48 @@ def test_migrate_creates_the_database_a_percent_encoded_at_names(tmp_path: Path)
 
     assert result.exit_code == 0, result.output
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a@b.db"]
+
+
+def test_a_database_broker_refuses_a_sqlite_path_that_now_names_another_file(
+    tmp_path: Path,
+) -> None:
+    """0.13.2 on SQLAlchemy 2.0 opened "lit%40.db" as written. Decoded, as 2.1
+    reads it, the path names "lit@.db", which SQLite would create empty."""
+    from modulith.adapters.db_broker import DatabaseBroker
+
+    (tmp_path / "lit%40.db").write_bytes(b"")
+
+    with pytest.raises(ConfigurationError, match='write a literal "%" as "%25"'):
+        DatabaseBroker(url=f"sqlite+aiosqlite:///{tmp_path}/lit%40.db")
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["lit%40.db"]
+
+
+def test_migrate_refuses_a_sqlite_path_that_now_names_another_file(tmp_path: Path) -> None:
+    from modulith.cli import app
+
+    (tmp_path / "lit%40.db").write_bytes(b"")
+
+    result = CliRunner().invoke(app, ["migrate", "--url", f"sqlite:///{tmp_path}/lit%40.db"])
+
+    assert result.exit_code == 1, result.output
+    assert 'write a literal "%" as "%25"' in result.stderr
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["lit%40.db"]
+
+
+@pytest.mark.parametrize("existing", ["lit@.db", None])
+def test_a_sqlite_path_that_decodes_to_an_existing_file_or_to_no_old_one_is_opened(
+    tmp_path: Path, existing: str | None
+) -> None:
+    from modulith.config import _sqlalchemy_url
+
+    (tmp_path / "lit%40.db").write_bytes(b"")
+    if existing:
+        (tmp_path / existing).write_bytes(b"")
+    else:
+        (tmp_path / "lit%40.db").unlink()
+
+    parsed = _sqlalchemy_url(f"sqlite+aiosqlite:///{tmp_path}/lit%40.db")
+
+    assert parsed.database == f"{tmp_path}/lit@.db"
