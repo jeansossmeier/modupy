@@ -1244,6 +1244,87 @@ def test_fastapi_calls_the_field_types_of_a_dataclass_namedtuple_or_model(make_f
     assert "imports type(s) Tool, Widget from inventory" in violations[0].message
 
 
+def test_a_dependency_class_s_fields_follow_aliases_subclasses_and_field_defaults(
+    make_fake_app,
+) -> None:
+    """An aliased ``BaseModel`` or pydantic ``dataclass``, a model's subclass in
+    the file, and a ``field(default=Depends())`` read like the plain spellings;
+    a ``field(init=False)`` and a model's private ``_name`` are no parameters."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from dataclasses import dataclass, field
+        from typing import Annotated
+
+        from fastapi import Depends
+        from pydantic import BaseModel as Model
+        from pydantic.dataclasses import dataclass as pdc
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo, Foxtrot
+
+        class Base(Model):
+            alpha: Annotated[Alpha, Depends()]
+
+        class Params(Base):
+            bravo: Annotated[Bravo, Depends()]
+            _echo: Annotated[Echo, Depends()]
+
+        @pdc
+        class Paging:
+            charlie: Annotated[Charlie, Depends()]
+
+        @dataclass
+        class Filters:
+            delta: Delta = field(default=Depends())
+            foxtrot: Annotated[Foxtrot, Depends()] = field(init=False)
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Echo, Foxtrot from inventory" in violations[0].message
+
+
+def test_fastapi_s_own_markers_decide_and_a_marker_default_beside_depends_refuses(
+    make_fake_app,
+) -> None:
+    """FastAPI's ``Query`` decides, not a class of the file's that takes its
+    name, and a marker held in a module variable counts too. A ``Query()``,
+    ``Body()`` or pydantic ``Field()`` default beside an ``Annotated``
+    ``Depends()``, or a last ``params.Param()``, is a route FastAPI refuses.
+    A ``Union`` of one member, repeated or not, is that member."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated, Union
+
+        import fastapi
+        from fastapi import Body, Depends, params
+        from pydantic import Field
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf, Hotel, India
+
+        class Query: ...
+
+        q = fastapi.Query()
+        dep = Depends()
+
+        def a(alpha: Annotated[Alpha, Depends(), Query()], bravo: Annotated[Bravo, dep]): ...
+
+        def b(charlie: Annotated[Charlie, Depends(), q]): ...
+
+        def c(delta: Annotated[Delta, Depends()] = fastapi.Query(), echo: Annotated[Echo, Depends()] = Field()): ...
+
+        def d(golf: Annotated[Golf, Depends(), params.Param()], foxtrot: Annotated[Foxtrot, Depends()] = Body()): ...
+
+        def e(hotel: Union[Hotel, Hotel] = Depends(), india: Union[India,] = Depends()): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert (
+        "imports type(s) Charlie, Delta, Echo, Foxtrot, Golf from inventory"
+        in violations[0].message
+    )
+
+
 def test_a_class_shortcut_name_the_file_rebinds_is_not_fastapis(make_fake_app) -> None:
     """``from fastapi import Depends`` then the file's own ``def Depends`` or
     ``Security = ...``: the call is the file's, so the type stays annotation-only."""

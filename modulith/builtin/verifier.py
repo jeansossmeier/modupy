@@ -1216,12 +1216,17 @@ class _NameUsageCollector(ast.NodeVisitor):
     def __init__(self) -> None:
         self.runtime_names: set[str] = set()
         self._tc_aliases: set[str] = {"TYPE_CHECKING"}
-        self._class_shortcuts: set[str] = set()
-        self._fields_are_parameters = False
+        self._origins: dict[str, str] = {}
+        self._module_calls: dict[str, ast.Call] = {}
+        self._field_classes: dict[ast.ClassDef, bool] = {}
+        # Whether the class being visited is one of ``_field_classes`` and a model, or None.
+        self._field_class: bool | None = None
 
     def visit_Module(self, node: ast.Module) -> None:
         # Read up front: FastAPI resolves a parameter's annotation once the module has run.
-        self._class_shortcuts = _fastapi_class_shortcuts(node)
+        self._origins = _import_origins(node)
+        self._module_calls = _module_calls(node)
+        self._field_classes = _init_field_classes(node, self._origins)
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -1256,7 +1261,7 @@ class _NameUsageCollector(ast.NodeVisitor):
             for item in (_annotated_items(node) or [])[1:]:
                 self.visit(item)
         if parameter and (
-            called := _shortcut_called_type(annotation, default, self._class_shortcuts)
+            called := _shortcut_called_type(annotation, default, self._origins, self._module_calls)
         ):
             self.visit(called)
 
@@ -1278,10 +1283,10 @@ class _NameUsageCollector(ast.NodeVisitor):
             if arg is not None:
                 self._visit_annotation(arg.annotation, defaults.get(arg), parameter=True)
         self._visit_annotation(node.returns)
-        outer, self._fields_are_parameters = self._fields_are_parameters, False
+        outer, self._field_class = self._field_class, None
         for stmt in node.body:
             self.visit(stmt)
-        self._fields_are_parameters = outer
+        self._field_class = outer
 
     visit_FunctionDef = _visit_function
     visit_AsyncFunctionDef = _visit_function
@@ -1289,16 +1294,18 @@ class _NameUsageCollector(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         # A dataclass's, NamedTuple's or pydantic model's fields are the
         # parameters of its ``__init__``, which FastAPI reads for a dependency.
-        outer, self._fields_are_parameters = (
-            self._fields_are_parameters,
-            _fields_are_parameters(node),
-        )
+        outer, self._field_class = self._field_class, self._field_classes.get(node)
         self.generic_visit(node)
-        self._fields_are_parameters = outer
+        self._field_class = outer
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         # The annotation is a type position; the assigned value (if any) is runtime.
-        self._visit_annotation(node.annotation, node.value, parameter=self._fields_are_parameters)
+        parameter, default = (
+            (False, None)
+            if self._field_class is None
+            else _init_parameter(node, self._field_class, self._origins)
+        )
+        self._visit_annotation(node.annotation, default, parameter=parameter)
         if node.value is not None:
             self.visit(node.value)
 
@@ -1549,21 +1556,44 @@ def _before_getattr(node: ast.expr, length: int) -> int | None:
     return found
 
 
+_FASTAPI_MODULES = ("fastapi", "fastapi.params", "fastapi.param_functions")
 _CLASS_SHORTCUTS = tuple(
-    f"{module}.{name}"
-    for module in ("fastapi", "fastapi.params", "fastapi.param_functions")
-    for name in ("Depends", "Security")
+    f"{module}.{name}" for module in _FASTAPI_MODULES for name in ("Depends", "Security")
 )
-# FastAPI's other parameter markers: the last marker in ``Annotated`` decides.
-_PARAMETER_MARKERS = frozenset({"Query", "Path", "Header", "Cookie", "Body", "Form", "File"})
+# FastAPI's markers of a parameter: the last one in ``Annotated`` decides.
+_PARAMETER_MARKERS = (
+    *_CLASS_SHORTCUTS,
+    *(
+        f"{module}.{name}"
+        for module in _FASTAPI_MODULES
+        for name in ("Query", "Path", "Header", "Cookie", "Body", "Form", "File")
+    ),
+    "fastapi.params.Param",
+)
+_PYDANTIC_FIELDS = ("pydantic.Field", "pydantic.fields.Field")
+_FIELD_FUNCTIONS = ("dataclasses.field", *_PYDANTIC_FIELDS)
+_DATACLASS_DECORATORS = ("dataclasses.dataclass", "pydantic.dataclasses.dataclass")
+_MODEL_BASES = ("pydantic.BaseModel", "pydantic.main.BaseModel")
+_NAMED_TUPLE_BASES = ("typing.NamedTuple", "typing_extensions.NamedTuple")
+_IMPORT_ORIGINS = (
+    *_PARAMETER_MARKERS,
+    *_FIELD_FUNCTIONS,
+    *_DATACLASS_DECORATORS,
+    *_MODEL_BASES,
+    *_NAMED_TUPLE_BASES,
+)
 
 
-def _fastapi_class_shortcuts(tree: ast.Module) -> set[str]:
-    """How *tree* spells FastAPI's ``Depends`` and ``Security``, from the
-    package or the ``params`` and ``param_functions`` modules that define
-    them, through each name its imports bind, a star import's too (they
-    define no ``__all__``). A name the file also binds otherwise is not
-    FastAPI's, and a re-export by another module is not seen."""
+def _import_origins(tree: ast.Module) -> dict[str, str]:
+    """How *tree* spells each name of ``_IMPORT_ORIGINS`` (FastAPI's
+    parameter markers from the package or the ``params`` and
+    ``param_functions`` modules that define them, the field helpers of
+    ``dataclasses`` and pydantic, and what makes a class's fields its
+    ``__init__``'s parameters), each spelling mapped to that name, through
+    each name its imports bind, a star import's too (FastAPI's modules define
+    no ``__all__``; the others list these names in theirs). A name the file
+    also binds otherwise is not the import's, and a re-export by another
+    module is not seen."""
     bound: list[tuple[str, str]] = []  # (name, what an import binds it to)
     rebound: set[str] = set()
     for node in ast.walk(tree):
@@ -1572,9 +1602,9 @@ def _fastapi_class_shortcuts(tree: ast.Module) -> set[str]:
             for alias in node.names:
                 if alias.name == "*":
                     bound += [
-                        (shortcut.rpartition(".")[2], shortcut)
-                        for shortcut in _CLASS_SHORTCUTS
-                        if module and shortcut.rpartition(".")[0] == module
+                        (origin.rpartition(".")[2], origin)
+                        for origin in _IMPORT_ORIGINS
+                        if module and origin.rpartition(".")[0] == module
                     ]
                 else:
                     bound.append((alias.asname or alias.name, f"{module}.{alias.name}"))
@@ -1587,24 +1617,61 @@ def _fastapi_class_shortcuts(tree: ast.Module) -> set[str]:
         elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
             rebound.add(node.id)
 
-    def spellings(name: str, target: str) -> set[str]:
+    def spellings(name: str, target: str) -> dict[str, str]:
         return {
-            name + shortcut[len(target) :]
-            for shortcut in _CLASS_SHORTCUTS
-            if shortcut == target or shortcut.startswith(f"{target}.")
+            name + origin[len(target) :]: origin
+            for origin in _IMPORT_ORIGINS
+            if origin == target or origin.startswith(f"{target}.")
         }
 
     rebound.update(name for name, target in bound if not spellings(name, target))
-    return {s for name, target in bound if name not in rebound for s in spellings(name, target)}
+    return {
+        spelling: origin
+        for name, target in bound
+        if name not in rebound
+        for spelling, origin in spellings(name, target).items()
+    }
 
 
-def _is_class_shortcut(node: ast.expr | None, shortcuts: Collection[str]) -> bool:
+def _origin(node: ast.expr, origins: Mapping[str, str]) -> str | None:
+    """The name of ``_IMPORT_ORIGINS`` the dotted name *node* spells, by
+    *origins* (see ``_import_origins``), or None."""
+    return origins.get(".".join(_dotted_ast_name(node) or []))
+
+
+def _module_calls(tree: ast.Module) -> dict[str, ast.Call]:
+    """The call each name holds that *tree* binds once, by ``name = <call>``
+    in its body: FastAPI reads such a name in ``Annotated`` as that call's value."""
+    bound: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bound[node.id] += 1
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            bound[node.name] += 1
+        elif isinstance(node, ast.alias):
+            bound[(node.asname or node.name).partition(".")[0]] += 1
+        elif isinstance(node, ast.arg):
+            bound[node.arg] += 1
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound[node.name] += 1
+        elif isinstance(node, ast.match_case):
+            bound.update(_capture_names(node.pattern))
+    return {
+        stmt.targets[0].id: stmt.value
+        for stmt in tree.body
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and isinstance(stmt.value, ast.Call)
+        and bound[stmt.targets[0].id] == 1
+    }
+
+
+def _is_class_shortcut(node: ast.Call | None, origins: Mapping[str, str]) -> bool:
     """FastAPI's ``Depends()`` or ``Security()`` with no dependency (or
     ``None``), which makes FastAPI call the parameter's annotated class.
-    *shortcuts* are the spellings of those two (see ``_fastapi_class_shortcuts``)."""
-    if not (
-        isinstance(node, ast.Call) and ".".join(_dotted_ast_name(node.func) or []) in shortcuts
-    ):
+    *origins* maps the file's spellings to what they import (see ``_import_origins``)."""
+    if node is None or _origin(node.func, origins) not in _CLASS_SHORTCUTS:
         return False
     given = [*node.args[:1], *(k.value for k in node.keywords if k.arg == "dependency")]
     return all(isinstance(value, ast.Constant) and value.value is None for value in given)
@@ -1628,14 +1695,55 @@ def _forward_references(annotation: ast.expr) -> list[tuple[str, int]]:
     return [text for child in children for text in _forward_references(child)]
 
 
-def _fields_are_parameters(node: ast.ClassDef) -> bool:
-    """Whether *node*'s annotated fields are its ``__init__``'s parameters: a
-    ``@dataclass`` (``dataclasses``' or pydantic's), or a class whose base is
-    ``NamedTuple`` or pydantic's ``BaseModel`` by name."""
-    decorators = [d.func if isinstance(d, ast.Call) else d for d in node.decorator_list]
-    return any((_dotted_ast_name(d) or [""])[-1] == "dataclass" for d in decorators) or any(
-        (_dotted_ast_name(base) or [""])[-1] in ("NamedTuple", "BaseModel") for base in node.bases
-    )
+def _init_field_classes(tree: ast.Module, origins: Mapping[str, str]) -> dict[ast.ClassDef, bool]:
+    """The classes of *tree* whose annotated fields are their ``__init__``'s
+    parameters, each mapped to whether it is a pydantic model: one decorated
+    ``@dataclass`` (``dataclasses``' or pydantic's), or with a base that is
+    ``NamedTuple``, pydantic's ``BaseModel`` or a model the file defines.
+    *origins* maps the file's spellings to what they import (see ``_import_origins``)."""
+    found: dict[ast.ClassDef, bool] = {}
+    models: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        bases = [_origin(base, origins) for base in node.bases]
+        decorators = [d.func if isinstance(d, ast.Call) else d for d in node.decorator_list]
+        if any(base in _MODEL_BASES for base in bases) or any(
+            isinstance(base, ast.Name) and base.id in models for base in node.bases
+        ):
+            models.add(node.name)
+            found[node] = True
+        elif any(base in _NAMED_TUPLE_BASES for base in bases) or any(
+            _origin(d, origins) in _DATACLASS_DECORATORS for d in decorators
+        ):
+            found[node] = False
+    return found
+
+
+def _init_parameter(
+    node: ast.AnnAssign, model: bool, origins: Mapping[str, str]
+) -> tuple[bool, ast.expr | None]:
+    """Whether field *node* of a class whose fields are its ``__init__``'s
+    parameters is one (not a pydantic *model*'s private ``_`` field, nor a
+    dataclass's ``field(init=False)``), and the default it has there: a
+    ``field()``'s or ``Field()``'s ``default``, not the call."""
+    if not isinstance(node.target, ast.Name) or (model and node.target.id.startswith("_")):
+        return False, None
+    value = node.value
+    if isinstance(value, ast.Call) and _origin(value.func, origins) in _FIELD_FUNCTIONS:
+        if not model and any(
+            k.arg == "init" and isinstance(k.value, ast.Constant) and k.value.value is False
+            for k in value.keywords
+        ):
+            return False, None
+        given = [*value.args[:1], *(k.value for k in value.keywords if k.arg == "default")]
+        value = given[-1] if given else None
+    return True, value
+
+
+def _subscript_items(node: ast.Subscript) -> list[ast.expr]:
+    """The items of ``X[a, b]`` or of ``X[a]``."""
+    return node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
 
 
 def _annotated_items(node: ast.AST) -> list[ast.expr] | None:
@@ -1651,16 +1759,31 @@ def _annotated_items(node: ast.AST) -> list[ast.expr] | None:
 
 
 def _shortcut_called_type(
-    annotation: ast.expr, default: ast.expr | None, shortcuts: Collection[str]
+    annotation: ast.expr,
+    default: ast.expr | None,
+    origins: Mapping[str, str],
+    calls: Mapping[str, ast.Call],
 ) -> ast.expr | None:
     """The class FastAPI calls for a parameter annotated *annotation* (unquoted)
     whose dependency is its class shortcut, or None. The parameter's marker is
-    the last ``Depends``, ``Security``, ``Query``-like or ``Body``-like call in
-    the metadata, an ``Annotated`` in the first argument merged in and a
-    one-member ``Union`` collapsed as Python does, or else a ``Depends`` or
-    ``Security`` *default*; FastAPI refuses a route with both. FastAPI calls a
-    subscripted type's generic, and no ``Optional`` or union; it never resolves
-    a quoted type inside the annotation."""
+    the last of FastAPI's markers in the metadata, an ``Annotated`` in the
+    first argument merged in and a ``Union`` of one type (repeated or not)
+    collapsed as Python does, or else a ``Depends`` or ``Security`` *default*;
+    FastAPI refuses a route with a marker in both, or with one in the metadata
+    and a pydantic ``Field()`` default. A marker is a call, or a name *calls*
+    holds one by (see ``_module_calls``); *origins* maps the file's spellings
+    to what they import (see ``_import_origins``). FastAPI calls a subscripted
+    type's generic, and no ``Optional`` or union; it never resolves a quoted
+    type inside the annotation."""
+
+    def call(node: ast.expr | None) -> ast.Call | None:
+        if isinstance(node, ast.Name):
+            node = calls.get(node.id, node)
+        return node if isinstance(node, ast.Call) else None
+
+    def origin(node: ast.expr | None) -> str | None:
+        return _origin(found.func, origins) if (found := call(node)) else None
+
     called = annotation
     metadata: list[ast.expr] = []
     while True:
@@ -1668,28 +1791,16 @@ def _shortcut_called_type(
             called, metadata = items[0], [*items[1:], *metadata]
         elif (
             isinstance(called, ast.Subscript)
-            and not isinstance(called.slice, ast.Tuple)
             and (_dotted_ast_name(called.value) or [""])[-1] == "Union"
+            and len(members := {ast.dump(m): m for m in _subscript_items(called)}) == 1
         ):
-            called = called.slice
+            called = next(iter(members.values()))
         else:
             break
-    markers = [
-        item
-        for item in metadata
-        if isinstance(item, ast.Call)
-        and (
-            ".".join(_dotted_ast_name(item.func) or []) in shortcuts
-            or (_dotted_ast_name(item.func) or [""])[-1] in _PARAMETER_MARKERS
-        )
-    ]
-    defaulted = (
-        isinstance(default, ast.Call)
-        and ".".join(_dotted_ast_name(default.func) or []) in shortcuts
-    )
-    if markers and defaulted:
+    markers = [item for item in metadata if origin(item) in _PARAMETER_MARKERS]
+    if markers and origin(default) in (*_PARAMETER_MARKERS, *_PYDANTIC_FIELDS):
         return None
-    if not _is_class_shortcut(markers[-1] if markers else default, shortcuts):
+    if not _is_class_shortcut(call(markers[-1] if markers else default), origins):
         return None
     if isinstance(called, ast.BinOp) or (
         isinstance(called, ast.Subscript)
