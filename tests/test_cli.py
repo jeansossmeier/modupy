@@ -5877,6 +5877,25 @@ def test_the_database_broker_store_line_names_a_database_holding_an_at() -> None
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+asyncpg://app:SECa@127.0.0.1:1/app%3Fx",
+        "postgresql+asyncpg://127.0.0.1:1/a%2540b",
+        "sqlite+aiosqlite:////srv/a%3Fb.db",
+        "sqlite+aiosqlite:////srv/a%2540b.db",
+    ],
+)
+def test_the_database_broker_store_line_shows_the_database_name_as_configured(url: str) -> None:
+    """The engine holds the name decoded once; the line must not decode it again."""
+    from modulith.adapters.db_broker import DatabaseBroker
+    from modulith.cli import _store_location
+
+    shown = _store_location(DatabaseBroker(url=url), "database")
+
+    assert shown == url.replace("app:SECa@", "***@"), shown
+
+
+@pytest.mark.parametrize(
     ("url", "expected"),
     [
         ("sqlite+aiosqlite:///relative.db", "sqlite+aiosqlite:///relative.db"),

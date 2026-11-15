@@ -1978,7 +1978,7 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
 def _store_location(broker: Any, scheme: str) -> str:
     """Where a broker command says its store is; a database URL has its secrets masked."""
     location: str = broker.store_location
-    return _redact_broker_url(_rendered_url(location)) if scheme == "database" else location
+    return _redact_broker_url(location) if scheme == "database" else location
 
 
 def _plain_seconds(value: float) -> str:
