@@ -360,10 +360,13 @@ modulith outbox dead-letter         # inspect stuck events
 
 `retry` delivers the row at once, ignoring its backoff, under the same claim or
 advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
-budget. A row another dispatcher holds is left to its holder: the command
-prints that and exits 1, like an unknown id, and a row whose lease has lapsed
-is left to the next sweep. Run it again once the holder has finished or the
-sweep has taken the row.
+budget, and a claim left on it is released: the store releases a row's claim
+whenever a claimed delivery dead-letters it, so one still there was left by a
+delivery under another claim strategy or by another writer, and the command
+delivers the row. A row another dispatcher holds is left to its holder: the
+command prints that and exits 1, like an unknown id, and a row whose lease
+has lapsed is left to the next sweep. Run it again once the holder has
+finished or the sweep has taken the row.
 
 `status` also prints `no listener:` with the SQL store and `auto_discover` on:
 pending rows whose listener no module registers as it is imported, per listener

@@ -1648,6 +1648,61 @@ async def test_a_mysql_claim_whose_lease_the_store_cannot_read_is_left_to_the_sw
         )
 
 
+async def _assert_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
+    engine: Any, lease_until: str
+) -> None:
+    """The store releases a row's claim whenever a claimed delivery
+    dead-letters it, so a claim on a dead-lettered row was left behind: by a
+    delivery under another claim strategy, or by another writer. ``outbox
+    retry`` reset its attempt budget, then found the claim, answered "held"
+    and delivered nothing, and the reopened row waited for a sweep. The
+    reopen now releases that claim, so the retry delivers the row."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="lease", start_loop=False)
+    _bootstrap_with_listener(record)
+    publication = _pub(1, attempt_count=10, last_error="boom", last_attempt_at=datetime.now(UTC))
+    await store.save(publication)
+    await _store_raw(
+        engine,
+        "claim_owner = 'gone', claim_token = 'left-behind', dispatch_started = true, "
+        f"claim_until = {lease_until}",
+        publication.id,
+    )
+    assert [p.id for p in await outbox.list_dead_lettered()] == [publication.id]
+
+    assert await outbox.force_retry(publication.id) == "retried"
+    assert received == [1]
+    assert await store.count_open() == 0
+
+
+@pytest.mark.parametrize(
+    "lease_until", ["'2000-01-01 00:00:00.000000'", "'9000-01-01 00:00:00.000000'"]
+)
+async def test_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
+    engine: Any, lease_until: str
+) -> None:
+    await _assert_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(engine, lease_until)
+
+
+@pytest.mark.integration
+async def test_retry_delivers_a_postgres_dead_lettered_row_a_claim_was_left_on(
+    pg_engine: Any,
+) -> None:
+    await _assert_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
+        pg_engine, "'2000-01-01 00:00:00+00'"
+    )
+
+
+@pytest.mark.integration
+async def test_retry_delivers_a_mysql_dead_lettered_row_a_claim_was_left_on(
+    mysql_url: str,
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
+            mysql_engine, "'2000-01-01 00:00:00'"
+        )
+
+
 def _sqlite_timestamp_shapes() -> list[Any]:
     """Values another writer can store around the form the store writes, and
     random edits of that form."""

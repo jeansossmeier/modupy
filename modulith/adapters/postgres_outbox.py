@@ -977,7 +977,11 @@ class PostgresPublicationStore:
         racing the after-commit task) must not resurrect a delivered
         publication by blanking ``completed_at``. Reopening a dead-lettered
         row clears ``dispatch_started``, so the fresh budget is not charged
-        for an interruption from before the row died. The outbox records an
+        for an interruption from before the row died, and releases any claim
+        on it, so ``outbox retry`` can claim it at once: the store releases
+        a row's claim whenever a claimed delivery dead-letters it, so one
+        still there was left by a delivery under another claim strategy or
+        by another writer. The outbox records an
         unclaimed delivery's failed attempt with ``record_attempt``, which
         never inserts a row the delete or archive completion removed.
         """
@@ -1008,6 +1012,7 @@ class PostgresPublicationStore:
                 return
             if existing.is_dead_lettered and not dead:
                 existing.dispatch_started = False
+                existing.claim_owner = existing.claim_token = existing.claim_until = None
             existing.attempt_count = publication.attempt_count
             existing.last_error = publication.last_error
             existing.last_attempt_at = _to_utc(publication.last_attempt_at)
