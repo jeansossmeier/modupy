@@ -346,11 +346,20 @@ although the app delivers its rows; the command then prints a note saying so. A
 process-per-module worker's sweep asks only for its own listeners' rows, so a
 listener renamed or removed leaves its rows undelivered, uncharged and never
 dead-lettered. Each worker also logs a WARNING, at most once a minute, naming
-such rows for a listener of a module it hosts whose code is gone: no such
-function in a module the worker imported, and no such module file. A listener
-belongs to the module whose import registered it, which can be another module
-that imported the function, and a worker imports only its own modules, so it
-leaves a function its package still defines to `status`. During a rolling
+such rows for a listener of a module it hosts whose code is gone: the function,
+or an instance listener's class or method, is not in the module its id names,
+or that module's file is gone. A module the worker never imported is read from
+its source without importing it. A listener belongs to the module whose import
+registered it, which can be another module that imported the function, and a
+worker imports only its own modules, so it leaves a listener whose code still
+exists to `status`, and also one whose code it cannot judge without running
+it: a nested function or lambda, a name in a module that defines a
+module-level `__getattr__`, a name the module or class binds other than by
+`def` or `class` (an import, a star import, an assignment, a loop, `with` or
+`except` target, a `global` statement, or a module that calls `globals()`,
+`vars()`, `exec` or `setattr` on anything but `self` or `cls`), a module that
+is not a `.py` source file (an extension, bytecode only, a namespace package),
+and a file it cannot read or parse. During a rolling
 deploy a worker still on the old code reports a new listener's rows this way
 until the new worker delivers them. Rows of a listener that is gone stay until
 removed by hand: before removing a listener's rows, check that no running
@@ -418,6 +427,22 @@ re-dispatches early: it reads a peer's lease as expired, and a failed row's
 retry backoff as elapsed, sooner by the skew. The first retry waits 1 s, so a
 skew of 1 s makes it immediate. A clock that runs behind only delays recovery
 and retries. See [ARCHITECTURE.md section 7.4](ARCHITECTURE.md#74-the-postgres-adapter).
+
+**Values another writer stored.** The SQL store reads a stored timestamp it
+cannot use as unset instead of failing every sweep and listing: on SQLite
+anything but a real date and time written `YYYY-MM-DD HH:MM:SS` with up to
+six fractional digits (the form the store and `CURRENT_TIMESTAMP` write), so
+text in any other form, a number or a blob; on MySQL a date that is not a
+real one (a zero date, a zero month or day, a day past the month's end)
+stored under a relaxed `sql_mode`; on Postgres a value before
+`0001-01-02 00:00 UTC` or after `9999-12-31 00:00 UTC`, `infinity` and
+`-infinity` included (a Python datetime holds neither end's last day once
+psycopg reads it in the session's time zone). It reads an attempt count that
+is not a non-negative integer as 0. The sweep's age and backoff filters in
+SQL read these values the same way, so a value that reads as unset never
+holds a row back: the row is delivered, charged and dead-lettered like any
+other. The `archive` completion mode gives the archived copy of a record
+whose publish time reads as unset the completion time as its publish time.
 
 **Per-module Postgres schema.** To keep a module's outbox and broker tables in a DB schema named after the module (see [per-module DB schema ownership](COOKBOOK.md) in the Cookbook), pass `schema_translate_map` to the engine before handing it to `PostgresPublicationStore` — the store takes the app's engine and saves through the app's bound session, so the map applies to every statement it issues, no store-level code change needed:
 

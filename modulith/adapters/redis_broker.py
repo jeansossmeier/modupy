@@ -103,6 +103,7 @@ from modulith import (
     hookimpl,
 )
 
+from .._errors import exception_text
 from ..config import (
     DEFAULT_MAX_PAYLOAD_BYTES,
     DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
@@ -325,7 +326,7 @@ class RedisStreamsBroker:
             await self._client.xgroup_create(stream, group_name, id="0", mkstream=True)
             logger.info("created consumer group %r on stream %s", group_name, stream)
         except Exception as exc:  # redis.exceptions.ResponseError on BUSYGROUP
-            if "BUSYGROUP" not in str(exc):
+            if "BUSYGROUP" not in exception_text(exc):
                 raise
             logger.debug("consumer group %r already exists on %s", group_name, stream)
 
@@ -819,7 +820,7 @@ class RedisStreamsBroker:
         try:
             groups = await self._client.xinfo_groups(stream)
         except Exception as exc:  # redis.exceptions.ResponseError on a missing stream
-            if "no such key" not in str(exc).lower():
+            if "no such key" not in exception_text(exc).lower():
                 raise
             return []
         return sorted(_cursor_str(group["name"]) for group in groups)

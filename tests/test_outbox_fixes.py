@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.machinery
 import logging
 import os
+import random
 import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from textwrap import dedent
 from typing import Any
 from uuid import uuid4
 
@@ -24,7 +27,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from sqlalchemy import func, select, text, update
+from sqlalchemy import column, func, insert, literal_column, select, table, text, update
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -654,6 +657,196 @@ async def test_a_worker_does_not_report_a_function_of_its_module_another_module_
     ) in warning
 
 
+_SEVENPKG_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": """
+        from sevenpkg.orders import exported
+
+        class Billing:
+            async def on_paid(self, event):
+                pass
+
+        def make():
+            async def handler(event):
+                pass
+
+            return handler
+
+        async def helper(event):
+            pass
+    """,
+    "orders/handlers.py": """
+        import contextlib
+        from os import path as imported_name
+
+        assigned = None
+        for looped in ():
+            pass
+        with contextlib.nullcontext() as with_target:
+            pass
+        try:
+            pass
+        except Exception as caught:
+            pass
+
+        def declares():
+            global declared_global
+
+        class Svc:
+            async def on_paid(self, event):
+                pass
+
+            alias = on_paid
+
+            def __init__(self, **values):
+                for key, value in values.items():
+                    setattr(self, key, value)
+
+        async def on_placed(event):
+            pass
+
+        if imported_name:
+            async def in_if(event):
+                pass
+    """,
+    "orders/exported.py": """
+        def __getattr__(name):
+            raise AttributeError(name)
+    """,
+    "orders/lazy.py": """
+        def __getattr__(name):
+            raise AttributeError(name)
+    """,
+    "orders/star.py": "from json import *\n",
+    "orders/dynamic.py": "globals()['made'] = None\n",
+    "orders/setter.py": "import sys\nsetattr(sys.modules[__name__], 'made', None)\n",
+    "orders/broken.py": "def (:\n",
+    "orders/subpkg/__init__.py": "",
+    "orders/subpkg/deep.py": "async def on_deep(event):\n    pass\n",
+    "orders/ns/x.py": "",
+    "orders/compiled.pyc": "",
+    f"orders/native{importlib.machinery.EXTENSION_SUFFIXES[0]}": "",
+}
+
+# Listener id -> whether a worker hosting sevenpkg.orders reports it.
+_SEVENPKG_LISTENERS = {
+    "sevenpkg.orders.helper": False,
+    "sevenpkg.orders.renamed": True,
+    "sevenpkg.orders.make.<locals>.handler": False,
+    "sevenpkg.orders:sevenpkg.orders.Billing": False,
+    "sevenpkg.orders:sevenpkg.orders.Billing.on_paid": False,
+    "sevenpkg.orders:sevenpkg.orders.Billing.on_refunded": True,
+    "sevenpkg.orders:sevenpkg.orders.Gone.on_paid": True,
+    "sevenpkg.orders.handlers.on_placed": False,
+    "sevenpkg.orders.handlers.on_gone": True,
+    "sevenpkg.orders.handlers.in_if": False,
+    "sevenpkg.orders.handlers.imported_name": False,
+    "sevenpkg.orders.handlers.assigned": False,
+    "sevenpkg.orders.handlers.looped": False,
+    "sevenpkg.orders.handlers.with_target": False,
+    "sevenpkg.orders.handlers.caught": False,
+    "sevenpkg.orders.handlers.declared_global": False,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Svc": False,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Svc.on_paid": False,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Svc.alias": False,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Svc.on_gone": True,
+    "sevenpkg.orders:sevenpkg.orders.handlers.Gone": True,
+    "sevenpkg.orders.exported.on_x": False,
+    "sevenpkg.orders.lazy.on_x": False,
+    "sevenpkg.orders.star.on_x": False,
+    "sevenpkg.orders.dynamic.on_x": False,
+    "sevenpkg.orders.setter.on_x": False,
+    "sevenpkg.orders.broken.on_x": False,
+    "sevenpkg.orders.subpkg.deep.on_deep": False,
+    "sevenpkg.orders.subpkg.deep.on_gone": True,
+    "sevenpkg.orders.subpkg.missing.on_x": True,
+    "sevenpkg.orders.ns.on_x": False,
+    "sevenpkg.orders.compiled.on_x": False,
+    "sevenpkg.orders.native.on_x": False,
+    "sevenpkg.orders.nofile.on_x": True,
+    "sevenpkg.orders..x": True,
+    "sevenpkg.orders.\x00x": True,
+    "sevenpkg.orders.": True,
+    "sevenpkg.orders:": True,
+    "sevenpkg.orders:a:b": True,
+}
+
+
+async def test_a_worker_reports_only_listeners_whose_code_is_gone(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker judged a function in a module file it never imported by the
+    file's existence alone, so one removed from a file only another module
+    imports was reported by no worker. It reported every instance listener,
+    whose class may still exist, and code only running it could find: a
+    nested function, a name a module's ``__getattr__`` provides. It now reads
+    such a file's source without importing it, reports only what it can tell
+    is gone, and gives the benefit of the doubt to code it cannot judge."""
+    for relpath, source in _SEVENPKG_FILES.items():
+        path = tmp_path / "sevenpkg" / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(dedent(source))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module("sevenpkg.orders")
+    for name in ("sevenpkg", "sevenpkg.orders", "sevenpkg.orders.exported"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("sevenpkg.orders")
+    for listener in _SEVENPKG_LISTENERS:
+        await store.save(_pub(1, listener=listener))
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    [warning] = _unknown_listener_warnings(caplog)
+    named = warning.split("them: ", 1)[1].split(". Rows of", 1)[0]
+    reported = {entry.rsplit(" (", 1)[0] for entry in named.split(", ")}
+    assert reported == {lid for lid, gone in _SEVENPKG_LISTENERS.items() if gone}
+    assert sorted(m for m in sys.modules if m.startswith("sevenpkg.")) == [
+        "sevenpkg.orders",
+        "sevenpkg.orders.exported",
+    ]
+
+
+async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package = tmp_path / "eightpkg" / "orders"
+    package.mkdir(parents=True)
+    (tmp_path / "eightpkg" / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("")
+    unreadable = package / "handlers.py"
+    unreadable.write_text("")
+    unreadable.chmod(0)
+    if os.access(unreadable, os.R_OK):
+        pytest.skip("this user reads a file without read permission")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module("eightpkg.orders")
+    for name in ("eightpkg", "eightpkg.orders"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("eightpkg.orders")
+    await store.save(_pub(1, listener="eightpkg.orders.handlers.on_x"))
+    await store.save(_pub(1, listener="eightpkg.orders.on_gone"))
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    [warning] = _unknown_listener_warnings(caplog)
+    assert "1 pending publication(s)" in warning
+    assert "eightpkg.orders.on_gone (1)" in warning
+
+
 async def test_a_failing_count_of_unregistered_listeners_does_not_fail_the_sweep(
     engine: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -760,6 +953,22 @@ async def test_a_listener_stored_as_bytes_does_not_block_the_sweep(
     assert await store.count_unknown_listeners({outbox._listener_id(record)}) == {r"\x80\xff": 1}
 
 
+async def _store_raw(engine: Any, assignment: str, *ids: Any) -> None:
+    """Write ``assignment`` (SQL) to the rows ``ids``, as another writer can."""
+    schema = (engine.get_execution_options().get("schema_translate_map") or {}).get(None)
+    table = f'"{schema}".event_publications' if schema else "event_publications"
+    native = engine.dialect.name == "postgresql"
+    async with engine.begin() as conn:
+        if engine.dialect.name == "mysql":
+            await conn.execute(text("SET SESSION sql_mode = ''"))
+        for publication_id in ids:
+            result = await conn.execute(
+                text(f"UPDATE {table} SET {assignment} WHERE id = :id"),
+                {"id": publication_id if native else publication_id.hex},
+            )
+            assert result.rowcount == 1
+
+
 async def _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
     engine: Any, strategy: str, completion_mode: str, assignment: str
 ) -> None:
@@ -768,7 +977,7 @@ async def _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
     delivered again. The value reads as unset instead: the row is delivered
     like any other and completes on its first delivery."""
     store = PostgresPublicationStore(engine=engine)
-    if strategy == "advisory_lock":
+    if strategy == "advisory_lock" and engine.dialect.name != "postgresql":
         _stub_advisory_lock(store)
     outbox.configure(
         store,
@@ -784,14 +993,7 @@ async def _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
     bad = _pub(666, published_at=old, attempt_count=1, last_attempt_at=old)
     await store.save(bad)
     await store.save(_pub(1))
-    async with engine.begin() as conn:
-        if engine.dialect.name == "mysql":
-            await conn.execute(text("SET SESSION sql_mode = ''"))
-        result = await conn.execute(
-            text(f"UPDATE event_publications SET {assignment} WHERE id = :id"),
-            {"id": bad.id.hex},
-        )
-        assert result.rowcount == 1
+    await _store_raw(engine, assignment, bad.id)
 
     await outbox._sweep(timedelta(0))
 
@@ -830,6 +1032,434 @@ async def test_a_mysql_zero_date_retry_timestamp_does_not_block_the_sweep(
         await _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
             mysql_engine, strategy, completion_mode, "last_attempt_at = '0000-00-00 00:00:00'"
         )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "last_attempt_at = '4713-01-01 BC'",
+        "last_attempt_at = '0001-01-01 00:00:00+05'",
+        "published_at = '0044-03-15 BC', last_attempt_at = NULL",
+    ],
+)
+@pytest.mark.parametrize("completion_mode", ["update", "archive"])
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_postgres_timestamp_before_year_1_does_not_block_the_sweep(
+    pg_engine: Any, strategy: str, completion_mode: str, assignment: str
+) -> None:
+    """The driver raised decoding a timestamp before year 1 in UTC inside the fetch."""
+    await _assert_a_row_with_unreadable_retry_state_does_not_block_the_sweep(
+        pg_engine, strategy, completion_mode, assignment
+    )
+
+
+@pytest.fixture(params=["asyncpg", "psycopg"])
+async def pg_driver_engine(request: pytest.FixtureRequest, pg_engine: Any) -> Any:
+    """``pg_engine``'s database and schema, through each Postgres driver."""
+    url = pg_engine.url.set(drivername=f"postgresql+{request.param}")
+    engine = create_async_engine(url).execution_options(**pg_engine.get_execution_options())
+    yield engine
+    await engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "'4713-01-01 BC'",
+        "'0001-01-01 00:00:00+05'",
+        "'-infinity'",
+        "'infinity'",
+        "'10000-01-01 00:00:00+00'",
+        "'9999-12-31 12:00:00+00'",
+    ],
+)
+async def test_a_postgres_timestamp_a_datetime_cannot_hold_reads_as_unset(
+    pg_driver_engine: Any, stored: str
+) -> None:
+    """Each driver raised decoding a timestamp outside the datetime range
+    (asyncpg read ``infinity`` as ``datetime.max``, which then overflowed
+    the next retry time), failing every read of the row. The store reads
+    it as unset on every read path."""
+    store = PostgresPublicationStore(engine=pg_driver_engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=9)
+    failing, dead, done = (
+        _pub(n, published_at=old, attempt_count=1, last_attempt_at=old, last_error="x")
+        for n in (1, 2, 3)
+    )
+    for publication in (failing, dead, done):
+        await store.save(publication)
+    await _store_raw(pg_driver_engine, "is_dead_lettered = true", dead.id)
+    await _store_raw(
+        pg_driver_engine,
+        f"published_at = {stored}, last_attempt_at = {stored}, claim_until = {stored}",
+        failing.id,
+        dead.id,
+    )
+    await _store_raw(pg_driver_engine, f"completed_at = {stored}", done.id)
+
+    found = await store.find_incomplete(timedelta(0))
+    listed = await outbox.list_failing()
+    dead_listed = await outbox.list_dead_lettered()
+    stored_done = await store.find_by_id(done.id)
+    await store.purge_completed(timedelta(0))
+
+    assert [p.id for p in listed] == [failing.id]
+    assert [p.id for p in dead_listed] == [dead.id]
+    for publication in (*found, *listed, *dead_listed):
+        assert (publication.published_at, publication.last_attempt_at) == (None, None)
+        assert outbox.next_retry_at(publication) is None
+    assert stored_done is not None and stored_done.completed_at is None
+    assert (await store.count_open(), await store.count_dead_lettered()) == (1, 1)
+
+
+async def _assert_a_row_the_sql_filters_misread_is_due(
+    engine: Any, strategy: str, completion_mode: str, assignment: str, due: bool
+) -> None:
+    """Another writer stored a retry state the store reads as unset (a
+    timestamp that is not one, or an attempt count that is not a
+    non-negative integer), but the sweep's SQL age and backoff filters
+    compared the stored value: text sorting after digits, a blob, a time
+    past the datetime range or a negative count held the row back on every
+    sweep, so it was never delivered, charged or dead-lettered, and nothing
+    was logged. The filters read such a value as unset too, so the row is
+    due exactly when the outbox's own reading of it says so."""
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock" and engine.dialect.name != "postgresql":
+        _stub_advisory_lock(store)
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        claim_strategy=strategy,
+        completion_mode=completion_mode,
+        start_loop=False,
+    )
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=9)
+    bad = _pub(666, published_at=old, attempt_count=1, last_attempt_at=old)
+    await store.save(bad)
+    await store.save(_pub(1, published_at=old))
+    await _store_raw(engine, assignment, bad.id)
+    stored = await store.find_by_id(bad.id)
+    assert stored is not None and outbox._backoff_elapsed(stored) is due
+
+    await outbox._sweep(timedelta(0))
+
+    assert sorted(received) == ([1, 666] if due else [1])
+    assert await store.count_open() == (0 if due else 1)
+
+
+@pytest.mark.parametrize(
+    ("assignment", "due"),
+    [
+        ("last_attempt_at = 'garbage'", True),
+        ("last_attempt_at = X'00ff'", True),
+        ("last_attempt_at = '9999-13-45 99:99:99'", True),
+        ("last_attempt_at = '9999-02-30 00:00:00'", True),
+        ("attempt_count = -5", True),
+        ("attempt_count = -5, last_attempt_at = datetime('now', '+1 day')", True),
+        ("attempt_count = 'abc', last_attempt_at = datetime('now', '+1 day')", True),
+        ("attempt_count = 1.5, last_attempt_at = datetime('now', '+1 day')", True),
+        ("published_at = 'garbage', last_attempt_at = NULL", True),
+        ("published_at = X'00ff', last_attempt_at = NULL", True),
+        ("last_attempt_at = datetime('now', '+1 day')", False),
+    ],
+)
+@pytest.mark.parametrize("completion_mode", ["update", "archive", "delete"])
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_row_the_sql_filters_misread_is_due(
+    engine: Any, strategy: str, completion_mode: str, assignment: str, due: bool
+) -> None:
+    await _assert_a_row_the_sql_filters_misread_is_due(
+        engine, strategy, completion_mode, assignment, due
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("assignment", "due"),
+    [
+        ("last_attempt_at = 'infinity'", True),
+        ("last_attempt_at = '10000-01-01 00:00:00+00'", True),
+        ("attempt_count = -5", True),
+        ("attempt_count = -5, last_attempt_at = now() + interval '1 day'", True),
+        ("published_at = 'infinity', last_attempt_at = NULL", True),
+        ("published_at = '10000-01-01 00:00:00+00', last_attempt_at = NULL", True),
+        ("last_attempt_at = now() + interval '1 day'", False),
+    ],
+)
+@pytest.mark.parametrize("completion_mode", ["update", "archive", "delete"])
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_postgres_row_the_sql_filters_misread_is_due(
+    pg_engine: Any, strategy: str, completion_mode: str, assignment: str, due: bool
+) -> None:
+    await _assert_a_row_the_sql_filters_misread_is_due(
+        pg_engine, strategy, completion_mode, assignment, due
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("assignment", "due"),
+    [
+        ("last_attempt_at = '9999-00-15 00:00:00'", True),
+        ("attempt_count = -5", True),
+        ("attempt_count = -5, last_attempt_at = UTC_TIMESTAMP() + INTERVAL 1 DAY", True),
+        ("published_at = '9999-00-15 00:00:00', last_attempt_at = NULL", True),
+        ("last_attempt_at = UTC_TIMESTAMP() + INTERVAL 1 DAY", False),
+    ],
+)
+@pytest.mark.parametrize("completion_mode", ["update", "archive", "delete"])
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_mysql_row_the_sql_filters_misread_is_due(
+    mysql_url: str, strategy: str, completion_mode: str, assignment: str, due: bool
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_row_the_sql_filters_misread_is_due(
+            mysql_engine, strategy, completion_mode, assignment, due
+        )
+
+
+def _sqlite_timestamp_shapes() -> list[Any]:
+    """Values another writer can store around the form the store writes, and
+    random edits of that form."""
+    shapes: list[Any] = [
+        None,
+        0,
+        1999,
+        1.5,
+        b"\x00\xff",
+        b"2026-01-01 00:00:00",
+        "",
+        "garbage",
+        "None",
+        "2026-01-01 00:00:00",
+        "2026-01-01 00:00:00.5",
+        "2026-01-01 00:00:00.123456",
+        "2026-01-01 00:00:00.1234567",
+        "2026-01-01 00:00:00.",
+        "2026-01-01 00:00:00.12a",
+        "2026-01-01 00:00:00.-1",
+        "2026-01-01T00:00:00",
+        "2026-01-01",
+        "2026-01-01 00:00",
+        "2026-01-01 00:00:00Z",
+        "2026-01-01 00:00:00+00:00",
+        " 2026-01-01 00:00:00",
+        "2026-01-01 00:00:00 ",
+        "2026-01-01 00:00:00\n",
+        "+2026-01-01 00:00:00",
+        "0000-01-01 00:00:00",
+        "0001-01-01 00:00:00",
+        "9999-12-31 23:59:59.999999",
+        "2026-02-29 00:00:00",
+        "2024-02-29 00:00:00",
+        "2026-04-31 00:00:00",
+        "2026-13-01 00:00:00",
+        "2026-00-01 00:00:00",
+        "2026-01-00 00:00:00",
+        "2026-01-01 24:00:00",
+        "2026-01-01 23:60:00",
+        "2026-01-01 23:59:60",
+        "\uff12\uff10\uff12\uff16-01-01 00:00:00",
+        "2026-01-01 00:00:00.\u0661",
+    ]
+    rng = random.Random(20261114)
+    span = int((datetime.max - datetime.min).total_seconds())
+    for _ in range(3000):
+        moment = datetime.min + timedelta(
+            seconds=rng.randrange(span), microseconds=rng.randrange(10**6)
+        )
+        value = list(moment.isoformat(" ")[: rng.choice([19, 21, 22, 23, 24, 25, 26])])
+        for _ in range(rng.choice([0, 0, 1, 2])):
+            i = rng.randrange(len(value))
+            char = rng.choice("0123456789-: .T+Zx")
+            match rng.randrange(3):
+                case 0:
+                    value[i] = char
+                case 1:
+                    del value[i]
+                case _:
+                    value.insert(i, char)
+        shapes.append("".join(value))
+    return shapes
+
+
+async def test_the_sql_filters_read_a_sqlite_timestamp_as_the_store_does(engine: Any) -> None:
+    """The age and backoff filters read a stored value as unset exactly when
+    the store's own read of it does, so they hold a row back exactly when
+    the outbox does."""
+    parse = postgres_outbox._SQLiteTimestamp().result_processor(engine.dialect, None)
+    shapes = _sqlite_timestamp_shapes()
+    stored = table("shapes", column("k"), column("v"))
+    async with engine.begin() as conn:
+        # The column's affinity, as event_publications' timestamp columns have.
+        await conn.execute(text("CREATE TEMP TABLE shapes (k INTEGER PRIMARY KEY, v DATETIME)"))
+        await conn.execute(insert(stored), [{"k": k, "v": v} for k, v in enumerate(shapes)])
+        rows = (
+            await conn.execute(
+                select(
+                    stored.c.k,
+                    stored.c.v,
+                    postgres_outbox._readable(stored.c.v, "sqlite").is_(None),
+                )
+            )
+        ).all()
+
+    misread = [
+        (shapes[k], value)
+        for k, value, unset in rows
+        if bool(unset) == isinstance(parse(value), datetime)
+    ]
+    assert len(rows) == len(shapes)
+    assert sum(isinstance(parse(value), datetime) for _, value, _ in rows) > 1000
+    assert misread == []
+
+
+@pytest.mark.integration
+async def test_the_sql_filters_read_a_mysql_timestamp_as_the_store_does(mysql_url: str) -> None:
+    """MySQL keeps a date that is not one under a relaxed ``sql_mode``, and
+    the driver hands it back as text, which the store reads as unset."""
+    shapes = [
+        "0000-00-00 00:00:00",
+        "0000-01-01 00:00:00",
+        "0000-12-31 00:00:00",
+        "2026-00-15 00:00:00",
+        "2026-03-00 00:00:00",
+        "9999-00-15 00:00:00",
+        "9999-12-00 00:00:00",
+        "2026-02-30 00:00:00",
+        "2026-02-29 00:00:00",
+        "2024-02-29 00:00:00",
+        "2026-04-31 00:00:00",
+        "2026-02-28 00:00:00",
+        "0001-01-01 00:00:00",
+        "2026-12-31 23:59:59.999999",
+        "9999-12-31 23:59:59.999999",
+    ]
+    stored = table("shapes", column("k"), column("v"))
+    async with _mysql_engine(mysql_url) as mysql_engine, mysql_engine.begin() as conn:
+        await conn.execute(
+            text("CREATE TEMPORARY TABLE shapes (k INT PRIMARY KEY, v DATETIME(6) NULL)")
+        )
+        for offset, mode in enumerate(["", "ALLOW_INVALID_DATES"]):
+            await conn.execute(text(f"SET SESSION sql_mode = '{mode}'"))
+            await conn.execute(
+                insert(stored),
+                [{"k": offset * 100 + k, "v": v} for k, v in enumerate(shapes)],
+            )
+        await conn.execute(text("SET SESSION sql_mode = DEFAULT"))
+        rows = (
+            await conn.execute(
+                select(
+                    stored.c.k, stored.c.v, postgres_outbox._readable(stored.c.v, "mysql").is_(None)
+                )
+            )
+        ).all()
+
+    misread = [(k, value) for k, value, unset in rows if bool(unset) == isinstance(value, datetime)]
+    assert len(rows) == 2 * len(shapes)
+    assert misread == []
+
+
+async def _assert_a_row_with_an_unreadable_publish_time_is_archived(
+    engine: Any, stored: str
+) -> None:
+    """Another writer stored a publish time that is not one. Archiving the
+    delivered row copied it, which raised, so completion failed and the row
+    was delivered again until it dead-lettered. The archive records the
+    completion time as the publish time instead."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), completion_mode="archive", start_loop=False)
+    _bootstrap_with_listener(record)
+    bad = _pub(666, published_at=datetime.now(UTC) - timedelta(minutes=9))
+    await store.save(bad)
+    async with engine.begin() as conn:
+        if engine.dialect.name == "mysql":
+            await conn.execute(text("SET SESSION sql_mode = ''"))
+        result = await conn.execute(
+            update(EventPublicationRow)
+            .where(EventPublicationRow.id == bad.id)
+            .values(published_at=literal_column(stored))
+        )
+        assert result.rowcount == 1
+    before = datetime.now(UTC)
+
+    await outbox._sweep(timedelta(0))
+
+    assert received == [666]
+    assert await store.count_open() == 0
+    async with engine.connect() as conn:
+        archived = (
+            await conn.execute(
+                select(
+                    EventPublicationArchiveRow.published_at, EventPublicationArchiveRow.completed_at
+                )
+            )
+        ).one()
+    completed_at = postgres_outbox._aware(archived.completed_at)
+    assert completed_at is not None and completed_at >= before
+    assert postgres_outbox._aware(archived.published_at) == completed_at
+
+
+@pytest.mark.parametrize("stored", ["'1999 garbage'", "1999"])
+async def test_a_row_with_an_unreadable_publish_time_is_archived(engine: Any, stored: str) -> None:
+    await _assert_a_row_with_an_unreadable_publish_time_is_archived(engine, stored)
+
+
+@pytest.mark.integration
+async def test_a_row_with_a_mysql_zero_date_publish_time_is_archived(mysql_url: str) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_row_with_an_unreadable_publish_time_is_archived(
+            mysql_engine, "'0000-00-00 00:00:00'"
+        )
+
+
+@pytest.mark.integration
+async def test_a_row_with_a_postgres_publish_time_before_year_1_is_archived(
+    pg_engine: Any,
+) -> None:
+    await _assert_a_row_with_an_unreadable_publish_time_is_archived(pg_engine, "'0044-03-15 BC'")
+
+
+async def _assert_a_page_ending_on_an_unreadable_publish_time_still_pages(
+    engine: Any, stored: list[str]
+) -> None:
+    """``list_failing`` and ``list_dead_lettered`` asserted that the last row
+    of a full page had a publish time, so a page ending on one that reads as
+    unset failed the whole listing. The next page starts after that row's
+    stored value instead."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    rows = [_pub(n, attempt_count=1, last_error="x") for n in range(101)]
+    for publication in rows:
+        await store.save(publication)
+    # The first 100 in (published_at, id) order: the page ends on rows[99].
+    for publication, value in zip(rows[:100], stored * 100, strict=False):
+        await _store_raw(engine, f"published_at = {value}", publication.id)
+
+    assert {p.id for p in await outbox.list_failing()} == {p.id for p in rows}
+    await _store_raw(engine, "is_dead_lettered = true", *(p.id for p in rows))
+    assert {p.id for p in await outbox.list_dead_lettered()} == {p.id for p in rows}
+
+
+async def test_a_page_ending_on_an_unreadable_publish_time_still_pages(engine: Any) -> None:
+    await _assert_a_page_ending_on_an_unreadable_publish_time_still_pages(
+        engine, ["'1999 garbage'"]
+    )
+
+
+@pytest.mark.integration
+async def test_a_page_ending_on_a_postgres_publish_time_before_year_1_still_pages(
+    pg_engine: Any,
+) -> None:
+    await _assert_a_page_ending_on_an_unreadable_publish_time_still_pages(
+        pg_engine, ["'4713-01-01 BC'", "'0044-03-15 BC'"]
+    )
 
 
 @pytest.mark.parametrize("strategy", ["lease", "none"])

@@ -810,13 +810,13 @@ class BrokerConsumer:
                 target,
                 failures,
                 type(exc).__name__,
-                exc,
+                exception_text(exc),
             )
             logged_at = now
         self._failing[(operation, target)] = (failures, logged_at)
         exponent = min(failures - 1, _BACKOFF_MAX_EXPONENT)
         delay = min(_BACKOFF_BASE_S * (2**exponent), _BACKOFF_CAP_S)
-        if "NOGROUP" in str(exc):
+        if "NOGROUP" in exception_text(exc):
             try:
                 await self._broker.ensure_group(target, self._group)
                 logger.warning(
