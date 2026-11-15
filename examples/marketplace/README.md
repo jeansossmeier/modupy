@@ -164,7 +164,7 @@ command returns once that event is delivered.
 
 ```bash
 $ modulith migrate
-migrated postgresql+psycopg://marketplace:***@localhost:55432/marketplace to head
+migrated postgresql+psycopg://***@localhost:55432/marketplace to head
 $ python -m marketplace.schema
 $ python -m marketplace.catalog SKU-MUG "Stoneware mug" 1200 10
 $ modulith doctor
