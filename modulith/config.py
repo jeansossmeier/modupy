@@ -428,8 +428,9 @@ def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
     redis-py (urllib) ends the userinfo at the first "/", "?" or "#", so an
     "@" after it means the password went on. SQLAlchemy ends a user name at a
     ":" or "/" and a password at its first "@": an "@" after that means the
-    password went on, except where a SQLite file's path or a socket URL's
-    query starts the URL. Without a password, SQLAlchemy reads the host's
+    password went on, unless SQLAlchemy reads neither a host nor a password,
+    as in a SQLite file's path or a socket URL: no reading puts a secret in a
+    host it does not read. Without a password, SQLAlchemy reads the host's
     port, path or query up to a later "@" as one, and the host and its query
     or fragment as the user name: a "?" there, a password of digits up to a
     "/", or a "#" or "[" in the user name may be that text.
@@ -448,7 +449,7 @@ def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
         return False
     user, password = raw.username or "", raw.password or ""
     userinfo_ats = user.count("@") + 1 if raw.username is not None else 0
-    if url.count("@") > userinfo_ats and (raw.username is not None or raw.host):
+    if url.count("@") > userinfo_ats and (raw.host or raw.password is not None):
         return True
     return (
         "?" in password

@@ -1015,6 +1015,13 @@ def test_a_url_whose_driver_would_misread_its_password_is_refused_without_showin
         {"outbox_url": "postgresql+asyncpg://app:p%3Fq@db:5432/app%3Fx"},
         {"outbox_url": "sqlite+aiosqlite:////home/me@corp/app.db"},
         {"outbox_url": "postgresql+asyncpg:///app?host=/run/postgresql&user=me@corp"},
+        # A user name with neither a password nor a host: no reading puts a secret in a host.
+        {
+            "outbox_url": "postgresql+psycopg://app@/plaindb"
+            "?host=/run/pg&application_name=me@box&password=SECa"
+        },
+        {"outbox_url": "postgresql+psycopg://app@?host=/run/pg&password=SECa@SECb"},
+        {"outbox_url": "postgresql+psycopg://adm@srv@/app@db?host=/run/pg"},
         {**_PROCESSES_DATABASE, "broker_options": {"url": "mysql+aiomysql://app@db:3306/app"}},
         {**_PROCESSES_DATABASE, "broker_options": {"url": "mysql+aiomysql://app@[::1]/app?x=1"}},
         # urllib ends a password at the last "@" before the host.
