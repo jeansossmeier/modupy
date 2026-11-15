@@ -397,8 +397,10 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     and the subclass it names passes the gate an unlisted event type does
     (``_builds_as_event``) or raises ``TypeError``, with no code of any
     subclass run on the way. Two subclasses carrying the same tag raise
-    ``ValueError``: decoding one of them silently would hand back the wrong
-    class.
+    ``ValueError``, unless one is the class the tag's module binds under its
+    qualname (``@dataclass(slots=True)`` leaves the class it replaced among
+    the subclasses until a gc cycle frees it): decoding either of two others
+    silently could hand back the wrong class.
 
     During ``deserialize`` the answer, including "no such subclass", is
     memoized per ``(base, tag)`` so a payload repeating a tag walks the tree
@@ -418,6 +420,9 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
         if _hint_tag(candidate) == tag:
             matches.append(candidate)
         pending.extend(type.__subclasses__(candidate))
+    if len(matches) > 1:
+        bound = _bound_class(matches[0])
+        matches = [match for match in matches if match is bound] or matches
     if len(matches) > 1:
         raise ValueError(
             f"nested type tag {tag!r} is carried by {len(matches)} subclasses of "
@@ -785,6 +790,20 @@ _class_dict = type.__dict__["__dict__"].__get__
 _class_mro = type.__dict__["__mro__"].__get__
 _class_module = type.__dict__["__module__"].__get__
 _class_qualname = type.__dict__["__qualname__"].__get__
+_module_dict = vars(types.ModuleType)["__dict__"].__get__
+
+
+def _bound_class(cls: type) -> Any:
+    """What ``cls``'s module binds under its qualname, read through dicts alone, so
+    no class code runs; None when nothing is bound there."""
+    try:
+        namespace: Any = _module_dict(sys.modules[_class_module(cls)])
+        for name in _class_qualname(cls).split("."):
+            found = namespace.get(name)
+            namespace = _class_dict(found)  # TypeError when not a class
+    except (KeyError, TypeError):
+        return None
+    return found
 
 
 def _builds_as_event(cls: type) -> bool:

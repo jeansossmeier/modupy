@@ -8,8 +8,10 @@ preserve dataclass equality and correctly reconstruct rich field types
 from __future__ import annotations
 
 import abc
+import gc
 import logging
 import sys
+import types
 import warnings
 from dataclasses import InitVar, dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
@@ -1369,6 +1371,32 @@ def test_decoding_a_tag_carried_by_two_subclasses_raises_naming_tag_and_candidat
     assert tag in message
     assert f"0x{id(first):x}" in message
     assert f"0x{id(second):x}" in message
+
+
+def test_a_slots_dataclass_subclass_decodes_while_the_class_it_replaced_is_uncollected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """@dataclass(slots=True) returns a new class and leaves the one it replaced among
+    the base's subclasses, with the same tag, until a gc cycle frees it."""
+    module = types.ModuleType("slots_events")
+    monkeypatch.setitem(sys.modules, "slots_events", module)
+    namespace = {"__module__": "slots_events", "__qualname__": "Kid", "__annotations__": {"y": int}}
+    gc.disable()
+    try:
+        replaced = type("Kid", (TwinBase,), namespace | {"y": 0})
+        kid: Any = dataclass(slots=True)(replaced)
+        module.Kid = kid  # type: ignore[attr-defined]
+        del replaced
+        carriers = [c for c in type.__subclasses__(TwinBase) if _fqcn(c) == "slots_events.Kid"]
+        serializer = JsonEventSerializer(allowed_event_types=[TwinHolder])
+        wire = serializer.serialize(TwinHolder(twin=kid(x=1, y=2)))
+        restored = serializer.deserialize(wire, _fqcn(TwinHolder))
+    finally:
+        gc.enable()
+
+    assert len(carriers) == 2
+    assert type(restored.twin) is kid
+    assert restored.twin == kid(x=1, y=2)
 
 
 @dataclass

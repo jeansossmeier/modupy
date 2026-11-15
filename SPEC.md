@@ -327,7 +327,10 @@ Fields decode by their annotations:
   defining the subclass in the consumer (a process worker imports only the
   contracts package and its own module) to keep the subclass type. When the
   fields do not fit, decoding raises `TypeError`. A tag that more than one
-  imported subclass carries raises `ValueError` naming the candidates. The
+  imported subclass carries raises `ValueError` naming the candidates,
+  unless one of them is the class its module binds under its qualname: that
+  one is decoded (`@dataclass(slots=True)` returns a new class and leaves
+  the one it replaced among the subclasses until garbage collection). The
   subclass a tag names must pass the check an unlisted `event_type` does,
   with `allowed_event_types` or without: `@dataclass` decorated it itself, or
   it or a base is marked `@event`. Any other raises `TypeError` before any of
