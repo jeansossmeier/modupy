@@ -124,6 +124,7 @@ _ABSTRACT_CONTAINERS: dict[Any, type] = {
 # Declared types whose decode raises on a value it cannot rebuild (with Enum
 # subclasses and dataclasses): serialize refuses such a value up front.
 _DECODE_MAY_REJECT = frozenset({int, float, datetime, date, UUID, Decimal})
+_JSON_SCALARS = frozenset({str, int, float, bool})
 
 # Modules whose classes no dataclass stands in for: builtins, containers, the
 # types decode parses from a string, and typing's special forms.
@@ -644,6 +645,8 @@ def _to_jsonable_typed(
     a dict under a class that is neither a dataclass nor a ``TypedDict``
     (``checked`` None), decode reads nothing by annotation.
     """
+    if type(obj) is hint and hint in _JSON_SCALARS:  # what every branch below returns for it
+        return obj
     hint = _unwrap_alias(hint)
     if hint is None or hint is Any or hint is object:
         checked = None  # decode hands a value with no type over as parsed JSON
