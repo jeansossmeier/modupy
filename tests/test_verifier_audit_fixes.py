@@ -2592,3 +2592,502 @@ def test_a_listed_submodule_and_a_parametrized_model_base_are_what_python_reads(
     )
 
     assert violations == []
+
+
+# ---------------------------------------------------------------------------
+# Which loads of a submodule count: runtime code, as Python runs it
+# ---------------------------------------------------------------------------
+
+_DEPS_CLASS = "class deps:\n    Depends = staticmethod(lambda: None)\n"
+
+
+def test_a_type_checking_import_loads_no_submodule(make_fake_app) -> None:
+    """An import under ``if TYPE_CHECKING:`` never runs, so it binds no
+    submodule in its package: ``from pkg import deps`` still takes the
+    package's ``class deps``, and a star of the package binds no ``deps``.
+    Verify counted such an import as a load of the submodule, in the file
+    (``pk1``, ``pk3``) and in the package (``pk2``), and read FastAPI's
+    ``Depends`` there."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import TYPE_CHECKING, Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        if TYPE_CHECKING:
+            import fakeapp.orders.pk1.deps
+            import fakeapp.orders.pk3.deps
+
+        from .pk1 import deps as d1
+        from .pk2 import deps as d2
+        from .pk3 import *
+
+        def a(alpha: Annotated[Alpha, d1.Depends()]): ...
+        def b(bravo: Annotated[Bravo, d2.Depends()]): ...
+        def c(charlie: Annotated[Charlie, deps.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pk1/__init__.py": _DEPS_CLASS,
+            "orders/pk1/deps.py": "from fastapi import Depends\n",
+            "orders/pk2/__init__.py": _DEPS_CLASS + "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n    import fakeapp.orders.pk2.deps\n",
+            "orders/pk2/deps.py": "from fastapi import Depends\n",
+            "orders/pk3/__init__.py": "",
+            "orders/pk3/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Alpha, Bravo, Charlie"
+    ]
+
+
+def test_a_submodule_s_from_import_of_its_package_loads_the_named_submodule(
+    make_fake_app,
+) -> None:
+    """``from . import markers`` in a package's submodule loads the
+    submodule ``markers`` when the package holds no ``markers`` then, which
+    binds it in the package, so a star of the package binds it too
+    (``pkE``); verify did not count it. When the package binds ``markers``
+    before importing that submodule, the import takes the package's class
+    and loads nothing (``pkF``)."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        from .pkE import *
+        from .pkF import markers as mf
+
+        def a(alpha: Annotated[Alpha, markers.Depends()]): ...
+        def b(bravo: Annotated[Bravo, mf.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pkE/__init__.py": "from . import other\n",
+            "orders/pkE/other.py": "from . import markers\n",
+            "orders/pkE/markers.py": "from fastapi import Depends\n",
+            "orders/pkF/__init__.py": _DEPS_CLASS.replace("deps", "markers")
+            + "from . import other\n",
+            "orders/pkF/other.py": "from . import markers\n",
+            "orders/pkF/markers.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Bravo"]
+
+
+def test_the_importing_file_s_loads_count_with_what_their_code_loads(make_fake_app) -> None:
+    """A file that imports ``pkg.other``, whose code imports ``pkg.deps``,
+    loads ``pkg.deps`` too, which rebinds the package's ``class deps`` to the
+    submodule before the file's ``from pkg import deps`` (``pkQ1``, by
+    ``import`` and ``pkQ2``, by ``from``) or star (``pkQ3``). Verify counted
+    only the file's own imports and read the class, or no ``dq3``; without
+    the file's import of ``other`` the class stays (``pkC``)."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import fakeapp.orders.pkQ1.other
+        import fakeapp.orders.pkQ3.other
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta
+
+        from .pkQ2 import other as o2
+        from .pkQ1 import deps as dq1
+        from .pkQ2 import deps as dq2
+        from .pkQ3 import *
+        from .pkC import deps as dc
+
+        def a(alpha: Annotated[Alpha, dq1.Depends()]): ...
+        def b(bravo: Annotated[Bravo, dq2.Depends()]): ...
+        def c(charlie: Annotated[Charlie, dq3.Depends()]): ...
+        def d(delta: Annotated[Delta, dc.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pkQ1/__init__.py": _DEPS_CLASS,
+            "orders/pkQ1/other.py": "import fakeapp.orders.pkQ1.deps\n",
+            "orders/pkQ1/deps.py": "from fastapi import Depends\n",
+            "orders/pkQ2/__init__.py": _DEPS_CLASS,
+            "orders/pkQ2/other.py": "from .deps import Depends\n",
+            "orders/pkQ2/deps.py": "from fastapi import Depends\n",
+            "orders/pkQ3/__init__.py": "",
+            "orders/pkQ3/other.py": "import fakeapp.orders.pkQ3.dq3\n",
+            "orders/pkQ3/dq3.py": "from fastapi import Depends\n",
+            "orders/pkC/__init__.py": _DEPS_CLASS,
+            "orders/pkC/other.py": "import fakeapp.orders.pkC.deps\n",
+            "orders/pkC/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Delta"]
+
+
+def test_a_call_the_module_s_code_makes_may_load_a_submodule(make_fake_app) -> None:
+    """``importlib.import_module`` of a literal name and a function the
+    module's code calls by name load the submodule then, after the package's
+    ``class deps``, which they rebind (``pk7``, ``pk8``); verify counted only
+    import statements outside functions. A function never called loads
+    nothing (``pk8b``)."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie
+
+        from .pk7 import deps as d7
+        from .pk8 import deps as d8
+        from .pk8b import deps as d8b
+
+        def a(alpha: Annotated[Alpha, d7.Depends()]): ...
+        def b(bravo: Annotated[Bravo, d8.Depends()]): ...
+        def c(charlie: Annotated[Charlie, d8b.Depends()]): ...
+        """,
+        extra_files={
+            "orders/pk7/__init__.py": _DEPS_CLASS
+            + "import importlib\nimportlib.import_module('fakeapp.orders.pk7.deps')\n",
+            "orders/pk7/deps.py": "from fastapi import Depends\n",
+            "orders/pk8/__init__.py": _DEPS_CLASS
+            + "def load():\n    import fakeapp.orders.pk8.deps\nload()\n",
+            "orders/pk8/deps.py": "from fastapi import Depends\n",
+            "orders/pk8b/__init__.py": _DEPS_CLASS
+            + "def load():\n    import fakeapp.orders.pk8b.deps\n",
+            "orders/pk8b/deps.py": "from fastapi import Depends\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Charlie"]
+
+
+def test_a_name_read_through_a_package_parses_only_the_files_it_leads_to(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading ``Depends`` through a package that imports from 30 more
+    submodules parsed every one of them, to count what their code loads,
+    though no load there can change where ``Depends`` leads: only the
+    package and ``deps`` are read now."""
+    shared = "from .deps import Depends\n" + "".join(
+        f"from .m{n} import Model{n}\n" for n in range(30)
+    )
+    parsed: list[Path] = []
+    real_parse = verifier._parse_source
+
+    def counting(path: Path) -> object:
+        parsed.append(path)
+        return real_parse(path)
+
+    monkeypatch.setattr(verifier, "_parse_source", counting)
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha
+        from fakeapp.shared import Depends
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        """,
+        extra_files={
+            "shared/__init__.py": shared,
+            "shared/deps.py": "from fastapi import Depends\n",
+            **{f"shared/m{n}.py": f"class Model{n}: ...\n" for n in range(30)},
+        },
+    )
+
+    assert violations == []
+    assert sorted(path.name for path in parsed if path.parent.name == "shared") == [
+        "__init__.py",
+        "deps.py",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# What a module holds once code that may not run ran: del, __all__, functions
+# ---------------------------------------------------------------------------
+
+
+def test_a_star_of_a_module_whose_del_may_not_run_counts_where_either_way_agrees(
+    make_fake_app,
+) -> None:
+    """A ``del`` in an ``if`` or ``try`` of a star-imported module may or may
+    not remove the name, so the star binds the module's FastAPI marker or
+    nothing; after the file's own FastAPI import both leave the marker
+    (``dl1``, ``dl2``), but verify read the name as unknown there. Where the
+    two ways differ, after a plain class (``dl3``) or with no binding before
+    the star (``dl5``), and for a direct import of the name (``dl1``), it
+    stays unknown."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo
+
+        from .plain import Plain
+        from .dl1 import Depends as D4
+        from .dl1 import *
+        from .dl2 import *
+        from .dl3 import *
+        from .dl5 import *
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, Security()]): ...
+        def c(charlie: Annotated[Charlie, Plain()]): ...
+        def d(delta: Annotated[Delta, D4()]): ...
+        def e(echo: Annotated[Echo, Dep5()]): ...
+        """,
+        extra_files={
+            "orders/plain.py": "class Plain:\n    def __init__(self, *a, **k): ...\n",
+            "orders/dl1.py": "from fastapi import Depends\nif True:\n    del Depends\n",
+            "orders/dl2.py": "from fastapi import Security\n"
+            "try:\n    del Security\nexcept NameError:\n    pass\n",
+            "orders/dl3.py": "from fastapi import Depends as Plain\nif True:\n    del Plain\n",
+            "orders/dl5.py": "from fastapi import Depends as Dep5\nif True:\n    del Dep5\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Charlie, Delta, Echo"
+    ]
+
+
+def test_a_literal_all_sorted_read_or_changed_by_a_function_never_run_stays_literal(
+    make_fake_app,
+) -> None:
+    """A literal ``__all__`` the module sorts in place (``m1``), changes only
+    in a function the file never names (``m2``) or only reads (``m3``)
+    still lists the same names, so its star rebinds the plain markers
+    imported before it to FastAPI's; verify read each as built some other
+    way and kept the plain ones. A function the module calls does change
+    it (``m4``), and a tuple has no ``sort``, so its module fails (``m5``)."""
+    plain = "".join(
+        f"class {name}:\n    def __init__(self, *a, **k): ...\n"
+        for name in ("Depends", "Security", "Dep3", "Dep4", "Dep5")
+    )
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo
+
+        from .plain import Dep3, Dep4, Dep5, Depends, Security
+        from .m1 import *
+        from .m2 import *
+        from .m3 import *
+        from .m4 import *
+        from .m5 import *
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, Security()]): ...
+        def c(charlie: Annotated[Charlie, Dep3()]): ...
+        def d(delta: Annotated[Delta, Dep4()]): ...
+        def e(echo: Annotated[Echo, Dep5()]): ...
+        """,
+        extra_files={
+            "orders/plain.py": plain,
+            "orders/m1.py": "from fastapi import Depends, Query\n"
+            "__all__ = ['Query', 'Depends']\n__all__.sort()\n",
+            "orders/m2.py": "from fastapi import Query, Security\n"
+            "__all__ = ['Query', 'Security']\ndef more():\n    __all__.append('X')\n",
+            "orders/m3.py": "from fastapi import Depends as Dep3\n"
+            "__all__ = ['Dep3']\nfirst = __all__[0]\nat = __all__.index('Dep3')\n",
+            "orders/m4.py": "from fastapi import Depends as Dep4\n"
+            "__all__ = ['Dep4']\ndef less():\n    __all__.remove('Dep4')\nless()\n",
+            "orders/m5.py": "from fastapi import Depends as Dep5\n__all__ = ('Dep5',)\n__all__.sort()\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Delta, Echo"
+    ]
+
+
+def test_a_function_named_by_an_attribute_of_the_module_may_rebind_a_marker(
+    make_fake_app,
+) -> None:
+    """``sys.modules[__name__].reset()`` calls the module's ``reset``, whose
+    ``global`` rebinding then replaces ``Depends``; verify counted a
+    function only named by its name, and read FastAPI's ``Depends``. An
+    attribute read on a name, such as a class's ``C.other``, is no such
+    call of the module's ``other``."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import sys
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        def reset():
+            global Depends
+            Depends = object
+
+        def other():
+            global Security
+            Security = object
+
+        class C:
+            other = 1
+
+        sys.modules[__name__].reset()
+        C.other
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, Security()]): ...
+        """,
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Alpha"]
+
+
+def test_a_read_the_follow_limit_cut_is_kept_for_reads_that_start_as_deep(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Twenty files of ``orders`` subclass a model 101 re-exports away, one
+    past the limit. An answer the cut changed was never kept, so each file
+    read the whole chain again, and on an app whose files share a chain
+    past the limit verify ran several times slower than one under it. Read
+    again from as deep, it gives the same answer, so it is kept for that."""
+    lib = {f"lib/x{i}.py": f"from .x{i + 1} import M\n" for i in range(100)}
+    lib["lib/x100.py"] = "from pydantic import BaseModel\nclass M(BaseModel): ...\n"
+    asker = (
+        "from typing import Annotated\nfrom fastapi import Depends\n"
+        "from fakeapp.inventory.models import Alpha\nfrom fakeapp.lib.x0 import M\n\n"
+        "class Params(M):\n    alpha: Annotated[Alpha, Depends()]\n"
+    )
+    lookups = 0
+    real_lookup = verifier._Names._lookup
+
+    def counting(self: verifier._Names, *args: object) -> object:
+        nonlocal lookups
+        lookups += 1
+        return real_lookup(self, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(verifier._Names, "_lookup", counting)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+        violations = _orders_violations(
+            make_fake_app,
+            asker,
+            extra_files={
+                **lib,
+                "lib/__init__.py": "",
+                **{f"orders/r{n}.py": asker for n in range(1, 20)},
+            },
+        )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Alpha"
+    ] * 20
+    assert len([r for r in caplog.records if "past the limit" in r.getMessage()]) == 1
+    assert lookups < 400
+
+
+def test_the_follow_limit_counts_a_chain_that_mixes_imports_bases_and_marker_variables(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A model base read through re-exports, or a marker variable's call
+    read in a file reached through them, is as many files deep as the
+    re-exports took, so one limit of 100 files counts the whole chain:
+    re-exports alternating with class hops (``p``, ``q``), 50 re-exports
+    then class hops (``r``), re-exports of a ``dep = Depends()`` whose
+    ``Depends`` is re-exported again (``s``, ``t``). Each hop of another
+    kind started counting afresh, so 101 files of such a chain were
+    followed, up to 199."""
+    lib: dict[str, str] = {"lib/__init__.py": ""}
+    for chain, length, reexports in (("p", 100, None), ("q", 101, None), ("r", 101, 50)):
+        for i in range(length):
+            following = f"{chain}{i + 1}"
+            if i == length - 1:
+                source = "from pydantic import BaseModel as B\nclass M(B): ...\n"
+            elif (i % 2 if reexports is None else i < reexports) == 1:
+                source = f"from .{following} import M\n"
+            else:
+                source = f"from .{following} import M as B\nclass M(B): ...\n"
+            lib[f"lib/{chain}{i}.py"] = source
+    for chain, length in (("s", 59), ("u", 60)):
+        for i in range(length - 1):
+            lib[f"lib/{chain}{i}.py"] = f"from .{chain}{i + 1} import dep\n"
+        lib[f"lib/{chain}{length - 1}.py"] = f"from .{chain}t0 import Depends\ndep = Depends()\n"
+        for i in range(41):
+            lib[f"lib/{chain}t{i}.py"] = (
+                "from fastapi import Depends\n"
+                if i == 40
+                else f"from .{chain}t{i + 1} import Depends\n"
+            )
+    with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+        violations = _orders_violations(
+            make_fake_app,
+            """
+            from typing import Annotated
+
+            from fastapi import Depends
+            from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo
+            from fakeapp.lib.p0 import M as P100
+            from fakeapp.lib.q0 import M as Q101
+            from fakeapp.lib.r0 import M as R101
+            from fakeapp.lib.s0 import dep as s100
+            from fakeapp.lib.u0 import dep as u101
+
+            class Followed(P100):
+                alpha: Annotated[Alpha, Depends()]
+
+            class Cut(Q101):
+                bravo: Annotated[Bravo, Depends()]
+
+            class CutToo(R101):
+                charlie: Annotated[Charlie, Depends()]
+
+            def d(delta: Annotated[Delta, s100]): ...
+            def e(echo: Annotated[Echo, u101]): ...
+            """,
+            extra_files=lib,
+        )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Bravo, Charlie, Echo"
+    ]
+    assert [r.getMessage() for r in caplog.records if "past the limit" in r.getMessage()]
+
+
+def test_a_model_base_an_import_cycle_binds_last_is_no_model(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``a`` defines ``class Base(BaseModel)``, then binds ``Base`` again by
+    ``from .b import Base``, which ``b`` imports back from ``a``. Following
+    that import went round the cycle without end: Python's recursion limit
+    dropped the route file's runtime uses (``Bravo`` flagged), and once each
+    hop counted as files deep, the follow limit cut it with a warning naming
+    whichever file the order of reading reached last. A cycle of imports
+    holds no model, as a class being read is of no kind."""
+    with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+        violations = _orders_violations(
+            make_fake_app,
+            """
+            from typing import Annotated
+
+            from fastapi import Depends
+            from fakeapp.inventory.models import Alpha, Bravo
+
+            from .a import Base
+
+            class Params(Base):
+                alpha: Annotated[Alpha, Depends()]
+
+            def ep(bravo: Annotated[Bravo, Depends()]): ...
+            """,
+            extra_files={
+                "orders/a.py": "from pydantic import BaseModel\nclass Base(BaseModel): ...\n"
+                "from .b import Base\n",
+                "orders/b.py": "from .a import Base\n",
+            },
+        )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Alpha"]
+    assert not [r for r in caplog.records if "past the limit" in r.getMessage()]
