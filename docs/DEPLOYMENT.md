@@ -377,10 +377,13 @@ modulith outbox dead-letter         # inspect stuck events
 
 `retry` delivers the row at once, ignoring its backoff, under the same claim or
 advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
-budget. A row another dispatcher holds is left to its holder: the command
-prints that and exits 1, like an unknown id, and a row whose lease has lapsed
-is left to the next sweep. Run it again once the holder has finished or the
-sweep has taken the row.
+budget, and a claim left on it is released: the store releases a row's claim
+whenever a claimed delivery dead-letters it, so one still there was left by a
+delivery under another claim strategy or by another writer, and the command
+delivers the row. A row another dispatcher holds is left to its holder: the
+command prints that and exits 1, like an unknown id, and a row whose lease
+has lapsed is left to the next sweep. Run it again once the holder has
+finished or the sweep has taken the row.
 
 `status` also prints `no listener:` with the SQL store and `auto_discover` on:
 pending rows whose listener no module registers as it is imported, per listener
@@ -400,8 +403,10 @@ worker imports only its own modules, so it leaves a listener whose code still
 exists to `status`, and also one whose code it cannot judge without running
 it. Only the module the id names counts: a dotted path below a package is
 looked up as a submodule's file first, even when the package binds the same
-name, and otherwise as a class the package defines, so nothing in a package
-hides its submodules' listeners. Left to
+name, and, when there is no such file or it binds nothing of the name that
+follows, as a class the package defines, so nothing in a package hides its
+submodules' listeners and no submodule file hides its package's classes.
+Left to
 `status` then: a nested function or lambda; a function or class directly in
 a module that defines a module-level `__getattr__`; and, in a module read
 from source, a function or class the module binds other than by `def` or

@@ -987,7 +987,11 @@ class PostgresPublicationStore:
         racing the after-commit task) must not resurrect a delivered
         publication by blanking ``completed_at``. Reopening a dead-lettered
         row clears ``dispatch_started``, so the fresh budget is not charged
-        for an interruption from before the row died. The outbox records an
+        for an interruption from before the row died, and releases any claim
+        on it, so ``outbox retry`` can claim it at once: the store releases
+        a row's claim whenever a claimed delivery dead-letters it, so one
+        still there was left by a delivery under another claim strategy or
+        by another writer. The outbox records an
         unclaimed delivery's failed attempt with ``record_attempt``, which
         never inserts a row the delete or archive completion removed.
         """
@@ -1018,6 +1022,7 @@ class PostgresPublicationStore:
                 return
             if existing.is_dead_lettered and not dead:
                 existing.dispatch_started = False
+                existing.claim_owner = existing.claim_token = existing.claim_until = None
             existing.attempt_count = publication.attempt_count
             existing.last_error = publication.last_error
             existing.last_attempt_at = _to_utc(publication.last_attempt_at)
@@ -1298,17 +1303,16 @@ class PostgresPublicationStore:
                         rows += (await s.execute(tied)).scalars().all()
                     rows = sorted(set(rows), key=lambda r: (r.published_at, r.id))[:limit]
             if len(rows) < limit:
-                # MySQL would walk the primary key for ``ORDER BY id LIMIT``
-                # instead of reading only incomplete rows from migration 0005's
-                # pending index and sorting those. A server without the hint
-                # (MySQL before 8.0.20) takes it as a comment.
-                stmt = (
-                    select(EventPublicationRow)
-                    .where(*where, unset)
-                    .prefix_with(
-                        "/*+ NO_ORDER_INDEX(event_publications PRIMARY) */", dialect="mysql"
+                # MySQL and MariaDB would walk the primary key for ``ORDER BY id
+                # LIMIT`` instead of reading only incomplete rows from migration
+                # 0005's pending index and sorting those. Every version of both
+                # reads this index hint; MariaDB 11 and older ignore the optimizer
+                # hint ``NO_ORDER_INDEX``, and MySQL before 8.0.20 warns about it.
+                stmt = select(EventPublicationRow).where(*where, unset)
+                for mysql_family in ("mysql", "mariadb"):
+                    stmt = stmt.with_hint(
+                        EventPublicationRow, "IGNORE INDEX FOR ORDER BY (PRIMARY)", mysql_family
                     )
-                )
                 if after_id is not None and after_at is None:
                     stmt = stmt.where(EventPublicationRow.id > after_id)
                 stmt = stmt.order_by(EventPublicationRow.id).limit(limit - len(rows))

@@ -119,6 +119,7 @@ def test_alembic_upgrade_head_on_real_mysql(clean_mysql) -> None:
     # predicate instead. The Postgres-only name must not appear.
     assert "ix_event_publications_pending_scan" in indexes
     assert "ix_event_publications_claim_order" not in indexes
+    assert "ix_event_publications_sqlite_pending" not in indexes
     archive_indexes = {ix["name"] for ix in insp.get_indexes("event_publications_archive")}
     assert "ix_event_publications_archive_completed_at" in archive_indexes
 
@@ -231,7 +232,7 @@ def test_upgrade_head_adopts_outbox_tables_made_by_create_all_on_real_mysql(clea
 
     with engine.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM modulith_alembic_version"))
-        assert version.scalar_one() == "0009_outbox_ts_microseconds"
+        assert version.scalar_one() == "0010_outbox_sqlite_pending"
         kept = conn.execute(
             text("SELECT claim_owner, dispatch_started, trace_context FROM event_publications")
         ).one()
@@ -269,7 +270,7 @@ def test_upgrade_leaves_a_business_0001_initial_beside_create_all_tables_on_real
     command.upgrade(_cfg(url), "head")
 
     assert _versions(engine, "alembic_version") == {"0001_initial"}
-    assert _versions(engine, "modulith_alembic_version") == {"0009_outbox_ts_microseconds"}
+    assert _versions(engine, "modulith_alembic_version") == {"0010_outbox_sqlite_pending"}
 
 
 @pytest.mark.parametrize(
@@ -283,7 +284,7 @@ def test_upgrade_moves_a_legacy_revision_on_real_mysql(clean_mysql, revision: st
     command.upgrade(_cfg(url), "head")
 
     assert "alembic_version" not in inspect(engine).get_table_names()
-    assert _versions(engine, "modulith_alembic_version") == {"0009_outbox_ts_microseconds"}
+    assert _versions(engine, "modulith_alembic_version") == {"0010_outbox_sqlite_pending"}
 
 
 def test_upgrade_moves_a_legacy_0002_whose_0003_stopped_halfway_on_real_mysql(
@@ -300,7 +301,7 @@ def test_upgrade_moves_a_legacy_0002_whose_0003_stopped_halfway_on_real_mysql(
     command.upgrade(_cfg(url), "head")
 
     assert "alembic_version" not in inspect(engine).get_table_names()
-    assert _versions(engine, "modulith_alembic_version") == {"0009_outbox_ts_microseconds"}
+    assert _versions(engine, "modulith_alembic_version") == {"0010_outbox_sqlite_pending"}
 
 
 def test_upgrade_from_0002_matches_upgrade_from_base_on_real_mysql(clean_mysql) -> None:
@@ -393,7 +394,7 @@ def test_downgrade_restores_whole_second_outbox_timestamps_on_real_mysql(clean_m
     cfg = _cfg(url)
     command.upgrade(cfg, "head")
 
-    command.downgrade(cfg, "-1")
+    command.downgrade(cfg, "0008_outbox_trace_context")
 
     with engine.connect() as conn:
         assert conn.execute(

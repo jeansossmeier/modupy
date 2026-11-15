@@ -1330,8 +1330,10 @@ def _names_existing_code(listener_id: str) -> bool:
     looked up among the ``def`` and ``class`` statements of the module and
     then of the classes it names. A dotted path below a module names a
     submodule, looked for on disk first, even when the module binds the
-    same name, and judged in its own file, or else a class the module
-    defines, so nothing in a package hides its submodules' listeners.
+    same name, and judged in its own file when that file binds the next
+    name of the path, or else what the module binds, such as a class it
+    defines, as when there is no such file: nothing in a package hides its
+    submodules' listeners, and a submodule file hides nothing it lacks.
     Counted as existing, since only running the code could tell: a qualname
     with ``<locals>`` or ``<lambda>``; a function or class directly in a
     module that defines a module-level ``__getattr__``; and, in a module read
@@ -1356,13 +1358,13 @@ def _names_existing_code(listener_id: str) -> bool:
         spec = importlib.util.find_spec(parts[0])
     except (ImportError, ValueError):
         return False
-    return spec is not None and _in_unimported(spec, parts[0], parts[1:])
+    return spec is not None and bool(_in_unimported(spec, parts[0], parts[1:]))
 
 
 def _in_imported(found: Any, name: str, rest: list[str]) -> bool:
     """Whether the imported module ``found`` (named ``name``) has the
     attribute path ``rest``, a module file below it that was never imported
-    counting."""
+    counting when it binds the next name of the path."""
     for i, part in enumerate(rest):
         attribute = inspect.getattr_static(found, part, _MISSING)
         # A dotted path below a module names a submodule's file before anything
@@ -1370,8 +1372,15 @@ def _in_imported(found: Any, name: str, rest: list[str]) -> bool:
         if isinstance(found, types.ModuleType) and (attribute is _MISSING or i < len(rest) - 1):
             module_name = ".".join([name, *rest[:i]])
             spec = _find_submodule(f"{module_name}.{part}", found)
-            if spec is not None:
-                return _in_unimported(spec, f"{module_name}.{part}", rest[i + 1 :])
+            in_file = (
+                None
+                if spec is None
+                else _in_unimported(spec, f"{module_name}.{part}", rest[i + 1 :])
+            )
+            # A file that binds nothing of the path leaves it to the module's own
+            # names, as when there is no such file.
+            if in_file is not None:
+                return in_file
         if attribute is not _MISSING:
             found = attribute
             continue
@@ -1402,14 +1411,18 @@ def _find_submodule(name: str, package: Any) -> importlib.machinery.ModuleSpec |
         return None
 
 
-def _in_unimported(spec: importlib.machinery.ModuleSpec, name: str, rest: list[str]) -> bool:
+def _in_unimported(spec: importlib.machinery.ModuleSpec, name: str, rest: list[str]) -> bool | None:
     """Whether the module ``spec`` finds (named ``name``), which this process
-    never imported, has the attribute path ``rest``: read from its source."""
+    never imported, has the attribute path ``rest``: read from its source.
+    None when neither its source nor a submodule file binds ``rest[0]``."""
     if not rest:
         return True
     submodule = _find_submodule(f"{name}.{rest[0]}", spec) if len(rest) > 1 else None
-    if submodule is not None:
-        return _in_unimported(submodule, f"{name}.{rest[0]}", rest[1:])
+    in_file = (
+        None if submodule is None else _in_unimported(submodule, f"{name}.{rest[0]}", rest[1:])
+    )
+    if in_file is not None:
+        return in_file
     origin = spec.origin
     if not spec.has_location or origin is None or not origin.endswith(".py"):
         return True
@@ -1419,25 +1432,27 @@ def _in_unimported(spec: importlib.machinery.ModuleSpec, name: str, rest: list[s
     except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
         return True
     in_source = _source_names(tree, name, rest)
-    if in_source is not None:
+    if in_source is not None or len(rest) > 1:
         return in_source
-    submodule = _find_submodule(f"{name}.{rest[0]}", spec)
-    return submodule is not None and _in_unimported(submodule, f"{name}.{rest[0]}", rest[1:])
+    return True if _find_submodule(f"{name}.{rest[0]}", spec) is not None else None
 
 
 def _source_names(tree: ast.Module, name: str, rest: list[str]) -> bool | None:
     """Whether the parsed module ``tree`` (named ``name``) has the attribute
     path ``rest``, or may have it (see ``_names_existing_code``); None when
-    it binds no name ``rest[0]`` at all, so that only a submodule could
-    provide it. A dotted ``rest`` with no submodule file names a class body:
-    code bound other than by ``class`` keeps the module and qualname of
-    where it is defined, so only code the module runs (``_runs_code``) can
-    still provide one."""
+    it binds no name ``rest[0]`` at all, so that only a submodule, or the
+    package of a submodule's file, could provide it. A dotted ``rest`` names
+    a class body: code bound other than by ``class`` keeps the module and
+    qualname of where it is defined, so only a ``def`` or ``class`` of that
+    name binds it here, and only code the module runs (``_runs_code``) can
+    still provide one otherwise."""
     defined, bound = _scope_names(tree.body)
     if len(rest) > 1:
-        return _runs_code(tree) or any(
-            _class_has(node, rest[1:]) for node in defined.get(rest[0], ())
-        )
+        if _runs_code(tree):
+            return True
+        if rest[0] not in defined:
+            return None
+        return any(_class_has(node, rest[1:]) for node in defined[rest[0]])
     for node in ast.walk(tree):
         if isinstance(node, ast.Global):
             bound.update(node.names)

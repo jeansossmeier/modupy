@@ -13,6 +13,7 @@ import importlib.machinery
 import logging
 import os
 import random
+import sqlite3
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -23,6 +24,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -30,7 +33,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import StatusCode
 from sqlalchemy import column, func, insert, literal_column, select, table, text, update
 from sqlalchemy import event as sa_event
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from modulith import EventPublication, event, hookimpl
@@ -1013,6 +1016,79 @@ async def test_a_package_name_does_not_hide_the_submodule_it_shadows(
     assert reported == {lid for lid, gone in _SHADOWPKG_LISTENERS.items() if gone}
 
 
+_SHADOWCLS_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": """
+        from shadowcls.orders import sub
+
+        class Shadow:
+            async def on_cls(self, event):
+                pass
+
+            @staticmethod
+            async def on_static(event):
+                pass
+
+            class Inner:
+                async def on_inner(self, event):
+                    pass
+    """,
+    "orders/Shadow.py": "VERSION = 2\n\nasync def on_file(event):\n    pass\n",
+    "orders/sub/__init__.py": """
+        class K:
+            async def on_k(self, event):
+                pass
+    """,
+    "orders/sub/K.py": "x = 1\n",
+    "orders/unloaded/__init__.py": """
+        class K:
+            async def on_k(self, event):
+                pass
+    """,
+    "orders/unloaded/K.py": "x = 1\n",
+}
+
+# Listener id -> whether a worker hosting shadowcls.orders reports it.
+_SHADOWCLS_LISTENERS = {
+    "shadowcls.orders:shadowcls.orders.Shadow.on_cls": False,
+    "shadowcls.orders.Shadow.on_static": False,
+    "shadowcls.orders:shadowcls.orders.Shadow.Inner.on_inner": False,
+    "shadowcls.orders.Shadow.on_file": False,
+    "shadowcls.orders.Shadow.on_gone": True,
+    "shadowcls.orders:shadowcls.orders.Shadow.Inner.on_gone": True,
+    "shadowcls.orders:shadowcls.orders.sub.K.on_k": False,
+    "shadowcls.orders:shadowcls.orders.sub.K.on_gone": True,
+    "shadowcls.orders:shadowcls.orders.unloaded.K.on_k": False,
+    "shadowcls.orders:shadowcls.orders.unloaded.K.on_gone": True,
+    "shadowcls.orders.unloaded.K.x": False,
+}
+
+
+async def test_a_submodule_file_that_binds_nothing_of_a_listener_leaves_it_to_its_package(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker judged a dotted path below a package in the submodule file
+    of the same name alone, so a class a package defines (``class Shadow``)
+    next to a ``Shadow.py`` that does not define it had its live listeners
+    reported as gone, in an imported package and in one read from source.
+    A submodule file that binds nothing of the path now leaves it to what
+    the package itself binds, as when there is no such file."""
+    reported = await _reported_by_a_worker(
+        engine,
+        caplog,
+        tmp_path,
+        monkeypatch,
+        "shadowcls.orders",
+        _SHADOWCLS_FILES,
+        _SHADOWCLS_LISTENERS,
+    )
+
+    assert reported == {lid for lid, gone in _SHADOWCLS_LISTENERS.items() if gone}
+
+
 async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
     engine: Any,
     caplog: pytest.LogCaptureFixture,
@@ -1575,6 +1651,61 @@ async def test_a_mysql_claim_whose_lease_the_store_cannot_read_is_left_to_the_sw
         )
 
 
+async def _assert_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
+    engine: Any, lease_until: str
+) -> None:
+    """The store releases a row's claim whenever a claimed delivery
+    dead-letters it, so a claim on a dead-lettered row was left behind: by a
+    delivery under another claim strategy, or by another writer. ``outbox
+    retry`` reset its attempt budget, then found the claim, answered "held"
+    and delivered nothing, and the reopened row waited for a sweep. The
+    reopen now releases that claim, so the retry delivers the row."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="lease", start_loop=False)
+    _bootstrap_with_listener(record)
+    publication = _pub(1, attempt_count=10, last_error="boom", last_attempt_at=datetime.now(UTC))
+    await store.save(publication)
+    await _store_raw(
+        engine,
+        "claim_owner = 'gone', claim_token = 'left-behind', dispatch_started = true, "
+        f"claim_until = {lease_until}",
+        publication.id,
+    )
+    assert [p.id for p in await outbox.list_dead_lettered()] == [publication.id]
+
+    assert await outbox.force_retry(publication.id) == "retried"
+    assert received == [1]
+    assert await store.count_open() == 0
+
+
+@pytest.mark.parametrize(
+    "lease_until", ["'2000-01-01 00:00:00.000000'", "'9000-01-01 00:00:00.000000'", "'garbage'"]
+)
+async def test_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
+    engine: Any, lease_until: str
+) -> None:
+    await _assert_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(engine, lease_until)
+
+
+@pytest.mark.integration
+async def test_retry_delivers_a_postgres_dead_lettered_row_a_claim_was_left_on(
+    pg_engine: Any,
+) -> None:
+    await _assert_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
+        pg_engine, "'2000-01-01 00:00:00+00'"
+    )
+
+
+@pytest.mark.integration
+async def test_retry_delivers_a_mysql_dead_lettered_row_a_claim_was_left_on(
+    mysql_url: str,
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_retry_delivers_a_dead_lettered_row_a_claim_was_left_on(
+            mysql_engine, "'2000-01-01 00:00:00'"
+        )
+
+
 def _sqlite_timestamp_shapes() -> list[Any]:
     """Values another writer can store around the form the store writes, and
     random edits of that form."""
@@ -1945,6 +2076,104 @@ async def test_a_mysql_listing_reads_only_incomplete_rows_for_unset_publish_time
     for plan in plans:
         assert "using PRIMARY" not in plan, plan
         assert "ix_event_publications_pending_scan" in plan, plan
+
+
+class _NoRows:
+    def scalars(self) -> _NoRows:
+        return self
+
+    def all(self) -> list[Any]:
+        return []
+
+
+@pytest.mark.parametrize("scheme", ["mysql+aiomysql", "mariadb+aiomysql"])
+async def test_a_listing_tells_mysql_and_mariadb_not_to_walk_the_primary_key(
+    scheme: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The query for the rows whose publish time reads as unset carried the
+    optimizer hint ``NO_ORDER_INDEX``, which MariaDB 10.6 and 11.8 ignore,
+    MySQL before 8.0.20 warns about, and SQLAlchemy sends to neither under a
+    ``mariadb://`` URL, so there the server walked the whole table along its
+    primary key. It now carries an index hint both dialects send and every
+    version reads. The SQL is recorded where the session would send it."""
+    engine = create_async_engine(f"{scheme}://user:pw@127.0.0.1:1/outbox")
+    sent: list[str] = []
+
+    async def record_sql(session: AsyncSession, statement: Any, *args: Any, **kw: Any) -> _NoRows:
+        sent.append(" ".join(str(statement.compile(dialect=engine.dialect)).split()))
+        return _NoRows()
+
+    monkeypatch.setattr(AsyncSession, "execute", record_sql)
+    store = PostgresPublicationStore(engine=engine)
+    await store.find_failing(limit=100)
+    await store.find_dead_lettered(limit=100)
+    await engine.dispose()
+
+    tails = [sql for sql in sent if sql.endswith("ORDER BY event_publications.id LIMIT %s")]
+    assert len(tails) == 2, sent
+    for sql in tails:
+        assert "FROM event_publications IGNORE INDEX FOR ORDER BY (PRIMARY) WHERE" in sql, sql
+        assert "/*+" not in sql, sql
+
+
+async def test_a_sqlite_listing_reads_only_incomplete_rows_for_unset_publish_times(
+    tmp_path: Path,
+) -> None:
+    """A listing's last page asks for the rows whose publish time reads as
+    unset, by id. SQLite's ``idx_pending`` holds every row's publish time,
+    completed rows too, so SQLite served that query by walking the whole
+    table along its primary key: seven seconds at a million rows. Migration
+    0010 indexes only the incomplete rows on SQLite, and the query now reads
+    those alone."""
+    db = tmp_path / "outbox.db"
+    migrations = Config()
+    migrations.set_main_option(
+        "script_location", str(Path(postgres_outbox.__file__).parent / "migrations")
+    )
+    migrations.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
+    command.upgrade(migrations, "head")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO event_publications (id, event_type, payload, listener, published_at,"
+            " completed_at, attempt_count, is_dead_lettered, dispatch_started)"
+            " WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM seq WHERE i < 19999)"
+            " SELECT lower(hex(randomblob(16))), 'x.Y', X'7B7D', 'app.on_y',"
+            " datetime('2026-01-01', '+' || i || ' seconds') || '.000000',"
+            " CASE WHEN i % 5 = 0 THEN NULL ELSE '2026-02-01 00:00:00.000000' END,"
+            " 1, i % 15 = 0, 0 FROM seq"
+        )
+        conn.execute(
+            "UPDATE event_publications SET published_at = 'garbage' WHERE id IN"
+            " (SELECT id FROM event_publications WHERE completed_at IS NULL LIMIT 3)"
+        )
+    plans: list[str] = []
+
+    def explain(conn: Any, cursor: Any, statement: str, parameters: Any, *args: Any) -> None:
+        sql = " ".join(statement.split())
+        if "END IS NULL" in sql and sql.endswith("ORDER BY event_publications.id LIMIT ? OFFSET ?"):
+            cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters)
+            plans.append(" | ".join(str(row[-1]) for row in cursor.fetchall()))
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db}", poolclass=NullPool)
+    sa_event.listen(engine.sync_engine, "before_cursor_execute", explain)
+    store = PostgresPublicationStore(engine=engine)
+    listed = []
+    for listing in (store.find_failing, store.find_dead_lettered):
+        after, seen = None, 0
+        while True:
+            page = await listing(after=after, limit=100)
+            seen += len(page)
+            if len(page) < 100:
+                break
+            after = (page[-1].published_at, page[-1].id)
+        listed.append(seen)
+    await engine.dispose()
+
+    assert listed == [2666, 1334]
+    assert len(plans) == 2
+    for plan in plans:
+        assert "ix_event_publications_sqlite_pending" in plan, plan
+        assert "sqlite_autoindex" not in plan, plan
 
 
 _TIED_SECOND = datetime(2026, 1, 1, 5, tzinfo=UTC)
@@ -2347,19 +2576,16 @@ async def test_backoff_seconds_selects_only_rows_past_their_backoff(engine: Any)
     never-attempted row is due at once."""
     store = PostgresPublicationStore(engine=engine)
     now = datetime.now(UTC)
+    # Hours, not seconds: the store reads its own clock, so a backoff still
+    # running here must outlast however slowly the test reaches the query.
+    hour = timedelta(hours=1)
     rows = {
         "never attempted": _pub(1),
-        "1 attempt, 1 s backoff over": _pub(
-            2, attempt_count=1, last_attempt_at=now - timedelta(seconds=3)
-        ),
-        "2 attempts, 2 s backoff running": _pub(
-            3, attempt_count=2, last_attempt_at=now - timedelta(seconds=1)
-        ),
-        "5 attempts, last backoff over": _pub(
-            4, attempt_count=5, last_attempt_at=now - timedelta(seconds=10)
-        ),
+        "1 attempt, 1 h backoff over": _pub(2, attempt_count=1, last_attempt_at=now - 3 * hour),
+        "2 attempts, 2 h backoff running": _pub(3, attempt_count=2, last_attempt_at=now - hour),
+        "5 attempts, last backoff over": _pub(4, attempt_count=5, last_attempt_at=now - 10 * hour),
         "5 attempts, last backoff running": _pub(
-            5, attempt_count=5, last_attempt_at=now - timedelta(seconds=2)
+            5, attempt_count=5, last_attempt_at=now - 2 * hour
         ),
     }
     for pub in rows.values():
@@ -2368,11 +2594,11 @@ async def test_backoff_seconds_selects_only_rows_past_their_backoff(engine: Any)
         rows[name].id
         for name in (
             "never attempted",
-            "1 attempt, 1 s backoff over",
+            "1 attempt, 1 h backoff over",
             "5 attempts, last backoff over",
         )
     }
-    schedule = [1.0, 2.0, 4.0]
+    schedule = [3600.0, 7200.0, 14400.0]
 
     found = await store.find_incomplete(timedelta(0), backoff_seconds=schedule)
     claimed = await store.claim_batch(
