@@ -1662,8 +1662,10 @@ class _Run:
     the run checks, and the source file of each module asked for; how many
     files the read under way is inside, whether one went past
     ``_FOLLOW_LIMIT``, and how many the file of the last ``(names, binder,
-    name)`` answer was reached inside (``reached``, see ``at``); and, for the
-    answers the files keep (see ``recall``),
+    name)`` answer was reached inside (``reached``, see ``at``); the imports
+    a model base is followed through (see ``_Names._holds_model``), each
+    with the read it started in; and, for the answers the files keep (see
+    ``recall``),
     the reads under way, numbered as they start (``frame`` is the innermost),
     the first of them the read at hand met an answer of (``low``), whether it
     met the cut (``met_cut``) and the deepest it went (``high``)."""
@@ -1673,6 +1675,7 @@ class _Run:
     depth: int = 0
     cut: bool = False
     reached: int = 0
+    following: dict[tuple[_Names, _Scope, str, int], int] = field(default_factory=dict)
     frames: int = 0
     frame: int = 0
     low: int = sys.maxsize
@@ -2341,7 +2344,9 @@ class _Names(ast.NodeVisitor):
         """Whether *name*, in *binder*, a scope of the file, holds a model just
         before the binding numbered *before* (after them all for None): the
         last class or import binding it there, when nothing else binds it,
-        read as deep as the file was *reached* (see ``_Run.at``)."""
+        read as deep as the file was *reached* (see ``_Run.at``). An import
+        that leads back to the name it binds, a cycle of imports, holds none,
+        as a class being read is of no kind (see ``kind``)."""
         if (binder, name) in self.not_classes:
             return False
         bound = [
@@ -2360,12 +2365,19 @@ class _Names(ast.NodeVisitor):
             finally:
                 run.depth = outer
         at = number if self._runs_with(binder, self.module) else None
+        key = (self, binder, name, number)
+        if (started := run.following.get(key)) is not None:
+            if started != run.frame:
+                run.low = min(run.low, started)  # an answer read round the cycle is never kept
+            return False
         outer = run.at(reached)
+        run.following[key] = run.frame
         try:
             found = self._import(last, self._from_imports.get(last), at)
             if isinstance(found, tuple):
                 return found[0]._holds_model(found[1], found[2], None, run.reached)
         finally:
+            del run.following[key]
             run.depth = outer
         return found in _MODEL_BASES
 

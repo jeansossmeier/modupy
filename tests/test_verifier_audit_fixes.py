@@ -3054,3 +3054,40 @@ def test_the_follow_limit_counts_a_chain_that_mixes_imports_bases_and_marker_var
         "orders imports type(s) Bravo, Charlie, Echo"
     ]
     assert [r.getMessage() for r in caplog.records if "past the limit" in r.getMessage()]
+
+
+def test_a_model_base_an_import_cycle_binds_last_is_no_model(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``a`` defines ``class Base(BaseModel)``, then binds ``Base`` again by
+    ``from .b import Base``, which ``b`` imports back from ``a``. Following
+    that import went round the cycle without end: Python's recursion limit
+    dropped the route file's runtime uses (``Bravo`` flagged), and once each
+    hop counted as files deep, the follow limit cut it with a warning naming
+    whichever file the order of reading reached last. A cycle of imports
+    holds no model, as a class being read is of no kind."""
+    with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+        violations = _orders_violations(
+            make_fake_app,
+            """
+            from typing import Annotated
+
+            from fastapi import Depends
+            from fakeapp.inventory.models import Alpha, Bravo
+
+            from .a import Base
+
+            class Params(Base):
+                alpha: Annotated[Alpha, Depends()]
+
+            def ep(bravo: Annotated[Bravo, Depends()]): ...
+            """,
+            extra_files={
+                "orders/a.py": "from pydantic import BaseModel\nclass Base(BaseModel): ...\n"
+                "from .b import Base\n",
+                "orders/b.py": "from .a import Base\n",
+            },
+        )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Alpha"]
+    assert not [r for r in caplog.records if "past the limit" in r.getMessage()]
