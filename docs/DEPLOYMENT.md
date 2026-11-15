@@ -458,30 +458,23 @@ refused with a `ConfigurationError`.
 `publish_sync()` (which runs on a daemon-thread loop — see below) share the
 same engine across two loops. asyncpg, aiomysql and asyncmy connections only
 work on the loop that opened them, and using one from another thread can crash
-the process with asyncpg. So while another loop that called the store, or
-opened a connection on its engine after the store was created, still runs, a
-store read, write, claim or advisory lock from this loop raises
-`RuntimeError: ... this call from a second loop is refused` before it touches
-a pooled connection. While that loop is stopped (and in a forked child, where
-no thread runs the parent's loops), a call from another loop goes ahead; the
-first query it runs on a pooled connection the stopped loop opened raises
-`RuntimeError: ... attached to a different loop`, even when the pool has idle
-connections. A stopped loop counts again when it runs again, until it is
-closed: while it and a loop that called the store in its pause both run, store
-calls from either are refused. Connections opened before the store
-was created are not seen, so a call from another loop can still reach one
-while the loop that opened it runs, which with asyncpg can crash the process:
-create the store before its engine opens a connection (the engine modupy
-builds from `outbox_url` always is). psycopg connections work from any loop. On SQLite,
+the process with asyncpg. With asyncpg, aiomysql or asyncmy, the pool never
+hands a call a connection that another event loop opened: the call gets a new
+connection, and the other loop's connection is closed on that loop the next
+time that loop runs, or, if that loop is closed, dropped so that its socket
+closes when Python frees it. This holds for every
+connection of the store's engine, the application's own sessions on it
+included, from the moment the store is created until it is disposed, and it
+costs a new connection each time a call would have taken one another loop
+opened. psycopg connections work from any loop. On SQLite,
 connections work from any loop, but the pool's wait queue belongs to the first
 loop that ever waited for a free connection. Another loop that later has to
 wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
 waiting happens only once every pooled and overflow connection is checked
-out, so the SQLite failure depends on load. Except when it refuses the call,
-modupy logs one warning the first time a store call comes from a loop other
-than the first one that called the store. Keep
-every publish for one outbox engine on one loop; a larger pool only delays the
-SQLite failure and does not help with asyncpg, aiomysql or asyncmy. Unlike the outbox store,
+out, so the SQLite failure depends on load. modupy logs one warning the first
+time a store call comes from a loop other than the first one that called the
+store. Keep every publish for one outbox engine on one loop; a larger pool only
+delays the SQLite failure. Unlike the outbox store,
 the database broker hands a call from another loop to the loop that owns its
 engine; see [A. SQLite Database Broker](#a-sqlite-database-broker-zero-infrastructure).
 This also applies to the store bound from `outbox_url`.

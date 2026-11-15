@@ -264,13 +264,11 @@ Three sharp edges (the first two from `wrap_sync_listener`'s contract):
 - `publish_sync()` runs on its own persistent daemon-thread loop.
   - **Outbox:** if the outbox is also driven with `await publish()` on the
     app's own loop, the same `AsyncEngine` is shared across two loops. With
-    asyncpg, aiomysql or asyncmy, while a loop that called the store, or opened
-    a connection on its engine after the store was created, runs, a store call
-    from the other loop raises `RuntimeError: ... this call from a second loop
-    is refused`; while that loop is stopped, the first query one
-    loop runs on a pooled connection the other loop opened raises
-    `RuntimeError: ... attached to a different loop`; no pool exhaustion is
-    needed. Once it runs again, calls are refused again until it is closed.
+    asyncpg, aiomysql or asyncmy, the pool never hands a call a connection
+    that another event loop opened: the call gets a new connection, and the
+    other loop's connection is closed on that loop the next time that loop
+    runs, or, if that loop is closed, dropped so that its socket closes when
+    Python frees it.
     psycopg connections work from any loop. On SQLite, connections work from any loop,
     but once every pooled connection is checked out, a loop that waits for one
     after another loop already has raises `RuntimeError: <Queue> is bound to a

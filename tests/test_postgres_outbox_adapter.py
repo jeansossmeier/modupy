@@ -11,17 +11,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import gc
 import importlib.util
 import json
 import logging
 import os
+import signal
 import threading
 import warnings
+import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVarTuple, Unpack, cast
 from uuid import uuid4
 
 import httpx
@@ -37,6 +41,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, SingletonThreadPool, StaticPool
 
 from modulith import EventPublication, event, publish
@@ -866,7 +871,7 @@ async def test_cross_loop_warning_survives_the_first_loop_being_collected(
         await store.dispose()
 
 
-_REFUSED_MSG = "this call from a second loop is refused"
+_UNREACHABLE_ASYNCPG = "postgresql+asyncpg://user:pw@127.0.0.1:1/db"
 
 
 def _start_loop_on_a_thread() -> tuple[asyncio.AbstractEventLoop, threading.Thread]:
@@ -883,24 +888,69 @@ def _stop_loop_on_a_thread(loop: asyncio.AbstractEventLoop, thread: threading.Th
     loop.close()
 
 
+def _run_on_a_thread(loop: asyncio.AbstractEventLoop, coro: Any) -> Any:
+    """Run ``loop`` on a thread of its own until ``coro`` is done, and leave it
+    stopped but not closed."""
+    box: list[Any] = []
+
+    def run() -> None:
+        try:
+            box.append(loop.run_until_complete(coro))
+        except BaseException as exc:
+            box.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    if isinstance(box[0], BaseException):
+        raise box[0]
+    return box[0]
+
+
+def _store_pool_listeners(store: PostgresPublicationStore) -> list[tuple[str, Any]]:
+    return [("checkout", store._keep_to_own_loop), ("close", store._close_on_its_loop)]
+
+
+def _record_handovers(engine: AsyncEngine) -> list[Any]:
+    """Every connection the pool hands to a loop other than the one that
+    opened it. Call it after the store exists and before the engine opens a
+    connection: its checkout listener then runs after the store's and sees
+    only what the store let through."""
+    handed: list[Any] = []
+
+    def tag(dbapi_connection: Any, record: Any) -> None:
+        record.info["test_opener"] = weakref.ref(asyncio.get_running_loop())
+
+    def check(dbapi_connection: Any, record: Any, proxy: Any) -> None:
+        if record.info["test_opener"]() is not asyncio.get_running_loop():
+            handed.append(dbapi_connection)
+
+    sa_event.listen(engine.sync_engine, "connect", tag)
+    sa_event.listen(engine.sync_engine, "checkout", check)
+    return handed
+
+
+def _is_closed(driver_connection: Any) -> bool:
+    if hasattr(driver_connection, "is_closed"):  # asyncpg
+        return bool(driver_connection.is_closed())
+    return bool(driver_connection.closed)  # aiomysql
+
+
 @pytest.mark.parametrize(
-    ("url", "refused"),
+    "url",
     [
-        ("postgresql+asyncpg://user:pw@127.0.0.1:1/db", True),
-        ("mysql+aiomysql://user:pw@127.0.0.1:1/db", True),
-        ("postgresql+psycopg://user:pw@127.0.0.1:1/db", False),
+        "postgresql+asyncpg://user:pw@127.0.0.1:1/db",
+        "mysql+aiomysql://user:pw@127.0.0.1:1/db",
+        "postgresql+psycopg://user:pw@127.0.0.1:1/db",
     ],
 )
-async def test_a_second_loop_is_refused_while_a_loop_bound_drivers_first_loop_runs(
-    url: str, refused: bool
-) -> None:
-    """asyncpg and aiomysql connections work only on the loop that opened
-    them, and using one from another thread's loop races that loop; asyncpg
-    could crash the process (SIGSEGV) instead of raising. So while the first
-    loop runs, a call from a second loop is refused before it touches the
-    pool. psycopg connections work from any loop and are let through, as is
-    any call once the first loop has stopped. Nothing listens on port 1, so a
-    call let through fails to connect instead."""
+async def test_a_loop_with_no_connection_in_the_pool_refuses_no_call(url: str) -> None:
+    """A loop that called the store, stopped, and now runs again for work that
+    never touches the database has no connection in the pool to protect:
+    nothing listens on port 1, so no call ever got one. Store calls from
+    another loop while it runs go ahead and fail to connect, as they would
+    with no other loop."""
     from sqlalchemy.engine import make_url
 
     pytest.importorskip(make_url(url).get_driver_name())
@@ -909,108 +959,22 @@ async def test_a_second_loop_is_refused_while_a_loop_bound_drivers_first_loop_ru
     calls: list[Any] = [store.count_open]
     if store.supports_advisory_lock:
         calls.append(lambda: store.try_lock_publication(uuid4()))
-    first, thread = _start_loop_on_a_thread()
+    helper = asyncio.new_event_loop()
+    with contextlib.suppress(OSError, OperationalError):
+        _run_on_a_thread(helper, store.count_open())
+    thread = threading.Thread(target=helper.run_forever, daemon=True)
+    thread.start()
     try:
-        with pytest.raises((OSError, OperationalError)):
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(store.count_open(), first))
-        for call in calls:
-            if refused:
-                with pytest.raises(RuntimeError, match=_REFUSED_MSG):
-                    await call()
-            else:
-                with pytest.raises((OSError, OperationalError)):
-                    await call()
-        _stop_loop_on_a_thread(first, thread)
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(asyncio.sleep(0), helper))
         for call in calls:
             with pytest.raises((OSError, OperationalError)):
                 await call()
     finally:
-        if thread.is_alive():
-            _stop_loop_on_a_thread(first, thread)
+        _stop_loop_on_a_thread(helper, thread)
         await store.dispose()
         await engine.dispose()
-    assert not sa_event.contains(engine.sync_engine, "connect", store._note_connecting_loop)
-
-
-_UNREACHABLE_ASYNCPG = "postgresql+asyncpg://user:pw@127.0.0.1:1/db"
-
-
-async def test_a_stopped_first_loop_gives_way_to_the_loop_that_now_runs() -> None:
-    """A loop that called the store and then stopped, but is still alive,
-    does not block the next loop that uses it. While that loop runs, a call
-    from a third loop is refused instead of reaching connections the running
-    loop opened, where asyncpg could crash the process."""
-    pytest.importorskip("asyncpg")
-    engine = create_async_engine(_UNREACHABLE_ASYNCPG)
-    store = PostgresPublicationStore(engine=engine)
-    stopped = asyncio.new_event_loop()
-    running, thread = _start_loop_on_a_thread()
-    try:
-
-        def call_then_stop() -> None:
-            with contextlib.suppress(OSError, OperationalError):
-                stopped.run_until_complete(store.count_open())
-
-        caller = threading.Thread(target=call_then_stop)
-        caller.start()
-        caller.join(timeout=10)
-        assert not stopped.is_running() and not stopped.is_closed()
-        with pytest.raises((OSError, OperationalError)):
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(store.count_open(), running))
-        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
-            await store.count_open()
-    finally:
-        _stop_loop_on_a_thread(running, thread)
-        stopped.close()
-        await store.dispose()
-        await engine.dispose()
-
-
-async def test_a_stopped_loop_that_runs_again_is_refused_while_the_loop_that_took_over_runs() -> (
-    None
-):
-    """A stopped loop's connections stay in the pool, and once it runs again
-    its thread reads their sockets. While it and the loop that used the store
-    in its pause both run, calls from either are refused; once it is closed,
-    the other loop's calls go ahead."""
-    pytest.importorskip("asyncpg")
-    engine = create_async_engine(_UNREACHABLE_ASYNCPG)
-    store = PostgresPublicationStore(engine=engine)
-    paused = asyncio.new_event_loop()
-    resumed = threading.Thread(target=paused.run_forever, daemon=True)
-    took_over, thread = _start_loop_on_a_thread()
-
-    def on(loop: asyncio.AbstractEventLoop) -> Any:
-        return asyncio.wrap_future(asyncio.run_coroutine_threadsafe(store.count_open(), loop))
-
-    try:
-
-        def call_then_stop() -> None:
-            with contextlib.suppress(OSError, OperationalError):
-                paused.run_until_complete(store.count_open())
-
-        caller = threading.Thread(target=call_then_stop)
-        caller.start()
-        caller.join(timeout=10)
-        assert not paused.is_running() and not paused.is_closed()
-        with pytest.raises((OSError, OperationalError)):
-            await on(took_over)
-        resumed.start()
-        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
-            await on(paused)
-        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
-            await on(took_over)
-        _stop_loop_on_a_thread(paused, resumed)
-        with pytest.raises((OSError, OperationalError)):
-            await on(took_over)
-    finally:
-        _stop_loop_on_a_thread(took_over, thread)
-        if resumed.is_alive():
-            _stop_loop_on_a_thread(paused, resumed)
-        elif not paused.is_closed():
-            paused.close()
-        await store.dispose()
-        await engine.dispose()
+    for name, listener in _store_pool_listeners(store):
+        assert not sa_event.contains(engine.sync_engine, name, listener)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
@@ -1051,10 +1015,101 @@ def test_a_forked_child_is_not_refused_over_its_parents_running_loop() -> None:
         _stop_loop_on_a_thread(running, thread)
 
 
+_Ts = TypeVarTuple("_Ts")
+
+
+class _ParkingLoop(asyncio.SelectorEventLoop):
+    """A loop that holds one chosen thread inside ``is_closed()`` or
+    ``call_soon_threadsafe()`` until released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.park: threading.Thread | None = None
+        self.parked = threading.Event()
+        self.release = threading.Event()
+
+    def _hold(self) -> None:
+        if threading.current_thread() is self.park:
+            self.parked.set()
+            self.release.wait(30)
+
+    def is_closed(self) -> bool:
+        self._hold()
+        return super().is_closed()
+
+    def call_soon_threadsafe(
+        self,
+        callback: Callable[[Unpack[_Ts]], object],
+        *args: *_Ts,
+        context: contextvars.Context | None = None,
+    ) -> asyncio.Handle:
+        self._hold()
+        return super().call_soon_threadsafe(callback, *args, context=context)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_child_forked_while_a_parent_thread_checks_a_loop_is_not_blocked(
+    postgres_url: str,
+) -> None:
+    """A call from another loop meets the stopped loop's pooled connection,
+    and the guard deals with that loop on the call's thread. A child forked
+    while that thread waits inside the guard, held in the loop's
+    ``is_closed()`` or ``call_soon_threadsafe()``, must not inherit a lock the
+    thread holds, or the child's first store call waits for it forever."""
+    engine = create_async_engine(postgres_url)
+    store = PostgresPublicationStore(engine=engine)
+    stopped = _ParkingLoop()
+    asker, thread = _start_loop_on_a_thread()
+
+    async def warm() -> int:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        return await store.count_open()
+
+    try:
+        assert _run_on_a_thread(stopped, warm()) == 0
+        stopped.park = thread
+        asked = asyncio.run_coroutine_threadsafe(store.count_open(), asker)
+        assert stopped.parked.wait(10)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+            pid = os.fork()
+        if pid == 0:
+            code = 3
+            try:
+                # Kills a hung child; faulthandler's timer would wait for a
+                # watchdog thread the fork did not copy.
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                signal.alarm(20)
+                engine.sync_engine.dispose(close=False)
+                code = 0 if asyncio.run(store.count_open()) == 0 else 4
+            except RuntimeError:
+                code = 2
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        stopped.release.set()
+        code = os.waitstatus_to_exitcode(status)
+        assert code == 0, f"{code}: -{signal.SIGALRM.value} = the child hung on a lock"
+        assert asked.result(10) == 0
+    finally:
+        stopped.release.set()
+
+        async def close() -> None:
+            await store.dispose()
+            await engine.dispose()
+
+        asyncio.run_coroutine_threadsafe(close(), asker).result(10)
+        _stop_loop_on_a_thread(asker, thread)
+        _run_on_a_thread(stopped, asyncio.sleep(0))
+        stopped.close()
+
+
 async def _assert_a_setup_loop_is_not_a_second_loop(url: str, caplog: Any) -> None:
     """A setup loop creates the tables on the engine and disposes it before
     the serving loop's first store call: only one loop ever called the
-    store, so the call is neither refused nor warned about."""
+    store, so the call is not warned about."""
     engine = create_async_engine(url)
     store = PostgresPublicationStore(engine=engine)
     try:
@@ -1091,19 +1146,291 @@ async def test_an_asyncpg_setup_loop_that_only_used_the_engine_is_not_a_second_l
     await _assert_a_setup_loop_is_not_a_second_loop(postgres_url, caplog)
 
 
-def test_reset_for_testing_removes_the_connect_listener_of_a_store_never_disposed() -> None:
+def test_reset_for_testing_removes_the_pool_listeners_of_a_store_never_disposed() -> None:
     pytest.importorskip("asyncpg")
     engine = create_async_engine(_UNREACHABLE_ASYNCPG)
     store = PostgresPublicationStore(engine=engine)
-    assert sa_event.contains(engine.sync_engine, "connect", store._note_connecting_loop)
+    listeners = _store_pool_listeners(store)
+    assert all(sa_event.contains(engine.sync_engine, name, fn) for name, fn in listeners)
     postgres_outbox._reset_for_testing()
-    assert not sa_event.contains(engine.sync_engine, "connect", store._note_connecting_loop)
+    assert not any(sa_event.contains(engine.sync_engine, name, fn) for name, fn in listeners)
+
+
+async def _assert_a_call_never_gets_a_stopped_loops_connection(engine: AsyncEngine) -> None:
+    """A loop on a thread opens three pooled connections and calls the store,
+    then stops without closing: it can run again at any moment, even in the
+    middle of another loop's call, and read those connections' sockets, which
+    with asyncpg can crash the process. Calls from the test's loop are never
+    handed one: each gets a connection of its own, and the stopped loop's
+    connections are closed on that loop once it runs again."""
+    store = PostgresPublicationStore(engine=engine)
+    handed = _record_handovers(engine)
+    paused = asyncio.new_event_loop()
+    try:
+
+        async def warm() -> list[Any]:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            conns = [await engine.connect() for _ in range(3)]
+            opened = [(await conn.get_raw_connection()).driver_connection for conn in conns]
+            for conn in conns:
+                await conn.execute(text("SELECT 1"))
+                await conn.close()
+            assert await store.count_open() == 0
+            return opened
+
+        opened = _run_on_a_thread(paused, warm())
+        assert cast(Any, engine.sync_engine.pool).checkedin() == 3
+        assert [await store.count_open() for _ in range(5)] == [0] * 5
+        assert handed == []
+        _run_on_a_thread(paused, asyncio.sleep(0))
+        assert [_is_closed(conn) for conn in opened] == [True] * 3
+    finally:
+        await store.dispose()
+        await engine.dispose()
+        paused.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("pre_ping", [False, True])
+async def test_a_call_never_gets_a_stopped_loops_asyncpg_connection(
+    postgres_url: str, pre_ping: bool
+) -> None:
+    await _assert_a_call_never_gets_a_stopped_loops_connection(
+        create_async_engine(postgres_url, pool_pre_ping=pre_ping)
+    )
+
+
+@pytest.mark.integration
+async def test_a_call_never_gets_a_stopped_loops_connection_on_the_outbox_url_engine(
+    postgres_url: str,
+) -> None:
+    from sqlalchemy.engine import make_url
+
+    from modulith.adapters.db_broker import _create_server_engine
+
+    await _assert_a_call_never_gets_a_stopped_loops_connection(
+        _create_server_engine(make_url(postgres_url), True)
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("pre_ping", [False, True])
+async def test_a_call_never_gets_a_stopped_loops_aiomysql_connection(
+    mysql_url: str, pre_ping: bool
+) -> None:
+    await _assert_a_call_never_gets_a_stopped_loops_connection(
+        create_async_engine(mysql_url, pool_pre_ping=pre_ping)
+    )
+
+
+async def _assert_a_call_never_gets_a_closed_loops_connection(engine: AsyncEngine) -> None:
+    """While the test's loop holds three idle pooled connections, a short-lived
+    loop on a thread calls the store and closes. Its calls got connections of
+    their own, which it leaves in the pool. The test's loop is never handed
+    one: a closed loop's connection fails its first query, with ``attached to
+    a different loop`` or, through a pre-ping, ``another operation is in
+    progress``. Its calls get new connections and go ahead."""
+    store = PostgresPublicationStore(engine=engine)
+    handed = _record_handovers(engine)
+    short_lived = asyncio.new_event_loop()
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        conns = [await engine.connect() for _ in range(3)]
+        for conn in conns:
+            await conn.execute(text("SELECT 1"))
+        for conn in conns:
+            await conn.close()
+        assert await store.count_open() == 0
+
+        async def calls() -> list[int]:
+            return [await store.count_open() for _ in range(3)]
+
+        assert _run_on_a_thread(short_lived, calls()) == [0, 0, 0]
+        short_lived.close()
+        assert [await store.count_open() for _ in range(5)] == [0] * 5
+        assert handed == []
+    finally:
+        await store.dispose()
+        await engine.dispose()
+        short_lived.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("pre_ping", [False, True])
+async def test_a_call_never_gets_a_closed_loops_asyncpg_connection(
+    postgres_url: str, pre_ping: bool
+) -> None:
+    await _assert_a_call_never_gets_a_closed_loops_connection(
+        create_async_engine(postgres_url, pool_pre_ping=pre_ping)
+    )
+
+
+@pytest.mark.integration
+async def test_a_call_never_gets_a_closed_loops_connection_on_the_outbox_url_engine(
+    postgres_url: str,
+) -> None:
+    from sqlalchemy.engine import make_url
+
+    from modulith.adapters.db_broker import _create_server_engine
+
+    await _assert_a_call_never_gets_a_closed_loops_connection(
+        _create_server_engine(make_url(postgres_url), True)
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("pre_ping", [False, True])
+async def test_a_call_never_gets_a_closed_loops_aiomysql_connection(
+    mysql_url: str, pre_ping: bool
+) -> None:
+    await _assert_a_call_never_gets_a_closed_loops_connection(
+        create_async_engine(mysql_url, pool_pre_ping=pre_ping)
+    )
+
+
+async def _assert_a_connection_opened_after_a_call_starts_is_not_handed_to_it(url: str) -> None:
+    """Another loop opens its first connection on the engine (creating the
+    tables) after a store call from the test's loop has started but before
+    that call takes a connection, then stops. The call still never gets that
+    connection: the loop is checked when the pool hands a connection out,
+    not when the call starts."""
+    engine = create_async_engine(url)
+    store = PostgresPublicationStore(engine=engine)
+    handed = _record_handovers(engine)
+    other = asyncio.new_event_loop()
+    opened: list[Any] = []
+
+    async def connect() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            opened.append((await conn.get_raw_connection()).driver_connection)
+
+    def in_between(orm_execute_state: Any) -> None:
+        if not opened:
+            _run_on_a_thread(other, connect())
+
+    sa_event.listen(Session, "do_orm_execute", in_between)
+    try:
+        assert await store.count_open() == 0
+        assert len(opened) == 1
+        assert handed == []
+        _run_on_a_thread(other, asyncio.sleep(0))
+        assert _is_closed(opened[0])
+    finally:
+        sa_event.remove(Session, "do_orm_execute", in_between)
+        await store.dispose()
+        await engine.dispose()
+        other.close()
+
+
+@pytest.mark.integration
+async def test_an_asyncpg_connection_opened_after_a_call_starts_is_not_handed_to_it(
+    postgres_url: str,
+) -> None:
+    await _assert_a_connection_opened_after_a_call_starts_is_not_handed_to_it(postgres_url)
+
+
+@pytest.mark.integration
+async def test_an_aiomysql_connection_opened_after_a_call_starts_is_not_handed_to_it(
+    mysql_url: str,
+) -> None:
+    await _assert_a_connection_opened_after_a_call_starts_is_not_handed_to_it(mysql_url)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("modupy_engine", [False, True])
+async def test_pre_ping_still_replaces_a_connection_the_server_closed(
+    postgres_url: str, modupy_engine: bool
+) -> None:
+    """With ``pool_pre_ping`` the store pings a connection the pool hands out
+    again, after checking its loop, in place of SQLAlchemy's own ping, which
+    runs before checkout listeners. A connection the server has closed is
+    still replaced instead of failing the call."""
+    from sqlalchemy.engine import make_url
+
+    from modulith.adapters.db_broker import _create_server_engine
+
+    engine = (
+        _create_server_engine(make_url(postgres_url), True)
+        if modupy_engine
+        else create_async_engine(postgres_url, pool_pre_ping=True)
+    )
+    admin = create_async_engine(postgres_url, poolclass=NullPool)
+    store = PostgresPublicationStore(engine=engine)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            pid = (await conn.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        async with admin.connect() as conn:
+            await conn.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+        assert await store.count_open() == 0
+    finally:
+        await store.dispose()
+        await engine.dispose()
+        await admin.dispose()
+
+
+@pytest.mark.integration
+async def test_disposing_the_engine_from_another_loop_closes_a_running_loops_connections_there(
+    postgres_url: str,
+) -> None:
+    """``engine.dispose()`` from the test's loop closes every idle connection;
+    the ones a loop running on another thread opened are closed on that loop,
+    not from this thread, where closing would race that loop's reads of their
+    sockets."""
+    first, thread = _start_loop_on_a_thread()
+
+    def on_first(coro: Any) -> Any:
+        return asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, first))
+
+    engine = create_async_engine(postgres_url)
+    store = PostgresPublicationStore(engine=engine)
+    closed_on: dict[int, asyncio.AbstractEventLoop] = {}
+    dialect: Any = engine.dialect
+
+    def recording(close: Any) -> Any:
+        def record(dbapi_connection: Any) -> None:
+            driver = getattr(dbapi_connection, "driver_connection", None)
+            if driver is not None:
+                closed_on[id(driver)] = asyncio.get_running_loop()
+            close(dbapi_connection)
+
+        return record
+
+    dialect.do_close = recording(dialect.do_close)
+    dialect.do_terminate = recording(dialect.do_terminate)
+    try:
+
+        async def warm() -> list[Any]:
+            conns = [await engine.connect() for _ in range(3)]
+            opened = [(await conn.get_raw_connection()).driver_connection for conn in conns]
+            for conn in conns:
+                await conn.execute(text("SELECT 1"))
+                await conn.close()
+            return opened
+
+        opened = await on_first(warm())
+        await engine.dispose()
+        await on_first(asyncio.sleep(0))
+        assert [_is_closed(conn) for conn in opened] == [True] * 3
+        assert [closed_on.get(id(conn)) for conn in opened] == [first] * 3
+    finally:
+
+        async def close() -> None:
+            await store.dispose()
+            await engine.dispose()
+
+        await on_first(close())
+        _stop_loop_on_a_thread(first, thread)
 
 
 async def _assert_a_second_loop_leaves_the_first_loops_connections_alone(url: str) -> None:
     """The first loop opens three pooled connections on the engine, not
-    through the store; while it runs, every store call from the test's loop
-    is refused, and the first loop's connections still serve it afterwards."""
+    through the store, and keeps running. Store calls from the test's loop are
+    never handed one of them and get connections of their own; the first
+    loop's calls still work afterwards."""
     first, thread = _start_loop_on_a_thread()
 
     def on_first(coro: Any) -> Any:
@@ -1111,6 +1438,7 @@ async def _assert_a_second_loop_leaves_the_first_loops_connections_alone(url: st
 
     engine = create_async_engine(url)
     store = PostgresPublicationStore(engine=engine)
+    handed = _record_handovers(engine)
     try:
 
         async def warm() -> None:
@@ -1123,13 +1451,14 @@ async def _assert_a_second_loop_leaves_the_first_loops_connections_alone(url: st
 
         await on_first(warm())
         assert cast(Any, engine.sync_engine.pool).checkedin() == 3
-        for _ in range(3):
-            with pytest.raises(RuntimeError, match=_REFUSED_MSG):
-                await store.count_open()
+        assert [await store.count_open() for _ in range(3)] == [0, 0, 0]
         if store.supports_advisory_lock:
-            with pytest.raises(RuntimeError, match=_REFUSED_MSG):
-                await store.try_lock_publication(uuid4())
+            key = uuid4()
+            handle = await store.try_lock_publication(key)
+            assert handle is not None
+            await store.unlock_publication(handle, key)
         assert [await on_first(store.count_open()) for _ in range(3)] == [0, 0, 0]
+        assert handed == []
     finally:
 
         async def close() -> None:
@@ -1157,9 +1486,9 @@ async def test_a_second_loop_leaves_the_first_loops_aiomysql_connections_alone(
 async def _assert_a_loop_that_connects_while_the_store_runs_elsewhere_is_seen(url: str) -> None:
     """The store's loop calls it, then disposes the engine's idle connections;
     another loop opens a connection on the engine itself (the application's
-    own sessions) and keeps running. While it runs, store calls from the
-    store's loop and from the test's loop are refused instead of taking its
-    connection."""
+    own sessions) and keeps running. Store calls from the store's loop and
+    from the test's loop are never handed that connection and get connections
+    of their own."""
     store_loop, store_thread = _start_loop_on_a_thread()
     other, other_thread = _start_loop_on_a_thread()
 
@@ -1168,6 +1497,7 @@ async def _assert_a_loop_that_connects_while_the_store_runs_elsewhere_is_seen(ur
 
     engine = create_async_engine(url)
     store = PostgresPublicationStore(engine=engine)
+    handed = _record_handovers(engine)
     try:
 
         async def set_up() -> int:
@@ -1184,10 +1514,9 @@ async def _assert_a_loop_that_connects_while_the_store_runs_elsewhere_is_seen(ur
         assert await on(store_loop, set_up()) == 0
         await on(other, connect())
         assert cast(Any, engine.sync_engine.pool).checkedin() == 1
-        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
-            await on(store_loop, store.count_open())
-        with pytest.raises(RuntimeError, match=_REFUSED_MSG):
-            await store.count_open()
+        assert await on(store_loop, store.count_open()) == 0
+        assert await store.count_open() == 0
+        assert handed == []
     finally:
         await on(other, engine.dispose())
         _stop_loop_on_a_thread(other, other_thread)

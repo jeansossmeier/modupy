@@ -390,14 +390,11 @@ before you flush, as `place_order` in the
     bound session, as after `modulith.bootstrap()` from sync code.
   - **Outbox:** an outbox `AsyncEngine` also driven by `await publish()` on the
     app loop is shared across both loops. With asyncpg, aiomysql or asyncmy,
-    while a loop that called the store, or opened a connection on its engine
-    after the store was created, runs, a store call from the other loop raises
-    `RuntimeError: ... this call from a second loop is refused` before it
-    touches a pooled connection; while that loop is stopped, the first query
-    one loop runs on a connection the other loop opened raises
-    `RuntimeError: ... attached to a different loop`, even with idle
-    connections in the pool, and once it runs again calls are refused again
-    until it is closed. psycopg connections work from any loop. On SQLite,
+    the pool never hands a call a connection that another event loop opened:
+    the call gets a new connection, and the other loop's connection is closed
+    on that loop the next time that loop runs, or, if that loop is closed,
+    dropped so that its socket closes when Python frees it. psycopg
+    connections work from any loop. On SQLite,
     connections work from any loop, but once every pooled connection is
     checked out, a loop that waits for one after another loop already has
     raises `RuntimeError: <Queue> is bound to a different event loop`.
