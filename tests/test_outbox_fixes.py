@@ -1548,6 +1548,135 @@ async def test_a_page_ending_on_a_postgres_publish_time_before_year_1_still_page
     )
 
 
+async def _assert_a_row_gone_between_pages_does_not_end_the_listing(
+    engine: Any, listing: str, completion_mode: str, unreadable: str | None
+) -> None:
+    """A page ending on a row whose publish time reads as unset found where
+    the next page starts by looking that row up by id, so when a peer
+    completed it (deleting or archiving it) between pages, the next page
+    came back empty and the listing silently stopped. The next page needs
+    no lookup: it continues from the cursor's values alone."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=9)
+    rows = [_pub(n, attempt_count=1, last_error="x", published_at=old) for n in range(101)]
+    for publication in rows:
+        await store.save(publication)
+    if unreadable is not None:
+        await _store_raw(engine, f"published_at = {unreadable}", *(p.id for p in rows[:100]))
+    if listing == "dead":
+        await _store_raw(engine, "is_dead_lettered = true", *(p.id for p in rows))
+    name = "find_dead_lettered" if listing == "dead" else "find_failing"
+    find = getattr(store, name)
+    boundaries: list[EventPublication] = []
+
+    async def find_then_complete_the_last_row(**kwargs: Any) -> list[EventPublication]:
+        page: list[EventPublication] = await find(**kwargs)
+        if not boundaries:
+            boundaries.append(page[-1])
+            await getattr(store, completion_mode)(page[-1].id)
+        return page
+
+    setattr(store, name, find_then_complete_the_last_row)
+    listed = await (outbox.list_dead_lettered() if listing == "dead" else outbox.list_failing())
+
+    assert (boundaries[0].published_at is None) is (unreadable is not None)
+    assert sorted(p.id for p in listed) == sorted(p.id for p in rows)
+
+
+@pytest.mark.parametrize("unreadable", [None, "'1999 garbage'"])
+@pytest.mark.parametrize("completion_mode", ["delete", "archive"])
+@pytest.mark.parametrize("listing", ["failing", "dead"])
+async def test_a_row_gone_between_pages_does_not_end_the_listing(
+    engine: Any, listing: str, completion_mode: str, unreadable: str | None
+) -> None:
+    await _assert_a_row_gone_between_pages_does_not_end_the_listing(
+        engine, listing, completion_mode, unreadable
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("unreadable", [None, "'4713-01-01 BC'"])
+@pytest.mark.parametrize("completion_mode", ["delete", "archive"])
+@pytest.mark.parametrize("listing", ["failing", "dead"])
+async def test_a_postgres_row_gone_between_pages_does_not_end_the_listing(
+    pg_engine: Any, listing: str, completion_mode: str, unreadable: str | None
+) -> None:
+    await _assert_a_row_gone_between_pages_does_not_end_the_listing(
+        pg_engine, listing, completion_mode, unreadable
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("unreadable", [None, "'0000-00-00 00:00:00'"])
+@pytest.mark.parametrize("completion_mode", ["delete", "archive"])
+@pytest.mark.parametrize("listing", ["failing", "dead"])
+async def test_a_mysql_row_gone_between_pages_does_not_end_the_listing(
+    mysql_url: str, listing: str, completion_mode: str, unreadable: str | None
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_row_gone_between_pages_does_not_end_the_listing(
+            mysql_engine, listing, completion_mode, unreadable
+        )
+
+
+async def _assert_a_count_the_store_reads_as_0_is_listed_as_0(engine: Any, assignment: str) -> None:
+    """Another writer stored an attempt count that is not a non-negative
+    integer. The store reads it as 0, but the failing listing compared the
+    stored value, so a text, blob or fractional count was listed as failing
+    with 0 attempts. Such a row is listed exactly as a row whose count is 0:
+    not failing (never attempted), counted as incomplete, and dead-lettered
+    only by its flag."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    failing, zero, bad, zero_dead, bad_dead = (
+        _pub(n, attempt_count=count, last_error="x")
+        for n, count in ((1, 1), (2, 0), (3, 1), (4, 0), (5, 1))
+    )
+    for publication in (failing, zero, bad, zero_dead, bad_dead):
+        await store.save(publication)
+    await _store_raw(engine, assignment, bad.id, bad_dead.id)
+    await _store_raw(engine, "is_dead_lettered = true", zero_dead.id, bad_dead.id)
+
+    listed = await outbox.list_failing()
+    dead_listed = await outbox.list_dead_lettered()
+
+    assert [p.id for p in listed] == [failing.id]
+    assert sorted((p.id, p.attempt_count) for p in dead_listed) == sorted(
+        [(zero_dead.id, 0), (bad_dead.id, 0)]
+    )
+    totals = await outbox.status()
+    assert (totals["incomplete"], totals["dead_lettered"]) == (3, 2)
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "attempt_count = 'abc'",
+        "attempt_count = X'00ff'",
+        "attempt_count = 1.5",
+        "attempt_count = -5",
+    ],
+)
+async def test_a_count_the_store_reads_as_0_is_listed_as_0(engine: Any, assignment: str) -> None:
+    await _assert_a_count_the_store_reads_as_0_is_listed_as_0(engine, assignment)
+
+
+@pytest.mark.integration
+async def test_a_postgres_count_the_store_reads_as_0_is_listed_as_0(pg_engine: Any) -> None:
+    await _assert_a_count_the_store_reads_as_0_is_listed_as_0(pg_engine, "attempt_count = -5")
+
+
+@pytest.mark.integration
+async def test_a_mysql_count_the_store_reads_as_0_is_listed_as_0(mysql_url: str) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_count_the_store_reads_as_0_is_listed_as_0(
+            mysql_engine, "attempt_count = -5"
+        )
+
+
 @pytest.mark.parametrize("strategy", ["lease", "none"])
 async def test_a_listener_error_the_database_cannot_store_is_still_recorded(
     engine: Any, strategy: str

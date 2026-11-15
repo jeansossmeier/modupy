@@ -638,19 +638,9 @@ def _unleased(now: datetime, dialect: str) -> Any:
     )
 
 
-def _after_page(after: tuple[datetime | None, UUID]) -> Any:
-    """Rows after ``after``, the ``(published_at, id)`` of the previous page's
-    last row, in that order. A publish time that reads as unset is compared
-    as stored, looked up by the row's id."""
-    after_at, after_id = after
-    stored: Any = (
-        _to_utc(after_at)
-        if after_at is not None
-        else select(EventPublicationRow.published_at)
-        .where(EventPublicationRow.id == after_id)
-        .correlate(None)
-        .scalar_subquery()
-    )
+def _after_page(after_at: datetime, after_id: UUID) -> Any:
+    """Rows after ``(after_at, after_id)`` in ``(published_at, id)`` order."""
+    stored = _to_utc(after_at)
     return or_(
         EventPublicationRow.published_at > stored,
         and_(EventPublicationRow.published_at == stored, EventPublicationRow.id > after_id),
@@ -1143,20 +1133,16 @@ class PostgresPublicationStore:
         are ordered by that same pair so an exact tie on ``published_at``
         still produces a stable, gap-free, duplicate-free cursor (a plain
         OFFSET would double up or skip rows if a dead-letter table changes
-        between pages; keyset pagination does not).
+        between pages; keyset pagination does not). Rows whose publish time
+        reads as unset (see ``_aware``) come last, by id alone, so a cursor
+        on one needs no stored value and survives that row being deleted.
         """
-        async with self._open_session() as s:
-            stmt = select(EventPublicationRow).where(
-                EventPublicationRow.completed_at.is_(None),
-                EventPublicationRow.is_dead_lettered.is_(True),
-            )
-            if after is not None:
-                stmt = stmt.where(_after_page(after))
-            stmt = stmt.order_by(EventPublicationRow.published_at, EventPublicationRow.id).limit(
-                limit
-            )
-            rows = (await s.execute(stmt)).scalars().all()
-            return [_row_to_pub(r) for r in rows]
+        return await self._find_page(
+            EventPublicationRow.completed_at.is_(None),
+            EventPublicationRow.is_dead_lettered.is_(True),
+            after=after,
+            limit=limit,
+        )
 
     async def find_failing(
         self, *, after: tuple[datetime | None, UUID] | None = None, limit: int = 100
@@ -1165,21 +1151,40 @@ class PostgresPublicationStore:
 
         Failing means undelivered, attempted at least once and not
         dead-lettered (the same ``is_dead_lettered`` flag ``find_incomplete``
-        filters on). Pages like ``find_dead_lettered``: ``after`` is the
+        filters on); a stored count ``_stored_count`` reads as 0 is never
+        attempted. Pages like ``find_dead_lettered``: ``after`` is the
         ``(published_at, id)`` of the previous page's last row.
         """
+        return await self._find_page(
+            EventPublicationRow.completed_at.is_(None),
+            _counted(EventPublicationRow.attempt_count, self._engine.dialect.name) > 0,
+            EventPublicationRow.is_dead_lettered.is_(False),
+            after=after,
+            limit=limit,
+        )
+
+    async def _find_page(
+        self, *where: Any, after: tuple[datetime | None, UUID] | None, limit: int
+    ) -> list[EventPublication]:
+        """Up to ``limit`` rows matching ``where`` after the cursor ``after``:
+        first those whose publish time the store reads, by
+        ``(published_at, id)``, then the rest by id."""
+        unset = _readable(EventPublicationRow.published_at, self._engine.dialect.name).is_(None)
+        after_at, after_id = after if after is not None else (None, None)
+        rows: list[EventPublicationRow] = []
         async with self._open_session() as s:
-            stmt = select(EventPublicationRow).where(
-                EventPublicationRow.completed_at.is_(None),
-                EventPublicationRow.attempt_count > 0,
-                EventPublicationRow.is_dead_lettered.is_(False),
-            )
-            if after is not None:
-                stmt = stmt.where(_after_page(after))
-            stmt = stmt.order_by(EventPublicationRow.published_at, EventPublicationRow.id).limit(
-                limit
-            )
-            rows = (await s.execute(stmt)).scalars().all()
+            if after_id is None or after_at is not None:
+                stmt = select(EventPublicationRow).where(*where, ~unset)
+                if after_at is not None and after_id is not None:
+                    stmt = stmt.where(_after_page(after_at, after_id))
+                stmt = stmt.order_by(EventPublicationRow.published_at, EventPublicationRow.id)
+                rows += (await s.execute(stmt.limit(limit))).scalars().all()
+            if len(rows) < limit:
+                stmt = select(EventPublicationRow).where(*where, unset)
+                if after_id is not None and after_at is None:
+                    stmt = stmt.where(EventPublicationRow.id > after_id)
+                stmt = stmt.order_by(EventPublicationRow.id).limit(limit - len(rows))
+                rows += (await s.execute(stmt)).scalars().all()
             return [_row_to_pub(r) for r in rows]
 
     async def find_by_id(self, publication_id: UUID) -> EventPublication | None:

@@ -452,7 +452,10 @@ all when both do or the count reads as 0; and a lease expiry (`claim_until`)
 that reads as unset holds nothing, so the next sweep claims the row and
 `outbox retry` delivers it. The row is then delivered, charged and
 dead-lettered like any other. A real time far in the future still holds the
-row until then. The `archive` completion mode gives the archived copy of a
+row until then. `outbox failing` and `outbox dead-letter` list the rows whose
+publish time reads as unset after the others, and `failing` leaves out a row
+whose count reads as 0, as it does a row never attempted (`status` counts it
+as incomplete). The `archive` completion mode gives the archived copy of a
 record whose publish time reads as unset the completion time as its publish
 time.
 
