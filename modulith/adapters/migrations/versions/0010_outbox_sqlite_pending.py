@@ -32,13 +32,15 @@ def upgrade() -> None:
     # publish time the store cannot read, read the whole table. This partial
     # index holds only incomplete rows, by dead-letter flag and publish time,
     # which every listing and sweep query on incomplete rows can range over.
-    # Postgres and MySQL/MariaDB have 0005's pending indexes instead.
+    # Postgres and MySQL/MariaDB have 0005's pending indexes instead. The
+    # store's metadata declares it too, so a table create_all made has it.
     if _is_sqlite():
         op.create_index(
             _SQLITE_PENDING_INDEX,
             "event_publications",
             ["is_dead_lettered", "published_at"],
             sqlite_where=sa.text("completed_at IS NULL"),
+            if_not_exists=True,
         )
 
 

@@ -244,6 +244,14 @@ class EventPublicationRow(Base):
         # of completed rows. The predicate applies on Postgres; on other
         # dialects SQLAlchemy emits a plain index on published_at.
         Index("idx_pending", "published_at", postgresql_where=text("completed_at IS NULL")),
+        # SQLite's idx_pending holds every row, so the incomplete rows get
+        # revision 0010's partial index there, made by create_all as well.
+        Index(
+            "ix_event_publications_sqlite_pending",
+            "is_dead_lettered",
+            "published_at",
+            sqlite_where=text("completed_at IS NULL"),
+        ).ddl_if(dialect="sqlite"),
         # Not the whole picture on Postgres: the sweep's
         # ``coalesce(last_attempt_at, published_at)`` ordering is served by an
         # expression index that only migration 0005 creates, because a
