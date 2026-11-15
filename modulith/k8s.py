@@ -34,7 +34,6 @@ import json
 import re
 import shlex
 import unicodedata
-from urllib.parse import urlsplit
 
 from .config import Configuration, ConfigurationError, _configured_broker_url
 from .supervisor import _REDIS_BROKER_ENV_ALIASES, WorkerSpec
@@ -125,9 +124,10 @@ def _is_sqlite_url(url: str) -> bool:
     SQLAlchemy (an optional extra this stdlib-only module must not depend
     on): the backend name is the URL scheme with any ``+driver`` suffix
     stripped, exactly as SQLAlchemy's ``make_url().get_backend_name()``
-    computes it.
+    computes it. Only the scheme is read: urllib refuses a raw "[" or "]" in
+    a password, which SQLAlchemy reads whole.
     """
-    scheme = urlsplit(url).scheme
+    scheme = url.partition(":")[0]
     return scheme.split("+", 1)[0].lower() == "sqlite"
 
 

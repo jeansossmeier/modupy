@@ -503,6 +503,26 @@ def test_k8s_manifest_cli_stdout_output_starts_with_comment_and_has_ingress(
     assert "kind: Ingress" in result.output
 
 
+@pytest.mark.parametrize("password", ["SECa[b", "SECa]b"])
+def test_k8s_manifest_cli_renders_a_database_broker_url_with_a_raw_bracket_in_its_password(
+    make_fake_app, monkeypatch, tmp_path, password: str
+):
+    """SQLAlchemy reads a raw "[" or "]" in a password whole, so the URL loads;
+    the SQLite check split it with urllib, which refuses it as an IPv6 host,
+    and the command crashed with a traceback."""
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+    )
+    monkeypatch.setenv("MODULITH_BROKER_URL", f"postgresql+asyncpg://app:{password}@db/app")
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("kind: Deployment") == 1
+    assert "SEC" not in result.output
+
+
 def test_generated_header_names_the_outbox_url_as_a_required_env_secret_key() -> None:
     text = render_manifests(_cfg(outbox="postgres"), _two_module_specs(), image="shop:dev")
 
