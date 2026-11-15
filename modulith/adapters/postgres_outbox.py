@@ -148,7 +148,13 @@ class _SQLiteTimestamp(SQLiteDateTime):
 
     def result_processor(self, dialect: Any, coltype: object) -> Any:
         def process(value: Any) -> Any:
-            if isinstance(value, str) and _SQLITE_TIMESTAMP_FORM.fullmatch(value):
+            # Hour 24 is no reading on any version, as in ``_readable``: Python
+            # 3.14 takes "24:00:00" for the next midnight, earlier ones refuse it.
+            if (
+                isinstance(value, str)
+                and _SQLITE_TIMESTAMP_FORM.fullmatch(value)
+                and value[11:13] < "24"
+            ):
                 try:
                     return datetime.fromisoformat(value)
                 except ValueError:
@@ -561,11 +567,12 @@ def _readable(column: Any, dialect: str) -> Any:
                     ~func.substr(column, 21).op("GLOB")("*[^0-9]*"),
                 ),
             ),
-            # SQLite's datetime() keeps year 0 and hour 24, which Python
-            # rejects, and rolls an impossible day into the next month.
+            # SQLite's datetime() keeps year 0, which Python rejects. Given a
+            # modifier it rolls hour 24 and an impossible day into the next
+            # day or month, so neither reads back as itself; without one
+            # SQLite 3.46 rolls them too, but 3.37 keeps them.
             func.substr(column, 1, 4) != "0000",
-            func.substr(column, 12, 2) < "24",
-            func.datetime(whole) == whole,
+            func.datetime(whole, "+0 days") == whole,
         )
     elif dialect in ("mysql", "mariadb"):
         readable = and_(
