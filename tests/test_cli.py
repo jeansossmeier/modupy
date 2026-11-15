@@ -2834,19 +2834,29 @@ def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_pass
     assert "54321" not in result.output
 
 
+_CHECK_REDIS_URL = "Check the Redis broker URL"
+_ENCODE_BRACKETS = (
+    f'Invalid IPv6 URL. {_CHECK_REDIS_URL}, and percent-encode "[" and "]" in its '
+    "user name and password"
+)
+
+
 @pytest.mark.parametrize(
     ("url", "reason"),
     [
         (
             "http://127.0.0.1:1/0",
-            "Redis URL must specify one of the following schemes (redis://, rediss://, unix://)",
+            "Redis URL must specify one of the following schemes (redis://, rediss://, "
+            f"unix://). {_CHECK_REDIS_URL}",
         ),
         (
             "redis://127.0.0.1:1/0?socket_timeout=abc",
-            "Invalid value for 'socket_timeout' in connection URL",
+            f"Invalid value for 'socket_timeout' in connection URL. {_CHECK_REDIS_URL}",
         ),
-        ("redis://[::1/0", "Invalid IPv6 URL"),
-        ("redis://127.0.0.1:99999/0", "Port out of range 0-65535"),
+        ("redis://[::1/0", _ENCODE_BRACKETS),
+        # urllib says the same for a raw "[" in a password.
+        ("redis://:SECa[SECb@127.0.0.1:1/0", _ENCODE_BRACKETS),
+        ("redis://127.0.0.1:99999/0", f"Port out of range 0-65535. {_CHECK_REDIS_URL}"),
     ],
 )
 def test_a_redis_url_redis_py_cannot_parse_shows_its_reason_in_one_line(
@@ -2863,8 +2873,7 @@ def test_a_redis_url_redis_py_cannot_parse_shows_its_reason_in_one_line(
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
     assert result.stderr == (
-        f"error: could not bootstrap the application: ValueError: {reason}. "
-        "Check the Redis broker URL.\n"
+        f"error: could not bootstrap the application: ValueError: {reason}.\n"
     ), result.stderr
     assert "SEC" not in result.output
 

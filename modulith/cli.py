@@ -241,6 +241,9 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
             reason = _PORT_CAST_ERROR
         if reason.startswith(_REDIS_URL_ERRORS):
             reason = f"{reason.rstrip('.')}. Check the Redis broker URL"
+            if reason.startswith("Invalid IPv6 URL"):
+                # urllib says so for a raw "[" or "]" in the password too.
+                reason += ', and percent-encode "[" and "]" in its user name and password'
         else:
             reason = (
                 "the Redis broker URL cannot be parsed. Check its host and port, and "
