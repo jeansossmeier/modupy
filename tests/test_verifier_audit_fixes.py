@@ -620,6 +620,28 @@ def test_a_class_body_in_a_function_reads_the_modules_binding_not_the_functions(
     assert sorted(found) == [("no-internal-imports", line) for line in expected]
 
 
+def test_a_global_name_reads_the_modules_binding_past_an_enclosing_function(
+    make_fake_app,
+) -> None:
+    """``global`` makes a nested function read the module's ``fakeapp``, not
+    the parameter of the function around it."""
+    found = _verify_orders(
+        make_fake_app,
+        """
+        import fakeapp
+
+        def build(fakeapp):
+            def inner():
+                global fakeapp
+                return fakeapp.inventory._internal.secret
+
+            return inner
+        """,
+    )
+
+    assert found == [("no-internal-imports", "7")]
+
+
 def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
@@ -1128,6 +1150,34 @@ def test_a_quoted_class_inside_an_annotation_is_not_fastapis_to_call(make_fake_a
 
     assert len(violations) == 1
     assert "imports type(s) Gadget, Item, Note, Stock from inventory" in violations[0].message
+
+
+def test_fastapi_calls_the_type_of_a_parameters_last_dependency(make_fake_app) -> None:
+    """Python merges an ``Annotated`` in another's first argument, and FastAPI
+    takes a parameter's last ``Depends``. It calls only a parameter's type, the
+    generic of a subscripted one, never an ``Optional`` or union."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated, Optional
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Gadget, Item, Note, Stock, Tool, Widget
+
+        def make_item(): ...
+
+        def a(gadget: Annotated[Annotated[Gadget, Depends()], "doc"]): ...
+
+        def b(item: Annotated[Item, Depends(), Depends(make_item)]): ...
+
+        def c(note: Optional[Note] = Depends(), stock: Annotated[Stock | None, Depends()] = None): ...
+
+        def d(tools: list[Tool] = Depends()) -> Annotated[Widget, Depends()]: ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Item, Note, Stock, Tool, Widget from inventory" in violations[0].message
 
 
 def test_a_class_shortcut_name_the_file_rebinds_is_not_fastapis(make_fake_app) -> None:

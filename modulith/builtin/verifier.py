@@ -471,14 +471,19 @@ class _Scope:
         scope: _Scope | None = self
         while scope is not None:
             # A class body's names are not visible in the functions inside it.
-            if (
-                name not in scope.declared
-                and (scope is self or not scope.is_class)
-                and (name in scope.modules or name in scope.aliases or name in scope.others)
-            ):
+            visible = scope is self or not scope.is_class
+            if visible and scope.declared.get(name):
+                # ``global``: the module's binding, whatever the scopes between bind.
+                while scope.parent is not None:
+                    scope = scope.parent
+                return scope if scope.binds(name) else None
+            if name not in scope.declared and visible and scope.binds(name):
                 return scope
             scope = scope.parent
         return None
+
+    def binds(self, name: str) -> bool:
+        return name in self.modules or name in self.aliases or name in self.others
 
 
 class _ImportCollector(ast.NodeVisitor):
@@ -1234,33 +1239,25 @@ class _NameUsageCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def _visit_annotation(
-        self, annotation: ast.expr | None, default: ast.expr | None = None
+        self,
+        annotation: ast.expr | None,
+        default: ast.expr | None = None,
+        *,
+        parameter: bool = False,
     ) -> None:
         # The metadata of ``Annotated[T, *metadata]`` runs (FastAPI calls
-        # ``Depends(Cls)``), so it is a runtime use; the rest is a type position.
-        # FastAPI's class shortcut, a bare ``Depends()`` as the parameter's
-        # default or in the metadata of the annotation's own ``Annotated``,
-        # calls the annotated type itself. FastAPI resolves an annotation
-        # quoted as a whole, never a quoted part of one.
+        # ``Depends(Cls)``), so it is a runtime use; the rest is a type position,
+        # except the class FastAPI's class shortcut calls for a parameter.
         if annotation is None:
             return
         annotation = _unquoted(annotation)
-        if _is_class_shortcut(default, self._class_shortcuts):
-            self.visit(annotation)
-            return
         for node in ast.walk(annotation):
-            if (
-                isinstance(node, ast.Subscript)
-                and isinstance(node.slice, ast.Tuple)
-                and (_dotted_ast_name(node.value) or [""])[-1] == "Annotated"
-            ):
-                annotated, *metadata = node.slice.elts
-                for item in metadata:
-                    self.visit(item)
-                if node is annotation and any(
-                    _is_class_shortcut(item, self._class_shortcuts) for item in metadata
-                ):
-                    self.visit(annotated)
+            for item in (_annotated_items(node) or [])[1:]:
+                self.visit(item)
+        if parameter and (
+            called := _shortcut_called_type(annotation, default, self._class_shortcuts)
+        ):
+            self.visit(called)
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # Argument/return annotations are NOT runtime uses — skip them so an
@@ -1278,7 +1275,7 @@ class _NameUsageCollector(ast.NodeVisitor):
         defaults.update(zip(args.kwonlyargs, args.kw_defaults, strict=True))
         for arg in (*positional, args.vararg, *args.kwonlyargs, args.kwarg):
             if arg is not None:
-                self._visit_annotation(arg.annotation, defaults.get(arg))
+                self._visit_annotation(arg.annotation, defaults.get(arg), parameter=True)
         self._visit_annotation(node.returns)
         for stmt in node.body:
             self.visit(stmt)
@@ -1614,6 +1611,46 @@ def _forward_references(annotation: ast.expr) -> list[tuple[str, int]]:
         arguments = items.elts if isinstance(items, ast.Tuple) else [items]
         children = [] if name == "Literal" else arguments[:1] if name == "Annotated" else arguments
     return [text for child in children for text in _forward_references(child)]
+
+
+def _annotated_items(node: ast.AST) -> list[ast.expr] | None:
+    """The items of ``Annotated[T, *metadata]``, ``T`` first, or None for any other node."""
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.slice, ast.Tuple)
+        and node.slice.elts
+        and (_dotted_ast_name(node.value) or [""])[-1] == "Annotated"
+    ):
+        return node.slice.elts
+    return None
+
+
+def _shortcut_called_type(
+    annotation: ast.expr, default: ast.expr | None, shortcuts: Collection[str]
+) -> ast.expr | None:
+    """The class FastAPI calls for a parameter annotated *annotation* (unquoted)
+    whose dependency is its class shortcut, or None. The dependency is the last
+    ``Depends``/``Security`` in the metadata, an ``Annotated`` in the first
+    argument merged in as Python merges it, or else *default*. FastAPI calls a
+    subscripted type's generic, and no ``Optional`` or union; it never resolves
+    a quoted type inside the annotation."""
+    called = annotation
+    metadata: list[ast.expr] = []
+    while (items := _annotated_items(called)) is not None:
+        called, metadata = items[0], [*items[1:], *metadata]
+    dependencies = [
+        item
+        for item in metadata
+        if isinstance(item, ast.Call) and ".".join(_dotted_ast_name(item.func) or []) in shortcuts
+    ]
+    if not _is_class_shortcut(dependencies[-1] if dependencies else default, shortcuts):
+        return None
+    if isinstance(called, ast.BinOp) or (
+        isinstance(called, ast.Subscript)
+        and (_dotted_ast_name(called.value) or [""])[-1] in ("Optional", "Union")
+    ):
+        return None
+    return called.value if isinstance(called, ast.Subscript) else called
 
 
 def _unquoted(annotation: ast.expr) -> ast.expr:
