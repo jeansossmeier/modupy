@@ -791,7 +791,7 @@ Three modes, selected with `completion_mode`, either as the argument to `outbox.
 
 In pyproject.toml, `[tool.modulith.outbox_options]` is the home for outbox tuning. It is `outbox_options` and not `outbox` because `outbox = "postgres"` already uses that key as a scalar, and TOML forbids one key being both a scalar and a table. A legacy `[tool.modulith.outbox]` subtable is rejected with a `ConfigurationError` pointing at the correct spelling, and so is a pyproject.toml that fails to parse.
 
-When the runtime binds the store from `outbox_url`, it validates these keys and passes them to `outbox.configure()`:
+When the runtime binds the store from `outbox_url`, it validates these keys, applies `sqlite_wal` and `pool_pre_ping` to the engine it builds for that URL, and passes the others to `outbox.configure()`:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -806,7 +806,7 @@ When the runtime binds the store from `outbox_url`, it validates these keys and 
 | `sqlite_wal` | unset | `true` puts a SQLite `outbox_url` database in WAL journal mode; any other database ignores it |
 | `pool_pre_ping` | `true` | a PostgreSQL or MySQL `outbox_url` engine tests a pooled connection at checkout and replaces one the server has closed; `false` turns that off; SQLite ignores it |
 
-Any other key in the table is rejected at startup with a `ConfigurationError` that lists the valid keys and suggests the closest one. An application that binds its own store passes the same settings to `outbox.configure(...)` as keyword arguments.
+Any other key in the table is rejected at startup with a `ConfigurationError` that lists the valid keys and suggests the closest one. An application that binds its own store passes the settings other than `sqlite_wal` and `pool_pre_ping` to `outbox.configure(...)` as keyword arguments; those two are not `configure()` parameters but settings of the engine it builds for the store (a `connect` listener running `PRAGMA journal_mode=WAL`, and `create_async_engine(..., pool_pre_ping=...)`).
 
 ### 7.4 The Retry Loop
 

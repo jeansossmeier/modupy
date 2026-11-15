@@ -797,19 +797,21 @@ test wraps its query in `BEGIN` and `ROLLBACK`, three round trips); on
 psycopg, SQLAlchemy's own; on aiomysql and asyncmy, the driver's ping, called
 as every SQLAlchemy 2 release accepts (SQLAlchemy's own test, before 2.0.50,
 fails with `TypeError` once PyMySQL 1.2 is installed). Measured on SQLAlchemy
-2.0 and 2.1, it adds 2 to 4 ms to each call over a network with a 1 ms round
-trip, and under 1 ms with the database on the same host.
+2.0 and 2.1 through a proxy that adds about 3 ms per round trip, the test sent
+one more request per call on every driver and took 0.9 to 1.2 round trips:
+about 1 ms per call over a network with a 1 ms round trip, and under 1 ms
+with the database on the same host.
 `broker_options.pool_pre_ping = false` (`MODULITH_BROKER_POOL_PRE_PING=false`)
 turns the test off: the first call on a connection the server has closed then
 fails, and the calls after it reconnect. A call cancelled during the test or
 during a query, such as by a request timeout, gives its connection's pool slot
 back at once, also when the cancel interrupts the close of that connection,
 so the next call does not wait out `pool_timeout` and fail. The `postgres`
-extra requires psycopg 3.3.9 or newer because, on SQLAlchemy 2.0, older
-releases raise `ProgrammingError` there in place of the cancel. This pool
-relies on SQLAlchemy internals; on a release without them, modupy logs a
-WARNING at startup and uses SQLAlchemy's own pool. An engine you build
-yourself and pass as `DatabaseBroker(engine=...)` is used as you built it:
+extra requires psycopg 3.3.9 or newer because older releases raise
+`ProgrammingError` there in place of the cancel. This pool relies on
+SQLAlchemy internals; on a release without them, modupy logs a WARNING at
+startup and uses SQLAlchemy's own pool. An engine you build yourself and pass
+as `DatabaseBroker(engine=...)` is used as you built it:
 `create_async_engine(..., pool_pre_ping=True)` runs SQLAlchemy's own test,
 three round trips on asyncpg, and a call cancelled during it can hold its
 pool slot until the garbage collector runs.

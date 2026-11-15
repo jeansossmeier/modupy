@@ -1310,8 +1310,7 @@ async def test_the_connection_check_costs_one_round_trip(
 ) -> None:
     """Testing a pooled connection at checkout costs one round trip on every
     driver. SQLAlchemy's own asyncpg test costs three (it wraps its query in
-    BEGIN and ROLLBACK), which cut the broker's throughput by 41% at a 1 ms
-    round trip."""
+    BEGIN and ROLLBACK)."""
     from sqlalchemy.ext.asyncio import create_async_engine
 
     url = _driver_url(broker_engine, driver)
