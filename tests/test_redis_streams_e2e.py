@@ -15,7 +15,11 @@ Redis or ``MODULITH_TEST_REDIS_URL``); skipped without Docker.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
+import os
 import sys
+import time
 import types
 from dataclasses import dataclass
 
@@ -265,6 +269,74 @@ async def test_a_subscribed_key_that_is_no_stream_stops_only_its_own_delivery(
     assert health.status == "degraded"
     assert "WRONGTYPE" in (health.detail or "")
     assert _TARGET not in (health.detail or "")
+
+
+async def test_a_claim_a_read_only_redis_refuses_backs_off_and_logs_one_traceback(
+    redis_url, redis_client, redis_key_prefix, caplog, monkeypatch
+) -> None:
+    """After a failover left the worker on the demoted master, now a read-only
+    replica, XPENDING still listed an entry a dead worker left idle and its
+    claim failed. The listing reset the failure count, so every 0.05 s the
+    claim was retried and logged a traceback: 112 in 6 s."""
+    if os.environ.get("MODULITH_TEST_REDIS_URL"):
+        pytest.skip("makes the whole server a replica: runs on a throwaway container only")
+    broker = _broker(redis_url, redis_key_prefix)
+    received: list[int] = []
+    # Idle for 2 s, the entry cannot be claimed before Redis turns read-only
+    # unless the test stalls that long.
+    consumer = _consumer(
+        broker, group="modulith-mod", name="c:1", sink=received, reclaim_min_idle_ms=2000
+    )
+    claimed_at: list[float] = []
+    claim_pending = broker.claim_pending
+
+    async def timed_claim(*args, **kwargs):
+        claimed_at.append(time.monotonic())
+        return await claim_pending(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "claim_pending", timed_claim)
+    caplog.set_level(logging.INFO, logger="modulith")
+
+    def recovered() -> list[tuple[int, str]]:
+        return [
+            (r.levelno, r.getMessage())
+            for r in caplog.records
+            if r.getMessage().startswith(f"reclaim for {_TARGET} succeeded after")
+        ]
+
+    try:
+        await broker.ensure_group(_TARGET, "modulith-mod")
+        await _publish(broker, 1)
+        await broker.read(_TARGET, consumer="dead:1", group="modulith-mod", block_ms=1)
+        await consumer.start()
+        await redis_client.execute_command("REPLICAOF", "127.0.0.1", "9")
+        try:
+            # The read's backoff and reconnects set when claims start: wait for
+            # the fourth, once three have failed.
+            await _until(lambda: len(claimed_at) >= 4, timeout=30.0)
+            errors = [
+                (r.name, r.getMessage(), r.exc_info is not None)
+                for r in caplog.records
+                if r.levelno >= logging.ERROR and r.name.startswith("modulith")
+            ]
+        finally:
+            await redis_client.execute_command("REPLICAOF", "NO", "ONE")
+        # Logged once the claimed entry's listener ran and the reclaim finished.
+        with contextlib.suppress(AssertionError):
+            await _until(lambda: recovered() != [], timeout=15.0)
+    finally:
+        await consumer.stop()
+        await broker.close()
+
+    messages = [message for _logger, message, _traceback in errors]
+    assert f"reclaim failed for {_TARGET}" in messages, errors
+    # Each failing call logs its traceback once; its summaries are a minute apart.
+    assert all(traceback for _logger, _message, traceback in errors), errors
+    assert len(set(messages)) == len(messages), errors
+    # The third failure in a row backs off 0.2 s; at a steady 0.05 s the backoff never grew.
+    assert claimed_at[3] - claimed_at[2] >= 0.15, claimed_at
+    assert received == [1]
+    assert [level for level, _message in recovered()] == [logging.INFO]
 
 
 async def test_running_consumer_receives_events_over_resp3(

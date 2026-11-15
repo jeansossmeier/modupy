@@ -849,7 +849,8 @@ class RedisStreamsBroker:
         that would copy more counts the backlog as full, and a batch of up to
         100 dead letters ends early and the next script carries on. Redis 7
         reports the entries a group has not read as its lag, so only the count
-        from its oldest pending entry, and every count on Redis 6.2, copies.
+        from its oldest pending entry copies, unless the lag is null (after an
+        XDEL in the stream, say); on Redis 6.2 every count copies.
         """
         newest = await self._client.xrevrange(dead_stream, count=1)
         if not newest:

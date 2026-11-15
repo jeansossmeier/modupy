@@ -1856,12 +1856,15 @@ and with the workers' `MODULITH_STREAM_MAXLEN`: a larger value here lets the
 run leave more than half of the workers' cap unread, and Redis stores no cap,
 so the command cannot tell. A smaller value only re-adds fewer per run: since
 the run trims nothing, it keeps the history the workers keep. Redis copies every entry
-the command counts or re-adds, so each of its Redis scripts copies at most
-4 MiB of entries plus one entry, and how long a script blocks Redis does not
+the command counts or re-adds, so each of its Redis scripts stops copying a few
+entries past 4 MiB (the entry that passes 4 MiB, then at most one more from each
+other place it reads), and how long a script blocks Redis does not
 grow with the stream's length or its payload sizes (measured with 100 KB and
-500 KB payloads: under 35 ms per script on Redis 7.4 and 6.2). Redis 7 reports
-the entries a group has not read as its lag, so it copies only the entries from
-the oldest pending one on to count them; Redis 6.2 copies them all. A backlog it
+500 KB payloads on Redis 7.4 and 6.2: tens of milliseconds per script, up to
+about 50 ms on a busy machine). Redis 7 usually reports the entries a group has
+not read as its lag, so it copies only the entries from the oldest pending one on
+to count them; when it cannot tell, as after an `XDEL` in the stream, it copies
+them all, as Redis 6.2 always does. A backlog it
 would have to copy more than 4 MiB of to count counts as full, so with large
 payloads a run stops sooner: on Redis 6.2 with no consumer reading, about 40
 re-adds of 100 KB. If Redis does not answer within the client's socket timeout, the
@@ -1870,7 +1873,7 @@ batch it was waiting on may have finished anyway, so list the dead letters to
 see what is left.
 
 **Consuming (every broker):**
-- A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again. On redis-streams each stream backs off on its own, so one broken stream (a key that holds something other than a stream, say) does not slow the others, and a call that keeps failing on a stream logs its traceback once, then one summary line at most once a minute, and one INFO line when it succeeds again
+- A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again. On redis-streams each stream backs off on its own, so one broken stream (a key that holds something other than a stream, say) does not slow the others. A reclaim fails when listing or claiming the stream's idle entries fails, and while a stream's reclaim fails, that stream is not read either. A read or reclaim that keeps failing on a stream logs its traceback once (`broker read failed for <stream>`, `reclaim failed for <stream>`), then one summary line at most once a minute (`... failed for <stream> N times in a row, the last time with ...`), and, once it has failed twice or more in a row, one INFO line when it succeeds again (`read for <stream> succeeded after N failures in a row`, `reclaim for ...`)
 - A message that a stopped or crashed consumer left claimed or pending is delivered again once it has sat idle for `reclaim_stale_seconds` (database and SHM) or `reclaim_min_idle_ms` plus the failure backoff (Redis). Consumers reclaim it themselves: the supervisor takes no part, and nothing rebalances
 - A database or SHM consumer that stops gracefully hands back the messages it claimed but never started delivering, uncharged, so a peer takes them on its next poll. If a listener is still running when the stop's 1 s grace ends, the stop cancels it (except a plain `def` listener; see [Graceful Shutdown](#graceful-shutdown)) and still hands back the messages queued behind it. A database or SHM consumer hands back the message whose listener the stop cancelled at once as well, without charging a delivery attempt, so restarts of a healthy worker never dead-letter it. That holds while the listener has run for less than `reclaim_stale_seconds * 10` (600 s by default), the point where `/health` reports it stuck. A listener past that keeps its message claimed, and the reclaim charges the message one attempt, so a listener that hangs on every delivery still ends dead-lettered after `max_delivery_attempts`
 
