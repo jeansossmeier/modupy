@@ -708,17 +708,28 @@ async def _publish_unencodable(
 
 @pytest.mark.parametrize("error", [_UserBaseError, asyncio.CancelledError])
 async def test_any_error_encoding_the_hook_payload_degrades_it_to_empty_bytes(
-    error: type[BaseException],
+    error: type[BaseException], caplog: pytest.LogCaptureFixture
 ) -> None:
     """The hook payload is observational, so whatever its encoding raises must
     not fail the publish: an error that is not an Exception failed it before
     any listener ran, and fired no publish-error hook."""
-    hooks, seen, raised = await _publish_unencodable(error)
+    with caplog.at_level(logging.DEBUG, logger="modulith"):
+        hooks, seen, raised = await _publish_unencodable(error)
 
     assert raised is None
     assert len(seen) == 1
     assert hooks.calls == ["after"]
     assert hooks.payloads == [b""]
+    _assert_one_debug_record_names_the_failed_encode(caplog, error)
+
+
+def _assert_one_debug_record_names_the_failed_encode(
+    caplog: pytest.LogCaptureFixture, error: type[BaseException]
+) -> None:
+    records = [r for r in caplog.records if "for hook publications" in r.getMessage()]
+    assert [(r.name, r.levelno) for r in records] == [("modulith", logging.DEBUG)]
+    assert "Blob" in records[0].getMessage()
+    assert records[0].exc_info is not None and records[0].exc_info[0] is error
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
@@ -747,7 +758,7 @@ class _DispatchHooks:
 
 @pytest.mark.parametrize("error", [_UserBaseError, asyncio.CancelledError])
 async def test_any_error_encoding_the_hook_payload_of_a_delivered_event_degrades_it_to_empty_bytes(
-    error: type[BaseException],
+    error: type[BaseException], caplog: pytest.LogCaptureFixture
 ) -> None:
     """An event another process sent reaches its listeners the same way: an
     error that is not an Exception left the delivery before any listener ran."""
@@ -767,10 +778,12 @@ async def test_any_error_encoding_the_hook_payload_of_a_delivered_event_degrades
         seen.append(evt)
 
     _runtime.ensure_bootstrapped()
-    await _runtime.dispatch_local(Blob(blob=_EncodeRaises(error)), _runtime.event_bus)
+    with caplog.at_level(logging.DEBUG, logger="modulith"):
+        await _runtime.dispatch_local(Blob(blob=_EncodeRaises(error)), _runtime.event_bus)
 
     assert len(seen) == 1
     assert hooks.payloads == [b""]
+    _assert_one_debug_record_names_the_failed_encode(caplog, error)
 
 
 def test_is_builtin_plugin_module() -> None:
