@@ -2271,6 +2271,43 @@ def test_worker_refuses_durable_outbox_without_a_bound_store(
     )
 
 
+def test_worker_refuses_a_misread_url_in_one_line_before_importing_its_module(
+    make_fake_app, monkeypatch, capsys
+) -> None:
+    """Under plain uvicorn, as the Dockerfile ``modulith extract`` writes runs
+    it, the refusal is one line and exit 1, as under ``modulith run``."""
+    make_fake_app({"orders": "raise AssertionError('orders was imported')\n"})
+    _set_worker_env(monkeypatch, "orders")
+    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", "postgresql+asyncpg://app:SECa@SECb@127.0.0.1:1/a")
+
+    with pytest.raises(SystemExit) as exc_info:
+        create_app()
+
+    assert exc_info.value.code == 1
+    stderr = capsys.readouterr().err
+    assert stderr.startswith("error: outbox_url (env MODULITH_OUTBOX_URL) cannot be read"), stderr
+    assert len(stderr.splitlines()) == 1, stderr
+    assert "SEC" not in stderr
+
+
+def test_worker_keeps_the_traceback_of_a_configuration_error_its_module_raises(
+    make_fake_app, monkeypatch
+) -> None:
+    make_fake_app(
+        {
+            "orders": (
+                "from modulith.config import ConfigurationError\n"
+                "raise ConfigurationError('orders: PAYMENT_API_KEY is not set')\n"
+            )
+        }
+    )
+    _set_worker_env(monkeypatch, "orders")
+
+    with pytest.raises(ConfigurationError, match="PAYMENT_API_KEY"):
+        create_app()
+
+
 def test_worker_binds_store_from_outbox_url_for_its_module_events(
     make_fake_app, monkeypatch, tmp_path, _fresh_outbox
 ) -> None:
