@@ -356,18 +356,26 @@ listener renamed or removed leaves its rows undelivered, uncharged and never
 dead-lettered. Each worker also logs a WARNING, at most once a minute, naming
 such rows for a listener of a module it hosts whose code is gone: the function,
 or an instance listener's class or method, is not in the module its id names,
-or that module's file is gone. A module the worker never imported is read from
-its source without importing it. A listener belongs to the module whose import
+or that module's file is gone. A module the worker imported is judged by its
+attributes, and one it never imported by its source, without importing it. A
+listener belongs to the module whose import
 registered it, which can be another module that imported the function, and a
 worker imports only its own modules, so it leaves a listener whose code still
 exists to `status`, and also one whose code it cannot judge without running
-it: a nested function or lambda, a name in a module that defines a
-module-level `__getattr__`, a name the module or class binds other than by
-`def` or `class` (an import, a star import, an assignment, a loop, `with` or
-`except` target, a `global` statement, or a module that calls `globals()`,
-`vars()`, `exec` or `setattr` on anything but `self` or `cls`), a module that
-is not a `.py` source file (an extension, bytecode only, a namespace package),
-and a file it cannot read or parse. During a rolling
+it. Only the module the id names counts: a dotted path below a package is
+looked up as a submodule's file first, and otherwise as a class the package
+defines, so nothing in a package hides its submodules' listeners. Left to
+`status` then: a nested function or lambda; a function or class directly in
+a module that defines a module-level `__getattr__`; and, in a module read
+from source, a function or class the module binds other than by `def` or
+`class` (an import, a star import, an assignment, a loop, `with` or `except`
+target, a `global` statement) or that a write can bind (through `globals()`,
+through `vars()` or `locals()` at module level, or a `setattr`, attribute or
+`__dict__` write on the module object itself, but not a `setattr` on another
+object or `vars(obj)`), a name a class binds other than by `def` or `class`,
+anything in a module that calls `exec`, a module that is not a `.py` source
+file (an extension, bytecode only, a namespace package), and a file it cannot
+read or parse. During a rolling
 deploy a worker still on the old code reports a new listener's rows this way
 until the new worker delivers them. Rows of a listener that is gone stay until
 removed by hand: before removing a listener's rows, check that no running
@@ -446,11 +454,21 @@ stored under a relaxed `sql_mode`; on Postgres a value before
 `0001-01-02 00:00 UTC` or after `9999-12-31 00:00 UTC`, `infinity` and
 `-infinity` included (a Python datetime holds neither end's last day once
 psycopg reads it in the session's time zone). It reads an attempt count that
-is not a non-negative integer as 0. The sweep's age and backoff filters in
-SQL read these values the same way, so a value that reads as unset never
-holds a row back: the row is delivered, charged and dead-lettered like any
-other. The `archive` completion mode gives the archived copy of a record
-whose publish time reads as unset the completion time as its publish time.
+is not a non-negative integer as 0. The sweep's age, backoff and lease
+filters in SQL, and the claim `outbox retry` takes under `lease`, read these
+values the same way, so a value that reads as unset never holds a row back:
+a publish time that reads as unset passes the age filter; the backoff waits
+from the publish time when the last attempt time reads as unset, and not at
+all when both do or the count reads as 0; and a lease expiry (`claim_until`)
+that reads as unset holds nothing, so the next sweep claims the row and
+`outbox retry` delivers it. The row is then delivered, charged and
+dead-lettered like any other. A real time far in the future still holds the
+row until then. `outbox failing` and `outbox dead-letter` list the rows whose
+publish time reads as unset after the others, and `failing` leaves out a row
+whose count reads as 0, as it does a row never attempted (`status` counts it
+as incomplete). The `archive` completion mode gives the archived copy of a
+record whose publish time reads as unset the completion time as its publish
+time.
 
 **Per-module Postgres schema.** To keep a module's outbox and broker tables in a DB schema named after the module (see [per-module DB schema ownership](COOKBOOK.md) in the Cookbook), pass `schema_translate_map` to the engine before handing it to `PostgresPublicationStore` — the store takes the app's engine and saves through the app's bound session, so the map applies to every statement it issues, no store-level code change needed:
 

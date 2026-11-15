@@ -14,6 +14,7 @@ import logging
 import os
 import random
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -785,32 +786,157 @@ async def test_a_worker_reports_only_listeners_whose_code_is_gone(
     nested function, a name a module's ``__getattr__`` provides. It now reads
     such a file's source without importing it, reports only what it can tell
     is gone, and gives the benefit of the doubt to code it cannot judge."""
-    for relpath, source in _SEVENPKG_FILES.items():
-        path = tmp_path / "sevenpkg" / relpath
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(dedent(source))
-    monkeypatch.syspath_prepend(str(tmp_path))
-    importlib.import_module("sevenpkg.orders")
-    for name in ("sevenpkg", "sevenpkg.orders", "sevenpkg.orders.exported"):
-        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
-    store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
-    _bootstrap_with_listener(record)
-    _runtime.host_module("sevenpkg.orders")
-    for listener in _SEVENPKG_LISTENERS:
-        await store.save(_pub(1, listener=listener))
+    reported = await _reported_by_a_worker(
+        engine,
+        caplog,
+        tmp_path,
+        monkeypatch,
+        "sevenpkg.orders",
+        _SEVENPKG_FILES,
+        _SEVENPKG_LISTENERS,
+    )
 
-    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
-        await outbox._sweep(timedelta(0))
-
-    [warning] = _unknown_listener_warnings(caplog)
-    named = warning.split("them: ", 1)[1].split(". Rows of", 1)[0]
-    reported = {entry.rsplit(" (", 1)[0] for entry in named.split(", ")}
     assert reported == {lid for lid, gone in _SEVENPKG_LISTENERS.items() if gone}
     assert sorted(m for m in sys.modules if m.startswith("sevenpkg.")) == [
         "sevenpkg.orders",
         "sevenpkg.orders.exported",
     ]
+
+
+async def _reported_by_a_worker(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted: str,
+    files: dict[str, str],
+    listeners: Iterable[str],
+) -> set[str]:
+    """The listener ids a worker hosting ``hosted`` names in its WARNING for
+    a row of each of ``listeners``, ``files`` being the source of
+    ``hosted``'s top package. The sweep must import nothing."""
+    top = hosted.split(".")[0]
+    for relpath, source in files.items():
+        path = tmp_path / top / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(dedent(source))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module(hosted)
+    imported = sorted(m for m in sys.modules if m.split(".")[0] == top)
+    for name in imported:
+        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module(hosted)
+    for listener in listeners:
+        await store.save(_pub(1, listener=listener))
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    assert sorted(m for m in sys.modules if m.split(".")[0] == top) == imported
+    [warning] = _unknown_listener_warnings(caplog)
+    named = warning.split("them: ", 1)[1].split(". Rows of", 1)[0]
+    return {entry.rsplit(" (", 1)[0] for entry in named.split(", ")}
+
+
+_LAZY_LOADER = """
+    import importlib
+
+    def __getattr__(name):
+        return importlib.import_module(f"{__name__}.{name}")
+"""
+
+_LAZYPKG_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": _LAZY_LOADER,
+    "orders/plain.py": "async def on_ok(event):\n    pass\n",
+    "orders/lazysrc/__init__.py": _LAZY_LOADER,
+    "orders/lazysrc/plain.py": "async def on_ok(event):\n    pass\n",
+    "orders/rows.py": """
+        class Order:
+            def to_dict(self):
+                return vars(self)
+
+        def apply(row, values):
+            for key, value in values.items():
+                setattr(row, key, value)
+
+        def namespace():
+            return vars(), locals()
+
+        known = "on_ok" in globals() and globals().get("on_ok")
+
+        async def on_ok(event):
+            pass
+    """,
+    "orders/sub/__init__.py": "def helper(x):\n    setattr(x, 'a', 1)\n",
+    "orders/sub/deep.py": "async def on_deep(event):\n    pass\n",
+    "orders/dyn/__init__.py": "globals()['made'] = None\n",
+    "orders/dyn/deep.py": "async def on_deep(event):\n    pass\n",
+    "orders/execs.py": "exec('class Made:\\n    async def on_x(self, event):\\n        pass\\n')\n",
+    "orders/modvars.py": "vars()['made'] = None\n",
+    "orders/moddict.py": "import sys\n\nsys.modules[__name__].__dict__['made'] = None\n",
+    "orders/modalias.py": """
+        import sys
+
+        _this = sys.modules[__name__]
+
+        def bind(key):
+            setattr(_this, key, None)
+    """,
+    "orders/selfimport.py": "import lazypkg.orders.selfimport as me\n\nme.made = None\n",
+}
+
+# Listener id -> whether a worker hosting lazypkg.orders reports it.
+_LAZYPKG_LISTENERS = {
+    "lazypkg.orders.on_x": False,
+    "lazypkg.orders.plain.on_ok": False,
+    "lazypkg.orders.plain.on_gone": True,
+    "lazypkg.orders.nofile.on_x": True,
+    "lazypkg.orders:lazypkg.orders.Gone.on_paid": True,
+    "lazypkg.orders.lazysrc.on_x": False,
+    "lazypkg.orders.lazysrc.plain.on_ok": False,
+    "lazypkg.orders.lazysrc.plain.on_gone": True,
+    "lazypkg.orders.lazysrc.nofile.on_x": True,
+    "lazypkg.orders.rows.on_ok": False,
+    "lazypkg.orders.rows.on_gone": True,
+    "lazypkg.orders.sub.deep.on_deep": False,
+    "lazypkg.orders.sub.deep.on_gone": True,
+    "lazypkg.orders.dyn.made": False,
+    "lazypkg.orders.dyn.deep.on_deep": False,
+    "lazypkg.orders.dyn.deep.on_gone": True,
+    "lazypkg.orders.dyn.nofile.on_x": True,
+    "lazypkg.orders.execs.on_x": False,
+    "lazypkg.orders:lazypkg.orders.execs.Made.on_x": False,
+    "lazypkg.orders.modvars.on_x": False,
+    "lazypkg.orders.moddict.on_x": False,
+    "lazypkg.orders.modalias.on_x": False,
+    "lazypkg.orders.selfimport.on_x": False,
+}
+
+
+async def test_a_worker_judges_a_listener_in_its_own_module_only(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker applied a package's leniencies before looking for the
+    submodule a listener id names, so a package's lazy-loading module-level
+    ``__getattr__``, or a ``setattr`` in its ``__init__.py``, hid the gone
+    listeners of every submodule, even one whose file was deleted. And any
+    ``setattr(row, ...)`` or ``vars(self)`` disabled the judgment of a whole
+    file. A submodule's file is now judged on its own, a package's
+    ``__getattr__`` and dynamic bindings count only for the package's own
+    names, and only a write that can bind a name of the module itself
+    counts."""
+    reported = await _reported_by_a_worker(
+        engine, caplog, tmp_path, monkeypatch, "lazypkg.orders", _LAZYPKG_FILES, _LAZYPKG_LISTENERS
+    )
+
+    assert reported == {lid for lid, gone in _LAZYPKG_LISTENERS.items() if gone}
 
 
 async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
@@ -1223,6 +1349,92 @@ async def test_a_mysql_row_the_sql_filters_misread_is_due(
         )
 
 
+async def _assert_a_lease_the_store_cannot_read_holds_nothing(
+    engine: Any, strategy: str, stored: str, holds: bool
+) -> None:
+    """Another writer stored a lease expiry the store reads as unset. The
+    lease filters compared the stored value, so under ``lease`` text, a
+    blob, ``infinity`` or a time past the datetime range held the row
+    forever: no sweep claimed it, ``outbox retry`` answered "held", and
+    nothing was logged. Such a lease holds nothing, as a lease a claimer
+    released does not; a lease the store reads still holds the row under
+    ``lease`` until it lapses, and the other strategies ignore leases."""
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock" and engine.dialect.name != "postgresql":
+        _stub_advisory_lock(store)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False)
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=9)
+    retried, swept = _pub(1, published_at=old), _pub(2, published_at=old)
+    for publication in (retried, swept):
+        await store.save(publication)
+    await _store_raw(engine, f"claim_until = {stored}", retried.id, swept.id)
+    held = holds and strategy == "lease"
+
+    outcome = await outbox.force_retry(retried.id)
+    await outbox._sweep(timedelta(0))
+
+    assert outcome == ("held" if held else "retried")
+    assert sorted(received) == ([] if held else [1, 2])
+    assert await store.count_open() == (2 if held else 0)
+
+
+@pytest.mark.parametrize(
+    ("stored", "holds"),
+    [
+        ("'garbage'", False),
+        ("X'00ff'", False),
+        ("'infinity'", False),
+        ("99999", False),
+        ("'9999-01-01T00:00:00'", False),
+        ("datetime('now', '+1 day')", True),
+    ],
+)
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_lease_the_store_cannot_read_holds_nothing(
+    engine: Any, strategy: str, stored: str, holds: bool
+) -> None:
+    await _assert_a_lease_the_store_cannot_read_holds_nothing(engine, strategy, stored, holds)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("stored", "holds"),
+    [
+        ("'infinity'", False),
+        ("'10000-01-01 00:00:00+00'", False),
+        ("'9999-12-31 12:00:00+00'", False),
+        ("'-infinity'", False),
+        ("now() + interval '1 day'", True),
+    ],
+)
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_postgres_lease_the_store_cannot_read_holds_nothing(
+    pg_engine: Any, strategy: str, stored: str, holds: bool
+) -> None:
+    await _assert_a_lease_the_store_cannot_read_holds_nothing(pg_engine, strategy, stored, holds)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("stored", "holds"),
+    [
+        ("'9999-00-15 00:00:00'", False),
+        ("'9999-12-00 00:00:00'", False),
+        ("'0000-00-00 00:00:00'", False),
+        ("UTC_TIMESTAMP() + INTERVAL 1 DAY", True),
+    ],
+)
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_mysql_lease_the_store_cannot_read_holds_nothing(
+    mysql_url: str, strategy: str, stored: str, holds: bool
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_lease_the_store_cannot_read_holds_nothing(
+            mysql_engine, strategy, stored, holds
+        )
+
+
 def _sqlite_timestamp_shapes() -> list[Any]:
     """Values another writer can store around the form the store writes, and
     random edits of that form."""
@@ -1460,6 +1672,135 @@ async def test_a_page_ending_on_a_postgres_publish_time_before_year_1_still_page
     await _assert_a_page_ending_on_an_unreadable_publish_time_still_pages(
         pg_engine, ["'4713-01-01 BC'", "'0044-03-15 BC'"]
     )
+
+
+async def _assert_a_row_gone_between_pages_does_not_end_the_listing(
+    engine: Any, listing: str, completion_mode: str, unreadable: str | None
+) -> None:
+    """A page ending on a row whose publish time reads as unset found where
+    the next page starts by looking that row up by id, so when a peer
+    completed it (deleting or archiving it) between pages, the next page
+    came back empty and the listing silently stopped. The next page needs
+    no lookup: it continues from the cursor's values alone."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    old = datetime.now(UTC) - timedelta(minutes=9)
+    rows = [_pub(n, attempt_count=1, last_error="x", published_at=old) for n in range(101)]
+    for publication in rows:
+        await store.save(publication)
+    if unreadable is not None:
+        await _store_raw(engine, f"published_at = {unreadable}", *(p.id for p in rows[:100]))
+    if listing == "dead":
+        await _store_raw(engine, "is_dead_lettered = true", *(p.id for p in rows))
+    name = "find_dead_lettered" if listing == "dead" else "find_failing"
+    find = getattr(store, name)
+    boundaries: list[EventPublication] = []
+
+    async def find_then_complete_the_last_row(**kwargs: Any) -> list[EventPublication]:
+        page: list[EventPublication] = await find(**kwargs)
+        if not boundaries:
+            boundaries.append(page[-1])
+            await getattr(store, completion_mode)(page[-1].id)
+        return page
+
+    setattr(store, name, find_then_complete_the_last_row)
+    listed = await (outbox.list_dead_lettered() if listing == "dead" else outbox.list_failing())
+
+    assert (boundaries[0].published_at is None) is (unreadable is not None)
+    assert sorted(p.id for p in listed) == sorted(p.id for p in rows)
+
+
+@pytest.mark.parametrize("unreadable", [None, "'1999 garbage'"])
+@pytest.mark.parametrize("completion_mode", ["delete", "archive"])
+@pytest.mark.parametrize("listing", ["failing", "dead"])
+async def test_a_row_gone_between_pages_does_not_end_the_listing(
+    engine: Any, listing: str, completion_mode: str, unreadable: str | None
+) -> None:
+    await _assert_a_row_gone_between_pages_does_not_end_the_listing(
+        engine, listing, completion_mode, unreadable
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("unreadable", [None, "'4713-01-01 BC'"])
+@pytest.mark.parametrize("completion_mode", ["delete", "archive"])
+@pytest.mark.parametrize("listing", ["failing", "dead"])
+async def test_a_postgres_row_gone_between_pages_does_not_end_the_listing(
+    pg_engine: Any, listing: str, completion_mode: str, unreadable: str | None
+) -> None:
+    await _assert_a_row_gone_between_pages_does_not_end_the_listing(
+        pg_engine, listing, completion_mode, unreadable
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("unreadable", [None, "'0000-00-00 00:00:00'"])
+@pytest.mark.parametrize("completion_mode", ["delete", "archive"])
+@pytest.mark.parametrize("listing", ["failing", "dead"])
+async def test_a_mysql_row_gone_between_pages_does_not_end_the_listing(
+    mysql_url: str, listing: str, completion_mode: str, unreadable: str | None
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_row_gone_between_pages_does_not_end_the_listing(
+            mysql_engine, listing, completion_mode, unreadable
+        )
+
+
+async def _assert_a_count_the_store_reads_as_0_is_listed_as_0(engine: Any, assignment: str) -> None:
+    """Another writer stored an attempt count that is not a non-negative
+    integer. The store reads it as 0, but the failing listing compared the
+    stored value, so a text, blob or fractional count was listed as failing
+    with 0 attempts. Such a row is listed exactly as a row whose count is 0:
+    not failing (never attempted), counted as incomplete, and dead-lettered
+    only by its flag."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    failing, zero, bad, zero_dead, bad_dead = (
+        _pub(n, attempt_count=count, last_error="x")
+        for n, count in ((1, 1), (2, 0), (3, 1), (4, 0), (5, 1))
+    )
+    for publication in (failing, zero, bad, zero_dead, bad_dead):
+        await store.save(publication)
+    await _store_raw(engine, assignment, bad.id, bad_dead.id)
+    await _store_raw(engine, "is_dead_lettered = true", zero_dead.id, bad_dead.id)
+
+    listed = await outbox.list_failing()
+    dead_listed = await outbox.list_dead_lettered()
+
+    assert [p.id for p in listed] == [failing.id]
+    assert sorted((p.id, p.attempt_count) for p in dead_listed) == sorted(
+        [(zero_dead.id, 0), (bad_dead.id, 0)]
+    )
+    totals = await outbox.status()
+    assert (totals["incomplete"], totals["dead_lettered"]) == (3, 2)
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "attempt_count = 'abc'",
+        "attempt_count = X'00ff'",
+        "attempt_count = 1.5",
+        "attempt_count = -5",
+    ],
+)
+async def test_a_count_the_store_reads_as_0_is_listed_as_0(engine: Any, assignment: str) -> None:
+    await _assert_a_count_the_store_reads_as_0_is_listed_as_0(engine, assignment)
+
+
+@pytest.mark.integration
+async def test_a_postgres_count_the_store_reads_as_0_is_listed_as_0(pg_engine: Any) -> None:
+    await _assert_a_count_the_store_reads_as_0_is_listed_as_0(pg_engine, "attempt_count = -5")
+
+
+@pytest.mark.integration
+async def test_a_mysql_count_the_store_reads_as_0_is_listed_as_0(mysql_url: str) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_count_the_store_reads_as_0_is_listed_as_0(
+            mysql_engine, "attempt_count = -5"
+        )
 
 
 @pytest.mark.parametrize("strategy", ["lease", "none"])

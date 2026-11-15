@@ -1319,24 +1319,30 @@ _MISSING = object()
 
 def _names_existing_code(listener_id: str) -> bool:
     """Whether a listener id names code that exists, or code this process
-    cannot judge without running it. A function's id is ``module.qualname``;
-    an instance listener's is ``package:module.qualname``, naming its class or
-    its method, and is judged by the part after the colon.
+    cannot judge without running it. A function's id is ``module.qualname``,
+    the module and qualname of its ``def``; an instance listener's is
+    ``package:module.qualname``, naming its class or its method, and is
+    judged by the part after the colon.
 
     The deepest module of the path this process imported is read through its
     attributes. A module it never imported is found on disk below a package
     it imported (or on ``sys.path``) and its source is parsed, the qualname
     looked up among the ``def`` and ``class`` statements of the module and
-    then of the classes it names. Counted as existing, since only running
-    the code could tell: a qualname with ``<locals>`` or ``<lambda>``; a
-    module with a module-level ``__getattr__``; a name the module or class
-    binds other than by ``def`` or ``class`` (an import, a star import, an
+    then of the classes it names. A dotted path below a module names a
+    submodule, looked for on disk first and judged in its own file, or else
+    a class the module defines, so nothing in a package hides its
+    submodules' listeners. Counted as existing, since only running the code
+    could tell: a qualname with ``<locals>`` or ``<lambda>``; a function or
+    class directly in a module that defines a module-level ``__getattr__``;
+    and, in a module read from source, a function or class the module binds
+    other than by ``def`` or ``class`` (an import, a star import, an
     assignment, a loop, ``with`` or ``except`` target, a ``global`` statement
-    in a function, or any call of ``globals()``, ``vars()`` or ``exec``, or of
-    ``setattr`` on anything but ``self`` or ``cls``); a module that is not a
-    ``.py`` file (an extension, bytecode only, a namespace package); and a
-    file that cannot be read or parsed. Imports nothing and runs no attribute
-    hooks; the id comes from a stored row."""
+    in a function) or that a write can bind (``_writes_module_names``), a
+    name a class binds other than by ``def`` or ``class``, anything in a
+    module that calls ``exec``, a module that is not a ``.py`` file (an
+    extension, bytecode only, a namespace package), and a file that cannot be
+    read or parsed. Imports nothing and runs no attribute hooks; the id comes
+    from a stored row."""
     parts = listener_id.split(":", 1)[-1].split(".")
     if "<locals>" in parts or "<lambda>" in parts:
         return True
@@ -1363,11 +1369,16 @@ def _in_imported(found: Any, name: str, rest: list[str]) -> bool:
             continue
         if not isinstance(found, types.ModuleType):
             return False
-        if inspect.getattr_static(found, "__getattr__", _MISSING) is not _MISSING:
-            return True
         module_name = ".".join([name, *rest[:i]])
         spec = _find_submodule(f"{module_name}.{part}", found)
-        return spec is not None and _in_unimported(spec, f"{module_name}.{part}", rest[i + 1 :])
+        if spec is not None:
+            return _in_unimported(spec, f"{module_name}.{part}", rest[i + 1 :])
+        # A module-level __getattr__ can stand only for this module's own
+        # names: an id's dotted path is where its code is defined, in a
+        # submodule's file or a class body.
+        return i == len(rest) - 1 and (
+            inspect.getattr_static(found, "__getattr__", _MISSING) is not _MISSING
+        )
     return True
 
 
@@ -1392,6 +1403,9 @@ def _in_unimported(spec: importlib.machinery.ModuleSpec, name: str, rest: list[s
     never imported, has the attribute path ``rest``: read from its source."""
     if not rest:
         return True
+    submodule = _find_submodule(f"{name}.{rest[0]}", spec) if len(rest) > 1 else None
+    if submodule is not None:
+        return _in_unimported(submodule, f"{name}.{rest[0]}", rest[1:])
     origin = spec.origin
     if not spec.has_location or origin is None or not origin.endswith(".py"):
         return True
@@ -1400,42 +1414,134 @@ def _in_unimported(spec: importlib.machinery.ModuleSpec, name: str, rest: list[s
             tree = ast.parse(source.read(), origin)
     except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
         return True
-    in_source = _source_names(tree, rest)
+    in_source = _source_names(tree, name, rest)
     if in_source is not None:
         return in_source
     submodule = _find_submodule(f"{name}.{rest[0]}", spec)
     return submodule is not None and _in_unimported(submodule, f"{name}.{rest[0]}", rest[1:])
 
 
-# Calls that can bind a module's names without spelling them in its source.
-_NAME_BINDING_CALLS = frozenset({"globals", "vars", "exec", "setattr"})
-
-
-def _source_names(tree: ast.Module, rest: list[str]) -> bool | None:
-    """Whether the parsed module ``tree`` has the attribute path ``rest``, or
-    may have it (see ``_names_existing_code``); None when it binds no name
-    ``rest[0]`` at all, so that only a submodule could provide it."""
+def _source_names(tree: ast.Module, name: str, rest: list[str]) -> bool | None:
+    """Whether the parsed module ``tree`` (named ``name``) has the attribute
+    path ``rest``, or may have it (see ``_names_existing_code``); None when
+    it binds no name ``rest[0]`` at all, so that only a submodule could
+    provide it. A dotted ``rest`` with no submodule file names a class body:
+    code bound other than by ``class`` keeps the module and qualname of
+    where it is defined, so only ``exec`` can still provide one."""
     defined, bound = _scope_names(tree.body)
+    if len(rest) > 1:
+        return _calls(tree, "exec") or any(
+            _class_has(node, rest[1:]) for node in defined.get(rest[0], ())
+        )
     for node in ast.walk(tree):
         if isinstance(node, ast.Global):
             bound.update(node.names)
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in _NAME_BINDING_CALLS
-            and not (
-                node.func.id == "setattr"
-                and node.args
-                and isinstance(node.args[0], ast.Name)
-                and node.args[0].id in ("self", "cls")
-            )
-        ):
-            return True
     if "__getattr__" in defined or "*" in bound or rest[0] in bound:
         return True
-    if rest[0] not in defined:
-        return None
-    return any(_class_has(node, rest[1:]) for node in defined[rest[0]])
+    if _writes_module_names(tree, name):
+        return True
+    return True if rest[0] in defined else None
+
+
+def _calls(tree: ast.AST, function: str) -> bool:
+    return any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == function
+        for node in ast.walk(tree)
+    )
+
+
+# Calls that return a module's namespace: ``vars()`` and ``locals()`` only
+# with no argument and outside a function or class body.
+_NAMESPACE_CALLS = frozenset({"globals", "vars", "locals"})
+# Uses of a namespace that only read it.
+_NAMESPACE_READS = frozenset({"get", "keys", "values", "items", "copy"})
+
+
+def _writes_module_names(tree: ast.Module, name: str) -> bool:
+    """Whether the module ``tree`` (named ``name``) can bind a module-level
+    name without spelling it: ``exec``, a write through its namespace
+    (``globals()``, or ``vars()`` or ``locals()`` at module level), or a
+    ``setattr``, attribute or ``__dict__`` write on the module object
+    (``sys.modules[...]``, ``import_module(...)``, ``__import__(...)``, an
+    import of the module itself, or a name assigned one). A read of the
+    namespace, a ``setattr`` on another object and ``vars(obj)`` bind
+    nothing of the module."""
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    in_scopes = {
+        id(node)
+        for scope in ast.walk(tree)
+        if isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda)
+        for part in (scope.body if isinstance(scope.body, list) else [scope.body])
+        for node in ast.walk(part)
+    }
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update(a.asname for a in node.names if a.asname and a.name == name)
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            aliases.update(
+                a.asname or a.name for a in node.names if f"{node.module}.{a.name}" == name
+            )
+
+    def is_module(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in aliases
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            if isinstance(func, ast.Attribute) and func.attr == "get":
+                return is_module(func.value)
+            return (isinstance(func, ast.Name) and func.id in ("import_module", "__import__")) or (
+                isinstance(func, ast.Attribute) and func.attr == "import_module"
+            )
+        value = expr.value if isinstance(expr, ast.Subscript) else expr
+        return (
+            isinstance(value, ast.Attribute)
+            and value.attr == "modules"
+            and isinstance(value.value, ast.Name)
+            and value.value.id == "sys"
+        )
+
+    def written(namespace: ast.AST) -> bool:
+        parent = parents.get(namespace)
+        if isinstance(parent, ast.Subscript) and parent.value is namespace:
+            return not isinstance(parent.ctx, ast.Load)
+        if isinstance(parent, ast.Compare) and namespace is not parent.left:
+            return not all(isinstance(op, ast.In | ast.NotIn) for op in parent.ops)
+        return not (isinstance(parent, ast.Attribute) and parent.attr in _NAMESPACE_READS)
+
+    while True:
+        found = {
+            target.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign | ast.AnnAssign | ast.NamedExpr)
+            and node.value is not None
+            and is_module(node.value)
+            for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            if isinstance(target, ast.Name)
+        }
+        if found <= aliases:
+            break
+        aliases |= found
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            call, args = node.func.id, node.args
+            if call == "exec":
+                return True
+            if (
+                call in _NAMESPACE_CALLS
+                and not args
+                and (call == "globals" or id(node) not in in_scopes)
+            ):
+                if written(node):
+                    return True
+            elif call == "vars" and args and is_module(args[0]) and written(node):
+                return True
+            elif call == "setattr" and args and is_module(args[0]):
+                return True
+        elif isinstance(node, ast.Attribute) and is_module(node.value):
+            if isinstance(node.ctx, ast.Store) or (node.attr == "__dict__" and written(node)):
+                return True
+    return False
 
 
 def _class_has(node: ast.stmt, rest: list[str]) -> bool:
@@ -1509,7 +1615,8 @@ async def _warn_unknown_listeners() -> None:
     only its own modules. So a listener whose code still exists, or that it
     cannot judge without running code (``_names_existing_code``), is not
     reported here: a function by its module and qualname, an instance
-    listener by its class or method. Nor are a sibling's listeners: a
+    listener by its class or method, each judged in the module its id names
+    (a submodule's own file, whatever its package does). Nor are a sibling's listeners: a
     function's id names its module, and an instance listener's id its
     registering package. ``modulith outbox status`` counts every listener no
     module registers."""

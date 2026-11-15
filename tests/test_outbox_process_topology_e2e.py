@@ -204,6 +204,17 @@ async def test_transactional_publish_in_one_worker_is_stored_and_delivered_in_an
     ]
 
 
+# A PEP 562 lazy loader of a package's submodules.
+_LAZY_LOADER = """
+    import importlib
+
+    def __getattr__(name):
+        try:
+            return importlib.import_module(f"{__name__}.{name}")
+        except ModuleNotFoundError:
+            raise AttributeError(name) from None
+"""
+
 # The orders package defines ``on_placed`` in a file only billing imports, so
 # billing's import registers it and billing's worker delivers it.
 _UNREGISTERED_APP_FILES = {
@@ -221,7 +232,7 @@ _UNREGISTERED_APP_FILES = {
     "obx/orders/__init__.py": """
         from fastapi import APIRouter
 
-        from obx.orders import legacy  # noqa: F401
+        from obx.orders import lazy, legacy  # noqa: F401
 
         router = APIRouter()
 
@@ -236,6 +247,21 @@ _UNREGISTERED_APP_FILES = {
         async def still_here(event):
             pass
     """,
+    # lazy is imported by the orders package, lazysrc by nothing.
+    "obx/orders/lazy/__init__.py": _LAZY_LOADER,
+    "obx/orders/lazy/plain.py": "async def on_ok(event):\n    pass\n",
+    "obx/orders/lazysrc/__init__.py": _LAZY_LOADER,
+    "obx/orders/lazysrc/plain.py": "async def on_ok(event):\n    pass\n",
+    "obx/orders/updater.py": """
+        def apply(row, values):
+            for key, value in values.items():
+                setattr(row, key, value)
+
+        async def on_kept(event):
+            pass
+    """,
+    "obx/orders/sub/__init__.py": "def helper(x):\n    setattr(x, 'a', 1)\n",
+    "obx/orders/sub/deep.py": "async def on_deep(event):\n    pass\n",
     "obx/orders/handlers.py": """
         from obx.contracts import Placed
 
@@ -273,6 +299,17 @@ _UNREGISTERED_LISTENERS = {
     "obx.orders:obx.orders.Svc.on_paid": False,
     "obx.orders:obx.orders.Gone.on_paid": True,
     "obx.orders.legacy.on_old": True,
+    "obx.orders.lazy.on_x": False,
+    "obx.orders.lazy.plain.on_ok": False,
+    "obx.orders.lazy.plain.on_gone": True,
+    "obx.orders.lazy.nofile.on_x": True,
+    "obx.orders.lazysrc.plain.on_ok": False,
+    "obx.orders.lazysrc.plain.on_gone": True,
+    "obx.orders.lazysrc.nofile.on_x": True,
+    "obx.orders.updater.on_kept": False,
+    "obx.orders.updater.on_gone": True,
+    "obx.orders.sub.deep.on_deep": False,
+    "obx.orders.sub.deep.on_gone": True,
 }
 
 
@@ -282,8 +319,10 @@ async def test_a_worker_reports_the_rows_of_its_listeners_whose_code_is_gone(
     """The orders worker judged a function in a file it never imported by the
     file's existence, so a function removed from ``handlers.py``, which only
     billing imports, was reported by no worker, and it reported every
-    instance listener of its package, its class still there or not. It now
-    reports exactly the rows whose code is gone; billing reports none of
+    instance listener of its package, its class still there or not. A
+    package's lazy-loading ``__getattr__`` then hid every gone listener of
+    its submodules, and a ``setattr`` on any object hid a whole file's. It
+    now reports exactly the rows whose code is gone; billing reports none of
     them, and ``modulith outbox status`` still lists every listener no module
     registers."""
     root = tmp_path / "app"
