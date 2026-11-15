@@ -318,8 +318,13 @@ def create_app() -> FastAPI:
             )
     if remote_event_types is not None and len(packages) == 1:
         _report_unlisted_listeners(packages[0], remote_event_types)
-    _runtime.bind_configured_outbox()
-    _require_outbox_store()
+    try:
+        _runtime.bind_configured_outbox()
+        _require_outbox_store()
+    except ConfigurationError as exc:
+        # Only modulith's code runs in these two, so no traceback of the application's is lost.
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
     instance = uuid4().hex
 
     @asynccontextmanager

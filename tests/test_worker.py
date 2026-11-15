@@ -2254,21 +2254,54 @@ def _fresh_outbox() -> Any:
 
 
 def test_worker_refuses_durable_outbox_without_a_bound_store(
-    make_fake_app, monkeypatch, _fresh_outbox
+    make_fake_app, monkeypatch, capsys, _fresh_outbox
 ) -> None:
+    """Only modulith code runs in the check, so it is one line and exit 1."""
     make_fake_app({"orders": ""})
     _set_worker_env(monkeypatch, "orders")
     monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
 
-    with pytest.raises(ConfigurationError) as exc_info:
+    with pytest.raises(SystemExit) as exc_info:
         create_app()
 
-    message = str(exc_info.value)
+    assert exc_info.value.code == 1
+    message = capsys.readouterr().err
+    assert message.startswith("error: outbox is 'postgres' but no outbox store"), message
+    assert len(message.splitlines()) == 1, message
     assert ("'postgres'" in message, "main.py" in message, "MODULITH_OUTBOX_URL" in message) == (
         True,
         True,
         True,
     )
+
+
+@pytest.mark.parametrize(
+    ("url", "error"),
+    [
+        # SQLite would create the decoded file empty beside the one as written.
+        ("sqlite+aiosqlite:///{}/w%40.db", "error: the SQLite file "),
+        ("nosuchdialect+nosuchdriver://db/app", "error: outbox_url nosuchdialect+nosuchdriver://"),
+    ],
+)
+def test_worker_refuses_an_outbox_url_its_engine_cannot_use_in_one_line(
+    make_fake_app, monkeypatch, capsys, tmp_path, _fresh_outbox, url: str, error: str
+) -> None:
+    make_fake_app({"orders": ""})
+    _set_worker_env(monkeypatch, "orders")
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "w%40.db").write_bytes(b"")
+    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", url.format(data))
+
+    with pytest.raises(SystemExit) as exc_info:
+        create_app()
+
+    assert exc_info.value.code == 1
+    stderr = capsys.readouterr().err
+    assert stderr.startswith(error), stderr
+    assert len(stderr.splitlines()) == 1, stderr
+    assert sorted(p.name for p in data.iterdir()) == ["w%40.db"]
 
 
 def test_worker_refuses_a_misread_url_in_one_line_before_importing_its_module(

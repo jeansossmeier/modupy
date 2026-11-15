@@ -928,8 +928,11 @@ The supervisor ([§9.3](#93-the-supervisor)) sets both variables for every worke
 - Reads `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` from env, and raises if either is missing
 - Loads the configuration before it imports any plugin or module. A
   configuration that does not load (a connection URL its driver would
-  misread, say) is one line on stderr and exit 1, as under `modulith run`;
-  every error after that keeps its traceback
+  misread, say) is one line on stderr and exit 1, as under `modulith run`.
+  So is a durable outbox it cannot bind once the modules are imported: an
+  `outbox_url` its engine cannot use (an unknown dialect, a SQLite path that
+  would open a new, empty file) or no store bound at all. Every other error,
+  the application's and its plugins' included, keeps its traceback
 - Imports that module's package. Sibling module packages it imports are
   loaded too, but a listener runs only in the worker of the module whose
   import registered it, including a module package an entry-point plugin
