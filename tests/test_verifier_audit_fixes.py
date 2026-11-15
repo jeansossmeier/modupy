@@ -2802,3 +2802,54 @@ def test_a_name_read_through_a_package_parses_only_the_files_it_leads_to(
         "__init__.py",
         "deps.py",
     ]
+
+
+# ---------------------------------------------------------------------------
+# What a module holds once code that may not run ran: del, __all__, functions
+# ---------------------------------------------------------------------------
+
+
+def test_a_star_of_a_module_whose_del_may_not_run_counts_where_either_way_agrees(
+    make_fake_app,
+) -> None:
+    """A ``del`` in an ``if`` or ``try`` of a star-imported module may or may
+    not remove the name, so the star binds the module's FastAPI marker or
+    nothing; after the file's own FastAPI import both leave the marker
+    (``dl1``, ``dl2``), but verify read the name as unknown there. Where the
+    two ways differ, after a plain class (``dl3``) or with no binding before
+    the star (``dl5``), and for a direct import of the name (``dl1``), it
+    stays unknown."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo
+
+        from .plain import Plain
+        from .dl1 import Depends as D4
+        from .dl1 import *
+        from .dl2 import *
+        from .dl3 import *
+        from .dl5 import *
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, Security()]): ...
+        def c(charlie: Annotated[Charlie, Plain()]): ...
+        def d(delta: Annotated[Delta, D4()]): ...
+        def e(echo: Annotated[Echo, Dep5()]): ...
+        """,
+        extra_files={
+            "orders/plain.py": "class Plain:\n    def __init__(self, *a, **k): ...\n",
+            "orders/dl1.py": "from fastapi import Depends\nif True:\n    del Depends\n",
+            "orders/dl2.py": "from fastapi import Security\n"
+            "try:\n    del Security\nexcept NameError:\n    pass\n",
+            "orders/dl3.py": "from fastapi import Depends as Plain\nif True:\n    del Plain\n",
+            "orders/dl5.py": "from fastapi import Depends as Dep5\nif True:\n    del Dep5\n",
+        },
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Charlie, Delta, Echo"
+    ]

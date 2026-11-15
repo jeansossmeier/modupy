@@ -1779,7 +1779,7 @@ class _Names(ast.NodeVisitor):
         self.module_name = module
         # where each dotted name leads in the module's scope (see ``_module_lookup``)
         self._looked_up: dict[
-            tuple[str, ...], tuple[str | tuple[_Names, _Scope, str] | None, int, int]
+            tuple[bool, tuple[str, ...]], tuple[str | tuple[_Names, _Scope, str] | None, int, int]
         ] = {}
         self.module = self._scope = _Scope(None)
         self.scopes: dict[ast.AST, _Scope] = {tree: self.module}
@@ -1817,6 +1817,8 @@ class _Names(ast.NodeVisitor):
         self._function_events: dict[_Scope, list[_Event]] = {}
         self._type_checking = False  # visiting an ``if TYPE_CHECKING:`` block
         self._tc_aliases: set[str] = {"TYPE_CHECKING"}
+        # each module name a ``del`` the module's code may or may not run removes (see ``_lookup``)
+        self._maybe_deleted: set[str] = set()
         self._scanned: tuple[dict[str, int], dict[str, bool | None]] | None = None
         # (scope, name) of each module name a function's code (in *scope*) rebinds by ``global``,
         # each function's body with the function's name and whether it is a method, and every
@@ -1874,19 +1876,26 @@ class _Names(ast.NodeVisitor):
         given = [*call.args[:1], *(k.value for k in call.keywords if k.arg == "dependency")]
         return all(isinstance(value, ast.Constant) and value.value is None for value in given)
 
-    def _lookup(self, parts: list[str], scope: _Scope) -> str | tuple[_Names, _Scope, str] | None:
+    def _lookup(
+        self, parts: list[str], scope: _Scope, kept: bool = False
+    ) -> str | tuple[_Names, _Scope, str] | None:
         """Where the dotted name *parts* leads in *scope*: the name of
         ``_IMPORT_ORIGINS`` its imports end at, or ``(names, binder, name)``
         for a name *binder*, a scope of the file *names*, binds other than by
         an import (or by imports and ``class`` statements alone, see
         ``_holds_model``); None for anything else, such as a name its scope
-        binds both ways. An import of the app's own code, a star import too,
-        is followed into the file it names (see ``_module_lookup``)."""
+        binds both ways or a module name a ``del`` may or may not remove,
+        unless *kept* asks where it leads when the ``del`` does not run. An
+        import of the app's own code, a star import too, is followed into the
+        file it names (see ``_module_lookup``)."""
         binder = scope.binder(parts[0])
         if self._globals and self._rebinds(scope, parts[0]):
             return None
+        if not kept and parts[0] in self._maybe_deleted and binder in (None, self.module):
+            return None
         if binder is None:
-            return self._from_stars(parts)[1]
+            star = self._from_stars(parts)
+            return star[1] if star[0] else None  # else bound by no star, or maybe by none
         if parts[0] in binder.others:
             alone = len(parts) == 1 and (
                 parts[0] not in binder.imported or (binder, parts[0]) not in self.not_classes
@@ -1894,13 +1903,18 @@ class _Names(ast.NodeVisitor):
             return (self, binder, parts[0]) if alone else None
         target = binder.imported[parts[0]][-1]
         bound = self._bound.get((binder, parts[0]))
+        later: bool | None = False
+        found: str | tuple[_Names, _Scope, str] | None = None
         if binder is self.module and bound:
             # A star import after the name's last import rebinds it, as Python's does.
             later, found = self._from_stars(parts, bound[-1][0])
             if later:
                 return found
         before = bound[-1][0] if bound and self._runs_with(binder, self.module) else None
-        return self._import(".".join([target, *parts[1:]]), self._from_imports.get(target), before)
+        imported = self._import(
+            ".".join([target, *parts[1:]]), self._from_imports.get(target), before
+        )
+        return imported if later is False or imported == found else None
 
     def _rebinds(self, scope: _Scope, name: str) -> bool:
         """Whether a function's ``global`` statement may rebind the module's
@@ -1996,21 +2010,25 @@ class _Names(ast.NodeVisitor):
 
     def _from_stars(
         self, parts: list[str], after: int = -1
-    ) -> tuple[bool, str | tuple[_Names, _Scope, str] | None]:
+    ) -> tuple[bool | None, str | tuple[_Names, _Scope, str] | None]:
         """Whether one of the app's own modules the file star-imports after
         the binding numbered *after* binds *parts*, the last one first (see
         ``exports``), and where it leads there (see ``_lookup``): a name its
         ``__all__`` lists, or a package's submodule this file loaded before
         the star, as ``from <module> import name`` reads it. It binds what the
         module holds when the star runs, so not a name the module's top-level
-        code binds and then ``del``s. A module whose name leads only back into
-        a lookup under way (a cycle of imports) binds it to what the importing
-        module held when the star ran, so it rebinds nothing. The star of a
-        module with an ``__all__`` verify cannot read counts only where no
-        binding before it does, since which names it lists is known only at
-        runtime: verify keeps the earlier binding."""
+        code binds and then ``del``s; one a ``del`` may or may not remove it
+        binds or not, which counts where the name then leads the same way
+        either way (None, the star's answer, when only the binding before the
+        stars can tell). A module whose name leads only back into a lookup
+        under way (a cycle of imports) binds it to what the importing module
+        held when the star ran, so it rebinds nothing. The star of a module
+        with an ``__all__`` verify cannot read counts only where no binding
+        before it does, since which names it lists is known only at runtime:
+        verify keeps the earlier binding."""
         name, run = parts[0], self.run
         unsure: tuple[bool, str | tuple[_Names, _Scope, str] | None] = False, None
+        maybe: list[str | tuple[_Names, _Scope, str] | None] = []  # bound by a star or none
         for number, module in reversed(self._stars):
             if number < after:
                 break
@@ -2020,11 +2038,12 @@ class _Names(ast.NodeVisitor):
             listed = exports or (
                 holds is None and found.package == module and self.loads(f"{module}.{name}", number)
             )
+            kept = not listed and name in found._maybe_deleted
             low, run.low = run.low, sys.maxsize
             if listed:
                 result = self._import(".".join([module, *parts]), module.count(".") + 1, number)
             else:
-                result = found._module_lookup(tuple(parts))
+                result = found._module_lookup(tuple(parts), kept)
             cycle, run.low = 0 < run.low <= run.frame, min(low, run.low)
             held = listed or holds is not None
             if (result is None and cycle) or (
@@ -2034,7 +2053,13 @@ class _Names(ast.NodeVisitor):
             if exports is None and found._all[0]:
                 unsure = True, result
                 continue
-            return True, result
+            if maybe and result != maybe[0]:
+                return True, None
+            if not kept:
+                return True, result
+            maybe = [result]
+        if maybe:
+            return None, maybe[0]
         return unsure if after < 0 else (False, None)
 
     def exports(self, name: str) -> bool | None:
@@ -2052,29 +2077,32 @@ class _Names(ast.NodeVisitor):
     def _all(self) -> tuple[bool, set[str] | None]:
         return _literal_all(self._tree)
 
-    def _module_lookup(self, parts: tuple[str, ...]) -> str | tuple[_Names, _Scope, str] | None:
-        """``_lookup`` of *parts* in the module's scope, kept for the verify
-        run unless it depends on a lookup still under way or on the cut (see
-        ``_Run.recall``): None while it is being read, which ends a cycle of
-        imports, and past ``_FOLLOW_LIMIT`` files, which leaves the name unknown."""
-        run = self.run
-        known, found = run.recall(self._looked_up, parts)
+    def _module_lookup(
+        self, parts: tuple[str, ...], kept: bool = False
+    ) -> str | tuple[_Names, _Scope, str] | None:
+        """``_lookup`` of *parts* in the module's scope (*kept* as there),
+        kept for the verify run unless it depends on a lookup still under way
+        or on the cut (see ``_Run.recall``): None while it is being read,
+        which ends a cycle of imports, and past ``_FOLLOW_LIMIT`` files, which
+        leaves the name unknown."""
+        run, key = self.run, (kept, parts)
+        known, found = run.recall(self._looked_up, key)
         if known:
             return found
         if (outer := run.enter(".".join(parts), self.package)) is None:
             return None
-        self._looked_up[parts] = None, run.frame, 0
+        self._looked_up[key] = None, run.frame, 0
         try:
             found = (
                 self._import(".".join([self.package, *parts]))
                 if self.holds(parts[0])
-                else self._lookup(list(parts), self.module)
+                else self._lookup(list(parts), self.module, kept)
             )
         finally:
-            del self._looked_up[parts]
+            del self._looked_up[key]
             height = run.leave(outer)
         if height is not None:
-            self._looked_up[parts] = found, 0, height
+            self._looked_up[key] = found, 0, height
         return found
 
     def _own(self, name: str) -> bool:
@@ -2338,11 +2366,20 @@ class _Names(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Delete(self, node: ast.Delete) -> None:
-        self.generic_visit(node)
-        if node in self._tree.body:  # surely runs: the module no longer holds the names
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self._add((next(self._order), "set", "", target.id, None))
+        sure = node in self._tree.body  # surely runs: the module no longer holds the names
+        for target in node.targets:
+            if (
+                isinstance(target, ast.Name)
+                and not (sure or self._type_checking)
+                and self._scope is self.module
+            ):
+                self._maybe_deleted.add(target.id)
+                self._add((next(self._order), "set", "", target.id, False))
+                self.module_bindings[target.id] += 1
+            else:
+                self.visit(target)
+            if sure and isinstance(target, ast.Name):
+                self._add((next(self._order), "set", "", target.id, None))
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
