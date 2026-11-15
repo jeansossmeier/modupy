@@ -63,6 +63,7 @@ import itertools
 import json
 import logging
 import os
+import sys
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
 from contextvars import ContextVar
@@ -1648,23 +1649,72 @@ _FIELD_HELPERS: dict[str, tuple[str, ...]] = {
     "dataclass": _DATACLASS_FIELDS,
     "tuple": (),
 }
-# How many of the app's files (and classes) a lookup follows into, one inside another.
+# How many of the app's files (and their classes) a lookup follows into, one inside another,
+# besides the file being checked.
 _FOLLOW_LIMIT = 100
+_K = TypeVar("_K")
 
 
 @dataclass(eq=False)
 class _Run:
     """What one verify run reads of the app's files for rule 4: each file a
     name is followed into, by module (see ``_Names``), shared by every module
-    the run checks; how many files the lookup under way is inside; and whether
-    one went past ``_FOLLOW_LIMIT``."""
+    the run checks; how many files the read under way is inside, and whether
+    one went past ``_FOLLOW_LIMIT``; and, for the answers the files keep (see
+    ``recall``), the reads under way, numbered as they start (``frame`` is the
+    innermost), the first of them the read at hand met an answer of (``low``,
+    0 once it was cut) and the deepest it went (``high``)."""
 
     files: dict[str, _Names | None] = field(default_factory=dict)
     depth: int = 0
     cut: bool = False
+    frames: int = 0
+    frame: int = 0
+    low: int = sys.maxsize
+    high: int = 0
+
+    def recall(self, memo: dict[_K, tuple[_T, int, int]], key: _K) -> tuple[bool, _T | None]:
+        """Whether *memo* holds an answer to *key* the read at hand takes, and
+        that answer: ``(answer, frame, 0)`` is one the read numbered *frame*,
+        still under way, gave (None while it reads it, which ends a cycle);
+        ``(answer, 0, height)`` one kept for the run, which it read *height*
+        files deep, taken unless reading it again from here would be cut."""
+        if (entry := memo.get(key)) is None:
+            return False, None
+        answer, frame, height = entry
+        if frame:
+            if frame != self.frame:
+                self.low = min(self.low, frame)
+            return True, answer
+        if self.depth + height > _FOLLOW_LIMIT:
+            return False, None
+        self.high = max(self.high, self.depth + height)
+        return True, answer
+
+    def enter(self, name: str, where: str, *, counts: bool = True) -> tuple[int, ...] | None:
+        """Start a read of *name* in *where*, one more file deep when it
+        *counts*, and return what ``leave`` restores; past ``_FOLLOW_LIMIT``,
+        warn once and return None."""
+        outer = self.frame, self.low, self.high, self.depth
+        if counts and not self.deeper(name, where):
+            self.low = 0  # an answer the cut changed is never kept
+            return None
+        self.frames += 1
+        self.frame, self.low, self.high = self.frames, sys.maxsize, self.depth
+        return outer
+
+    def leave(self, outer: tuple[int, ...]) -> int | None:
+        """End the read under way: how many files deep it went, to keep its
+        answers with, or None when they depend on a read still under way
+        (one of a cycle, read again each time) or on the cut."""
+        frame, low, high, depth = outer
+        keep = self.high - depth if self.low > self.frame else None
+        self.frame, self.low, self.high = frame, min(low, self.low), max(high, self.high)
+        self.depth = depth
+        return keep
 
     def deeper(self, name: str, where: str) -> bool:
-        """Count one more file the lookup under way is inside, to read *name*
+        """Count one more file the read under way is inside, to read *name*
         in *where*; past ``_FOLLOW_LIMIT``, warn once and return False."""
         if self.depth < _FOLLOW_LIMIT:
             self.depth += 1
@@ -1706,13 +1756,19 @@ class _Names(ast.NodeVisitor):
     A name the app's own code exports (from the file's top-level package) is
     followed into the file that binds it; *run* holds each such file's
     ``_Names`` by module, read once in a verify run, and where a name leads
-    in a followed file's module scope is read once too."""
+    in a followed file's module scope is kept for the run too. *module* is
+    the module a followed file is, None for the one being checked."""
 
-    def __init__(self, tree: ast.Module, package: str, run: _Run) -> None:
+    def __init__(
+        self, tree: ast.Module, package: str, run: _Run, module: str | None = None
+    ) -> None:
         self.package = package
         self.run = run
+        self.module_name = module
         # where each dotted name leads in the module's scope (see ``_module_lookup``)
-        self._looked_up: dict[tuple[str, ...], str | tuple[_Names, _Scope, str] | None] = {}
+        self._looked_up: dict[
+            tuple[str, ...], tuple[str | tuple[_Names, _Scope, str] | None, int, int]
+        ] = {}
         self.module = self._scope = _Scope(None)
         self.scopes: dict[ast.AST, _Scope] = {tree: self.module}
         # (scope, name) of each name a scope binds other than by its own ``class`` or import statements
@@ -1726,7 +1782,8 @@ class _Names(ast.NodeVisitor):
         self._order = itertools.count()
         # Each class in source order, with its number and the scope its ``class`` statement runs in.
         self._classes: dict[ast.ClassDef, tuple[int, _Scope]] = {}
-        self._kinds: dict[ast.ClassDef, str | None] = {}  # read when first asked for (see ``kind``)
+        # each class's kind, read when first asked for (see ``kind``)
+        self._kinds: dict[ast.ClassDef, tuple[str | None, int, int]] = {}
         # the app's own modules the file star-imports, numbered in source order as ``_bound``'s
         self._stars: list[tuple[int, str]] = []
         # (scope, name) of each module name a function's code (in *scope*) rebinds by ``global``,
@@ -1859,14 +1916,21 @@ class _Names(ast.NodeVisitor):
     ) -> tuple[bool, str | tuple[_Names, _Scope, str] | None]:
         """Whether one of the app's own modules the file star-imports after
         the binding numbered *after* binds *parts*, the last one first (see
-        ``exports``), and where it leads there (see ``_lookup``)."""
-        name = parts[0]
+        ``exports``), and where it leads there (see ``_lookup``). A module
+        whose name leads only back into a lookup under way (a cycle of
+        imports) binds it to what the importing module held when the star
+        ran, so it rebinds nothing."""
+        name, run = parts[0], self.run
         for number, module in reversed(self._stars):
             if number < after:
                 break
             if (found := self._file(module)) is None or (exports := found.exports(name)) is False:
                 continue
+            low, run.low = run.low, sys.maxsize
             result = found._module_lookup(tuple(parts))
+            cycle, run.low = 0 < run.low <= run.frame, min(low, run.low)
+            if result is None and cycle:
+                continue
             if exports or result is not None or found.module.binds(name):
                 return True, result
         return False, None
@@ -1885,18 +1949,24 @@ class _Names(ast.NodeVisitor):
         return _literal_all(self._tree)
 
     def _module_lookup(self, parts: tuple[str, ...]) -> str | tuple[_Names, _Scope, str] | None:
-        """``_lookup`` of *parts* in the module's scope, read once in a verify
-        run: None while it is being read, which ends a cycle of imports, and
-        past ``_FOLLOW_LIMIT`` files, which leaves the name unknown."""
-        if parts in self._looked_up:
-            return self._looked_up[parts]
-        if not self.run.deeper(".".join(parts), self.package):
+        """``_lookup`` of *parts* in the module's scope, kept for the verify
+        run unless it depends on a lookup still under way or on the cut (see
+        ``_Run.recall``): None while it is being read, which ends a cycle of
+        imports, and past ``_FOLLOW_LIMIT`` files, which leaves the name unknown."""
+        run = self.run
+        known, found = run.recall(self._looked_up, parts)
+        if known:
+            return found
+        if (outer := run.enter(".".join(parts), self.package)) is None:
             return None
-        self._looked_up[parts] = None
+        self._looked_up[parts] = None, run.frame, 0
         try:
-            self._looked_up[parts] = found = self._lookup(list(parts), self.module)
+            found = self._lookup(list(parts), self.module)
         finally:
-            self.run.depth -= 1
+            del self._looked_up[parts]
+            height = run.leave(outer)
+        if height is not None:
+            self._looked_up[parts] = found, 0, height
         return found
 
     def _own(self, name: str) -> bool:
@@ -1916,7 +1986,7 @@ class _Names(ast.NodeVisitor):
             package = module if is_package else module.rpartition(".")[0]
             try:
                 if path is not None and path.is_file():
-                    files[module] = _Names(_parse_source(path), package, self.run)
+                    files[module] = _Names(_parse_source(path), package, self.run, module)
             except (OSError, SyntaxError, ValueError, RecursionError):
                 pass  # an unreadable file: nothing is followed into it
         return files[module]
@@ -1925,20 +1995,39 @@ class _Names(ast.NodeVisitor):
         """The kind of class *node* of the file (see ``_kind_of``), read with
         the kinds of the classes before it in source order, as Python runs
         them, so a chain of bases the file defines is read one class at a
-        time; a class being read is of no kind, which ends a cycle of bases,
-        and so is one past ``_FOLLOW_LIMIT``."""
-        if node in self._kinds or not self.run.deeper(node.name, self.package):
-            return self._kinds.get(node)
+        time, and kept for the run as ``_module_lookup``'s are; a class being
+        read is of no kind, which ends a cycle of bases, and so is one past
+        ``_FOLLOW_LIMIT`` files (the file being checked not counted)."""
+        run = self.run
+        known, kind = run.recall(self._kinds, node)
+        if known:
+            return kind
+        if (
+            outer := run.enter(node.name, self.package, counts=self.module_name is not None)
+        ) is None:
+            return None
+        read: list[ast.ClassDef] = []
         try:
             for each in self._classes:
-                if each not in self._kinds:
-                    self._kinds[each] = None
-                    self._kinds[each] = self._kind_of(each)
+                if not run.recall(self._kinds, each)[0]:
+                    read.append(each)
+                    self._kinds[each] = None, run.frame, 0
+                    self._kinds[each] = self._kind_of(each), run.frame, 0
                 if each is node:
                     break
+            kind = self._kinds[node][0]
+        except BaseException:
+            for each in read:
+                del self._kinds[each]
+            raise
         finally:
-            self.run.depth -= 1
-        return self._kinds[node]
+            height = run.leave(outer)
+        for each in read:
+            if height is None:
+                del self._kinds[each]
+            else:
+                self._kinds[each] = self._kinds[each][0], 0, height
+        return kind
 
     def field_namespace(self, node: ast.ClassDef) -> _Scope | None:
         """Where FastAPI reads a postponed or quoted annotation of a field of

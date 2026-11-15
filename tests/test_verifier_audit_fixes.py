@@ -7,6 +7,7 @@ own docstring describes.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 from pathlib import Path
@@ -2144,3 +2145,188 @@ def test_a_global_rebinding_counts_once_its_function_may_have_run(make_fake_app)
     assert [v.message.split(" from ")[0] for v in violations] == [
         "orders imports type(s) Bravo, Charlie"
     ]
+
+
+# ---------------------------------------------------------------------------
+# Rule 4's answers do not depend on which module or route is read first
+# ---------------------------------------------------------------------------
+
+
+def _use_contracts(mods: list[ModuleInfo]) -> list[str]:
+    """Rule 4's messages, up to ``from``, for a verify run of *mods* in that order."""
+    from modulith import manifest as manifest_module
+    from modulith.manager import create_plugin_manager
+
+    manifest_module._reset_for_testing()
+    plugins = create_plugin_manager(load_entrypoints=False, load_builtins=True)
+    try:
+        found = verifier.collect_violations(mods, plugins)
+    finally:
+        manifest_module._reset_for_testing()
+    return sorted(v.message.split(" from ")[0] for v in found if v.rule == "use-contracts")
+
+
+def test_an_import_cycle_reads_the_same_whatever_module_or_route_is_read_first(
+    make_fake_app,
+) -> None:
+    """``common/x.py`` imports ``Depends`` and star-imports ``y``, which
+    star-imports ``x`` back; the package ``pk`` imports ``Depends`` and
+    star-imports a submodule that imports it back from ``pk``. Python binds
+    FastAPI's ``Depends`` in all four, whichever is imported first. An answer
+    read while another lookup of its cycle was under way was kept for the
+    run, so the module or route read first decided which types were flagged,
+    and ``pk``'s two were flagged in every order."""
+    routes = [
+        "def a(alpha: Annotated[Alpha, X()]): ...\n",
+        "def b(bravo: Annotated[Bravo, Y()]): ...\n",
+        "def c(charlie: Annotated[Charlie, P()]): ...\n",
+        "def d(delta: Annotated[Delta, E()]): ...\n",
+    ]
+    head = (
+        "from typing import Annotated\n"
+        "from fakeapp.common.x import Depends as X\nfrom fakeapp.common.y import Depends as Y\n"
+        "from fakeapp.pk import Depends as P\nfrom fakeapp.pk.extra import Depends as E\n"
+        "from fakeapp.inventory.kit import Alpha, Bravo, Charlie, Delta\n"
+    )
+    billing = (
+        "from typing import Annotated\n"
+        "from fakeapp.common.y import Depends as Y\nfrom fakeapp.pk.extra import Depends as E\n"
+        "from fakeapp.inventory.kit import Alpha, Delta\n"
+        "def e(alpha: Annotated[Alpha, Y()], delta: Annotated[Delta, E()]): ...\n"
+    )
+    files = {
+        "common/__init__.py": "",
+        "common/x.py": "from fastapi import Depends\nfrom .y import *\n",
+        "common/y.py": "from .x import *\n",
+        "pk/__init__.py": "from fastapi import Depends\nfrom .extra import *\n",
+        "pk/extra.py": "from . import Depends\n",
+        "inventory/kit.py": "class Alpha: ...\nclass Bravo: ...\nclass Charlie: ...\nclass Delta: ...\n",
+    }
+    answers = set()
+    for order in itertools.permutations(routes):
+        make_fake_app(
+            {"orders": head + "".join(order), "billing": billing, "inventory": ""},
+            extra_files=files,
+        )
+        for mods in itertools.permutations(["orders", "billing", "inventory"]):
+            answers.add(tuple(_use_contracts([_module(name) for name in mods])))
+
+    assert answers == {()}
+
+
+def test_a_chain_past_the_follow_limit_is_cut_from_every_module_in_any_order(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A 150-file chain of ``Depends`` re-exports and one of model bases are
+    read from their first file (past the limit) by ``orders`` and from their
+    61st (90 files deep, within it) by ``billing``. Answers read past the
+    limit were kept for the run, and answers read within it were taken where
+    reading them again would be cut, so the module checked first decided
+    whether ``billing``'s types were flagged and whether the warning was
+    logged. In either order ``orders``'s are now flagged, ``billing``'s are
+    not, and one warning is logged."""
+    lib: dict[str, str] = {"lib/__init__.py": ""}
+    for i in range(150):
+        last = i == 149
+        lib[f"lib/d{i}.py"] = (
+            "from fastapi import Depends\n" if last else f"from .d{i + 1} import Depends\n"
+        )
+        lib[f"lib/m{i}.py"] = (
+            "from pydantic import BaseModel as B\n" if last else f"from .m{i + 1} import M as B\n"
+        ) + "class M(B): ...\n"
+    uses = (
+        "from typing import Annotated\nimport fastapi\n"
+        "from fakeapp.lib.d{n} import Depends\nfrom fakeapp.lib.m{n} import M\n"
+        "from fakeapp.inventory.kit import {a}, {b}\n"
+        "def ep(x: Annotated[{a}, Depends()]): ...\n"
+        "class Params(M):\n    y: Annotated[{b}, fastapi.Depends()]\n"
+    )
+    make_fake_app(
+        {
+            "orders": uses.format(n=0, a="Alpha", b="Bravo"),
+            "billing": uses.format(n=60, a="Charlie", b="Delta"),
+            "inventory": "",
+        },
+        extra_files={
+            **lib,
+            "inventory/kit.py": "class Alpha: ...\nclass Bravo: ...\n"
+            "class Charlie: ...\nclass Delta: ...\n",
+        },
+    )
+    for order in (["orders", "billing", "inventory"], ["billing", "orders", "inventory"]):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+            flagged = _use_contracts([_module(name) for name in order])
+        warnings = [r for r in caplog.records if "past the limit" in r.getMessage()]
+
+        assert flagged == ["orders imports type(s) Alpha, Bravo"], order
+        assert len(warnings) == 1, order
+
+
+def test_the_follow_limit_is_100_files_for_imports_and_model_bases_alike(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``Depends`` re-exported through 100 files and a model base defined
+    through 100 files are followed; through 101 files each is cut, as is a
+    cycle of 150, with a warning. A model chain was cut at 100 files, a
+    ``Depends`` chain at 101: the checked file's own class counted as one."""
+    lib: dict[str, str] = {"lib/__init__.py": ""}
+    for chain, length, cycle in (
+        ("d", 100, False),
+        ("e", 101, False),
+        ("m", 100, False),
+        ("n", 101, False),
+        ("c", 150, True),
+    ):
+        for i in range(length):
+            last = i == length - 1 and not cycle
+            following = f"{chain}{(i + 1) % length}"
+            if chain in "mn":
+                base = (
+                    "from pydantic import BaseModel as B\n"
+                    if last
+                    else f"from .{following} import M as B\n"
+                )
+                lib[f"lib/{chain}{i}.py"] = base + "class M(B): ...\n"
+            else:
+                lib[f"lib/{chain}{i}.py"] = (
+                    "from fastapi import Depends\n"
+                    if last
+                    else f"from .{following} import Depends\n"
+                )
+    with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+        violations = _orders_violations(
+            make_fake_app,
+            """
+            from typing import Annotated
+
+            from fastapi import Depends
+            from fakeapp.inventory.models import Alpha, Bravo, Charlie, Delta, Echo
+            from fakeapp.lib.c0 import Depends as C
+            from fakeapp.lib.d0 import Depends as D
+            from fakeapp.lib.e0 import Depends as E
+            from fakeapp.lib.m0 import M as M100
+            from fakeapp.lib.n0 import M as M101
+
+            def a(alpha: Annotated[Alpha, D()]): ...
+            def b(bravo: Annotated[Bravo, E()]): ...
+            def c(charlie: Annotated[Charlie, C()]): ...
+
+            class Followed(M100):
+                delta: Annotated[Delta, Depends()]
+
+            class Cut(M101):
+                echo: Annotated[Echo, Depends()]
+            """,
+            extra_files=lib,
+        )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Bravo, Charlie, Echo"
+    ]
+    assert [r.getMessage() for r in caplog.records if "past the limit" in r.getMessage()]
+
+
+# ---------------------------------------------------------------------------
+# What a module holds once it ran: __all__ verify cannot read, del, submodules
+# ---------------------------------------------------------------------------
