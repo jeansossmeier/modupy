@@ -1180,6 +1180,70 @@ def test_fastapi_calls_the_type_of_a_parameters_last_dependency(make_fake_app) -
     assert "imports type(s) Item, Note, Stock, Tool, Widget from inventory" in violations[0].message
 
 
+def test_fastapi_refuses_or_skips_a_parameter_whose_markers_conflict(make_fake_app) -> None:
+    """``Union[Gadget]`` is ``Gadget``. FastAPI takes a parameter's last
+    ``Depends``, ``Security``, ``Query``-like or ``Body``-like marker, and
+    refuses the route when the annotation's marker and a ``Depends`` default
+    meet, so it calls neither class."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated, Union
+
+        from fastapi import Depends, Query
+        from fakeapp.inventory.models import Gadget, Item, Note, Stock
+
+        def a(gadget: Union[Gadget] = Depends()): ...
+
+        def b(item: Annotated[Item, Depends()] = Depends()): ...
+
+        def c(note: Annotated[Note, Depends(), Query()]): ...
+
+        def d(stock: Annotated[Stock, Query()] = Depends()): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Item, Note, Stock from inventory" in violations[0].message
+
+
+def test_fastapi_calls_the_field_types_of_a_dataclass_namedtuple_or_model(make_fake_app) -> None:
+    """FastAPI reads the ``__init__`` of a class used as a dependency, and a
+    dataclass's, NamedTuple's or pydantic model's takes its fields. A plain
+    class's annotations, and a method's variables, are no parameters."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import dataclasses
+        from typing import Annotated, NamedTuple
+
+        from fastapi import Depends
+        from pydantic import BaseModel
+        from fakeapp.inventory.models import Gadget, Item, Note, Stock, Tool, Widget
+
+        @dataclasses.dataclass(frozen=True)
+        class Params:
+            gadget: Annotated[Gadget, Depends()]
+            item: Item = Depends()
+
+        class Paging(NamedTuple):
+            note: Annotated[Note, Depends()]
+
+        class Query(BaseModel):
+            stock: Annotated[Stock, Depends()]
+
+            def method(self) -> None:
+                widget: Annotated[Widget, Depends()]
+
+        class Plain:
+            tool: Annotated[Tool, Depends()]
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Tool, Widget from inventory" in violations[0].message
+
+
 def test_a_class_shortcut_name_the_file_rebinds_is_not_fastapis(make_fake_app) -> None:
     """``from fastapi import Depends`` then the file's own ``def Depends`` or
     ``Security = ...``: the call is the file's, so the type stays annotation-only."""
