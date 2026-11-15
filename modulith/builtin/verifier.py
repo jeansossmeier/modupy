@@ -613,11 +613,8 @@ class _ImportCollector(ast.NodeVisitor):
         if name in binder.modules:
             if binder.is_class and binder.modules[name][1]:
                 # A class body that only type-only code binds the name in reads
-                # the enclosing scopes' binding at runtime.
-                outer = binder.parent
-                while outer is not None and outer.is_class:
-                    outer = outer.parent
-                found = self._module_binding(outer, name, seen) if outer is not None else None
+                # the module's binding at runtime, never an enclosing function's.
+                found = self._module_binding(self._module_scope, name, seen)
                 if found is not None and not found[1]:
                     return found
             return binder.modules[name]
@@ -1241,12 +1238,17 @@ class _NameUsageCollector(ast.NodeVisitor):
     ) -> None:
         # The metadata of ``Annotated[T, *metadata]`` runs (FastAPI calls
         # ``Depends(Cls)``), so it is a runtime use; the rest is a type position.
-        # FastAPI's class shortcut, a bare ``Depends()`` in the metadata or as
-        # the parameter's default, calls the annotated type itself.
-        if annotation is not None and _is_class_shortcut(default, self._class_shortcuts):
-            self._visit_called_type(annotation)
+        # FastAPI's class shortcut, a bare ``Depends()`` as the parameter's
+        # default or in the metadata of the annotation's own ``Annotated``,
+        # calls the annotated type itself. FastAPI resolves an annotation
+        # quoted as a whole, never a quoted part of one.
+        if annotation is None:
             return
-        for node in ast.walk(annotation) if annotation is not None else ():
+        annotation = _unquoted(annotation)
+        if _is_class_shortcut(default, self._class_shortcuts):
+            self.visit(annotation)
+            return
+        for node in ast.walk(annotation):
             if (
                 isinstance(node, ast.Subscript)
                 and isinstance(node.slice, ast.Tuple)
@@ -1255,18 +1257,10 @@ class _NameUsageCollector(ast.NodeVisitor):
                 annotated, *metadata = node.slice.elts
                 for item in metadata:
                     self.visit(item)
-                if any(_is_class_shortcut(item, self._class_shortcuts) for item in metadata):
-                    self._visit_called_type(annotated)
-
-    def _visit_called_type(self, annotation: ast.expr) -> None:
-        """Visit the type FastAPI's class shortcut calls, quoted names included."""
-        self.visit(annotation)
-        for text, _line in _forward_references(annotation):
-            try:
-                tree = ast.parse(text, mode="eval")
-            except (SyntaxError, ValueError, RecursionError, MemoryError):
-                continue  # not a type expression; FastAPI cannot resolve it either
-            self._visit_called_type(tree.body)
+                if node is annotation and any(
+                    _is_class_shortcut(item, self._class_shortcuts) for item in metadata
+                ):
+                    self.visit(annotated)
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # Argument/return annotations are NOT runtime uses — skip them so an
@@ -1620,6 +1614,17 @@ def _forward_references(annotation: ast.expr) -> list[tuple[str, int]]:
         arguments = items.elts if isinstance(items, ast.Tuple) else [items]
         children = [] if name == "Literal" else arguments[:1] if name == "Annotated" else arguments
     return [text for child in children for text in _forward_references(child)]
+
+
+def _unquoted(annotation: ast.expr) -> ast.expr:
+    """The expression an annotation quoted as a whole holds, quotes in quotes
+    too, as FastAPI resolves it; any other annotation as it is."""
+    while isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        try:
+            annotation = ast.parse(annotation.value, mode="eval").body
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            break  # not a type expression; FastAPI cannot resolve it either
+    return annotation
 
 
 def _literal_strings(node: ast.expr | None) -> list[str]:

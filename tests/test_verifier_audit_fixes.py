@@ -572,6 +572,54 @@ def test_a_type_checking_import_in_a_class_body_does_not_hide_its_runtime_use(
     assert found == [("no-internal-imports", "10"), ("no-internal-imports", "8")]
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            """
+            from typing import TYPE_CHECKING
+
+            import fakeapp
+
+            def build(fakeapp):
+                class Orders:
+                    if TYPE_CHECKING:
+                        import fakeapp.inventory._internal
+
+                    secret = fakeapp.inventory._internal.secret
+            """,
+            ["11", "9"],
+            id="the-module-binds-it",
+        ),
+        pytest.param(
+            """
+            from typing import TYPE_CHECKING
+
+            def build():
+                import fakeapp
+
+                class Orders:
+                    if TYPE_CHECKING:
+                        import fakeapp.inventory._internal
+
+                    secret = fakeapp.inventory._internal.secret
+            """,
+            ["9"],
+            id="only-the-function-binds-it",
+        ),
+    ],
+)
+def test_a_class_body_in_a_function_reads_the_modules_binding_not_the_functions(
+    make_fake_app, source: str, expected: list[str]
+) -> None:
+    """A name a class body binds, if only under ``if TYPE_CHECKING:``, is read
+    from the module at runtime, never from an enclosing function (where only
+    the function binds it, the read raises NameError)."""
+    found = _verify_orders(make_fake_app, source)
+
+    assert sorted(found) == [("no-internal-imports", line) for line in expected]
+
+
 def test_private_attribute_of_an_imported_module_is_an_internal_import(make_fake_app) -> None:
     found = _verify_orders(
         make_fake_app,
@@ -1038,8 +1086,8 @@ def test_fastapis_own_modules_spell_the_class_shortcut_too(make_fake_app) -> Non
 
 def test_the_class_shortcut_from_a_star_import_with_none_or_a_quoted_type(make_fake_app) -> None:
     """FastAPI's modules define no ``__all__``, so ``from fastapi import *``
-    binds ``Depends``; ``Depends(None)`` is ``Depends()``; and FastAPI calls a
-    quoted annotation's class as it calls an unquoted one."""
+    binds ``Depends``; ``Depends(None)`` is ``Depends()``; and FastAPI calls the
+    class of an annotation quoted as a whole as it calls an unquoted one."""
     violations = _orders_violations(
         make_fake_app,
         """
@@ -1050,11 +1098,36 @@ def test_the_class_shortcut_from_a_star_import_with_none_or_a_quoted_type(make_f
 
         def one(item: Item = Depends(None), stock: Stock = Security(dependency=None)): ...
 
-        def two(note: "Note" = Depends(), gadget: Annotated["Gadget", Depends()] = None): ...
+        def two(note: "Note" = Depends(), *, gadget: "Annotated[Gadget, Depends()]"): ...
         """,
     )
 
     assert violations == []
+
+
+def test_a_quoted_class_inside_an_annotation_is_not_fastapis_to_call(make_fake_app) -> None:
+    """FastAPI resolves an annotation quoted as a whole, never a quoted part of
+    one (``Annotated["Gadget", Depends()]`` fails to register), and an
+    ``Annotated`` nested in another type is not its shortcut, so those types
+    stay annotation-only."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated, Optional
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Gadget, Item, Note, Stock, Tool
+
+        def one(gadget: Annotated["Gadget", Depends()], item: "Annotated['Item', Depends()]"): ...
+
+        def two(note: Optional[Annotated[Note, Depends()]], stock: Optional["Stock"] = Depends()): ...
+
+        def three(tool: '"Tool"' = Depends()): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Gadget, Item, Note, Stock from inventory" in violations[0].message
 
 
 def test_a_class_shortcut_name_the_file_rebinds_is_not_fastapis(make_fake_app) -> None:
