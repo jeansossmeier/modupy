@@ -645,8 +645,12 @@ def _to_jsonable_typed(
     a dict under a class that is neither a dataclass nor a ``TypedDict``
     (``checked`` None), decode reads nothing by annotation.
     """
-    if type(obj) is hint and hint in _JSON_SCALARS:  # what every branch below returns for it
-        return obj
+    if type(obj) is hint:  # what every branch below returns for it
+        if hint in _JSON_SCALARS:
+            return obj
+        # The last branch's case, which none before it matches for its own class.
+        if hasattr(hint, "__dataclass_fields__") and not isinstance(obj, (dict, type)):
+            return _dataclass_to_jsonable(obj, tag_unions, checked)
     hint = _unwrap_alias(hint)
     if hint is None or hint is Any or hint is object:
         checked = None  # decode hands a value with no type over as parsed JSON
@@ -816,14 +820,23 @@ def _to_jsonable_typed(
         _check_decodes(obj, encoded, hint)
         return encoded
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        hints = _safe_type_hints(type(obj))
-        return {
-            field.name: _encode_field(
-                field.name, getattr(obj, field.name), hints.get(field.name), tag_unions, checked
-            )
-            for field in _stored_fields(obj)
-        }
+        return _dataclass_to_jsonable(obj, tag_unions, checked)
     return _to_jsonable(obj)
+
+
+def _dataclass_to_jsonable(obj: Any, tag_unions: bool, checked: bool | None) -> Any:
+    """The fields of the dataclass instance ``obj``, each encoded by its annotation."""
+    hints = _safe_type_hints(type(obj))
+    encoded = {}
+    for field in _stored_fields(obj):
+        value, hint = getattr(obj, field.name), hints.get(field.name)
+        # As _to_jsonable_typed's first line, without its two calls per field.
+        encoded[field.name] = (
+            value
+            if type(value) is hint and hint in _JSON_SCALARS
+            else _encode_field(field.name, value, hint, tag_unions, checked)
+        )
+    return encoded
 
 
 def _resolve_max_payload_bytes(broker_options: dict[str, Any] | None) -> int:
