@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import logging
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -13,10 +14,11 @@ from typing import Any
 
 import pytest
 from sqlalchemy import event as sa_event
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 import modulith.adapters.db_broker as db_broker_module
 from modulith import ConfigurationError, event
+from modulith.adapters._consumer_protocol import RECLAIMED_MID_DISPATCH
 from modulith.adapters.db_broker import (
     DatabaseBroker,
     DatabaseConsumer,
@@ -167,6 +169,50 @@ async def test_a_claim_cancelled_mid_select_releases_its_lock_at_once(
     finally:
         gc.enable()
         await broker.close()
+
+
+async def test_a_claim_cancelled_at_its_commit_still_logs_the_row_it_dead_letters(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{tmp_path / 'b.db'}")
+    _, _, message = broker_schema()
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    await broker.publish("orders.placed", b"x", {"event_type": "x.Y"})
+    [row] = await broker.claim_batch("modulith-billing", batch_size=1, consumer_name="c1")
+    await broker.renew_claims([row["id"]], consumer_name="c1", start_dispatch=True)
+    async with broker.engine.begin() as conn:
+        await conn.execute(update(message).values(attempts=2))
+    claim: asyncio.Future[Any] | None = None
+
+    def cancel_claim(*_args: Any) -> None:
+        if claim is not None:
+            claim.cancel()
+
+    sa_event.listen(broker.engine.sync_engine, "commit", cancel_claim)
+    try:
+        with caplog.at_level(logging.ERROR, logger="modulith.adapters.db"):
+            claim = asyncio.ensure_future(
+                broker.claim_batch(
+                    "modulith-billing",
+                    batch_size=1,
+                    consumer_name="c2",
+                    reclaim_stale_seconds=0,
+                    max_attempts=3,
+                )
+            )
+            with contextlib.suppress(asyncio.CancelledError):
+                await claim
+        sa_event.remove(broker.engine.sync_engine, "commit", cancel_claim)
+        rows = await _rows(broker)
+    finally:
+        await broker.close()
+
+    assert claim.cancelled()
+    assert rows == [("dead", 3, None)]
+    assert [r.getMessage() for r in caplog.records if "dead-lettered" in r.getMessage()] == [
+        f"delivery {row['id']} of x.Y on orders.placed for group modulith-billing "
+        f"dead-lettered after 3 attempt(s): {RECLAIMED_MID_DISPATCH}"
+    ]
 
 
 @pytest.mark.parametrize("on_file", [False, True], ids=["memory", "file"])

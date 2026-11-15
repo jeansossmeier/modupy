@@ -1458,7 +1458,12 @@ class DatabaseBroker:
                     )
                     await retry_delay()
 
-    async def _write(self, operation: Callable[[Any], Awaitable[Any]]) -> Any:
+    async def _write(
+        self,
+        operation: Callable[[Any], Awaitable[Any]],
+        *,
+        on_commit: Callable[[], None] | None = None,
+    ) -> Any:
         """Run ``operation(conn)`` inside one transaction, retrying a transient
         SQLite lock up to ``_SQLITE_BUSY_MAX_RETRIES`` times with backoff,
         bounded by ``_SQLITE_BUSY_TOTAL_BUDGET_S`` wall time.
@@ -1471,6 +1476,11 @@ class DatabaseBroker:
         before it propagates.
         On Postgres / MySQL ``_is_sqlite_locked`` never matches, so this is a
         plain single-attempt transaction there.
+
+        ``on_commit`` runs once the transaction has committed. It also runs when
+        a cancel lands after ``operation`` returned, during the commit or the
+        connection's return to the pool: the commit was already sent, and the
+        cancel cannot take it back.
 
         The wall budget covers waiting for the lock — on the transaction or a
         statement inside it — and the geometric backoff sleeps, but NOT the
@@ -1491,8 +1501,18 @@ class DatabaseBroker:
         ``_SQLITE_BUSY_MAX_RETRIES`` first keeps raising the driver's own error.
         """
         if not self._is_sqlite:
-            async with self._engine.begin() as conn:
-                return await operation(conn)
+            committing = False
+            try:
+                async with self._engine.begin() as conn:
+                    result = await operation(conn)
+                    committing = True
+            except asyncio.CancelledError:
+                if committing and on_commit is not None:
+                    on_commit()
+                raise
+            if on_commit is not None:
+                on_commit()
+            return result
 
         from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
@@ -1505,6 +1525,7 @@ class DatabaseBroker:
         )
         while True:
             attempt += 1
+            committing = False
             try:
                 async with AsyncExitStack() as stack:
                     queued_at = loop.time()
@@ -1519,12 +1540,15 @@ class DatabaseBroker:
                             "SQLite file; an in-memory database has exactly one)"
                         ) from exc
                     deadline += loop.time() - queued_at
-                    return await operation(conn)
+                    result = await operation(conn)
+                    committing = True
             except asyncio.CancelledError as exc:
                 # A statement cut mid-run keeps its driver cursor, and with it the
                 # transaction and the SQLite lock, referenced from the traceback's
                 # frames, in a cycle only the garbage collector would free.
                 traceback.clear_frames(exc.__traceback__)
+                if committing and on_commit is not None:
+                    on_commit()
                 raise
             except Exception as exc:
                 if not _is_sqlite_locked(exc):
@@ -1543,6 +1567,10 @@ class DatabaseBroker:
                         await asyncio.sleep(_sqlite_busy_delay(attempt))
                 except TimeoutError:
                     raise TimeoutError(lock_timeout) from exc
+            else:
+                if on_commit is not None:
+                    on_commit()
+                return result
 
     async def _write_target_locked(
         self,
@@ -2252,17 +2280,19 @@ class DatabaseBroker:
                 row["dispatch_started"] = False
             return claimed_rows
 
-        rows: list[dict[str, Any]] = await self._write(op)
-        for row, attempts, retry_in_s in charges:
-            log_charged_reclaim(
-                logger,
-                group=group,
-                row_id=str(row["id"]),
-                event_type=str(row["event_type"]),
-                target=str(row["target"]),
-                attempts=attempts,
-                retry_in_s=retry_in_s,
-            )
+        def log_charges() -> None:
+            for row, attempts, retry_in_s in charges:
+                log_charged_reclaim(
+                    logger,
+                    group=group,
+                    row_id=str(row["id"]),
+                    event_type=str(row["event_type"]),
+                    target=str(row["target"]),
+                    attempts=attempts,
+                    retry_in_s=retry_in_s,
+                )
+
+        rows: list[dict[str, Any]] = await self._write(op, on_commit=log_charges)
         return rows
 
     @_on_owning_loop

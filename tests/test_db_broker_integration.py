@@ -445,14 +445,14 @@ async def test_overlapping_claims_split_a_backlog_larger_than_the_batch(
     first_claimed, release = asyncio.Event(), asyncio.Event()
 
     class HoldingBroker(DatabaseBroker):
-        async def _write(self, operation: Any) -> Any:
+        async def _write(self, operation: Any, **kwargs: Any) -> Any:
             async def held(conn: Any) -> Any:
                 result = await operation(conn)
                 first_claimed.set()
                 await release.wait()
                 return result
 
-            return await super()._write(held)
+            return await super()._write(held, **kwargs)
 
     holder, other = HoldingBroker(engine=broker_engine), DatabaseBroker(engine=broker_engine)
     await holder._ensure_schema()
