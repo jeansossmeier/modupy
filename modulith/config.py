@@ -25,7 +25,6 @@ import stat
 import struct
 import sys
 import tomllib
-import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -570,13 +569,14 @@ def _sqlite_file(parsed: Any) -> tuple[str, bool] | None:
     decoded its name: SQLAlchemy hands a URI's path over after "file:", and
     SQLite decodes it up to a raw "?" or "#". None for a URI in memory or a URL
     SQLAlchemy refuses."""
-    from sqlalchemy.exc import SAWarning, SQLAlchemyError
+    from sqlalchemy.exc import SQLAlchemyError
 
+    # Only "uri" bears on the name. Without it SQLAlchemy 2.1 warns of any other
+    # argument, as the engine already does once; hiding that here with
+    # warnings.catch_warnings() would make the engine's warning repeat.
+    probe = parsed.set(query={k: v for k, v in parsed.query.items() if k == "uri"})
     try:
-        with warnings.catch_warnings():
-            # The engine warns of a query argument SQLite ignores; it would warn twice.
-            warnings.simplefilter("ignore", SAWarning)
-            (name,), options = parsed.get_dialect()().create_connect_args(parsed)
+        (name,), options = probe.get_dialect()().create_connect_args(probe)
     except (ImportError, ValueError, SQLAlchemyError):
         return None
     if not (options.get("uri") and name.startswith("file:")):

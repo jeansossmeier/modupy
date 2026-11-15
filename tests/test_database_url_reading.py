@@ -197,6 +197,29 @@ def test_checking_the_file_a_sqlite_url_opens_adds_no_warning(tmp_path: Path) ->
     assert parsed.database == f"{tmp_path}/a@.db"
 
 
+def test_checking_the_file_a_sqlite_url_opens_lets_the_engine_warn_only_once(
+    tmp_path: Path,
+) -> None:
+    """SQLAlchemy 2.1 warns of a query argument SQLite ignores once per place
+    in its code. The check hid its own copy inside ``warnings.catch_warnings()``,
+    which makes Python forget the warnings it has shown, so the engine's
+    warning came back on every engine built after it."""
+    import warnings
+
+    from sqlalchemy import create_engine
+
+    from modulith.config import _sqlalchemy_url
+
+    shown = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        for _ in range(3):
+            create_engine(_sqlalchemy_url(f"sqlite:///{tmp_path}/a%40.db?x=1")).dispose()
+            shown.append(sum("are not accepted" in str(w.message) for w in caught))
+
+    assert shown == shown[:1] * 3
+
+
 def test_an_in_memory_sqlite_uri_is_not_checked_against_a_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
