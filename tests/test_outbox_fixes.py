@@ -14,6 +14,7 @@ import logging
 import os
 import random
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -785,32 +786,157 @@ async def test_a_worker_reports_only_listeners_whose_code_is_gone(
     nested function, a name a module's ``__getattr__`` provides. It now reads
     such a file's source without importing it, reports only what it can tell
     is gone, and gives the benefit of the doubt to code it cannot judge."""
-    for relpath, source in _SEVENPKG_FILES.items():
-        path = tmp_path / "sevenpkg" / relpath
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(dedent(source))
-    monkeypatch.syspath_prepend(str(tmp_path))
-    importlib.import_module("sevenpkg.orders")
-    for name in ("sevenpkg", "sevenpkg.orders", "sevenpkg.orders.exported"):
-        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
-    store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
-    _bootstrap_with_listener(record)
-    _runtime.host_module("sevenpkg.orders")
-    for listener in _SEVENPKG_LISTENERS:
-        await store.save(_pub(1, listener=listener))
+    reported = await _reported_by_a_worker(
+        engine,
+        caplog,
+        tmp_path,
+        monkeypatch,
+        "sevenpkg.orders",
+        _SEVENPKG_FILES,
+        _SEVENPKG_LISTENERS,
+    )
 
-    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
-        await outbox._sweep(timedelta(0))
-
-    [warning] = _unknown_listener_warnings(caplog)
-    named = warning.split("them: ", 1)[1].split(". Rows of", 1)[0]
-    reported = {entry.rsplit(" (", 1)[0] for entry in named.split(", ")}
     assert reported == {lid for lid, gone in _SEVENPKG_LISTENERS.items() if gone}
     assert sorted(m for m in sys.modules if m.startswith("sevenpkg.")) == [
         "sevenpkg.orders",
         "sevenpkg.orders.exported",
     ]
+
+
+async def _reported_by_a_worker(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted: str,
+    files: dict[str, str],
+    listeners: Iterable[str],
+) -> set[str]:
+    """The listener ids a worker hosting ``hosted`` names in its WARNING for
+    a row of each of ``listeners``, ``files`` being the source of
+    ``hosted``'s top package. The sweep must import nothing."""
+    top = hosted.split(".")[0]
+    for relpath, source in files.items():
+        path = tmp_path / top / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(dedent(source))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module(hosted)
+    imported = sorted(m for m in sys.modules if m.split(".")[0] == top)
+    for name in imported:
+        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module(hosted)
+    for listener in listeners:
+        await store.save(_pub(1, listener=listener))
+
+    with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    assert sorted(m for m in sys.modules if m.split(".")[0] == top) == imported
+    [warning] = _unknown_listener_warnings(caplog)
+    named = warning.split("them: ", 1)[1].split(". Rows of", 1)[0]
+    return {entry.rsplit(" (", 1)[0] for entry in named.split(", ")}
+
+
+_LAZY_LOADER = """
+    import importlib
+
+    def __getattr__(name):
+        return importlib.import_module(f"{__name__}.{name}")
+"""
+
+_LAZYPKG_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": _LAZY_LOADER,
+    "orders/plain.py": "async def on_ok(event):\n    pass\n",
+    "orders/lazysrc/__init__.py": _LAZY_LOADER,
+    "orders/lazysrc/plain.py": "async def on_ok(event):\n    pass\n",
+    "orders/rows.py": """
+        class Order:
+            def to_dict(self):
+                return vars(self)
+
+        def apply(row, values):
+            for key, value in values.items():
+                setattr(row, key, value)
+
+        def namespace():
+            return vars(), locals()
+
+        known = "on_ok" in globals() and globals().get("on_ok")
+
+        async def on_ok(event):
+            pass
+    """,
+    "orders/sub/__init__.py": "def helper(x):\n    setattr(x, 'a', 1)\n",
+    "orders/sub/deep.py": "async def on_deep(event):\n    pass\n",
+    "orders/dyn/__init__.py": "globals()['made'] = None\n",
+    "orders/dyn/deep.py": "async def on_deep(event):\n    pass\n",
+    "orders/execs.py": "exec('class Made:\\n    async def on_x(self, event):\\n        pass\\n')\n",
+    "orders/modvars.py": "vars()['made'] = None\n",
+    "orders/moddict.py": "import sys\n\nsys.modules[__name__].__dict__['made'] = None\n",
+    "orders/modalias.py": """
+        import sys
+
+        _this = sys.modules[__name__]
+
+        def bind(key):
+            setattr(_this, key, None)
+    """,
+    "orders/selfimport.py": "import lazypkg.orders.selfimport as me\n\nme.made = None\n",
+}
+
+# Listener id -> whether a worker hosting lazypkg.orders reports it.
+_LAZYPKG_LISTENERS = {
+    "lazypkg.orders.on_x": False,
+    "lazypkg.orders.plain.on_ok": False,
+    "lazypkg.orders.plain.on_gone": True,
+    "lazypkg.orders.nofile.on_x": True,
+    "lazypkg.orders:lazypkg.orders.Gone.on_paid": True,
+    "lazypkg.orders.lazysrc.on_x": False,
+    "lazypkg.orders.lazysrc.plain.on_ok": False,
+    "lazypkg.orders.lazysrc.plain.on_gone": True,
+    "lazypkg.orders.lazysrc.nofile.on_x": True,
+    "lazypkg.orders.rows.on_ok": False,
+    "lazypkg.orders.rows.on_gone": True,
+    "lazypkg.orders.sub.deep.on_deep": False,
+    "lazypkg.orders.sub.deep.on_gone": True,
+    "lazypkg.orders.dyn.made": False,
+    "lazypkg.orders.dyn.deep.on_deep": False,
+    "lazypkg.orders.dyn.deep.on_gone": True,
+    "lazypkg.orders.dyn.nofile.on_x": True,
+    "lazypkg.orders.execs.on_x": False,
+    "lazypkg.orders:lazypkg.orders.execs.Made.on_x": False,
+    "lazypkg.orders.modvars.on_x": False,
+    "lazypkg.orders.moddict.on_x": False,
+    "lazypkg.orders.modalias.on_x": False,
+    "lazypkg.orders.selfimport.on_x": False,
+}
+
+
+async def test_a_worker_judges_a_listener_in_its_own_module_only(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker applied a package's leniencies before looking for the
+    submodule a listener id names, so a package's lazy-loading module-level
+    ``__getattr__``, or a ``setattr`` in its ``__init__.py``, hid the gone
+    listeners of every submodule, even one whose file was deleted. And any
+    ``setattr(row, ...)`` or ``vars(self)`` disabled the judgment of a whole
+    file. A submodule's file is now judged on its own, a package's
+    ``__getattr__`` and dynamic bindings count only for the package's own
+    names, and only a write that can bind a name of the module itself
+    counts."""
+    reported = await _reported_by_a_worker(
+        engine, caplog, tmp_path, monkeypatch, "lazypkg.orders", _LAZYPKG_FILES, _LAZYPKG_LISTENERS
+    )
+
+    assert reported == {lid for lid, gone in _LAZYPKG_LISTENERS.items() if gone}
 
 
 async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
