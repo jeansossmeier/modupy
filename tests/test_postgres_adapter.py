@@ -1081,7 +1081,7 @@ def test_outbox_timestamp_columns_are_unchanged_on_postgres_and_sqlite() -> None
 
 
 def _offline_ddl(url: str, capsys: pytest.CaptureFixture[str]) -> str:
-    """The SQL ``alembic upgrade 0008:head --sql`` renders for ``url`` (no connection)."""
+    """The SQL ``alembic upgrade 0008:0009 --sql`` renders for ``url`` (no connection)."""
     from alembic import command
     from alembic.config import Config
 
@@ -1090,7 +1090,7 @@ def _offline_ddl(url: str, capsys: pytest.CaptureFixture[str]) -> str:
     cfg = Config()
     cfg.set_main_option("script_location", str(Path(adapters_pkg.__file__).parent / "migrations"))
     cfg.set_main_option("sqlalchemy.url", url)
-    command.upgrade(cfg, "0008_outbox_trace_context:head", sql=True)
+    command.upgrade(cfg, "0008_outbox_trace_context:0009_outbox_ts_microseconds", sql=True)
     return capsys.readouterr().out
 
 

@@ -394,7 +394,7 @@ def test_downgrade_restores_whole_second_outbox_timestamps_on_real_mysql(clean_m
     cfg = _cfg(url)
     command.upgrade(cfg, "head")
 
-    command.downgrade(cfg, "-1")
+    command.downgrade(cfg, "0008_outbox_trace_context")
 
     with engine.connect() as conn:
         assert conn.execute(
