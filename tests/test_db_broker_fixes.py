@@ -167,9 +167,12 @@ async def test_every_in_memory_url_keeps_its_database_when_the_connection_is_rep
         "sqlite+aiosqlite:///:memory:?cache=shared&uri=true",
         "sqlite+aiosqlite:///?cache=shared&uri=true",
         "sqlite+aiosqlite://?cache=shared&uri=true",
+        "sqlite+aiosqlite:///events?mode=memory&cache=shared&uri=true",
+        "sqlite+aiosqlite:///./events?mode=memory&cache=shared&uri=true",
+        "sqlite+aiosqlite:///FILE:events?mode=memory&cache=shared&uri=true",
     ],
 )
-def test_a_shared_cache_uri_that_names_no_database_is_refused_before_sqlite_writes_a_file(
+def test_a_shared_cache_uri_whose_path_is_not_a_file_uri_is_refused_before_sqlite_writes_a_file(
     url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -487,6 +490,30 @@ def test_an_in_memory_url_error_shows_the_url_as_configured() -> None:
     assert "modulith-broker" not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+asyncpg://app:Zq7pw?Hs3cr3t@db:54x/app",
+        "postgresql+asyncpg://app:12?Hs3cr3t@db:54x/app",
+        "postgresql+asyncpg://app:Zq7S3cr3t?@db:54x/app",
+        "mysql+aiomysql://root:Zq7pw?Hs3cr3t@db:33x/app",
+        "postgresql+asyncpg://app:Zq7S3cr3t",
+    ],
+)
+def test_an_unparsable_url_error_quotes_no_part_of_its_password(
+    url: str,
+) -> None:
+    # DatabaseBroker refuses these before it builds an engine; the engine's own
+    # error must not show them either: a "?" in a password is not where a query
+    # starts, and a password with no "@host" after it is read as the port.
+    with pytest.raises(ConfigurationError) as caught:
+        db_broker_module._create_engine(url, {})
+
+    text = _every_text_raised(caught.value).lower()
+    assert "zq7" not in text
+    assert "s3cr3t" not in text
+
+
 @event
 @dataclass(frozen=True)
 class Placed:
@@ -579,6 +606,43 @@ async def test_a_failed_last_attempt_logs_its_dead_letter_only_and_always_when_i
         ]
     else:
         assert logged == []
+
+
+async def test_a_fail_whose_row_a_peer_reclaimed_after_its_read_writes_and_logs_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    broker = DatabaseBroker(f"sqlite+aiosqlite:///{tmp_path / 'b.db'}")
+    await broker.subscribe(["orders.placed"], "modulith-billing")
+    await broker.publish(
+        "orders.placed", JsonEventSerializer().serialize(Placed(1)), {"event_type": _PLACED}
+    )
+    [row] = await broker.claim_batch("modulith-billing", batch_size=1, consumer_name="c1")
+    _, _, message = broker_schema()
+    reclaimed = False
+
+    # What PostgreSQL's READ COMMITTED allows: a peer's reclaim commits between
+    # fail()'s read of the row and its write.
+    def reclaim_first(_conn: Any, cursor: Any, statement: str, *_rest: Any) -> None:
+        nonlocal reclaimed
+        if not reclaimed and statement.startswith("UPDATE"):
+            reclaimed = True
+            cursor.execute(
+                f"UPDATE {message.name} SET claimed_by = 'c2' WHERE id = ?", (row["id"],)
+            )
+
+    sa_event.listen(broker.engine.sync_engine, "before_cursor_execute", reclaim_first)
+    try:
+        with caplog.at_level(logging.ERROR, logger="modulith.adapters.db"):
+            failed = await broker.fail(row["id"], "boom", consumer_name="c1", max_attempts=1)
+        sa_event.remove(broker.engine.sync_engine, "before_cursor_execute", reclaim_first)
+        rows = await _rows(broker)
+    finally:
+        await broker.close()
+
+    assert reclaimed
+    assert failed is False
+    assert rows == [("claimed", 0, "c2")]
+    assert [r.getMessage() for r in caplog.records if "dead-lettered" in r.getMessage()] == []
 
 
 async def test_consumer_never_reclaims_a_row_its_listener_still_runs_after_a_peer_charge(

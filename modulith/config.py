@@ -484,7 +484,10 @@ def _sqlalchemy_url(url: Any) -> Any:
     try:
         parsed = make_url(url)
     except ValueError:
-        raise ValueError("the URL's port is not a number") from None
+        parsed = None
+    if parsed is None:
+        # Raised outside the handler, so SQLAlchemy's error is not its __context__.
+        raise ValueError("the URL's port is not a number")
     if parsed.database and not _sqlalchemy_decodes_database():
         parsed = parsed.set(database=unquote(parsed.database))
     return parsed

@@ -149,7 +149,6 @@ from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Concatenate, NoReturn, ParamSpec, TypeVar, cast
-from urllib.parse import parse_qsl
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from modulith import (
@@ -972,19 +971,20 @@ def _raise_unusable_url(url: Any, exc: Exception, attempt: Callable[[Any], objec
     any search for it, so nothing raised with the query in the URL reaches the
     error or its chain. When the URL fails without its query too, that failure
     is the one reported and chained. Otherwise the query is at fault, and the
-    error names a parameter only when the query has no other.
+    error names a parameter only when the query has no other. A URL SQLAlchemy
+    cannot parse is reported with its own error, which quotes none of it: where
+    its query starts is unknown, since a "?" may lie in its password.
     """
-    from sqlalchemy.engine import URL, make_url
+    from sqlalchemy.engine import URL
 
     def rendered(value: Any) -> Any:
         return value.render_as_string(hide_password=True) if isinstance(value, URL) else value
 
     try:
-        parsed = make_url(url)
-    except Exception:  # unparsable: its query starts at the first "?", as make_url reads it
-        text, _, query = str(url).partition("?")
-        bare: Any = text
-        keys = [key for key, _ in parse_qsl(query, keep_blank_values=True)]
+        parsed = _sqlalchemy_url(url)
+    except Exception:  # unparsable: a "?" may be in its password, not start its query
+        bare: Any = url
+        keys: list[str] = []
     else:
         bare = parsed.set(query={})
         keys = list(parsed.query)
@@ -1016,19 +1016,21 @@ def _raise_unusable_url(url: Any, exc: Exception, attempt: Callable[[Any], objec
 def _shared_memory_url(url: Any) -> Any:
     """Name a private in-memory SQLite database, unique to this engine, so every
     connection the pool opens reaches the same one. A shared-cache URI keeps the
-    database it names; outside URI mode SQLite ignores ``cache=shared``. One that
-    names no database is refused: in a URI SQLite opens ``:memory:`` as a file in
-    the current folder, and SQLAlchemy cannot build an empty path at all."""
+    database it names; outside URI mode SQLite ignores ``cache=shared``. One whose
+    path does not start with ``file:`` is refused: in a URI SQLite opens any other
+    path, ``:memory:`` included, as a file, and SQLAlchemy cannot build an empty
+    path at all."""
     from sqlalchemy.engine import make_url
 
     parsed = make_url(url)
     if _sqlite_uri_mode(parsed) and str(parsed.query.get("cache", "")).lower() == "shared":
         if not str(parsed.database or "").startswith("file:"):
             raise ConfigurationError(
-                "an in-memory SQLite database is shared only through a URI that names it, "
-                "such as sqlite+aiosqlite:///file:<name>?mode=memory&cache=shared&uri=true; "
-                "in a URI SQLite opens :memory: as a file in the current folder, and an "
-                "empty path names no database (broker_options url / MODULITH_BROKER_URL)"
+                "an in-memory SQLite database is shared only through a URI whose path "
+                "starts with file:, such as "
+                "sqlite+aiosqlite:///file:<name>?mode=memory&cache=shared&uri=true; "
+                "in a URI SQLite opens any other path, :memory: included, as a file, and "
+                "an empty path names no database (broker_options url / MODULITH_BROKER_URL)"
             )
         return parsed
     return parsed.set(database=f"file:modulith-broker-{uuid4().hex}").update_query_dict(
@@ -2608,7 +2610,7 @@ class DatabaseBroker:
             else:
                 status = "pending"
                 available_at = now + timedelta(seconds=self._retry_delay(new_attempts))
-            await conn.execute(
+            result = await conn.execute(
                 update(message)
                 .where(*_owned(message, row_id, consumer_name))
                 .values(
@@ -2620,6 +2622,11 @@ class DatabaseBroker:
                     claimed_by=None,
                 )
             )
+            if _rowcount(result) != 1:
+                # Under READ COMMITTED a peer's reclaim can commit between the
+                # read and this write, which then re-checks the owner and skips.
+                dead.clear()
+                return False
             return True
 
         def log_dead_letters() -> None:

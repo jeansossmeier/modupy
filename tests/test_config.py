@@ -1044,6 +1044,8 @@ def test_the_engine_url_names_a_port_that_is_not_a_number_without_its_text(url: 
         _sqlalchemy_url(url)
 
     assert "SEC" not in "".join(traceback.format_exception(excinfo.value))
+    # A suppressed context is still reachable from the error, by any handler that walks it.
+    assert excinfo.value.__context__ is None
 
 
 def _decoded_database_url() -> object:
