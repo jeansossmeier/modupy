@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from opentelemetry import trace
@@ -1818,6 +1818,99 @@ async def test_a_mysql_row_gone_between_pages_does_not_end_the_listing(
         await _assert_a_row_gone_between_pages_does_not_end_the_listing(
             mysql_engine, listing, completion_mode, unreadable
         )
+
+
+_TIED_SECOND = datetime(2026, 1, 1, 5, tzinfo=UTC)
+_TIED_HALF = _TIED_SECOND + timedelta(microseconds=500000)
+
+
+async def _assert_rows_on_one_instant_are_each_listed_once(
+    engine: Any, instant: datetime, forms: list[str]
+) -> None:
+    """On SQLite another writer can store a time in a shorter form than the
+    store's: with no fraction, as ``CURRENT_TIMESTAMP`` writes, or with
+    fewer than six digits. Its text compares below the store's form of the
+    same instant, which the next page started after, so a page ending on
+    such a row hid the rest of its instant's rows. And an instant's rows
+    sorted by their text's form before their id, so a page ending on one
+    form hid the other forms' rows with lower ids. Every row is now listed
+    once, by publish time and id, in every stored form."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    earlier = [
+        _pub(
+            n,
+            id=UUID(int=n + 1),
+            attempt_count=1,
+            last_error="x",
+            published_at=instant - timedelta(minutes=99 - n),
+        )
+        for n in range(99)
+    ]
+    tied = [
+        _pub(n, id=UUID(int=n + 1), attempt_count=1, last_error="x", published_at=instant)
+        for n in range(100, 130)
+    ]
+    for publication in (*earlier, *tied):
+        await store.save(publication)
+    for i, publication in enumerate(tied):
+        await _store_raw(engine, f"published_at = {forms[i % len(forms)]}", publication.id)
+    expected = [p.id for p in (*earlier, *tied)]
+
+    assert [p.id for p in await outbox.list_failing()] == expected
+    await _store_raw(engine, "is_dead_lettered = true", *expected)
+    assert [p.id for p in await outbox.list_dead_lettered()] == expected
+
+
+@pytest.mark.parametrize(
+    ("instant", "forms"),
+    [
+        (_TIED_SECOND, ["'2026-01-01 05:00:00'"]),
+        (_TIED_HALF, ["'2026-01-01 05:00:00.5'"]),
+        (
+            _TIED_SECOND,
+            ["'2026-01-01 05:00:00.000000'", "'2026-01-01 05:00:00'", "'2026-01-01 05:00:00.0'"],
+        ),
+        (
+            _TIED_HALF,
+            ["'2026-01-01 05:00:00.500000'", "'2026-01-01 05:00:00.5'", "'2026-01-01 05:00:00.50'"],
+        ),
+    ],
+)
+async def test_rows_on_one_instant_are_each_listed_once(
+    engine: Any, instant: datetime, forms: list[str]
+) -> None:
+    await _assert_rows_on_one_instant_are_each_listed_once(engine, instant, forms)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("instant", "forms"),
+    [
+        (_TIED_SECOND, ["'2026-01-01 05:00:00+00'", "'2026-01-01 06:00:00+01'"]),
+        (_TIED_HALF, ["'2026-01-01 05:00:00.5+00'", "'2026-01-01 04:00:00.500-01'"]),
+    ],
+)
+async def test_postgres_rows_on_one_instant_are_each_listed_once(
+    pg_engine: Any, instant: datetime, forms: list[str]
+) -> None:
+    await _assert_rows_on_one_instant_are_each_listed_once(pg_engine, instant, forms)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("instant", "forms"),
+    [
+        (_TIED_SECOND, ["'2026-01-01 05:00:00'", "'2026-01-01 05:00:00.000'"]),
+        (_TIED_HALF, ["'2026-01-01 05:00:00.5'", "'2026-01-01 05:00:00.500000'"]),
+    ],
+)
+async def test_mysql_rows_on_one_instant_are_each_listed_once(
+    mysql_url: str, instant: datetime, forms: list[str]
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_rows_on_one_instant_are_each_listed_once(mysql_engine, instant, forms)
 
 
 async def _assert_a_count_the_store_reads_as_0_is_listed_as_0(engine: Any, assignment: str) -> None:
