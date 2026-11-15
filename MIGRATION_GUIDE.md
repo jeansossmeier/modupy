@@ -589,6 +589,15 @@ Rows already stored decode as before, except:
   except on two keys its key type decodes as one (see below).
 - A `date` field holding a `datetime`, and an Enum whose member values JSON
   lacks, now decode where 0.13.2 raised.
+- A nested subclass tag that two imported subclasses carry now decodes where
+  0.13.2 raised `ValueError` ("carried by 2 subclasses"), as the one its
+  module binds under its qualname, or else as the only one left after one
+  garbage collection. So a `@dataclass(slots=True)` subclass decodes before
+  a gc cycle frees the class it replaced (0.13.2 raised until one ran), and
+  after a redefinition or `importlib.reload` the newest class decodes, even
+  for a payload an older one wrote (0.13.2 raised even after a gc cycle).
+  Several live classes, none bound there (a class a function defines, made
+  twice and both kept), still raise.
 - A `datetime` or `date` string with hour 24 raises `ValueError` on every
   Python version, so the consumer dead-letters the row, where a 0.13.2
   consumer on Python 3.14 delivered the next midnight (on 3.11 to 3.13 it

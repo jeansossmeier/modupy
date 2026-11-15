@@ -68,6 +68,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import gc
 import importlib
 import inspect
 import json
@@ -78,6 +79,7 @@ import sys
 import types
 import typing
 import warnings
+import weakref
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from decimal import Decimal
@@ -387,28 +389,12 @@ _subclass_memo: contextvars.ContextVar[dict[tuple[type, str], type | None] | Non
     contextvars.ContextVar("_subclass_memo", default=None)
 )
 
+# Live classes that still shared a tag after the gc cycle a decode ran for them.
+_collected_ties: weakref.WeakSet[type] = weakref.WeakSet()
 
-def _subclass_for_tag(base: type, tag: str) -> type | None:
-    """Find the subclass of ``base`` whose ``_hint_tag`` is ``tag``.
 
-    The tag comes from an untrusted payload, and only the top-level event
-    type is checked against ``allowed_event_types``. So the tag is matched
-    against ``base``'s already-imported subclass tree and never imported,
-    and the subclass it names passes the gate an unlisted event type does
-    (``_builds_as_event``) or raises ``TypeError``, with no code of any
-    subclass run on the way. Two subclasses carrying the same tag raise
-    ``ValueError``, unless one is the class the tag's module binds under its
-    qualname (``@dataclass(slots=True)`` leaves the class it replaced among
-    the subclasses until a gc cycle frees it): decoding either of two others
-    silently could hand back the wrong class.
-
-    During ``deserialize`` the answer, including "no such subclass", is
-    memoized per ``(base, tag)`` so a payload repeating a tag walks the tree
-    once, not once per value.
-    """
-    memo = _subclass_memo.get()
-    if memo is not None and (base, tag) in memo:
-        return memo[(base, tag)]
+def _tagged_subclasses(base: type, tag: str) -> list[type]:
+    """Every class in ``base``'s subclass tree whose ``_hint_tag`` is ``tag``."""
     matches: list[type] = []
     seen: set[type] = set()
     pending: list[type] = type.__subclasses__(base)
@@ -420,9 +406,48 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
         if _hint_tag(candidate) == tag:
             matches.append(candidate)
         pending.extend(type.__subclasses__(candidate))
-    if len(matches) > 1:
-        bound = _bound_class(matches[0])
-        matches = [match for match in matches if match is bound] or matches
+    return matches
+
+
+def _bound_first(matches: list[type]) -> list[type]:
+    """Only the class the tag's module binds under its qualname, of several, if it is one."""
+    if len(matches) < 2:
+        return matches
+    bound = _bound_class(matches[0])
+    return [match for match in matches if match is bound] or matches
+
+
+def _subclass_for_tag(base: type, tag: str) -> type | None:
+    """Find the subclass of ``base`` whose ``_hint_tag`` is ``tag``.
+
+    The tag comes from an untrusted payload, and only the top-level event
+    type is checked against ``allowed_event_types``. So the tag is matched
+    against ``base``'s already-imported subclass tree and never imported,
+    and the subclass it names passes the gate an unlisted event type does
+    (``_builds_as_event``) or raises ``TypeError``, with no code of any
+    subclass run on the way. Of several subclasses carrying the same tag,
+    the class the tag's module binds under its qualname is built, as the
+    top-level ``event_type`` resolves; with none bound there, one gc cycle
+    frees any that only linger (``@dataclass(slots=True)`` leaves the class
+    it replaced among the subclasses until one runs), at most once per set
+    of live classes so a repeated tag cannot make every decode collect.
+    Several still alive then raise ``ValueError``: decoding one of them
+    silently could hand back the wrong class.
+
+    During ``deserialize`` the answer, including "no such subclass", is
+    memoized per ``(base, tag)`` so a payload repeating a tag walks the tree
+    once, not once per value.
+    """
+    memo = _subclass_memo.get()
+    if memo is not None and (base, tag) in memo:
+        return memo[(base, tag)]
+    matches = _bound_first(_tagged_subclasses(base, tag))
+    if len(matches) > 1 and not _collected_ties.issuperset(matches):
+        del matches  # so the collection can free a lingering one
+        gc.collect()
+        matches = _bound_first(_tagged_subclasses(base, tag))
+        if len(matches) > 1:
+            _collected_ties.update(matches)
     if len(matches) > 1:
         raise ValueError(
             f"nested type tag {tag!r} is carried by {len(matches)} subclasses of "
