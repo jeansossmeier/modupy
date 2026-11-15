@@ -937,7 +937,7 @@ module in another process listens to, and the shared worker sends those to the
 broker as well, whether or not one of its own modules listens: a module in
 another process receives them without `@externalized` (one that cannot be
 JSON-serialized fails its publish with a `TypeError` naming the event type and
-field, rather than missing that module), and
+field, before any listener runs, rather than missing that module), and
 the shared worker's consumers skip the copy, because its `publisher_module`
 header names every module the worker hosts. An event only its own modules
 listen to stays in memory, as in a single process, so a broker that is down,
