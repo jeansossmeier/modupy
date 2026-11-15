@@ -1821,12 +1821,14 @@ class _Names(ast.NodeVisitor):
         self._maybe_deleted: set[str] = set()
         self._scanned: tuple[dict[str, int], dict[str, bool | None]] | None = None
         # (scope, name) of each module name a function's code (in *scope*) rebinds by ``global``,
-        # each function's body with the function's name and whether it is a method, and every
-        # name and attribute name the file reads
+        # each function's body with the function's name and whether it is a method, every
+        # name and attribute name the file reads, and each attribute name it reads on something
+        # other than a name, which may be the module itself (``sys.modules[__name__].name``)
         self._globals: set[tuple[_Scope, str]] = set()
         self._function_names: dict[_Scope, tuple[str, bool]] = {}
         self._loads: set[str] = set()
         self._attribute_loads: set[str] = set()
+        self._opaque_attribute_loads: set[str] = set()
         # the dotted target of each ``from M import name``, with the index of ``name`` in it
         self._from_imports: dict[str, int] = {}
         self._tree = tree
@@ -1920,8 +1922,9 @@ class _Names(ast.NodeVisitor):
         """Whether a function's ``global`` statement may rebind the module's
         *name* before code in *scope* reads it: code in that function, or in
         one inside it, once it ran, and any code once the function was called,
-        which only a function the file's code names can be: by its name, or a
-        method by an attribute of that name."""
+        which only a function the file's code names can be: by its name, a
+        method by an attribute of that name, any other function by one read on
+        something other than a name."""
         for where, rebound in self._globals:
             if rebound != name:
                 continue
@@ -1937,7 +1940,8 @@ class _Names(ast.NodeVisitor):
         around it, so its code may call it (see ``_rebinds``)."""
         while scope is not None:
             function, method = self._function_names.get(scope, ("", False))
-            if function in self._loads or (method and function in self._attribute_loads):
+            attributes = self._attribute_loads if method else self._opaque_attribute_loads
+            if function in self._loads or function in attributes:
                 return True
             scope = scope.parent
         return False
@@ -2367,6 +2371,8 @@ class _Names(ast.NodeVisitor):
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         self._attribute_loads.add(node.attr)
+        if not isinstance(node.value, ast.Name):
+            self._opaque_attribute_loads.add(node.attr)
         self.generic_visit(node)
 
     def visit_Delete(self, node: ast.Delete) -> None:

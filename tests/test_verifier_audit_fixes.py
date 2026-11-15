@@ -2905,3 +2905,42 @@ def test_a_literal_all_sorted_read_or_changed_by_a_function_never_run_stays_lite
     assert [v.message.split(" from ")[0] for v in violations] == [
         "orders imports type(s) Delta, Echo"
     ]
+
+
+def test_a_function_named_by_an_attribute_of_the_module_may_rebind_a_marker(
+    make_fake_app,
+) -> None:
+    """``sys.modules[__name__].reset()`` calls the module's ``reset``, whose
+    ``global`` rebinding then replaces ``Depends``; verify counted a
+    function only named by its name, and read FastAPI's ``Depends``. An
+    attribute read on a name, such as a class's ``C.other``, is no such
+    call of the module's ``other``."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        import sys
+        from typing import Annotated
+
+        from fastapi import Depends, Security
+        from fakeapp.inventory.models import Alpha, Bravo
+
+        def reset():
+            global Depends
+            Depends = object
+
+        def other():
+            global Security
+            Security = object
+
+        class C:
+            other = 1
+
+        sys.modules[__name__].reset()
+        C.other
+
+        def a(alpha: Annotated[Alpha, Depends()]): ...
+        def b(bravo: Annotated[Bravo, Security()]): ...
+        """,
+    )
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Alpha"]
