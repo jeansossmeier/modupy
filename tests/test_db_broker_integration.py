@@ -1081,7 +1081,8 @@ async def test_a_pooled_connection_the_server_closed_does_not_fail_the_next_call
     broker_engine: Any,
 ) -> None:
     """A database restart leaves the pool holding connections the server has
-    closed (as does, on SQLAlchemy 2.0, a cancel while one is being discarded);
+    closed (as, on SQLAlchemy before 2.0.55 and 2.1.5, does a cancel while one
+    is being discarded);
     the engine built from the URL must replace one at checkout, not fail on it."""
     from sqlalchemy import text
 
@@ -1192,10 +1193,14 @@ async def test_a_call_cancelled_during_the_connection_check_frees_its_pool_slot(
 ) -> None:
     """A request timeout (an anyio cancel scope) that expires while the pool
     checks a connection cancels the call and frees its slot at once. On
-    SQLAlchemy 2.0 the scope cancelled again inside the close of that
-    connection, which left the slot checked out until the garbage collector
-    found it: with one slot, the next call waited pool_timeout and failed.
-    psycopg before 3.3.9 raised ProgrammingError in place of the cancel."""
+    SQLAlchemy before 2.0.55 and 2.1.2 the scope cancelled again inside the
+    close of that connection, which left the slot checked out until the
+    garbage collector found it: with one slot, the next call waited
+    pool_timeout and failed. Later releases free that slot themselves, so on
+    them this test passes without modupy's pool; the closed-connection test
+    below and test_the_pool_frees_the_slot_when_a_cancel_interrupts_dropping_a_closed_connection
+    in test_db_broker.py guard that pool there. psycopg before 3.3.9 raised
+    ProgrammingError in place of the cancel."""
     import anyio
 
     url = _driver_url(broker_engine, driver)
@@ -1227,8 +1232,9 @@ async def test_a_call_cancelled_while_the_pool_drops_a_closed_connection_frees_i
 ) -> None:
     """The check finds that the server closed the pooled connection, and the
     caller's cancel scope, already cancelled, is delivered inside the close of
-    that connection: the slot is free at once. On SQLAlchemy 2.0 and 2.1 alike
-    it stayed checked out until the garbage collector found it."""
+    that connection: the slot is free at once. On every SQLAlchemy release up
+    to 2.1.8 at least it stayed checked out until the garbage collector found
+    it."""
     import anyio
     from sqlalchemy import text
 
@@ -1259,6 +1265,43 @@ async def test_a_call_cancelled_while_the_pool_drops_a_closed_connection_frees_i
         await asyncio.wait_for(broker.subscribe([_TARGET], "g"), 10)
     finally:
         await broker.close()
+
+
+@pytest.mark.parametrize("driver", [None, "psycopg"])
+async def test_a_call_cancelled_mid_query_frees_its_pool_slot(
+    broker_engine: Any, driver: str | None
+) -> None:
+    """A request timeout (an anyio cancel scope) that expires while a query
+    waits on a stalled network cancels the call and frees its slot at once.
+    On aiomysql with SQLAlchemy before 2.0.55 and 2.1.4 the scope cancelled
+    again inside the close of the connection SQLAlchemy then dropped, and the
+    slot stayed checked out until the garbage collector found it."""
+    import anyio
+    from sqlalchemy import text
+
+    url = _driver_url(broker_engine, driver)
+    async with _Proxy(url.host, url.port) as proxy:
+        broker = DatabaseBroker(proxy.url(url), engine_options=_one_slot(broker_engine))
+        pool = broker.engine.sync_engine.pool
+        try:
+            await broker.subscribe([_TARGET], "g")
+            gc.collect()
+            gc.disable()  # the collector frees a stranded slot whenever it runs
+            try:
+                with anyio.move_on_after(0.3) as scope:
+                    async with broker.engine.connect() as conn:
+                        await conn.execute(text("SELECT 1"))  # the connection works
+                        proxy.hold()
+                        await conn.execute(text("SELECT 2"))
+                proxy.release()
+                assert scope.cancelled_caught
+                assert pool.checkedout() == 0
+            finally:
+                gc.enable()
+            await asyncio.wait_for(broker.subscribe([_TARGET], "g"), 10)
+        finally:
+            proxy.release()
+            await broker.close()
 
 
 @pytest.mark.parametrize("driver", [None, "psycopg"])

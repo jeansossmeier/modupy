@@ -863,32 +863,56 @@ def _install_sqlite_pragmas(engine: Any, busy_timeout_ms: int, synchronous: str)
 def _checkin_safe_pool() -> Any:
     """The pool class of the PostgreSQL and MySQL engines modupy builds.
 
-    A cancel can reach a call while the pool closes a connection it was about
-    to hand the call (an anyio cancel scope delivers it again inside the
-    asyncpg or aiomysql close). SQLAlchemy then leaves that connection's slot
-    checked out until the garbage collector frees it, so a full pool makes the
-    next call wait ``pool_timeout`` and fail: on 2.0 whether the connection
-    check failed or was itself interrupted, on 2.1 only after the check found
-    the connection closed. This pool's records return the slot in both cases.
+    A cancel can reach a call while the pool closes one of its connections
+    (an anyio cancel scope delivers it again inside the asyncpg or aiomysql
+    close). SQLAlchemy then can leave that connection's slot checked out until
+    the garbage collector frees it, so a full pool makes the next call wait
+    ``pool_timeout`` and fail: before 2.0.55 and 2.1.2 when the connection
+    check was interrupted, before 2.0.55 and 2.1.5 when the close of a
+    connection the call dropped was, and on every release up to 2.1.8 at
+    least when the check found the connection closed. This pool's records
+    return the slot in each case. Without the SQLAlchemy internals this needs,
+    it is SQLAlchemy's own pool, with a WARNING.
     """
     import sqlalchemy
-    from sqlalchemy.exc import DisconnectionError
     from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
-    from sqlalchemy.pool.base import _ConnectionRecord
 
-    sqlalchemy_20 = sqlalchemy.__version__.startswith("2.0.")
+    try:
+        from sqlalchemy.pool.base import _ConnectionRecord
+    except ImportError:
+        missing: str | None = "sqlalchemy.pool.base._ConnectionRecord"
+    else:
+        missing = (
+            None
+            if hasattr(AsyncAdaptedQueuePool, "_create_connection")
+            else "Pool._create_connection"
+        )
+    if missing is not None:
+        logger.warning(
+            "SQLAlchemy %s has no %s, so the database broker and outbox engines use "
+            "SQLAlchemy's own pool: a call cancelled while that pool closes a "
+            "connection can keep the connection's pool slot until garbage collection",
+            sqlalchemy.__version__,
+            missing,
+        )
+        return AsyncAdaptedQueuePool
 
     class Record(_ConnectionRecord):
         def invalidate(self, e: BaseException | None = None, soft: bool = False) -> None:
             try:
                 super().invalidate(e, soft)
             except BaseException:
-                if sqlalchemy_20:
-                    # The close closed the connection before raising the cancel.
-                    self.dbapi_connection = None
-                if isinstance(e, DisconnectionError) and self.fairy_ref is not None:
-                    # The check at checkout found the connection closed, and
-                    # nothing else returns the slot when its close raises.
+                if soft:
+                    raise
+                # The close closed the connection before raising the cancel.
+                self.dbapi_connection = None
+                fairy: Any = None if self.fairy_ref is None else self.fairy_ref()
+                if fairy is not None:
+                    # A call still holds the slot. Detach its connection
+                    # wrapper, so the call cannot act on this record once
+                    # another call has it, and return the slot.
+                    fairy.dbapi_connection = None
+                    fairy._connection_record = None
                     self.checkin()
                 raise
 
@@ -896,7 +920,8 @@ def _checkin_safe_pool() -> Any:
             try:
                 self.invalidate(e=err)
             finally:
-                self.checkin(_fairy_was_created=_fairy_was_created)
+                if self.fairy_ref is not None or not _fairy_was_created:
+                    self.checkin(_fairy_was_created=_fairy_was_created)
 
     class Pool(AsyncAdaptedQueuePool):
         def _create_connection(self) -> ConnectionPoolEntry:

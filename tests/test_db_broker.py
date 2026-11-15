@@ -58,6 +58,7 @@ from modulith.adapters.db_broker import (
     DatabaseBroker,
     DatabaseConsumer,
     _broker_opt,
+    _checkin_safe_pool,
     _create_engine,
     _create_server_engine,
     _delivery_message_id,
@@ -4210,6 +4211,112 @@ async def test_the_mysql_connection_check_passes_reconnect_false(driver: str) ->
         dialect: Any = engine.dialect
         assert dialect.do_ping(adapter) is True
         assert adapter.reconnects == [False]
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+def fresh_pool_class() -> Any:
+    """``_checkin_safe_pool`` built again for this test, and again after it."""
+    _checkin_safe_pool.cache_clear()
+    yield
+    _checkin_safe_pool.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("internal", "named"),
+    [
+        ("sqlalchemy.pool.base._ConnectionRecord", "sqlalchemy.pool.base._ConnectionRecord"),
+        ("sqlalchemy.pool.base.Pool._create_connection", "Pool._create_connection"),
+    ],
+)
+async def test_without_the_sqlalchemy_internals_the_engine_uses_sqlalchemys_pool(
+    monkeypatch: Any, caplog: Any, fresh_pool_class: Any, internal: str, named: str
+) -> None:
+    """A SQLAlchemy release without an internal the pool fix needs gets
+    SQLAlchemy's own pool and a WARNING naming the release and the internal.
+    Before, every PostgreSQL and MySQL broker refused to start with an error
+    that blamed its URL."""
+    import sqlalchemy
+    from sqlalchemy.pool import AsyncAdaptedQueuePool
+
+    pytest.importorskip("asyncpg", reason="needs the modupy[postgres] extra (asyncpg)")
+    monkeypatch.delattr(internal)
+    with caplog.at_level(logging.WARNING, logger="modulith.adapters.db"):
+        broker = DatabaseBroker("postgresql+asyncpg://user:pass@localhost/db")
+    try:
+        assert type(broker.engine.sync_engine.pool) is AsyncAdaptedQueuePool
+        assert [record.getMessage() for record in caplog.records] == [
+            f"SQLAlchemy {sqlalchemy.__version__} has no {named}, so the database broker "
+            "and outbox engines use SQLAlchemy's own pool: a call cancelled while that pool "
+            "closes a connection can keep the connection's pool slot until garbage collection"
+        ]
+    finally:
+        await broker.close()
+
+
+def _interrupt_the_close(pool: Any) -> None:
+    """Make the pool's next connection close end as a cancel delivered inside
+    the asyncpg or aiomysql close does: closed, then ``CancelledError``."""
+    from sqlalchemy import event
+
+    def close(dbapi_connection: Any, _record: Any) -> None:
+        event.remove(pool, "close", close)
+        dbapi_connection.close()
+        raise asyncio.CancelledError
+
+    event.listen(pool, "close", close)
+
+
+async def test_the_pool_frees_the_slot_when_a_cancel_interrupts_dropping_a_closed_connection(
+    tmp_path: Path,
+) -> None:
+    """The check finds a pooled connection closed and a cancel interrupts its
+    close: the slot is free at once, though the cancel's traceback still holds
+    the call's connection. SQLAlchemy's own pool, on every release up to 2.1.8
+    at least, keeps the slot until that connection is garbage collected, so
+    this fails if SQLAlchemy stops building modupy's connection records."""
+    engine = _create_server_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'p.db'}", True, pool_size=1, max_overflow=0
+    )
+    pool = engine.sync_engine.pool
+    dialect: Any = engine.dialect
+    try:
+        async with engine.connect():  # a new connection skips the check
+            pass
+        dialect.do_ping = lambda _dbapi_connection: False
+        _interrupt_the_close(pool)
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            async with engine.connect():
+                pass
+        assert pool.checkedout() == 0
+        del cancelled
+    finally:
+        await engine.dispose()
+
+
+async def test_the_pool_frees_the_slot_when_a_cancel_interrupts_a_calls_invalidate(
+    tmp_path: Path,
+) -> None:
+    """A cancelled query makes SQLAlchemy drop the call's connection, and the
+    cancel arrives again inside that close: the slot is free at once, and the
+    call's connection no longer refers to it. On SQLAlchemy before 2.0.55 and
+    2.1.5 its own pool kept the slot (on aiomysql until garbage collection)."""
+    from sqlalchemy import text
+
+    engine = _create_server_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'p.db'}", False, pool_size=1, max_overflow=0
+    )
+    pool = engine.sync_engine.pool
+    try:
+        async with engine.connect() as conn:
+            _interrupt_the_close(pool)
+            with pytest.raises(asyncio.CancelledError):
+                await conn.invalidate()
+            assert pool.checkedout() == 0
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("SELECT 1"))).scalar_one() == 1
+            assert pool.checkedout() == 1
     finally:
         await engine.dispose()
 
