@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import weakref
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
@@ -128,21 +129,31 @@ class Base(DeclarativeBase):
 _PAYLOAD = LargeBinary().with_variant(MySQLLongBlob(), "mysql", "mariadb")
 
 
+# The form the store, and SQLite's CURRENT_TIMESTAMP, write a timestamp in.
+_SQLITE_TIMESTAMP_FORM = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?"
+)
+_SQLITE_TIMESTAMP_GLOB = (
+    "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]"
+)
+
+
 class _SQLiteTimestamp(SQLiteDateTime):
-    """SQLite's DATETIME, except that a stored value that does not parse (text
-    or a number another writer stored) reads back as itself, and ``_aware``
-    reads it as unset. Parsing it raised inside the fetch, failing every
-    sweep's read of the batch the row sorts into."""
+    """SQLite's DATETIME, except that a stored value that is not a real date
+    and time in ``_SQLITE_TIMESTAMP_FORM`` (a number, a blob, or other text
+    another writer stored) reads back as itself, and ``_aware`` reads it as
+    unset; ``_readable`` applies the same rule in SQL. Parsing it raised
+    inside the fetch, failing every sweep's read of the batch the row sorts
+    into."""
 
     def result_processor(self, dialect: Any, coltype: object) -> Any:
-        parse = super().result_processor(dialect, coltype)
-        assert parse is not None
-
         def process(value: Any) -> Any:
-            try:
-                return parse(value)
-            except (TypeError, ValueError):
-                return value
+            if isinstance(value, str) and _SQLITE_TIMESTAMP_FORM.fullmatch(value):
+                try:
+                    return datetime.fromisoformat(value)
+                except ValueError:
+                    pass
+            return value
 
         return process
 
@@ -166,7 +177,7 @@ class _PostgresTimestamp(TypeDecorator[datetime]):
     cache_ok = True
 
     def column_expression(self, colexpr: ColumnElement[datetime]) -> ColumnElement[datetime]:
-        return case((colexpr.between(_PG_READABLE_FROM, _PG_READABLE_UNTIL), colexpr))
+        return _readable(colexpr, "postgresql")  # type: ignore[no-any-return]
 
 
 # A bare MySQL/MariaDB DATETIME keeps whole seconds and rounds the fraction,
@@ -434,7 +445,8 @@ def _aware(value: Any) -> datetime | None:
     A value that is not a datetime reads as None, so the row is retried as if
     never attempted rather than raising in every sweep that reads it: MySQL
     hands back a zero date (stored under a relaxed ``sql_mode``) as text, and
-    ``_SQLiteTimestamp`` passes unparseable values through."""
+    ``_SQLiteTimestamp`` passes through what it does not read as a timestamp.
+    ``_readable`` reads the same values as NULL in the sweep's SQL."""
     if not isinstance(value, datetime):
         return None
     if value.tzinfo is None:
@@ -443,10 +455,11 @@ def _aware(value: Any) -> datetime | None:
 
 
 def _stored_count(value: Any) -> int:
-    """A stored attempt count as an int; 0 when it is not one (text another
-    writer stored on SQLite), as ``_aware`` reads an unparseable timestamp.
-    The row's next failure stores a real count."""
-    return value if isinstance(value, int) else 0
+    """A stored attempt count as an int; 0 when it is not a non-negative one
+    (text or a real another writer stored on SQLite, or a negative count), as
+    ``_aware`` reads an unparseable timestamp, and as ``_counted`` reads it in
+    SQL. The row's next failure stores a real count."""
+    return value if isinstance(value, int) and value >= 0 else 0
 
 
 def _to_utc(value: datetime | None) -> datetime | None:
@@ -531,15 +544,81 @@ def _hosted_rows(listeners: Collection[str]) -> Any:
     )
 
 
-def _due_rows(backoff_seconds: Sequence[float], now: datetime) -> Any:
+def _readable(column: Any, dialect: str) -> Any:
+    """``column``'s stored timestamp where the store reads it as one, else
+    NULL, as ``_aware`` reads it as unset: on SQLite what ``_SQLiteTimestamp``
+    parses, on MySQL a real date (the driver hands back any other as text),
+    on Postgres what ``_PostgresTimestamp`` selects."""
+    if dialect == "sqlite":
+        whole = func.substr(column, 1, 19)
+        readable = and_(
+            func.typeof(column) == "text",
+            or_(
+                column.op("GLOB")(_SQLITE_TIMESTAMP_GLOB),
+                and_(
+                    column.op("GLOB")(_SQLITE_TIMESTAMP_GLOB + ".[0-9]*"),
+                    func.length(column) <= 26,
+                    ~func.substr(column, 21).op("GLOB")("*[^0-9]*"),
+                ),
+            ),
+            # SQLite's datetime() keeps year 0 and hour 24, which Python
+            # rejects, and rolls an impossible day into the next month.
+            func.substr(column, 1, 4) != "0000",
+            func.substr(column, 12, 2) < "24",
+            func.datetime(whole) == whole,
+        )
+    elif dialect in ("mysql", "mariadb"):
+        readable = and_(
+            func.year(column) > 0,
+            func.month(column) > 0,
+            func.day(column) > 0,
+            func.day(column) <= func.day(func.last_day(column)),
+        )
+    elif dialect == "postgresql":
+        readable = column.between(_PG_READABLE_FROM, _PG_READABLE_UNTIL)
+    else:
+        return column
+    return case((readable, column))
+
+
+def _counted(column: Any, dialect: str) -> Any:
+    """``column``'s stored attempt count, or 0 where ``_stored_count`` reads 0."""
+    valid = column >= 0
+    if dialect == "sqlite":
+        valid = and_(func.typeof(column) == "integer", valid)
+    return case((valid, column), else_=0)
+
+
+def _published_by(cutoff: datetime, dialect: str) -> Any:
+    """Rows published at or before ``cutoff``, and rows whose publish time
+    reads as unset: their age is unknown, so nothing holds them back. Each
+    branch bounds ``published_at``, so SQLite still reads both from
+    ``idx_pending``."""
+    return or_(
+        EventPublicationRow.published_at <= cutoff,
+        and_(
+            EventPublicationRow.published_at > cutoff,
+            _readable(EventPublicationRow.published_at, dialect).is_(None),
+        ),
+    )
+
+
+def _due_rows(backoff_seconds: Sequence[float], now: datetime, dialect: str) -> Any:
     """Rows past their retry backoff. A row attempted ``k`` times waits
     ``backoff_seconds[k - 1]`` after its last attempt (or its publish), the
-    last entry covering every higher count; a never-attempted row is due."""
-    anchor = func.coalesce(EventPublicationRow.last_attempt_at, EventPublicationRow.published_at)
-    attempts = EventPublicationRow.attempt_count
+    last entry covering every higher count; a never-attempted row is due, and
+    so is one with neither time. A stored value the store reads as unset is
+    unset here too (``_readable``, ``_counted``), so a row is due exactly
+    when ``outbox._backoff_elapsed`` says so."""
+    anchor = func.coalesce(
+        _readable(EventPublicationRow.last_attempt_at, dialect),
+        _readable(EventPublicationRow.published_at, dialect),
+    )
+    attempts = _counted(EventPublicationRow.attempt_count, dialect)
     *counted, rest = backoff_seconds
     return or_(
         attempts == 0,
+        anchor.is_(None),
         *(
             and_(attempts == k, anchor <= now - timedelta(seconds=wait))
             for k, wait in enumerate(counted, start=1)
@@ -926,7 +1005,7 @@ class PostgresPublicationStore:
                 .where(
                     EventPublicationRow.completed_at.is_(None),
                     EventPublicationRow.is_dead_lettered.is_(False),
-                    EventPublicationRow.published_at <= cutoff,
+                    _published_by(cutoff, self._engine.dialect.name),
                 )
                 .order_by(
                     func.coalesce(
@@ -939,7 +1018,7 @@ class PostgresPublicationStore:
             if listeners is not None:
                 stmt = stmt.where(_hosted_rows(listeners))
             if backoff_seconds:
-                stmt = stmt.where(_due_rows(backoff_seconds, now))
+                stmt = stmt.where(_due_rows(backoff_seconds, now, self._engine.dialect.name))
             if self._supports_skip_locked:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = (await s.execute(stmt)).scalars().all()
@@ -1168,7 +1247,7 @@ class PostgresPublicationStore:
             .where(
                 EventPublicationRow.completed_at.is_(None),
                 EventPublicationRow.is_dead_lettered.is_(False),
-                EventPublicationRow.published_at <= cutoff,
+                _published_by(cutoff, self._engine.dialect.name),
                 or_(
                     EventPublicationRow.claim_until.is_(None),
                     EventPublicationRow.claim_until <= now,
@@ -1187,7 +1266,7 @@ class PostgresPublicationStore:
         if listeners is not None:
             stmt = stmt.where(_hosted_rows(listeners))
         if backoff_seconds:
-            stmt = stmt.where(_due_rows(backoff_seconds, now))
+            stmt = stmt.where(_due_rows(backoff_seconds, now, self._engine.dialect.name))
         if not self._supports_skip_locked:
             return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
         stmt = stmt.with_for_update(skip_locked=True)
