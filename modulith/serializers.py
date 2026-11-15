@@ -73,6 +73,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
 import types
 import typing
@@ -1020,6 +1021,25 @@ def _decode_or_keep(value: Any, hint: Any, decode: Callable[[], Any]) -> Any:
         return value
 
 
+# A date part ``fromisoformat`` takes, its one-character separator, then hour 24.
+_HOUR_24 = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8}|[0-9]{4}-?W[0-9]{2}(?:-?[0-9])?).24")
+
+
+def _datetime_from_iso(value: Any) -> datetime:
+    """``datetime.fromisoformat``, refusing hour 24 on every Python version.
+
+    Python 3.14 reads ``"2024-05-06T24:00"`` as the next midnight and earlier
+    versions refuse it, so producers and consumers on different versions would
+    disagree; the outbox reads its own timestamps the same way.
+    """
+    result = datetime.fromisoformat(value)
+    if not (result.hour or result.minute or result.second or result.microsecond) and (
+        _HOUR_24.match(value)
+    ):
+        raise ValueError(f"hour 24 in {value!r} is no time of day")
+    return result
+
+
 def _coerce(value: Any, hint: Any) -> Any:
     """Coerce a JSON-decoded value back to its declared field type.
 
@@ -1143,12 +1163,12 @@ def _coerce(value: Any, hint: Any) -> Any:
         return value
 
     if hint is datetime:
-        return datetime.fromisoformat(value)
+        return _datetime_from_iso(value)
     if hint is date:
         try:
             return date.fromisoformat(value)
         except ValueError:  # a datetime is a date; its ISO string carries the time
-            return datetime.fromisoformat(value)
+            return _datetime_from_iso(value)
     if hint is UUID:
         if not isinstance(value, str):  # UUID() fails on one with AttributeError
             raise TypeError(f"a UUID is written as a string, not {type(value).__name__}")

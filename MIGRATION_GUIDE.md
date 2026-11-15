@@ -496,6 +496,10 @@ events to the listener, with the value unchanged:
   consumers refuse that tag (see below).
   Decorate such a subclass `@dataclass`, which changes neither its tag nor
   its fields, before upgrading consumers, so stored rows keep decoding.
+- A string with hour 24 (`"2024-05-06T24:00:00"`) in a `datetime` or `date`
+  field, item or key. 0.13.2 consumers on Python 3.14 delivered the next
+  midnight and those on 3.11 to 3.13 raised; this release's consumers raise
+  on every version (see below).
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
@@ -564,6 +568,11 @@ Rows already stored decode as before, except:
   annotation; any other abstract collection raises on it, like a `list`.
 - A `date` field holding a `datetime`, and an Enum whose member values JSON
   lacks, now decode where 0.13.2 raised.
+- A `datetime` or `date` string with hour 24 raises `ValueError` on every
+  Python version, so the consumer dead-letters the row, where a 0.13.2
+  consumer on Python 3.14 delivered the next midnight (on 3.11 to 3.13 it
+  raised too). In a key of a union key type such as `dict[datetime | str, X]`
+  it stays its string on every version.
 - An `int` field holding `1.5` decodes as `1.5`, where 0.13.2 truncated it to
   `1`, and a fixed-length tuple keeps items past its declared length, where
   0.13.2 dropped them.

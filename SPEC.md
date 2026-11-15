@@ -355,6 +355,12 @@ Fields decode by their annotations:
   that `datetime`. An Enum member whose value JSON lacks (a tuple, a
   `Decimal`) is stored in that value's JSON form and decodes back to the
   member.
+- A `datetime` or `date` string with hour 24 (`"2024-05-06T24:00:00"`) is no
+  time of day on any Python version: decode raises `ValueError` on it, where
+  Python 3.14's `fromisoformat` alone would read the next midnight, as the
+  outbox reads its own timestamps. So `serialize` refuses one in a
+  `datetime` or `date` field, and a key of a `dict[datetime | str, X]` keeps
+  it as its string. A `datetime` value is never written with hour 24.
 - An event that is not a dataclass is stored as its instance attributes and
   rebuilt as `cls(**attributes)`, so `serialize` raises `TypeError` when its
   constructor would not accept them by name: an attribute `__init__` does not
