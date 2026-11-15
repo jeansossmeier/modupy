@@ -734,6 +734,45 @@ async def test_an_interrupt_encoding_the_hook_payload_fails_the_publish_and_fire
     assert hooks.calls == [f"error:{error.__name__}"]
 
 
+class _DispatchHooks:
+    def __init__(self) -> None:
+        self.payloads: list[bytes] = []
+
+    @hookimpl
+    def modulith_on_listener_dispatch(
+        self, event: Any, listener_name: str, publication: Any
+    ) -> None:
+        self.payloads.append(publication.payload)
+
+
+@pytest.mark.parametrize("error", [_UserBaseError, asyncio.CancelledError])
+async def test_any_error_encoding_the_hook_payload_of_a_delivered_event_degrades_it_to_empty_bytes(
+    error: type[BaseException],
+) -> None:
+    """An event another process sent reaches its listeners the same way: an
+    error that is not an Exception left the delivery before any listener ran."""
+    hooks = _DispatchHooks()
+    configure(package="hookpayloaddelivery", auto_discover=False)
+    _runtime._extra_plugins.append(hooks)
+
+    @event
+    @dataclass(frozen=True)
+    class Blob:
+        blob: Any
+
+    seen: list[Blob] = []
+
+    @listener
+    async def on_blob(evt: Blob) -> None:
+        seen.append(evt)
+
+    _runtime.ensure_bootstrapped()
+    await _runtime.dispatch_local(Blob(blob=_EncodeRaises(error)), _runtime.event_bus)
+
+    assert len(seen) == 1
+    assert hooks.payloads == [b""]
+
+
 def test_is_builtin_plugin_module() -> None:
     """The builtin-module classifier is exact: it recognizes the package's
     own modules — and nothing that merely borrows its name. The old
