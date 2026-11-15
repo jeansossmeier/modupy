@@ -675,6 +675,23 @@ def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
 
 
 @pytest.mark.parametrize(
+    "user",
+    ["admin@srv", "us?er", "u#x", "[u", "a@b?c#d"],
+)
+@pytest.mark.parametrize("password", ["SECa SECb", "SECa'SECb", 'SECa"SECb'])
+def test_a_url_in_a_message_loses_its_password_whatever_its_user_name_holds(
+    user: str, password: str
+) -> None:
+    """SQLAlchemy reads a raw "@", "?", "#" or "[" in a user name (Azure's
+    ``admin@server`` form among them)."""
+    from modulith.config import _redact_urls
+
+    text = f"connect to postgresql+asyncpg://{user}:{password}@db/app failed"
+
+    assert _redact_urls(text) == "connect to <redacted broker URL> failed"
+
+
+@pytest.mark.parametrize(
     ("text", "redacted"),
     [
         (
@@ -707,10 +724,12 @@ def test_urls_in_a_message_lose_a_raw_password_whatever_it_holds(
             "redis://cache:6379 refused, see git@github.com/org/repo",
             "<redacted broker URL>",
         ),
+        # A user name may start with "[", so this reads as "[2001" and a password.
         (
             "could not connect to redis://[2001:db8::1]:6379 ; ask ops@example.com",
-            "could not connect to redis://[2001:db8::1]:6379 ; ask ops@example.com",
+            "could not connect to <redacted broker URL>",
         ),
+        ("could not connect to redis://[2001:db8::1]:6379 refused", None),
         ("copy redis://cache to redis://:pw@standby:6379/1", "copy <redacted broker URL>"),
         (
             "redis://alice@cache is down, ping admin@corp",

@@ -330,8 +330,9 @@ def _redact_urls(text: str) -> str:
     """Redact every URL in an error message (see ``_redact_broker_url``).
 
     A raw password may hold anything but a line break: a space, a quote, a
-    "/", an "@", even "scheme://". So once a ":" follows a URL's user name,
-    its userinfo may end at any later "@" on the line. It reads as
+    "/", an "@", even "scheme://"; a user name anything but a "/", an "@"
+    included. So once a ":" follows a URL's user name, its userinfo may end
+    at any later "@" on the line. It reads as
     credentials only when the line holds one such "@" and the text after
     the ":" cannot be a port followed by words ("cache:6379. Ask
     ops@example.com"); otherwise the URL is masked whole through the last
@@ -367,14 +368,21 @@ def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int]:
     rest = text[start : len(text) if line_end < 0 else line_end]
     colon = rest.find(":")
     word = rest[: _word_end(rest)]
-    at = rest.find("@")
-    # A user name holds no "/", "?", "#", "[" or "@": no password follows one.
+    at = rest.find("@", colon + 1) if colon >= 0 else -1
     head = word[:colon] if 0 <= colon < len(word) else word
-    if colon < 0 or at < colon or head.startswith("[") or any(c in head for c in "/?#"):
+    # A password ends at an "@" after the ":". A user name may hold anything
+    # but a "/", where SQLAlchemy and urllib both end it.
+    if at < 0 or "/" in head:
         end = start + len(word)
         if not (_SCHEME.search(word) and "@" in rest[len(word) :]):
             return _redact_broker_url(text[match.start() : end]), end
-    elif colon < len(word) and rest.count("@") == 1 and not _may_be_a_port(rest[colon + 1 : at]):
+    # "?", "#" or "[" may also start a query, a fragment or an IPv6 host.
+    elif (
+        colon < len(word)
+        and rest.count("@") == 1
+        and not any(c in head for c in "?#[")
+        and not _may_be_a_port(rest[colon + 1 : at])
+    ):
         host = rest[at + 1 : _word_end(rest, at + 1)]
         return _redact_broker_url(f"{match.group()}***@{host}"), start + at + 1 + len(host)
     return "<redacted broker URL>", start + _word_end(rest, rest.rfind("@") + 1)
