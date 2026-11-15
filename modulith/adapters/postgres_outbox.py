@@ -43,11 +43,10 @@ Protocol (the authoritative contract):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
-import os
 import re
-import threading
 import weakref
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
@@ -87,7 +86,7 @@ try:
     from sqlalchemy.dialects.mysql import LONGBLOB as MySQLLongBlob
     from sqlalchemy.dialects.sqlite import DATETIME as SQLiteDateTime
     from sqlalchemy.engine import Engine
-    from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.exc import DBAPIError, DisconnectionError, InvalidatePoolError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
     from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
@@ -303,6 +302,42 @@ _store_stack: list[PostgresPublicationStore] = []
 # Using one from another thread's loop races that loop's transport; asyncpg's
 # C protocol can crash the interpreter (SIGSEGV) instead of raising.
 _LOOP_BOUND_DRIVERS = frozenset({"asyncpg", "aiomysql", "asyncmy"})
+
+# record.info key: the pool handed this connection out before, so a pre-ping
+# pool pings it the next time (see PostgresPublicationStore._keep_to_own_loop).
+_HANDED_OUT = "modulith_handed_out"
+
+
+def _other_loop(dbapi_connection: Any) -> asyncio.AbstractEventLoop | None:
+    """The loop a loop-bound driver's connection belongs to, when that is not
+    the running loop. asyncpg, aiomysql and asyncmy connections keep that loop
+    as ``_loop``."""
+    loop = getattr(getattr(dbapi_connection, "driver_connection", None), "_loop", None)
+    if loop is None:
+        return None
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    return None if loop is running else cast(asyncio.AbstractEventLoop, loop)
+
+
+class _ClosedOnItsLoop:
+    """Stands in for a connection of another loop, so the pool closes this
+    instead (see PostgresPublicationStore._close_on_its_loop)."""
+
+    def close(self) -> None:
+        pass
+
+    def terminate(self) -> None:
+        pass
+
+
+def _terminate(dialect: Any, dbapi_connection: Any) -> None:
+    try:
+        dialect.do_terminate(dbapi_connection)
+    except Exception:
+        logger.debug("closing a connection on its own event loop failed", exc_info=True)
 
 
 def _schedule_after_commit_dispatch(session: Session) -> None:
@@ -827,17 +862,16 @@ class PostgresPublicationStore:
         # seen, mirroring db_broker.py's DatabaseBroker._used_loop_ref.
         self._used_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._cross_loop_warned = False
-        # With a loop-bound driver, the loops whose connections may be in the
-        # pool, and the process they were seen in (see _claim_pool). A loop
-        # that opens a connection outside the store (the application's own
-        # sessions on a shared engine) is one too.
-        self._claimants: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
-        self._claimants_pid = os.getpid()
-        self._claimants_lock = threading.Lock()
-        self._connect_listener_target: Any = None
+        # With a loop-bound driver, pool listeners keep every connection on
+        # the engine (the store's and the application's own sessions) to the
+        # loop that opened it; the lock pool copies them (see _keep_to_own_loop).
+        self._pool_listener_target: Any = None
+        self._pre_ping = False
         if engine.dialect.driver in _LOOP_BOUND_DRIVERS:
-            self._connect_listener_target = engine.sync_engine
-            sa_event.listen(engine.sync_engine, "connect", self._note_connecting_loop)
+            self._pool_listener_target = engine.sync_engine
+            self._pre_ping = engine.sync_engine.pool._pre_ping
+            for name, listener in self._pool_listeners():
+                sa_event.listen(engine.sync_engine, name, listener)
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite
         # (tests) has no row locking and would reject the clause, so gate on it.
         self._supports_skip_locked = engine.dialect.name == "postgresql"
@@ -872,78 +906,74 @@ class PostgresPublicationStore:
             sa_event.listen(Session, name, hook)
         _hook_installed = True
 
-    def _claimants_here(self) -> weakref.WeakSet[asyncio.AbstractEventLoop]:
-        """The claimants seen in this process; call with the lock held. In a
-        forked child no thread runs the parent's loops, though their copies
-        still say they run, so they are forgotten there."""
-        if self._claimants_pid != os.getpid():
-            self._claimants = weakref.WeakSet()
-            self._claimants_pid = os.getpid()
-        return self._claimants
+    def _pool_listeners(self) -> tuple[tuple[str, Any], ...]:
+        return (("checkout", self._keep_to_own_loop), ("close", self._close_on_its_loop))
 
-    def _claim_pool(self, loop: asyncio.AbstractEventLoop) -> asyncio.AbstractEventLoop | None:
-        """Record ``loop`` as a claimant of this store's pooled connections,
-        unless another claimant still runs: return that loop then. A claimant
-        is forgotten once it is closed or collected, not when it stops: a
-        stopped loop can run again and read its connections' sockets while
-        another loop uses them."""
-        with self._claimants_lock:
-            claimants = self._claimants_here()
-            for other in list(claimants):
-                if other.is_closed():
-                    claimants.discard(other)
-                elif other is not loop and other.is_running():
-                    return other
-            claimants.add(loop)
-            return None
+    def _keep_to_own_loop(
+        self, dbapi_connection: Any, connection_record: Any, connection_proxy: Any
+    ) -> None:
+        """Pool ``checkout`` listener for a loop-bound driver: the pool never
+        hands a call a connection that another event loop opened.
+        ``DisconnectionError`` makes the pool drop that connection, which
+        ``_close_on_its_loop`` keeps off this loop, and open a new one for this
+        call.
 
-    def _note_connecting_loop(self, dbapi_connection: Any, connection_record: Any) -> None:
-        """Pool ``connect`` listener for a loop-bound driver: the loop that
-        opens a connection becomes a claimant, even while another one runs
-        (see ``_claim_pool``)."""
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
+        SQLAlchemy's ``pool_pre_ping`` runs before checkout listeners, so it
+        would ping another loop's connection from this one. Marking each
+        connection fresh skips it, and the ping runs here instead, after the
+        loop check, on a connection the pool handed out before."""
+        if _other_loop(dbapi_connection) is not None:
+            raise DisconnectionError("the connection belongs to another event loop")
+        if self._pre_ping:
+            info = connection_record.info
+            dialect = self._engine.dialect
+            # The ping the pool's own pre-ping makes; early 2.0 releases have only do_ping.
+            ping = getattr(dialect, "_do_ping_w_event", dialect.do_ping)
+            if info.get(_HANDED_OUT) and not ping(dbapi_connection):
+                raise InvalidatePoolError()
+            info[_HANDED_OUT] = True
+            connection_record.fresh = True
+
+    def _close_on_its_loop(self, dbapi_connection: Any, connection_record: Any) -> None:
+        """Pool ``close`` listener for a loop-bound driver: the pool closes a
+        stand-in for a connection of another loop. Closing that connection
+        here would race that loop's thread while the loop can still run, and
+        fails once it is closed. So the close goes to that loop, which runs it
+        the next time it runs; a closed loop refuses it, and the connection is
+        dropped, so its socket closes when Python frees it."""
+        loop = _other_loop(dbapi_connection)
+        if loop is None:
             return
-        with self._claimants_lock:
-            self._claimants_here().add(loop)
+        connection_record.dbapi_connection = _ClosedOnItsLoop()
+        with contextlib.suppress(RuntimeError):  # the loop is closed
+            loop.call_soon_threadsafe(_terminate, self._engine.dialect, dbapi_connection)
 
-    def _remove_connect_listener(self) -> None:
-        target, self._connect_listener_target = self._connect_listener_target, None
-        if target is not None and sa_event.contains(target, "connect", self._note_connecting_loop):
-            sa_event.remove(target, "connect", self._note_connecting_loop)
+    def _remove_pool_listeners(self) -> None:
+        target, self._pool_listener_target = self._pool_listener_target, None
+        if target is None:
+            return
+        for name, listener in self._pool_listeners():
+            if sa_event.contains(target, name, listener):
+                sa_event.remove(target, name, listener)
 
     def _check_cross_loop_usage(self) -> None:
-        """Refuse a call from a second loop, or warn once about it.
+        """Warn once when this store is used from a second loop.
 
         asyncpg, aiomysql and asyncmy connections only work on the loop that
-        opened them. While another loop that made a store call or opened a
-        pooled connection still runs (on another thread), a call from this
-        loop is refused with ``RuntimeError`` before it touches the pool: using
-        one of that loop's connections would race it, and asyncpg can then
-        crash the process instead of raising. Such a loop counts until it is
-        closed (see ``_claim_pool``); connections opened before the store
-        existed are not seen. While it is stopped, a call from another loop
-        goes ahead, and a pooled connection the stopped loop opened fails its
-        first query with ``RuntimeError: ... attached to a different loop``; if
-        it runs again, calls from either loop are refused. On SQLite the
-        ``AsyncAdaptedQueue`` binds to whichever loop first blocks on it, and
-        another loop that later waits for a free connection raises
-        ``RuntimeError: <Queue ...> is bound to a different event loop``. The
-        warning, the first time a store call comes from a loop other than the
-        first one that made a store call, surfaces those hazards early instead
-        of leaving them to opaque failures.
+        opened them, and using one from another thread races that loop, which
+        with asyncpg can crash the process. With asyncpg, aiomysql or asyncmy,
+        the pool never hands a call a connection that another event loop
+        opened: the call gets a new connection, and the other loop's
+        connection is closed on that loop the next time that loop runs, or, if
+        that loop is closed, dropped so that its socket closes when Python
+        frees it (see ``_keep_to_own_loop``). On SQLite the ``AsyncAdaptedQueue`` binds to
+        whichever loop first blocks on it, and another loop that later waits
+        for a free connection raises ``RuntimeError: <Queue ...> is bound to a
+        different event loop``. The warning, the first time a store call comes
+        from a loop other than the first one that made a store call, surfaces
+        those costs early instead of leaving them to opaque failures.
         """
         loop = asyncio.get_running_loop()
-        driver = self._engine.dialect.driver
-        if driver in _LOOP_BOUND_DRIVERS and self._claim_pool(loop) is not None:
-            raise RuntimeError(
-                "PostgresPublicationStore engine is in use on another running event "
-                f"loop, and {driver} connections only work on the loop that opened "
-                "them, so this call from a second loop is refused. Keep every "
-                "publish and dispatch for one store on one loop (await publish() "
-                "rather than publish_sync())."
-            )
         if self._used_loop_ref is None:
             self._used_loop_ref = weakref.ref(loop)
             return
@@ -959,12 +989,12 @@ class PostgresPublicationStore:
                 "PostgresPublicationStore engine first used on one event loop is "
                 "now used from another. Unlike the database broker, the store "
                 "does not hand calls to the loop that owns its engine. Through "
-                "asyncpg, aiomysql or asyncmy, the next query on a connection "
-                "another loop opened raises 'attached to a different loop'; on SQLite, "
-                "a loop that has to wait for a free connection after another "
-                "loop did raises 'Queue is bound to a different event loop'. "
-                "Keep every publish and dispatch for one store on one loop "
-                "(await publish() rather than publish_sync())."
+                "asyncpg, aiomysql or asyncmy, a call opens a new connection "
+                "instead of taking one another loop opened, so each switch costs "
+                "a connection; on SQLite, a loop that has to wait for a free "
+                "connection after another loop did raises 'Queue is bound to a "
+                "different event loop'. Keep every publish and dispatch for one "
+                "store on one loop (await publish() rather than publish_sync())."
             )
             self._cross_loop_warned = True
 
@@ -2004,7 +2034,7 @@ class PostgresPublicationStore:
         """
         global _active_store, _hook_installed
         self._disposed = True
-        self._remove_connect_listener()
+        self._remove_pool_listeners()
         if self in _store_stack:
             _store_stack.remove(self)
         if _active_store is self:
@@ -2037,7 +2067,7 @@ def _reset_for_testing() -> None:
     for store in _store_stack:
         for task in list(store._inflight):
             _cancel_task_threadsafe(task)
-        store._remove_connect_listener()
+        store._remove_pool_listeners()
     _store_stack.clear()
     _active_store = None
     if _hook_installed:
