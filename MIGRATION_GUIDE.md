@@ -516,8 +516,15 @@ a dataclass, which deliver such a value unchanged, it is still sent. A worker
 that several modules share fails the publish of such an event when a module
 in another process consumes it; it no longer keeps the event for its own
 listeners with a WARNING. A publish outside a transaction that the broker
-route refuses now fails before any local listener runs, as one inside a
-transaction did, so a retry does not repeat a listener's side effects.
+route refuses, or whose payload exceeds the configured `max_payload_bytes`
+(`broker_options` or `MODULITH_BROKER_MAX_PAYLOAD_BYTES`), now fails before
+any local listener runs, as one inside a transaction did, so a retry does not
+repeat a listener's side effects. A broker you build in code with a smaller
+cap of its own still refuses at the send, after the listeners. The broker
+copy of a publish outside a transaction is now the event as published: 0.13.2
+encoded it after the local listeners ran, so a listener that changed a
+mutable event changed what other processes received, in the copy a worker
+hosting several modules sends to retry a failed listener too.
 
 Every other event 0.13.2 delivered is still sent, and its bytes are unchanged
 wherever 0.13.2 decoded the value back equal. Upgrade consumers before

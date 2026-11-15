@@ -648,9 +648,11 @@ class Runtime:
             try:
                 records = list(await outbox.persist(event))
                 route = self._broker_route_target(event, has_local_handler=bool(handlers))
-                if route is not None:
-                    target, optional = route
-                    payload = self._wire_payload(event, optional=optional)
+                # The outbox retries a failed listener from its own row, so the
+                # copy sent only to retry one is never needed here.
+                if route is not None and not route[2]:
+                    target, optional, _ = route
+                    payload = self._wire_payload(event, self._encoded(event), optional=optional)
                     if payload is not None:
                         records.append(await outbox._persist_broker_payload(event, target, payload))
             except BaseException as exc:
@@ -725,7 +727,7 @@ class Runtime:
         *,
         has_local_handler: bool,
         failed_modules: Collection[str] = (),
-        route: tuple[str, bytes] | None = None,
+        route: tuple[str, bytes | Exception, bool] | None = None,
     ) -> None:
         """``_maybe_route_to_broker`` + publish-span cleanup on failure.
 
@@ -850,8 +852,10 @@ class Runtime:
             return
 
         # Resolve the route and its wire payload before any listener runs, as
-        # the transactional path does: a route the wire refuses then fails the
-        # publish before a listener's side effect, which a retry would repeat.
+        # the transactional path does: a route the wire refuses, or a payload
+        # over max_payload_bytes, then fails the publish before a listener's
+        # side effect, which a retry would repeat, and every copy sent is the
+        # event as published, whatever a listener changes in it.
         try:
             route = self._direct_route(event, has_local_handler=True)
         except BaseException as exc:
@@ -880,9 +884,7 @@ class Runtime:
         # remote target (see _maybe_route_to_broker).
         failed = {self._listener_owners.get(h, self._hosted_module) for h, _ in failures}
         failed_modules = {module for module in failed if module is not None}
-        if route is not None or failed_modules:
-            # Without a route resolved above, only a failed co-hosted listener
-            # can still need one: the broker copy its module's consumer retries.
+        if route is not None:
             await self._route_to_broker_guarded(
                 event, has_local_handler=True, failed_modules=failed_modules, route=route
             )
@@ -1052,10 +1054,10 @@ class Runtime:
         return None
 
     def _broker_route_target(
-        self, event: Any, *, has_local_handler: bool, listener_failed: bool = False
-    ) -> tuple[str, bool] | None:
-        """The validated, whitespace-normalized broker target for this publish
-        and whether the route is optional, or None (in-process).
+        self, event: Any, *, has_local_handler: bool
+    ) -> tuple[str, bool, bool] | None:
+        """The broker target for this publish, whether the route is optional,
+        and whether it is sent only when a listener fails, or None (in-process).
 
         Only resolves in non-``single`` topology. An event routes to the
         broker when EITHER:
@@ -1072,30 +1074,28 @@ class Runtime:
         modules. That worker cannot tell which of its modules published, so it
         routes such an event when a module in another process consumes it
         (``host_module``'s ``remote_event_types``; every event when that is
-        unknown), and when ``listener_failed`` says a co-hosted listener raised
-        at a non-transactional publish, whose module's consumer then retries
-        it from the copy (see ``publisher_modules``). Of those, a route sent
-        only because ``remote_event_types`` is unknown or a listener failed is
+        unknown). Any other such event gets an on-failure route: sent only
+        when a co-hosted listener raises at a non-transactional publish, whose
+        module's consumer then retries it from the copy (see
+        ``publisher_modules``). A route sent only because
+        ``remote_event_types`` is unknown, and an on-failure route, are
         optional: an event with no JSON form stays in-process (see
         ``_wire_payload``), as it would in a worker hosting only the
         publisher. One a module in another process consumes is not, so such
-        an event fails the publish instead of missing that module. The destination is the
-        fully-qualified event name (module + qualname), matching the
-        ``event_type`` header so a future consumer keys producer and consumer
-        identically.
+        an event fails the publish instead of missing that module. The
+        destination is the fully-qualified event name (module + qualname),
+        matching the ``event_type`` header so a future consumer keys producer
+        and consumer identically.
 
         Returns None when topology is ``single`` or when the event carries no
-        cross-process signal. When the event DOES resolve to a broker target
-        whose scheme or destination is empty (a hook returning ``"scheme:"``),
-        or whose scheme has no registered broker, raises
-        ConfigurationError — uniformly for the default scheme and for
-        explicit ``@externalized(target=...)`` overrides.
+        cross-process signal. Every other target is validated and
+        whitespace-normalized by ``_checked_target``, an on-failure route's
+        only once a listener fails, so a publish none fails cannot fail for it.
         """
         cfg = self._config
         if cfg is None or cfg.topology == "single":
             return None
-        registry = self._broker_registry
-        if registry is None:  # pre-bootstrap safety; publish() bootstraps first
+        if self._broker_registry is None:  # pre-bootstrap safety; publish() bootstraps first
             return None
 
         target = self._resolve_broker_target(event)
@@ -1106,17 +1106,25 @@ class Runtime:
             # A worker hosting several modules also routes the events above:
             # a local listener may be another module's than the publisher's,
             # whose peers elsewhere would miss it.
+            if has_local_handler and not self._cohosted_modules:
+                return None
             fqn = f"{type(event).__module__}.{type(event).__qualname__}"
             remote = self._remote_event_types
             consumed_elsewhere = remote is not None and fqn in remote
-            copied = bool(self._cohosted_modules) and (
-                listener_failed or remote is None or consumed_elsewhere
-            )
-            if has_local_handler and not copied:
-                return None
             optional = has_local_handler and not consumed_elsewhere
             target = f"{cfg.broker}:{fqn}"
+            if optional and remote is not None:
+                return target, True, True
+        return self._checked_target(event, target), optional, False
 
+    def _checked_target(self, event: Any, target: str) -> str:
+        """``target`` whitespace-normalized, or ConfigurationError when its
+        scheme or destination is empty (a hook returning ``"scheme:"``) or its
+        scheme has no registered broker — uniformly for the default scheme and
+        for explicit ``@externalized(target=...)`` overrides."""
+        cfg = self._config
+        registry = self._broker_registry
+        assert cfg is not None and registry is not None  # _broker_route_target checked
         event_type = f"{type(event).__module__}.{type(event).__qualname__}"
         scheme, destination = _split_broker_target(target)
         if not scheme or not destination:
@@ -1136,46 +1144,78 @@ class Runtime:
                 f"consumer. Install or register the broker adapter, or fix "
                 f"the configured scheme."
             )
-        return f"{scheme}:{destination}", optional
+        return f"{scheme}:{destination}"
 
-    def _wire_payload(self, event: Any, *, optional: bool) -> bytes | None:
-        """``event`` in the broker's JSON wire format, or None when an optional
-        route cannot carry it; the event then reaches only this worker's listeners.
-        """
+    @staticmethod
+    def _encoded(event: Any) -> bytes | Exception:
+        """``event`` in the broker's JSON wire format, or the error refusing it."""
         from .serializers import JsonEventSerializer
 
         try:
             return JsonEventSerializer().serialize(event)
         except (TypeError, ValueError) as exc:
-            if not optional:
-                raise
-            event_type = f"{type(event).__module__}.{type(event).__qualname__}"
-            if event_type not in self._warned_unroutable:
-                self._warned_unroutable.add(event_type)
-                logger.warning(
-                    "%s cannot be sent to the broker (%s), so only its listeners in "
-                    "this worker receive it. A worker hosting several modules sends "
-                    "an event across processes when a module in another process may "
-                    "listen to it, or to retry a listener here that failed, since it "
-                    "cannot tell which module published one; give the event a JSON form.",
-                    event_type,
-                    exc,
-                )
-            return None
+            return exc
+
+    def _wire_payload(
+        self, event: Any, encoded: bytes | Exception, *, optional: bool
+    ) -> bytes | None:
+        """The ``_encoded`` payload to send, raising its refusal, or None when an
+        optional route cannot carry it; the event then reaches only this worker's listeners.
+        """
+        if isinstance(encoded, bytes):
+            return encoded
+        if not optional:
+            raise encoded
+        event_type = f"{type(event).__module__}.{type(event).__qualname__}"
+        if event_type not in self._warned_unroutable:
+            self._warned_unroutable.add(event_type)
+            logger.warning(
+                "%s cannot be sent to the broker (%s), so only its listeners in "
+                "this worker receive it. A worker hosting several modules sends "
+                "an event across processes when a module in another process may "
+                "listen to it, or to retry a listener here that failed, since it "
+                "cannot tell which module published one; give the event a JSON form.",
+                event_type,
+                encoded,
+            )
+        return None
+
+    def _direct_payload(
+        self, event: Any, encoded: bytes | Exception, *, optional: bool
+    ) -> bytes | None:
+        """``_wire_payload`` for a direct send, refusing a payload over the
+        configured ``max_payload_bytes`` as the outbox does before saving a row,
+        since every consumer refuses one."""
+        from .serializers import JsonEventSerializer, _resolve_max_payload_bytes
+
+        payload = self._wire_payload(event, encoded, optional=optional)
+        if payload is not None:
+            options = self._config.broker_options if self._config is not None else None
+            cap = _resolve_max_payload_bytes(options)
+            JsonEventSerializer(max_payload_bytes=cap).check_payload_size(payload, "publish")
+        return payload
 
     def _direct_route(
-        self, event: Any, *, has_local_handler: bool, listener_failed: bool = False
-    ) -> tuple[str, bytes] | None:
-        """The broker target and wire payload of a direct publish, or None when
-        the event stays in-process (``_broker_route_target``, ``_wire_payload``)."""
-        route = self._broker_route_target(
-            event, has_local_handler=has_local_handler, listener_failed=listener_failed
-        )
+        self, event: Any, *, has_local_handler: bool
+    ) -> tuple[str, bytes | Exception, bool] | None:
+        """The broker target of a direct publish, its wire payload, and whether
+        it is sent only when a listener fails, or None when the event stays
+        in-process (``_broker_route_target``).
+
+        The event is encoded once, here, and every copy sent is those bytes. A
+        route sent regardless is settled here (``_direct_payload``); an
+        on-failure route keeps its target unchecked and its payload, or the
+        error refusing it, for ``_maybe_route_to_broker`` to settle once a
+        listener fails."""
+        route = self._broker_route_target(event, has_local_handler=has_local_handler)
         if route is None:
             return None
-        target, optional = route
-        payload = self._wire_payload(event, optional=optional)
-        return None if payload is None else (target, payload)
+        target, optional, on_failure = route
+        encoded = self._encoded(event)
+        if on_failure:
+            return target, encoded, True
+        payload = self._direct_payload(event, encoded, optional=optional)
+        return None if payload is None else (target, payload, False)
 
     async def _maybe_route_to_broker(
         self,
@@ -1183,7 +1223,7 @@ class Runtime:
         *,
         has_local_handler: bool,
         failed_modules: Collection[str] = (),
-        route: tuple[str, bytes] | None = None,
+        route: tuple[str, bytes | Exception, bool] | None = None,
     ) -> None:
         """Send an event to the broker when it crosses processes (direct path).
 
@@ -1192,17 +1232,24 @@ class Runtime:
         runtime persists the route via ``outbox.persist_broker_route`` instead
         and the send happens after commit (see ``publish``). ``failed_modules``
         are the hosted modules whose listener just raised (see
-        ``publisher_modules``). ``route`` is the target and payload
-        ``_direct_route`` resolved before the listeners ran; without one it is
-        resolved here.
+        ``publisher_modules``); an on-failure route is sent only when there
+        are some. ``route`` is what ``_direct_route`` resolved before the
+        listeners ran; without one it is resolved here.
         """
         if route is None:
-            route = self._direct_route(
-                event, has_local_handler=has_local_handler, listener_failed=bool(failed_modules)
-            )
+            route = self._direct_route(event, has_local_handler=has_local_handler)
             if route is None:
                 return
-        target, payload = route
+        target, payload, on_failure = route
+        if on_failure:
+            if not failed_modules:
+                return
+            target = self._checked_target(event, target)
+            sent = self._direct_payload(event, payload, optional=True)
+            if sent is None:
+                return
+            payload = sent
+        assert isinstance(payload, bytes)  # _direct_route settled a route sent regardless
         registry = self._broker_registry
         assert registry is not None  # _broker_route_target resolved a target
 

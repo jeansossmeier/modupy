@@ -225,8 +225,13 @@ The configured serializer governs outbox **storage** only. Broker
 (`JsonEventSerializer`), spoken identically by the direct publish path, the
 durable broker-route path, and the cross-process worker consumer — so a
 binary storage serializer (Avro, Protobuf) never leaks onto the wire. A
-publish whose broker route the wire format refuses fails before any local
-listener runs, outside a transaction as inside one.
+publish whose broker route the wire format refuses, or whose payload exceeds
+the configured `max_payload_bytes`, fails before any local listener runs,
+outside a transaction as inside one. Each publish is encoded once, before its
+listeners run, so every copy the broker gets is the event as published,
+whatever a listener changes in it. That includes the copy a worker hosting
+several modules sends only to retry one of its listeners that failed, so
+that copy alone can fail its publish after the listeners ran.
 
 `event_type` is the fully-qualified class name recorded on the publication.
 Treat it as untrusted input whenever payloads can originate outside the
