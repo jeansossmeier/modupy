@@ -63,6 +63,7 @@ _DATABASE_BROKER_OPTION_KEYS = frozenset(
         "orphan_replay_policy",
         "orphan_retention_seconds",
         "poll_interval_ms",
+        "pool_pre_ping",
         "pool_size",
         "prune_interval_seconds",
         "reclaim_stale_seconds",

@@ -171,7 +171,11 @@ setting: `bind_configured_outbox` applies it to the engine it builds, running
 (off by default, so a database file's journal mode is never changed unless
 asked). It applies to SQLite only and is ignored for other databases, so one
 pyproject can serve a SQLite development setup and a Postgres deployment.
-DEPLOYMENT.md covers what WAL changes on disk.
+DEPLOYMENT.md covers what WAL changes on disk. A tenth key, `pool_pre_ping`,
+is not a `configure()` setting either: on a PostgreSQL or MySQL `outbox_url`
+the engine `bind_configured_outbox` builds tests a pooled connection each time
+it takes one and replaces one the server has closed. It accepts `true` (the
+default) or `false`, and is ignored for SQLite.
 
 Any other key in the table is rejected with a `ConfigurationError` that lists
 the valid keys and suggests the closest one, so a misspelled or obsolete key

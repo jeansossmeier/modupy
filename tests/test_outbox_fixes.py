@@ -2462,6 +2462,8 @@ def test_the_outbox_engine_replaces_a_pooled_connection_the_server_closed(
                     ).scalar_one()
                     if live == 0:
                         break
+                    # Postgres freezes pg_stat_activity for the rest of a transaction.
+                    await conn.rollback()
                     await asyncio.sleep(0.1)
         finally:
             await admin.dispose()

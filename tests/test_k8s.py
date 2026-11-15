@@ -356,6 +356,17 @@ def test_render_manifests_forwards_the_retry_backoff(broker: str) -> None:
     assert env_by_name["MODULITH_BROKER_RETRY_BACKOFF_CAP_SECONDS"] == "30"
 
 
+def test_render_manifests_forwards_the_database_brokers_connection_check_switch() -> None:
+    cfg = _cfg(broker_options={"pool_pre_ping": False})
+    text = render_manifests(cfg, [WorkerSpec("orders", "fakeapp", 9001)], image="shop:dev")
+
+    container = _docs_by_kind(text)["Deployment"][0]["spec"]["template"]["spec"]["containers"][0]
+    env_by_name = {e["name"]: e["value"] for e in container["env"] if "value" in e}
+
+    # The broker reads "False" as false (test_db_broker's pool_pre_ping tests).
+    assert env_by_name["MODULITH_BROKER_POOL_PRE_PING"] == "False"
+
+
 def test_render_manifests_drops_unknown_and_credential_like_broker_options() -> None:
     cfg = _cfg(
         broker_options={

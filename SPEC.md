@@ -804,6 +804,7 @@ When the runtime binds the store from `outbox_url`, it validates these keys and 
 | `retry_stale_seconds` | 30 | minimum age of a record before the retry loop picks it up |
 | `max_retry_backoff_seconds` | 300 | cap on the backoff between attempts at one record |
 | `sqlite_wal` | unset | `true` puts a SQLite `outbox_url` database in WAL journal mode; any other database ignores it |
+| `pool_pre_ping` | `true` | a PostgreSQL or MySQL `outbox_url` engine tests a pooled connection at checkout and replaces one the server has closed; `false` turns that off; SQLite ignores it |
 
 Any other key in the table is rejected at startup with a `ConfigurationError` that lists the valid keys and suggests the closest one. An application that binds its own store passes the same settings to `outbox.configure(...)` as keyword arguments.
 

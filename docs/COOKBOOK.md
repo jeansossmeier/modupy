@@ -782,7 +782,12 @@ def enable_wal(dbapi_connection, _record):
     cursor.close()
 ```
 
-A key outside these eight and `sqlite_wal` is rejected with a
+`pool_pre_ping` is not a `configure()` setting either: on a PostgreSQL or
+MySQL `outbox_url`, the engine the runtime builds tests a pooled connection
+each time it takes one and replaces one the server has closed. `false` turns
+that off, so the first sweep after a database restart fails; SQLite ignores it.
+
+A key outside these eight, `sqlite_wal` and `pool_pre_ping` is rejected with a
 `ConfigurationError` that lists the valid keys and suggests the closest one. A store you
 bind yourself with `outbox.configure()` takes the eight settings as keyword
 arguments instead.

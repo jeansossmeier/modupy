@@ -275,13 +275,13 @@ retry, dead-letter and completion keys (``claim_strategy``,
 ``claim_lease_seconds``, ``claim_batch_size``,
 ``dead_letter_after_attempts``, ``retry_interval_seconds``,
 ``retry_stale_seconds``, ``max_retry_backoff_seconds`` and
-``completion_mode``) and ``sqlite_wal`` are validated, and the runtime
-applies them only when it binds the outbox store from ``outbox_url``.
-Any other key in ``outbox_options`` is rejected with a
+``completion_mode``), ``sqlite_wal`` and ``pool_pre_ping`` are validated,
+and the runtime applies them only when it binds the outbox store from
+``outbox_url``. Any other key in ``outbox_options`` is rejected with a
 ``ConfigurationError`` that lists the valid keys and suggests the closest one. An
 application that binds its own store passes the outbox settings to
 ``modulith.builtin.outbox.configure()`` as keyword arguments, and sets
-the journal mode on its own engine.
+the journal mode and connection test on its own engine.
 
 ### `bootstrap`
 
