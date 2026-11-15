@@ -77,6 +77,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import types
 import typing
 import warnings
@@ -393,6 +394,10 @@ _subclass_memo: contextvars.ContextVar[dict[tuple[type, str], type | None] | Non
 
 # Live classes that still shared a tag after the gc cycle a decode ran for them.
 _collected_ties: weakref.WeakSet[type] = weakref.WeakSet()
+# Held while a tag's classes are looked up and collected for, so a thread that
+# waited sees what the holder collected for and holds none of them during its
+# cycle. Reentrant: a finalizer that cycle runs may decode.
+_tie_lock = threading.RLock()
 
 
 def _tagged_subclasses(base: type, tag: str) -> list[type]:
@@ -451,8 +456,9 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     one ``@dataclass(slots=True)`` replaced is never built, and the class the
     tag's module binds under its qualname is, as the top-level ``event_type``
     resolves; with none bound there, one gc cycle frees any that only linger
-    (a class made again and dropped), at most once per set of live classes so
-    a repeated tag cannot make every decode collect.
+    (a class made again and dropped), at most once per set of live classes,
+    also when threads decode it at once, so a repeated tag cannot make every
+    decode collect.
     Several still alive then raise ``ValueError``: decoding one of them
     silently could hand back the wrong class.
 
@@ -463,13 +469,14 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     memo = _subclass_memo.get()
     if memo is not None and (base, tag) in memo:
         return memo[(base, tag)]
-    matches = _bound_first(_tagged_subclasses(base, tag))
-    if len(matches) > 1 and not _collected_ties.issuperset(matches):
-        del matches  # so the collection can free a lingering one
-        gc.collect()
+    with _tie_lock:
         matches = _bound_first(_tagged_subclasses(base, tag))
-        if len(matches) > 1:
-            _collected_ties.update(matches)
+        if len(matches) > 1 and not _collected_ties.issuperset(matches):
+            del matches  # so the collection can free a lingering one
+            gc.collect()
+            matches = _bound_first(_tagged_subclasses(base, tag))
+            if len(matches) > 1:
+                _collected_ties.update(matches)
     if len(matches) > 1:
         raise ValueError(
             f"nested type tag {tag!r} is carried by {len(matches)} subclasses of "

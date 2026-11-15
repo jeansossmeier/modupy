@@ -1536,6 +1536,53 @@ def test_a_tag_two_live_classes_carry_costs_one_gc_cycle_however_often_it_is_dec
     assert len(collections) == 1
 
 
+def test_a_tag_two_live_classes_carry_costs_one_gc_cycle_when_threads_first_decode_it_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Threads decoding the tag at the same time each found it not yet
+    collected for and each ran a gc cycle of its own."""
+    import threading
+    import time
+
+    twins = [_make_twin(), _make_twin()]
+    payload = (
+        b'{"twin":{"__modulith_union_type__":"' + _fqcn(twins[0]).encode() + b'","value":{"x":1}}}'
+    )
+    collect = gc.collect
+    collections: list[object] = []
+    threads = 8
+
+    def counting_collect(*args: int) -> int:
+        collections.append(args)
+        if len(collections) == 1:  # the first cycle waits for any other to start
+            deadline = time.monotonic() + 0.5
+            while len(collections) < threads and time.monotonic() < deadline:
+                time.sleep(0.001)
+        return collect(*args)
+
+    monkeypatch.setattr(gc, "collect", counting_collect)
+    serializer = JsonEventSerializer(allowed_event_types=[TwinHolder])
+    start = threading.Barrier(threads)
+    errors: list[BaseException] = []
+
+    def decode() -> None:
+        start.wait()
+        try:
+            serializer.deserialize(payload, _fqcn(TwinHolder))
+        except BaseException as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=decode) for _ in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+
+    assert len(errors) == threads
+    assert all("carried by 2 subclasses" in str(error) for error in errors), errors
+    assert len(collections) == 1
+
+
 @dataclass
 class FanBase:
     x: int = 0
