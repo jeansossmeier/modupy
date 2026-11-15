@@ -2944,3 +2944,46 @@ def test_a_function_named_by_an_attribute_of_the_module_may_rebind_a_marker(
     )
 
     assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Alpha"]
+
+
+def test_a_read_the_follow_limit_cut_is_kept_for_reads_that_start_as_deep(
+    make_fake_app, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Twenty files of ``orders`` subclass a model 101 re-exports away, one
+    past the limit. An answer the cut changed was never kept, so each file
+    read the whole chain again, and on an app whose files share a chain
+    past the limit verify ran several times slower than one under it. Read
+    again from as deep, it gives the same answer, so it is kept for that."""
+    lib = {f"lib/x{i}.py": f"from .x{i + 1} import M\n" for i in range(100)}
+    lib["lib/x100.py"] = "from pydantic import BaseModel\nclass M(BaseModel): ...\n"
+    asker = (
+        "from typing import Annotated\nfrom fastapi import Depends\n"
+        "from fakeapp.inventory.models import Alpha\nfrom fakeapp.lib.x0 import M\n\n"
+        "class Params(M):\n    alpha: Annotated[Alpha, Depends()]\n"
+    )
+    lookups = 0
+    real_lookup = verifier._Names._lookup
+
+    def counting(self: verifier._Names, *args: object) -> object:
+        nonlocal lookups
+        lookups += 1
+        return real_lookup(self, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(verifier._Names, "_lookup", counting)
+
+    with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
+        violations = _orders_violations(
+            make_fake_app,
+            asker,
+            extra_files={
+                **lib,
+                "lib/__init__.py": "",
+                **{f"orders/r{n}.py": asker for n in range(1, 20)},
+            },
+        )
+
+    assert [v.message.split(" from ")[0] for v in violations] == [
+        "orders imports type(s) Alpha"
+    ] * 20
+    assert len([r for r in caplog.records if "past the limit" in r.getMessage()]) == 1
+    assert lookups < 400

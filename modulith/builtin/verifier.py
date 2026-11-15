@@ -1663,8 +1663,8 @@ class _Run:
     files the read under way is inside, and whether one went past
     ``_FOLLOW_LIMIT``; and, for the answers the files keep (see ``recall``),
     the reads under way, numbered as they start (``frame`` is the innermost),
-    the first of them the read at hand met an answer of (``low``, 0 once it
-    was cut) and the deepest it went (``high``)."""
+    the first of them the read at hand met an answer of (``low``), whether it
+    met the cut (``met_cut``) and the deepest it went (``high``)."""
 
     files: dict[str, _Names | None] = field(default_factory=dict)
     paths: dict[str, Path | None] = field(default_factory=dict)
@@ -1673,6 +1673,7 @@ class _Run:
     frames: int = 0
     frame: int = 0
     low: int = sys.maxsize
+    met_cut: bool = False
     high: int = 0
 
     def recall(self, memo: dict[_K, tuple[_T, int, int]], key: _K) -> tuple[bool, _T | None]:
@@ -1680,7 +1681,9 @@ class _Run:
         that answer: ``(answer, frame, 0)`` is one the read numbered *frame*,
         still under way, gave (None while it reads it, which ends a cycle);
         ``(answer, 0, height)`` one kept for the run, which it read *height*
-        files deep, taken unless reading it again from here would be cut."""
+        files deep, taken unless reading it again from here would be cut;
+        ``(answer, 0, -1 - depth)`` one the cut changed, taken by a read that
+        starts *depth* files deep, which reading it again would give."""
         if (entry := memo.get(key)) is None:
             return False, None
         answer, frame, height = entry
@@ -1688,30 +1691,44 @@ class _Run:
             if frame != self.frame:
                 self.low = min(self.low, frame)
             return True, answer
+        if height < 0:
+            if self.depth != -1 - height:
+                return False, None
+            self.met_cut = True
+            return True, answer
         if self.depth + height > _FOLLOW_LIMIT:
             return False, None
         self.high = max(self.high, self.depth + height)
         return True, answer
 
-    def enter(self, name: str, where: str, *, counts: bool = True) -> tuple[int, ...] | None:
+    def enter(
+        self, name: str, where: str, *, counts: bool = True
+    ) -> tuple[int, int, int, int, bool] | None:
         """Start a read of *name* in *where*, one more file deep when it
         *counts*, and return what ``leave`` restores; past ``_FOLLOW_LIMIT``,
         warn once and return None."""
-        outer = self.frame, self.low, self.high, self.depth
+        outer = self.frame, self.low, self.high, self.depth, self.met_cut
         if counts and not self.deeper(name, where):
-            self.low = 0  # an answer the cut changed is never kept
+            self.met_cut = True
             return None
         self.frames += 1
-        self.frame, self.low, self.high = self.frames, sys.maxsize, self.depth
+        self.frame, self.low, self.high, self.met_cut = self.frames, sys.maxsize, self.depth, False
         return outer
 
-    def leave(self, outer: tuple[int, ...]) -> int | None:
+    def leave(self, outer: tuple[int, int, int, int, bool]) -> int | None:
         """End the read under way: how many files deep it went, to keep its
-        answers with, or None when they depend on a read still under way
-        (one of a cycle, read again each time) or on the cut."""
-        frame, low, high, depth = outer
-        keep = self.high - depth if self.low > self.frame else None
+        answers with, ``-1 - depth`` when the cut changed them (the read
+        started *depth* files deep; see ``recall``), or None when they depend
+        on a read still under way (one of a cycle, read again each time)."""
+        frame, low, high, depth, met_cut = outer
+        if self.low <= self.frame:
+            keep = None
+        elif self.met_cut:
+            keep = -1 - depth
+        else:
+            keep = self.high - depth
         self.frame, self.low, self.high = frame, min(low, self.low), max(high, self.high)
+        self.met_cut = met_cut or self.met_cut
         self.depth = depth
         return keep
 
@@ -2047,12 +2064,13 @@ class _Names(ast.NodeVisitor):
                 holds is None and found.package == module and self.loads(f"{module}.{name}", number)
             )
             kept = not listed and name in found._maybe_deleted
-            low, run.low = run.low, sys.maxsize
+            low, met_cut, run.low, run.met_cut = run.low, run.met_cut, sys.maxsize, False
             if listed:
                 result = self._import(".".join([module, *parts]), module.count(".") + 1, number)
             else:
                 result = found._module_lookup(tuple(parts), kept)
-            cycle, run.low = 0 < run.low <= run.frame, min(low, run.low)
+            cycle = 0 < run.low <= run.frame and not run.met_cut
+            run.low, run.met_cut = min(low, run.low), met_cut or run.met_cut
             held = listed or holds is not None
             if (result is None and cycle) or (
                 not held and (result is None or name in found.module.others)
@@ -2089,8 +2107,9 @@ class _Names(ast.NodeVisitor):
         self, parts: tuple[str, ...], kept: bool = False
     ) -> str | tuple[_Names, _Scope, str] | None:
         """``_lookup`` of *parts* in the module's scope (*kept* as there),
-        kept for the verify run unless it depends on a lookup still under way
-        or on the cut (see ``_Run.recall``): None while it is being read,
+        kept for the verify run unless it depends on a lookup still under way,
+        and if the cut changed it, for lookups that start as deep (see
+        ``_Run.recall``): None while it is being read,
         which ends a cycle of imports, and past ``_FOLLOW_LIMIT`` files, which
         leaves the name unknown."""
         run, key = self.run, (kept, parts)
