@@ -331,11 +331,25 @@ _CONNECTING_PACKAGES = {
 
 
 def _runs_application_code(frames: list[tuple[str, str]]) -> bool:
-    """Whether the innermost frame outside the standard library belongs to
-    none of ``_CONNECTING_PACKAGES``, as when the application's ``connect``
-    or ``do_connect`` listener raises, however SQLAlchemy calls it. A refused
+    """Whether the application's code ran: a listener SQLAlchemy dispatched
+    belongs to none of ``_CONNECTING_PACKAGES``, as when the application's
+    ``connect`` listener runs SQL that fails in the driver, or the innermost
+    frame outside the standard library does, as when its ``connect`` or
+    ``do_connect`` listener raises, however SQLAlchemy calls it. A refused
     connection raises in the driver, even through a package that wraps the
     driver's connect function, as instrumentation libraries do."""
+    dispatching = False
+    for module, _ in frames:
+        package = module.partition(".")[0]
+        if package in sys.stdlib_module_names:
+            continue
+        if module.startswith("sqlalchemy.event."):
+            dispatching = True
+        # SQLAlchemy may wrap a listener in a helper of its own (once=True).
+        elif not module.startswith("sqlalchemy.util."):
+            if dispatching and package not in _CONNECTING_PACKAGES:
+                return True
+            dispatching = False
     for module, _ in reversed(frames):
         package = module.partition(".")[0]
         if package not in sys.stdlib_module_names:

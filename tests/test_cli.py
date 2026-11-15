@@ -3167,6 +3167,9 @@ def _undefined_helper() -> None:
         ("checkout", {}, "plain"),
         ("connect", {}, "helper"),
         ("connect", {}, "wraps"),
+        ("connect", {}, "sql"),
+        ("connect", {"once": True}, "sql"),
+        ("first_connect", {}, "sql"),
     ],
     ids=[
         "connect",
@@ -3178,6 +3181,9 @@ def _undefined_helper() -> None:
         "pool-checkout",
         "helper",
         "wraps",
+        "sql",
+        "connect-once-sql",
+        "first-connect-sql",
     ],
 )
 def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
@@ -3187,17 +3193,21 @@ def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
     hook) or ``do_connect`` one (SQLAlchemy's hook for a fresh token) runs
     while a connection opens, but its error is the application's bug, not a
     database that could not be reached, however SQLAlchemy calls it
-    (``once=True`` and ``named=True`` wrap it in SQLAlchemy helpers) and
-    wherever in the application's code it raises."""
+    (``once=True`` and ``named=True`` wrap it in SQLAlchemy helpers),
+    wherever in the application's code it raises, and when its own SQL
+    fails in the driver."""
     import functools
 
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
+    from sqlalchemy.exc import DBAPIError
     from sqlalchemy.pool import Pool
 
-    def hook(*_args: object, **_kwargs: object) -> None:
+    def hook(*args: Any, **_kwargs: object) -> None:
         if style == "helper":
             _undefined_helper()
+        if style == "sql":
+            args[0].cursor().execute("SELECT nosuchfunc()")
         raise NameError("name 'undefined_helper' is not defined")
 
     def wrapper(*args: object, **kwargs: object) -> None:
@@ -3211,7 +3221,8 @@ def test_a_bug_in_the_application_s_connect_listener_keeps_its_traceback(
     finally:
         event.remove(target, identifier, listener)
 
-    assert isinstance(result.exception, NameError), result.output
+    expected = DBAPIError if style == "sql" else NameError
+    assert isinstance(result.exception, expected), result.output
     assert "could not reach" not in result.output
 
 
