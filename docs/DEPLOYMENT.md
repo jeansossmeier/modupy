@@ -533,7 +533,9 @@ connection or the loop closed with one checked out. On a SQLAlchemy or Python
 release that lacks the private internals these pools need, the store logs a
 WARNING naming the release and the internal, and its calls from every loop
 share the engine's pool, as in 0.13.2. Each loop other than the first can
-hold up to `pool_size + max_overflow` more connections on the server. The
+hold up to `pool_size + max_overflow` more connections on the server, and
+twice that with `claim_strategy="advisory_lock"`, whose lock connections
+come from a lock pool of that loop's own, of the same size. The
 store frees the idle connections of a closed loop's pools that no loop takes
 over the next time it makes pools for a loop, and when it is disposed: their
 asyncpg and aiomysql sessions end at once, and each socket's file descriptor

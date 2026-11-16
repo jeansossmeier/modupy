@@ -395,7 +395,9 @@ before you flush, as `place_order` in the
     on that loop the next time that loop runs, or, if that loop is closed,
     dropped so that its socket closes when Python frees it. psycopg and
     SQLite connections work from any loop. The store's own calls from the
-    daemon loop take connections from a pool of that loop's own. The
+    daemon loop take connections from a pool of that loop's own, and with
+    `claim_strategy="advisory_lock"` its lock connections from a lock pool
+    of its own. The
     application's own sessions on the engine still share its pool: on every
     driver, once every pooled connection is checked out, a session that
     waits for one after another loop already has raises `RuntimeError:
