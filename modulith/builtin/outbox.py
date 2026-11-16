@@ -2229,8 +2229,11 @@ async def _dispose_owned_resources(task_loop: asyncio.AbstractEventLoop | None) 
     store, engine = owned
 
     async def dispose() -> None:
-        await store.dispose()
+        # The engine first: until the store is disposed, its pool listeners close a
+        # connection another loop opened (publish_sync()'s) on that loop.
+        await store.wait_for_dispatch()
         await engine.dispose()
+        await store.dispose()
 
     if task_loop is None or task_loop is asyncio.get_running_loop():
         await dispose()

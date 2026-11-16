@@ -306,13 +306,15 @@ async def lifespan(app: FastAPI):
     bootstrap()  # the sweep dispatches nothing until the runtime is bootstrapped
     outbox.start()  # crash-recovery sweep + retry loop on the server's loop
     yield
-    # Teardown order matters: drain/unregister the store's after-commit hook
-    # (store.dispose) BEFORE outbox.shutdown() stops the retry loop, and
-    # dispose the engine LAST — both prior steps still need it to flush
-    # in-flight dispatches and let the sweep in progress finish.
-    await store.dispose()
+    # Teardown order matters: drain the store's in-flight after-commit
+    # dispatches BEFORE outbox.shutdown() stops the retry loop (both still
+    # need the engine), close the engine's pool while the store still closes
+    # each connection on the event loop that opened it, and dispose the store,
+    # which unregisters its after-commit hook, last.
+    await store.wait_for_dispatch()
     await outbox.shutdown()
     await async_engine.dispose()
+    await store.dispose()
 
 
 app = FastAPI(lifespan=lifespan)  # or your own ASGI app with an equivalent shutdown hook
@@ -484,8 +486,11 @@ ignored in: <function Connection.__del__ ...>`, ending in `RuntimeError: Event
 loop is closed`, on stderr, because aiomysql tries to close the socket through
 its closed loop; the socket and the server session close all the same. This
 holds for every
-connection of the store's engine, the application's own sessions on it
-included, from the moment the store is created until it is disposed, and it
+connection of the store's engine, the application's own sessions on it and
+the connections it used before it created the store included, from the moment
+the store is created until it is disposed (on a pool other than SQLAlchemy's
+`AsyncAdaptedQueuePool` or `NullPool`, a WARNING says the store cannot see
+those earlier connections: create the store first there), and it
 costs a new connection each time a call would have taken one another loop
 opened. The new connection takes the old one's place in the pool, so the pool
 stays within `pool_size + max_overflow` and no call waits for a free
@@ -501,15 +506,21 @@ a SQLAlchemy warning. SQLAlchemy sets up an engine's first connection under
 a lock that belongs to the loop opening it: a call from another loop that
 opens a connection before that setup has finished can hang, so let the
 engine's first call finish on one loop before other loops use it. psycopg
-connections work from any loop. On SQLite,
-connections work from any loop, but the pool's wait queue belongs to the first
-loop that ever waited for a free connection. Another loop that later has to
-wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
-waiting happens only once every pooled and overflow connection is checked
-out, so the SQLite failure depends on load. modupy logs one warning the first
-time a store call comes from a loop other than the first one that called the
-store. Keep every publish for one outbox engine on one loop; a larger pool only
-delays the SQLite failure. Unlike the outbox store,
+and SQLite connections work from any loop. On every driver, SQLite included,
+the pool's wait queue belongs to the first loop that ever waited for a free
+connection. Another loop that later has to wait raises `RuntimeError: <Queue>
+is bound to a different event loop`, or stalls for up to `pool_timeout`
+before the call goes ahead. Waiting happens only once every pooled and
+overflow connection is checked out, so both depend on load. modupy logs one
+warning the first time a store call comes from a loop other than the first
+one that called the store. Keep every publish for one outbox engine on one
+loop; a pool large enough that no call ever waits avoids both, and short of
+that a larger pool only makes them rarer. `outbox.shutdown()` closes the
+pool of the engine built from `outbox_url` before it disposes the store, so
+with asyncpg, aiomysql or asyncmy each connection, `publish_sync()`'s
+included, is closed on its own loop; for a store you bind yourself, dispose
+the engine before the store, as the lifespan under **Wiring the store
+yourself** does. Unlike the outbox store,
 the database broker hands a call from another loop to the loop that owns its
 engine; see [A. SQLite Database Broker](#a-sqlite-database-broker-zero-infrastructure).
 This also applies to the store bound from `outbox_url`.

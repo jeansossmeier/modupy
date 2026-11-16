@@ -333,6 +333,23 @@ def _missing_pre_ping_internal(pool: Any) -> str | None:
     return None
 
 
+def _idle_records(pool: Any) -> list[Any] | None:
+    """The records of the connections idle in ``pool``, or None where the store
+    cannot reach them: an ``AsyncAdaptedQueuePool`` keeps them in the asyncio
+    queue it makes at its first check-in, and a ``NullPool`` keeps none."""
+    from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
+
+    if isinstance(pool, NullPool):
+        return []
+    try:
+        if isinstance(pool, AsyncAdaptedQueuePool):
+            queue = vars(pool._pool).get("_queue")
+            return [] if queue is None else list(queue._queue)
+    except (AttributeError, TypeError):
+        pass
+    return None
+
+
 def _other_loop(dbapi_connection: Any) -> asyncio.AbstractEventLoop | None:
     """The loop a loop-bound driver's connection belongs to, when that is not
     the running loop. asyncpg, aiomysql and asyncmy connections keep that loop
@@ -939,6 +956,17 @@ class PostgresPublicationStore:
                 )
             if not any(s._pool_listener_target is engine.sync_engine for s in _store_stack):
                 self._add_pool_listeners()
+                idle = _idle_records(pool) if self._pre_ping else []
+                if idle is None:
+                    logger.warning(
+                        "the outbox store cannot reach the idle connections in the engine's %s, so "
+                        "one the application used before it created the store gets "
+                        "pool_pre_ping's connection test from whichever loop takes it "
+                        "next; create the store before the engine's first connection",
+                        type(pool).__name__,
+                    )
+                for record in idle or ():
+                    self._mark_fresh(record)
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite
         # (tests) has no row locking and would reject the clause, so gate on it.
         self._supports_skip_locked = engine.dialect.name == "postgresql"
@@ -974,7 +1002,11 @@ class PostgresPublicationStore:
         _hook_installed = True
 
     def _pool_listeners(self) -> tuple[tuple[str, Any], ...]:
-        return (("checkout", self._keep_to_own_loop), ("close", self._close_on_its_loop))
+        return (
+            ("checkout", self._keep_to_own_loop),
+            ("checkin", self._mark_checked_in),
+            ("close", self._close_on_its_loop),
+        )
 
     def _keep_to_own_loop(
         self, dbapi_connection: Any, connection_record: Any, connection_proxy: Any
@@ -992,15 +1024,26 @@ class PostgresPublicationStore:
         if _other_loop(dbapi_connection) is not None:
             raise DisconnectionError("the connection belongs to another event loop")
         if self._pre_ping:
-            info = connection_record.info
             dialect = self._engine.dialect
             # The ping the pool's own pre-ping makes; early 2.0 releases have only do_ping.
             ping = getattr(dialect, "_do_ping_w_event", dialect.do_ping)
-            if info.get(_HANDED_OUT) and not ping(dbapi_connection):
+            if connection_record.info.get(_HANDED_OUT) and not ping(dbapi_connection):
                 raise InvalidatePoolError()
-            info[_HANDED_OUT] = True
-            connection_record.fresh = True
-            self._marked_fresh.add(connection_record)
+            self._mark_fresh(connection_record)
+
+    def _mark_checked_in(self, dbapi_connection: Any, connection_record: Any) -> None:
+        """Pool ``checkin`` listener with ``pool_pre_ping``: a connection the
+        application took before the store existed passed no checkout listener,
+        so SQLAlchemy would ping it from whichever loop takes it next."""
+        if self._pre_ping and dbapi_connection is not None:
+            self._mark_fresh(connection_record)
+
+    def _mark_fresh(self, connection_record: Any) -> None:
+        """Have ``_keep_to_own_loop`` ping the connection at its next checkout,
+        after the loop check, in place of SQLAlchemy's ping before it."""
+        connection_record.info[_HANDED_OUT] = True
+        connection_record.fresh = True
+        self._marked_fresh.add(connection_record)
 
     def _close_on_its_loop(self, dbapi_connection: Any, connection_record: Any) -> None:
         """Pool ``close`` listener for a loop-bound driver: the pool closes a
@@ -1061,12 +1104,14 @@ class PostgresPublicationStore:
         opened: the call gets a new connection, and the other loop's
         connection is closed on that loop the next time that loop runs, or, if
         that loop is closed, dropped so that its socket closes when Python
-        frees it (see ``_keep_to_own_loop``). On SQLite the ``AsyncAdaptedQueue`` binds to
-        whichever loop first blocks on it, and another loop that later waits
-        for a free connection raises ``RuntimeError: <Queue ...> is bound to a
-        different event loop``. The warning, the first time a store call comes
-        from a loop other than the first one that made a store call, surfaces
-        those costs early instead of leaving them to opaque failures.
+        frees it (see ``_keep_to_own_loop``). On every driver, SQLite included,
+        SQLAlchemy's ``AsyncAdaptedQueue`` binds to whichever loop first waits
+        on it, and another loop that later waits for a free connection raises
+        ``RuntimeError: <Queue ...> is bound to a different event loop`` or
+        stalls for up to ``pool_timeout`` before it goes ahead. The warning,
+        the first time a store call comes from a loop other than the first one
+        that made a store call, surfaces those costs early instead of leaving
+        them to opaque failures.
         """
         loop = asyncio.get_running_loop()
         if self._used_loop_ref is None:
@@ -1086,9 +1131,10 @@ class PostgresPublicationStore:
                 "does not hand calls to the loop that owns its engine. Through "
                 "asyncpg, aiomysql or asyncmy, a call opens a new connection "
                 "instead of taking one another loop opened, so each switch costs "
-                "a connection; on SQLite, a loop that has to wait for a free "
+                "a connection; on any driver, a loop that has to wait for a free "
                 "connection after another loop did raises 'Queue is bound to a "
-                "different event loop'. Keep every publish and dispatch for one "
+                "different event loop' or stalls for up to pool_timeout. Keep "
+                "every publish and dispatch for one "
                 "store on one loop (await publish() rather than publish_sync())."
             )
             self._cross_loop_warned = True

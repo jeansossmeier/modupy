@@ -393,11 +393,11 @@ before you flush, as `place_order` in the
     the pool never hands a call a connection that another event loop opened:
     the call gets a new connection, and the other loop's connection is closed
     on that loop the next time that loop runs, or, if that loop is closed,
-    dropped so that its socket closes when Python frees it. psycopg
-    connections work from any loop. On SQLite,
-    connections work from any loop, but once every pooled connection is
-    checked out, a loop that waits for one after another loop already has
-    raises `RuntimeError: <Queue> is bound to a different event loop`.
+    dropped so that its socket closes when Python frees it. psycopg and
+    SQLite connections work from any loop. On every driver, once every
+    pooled connection is checked out, a loop that waits for one after
+    another loop already has raises `RuntimeError: <Queue> is bound to a
+    different event loop` or stalls for up to `pool_timeout`.
   - **Database broker:** the broker never shares its pool across loops. It
     submits a call from another loop to the loop that first used it and runs
     the call there, so that loop must stay running and unblocked.
