@@ -1656,6 +1656,74 @@ def test_a_decode_needing_no_gc_cycle_runs_while_another_thread_s_cycle_waits_fo
     assert "carried by 2 subclasses" in str(outcomes[1])
 
 
+def test_threads_waiting_for_a_gc_cycle_wake_when_the_lookup_after_it_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The thread that ran the cycle looks the tag's classes up again before it
+    marks the cycle done. A ``KeyboardInterrupt`` in that lookup left the cycle
+    marked running for good: every thread decoding a tied tag, then or later,
+    waited for it forever."""
+    import threading
+
+    from modulith import serializers
+
+    twins = [_make_twin(), _make_twin()]
+    payload = (
+        b'{"twin":{"__modulith_union_type__":"' + _fqcn(twins[0]).encode() + b'","value":{"x":1}}}'
+    )
+    # Put back at teardown, so a cycle left marked running cannot hang later tests.
+    monkeypatch.setattr(serializers, "_collecting", None)
+    lookup, collect = serializers._tagged_subclasses, gc.collect
+    first: list[int] = []
+    calls: dict[int, int] = {}
+    collecting, other_looked = threading.Event(), threading.Event()
+
+    def lookup_raising_after_the_cycle(base: type, tag: str) -> list[type]:
+        me = threading.get_ident()
+        calls[me] = calls.get(me, 0) + 1
+        if me != first[0]:
+            other_looked.set()
+        elif calls[me] == 2:  # the first thread's lookup after its cycle
+            raise KeyboardInterrupt
+        return lookup(base, tag)
+
+    def collect_once_another_thread_looked(*args: int) -> int:
+        if threading.get_ident() == first[0]:
+            collecting.set()
+            other_looked.wait(5)
+        return collect(*args)
+
+    monkeypatch.setattr(serializers, "_tagged_subclasses", lookup_raising_after_the_cycle)
+    monkeypatch.setattr(gc, "collect", collect_once_another_thread_looked)
+    serializer = JsonEventSerializer(allowed_event_types=[TwinHolder])
+    outcomes: dict[str, BaseException] = {}
+
+    def decode(name: str) -> None:
+        if name == "first":
+            first.append(threading.get_ident())
+        try:
+            serializer.deserialize(payload, _fqcn(TwinHolder))
+        except BaseException as exc:
+            outcomes[name] = exc
+
+    cycle = threading.Thread(target=decode, args=("first",), daemon=True)
+    cycle.start()
+    assert collecting.wait(5)
+    waiter = threading.Thread(target=decode, args=("waiter",), daemon=True)
+    waiter.start()
+    cycle.join(10)
+    waiter.join(10)
+    later = threading.Thread(target=decode, args=("later",), daemon=True)
+    later.start()
+    later.join(10)
+
+    assert not cycle.is_alive()
+    assert isinstance(outcomes["first"], KeyboardInterrupt)
+    assert not waiter.is_alive() and not later.is_alive()
+    assert "carried by 2 subclasses" in str(outcomes["waiter"])
+    assert "carried by 2 subclasses" in str(outcomes["later"])
+
+
 @dataclass
 class FanBase:
     x: int = 0

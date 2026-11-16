@@ -530,13 +530,14 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
             continue
         try:
             gc.collect()
-        finally:
             with _tie_lock:
                 matches = _bound_first(_tagged_subclasses(base, tag))
                 if len(matches) > 1:
                     _collected_ties.update(matches)
-                _collecting = None
-                cycle.set()
+        finally:
+            # Whatever raised, threads waiting for this cycle wake and look again.
+            _collecting = None
+            cycle.set()
         break
     if len(matches) > 1:
         raise ValueError(
