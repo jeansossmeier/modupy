@@ -530,6 +530,14 @@ events to the listener, with the value unchanged:
   field, item or key. 0.13.2 consumers on Python 3.14 delivered the next
   midnight and those on 3.11 to 3.13 raised; this release's consumers raise
   on every version (see below).
+- An event that nests itself through a union inside an abstract collection
+  (`kids: Sequence[Node | int]`, `Mapping[str, Node | int]`) more than 248
+  levels deep at the default recursion limit, or on Python 3.11 more than
+  198 levels through a `Sequence`. `serialize` raises `RecursionError` for
+  it, not `TypeError`. 0.13.2 wrote up to 495 levels (247 on 3.11) and its
+  consumers delivered the parsed JSON; this release decodes such items by
+  annotation, which takes more of the stack per level, so a consumer could
+  not decode a deeper one.
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 

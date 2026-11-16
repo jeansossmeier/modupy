@@ -44,9 +44,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
+import platform
 import re
 import threading
 import weakref
@@ -90,7 +92,11 @@ try:
     from sqlalchemy.dialects.mysql import LONGBLOB as MySQLLongBlob
     from sqlalchemy.dialects.sqlite import DATETIME as SQLiteDateTime
     from sqlalchemy.engine import Engine
-    from sqlalchemy.engine.base import OptionEngine
+
+    try:  # private; a release without it gets _missing_loop_pool_internal's WARNING
+        from sqlalchemy.engine.base import OptionEngine
+    except ImportError:
+        OptionEngine = None  # type: ignore[assignment,misc]
     from sqlalchemy.exc import DBAPIError, DisconnectionError, InvalidatePoolError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -420,11 +426,33 @@ def _terminate(dialect: Any, dbapi_connection: Any) -> None:
         logger.debug("closing a connection on its own event loop failed", exc_info=True)
 
 
-class _OwnPoolEngine(OptionEngine):
-    """An engine's dialect, URL, events and execution options over a pool of
-    its own; a plain ``OptionEngine`` uses the engine's pool."""
+if OptionEngine is not None:
 
-    pool = cast(Pool, None)  # set per instance, in place of the engine's
+    class _OwnPoolEngine(OptionEngine):
+        """An engine's dialect, URL, events and execution options over a pool
+        of its own; a plain ``OptionEngine`` uses the engine's pool."""
+
+        pool = cast(Pool, None)  # set per instance, in place of the engine's
+
+
+def _missing_loop_pool_internal(pool: Any) -> str | None:
+    """The first internal the pools of other loops (see ``_LoopPools``) need
+    that this SQLAlchemy or Python release lacks, or None: SQLAlchemy 2.0.0
+    to 2.1.8 on Python 3.11 to 3.14 have them all."""
+    if OptionEngine is None:
+        return "sqlalchemy.engine.base.OptionEngine"
+    try:
+        inspect.signature(_OwnPoolEngine).bind(pool, {})
+    except TypeError:
+        return "OptionEngine(proxied, execution_options)"
+    queue = getattr(pool, "_pool", None)
+    if queue is None:
+        return "sqlalchemy.pool.QueuePool._pool"
+    if not hasattr(type(queue), "_queue"):
+        return "sqlalchemy.util.queue.AsyncAdaptedQueue._queue"
+    if not hasattr(getattr(queue, "__dict__", {}).get("_queue", asyncio.Queue), "_loop"):
+        return "asyncio.Queue._loop"
+    return None
 
 
 def _lock_engine_of(sync_engine: Engine) -> AsyncEngine:
@@ -452,6 +480,13 @@ class _LoopPools:
 
     def _engines(self) -> list[AsyncEngine]:
         return [e for e in (self.engine, self._lock_engine) if e is not None]
+
+    def movable(self) -> bool:
+        """Whether another loop can take these pools over once theirs is
+        closed: none of their connections is checked out, and no loop ever
+        waited on their queues, which would bind them to that loop."""
+        pools = [cast(Any, engine.sync_engine.pool) for engine in self._engines()]
+        return all(p.checkedout() == 0 and _wait_queue_loop(p) is None for p in pools)
 
     async def dispose(self) -> None:
         """Close the idle connections, each on its own loop (see
@@ -1017,6 +1052,21 @@ class PostgresPublicationStore:
         self._pool_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._loop_pools: dict[asyncio.AbstractEventLoop, _LoopPools] = {}
         self._loop_pools_lock = threading.Lock()
+        self._no_loop_pools = False
+        if isinstance(engine.sync_engine.pool, AsyncAdaptedQueuePool):
+            missing = _missing_loop_pool_internal(engine.sync_engine.pool)
+            if missing is not None:
+                self._no_loop_pools = True
+                logger.warning(
+                    "SQLAlchemy %s on Python %s has no %s, so the outbox store's calls "
+                    "from every event loop share the engine's pool, as in 0.13.2: one "
+                    "from a second loop that has to wait for a free connection raises "
+                    "'Queue is bound to a different event loop' or stalls for up to "
+                    "pool_timeout",
+                    sqlalchemy_version,
+                    platform.python_version(),
+                    missing,
+                )
         # With a loop-bound driver, pool listeners keep every connection on
         # the engine (the store's and the application's own sessions) to the
         # loop that opened it; the lock pool copies them (see _keep_to_own_loop).
@@ -1213,7 +1263,10 @@ class PostgresPublicationStore:
                 "now used from another. The store's calls from another loop take "
                 "connections from a pool of that loop's own, so each such loop can "
                 "hold up to pool_size + max_overflow more connections on the "
-                "database server until it is closed or the store is disposed. The "
+                "database server, twice that with claim_strategy='advisory_lock', "
+                "until the store frees them after that loop is closed or when the "
+                "store is disposed; through asyncpg, aiomysql or asyncmy, a loop "
+                "that is stopped but not closed keeps them until it runs again. The "
                 "application's own sessions on this engine still share its pool: "
                 "one that has to wait for a free connection after another loop did "
                 "raises 'Queue is bound to a different event loop' or stalls for up "
@@ -1241,17 +1294,22 @@ class PostgresPublicationStore:
         one's whose calls the pool's wait queue does not refuse. Each other
         loop gets pools of its own: a copy of the engine (its dialect, URL,
         events and execution options) over a new pool of the same settings,
-        and a lock pool. The pools of a closed loop are freed when the store
-        next makes pools for a loop, and all of them when it is disposed. A
-        disposed store, and an engine whose pool is not a queue, use the
-        engine's pool."""
+        and a lock pool. With a driver whose connections work from any loop
+        (psycopg, SQLite), a new loop takes over a closed loop's pools when
+        ``_LoopPools.movable`` says it can, connections and all. The other
+        pools of a closed loop are freed when the store next makes pools for
+        a loop (see ``_LoopPools.terminate_idle``), and all of them when it is
+        disposed (see ``dispose``). A
+        disposed store, an engine whose pool is not a queue, and a release
+        without the internals these pools need (see
+        ``_missing_loop_pool_internal``) use the engine's pool."""
         self._check_cross_loop_usage()
         loop = asyncio.get_running_loop()
         ref = self._pool_loop_ref
         if ref is not None and ref() is loop:
             return None
         pool = self._engine.sync_engine.pool
-        if not isinstance(pool, AsyncAdaptedQueuePool):
+        if not isinstance(pool, AsyncAdaptedQueuePool) or self._no_loop_pools:
             return None
         with self._loop_pools_lock:
             own = self._loop_pools.get(loop)
@@ -1263,7 +1321,14 @@ class PostgresPublicationStore:
                 return None
             closed = [other for other in self._loop_pools if other.is_closed()]
             freed = [self._loop_pools.pop(other) for other in closed]
-            own = self._loop_pools[loop] = _LoopPools(self._engine)
+            own = None
+            if self._engine.dialect.driver not in _LOOP_BOUND_DRIVERS:
+                own = next((pools for pools in freed if pools.movable()), None)
+            if own is None:
+                own = _LoopPools(self._engine)
+            else:
+                freed.remove(own)
+            self._loop_pools[loop] = own
         for pools in freed:
             pools.terminate_idle()
         return own
@@ -2289,8 +2354,10 @@ class PostgresPublicationStore:
         already-disposed one). When no live store remains, unregisters the
         global after-commit listener so it stops firing on every commit in the
         host application and doesn't leak across process/test lifetimes. It
-        closes the pools the store made for its calls from other event loops;
-        the engine's own pool stays open.
+        closes the pools the store made for its calls from other event loops,
+        each connection on the loop that opened it, so a loop that is stopped
+        and not closed closes its asyncpg, aiomysql or asyncmy connections only
+        if it runs again; the engine's own pool stays open.
 
         Ordering hazard: dispose only after every session that publications
         were saved through has committed. A session that commits *after* the

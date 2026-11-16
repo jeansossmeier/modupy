@@ -1609,6 +1609,70 @@ async def test_the_pool_of_a_second_loop_keeps_the_engines_events_and_options(
         elsewhere.close()
 
 
+async def test_a_new_loop_takes_over_the_pools_and_connection_of_a_closed_one(
+    tmp_path: Path,
+) -> None:
+    """With psycopg or SQLite, whose connections work from any loop, each
+    short-lived loop (``asyncio.run`` per call) while the first loop stayed
+    open got pools of its own and opened a new connection: a psycopg store
+    call took 8.7 ms where 0.13.2 took 0.9 ms. A new loop now takes over the
+    pools of a closed one, and its idle connection."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'loops.db'}", poolclass=AsyncAdaptedQueuePool
+    )
+    connected: list[Any] = []
+    sa_event.listen(engine.sync_engine, "connect", lambda *args: connected.append(args[0]))
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    store = PostgresPublicationStore(engine=engine)
+    try:
+        assert await store.count_open() == 0
+        connected.clear()
+        for _ in range(3):
+            short = asyncio.new_event_loop()
+            assert _run_on_a_thread(short, store.count_open()) == 0
+            short.close()
+        assert len(connected) == 1
+        assert len(store._loop_pools) == 1
+    finally:
+        await store.dispose()
+        await engine.dispose()
+
+
+async def test_a_new_loop_leaves_a_closed_loop_the_pools_it_waited_on(tmp_path: Path) -> None:
+    """A pool's wait queue binds to the first loop that waits on it, so the
+    next loop does not take over the pools of a closed loop whose call had
+    to wait: it gets pools of its own, and its own calls that wait go ahead."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'loops.db'}",
+        poolclass=AsyncAdaptedQueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=5,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    store = PostgresPublicationStore(engine=engine)
+
+    async def two_at_once() -> list[int]:
+        return list(await asyncio.gather(store.count_open(), store.count_open()))
+
+    try:
+        assert await store.count_open() == 0
+        first = asyncio.new_event_loop()
+        assert _run_on_a_thread(first, two_at_once()) == [0, 0]
+        waited_on = store._loop_pools[first]
+        assert postgres_outbox._wait_queue_loop(waited_on.engine.sync_engine.pool) is first
+        first.close()
+        second = asyncio.new_event_loop()
+        assert _run_on_a_thread(second, two_at_once()) == [0, 0]
+        second.close()
+        assert store._loop_pools[second] is not waited_on
+    finally:
+        await store.dispose()
+        await engine.dispose()
+
+
 @pytest.mark.integration
 async def test_the_pools_of_other_loops_close_with_their_loop_and_with_the_store(
     postgres_url: str,
@@ -1673,13 +1737,83 @@ async def test_the_pools_of_other_loops_close_with_their_loop_and_with_the_store
         elsewhere.close()
 
 
+@pytest.mark.integration
+async def test_the_aiomysql_sessions_of_a_closed_loop_end_when_the_store_frees_its_pools(
+    mysql_url: str,
+) -> None:
+    """aiomysql closes a connection only through the loop that opened it. When
+    the store freed a closed loop's pools, as it next made pools for a loop or
+    was disposed, their server sessions stayed until the garbage collector
+    ran: 30 to 60 stayed after ``runtime.shutdown()`` in an application whose
+    short-lived loops called the store. The store now shuts their sockets
+    down, which ends each session at once."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.pool import NullPool
+
+    database = make_url(mysql_url).database
+    engine = create_async_engine(mysql_url, pool_size=1, max_overflow=0)
+    watcher = create_async_engine(mysql_url, poolclass=NullPool)
+
+    async def sessions_settle_at(expected: int) -> int:
+        count = -1
+        for _ in range(50):
+            async with watcher.connect() as conn:
+                count = (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM information_schema.processlist "
+                            "WHERE db = :db AND id <> CONNECTION_ID()"
+                        ),
+                        {"db": database},
+                    )
+                ).scalar_one()
+            if count == expected:
+                break
+            await asyncio.sleep(0.1)
+        return count
+
+    def on_a_short_loop() -> None:
+        thread = threading.Thread(target=asyncio.run, args=(store.count_open(),))
+        thread.start()
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    store = PostgresPublicationStore(engine=engine)
+    gc.collect()
+    gc.disable()  # the collector would end the sessions too
+    try:
+        assert await store.count_open() == 0
+        assert await sessions_settle_at(1) == 1
+        on_a_short_loop()
+        assert await sessions_settle_at(2) == 2
+        on_a_short_loop()  # frees the pools of the first short loop
+        assert await sessions_settle_at(2) == 2
+        await store.dispose()  # frees the second short loop's
+        assert await sessions_settle_at(1) == 1
+        await engine.dispose()
+        assert await sessions_settle_at(0) == 0
+    finally:
+        gc.enable()
+        await store.dispose()
+        await engine.dispose()
+        await watcher.dispose()
+
+
 async def test_a_pool_whose_idle_connections_the_store_cannot_reach_gets_a_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The store reaches the idle connections of an ``AsyncAdaptedQueuePool``
     through its queue. A release that keeps them elsewhere, or another pool
     class, gets a WARNING: a connection the application used before it
-    created the store is pinged by SQLAlchemy from whichever loop takes it."""
+    created the store is pinged by SQLAlchemy from whichever loop takes it.
+    Nor can it read the queue's loop, so the pools of other loops get the
+    WARNING of a release without their internals too."""
+    import platform
+
+    import sqlalchemy
+
     pytest.importorskip("asyncpg")
     engine = create_async_engine(_UNREACHABLE_ASYNCPG, pool_pre_ping=True)
     monkeypatch.delattr(engine.sync_engine.pool, "_pool")
@@ -1689,11 +1823,16 @@ async def test_a_pool_whose_idle_connections_the_store_cannot_reach_gets_a_warni
         assert [
             r.getMessage() for r in caplog.records if r.name == "modulith.adapters.postgres"
         ] == [
+            _SHARED_POOL_WARNING.format(
+                sqlalchemy.__version__,
+                platform.python_version(),
+                "sqlalchemy.pool.QueuePool._pool",
+            ),
             "the outbox store cannot reach the idle connections in the engine's "
             "AsyncAdaptedQueuePool, "
             "so one the application used before it created the store gets pool_pre_ping's "
             "connection test from whichever loop takes it next; create the store before "
-            "the engine's first connection"
+            "the engine's first connection",
         ]
     finally:
         monkeypatch.undo()
@@ -1902,6 +2041,166 @@ def test_the_installed_sqlalchemy_has_the_internals_the_store_pre_ping_uses() ->
     pytest.importorskip("asyncpg")
     engine = create_async_engine(_UNREACHABLE_ASYNCPG, pool_pre_ping=True)
     assert postgres_outbox._missing_pre_ping_internal(engine.sync_engine.pool) is None
+
+
+class _Without:
+    """Stands in for ``wrapped`` without its attribute ``name``."""
+
+    def __init__(self, wrapped: Any, name: str) -> None:
+        self._wrapped, self._name = wrapped, name
+
+    def __getattr__(self, name: str) -> Any:
+        if name == self._name:
+            raise AttributeError(name)
+        return getattr(self._wrapped, name)
+
+
+_SHARED_POOL_WARNING = (
+    "SQLAlchemy {} on Python {} has no {}, so the outbox store's calls from every event loop "
+    "share the engine's pool, as in 0.13.2: one from a second loop that has to wait for a "
+    "free connection raises 'Queue is bound to a different event loop' or stalls for up to "
+    "pool_timeout"
+)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "OptionEngine(proxied, execution_options)",
+        "sqlalchemy.util.queue.AsyncAdaptedQueue._queue",
+        "asyncio.Queue._loop",
+    ],
+)
+async def test_without_the_internals_of_other_loops_pools_the_store_shares_the_engines_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    missing: str,
+) -> None:
+    """The pools of a second loop's store calls copy the engine through
+    ``OptionEngine(proxied, execution_options)``, and the store reads which
+    loop the engine's wait queue is bound to through the asyncio queue
+    SQLAlchemy keeps as ``_queue`` and its ``_loop``. A release without one
+    got no WARNING: a changed ``OptionEngine`` failed every such call with
+    ``TypeError``, and with an unreadable wait queue the store went on as if
+    no loop had ever waited on it. Now the store names the release and the
+    internal in one WARNING, and every loop's calls share the engine's pool,
+    as in 0.13.2."""
+    import platform
+
+    import sqlalchemy
+
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'loops.db'}", poolclass=AsyncAdaptedQueuePool
+    )
+    async with engine.begin() as conn:  # makes the pool's asyncio queue
+        await conn.run_sync(Base.metadata.create_all)
+    pool = cast(Any, engine.sync_engine.pool)
+    if missing.startswith("OptionEngine"):
+
+        def changed(self: Any, proxied: Any, execution_options: Any, extra: Any) -> None:
+            raise AssertionError("never called")
+
+        monkeypatch.setattr(postgres_outbox._OwnPoolEngine, "__init__", changed)
+    elif missing.endswith("._queue"):
+        monkeypatch.setattr(pool, "_pool", _Without(pool._pool, "_queue"))
+    else:
+        monkeypatch.setitem(vars(pool._pool), "_queue", _Without(pool._pool._queue, "_loop"))
+    with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
+        store = PostgresPublicationStore(engine=engine)
+        elsewhere = asyncio.new_event_loop()
+        try:
+            assert await store.count_open() == 0
+            assert _run_on_a_thread(elsewhere, store.count_open()) == 0
+            assert store._loop_pools == {}
+        finally:
+            await store.dispose()
+            await engine.dispose()
+            elsewhere.close()
+    expected = _SHARED_POOL_WARNING.format(
+        sqlalchemy.__version__, platform.python_version(), missing
+    )
+    assert [r.getMessage() for r in caplog.records if " has no " in r.getMessage()] == [expected]
+
+
+def test_without_option_engine_the_adapter_imports_and_the_store_shares_the_engines_pool(
+    tmp_path: Path,
+) -> None:
+    """``sqlalchemy.engine.base.OptionEngine`` is private. A release without
+    it failed the adapter's import with "requires SQLAlchemy (async)". Run in
+    a subprocess, since the import has to happen without it."""
+    import platform
+    import subprocess
+    import sys
+    import textwrap
+
+    import sqlalchemy
+
+    code = textwrap.dedent(
+        """
+        import asyncio
+        import logging
+        import sys
+        import threading
+
+        import sqlalchemy.engine.base
+
+        del sqlalchemy.engine.base.OptionEngine
+        logging.basicConfig(level=logging.WARNING, format="%(message)s", stream=sys.stdout)
+
+        from sqlalchemy.ext.asyncio import create_async_engine
+        from sqlalchemy.pool import AsyncAdaptedQueuePool
+
+        from modulith.adapters.postgres_outbox import Base, PostgresPublicationStore
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{sys.argv[1]}", poolclass=AsyncAdaptedQueuePool
+        )
+
+        async def main():
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            store = PostgresPublicationStore(engine=engine)
+            await store.count_open()
+            box = []
+            thread = threading.Thread(target=lambda: box.append(asyncio.run(store.count_open())))
+            thread.start()
+            thread.join(30)
+            print("other loop", box, "pools", len(store._loop_pools))
+            await store.dispose()
+            await engine.dispose()
+
+        asyncio.run(main())
+        """
+    )
+    proc = subprocess.run(  # from tmp_path, so it imports the modulith this test does
+        [sys.executable, "-c", code, str(tmp_path / "loops.db")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+    lines = proc.stdout.splitlines()
+    assert lines[0] == _SHARED_POOL_WARNING.format(
+        sqlalchemy.__version__, platform.python_version(), "sqlalchemy.engine.base.OptionEngine"
+    )
+    assert lines[-1] == "other loop [0] pools 0"
+
+
+async def test_the_installed_sqlalchemy_has_the_internals_of_other_loops_pools(
+    tmp_path: Path,
+) -> None:
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'loops.db'}", poolclass=AsyncAdaptedQueuePool
+    )
+    try:
+        assert postgres_outbox._missing_loop_pool_internal(engine.sync_engine.pool) is None
+        async with engine.connect():  # makes the pool's asyncio queue
+            pass
+        assert postgres_outbox._missing_loop_pool_internal(engine.sync_engine.pool) is None
+    finally:
+        await engine.dispose()
 
 
 def test_a_driver_connection_without_a_loop_is_named_in_one_warning(

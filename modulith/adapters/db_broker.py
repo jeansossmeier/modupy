@@ -141,6 +141,7 @@ import math
 import os
 import random
 import re
+import socket
 import threading
 import traceback
 import weakref
@@ -715,6 +716,18 @@ async def _run_on_loop(
             future.cancel()
 
 
+def _socket_of(dbapi_connection: Any) -> Any:
+    """The socket under a driver connection's asyncio transport, or None:
+    aiomysql and asyncmy keep their stream writer as ``_writer``, asyncpg its
+    transport as ``_transport``."""
+    driver_connection = getattr(dbapi_connection, "driver_connection", None)
+    transport = getattr(getattr(driver_connection, "_writer", None), "transport", None)
+    if transport is None:
+        transport = getattr(driver_connection, "_transport", None)
+    get_extra_info = getattr(transport, "get_extra_info", None)
+    return None if get_extra_info is None else get_extra_info("socket")
+
+
 def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
     """Free what the idle connections of a pool whose event loop has stopped
     hold, at once rather than when the garbage collector next finds them.
@@ -723,8 +736,9 @@ def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
     finds, ``do_terminate`` outside a greenlet, which needs no running loop.
     aiosqlite stops the connection's thread and closes its database. asyncpg
     tells the server to end the session, but closes its socket through the
-    stopped loop, so the socket waits for the collector. aiomysql closes only
-    through that loop: its session and socket wait for the collector.
+    stopped loop. aiomysql closes only through that loop, so the socket is
+    shut down here, which ends its session. Each socket's file descriptor
+    still waits for the collector.
     """
     from sqlalchemy.util.queue import Empty
 
@@ -735,9 +749,13 @@ def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
         except Empty:
             return
         if record.dbapi_connection is not None:
+            sock = _socket_of(record.dbapi_connection)
             # The driver may then raise on the closed loop; nothing is left to undo.
             with suppress(Exception):
                 dialect.do_terminate(record.dbapi_connection)
+            if sock is not None:
+                with suppress(OSError):  # such as one the server already closed
+                    sock.shutdown(socket.SHUT_RDWR)
             record.dbapi_connection = None
 
 

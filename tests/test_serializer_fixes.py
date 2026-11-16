@@ -31,7 +31,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import InitVar, dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, DefaultDict, Protocol, TypedDict  # noqa: UP035
 from uuid import UUID
@@ -1797,6 +1797,86 @@ def test_items_of_the_class_their_annotation_names_encode_in_no_more_calls_than_
     assert calls <= per_item * n, calls
 
 
+class _StrStatus(StrEnum):
+    NEW = "new"
+
+
+class _UserId(UUID):
+    pass
+
+
+class _Row(TypedDict):
+    a: int
+    b: str
+
+
+@dataclass
+class _OtherClasses:
+    floats: Sequence[float] = ()
+    floats_list: list[float] = field(default_factory=list)
+    float_map: Mapping[str, float] = field(default_factory=dict)
+    float_dict: dict[str, float] = field(default_factory=dict)
+    flags: Sequence[int] = ()
+    flags_list: list[int] = field(default_factory=list)
+    ids: Sequence[UUID] = ()
+    names: Sequence[str] = ()
+    days: Sequence[date] = ()
+    pairs: Sequence[tuple[int, str]] = ()
+    rows: Sequence[_Row] = ()
+    anything: Sequence[Any] = ()
+
+
+@pytest.mark.parametrize(
+    ("shape", "per_item"),
+    [
+        ("floats", 1),
+        ("floats_list", 6),
+        ("float_map", 2),
+        ("float_dict", 7),
+        ("flags", 1),
+        ("flags_list", 6),
+        ("ids", 2),
+        ("names", 1),
+        ("days", 1),
+        ("pairs", 4),
+        ("rows", 6),
+        ("anything", 2.2),
+    ],
+)
+def test_items_of_another_class_than_their_annotation_encode_in_no_more_calls_than_0_13_2(
+    shape: str, per_item: float
+) -> None:
+    """``per_item`` is the fewest Python calls per item 0.13.2 made on 3.11 to 3.14.
+    An int in a float field, a bool in an int one, a UUID subclass, a str Enum
+    member in a str field, a datetime in a date one, a fixed tuple, a TypedDict
+    and an item under ``Any`` each took the full walk, 7 to 25 calls, and such an
+    event encoded at 2 to 12 times 0.13.2's time; each now goes straight to what
+    the walk returns for it."""
+    n = 100
+    ev = {
+        "floats": _OtherClasses(floats=list(range(n))),
+        "floats_list": _OtherClasses(floats_list=list(range(n))),
+        "float_map": _OtherClasses(float_map={f"k{i}": i for i in range(n)}),
+        "float_dict": _OtherClasses(float_dict={f"k{i}": i for i in range(n)}),
+        "flags": _OtherClasses(flags=[True] * n),
+        "flags_list": _OtherClasses(flags_list=[True] * n),
+        "ids": _OtherClasses(ids=[_UserId(int=i) for i in range(n)]),
+        "names": _OtherClasses(names=[_StrStatus.NEW] * n),
+        "days": _OtherClasses(days=[datetime(2024, 1, 2, 3, 4, 5)] * n),
+        "pairs": _OtherClasses(pairs=[(i, "a") for i in range(n)]),
+        "rows": _OtherClasses(rows=[{"a": i, "b": "x"} for i in range(n)]),
+        "anything": _OtherClasses(anything=[1, "a", {"x": 1}, [1, 2], None] * (n // 5)),
+    }[shape]
+    if shape == "ids" and sys.version_info >= (3, 14):
+        per_item += 2  # str() of a UUID calls its hex and bytes there, in 0.13.2 too
+    if shape == "names" and sys.version_info < (3, 12):
+        per_item += 2  # an Enum class answers a missing attribute in Python there
+
+    calls = _calls_to_serialize(ev) - _calls_to_serialize(_OtherClasses())
+
+    assert calls <= per_item * n, calls
+
+
 _DEEP_EVENT = """
 import sys
 from dataclasses import dataclass
@@ -1915,3 +1995,303 @@ def test_a_chain_nested_in_sequences_or_mappings_as_deep_as_0_13_2_took_round_tr
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr[-2000:]
+
+
+_DEEPEST_CHAINS = """
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any, NamedTuple, Optional, TypedDict, Union
+
+from modulith.serializers import JsonEventSerializer
+
+
+@dataclass
+class OptionalChain:
+    kid: Optional[OptionalChain] = None
+
+
+@dataclass
+class UnionChain:
+    kid: Union[UnionChain, int] = 0
+
+
+@dataclass
+class ListChain:
+    kids: list[ListChain] = field(default_factory=list)
+
+
+@dataclass
+class DictChain:
+    kids: dict[str, DictChain] = field(default_factory=dict)
+
+
+@dataclass
+class TupleChain:
+    kids: tuple[TupleChain, ...] = ()
+
+
+@dataclass
+class FixedTupleChain:
+    kids: tuple[int, Optional[FixedTupleChain]] = (0, None)
+
+
+@dataclass(eq=False)
+class SetChain:
+    kids: set[SetChain] = field(default_factory=set)
+
+
+@dataclass(eq=False)
+class FrozensetChain:
+    kids: frozenset[FrozensetChain] = frozenset()
+
+
+@dataclass(eq=False)
+class AbstractSetChain:
+    kids: AbstractSet[AbstractSetChain] = frozenset()
+
+
+@dataclass
+class SequenceChain:
+    kids: Sequence[SequenceChain] = field(default_factory=list)
+
+
+@dataclass
+class MappingChain:
+    kids: Mapping[str, MappingChain] = field(default_factory=dict)
+
+
+@dataclass
+class SequenceOptionalChain:
+    kids: Sequence[Optional[SequenceOptionalChain]] = field(default_factory=list)
+
+
+@dataclass
+class ListOptionalChain:
+    kids: list[Optional[ListOptionalChain]] = field(default_factory=list)
+
+
+@dataclass
+class MappingOptionalChain:
+    kids: Mapping[str, Optional[MappingOptionalChain]] = field(default_factory=dict)
+
+
+@dataclass
+class DictOptionalChain:
+    kids: dict[str, Optional[DictOptionalChain]] = field(default_factory=dict)
+
+
+@dataclass
+class SequenceUnionChain:
+    kids: Sequence[Union[SequenceUnionChain, int]] = field(default_factory=list)
+
+
+@dataclass
+class MappingUnionChain:
+    kids: Mapping[str, Union[MappingUnionChain, int]] = field(default_factory=dict)
+
+
+@dataclass
+class UnionListChain:
+    kids: Union[list[UnionListChain], int] = 0
+
+
+@dataclass
+class OptionalListChain:
+    kids: Optional[list[OptionalListChain]] = None
+
+
+class Fits(TypedDict, total=False):
+    kid: Fits
+
+
+class Parsed(TypedDict, total=False):  # its date does not fit as parsed
+    on: date
+    kid: Parsed
+
+
+class Through(TypedDict, total=False):
+    kids: Sequence[Through]
+
+
+@dataclass
+class TypedDictChain:
+    v: Fits = field(default_factory=dict)
+
+
+@dataclass
+class SequenceTypedDictChain:
+    v: Sequence[Fits] = field(default_factory=list)
+
+
+@dataclass
+class ParsedTypedDictChain:
+    v: Parsed = field(default_factory=dict)
+
+
+@dataclass
+class SequenceParsedTypedDictChain:
+    v: Sequence[Parsed] = field(default_factory=list)
+
+
+@dataclass
+class TypedDictSequenceChain:
+    v: Through = field(default_factory=dict)
+
+
+class Pair(NamedTuple):
+    kid: Optional[Pair] = None
+
+
+@dataclass
+class NamedTupleChain:
+    v: Pair = Pair()
+
+
+@dataclass
+class AnyChain:
+    v: Any = None
+
+
+def chain(kind, n):
+    name = kind.__name__
+    if name in ("OptionalChain", "UnionChain"):
+        node = kind()
+        for _ in range(n):
+            node = kind(node)
+        return node
+    if name in ("TupleChain", "FixedTupleChain", "SetChain", "FrozensetChain", "AbstractSetChain"):
+        wrap = {"TupleChain": tuple, "FixedTupleChain": lambda kids: (0, *kids), "SetChain": set}
+        node = kind()
+        for _ in range(n):
+            node = kind(wrap.get(name, frozenset)([node]))
+        return node
+    if name in ("DictChain", "MappingChain", "MappingOptionalChain", "DictOptionalChain", "MappingUnionChain"):
+        node = kind()
+        for _ in range(n):
+            node = kind({"k": node})
+        return node
+    if "TypedDict" in name:
+        key = "kids" if name == "TypedDictSequenceChain" else "kid"
+        value = {"on": date(2024, 1, 2)} if "Parsed" in name else {}
+        for _ in range(n):
+            value = {**value, key: [value] if key == "kids" else value}
+        return kind([value] if name.startswith("Sequence") else value)
+    if name == "NamedTupleChain":
+        pair = Pair()
+        for _ in range(n):
+            pair = Pair(pair)
+        return kind(pair)
+    if name == "AnyChain":
+        value = []
+        for _ in range(n):
+            value = [value]
+        return kind(value)
+    node = kind()
+    for _ in range(n):
+        node = kind([node])
+    return node
+
+
+ser = JsonEventSerializer()
+
+
+def encodes(kind, n):
+    try:
+        ser.serialize(chain(kind, n))
+    except RecursionError:
+        return False
+    return True
+
+
+sys.setrecursionlimit(1000)
+deepest = {}
+for name in sys.argv[1:]:
+    kind = globals()[name]
+    low, high = 0, 1
+    while high < 5000 and encodes(kind, high):
+        low, high = high, high * 2
+    while high - low > 1:
+        mid = (low + high) // 2
+        if encodes(kind, mid):
+            low = mid
+        else:
+            high = mid
+    try:
+        ser.deserialize(ser.serialize(chain(kind, low)), f"__main__.{name}")
+        decoded = "decodes"
+    except RecursionError as exc:
+        decoded = repr(exc)
+    deepest[name] = [low, decoded]
+print(json.dumps(deepest))
+"""
+
+# How deep 0.13.2 encoded each chain at the default recursion limit, on 3.11 and on
+# 3.12+, measured; a union in an abstract collection now takes fewer levels (see
+# MIGRATION_GUIDE.md): 0.13.2 took 247 and 495, as it decoded none of it.
+# A union in a Mapping still takes 247 on 3.11.
+_DEPTH_0_13_2 = {
+    "OptionalChain": (247, 330),
+    "UnionChain": (247, 330),
+    "ListChain": (198, 330),
+    "DictChain": (198, 330),
+    "TupleChain": (198, 330),
+    "FixedTupleChain": (164, 247),
+    "SetChain": (198, 330),
+    "FrozensetChain": (198, 330),
+    "AbstractSetChain": (247, 495),
+    "SequenceChain": (247, 495),
+    "MappingChain": (247, 495),
+    "SequenceOptionalChain": (247, 495),
+    "ListOptionalChain": (165, 247),
+    "MappingOptionalChain": (247, 495),
+    "DictOptionalChain": (165, 247),
+    "SequenceUnionChain": (198, 248),
+    "MappingUnionChain": (247, 248),
+    "UnionListChain": (165, 247),
+    "OptionalListChain": (165, 247),
+    "TypedDictChain": (329, 496),
+    "SequenceTypedDictChain": (493, 990),
+    "ParsedTypedDictChain": (329, 496),
+    "SequenceParsedTypedDictChain": (493, 990),
+    "TypedDictSequenceChain": (247, 495),
+    "NamedTupleChain": (494, 991),
+    "AnyChain": (494, 991),
+}
+
+
+def test_the_deepest_chain_serialize_takes_decodes_in_every_container_and_is_as_deep_as_0_13_2(
+    tmp_path: Path,
+) -> None:
+    """Decode took fewer levels than encode through a tuple, a set or a frozenset
+    (a generator expression, a frame more per level on 3.12+), an abstract Set, or a
+    TypedDict it parses, and by a few frames on 3.11: such an event published and
+    then failed every consumer attempt with RecursionError. A TypedDict, in a field
+    or a Sequence, also took fewer levels than 0.13.2 at encode."""
+    # The modulith this test imported, not one in the working directory.
+    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEPEST_CHAINS, *_DEPTH_0_13_2],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    deepest = json.loads(proc.stdout)
+    line = 1 if sys.version_info >= (3, 12) else 0
+
+    undecodable = {name: got for name, got in deepest.items() if got[1] != "decodes"}
+    shallower = {
+        name: (got[0], _DEPTH_0_13_2[name][line])
+        for name, got in deepest.items()
+        if got[0] < _DEPTH_0_13_2[name][line]
+    }
+    assert undecodable == {}
+    assert shallower == {}
