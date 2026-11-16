@@ -1737,6 +1737,66 @@ def test_rich_items_int_values_and_uuids_encode_in_fewer_calls_than_0_13_2(
     assert calls < per_item * 100, calls
 
 
+@dataclass
+class _Collections:
+    mixed: Sequence[int | str] = ()
+    maybe_lines: Sequence[_Line | None] = ()
+    ids: Mapping[str, UUID] = field(default_factory=dict)
+    prices: Mapping[str, Decimal] = field(default_factory=dict)
+    maybe_counts: Mapping[str, int | None] = field(default_factory=dict)
+    statuses: Mapping[str, _Status] = field(default_factory=dict)
+    grid: Sequence[Sequence[int]] = ()
+    dict_ids: dict[str, UUID] = field(default_factory=dict)
+    dict_prices: dict[str, Decimal] = field(default_factory=dict)
+    dict_statuses: dict[str, _Status] = field(default_factory=dict)
+
+
+@pytest.mark.parametrize(
+    ("shape", "per_item"),
+    [
+        ("mixed", 1),
+        ("maybe_lines", 6),
+        ("ids", 3),
+        ("prices", 2),
+        ("maybe_counts", 2),
+        ("statuses", 5),
+        ("grid", 1.2),
+        ("dict_ids", 8),
+        ("dict_prices", 7),
+        ("dict_statuses", 10),
+    ],
+)
+def test_items_of_the_class_their_annotation_names_encode_in_no_more_calls_than_0_13_2(
+    shape: str, per_item: float
+) -> None:
+    """``per_item`` is the fewest Python calls per item 0.13.2 made on 3.11, 3.13
+    and 3.14. Walked by annotation, each of these items cost more, up to 49 calls
+    for an ``int | str`` in a Sequence, and such an event encoded at 1.1 to 32
+    times 0.13.2's time; an item of the exact class its annotation names now
+    skips the walk."""
+    n = 100
+    ev = {
+        "mixed": _Collections(mixed=[i if i % 2 else f"s{i}" for i in range(n)]),
+        "maybe_lines": _Collections(
+            maybe_lines=[_Line(f"s{i}", i, i * 1.5) if i % 2 else None for i in range(n)]
+        ),
+        "ids": _Collections(ids={f"k{i}": UUID(int=i) for i in range(n)}),
+        "prices": _Collections(prices={f"k{i}": Decimal(i) for i in range(n)}),
+        "maybe_counts": _Collections(
+            maybe_counts={f"k{i}": i if i % 2 else None for i in range(n)}
+        ),
+        "statuses": _Collections(statuses={f"k{i}": _Status.NEW for i in range(n)}),
+        "grid": _Collections(grid=[list(range(10)) for _ in range(n // 10)]),
+        "dict_ids": _Collections(dict_ids={f"k{i}": UUID(int=i) for i in range(n)}),
+        "dict_prices": _Collections(dict_prices={f"k{i}": Decimal(i) for i in range(n)}),
+        "dict_statuses": _Collections(dict_statuses={f"k{i}": _Status.NEW for i in range(n)}),
+    }[shape]
+
+    calls = _calls_to_serialize(ev) - _calls_to_serialize(_Collections())
+
+    assert calls <= per_item * n, calls
+
+
 _DEEP_EVENT = """
 import sys
 from dataclasses import dataclass
