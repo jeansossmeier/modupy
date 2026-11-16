@@ -956,13 +956,21 @@ _PROCESSES_REDIS = {"topology": "processes", "broker": "redis-streams"}
         # ... or the host and its query or fragment as the user name.
         ("outbox_url", {"outbox_url": "postgresql+asyncpg://alice@cache?password=SECa@SECb"}, {}),
         ("outbox_url", {"outbox_url": "postgresql+asyncpg://alice@cache#SECa@SECb"}, {}),
-        # The same text may be a password: a raw "?" in one, or digits and a "/".
-        ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:SECa?SECb@db/app"}, {}),
+        # The same text may be a password: a "?" with an "=" after it, in the
+        # password or past its "@", or digits and a "/" or "?".
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:SECa?k=SECb@db/app"}, {}),
         (
             "broker_options.url",
-            {**_PROCESSES_DATABASE, "broker_options": {"url": "mysql+aiomysql://app:a/b?c@db/app"}},
+            {
+                **_PROCESSES_DATABASE,
+                "broker_options": {"url": "mysql+aiomysql://app:a/b?c%3Dd@db/x"},
+            },
             {},
         ),
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://db:x?me@box&password=SECa"}, {}),
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://db:x?me@box/app&password=SECa"}, {}),
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:5432?SECa@db/app"}, {}),
+        ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:?SECa@db/app"}, {}),
         ("outbox_url", {"outbox_url": "postgresql+asyncpg://app:5432/SECa@db/app"}, {}),
         # redis-py ends the userinfo at the first "/", "?" or "#".
         ("REDIS_URL", _PROCESSES_REDIS, {"REDIS_URL": "redis://:54321/SECb@cache:6379/0"}),
@@ -1005,9 +1013,9 @@ def test_a_url_whose_driver_would_misread_its_password_is_refused_without_showin
 
 
 def test_a_password_sqlalchemy_reads_whole_but_could_be_misread_is_refused_as_ambiguous() -> None:
-    """SQLAlchemy reads "SECa?SECb" whole, but "db:x?me@box" reads the same way."""
+    """SQLAlchemy reads "SECa?k=SECb" whole, but "db:x?k=me@box" reads the same way."""
     with pytest.raises(ConfigurationError) as excinfo:
-        load_configuration(outbox_url="postgresql+asyncpg://app:SECa?SECb@db/app")
+        load_configuration(outbox_url="postgresql+asyncpg://app:SECa?k=SECb@db/app")
 
     message = str(excinfo.value)
     assert "cannot be told apart from one its driver would misread" in message, message
@@ -1021,6 +1029,10 @@ def test_a_password_sqlalchemy_reads_whole_but_could_be_misread_is_refused_as_am
         # SQLAlchemy ends a password at an "@" only, and a user name at a ":".
         {"outbox_url": "postgresql+asyncpg://app:a/b+c=@db/app"},
         {"outbox_url": "postgresql+asyncpg://app:p#q/r s@db/app"},
+        # A "?" with no "=" after it, before the URL's own query, starts no option's value.
+        {"outbox_url": "postgresql+asyncpg://app:SECa?SECb@db/app"},
+        {"outbox_url": "postgresql+asyncpg://app:a=b/c?d&e@db:5432/app?ssl=require"},
+        {**_PROCESSES_DATABASE, "broker_options": {"url": "mysql+aiomysql://app:a/b?c@db/app"}},
         {"outbox_url": "postgresql+asyncpg://admin@srv:pw@db/app"},
         {"outbox_url": "postgresql+asyncpg://app:SECa%40SECb@db/app"},
         {"outbox_url": "postgresql+asyncpg://app:p%3Fq@db:5432/app%3Fx"},
