@@ -1593,6 +1593,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `doctor.py` | ✅ | Health diagnostics (Phase 2) |
 | `cli.py` | ✅ | Typer-based CLI (Phase 1) |
 | `_worker.py` | ✅ | Per-module FastAPI app generator (Phase 3) |
+| `_bootstrap_failure.py` | ✅ | One-line messages for the bootstrap errors a configured URL causes, shared by the CLI and the worker |
 | `_consumer.py` | ✅ | BrokerConsumer: per-worker stream subscription + dispatch (Phase 3) |
 | `supervisor.py` | ✅ | Process orchestration (Phase 3) |
 | `_inspect.py` | ✅ | The subprocess `modulith run` bootstraps the application in under the process topology, so the supervisor imports no application module |
