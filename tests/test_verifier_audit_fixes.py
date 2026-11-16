@@ -1159,8 +1159,8 @@ def test_a_quoted_class_inside_an_annotation_is_not_fastapis_to_call(make_fake_a
 
 def test_fastapi_calls_the_type_of_a_parameters_last_dependency(make_fake_app) -> None:
     """Python merges an ``Annotated`` in another's first argument, and FastAPI
-    takes a parameter's last ``Depends``. It calls only a parameter's type, the
-    generic of a subscripted one, never an ``Optional`` or union."""
+    takes a parameter's last ``Depends``. It calls only a parameter's type,
+    never an ``Optional`` or union."""
     violations = _orders_violations(
         make_fake_app,
         """
@@ -1210,6 +1210,64 @@ def test_fastapi_refuses_or_skips_a_parameter_whose_markers_conflict(make_fake_a
 
     assert len(violations) == 1
     assert "imports type(s) Item, Note, Stock from inventory" in violations[0].message
+
+
+def test_fastapi_calls_a_subscripted_type_only_when_it_is_a_generic_model(make_fake_app) -> None:
+    """``Repo[Item]`` of a plain generic class is typing's alias, whose
+    signature FastAPI reads as ``(*args, **kwargs)``: two required query
+    parameters, so a request without them is refused and calls no class. A
+    generic model's ``Page[Item]`` is a model, which FastAPI calls. Verify
+    read both as calls, so ``Repo`` passed as a runtime use."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from fakeapp.inventory.generics import Page, Repo
+        from fakeapp.inventory.models import Item
+
+        def a(repo: Repo[Item] = Depends()): ...
+
+        def b(repo: "Repo[Item]" = Depends()): ...
+
+        def c(page: Annotated[Page[Item], Depends()]): ...
+        """,
+        extra_files={
+            "inventory/generics.py": (
+                "from typing import Generic, TypeVar\n\nfrom pydantic import BaseModel\n\n"
+                "T = TypeVar('T')\n\n\nclass Repo(Generic[T]): ...\n\n\n"
+                "class Page(BaseModel, Generic[T]):\n    items: list[T] = []\n"
+            )
+        },
+    )
+
+    messages = sorted(v.message for v in violations)
+    assert len(messages) == 2
+    assert "imports type(s) Item from inventory" in messages[0]
+    assert "imports type(s) Repo from inventory" in messages[1]
+
+
+def test_a_parameter_fastapi_refuses_calls_no_class_of_its_metadata(make_fake_app) -> None:
+    """FastAPI refuses a route whose parameter has a marker in its
+    ``Annotated`` metadata and a marker default, so it never calls the
+    metadata's ``Depends(Stock)``, which verify still counted as a call."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Gadget, Note, Stock, Tool
+
+        def a(gadget: Annotated[Gadget, Depends(Stock)] = Depends()): ...
+
+        def b(note: Annotated[Note, Depends(Tool)]): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Gadget, Note, Stock from inventory" in violations[0].message
 
 
 def test_fastapi_calls_the_field_types_of_a_dataclass_namedtuple_or_model(make_fake_app) -> None:
