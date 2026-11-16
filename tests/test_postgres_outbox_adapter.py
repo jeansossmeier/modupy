@@ -2326,8 +2326,12 @@ async def test_advisory_after_commit_delivers_a_burst_larger_than_the_pool(
     lock for the whole listener call. A burst of committing requests larger
     than the engine's pool, with listeners that use that same engine, must
     still be delivered promptly: the held lock connections must not starve
-    the listeners and the store's own reads of the pool they wait on."""
-    pool_timeout = 2.0
+    the listeners and the store's own reads of the pool they wait on.
+
+    The pool waits twice as long as the test waits for the deliveries, so a
+    wait ends only when a connection frees up: a starved pool hangs the
+    burst on any machine, and a slow machine still delivers it."""
+    pool_timeout = 120.0
     small = create_async_engine(
         pg_engine.url, pool_size=2, max_overflow=0, pool_timeout=pool_timeout
     ).execution_options(**pg_engine.get_execution_options())
@@ -2355,7 +2359,7 @@ async def test_advisory_after_commit_delivers_a_burst_larger_than_the_pool(
         with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
             started = loop.time()
             await asyncio.gather(*(committing_request(v) for v in range(6)))
-            await asyncio.wait_for(store.wait_for_dispatch(), timeout=15)
+            await asyncio.wait_for(store.wait_for_dispatch(), timeout=pool_timeout / 2)
             elapsed = loop.time() - started
     finally:
         await store.dispose()

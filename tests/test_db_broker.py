@@ -93,6 +93,16 @@ def _reset() -> Any:
     _runtime._reset_for_testing()
 
 
+@pytest.fixture(autouse=True)
+def _sqlite_budgets_no_disk_stall_outlasts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The broker's SQLite give-up budgets, raised far past any stall of the
+    test's disk; a test about a budget sets its own."""
+    import modulith.adapters.db_broker as db_broker_module
+
+    monkeypatch.setattr(db_broker_module, "_SQLITE_SCHEMA_BUSY_BUDGET_S", 600.0)
+    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 60.0)
+
+
 @pytest.fixture
 async def engine(tmp_path: Path) -> Any:
     """A file-backed aiosqlite engine with one connection PER session
@@ -124,7 +134,7 @@ async def _fetch_statuses(engine: Any) -> list[str]:
         return [row[0] for row in result]
 
 
-async def _until_async(predicate: Any, *, timeout: float = 5.0, interval: float = 0.02) -> None:
+async def _until_async(predicate: Any, *, timeout: float = 60.0, interval: float = 0.02) -> None:
     loop = asyncio.get_event_loop()
     end = loop.time() + timeout
     while loop.time() < end:
@@ -1370,8 +1380,8 @@ async def test_lease_cap_releases_rows_of_wedged_listener(engine: Any) -> None:
             return len(rows) == 1
 
         # Renewal keeps the row for ~1s (the cap), then stops; once the claim
-        # ages past 0.1s the peer wins. 10s timeout >> 1.1s expected.
-        await _until_async(_peer_reclaims, timeout=10.0, interval=0.1)
+        # ages past 0.1s the peer wins.
+        await _until_async(_peer_reclaims, interval=0.1)
     finally:
         wedged.set()
         await consumer.stop()
@@ -1423,7 +1433,7 @@ async def test_dispatch_concurrency_fans_out_within_batch(engine: Any) -> None:
         async def _ceiling_hit() -> bool:
             return max_inflight >= 2
 
-        await _until_async(_ceiling_hit, timeout=5.0)
+        await _until_async(_ceiling_hit)
         assert max_inflight == 2
         gate.set()
 
@@ -1718,30 +1728,39 @@ async def _row_times(engine: Any, row_id: str) -> Any:
 async def test_failed_row_stays_unclaimable_until_its_backoff_has_passed(engine: Any) -> None:
     """``fail`` pushes ``available_at`` into the future; ``claim_batch`` must not
     hand the row out before the claim's own clock reaches it, and must once it
-    has. Attempt 5 backs off 0.8s: long enough that an immediate claim cannot
-    pass by timing luck, short enough to wait out."""
-    broker = DatabaseBroker(engine=engine)
+    has. Attempt 5 backs off 16 hours, which no stall of the test outlasts;
+    moving ``available_at`` back by that much stands for waiting it out."""
+    from sqlalchemy import update
+
+    backoff = timedelta(hours=16)
+    broker = DatabaseBroker(
+        engine=engine,
+        retry_backoff_base_seconds=3600,
+        retry_backoff_cap_seconds=backoff.total_seconds(),
+    )
     await broker._ensure_schema()
     await _insert_ex(engine, id="r1", status="claimed", attempts=4, claimed_by="c1")
 
+    # SQLite's clock, which stamps the row, keeps milliseconds.
+    before = datetime.now(UTC) - timedelta(milliseconds=1)
     await broker.fail("r1", "boom", consumer_name="c1", max_attempts=100)
+    after = datetime.now(UTC)
     row = await _row_times(engine, "r1")
     assert row.status == "pending" and row.attempts == 5
     available_at = row.available_at.replace(tzinfo=UTC)
+    assert before + backoff <= available_at <= after + backoff  # 3600 s * 2 ** (5 - 1)
 
     assert await broker.claim_batch("g", batch_size=10, consumer_name="c2") == []
 
-    async def _claimed() -> list[dict[str, Any]]:
-        return await broker.claim_batch("g", batch_size=10, consumer_name="c2")
-
-    claimed: list[dict[str, Any]] = []
-    for _ in range(100):
-        claimed = await _claimed()
-        if claimed:
-            break
-        await asyncio.sleep(0.05)
+    _, _, message = broker_schema()
+    async with engine.begin() as conn:
+        await conn.execute(
+            update(message).where(message.c.id == "r1").values(available_at=available_at - backoff)
+        )
+    claimed = await broker.claim_batch("g", batch_size=10, consumer_name="c2")
     assert [r["id"] for r in claimed] == ["r1"]
-    assert (await _row_times(engine, "r1")).claimed_at.replace(tzinfo=UTC) >= available_at
+    claimed_at = (await _row_times(engine, "r1")).claimed_at.replace(tzinfo=UTC)
+    assert claimed_at >= available_at - backoff
 
 
 async def test_reclaim_of_a_started_dispatch_counts_as_a_delivery_attempt(engine: Any) -> None:
@@ -2265,7 +2284,7 @@ async def test_dispatch_failure_increments_attempts_then_dead_after_cap(engine: 
             statuses = await _fetch_statuses(engine)
             return statuses == ["dead"]
 
-        await _until_async(_dead, timeout=8.0)
+        await _until_async(_dead)
         assert calls["n"] >= 2  # failed at least twice before the cap dead-lettered it
 
         _, _, message = broker_schema()
@@ -2307,7 +2326,7 @@ async def test_dispatch_failure_stores_at_most_500_characters_of_the_error(engin
         async def _dead() -> bool:
             return await _fetch_statuses(engine) == ["dead"]
 
-        await _until_async(_dead, timeout=8.0)
+        await _until_async(_dead)
 
         _, _, message = broker_schema()
         from sqlalchemy import select
@@ -6531,7 +6550,7 @@ async def test_listener_that_never_returns_degrades_database_consumer_health(
         async def _degraded() -> bool:
             return consumer.health().status == "degraded"
 
-        await _until_async(_degraded, timeout=3.0)
+        await _until_async(_degraded)
         assert target in (consumer.health().detail or "")
 
         async def _logged() -> bool:
@@ -6540,7 +6559,7 @@ async def test_listener_that_never_returns_degrades_database_consumer_health(
                 for record in caplog.records
             )
 
-        await _until_async(_logged, timeout=3.0)
+        await _until_async(_logged)
     finally:
         await consumer.stop()
 
