@@ -17,6 +17,7 @@ commands run against a stub store, with one full end-to-end dispatch to prove
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -39,7 +40,11 @@ from modulith.builtin import outbox
 from modulith.cli import _parse_duration, app
 from modulith.serializers import JsonEventSerializer
 
-from conftest import replace_current_event_loop
+from conftest import (
+    _disposable_mysql_database,
+    _disposable_postgres_database,
+    replace_current_event_loop,
+)
 
 runner = CliRunner()
 
@@ -5595,35 +5600,40 @@ def test_a_store_whose_tables_the_user_may_not_read_is_a_one_line_error(
     from sqlalchemy import create_engine, text
     from sqlalchemy.engine import make_url
 
-    admin = make_url(request.getfixturevalue(f"{backend}_url"))
-    migrated = runner.invoke(app, ["migrate", "--url", admin.render_as_string(False)])
-    assert migrated.exit_code == 0, migrated.output
-    user = f"ro_{uuid4().hex[:12]}"
-    sync = "postgresql+psycopg" if backend == "postgres" else "mysql+pymysql"
-    engine = create_engine(admin.set(drivername=sync), isolation_level="AUTOCOMMIT")
-    if backend == "postgres":
-        create = [f"CREATE ROLE {user} LOGIN PASSWORD 'SECro'"]
-        drop = f"DROP ROLE IF EXISTS {user}"
-    else:
-        # A user with no privilege in the database cannot open a connection to it.
-        create = [
-            f"CREATE USER '{user}'@'%' IDENTIFIED BY 'SECro'",
-            f"GRANT SELECT ON `{admin.database}`.modulith_alembic_version TO '{user}'@'%'",
-        ]
-        drop = f"DROP USER IF EXISTS '{user}'@'%'"
-    try:
-        with engine.connect() as conn:
-            for statement in create:
-                conn.execute(text(statement))
-        restricted = admin.set(username=user, password="SECro")
-        _point_both_stores_at(restricted.render_as_string(False), monkeypatch)
-        make_fake_app({"orders": ""})
+    disposable = {"postgres": _disposable_postgres_database, "mysql": _disposable_mysql_database}
+    # A database of its own: the session's would keep the tables migrate makes.
+    with contextlib.contextmanager(disposable[backend])(
+        request.getfixturevalue(f"{backend}_url")
+    ) as url:
+        admin = make_url(url)
+        migrated = runner.invoke(app, ["migrate", "--url", admin.render_as_string(False)])
+        assert migrated.exit_code == 0, migrated.output
+        user = f"ro_{uuid4().hex[:12]}"
+        sync = "postgresql+psycopg" if backend == "postgres" else "mysql+pymysql"
+        engine = create_engine(admin.set(drivername=sync), isolation_level="AUTOCOMMIT")
+        if backend == "postgres":
+            create = [f"CREATE ROLE {user} LOGIN PASSWORD 'SECro'"]
+            drop = f"DROP ROLE IF EXISTS {user}"
+        else:
+            # A user with no privilege in the database cannot open a connection to it.
+            create = [
+                f"CREATE USER '{user}'@'%' IDENTIFIED BY 'SECro'",
+                f"GRANT SELECT ON `{admin.database}`.modulith_alembic_version TO '{user}'@'%'",
+            ]
+            drop = f"DROP USER IF EXISTS '{user}'@'%'"
+        try:
+            with engine.connect() as conn:
+                for statement in create:
+                    conn.execute(text(statement))
+            restricted = admin.set(username=user, password="SECro")
+            _point_both_stores_at(restricted.render_as_string(False), monkeypatch)
+            make_fake_app({"orders": ""})
 
-        result = runner.invoke(app, command)
-    finally:
-        with engine.connect() as conn:
-            conn.execute(text(drop))
-        engine.dispose()
+            result = runner.invoke(app, command)
+        finally:
+            with engine.connect() as conn:
+                conn.execute(text(drop))
+            engine.dispose()
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
