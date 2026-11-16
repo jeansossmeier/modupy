@@ -835,6 +835,13 @@ the check cannot read as a supported release is refused even when the server
 supports the clause. There is no unlocked fallback, because under InnoDB's
 REPEATABLE READ two consumers would claim the same rows.
 
+The `database` extra keeps PyMySQL below 1.2.1, because aiomysql 0.3.2, its
+latest release, imports a PyMySQL function that 1.2.1 removed. With PyMySQL
+1.2.1 or 1.2.2 installed anyway, `import aiomysql` fails with `ImportError`;
+from 1.2.3 on, the name is back as a string, so every query with a `bytes`
+value fails with `TypeError: 'str' object is not callable`, which includes
+every publish to the broker.
+
 **Configuration:**
 
 In `pyproject.toml`:
