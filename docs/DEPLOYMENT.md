@@ -494,7 +494,9 @@ hold up to twice the pool's connections on the server, and each loop that
 stops without being closed keeps the ones it opened that were still in the
 pool, up to `pool_size + max_overflow`, until it is closed or freed, so many
 such loops can reach the server's connection limit. `asyncio.run()` closes
-its loop. psycopg connections work from any loop. On SQLite,
+its loop. A connection the application never gives back to the pool is
+closed by SQLAlchemy when Python frees it, on whichever thread frees it, with
+a SQLAlchemy warning. psycopg connections work from any loop. On SQLite,
 connections work from any loop, but the pool's wait queue belongs to the first
 loop that ever waited for a free connection. Another loop that later has to
 wait raises `RuntimeError: <Queue> is bound to a different event loop`, and

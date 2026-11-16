@@ -1373,6 +1373,77 @@ async def test_pre_ping_still_replaces_a_connection_the_server_closed(
 
 
 @pytest.mark.integration
+async def test_after_the_store_is_disposed_pre_ping_replaces_a_connection_the_server_closed(
+    postgres_url: str,
+) -> None:
+    """The store marks every connection it pings fresh, so SQLAlchemy's own
+    ping skips it. Once the store is disposed, SQLAlchemy's ping is back for
+    each of them: a call on one the server has closed gets a new connection
+    instead of failing."""
+    engine = create_async_engine(postgres_url, pool_pre_ping=True, pool_size=1, max_overflow=0)
+    admin = create_async_engine(postgres_url, poolclass=NullPool)
+    store = PostgresPublicationStore(engine=engine)
+    try:
+        for _ in range(2):
+            async with engine.connect() as conn:
+                pid = (await conn.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        await store.dispose()
+        async with admin.connect() as conn:
+            await conn.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("SELECT pg_backend_pid()"))).scalar_one() != pid
+    finally:
+        await engine.dispose()
+        await admin.dispose()
+
+
+@pytest.mark.integration
+async def test_two_stores_on_one_engine_ping_a_connection_once_a_checkout(
+    postgres_url: str,
+) -> None:
+    """Two live stores on one engine share one set of pool listeners, so with
+    ``pool_pre_ping`` the pool pings a connection it hands out again once,
+    not once per store. Disposing the store that holds the listeners hands
+    them to the other, and disposing that one takes them off the engine."""
+    engine = create_async_engine(postgres_url, pool_pre_ping=True, pool_size=1, max_overflow=0)
+    dialect: Any = engine.dialect
+    pings: list[Any] = []
+    do_ping = dialect.do_ping
+
+    def counting(dbapi_connection: Any) -> bool:
+        pings.append(dbapi_connection)
+        return bool(do_ping(dbapi_connection))
+
+    dialect.do_ping = counting
+    first = PostgresPublicationStore(engine=engine)
+    second = PostgresPublicationStore(engine=engine)
+
+    async def call() -> None:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+
+    try:
+        for _ in range(3):
+            await call()
+        assert len(pings) == 2  # each checkout but the first
+        await first.dispose()
+        await call()
+        assert len(pings) == 3
+        assert all(
+            sa_event.contains(engine.sync_engine, name, fn)
+            for name, fn in _store_pool_listeners(second)
+        )
+    finally:
+        await second.dispose()
+        await engine.dispose()
+    assert not any(
+        sa_event.contains(engine.sync_engine, name, fn)
+        for store in (first, second)
+        for name, fn in _store_pool_listeners(store)
+    )
+
+
+@pytest.mark.integration
 async def test_disposing_the_engine_from_another_loop_closes_a_running_loops_connections_there(
     postgres_url: str,
 ) -> None:

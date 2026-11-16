@@ -890,13 +890,15 @@ class PostgresPublicationStore:
         # With a loop-bound driver, pool listeners keep every connection on
         # the engine (the store's and the application's own sessions) to the
         # loop that opened it; the lock pool copies them (see _keep_to_own_loop).
+        # One live store per engine holds them (see _remove_pool_listeners).
         self._pool_listener_target: Any = None
         self._pre_ping = False
+        # The connection records this store's pre-ping marked fresh.
+        self._marked_fresh: weakref.WeakSet[Any] = weakref.WeakSet()
         if engine.dialect.driver in _LOOP_BOUND_DRIVERS:
-            self._pool_listener_target = engine.sync_engine
             self._pre_ping = engine.sync_engine.pool._pre_ping
-            for name, listener in self._pool_listeners():
-                sa_event.listen(engine.sync_engine, name, listener)
+            if not any(s._pool_listener_target is engine.sync_engine for s in _store_stack):
+                self._add_pool_listeners()
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite
         # (tests) has no row locking and would reject the clause, so gate on it.
         self._supports_skip_locked = engine.dialect.name == "postgresql"
@@ -958,6 +960,7 @@ class PostgresPublicationStore:
                 raise InvalidatePoolError()
             info[_HANDED_OUT] = True
             connection_record.fresh = True
+            self._marked_fresh.add(connection_record)
 
     def _close_on_its_loop(self, dbapi_connection: Any, connection_record: Any) -> None:
         """Pool ``close`` listener for a loop-bound driver: the pool closes a
@@ -973,13 +976,40 @@ class PostgresPublicationStore:
         with contextlib.suppress(RuntimeError):  # the loop is closed
             loop.call_soon_threadsafe(_terminate, self._engine.dialect, dbapi_connection)
 
-    def _remove_pool_listeners(self) -> None:
+    def _add_pool_listeners(self) -> None:
+        self._pool_listener_target = self._engine.sync_engine
+        for name, listener in self._pool_listeners():
+            sa_event.listen(self._pool_listener_target, name, listener)
+
+    def _remove_pool_listeners(self, *, hand_over: bool = True) -> None:
+        """Take this store's pool listeners off its engine. Another live store
+        on the engine takes them over, so a connection is still checked and
+        pinged once; with none left, the connections this store marked fresh
+        get SQLAlchemy's own pre-ping again."""
         target, self._pool_listener_target = self._pool_listener_target, None
         if target is None:
             return
         for name, listener in self._pool_listeners():
             if sa_event.contains(target, name, listener):
                 sa_event.remove(target, name, listener)
+        heir = next(
+            (
+                store
+                for store in _store_stack
+                if hand_over
+                and store is not self
+                and not store._disposed
+                and store._engine.sync_engine is target
+            ),
+            None,
+        )
+        if heir is not None:
+            heir._marked_fresh = self._marked_fresh
+            heir._add_pool_listeners()
+            return
+        for record in list(self._marked_fresh):
+            record.fresh = False
+        self._marked_fresh = weakref.WeakSet()
 
     def _check_cross_loop_usage(self) -> None:
         """Warn once when this store is used from a second loop.
@@ -2106,7 +2136,7 @@ def _reset_for_testing() -> None:
     for store in _store_stack:
         for task in list(store._inflight):
             _cancel_task_threadsafe(task)
-        store._remove_pool_listeners()
+        store._remove_pool_listeners(hand_over=False)
     _store_stack.clear()
     _active_store = None
     if _hook_installed:
