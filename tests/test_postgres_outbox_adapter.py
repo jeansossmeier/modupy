@@ -1609,6 +1609,70 @@ async def test_the_pool_of_a_second_loop_keeps_the_engines_events_and_options(
         elsewhere.close()
 
 
+async def test_a_new_loop_takes_over_the_pools_and_connection_of_a_closed_one(
+    tmp_path: Path,
+) -> None:
+    """With psycopg or SQLite, whose connections work from any loop, each
+    short-lived loop (``asyncio.run`` per call) while the first loop stayed
+    open got pools of its own and opened a new connection: a psycopg store
+    call took 8.7 ms where 0.13.2 took 0.9 ms. A new loop now takes over the
+    pools of a closed one, and its idle connection."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'loops.db'}", poolclass=AsyncAdaptedQueuePool
+    )
+    connected: list[Any] = []
+    sa_event.listen(engine.sync_engine, "connect", lambda *args: connected.append(args[0]))
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    store = PostgresPublicationStore(engine=engine)
+    try:
+        assert await store.count_open() == 0
+        connected.clear()
+        for _ in range(3):
+            short = asyncio.new_event_loop()
+            assert _run_on_a_thread(short, store.count_open()) == 0
+            short.close()
+        assert len(connected) == 1
+        assert len(store._loop_pools) == 1
+    finally:
+        await store.dispose()
+        await engine.dispose()
+
+
+async def test_a_new_loop_leaves_a_closed_loop_the_pools_it_waited_on(tmp_path: Path) -> None:
+    """A pool's wait queue binds to the first loop that waits on it, so the
+    next loop does not take over the pools of a closed loop whose call had
+    to wait: it gets pools of its own, and its own calls that wait go ahead."""
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'loops.db'}",
+        poolclass=AsyncAdaptedQueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=5,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    store = PostgresPublicationStore(engine=engine)
+
+    async def two_at_once() -> list[int]:
+        return list(await asyncio.gather(store.count_open(), store.count_open()))
+
+    try:
+        assert await store.count_open() == 0
+        first = asyncio.new_event_loop()
+        assert _run_on_a_thread(first, two_at_once()) == [0, 0]
+        waited_on = store._loop_pools[first]
+        assert postgres_outbox._wait_queue_loop(waited_on.engine.sync_engine.pool) is first
+        first.close()
+        second = asyncio.new_event_loop()
+        assert _run_on_a_thread(second, two_at_once()) == [0, 0]
+        second.close()
+        assert store._loop_pools[second] is not waited_on
+    finally:
+        await store.dispose()
+        await engine.dispose()
+
+
 @pytest.mark.integration
 async def test_the_pools_of_other_loops_close_with_their_loop_and_with_the_store(
     postgres_url: str,

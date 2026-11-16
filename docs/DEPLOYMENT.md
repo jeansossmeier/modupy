@@ -524,7 +524,12 @@ connection, and another loop that later has to wait raises `RuntimeError:
 `pool_timeout` before the call goes ahead. So the store's own calls from a
 second loop, while the first one is open, take connections from a pool of
 that loop's own, with the engine's settings, event listeners and execution
-options, and never wait on the engine's queue. On a SQLAlchemy or Python
+options, and never wait on the engine's queue. With psycopg or SQLite, a
+loop that starts after such a loop closed takes over the closed loop's pools
+and their open connections, so a store call from a short-lived loop
+(`asyncio.run()` per call) reuses the previous one's connection; it gets
+pools of its own instead when a call on the closed loop had to wait for a
+connection or the loop closed with one checked out. On a SQLAlchemy or Python
 release that lacks the private internals these pools need, the store logs a
 WARNING naming the release and the internal, and its calls from every loop
 share the engine's pool, as in 0.13.2. Each such loop can hold up to

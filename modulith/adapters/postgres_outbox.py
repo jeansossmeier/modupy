@@ -481,6 +481,13 @@ class _LoopPools:
     def _engines(self) -> list[AsyncEngine]:
         return [e for e in (self.engine, self._lock_engine) if e is not None]
 
+    def movable(self) -> bool:
+        """Whether another loop can take these pools over once theirs is
+        closed: none of their connections is checked out, and no loop ever
+        waited on their queues, which would bind them to that loop."""
+        pools = [cast(Any, engine.sync_engine.pool) for engine in self._engines()]
+        return all(p.checkedout() == 0 and _wait_queue_loop(p) is None for p in pools)
+
     async def dispose(self) -> None:
         """Close the idle connections, each on its own loop (see
         ``PostgresPublicationStore._close_on_its_loop``)."""
@@ -1284,8 +1291,11 @@ class PostgresPublicationStore:
         one's whose calls the pool's wait queue does not refuse. Each other
         loop gets pools of its own: a copy of the engine (its dialect, URL,
         events and execution options) over a new pool of the same settings,
-        and a lock pool. The pools of a closed loop are freed when the store
-        next makes pools for a loop, and all of them when it is disposed. A
+        and a lock pool. With a driver whose connections work from any loop
+        (psycopg, SQLite), a new loop takes over a closed loop's pools when
+        ``_LoopPools.movable`` says it can, connections and all. The other
+        pools of a closed loop are freed when the store next makes pools for
+        a loop, and all of them when it is disposed. A
         disposed store, an engine whose pool is not a queue, and a release
         without the internals these pools need (see
         ``_missing_loop_pool_internal``) use the engine's pool."""
@@ -1307,7 +1317,14 @@ class PostgresPublicationStore:
                 return None
             closed = [other for other in self._loop_pools if other.is_closed()]
             freed = [self._loop_pools.pop(other) for other in closed]
-            own = self._loop_pools[loop] = _LoopPools(self._engine)
+            own = None
+            if self._engine.dialect.driver not in _LOOP_BOUND_DRIVERS:
+                own = next((pools for pools in freed if pools.movable()), None)
+            if own is None:
+                own = _LoopPools(self._engine)
+            else:
+                freed.remove(own)
+            self._loop_pools[loop] = own
         for pools in freed:
             pools.terminate_idle()
         return own
