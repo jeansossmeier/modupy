@@ -2430,15 +2430,21 @@ def _reset_for_testing() -> None:
 
 
 def _forget_loop_pools_in_child() -> None:
-    """Give each live store in a forked child a new lock and none of the
-    parent's pools of other loops, as in a new process.
+    """Give each live store in a forked child a new lock and pools of its
+    own, as in a new process.
 
     A copied lock stays locked for good when another parent thread held it
     at fork time, because no child thread exists to release it. The copied
-    pools hold the parent's connections, which only the parent may close, and
-    the loops of the parent's other threads never run in the child, so the
-    child's first loop takes the engine's pool again."""
+    pools hold the parent's connections, which the child must not use or
+    close, so it keeps them untouched (see ``_keep_parents_pools``); the loops
+    of the parent's other threads never run in the child, so the child's
+    first loop takes the engine's new pool."""
+    from modulith.adapters.db_broker import _keep_parents_pools
+
     for store in _store_stack:
+        _keep_parents_pools(store._engine.sync_engine, store._loop_pools, store._lock_engine)
+        store._lock_engine = None
+        store._used_loop_ref = None
         store._pool_loop_ref = None
         store._loop_pools = {}
         store._loop_pools_lock = threading.Lock()

@@ -1121,6 +1121,93 @@ def test_a_child_forked_while_a_parent_thread_checks_a_loop_is_not_blocked(
         stopped.close()
 
 
+@pytest.mark.integration
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("running", [False, True], ids=["stopped", "running"])
+@pytest.mark.parametrize("driver", ["asyncpg", "psycopg", "aiomysql"])
+def test_a_forked_childs_store_calls_leave_the_parents_connections_alone(
+    request: pytest.FixtureRequest, driver: str, running: bool
+) -> None:
+    """A child forked after the store's loop used it copies the engine's pool
+    and the lock pool, with the parent's idle connections in them. Through
+    psycopg, whose connections work from any loop, the child's calls took the
+    parent's connections and so shared its sessions. The child gets pools of
+    its own and frees nothing of the parent's, even when its collector runs."""
+    from sqlalchemy.engine import make_url
+
+    pytest.importorskip(driver)
+    url = make_url(request.getfixturevalue("mysql_url" if driver == "aiomysql" else "postgres_url"))
+    engine = create_async_engine(
+        url.set(drivername=f"{url.get_backend_name()}+{driver}"), pool_size=1, max_overflow=0
+    )
+    store = PostgresPublicationStore(engine=engine)
+    session = "SELECT CONNECTION_ID()" if driver == "aiomysql" else "SELECT pg_backend_pid()"
+    key = uuid4()
+
+    async def sessions() -> set[int]:
+        await store.count_open()
+        async with engine.connect() as conn:
+            got = {int((await conn.execute(text(session))).scalar_one())}
+        if store.supports_advisory_lock:
+            handle = cast(Any, await store.try_lock_publication(key))
+            assert handle is not None
+            try:
+                got.add(int((await handle.execute(text(session))).scalar_one()))
+            finally:
+                await store.unlock_publication(handle, key)
+        return got
+
+    async def create() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    if running:
+        thread.start()
+
+    def on_loop(coro: Any) -> Any:
+        if not running:
+            return loop.run_until_complete(coro)
+        return asyncio.run_coroutine_threadsafe(coro, loop).result(30)
+
+    try:
+        on_loop(create())
+        before = on_loop(sessions())
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+            pid = os.fork()
+        if pid == 0:
+            code = 3
+            try:
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                signal.alarm(20)
+                code = 1 if asyncio.run(sessions()) & before else 0
+                gc.collect()  # what the child dropped of the parent's is freed now
+            except Exception:
+                code = 2
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        try:
+            after = on_loop(asyncio.wait_for(sessions(), 10))
+        except Exception as exc:
+            after = repr(exc)
+        child = os.waitstatus_to_exitcode(status)
+        assert (child, after) == (0, before), "child: 0 = own sessions, 1 = parent's, 2 = failed"
+    finally:
+
+        async def close() -> None:
+            await store.dispose()
+            await engine.dispose()
+
+        on_loop(close())
+        if running:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(10)
+        loop.close()
+
+
 async def _assert_a_setup_loop_is_not_a_second_loop(url: str, caplog: Any) -> None:
     """A setup loop creates the tables on the engine and disposes it before
     the serving loop's first store call: only one loop ever called the
