@@ -543,8 +543,9 @@ closes when Python frees it. Disposing the store also closes the idle
 connections of each open loop's pools on that loop. A running loop does so
 at once, but a loop that is stopped and not closed can still run again, so
 its asyncpg, aiomysql and asyncmy connections stay open on the server until
-it runs again or, once that loop is gone, until Python frees them; psycopg
-and SQLite ones close at once. `asyncio.run()` closes its loop. The application's own sessions on the
+it runs again or, once that loop is gone, until Python frees them, which
+with aiomysql prints the `Exception ignored` lines above; psycopg and SQLite
+ones close at once. `asyncio.run()` closes its loop. The application's own sessions on the
 engine still share its pool, so a session that has to wait after another
 loop did raises or stalls as above. Waiting happens only once every pooled
 and overflow connection is checked out, so it depends on load. modupy logs
