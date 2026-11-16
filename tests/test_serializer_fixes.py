@@ -31,7 +31,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import InitVar, dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any, DefaultDict, Protocol, TypedDict  # noqa: UP035
 from uuid import UUID
@@ -1793,6 +1793,86 @@ def test_items_of_the_class_their_annotation_names_encode_in_no_more_calls_than_
     }[shape]
 
     calls = _calls_to_serialize(ev) - _calls_to_serialize(_Collections())
+
+    assert calls <= per_item * n, calls
+
+
+class _StrStatus(StrEnum):
+    NEW = "new"
+
+
+class _UserId(UUID):
+    pass
+
+
+class _Row(TypedDict):
+    a: int
+    b: str
+
+
+@dataclass
+class _OtherClasses:
+    floats: Sequence[float] = ()
+    floats_list: list[float] = field(default_factory=list)
+    float_map: Mapping[str, float] = field(default_factory=dict)
+    float_dict: dict[str, float] = field(default_factory=dict)
+    flags: Sequence[int] = ()
+    flags_list: list[int] = field(default_factory=list)
+    ids: Sequence[UUID] = ()
+    names: Sequence[str] = ()
+    days: Sequence[date] = ()
+    pairs: Sequence[tuple[int, str]] = ()
+    rows: Sequence[_Row] = ()
+    anything: Sequence[Any] = ()
+
+
+@pytest.mark.parametrize(
+    ("shape", "per_item"),
+    [
+        ("floats", 1),
+        ("floats_list", 6),
+        ("float_map", 2),
+        ("float_dict", 7),
+        ("flags", 1),
+        ("flags_list", 6),
+        ("ids", 2),
+        ("names", 1),
+        ("days", 1),
+        ("pairs", 4),
+        ("rows", 6),
+        ("anything", 2.2),
+    ],
+)
+def test_items_of_another_class_than_their_annotation_encode_in_no_more_calls_than_0_13_2(
+    shape: str, per_item: float
+) -> None:
+    """``per_item`` is the fewest Python calls per item 0.13.2 made on 3.11 to 3.14.
+    An int in a float field, a bool in an int one, a UUID subclass, a str Enum
+    member in a str field, a datetime in a date one, a fixed tuple, a TypedDict
+    and an item under ``Any`` each took the full walk, 7 to 25 calls, and such an
+    event encoded at 2 to 12 times 0.13.2's time; each now goes straight to what
+    the walk returns for it."""
+    n = 100
+    ev = {
+        "floats": _OtherClasses(floats=list(range(n))),
+        "floats_list": _OtherClasses(floats_list=list(range(n))),
+        "float_map": _OtherClasses(float_map={f"k{i}": i for i in range(n)}),
+        "float_dict": _OtherClasses(float_dict={f"k{i}": i for i in range(n)}),
+        "flags": _OtherClasses(flags=[True] * n),
+        "flags_list": _OtherClasses(flags_list=[True] * n),
+        "ids": _OtherClasses(ids=[_UserId(int=i) for i in range(n)]),
+        "names": _OtherClasses(names=[_StrStatus.NEW] * n),
+        "days": _OtherClasses(days=[datetime(2024, 1, 2, 3, 4, 5)] * n),
+        "pairs": _OtherClasses(pairs=[(i, "a") for i in range(n)]),
+        "rows": _OtherClasses(rows=[{"a": i, "b": "x"} for i in range(n)]),
+        "anything": _OtherClasses(anything=[1, "a", {"x": 1}, [1, 2], None] * (n // 5)),
+    }[shape]
+    if shape == "ids" and sys.version_info >= (3, 14):
+        per_item += 2  # str() of a UUID calls its hex and bytes there, in 0.13.2 too
+    if shape == "names" and sys.version_info < (3, 12):
+        per_item += 2  # an Enum class answers a missing attribute in Python there
+
+    calls = _calls_to_serialize(ev) - _calls_to_serialize(_OtherClasses())
 
     assert calls <= per_item * n, calls
 

@@ -128,6 +128,9 @@ _DECODE_MAY_REJECT = frozenset({int, float, datetime, date, UUID, Decimal})
 _JSON_SCALARS = frozenset({str, int, float, bool})
 # The ids of the classes whose exact instances _to_jsonable returns as they are.
 _AS_IS = frozenset(id(cls) for cls in (*_JSON_SCALARS, type(None)))
+# Declared classes under which an instance of a subclass gets _to_jsonable's form.
+_SUBCLASSED_PLAIN = _JSON_SCALARS | {datetime, date, UUID, Decimal}
+_FLOAT_INT = int(sys.float_info.max)
 
 # Modules whose classes no dataclass stands in for: builtins, containers, the
 # types decode parses from a string, and typing's special forms.
@@ -757,13 +760,29 @@ def _to_jsonable_typed(
         # The last branch's case, which none before it matches for its own class.
         if hasattr(hint, "__dataclass_fields__") and not isinstance(obj, (dict, type)):
             return _dataclass_to_jsonable(obj, tag_unions, checked)
+    elif type(hint) is type and hint in _SUBCLASSED_PLAIN and isinstance(obj, hint):
+        # What the branches below return for a subclass's instance (a bool in an int
+        # field, a str Enum member in a str one, a datetime in a date one).
+        if not hasattr(type(obj), "__dataclass_fields__"):
+            if hint in _JSON_SCALARS:
+                return obj
+            # _to_jsonable's form: no class is a JSON scalar and one of these at once
+            if hint is date or hint is datetime:
+                return obj.isoformat()  # type: ignore[attr-defined]
+            return str(obj)
+    elif hint is float and type(obj) is int and (not checked or -_FLOAT_INT <= obj <= _FLOAT_INT):
+        return obj  # decode's float() of it cannot overflow
     hint = _unwrap_alias(hint)
     if hint is None or hint is Any or hint is object:
         checked = None  # decode hands a value with no type over as parsed JSON
         if hint is not None and isinstance(obj, dict):  # 0.13.2's bytes: values by own type
             return _sortable(
                 {
-                    _encode_dict_key(key): _encode_field(key, value, None, tag_unions, checked)
+                    key if type(key) is str else _encode_dict_key(key): (
+                        value
+                        if id(type(value)) in _AS_IS
+                        else _encode_field(key, value, None, tag_unions, checked)
+                    )
                     for key, value in obj.items()
                 },
                 obj,
@@ -886,22 +905,26 @@ def _to_jsonable_typed(
     if isinstance(hint, type) and isinstance(obj, dict):
         # Decode builds a dataclass from the dict and rejects it in a field it
         # parses (an int, a UUID, an Enum); any other class gets it as parsed JSON.
-        rebuilt = checked and (
-            dataclasses.is_dataclass(hint) or hint in _DECODE_MAY_REJECT or issubclass(hint, Enum)
-        )
+        is_dataclass = dataclasses.is_dataclass(hint)
+        rebuilt = checked and (is_dataclass or hint in _DECODE_MAY_REJECT or issubclass(hint, Enum))
         hints = _event_hints(hint)
         # A TypedDict's values decode by its annotations, kept as parsed JSON on failure.
-        read = rebuilt if dataclasses.is_dataclass(hint) or typing.is_typeddict(hint) else None
+        read = rebuilt if is_dataclass or typing.is_typeddict(hint) else None
         encoded = {}
+        all_str = True  # then no two keys are written as one and they sort together
         for key, value in obj.items():  # a loop: no frame per nesting level
-            wire_key = _encode_dict_key(key)
+            if type(key) is str:
+                wire_key = key
+            else:
+                wire_key, all_str = _encode_dict_key(key), False
             try:  # _encode_field's work, one frame fewer per nesting level
                 encoded[wire_key] = _to_jsonable_typed(value, hints.get(key), tag_unions, read)
             except _RefusedValue as exc:
                 if exc.field is not None:
                     raise
                 raise exc.at(field=key) from None
-        _sortable(encoded, obj)
+        if not all_str:
+            _sortable(encoded, obj)
         if rebuilt:
             _check_decodes(obj, encoded, hint)
         return encoded
@@ -1018,8 +1041,8 @@ def _exact_encoding(hint: Any, tag_unions: bool, checked: bool | None) -> _Exact
     plain, nullable = _plain_class(hint)
     none = _NONE_IDS if nullable else _NO_IDS
     if plain is not None:
-        if plain in _JSON_SCALARS:
-            return none | {id(plain)}, None, _to_jsonable, None
+        if plain in _JSON_SCALARS:  # a bool under any of them is as it is too
+            return none | {id(plain), id(bool)}, None, _to_jsonable, None
         encode = _PLAIN_ENCODERS.get(plain, _to_jsonable)
         if issubclass(plain, Enum) and not issubclass(
             plain, (int, float, str, date, UUID, Decimal)
@@ -1053,6 +1076,21 @@ def _exact_encoding(hint: Any, tag_unions: bool, checked: bool | None) -> _Exact
                 plan = _exact_encoding(args[0], tag_unions, checked)
                 items = functools.partial(_encode_items, args[0], tag_unions, checked, plan)
                 return none, list, items, None
+            if origin is tuple:
+                return (
+                    none,
+                    tuple,
+                    functools.partial(_encode_fixed_tuple, args, tag_unions, checked),
+                    None,
+                )
+        if typing.is_typeddict(member):
+            read = None if checked is None else False  # the dict branch's for a TypedDict
+            return (
+                none,
+                dict,
+                functools.partial(_typeddict_to_jsonable, member, tag_unions, read),
+                None,
+            )
     except Exception:  # a hint no check reads, or a union of several: the full walk decides
         pass
     return _NO_IDS, None, _to_jsonable, None
@@ -1076,11 +1114,49 @@ def _encode_items(
     ]
 
 
+def _encode_fixed_tuple(
+    args: tuple[Any, ...], tag_unions: bool, checked: bool | None, obj: Any
+) -> list[Any]:
+    """The list branch of ``_to_jsonable_typed`` for a tuple under the fixed ``tuple[args]``."""
+    return [
+        _to_jsonable_typed(value, args[i] if i < len(args) else None, tag_unions, checked)
+        for i, value in enumerate(obj)
+    ]
+
+
+def _typeddict_to_jsonable(
+    hint: Any, tag_unions: bool, read: bool | None, obj: dict[Any, Any]
+) -> dict[Any, Any]:
+    """The dict branch of ``_to_jsonable_typed`` for a dict under the ``TypedDict`` ``hint``,
+    apart from it so that the branch costs no frame more per nesting level."""
+    hints = _event_hints(hint)
+    encoded = {}
+    all_str = True
+    for key, value in obj.items():
+        if type(key) is str:
+            wire_key = key
+        else:
+            wire_key, all_str = _encode_dict_key(key), False
+        try:
+            encoded[wire_key] = _to_jsonable_typed(value, hints.get(key), tag_unions, read)
+        except _RefusedValue as exc:
+            if exc.field is not None:
+                raise
+            raise exc.at(field=key) from None
+    if not all_str:
+        _sortable(encoded, obj)
+    return encoded
+
+
 _BUILTIN_ENCODINGS: dict[Any, _ExactEncoding] = {}
 _BUILTIN_ENCODINGS.update(
     (hint, _exact_encoding(hint, True, True))
     for cls in (str, int, float, bool, UUID, Decimal, datetime, date)
     for hint in (cls, cls | None)  # typing.Optional[cls] is an equal key
+)
+# With no type to read, a JSON scalar or None stays as it is and a list is _to_jsonable's.
+_BUILTIN_ENCODINGS.update(
+    (hint, (_AS_IS, list, _to_jsonable, None)) for hint in (None, Any, object)
 )
 
 
