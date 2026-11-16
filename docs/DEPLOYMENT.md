@@ -524,7 +524,10 @@ connection, and another loop that later has to wait raises `RuntimeError:
 `pool_timeout` before the call goes ahead. So the store's own calls from a
 second loop, while the first one is open, take connections from a pool of
 that loop's own, with the engine's settings, event listeners and execution
-options, and never wait on the engine's queue. Each such loop can hold up to
+options, and never wait on the engine's queue. On a SQLAlchemy or Python
+release that lacks the private internals these pools need, the store logs a
+WARNING naming the release and the internal, and its calls from every loop
+share the engine's pool, as in 0.13.2. Each such loop can hold up to
 `pool_size + max_overflow` more connections on the server: the store frees
 a closed loop's connections the next time it makes a pool for a loop, and
 closes the rest when it is disposed. The application's own sessions on the
