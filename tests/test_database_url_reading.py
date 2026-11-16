@@ -150,6 +150,40 @@ def test_a_sqlite_uri_whose_decoded_file_exists_or_whose_old_one_does_not_is_ope
     assert parsed.database == f"file:{tmp_path}/p%40.db"
 
 
+@pytest.mark.parametrize(
+    ("old", "path", "fix"),
+    [
+        ("lit%40.db", "{}/lit%40.db", '; write a literal "%" as "%25"'),
+        (
+            "p%40.db",
+            "file:{}/p%2540.db?mode=rwc&uri=true",
+            ', and SQLite decodes a URI\'s path once more; write each "%" in the path as "%25"',
+        ),
+    ],
+)
+def test_a_sqlite_url_warns_once_when_the_file_it_named_before_exists_beside_the_one_it_opens(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, old: str, path: str, fix: str
+) -> None:
+    """With both files on disk the decoded one opened without a word, and the
+    URL printed after it reads like the other file's name."""
+    from modulith.config import _sqlalchemy_url
+
+    new = old.replace("%40", "@")
+    (tmp_path / old).write_bytes(b"")
+    (tmp_path / new).write_bytes(b"")
+
+    with caplog.at_level("WARNING", logger="modulith.config"):
+        for _ in range(2):
+            _sqlalchemy_url(f"sqlite+aiosqlite:///{path.format(tmp_path)}")
+
+    assert [r.getMessage() for r in caplog.records] == [
+        f"the SQLite URL opens {tmp_path / new}, and {tmp_path / old} exists too: "
+        '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 reads '
+        f"it{fix} to open that file instead"
+    ]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([old, new])
+
+
 def test_checking_the_file_a_sqlite_url_opens_adds_no_warning(tmp_path: Path) -> None:
     """The engine warns once of a query argument SQLite ignores; the check must not warn again."""
     import warnings
@@ -161,6 +195,53 @@ def test_checking_the_file_a_sqlite_url_opens_adds_no_warning(tmp_path: Path) ->
         parsed = _sqlalchemy_url(f"sqlite+aiosqlite:///{tmp_path}/a%40.db?x=1")
 
     assert parsed.database == f"{tmp_path}/a@.db"
+
+
+def test_checking_the_file_a_sqlite_url_opens_lets_the_engine_warn_only_once(
+    tmp_path: Path,
+) -> None:
+    """SQLAlchemy 2.1 warns of a query argument SQLite ignores once per place
+    in its code. The check hid its own copy inside ``warnings.catch_warnings()``,
+    which makes Python forget the warnings it has shown, so the engine's
+    warning came back on every engine built after it."""
+    import warnings
+
+    from sqlalchemy import create_engine
+
+    from modulith.config import _sqlalchemy_url
+
+    shown = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        for _ in range(3):
+            create_engine(_sqlalchemy_url(f"sqlite:///{tmp_path}/a%40.db?x=1")).dispose()
+            shown.append(sum("are not accepted" in str(w.message) for w in caught))
+
+    assert shown == shown[:1] * 3
+
+
+@pytest.mark.parametrize(
+    "path", ["{}/z%00x.db", "file:{}/z%00x.db?uri=true", "file:{}/z%00x.db?mode=rwc&uri=true"]
+)
+@pytest.mark.parametrize("old_exists", [True, False])
+def test_a_sqlite_path_whose_percent_00_decodes_to_a_null_byte_is_refused_naming_the_fix(
+    tmp_path: Path, path: str, old_exists: bool
+) -> None:
+    """Every SQLite driver refuses a file name holding a null byte. Engines
+    failed at connect with "embedded null byte" and no fix named, or the file
+    check's refusal printed the raw null byte inside the path."""
+    from modulith.config import _sqlalchemy_url
+
+    if old_exists:
+        (tmp_path / "z%00x.db").write_bytes(b"")
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _sqlalchemy_url(f"sqlite+aiosqlite:///{path.format(tmp_path)}")
+
+    message = str(excinfo.value)
+    assert f'the SQLite path {path.format(tmp_path).split("?")[0]} holds "%00"' in message
+    assert 'write a literal "%" as "%25"' in message
+    assert "\0" not in message
 
 
 def test_an_in_memory_sqlite_uri_is_not_checked_against_a_file(

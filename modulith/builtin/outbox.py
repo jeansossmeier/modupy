@@ -84,6 +84,7 @@ import importlib.util
 import inspect
 import logging
 import math
+import os
 import sys
 import threading
 import time
@@ -1329,12 +1330,13 @@ def _names_existing_code(listener_id: str) -> bool:
     it imported (or on ``sys.path``) and its source is parsed, the qualname
     looked up among the ``def`` and ``class`` statements of the module and
     then of the classes it names. A dotted path below a module names a
-    submodule, looked for on disk first, even when the module binds the
-    same name, and judged in its own file when that file binds the next
-    name of the path, or else what the module binds, such as a class it
-    defines, as when there is no such file: nothing in a package hides its
-    submodules' listeners, and a submodule file hides nothing it lacks.
-    Counted as existing, since only running the code could tell: a qualname
+    submodule or what the module binds, such as a class it defines, and
+    names existing code when either has it: the submodule is looked for on
+    disk first, even when the module binds the same name, so nothing in a
+    package hides its submodules' listeners, and no submodule file hides
+    the classes of its package. A namespace package binds nothing but its
+    submodules. Counted as existing, since only running the code could
+    tell: a qualname
     with ``<locals>`` or ``<lambda>``; a function or class directly in a
     module that defines a module-level ``__getattr__``; and, in a module read
     from source, a function or class the module binds other than by ``def``
@@ -1343,9 +1345,9 @@ def _names_existing_code(listener_id: str) -> bool:
     write can bind (``_writes_module_names``), a name a class binds other
     than by ``def`` or ``class``, anything in a module that can run code it
     does not spell (``_runs_code``), a module that is not a ``.py`` file (an
-    extension, bytecode only, a namespace package), and a file that cannot be
-    read or parsed. Imports nothing and runs no attribute hooks; the id comes
-    from a stored row."""
+    extension, bytecode only), a namespace package with no submodule of the
+    path's next name, and a file that cannot be read or parsed. Imports
+    nothing and runs no attribute hooks; the id comes from a stored row."""
     parts = listener_id.split(":", 1)[-1].split(".")
     if "<locals>" in parts or "<lambda>" in parts:
         return True
@@ -1372,15 +1374,10 @@ def _in_imported(found: Any, name: str, rest: list[str]) -> bool:
         if isinstance(found, types.ModuleType) and (attribute is _MISSING or i < len(rest) - 1):
             module_name = ".".join([name, *rest[:i]])
             spec = _find_submodule(f"{module_name}.{part}", found)
-            in_file = (
-                None
-                if spec is None
-                else _in_unimported(spec, f"{module_name}.{part}", rest[i + 1 :])
-            )
-            # A file that binds nothing of the path leaves it to the module's own
-            # names, as when there is no such file.
-            if in_file is not None:
-                return in_file
+            # A file that lacks the path leaves it to the module's own names, as
+            # when there is no such file: the id can name either.
+            if spec is not None and _in_unimported(spec, f"{module_name}.{part}", rest[i + 1 :]):
+                return True
         if attribute is not _MISSING:
             found = attribute
             continue
@@ -1407,6 +1404,17 @@ def _find_submodule(name: str, package: Any) -> importlib.machinery.ModuleSpec |
         return None
     try:
         return importlib.machinery.PathFinder.find_spec(name, list(locations))
+    except KeyError:
+        # Only namespace portions were found, below a package never imported:
+        # CPython looks that package up in sys.modules to build their path.
+        tail = name.rpartition(".")[2]
+        spec = importlib.machinery.ModuleSpec(name, None, is_package=True)
+        spec.submodule_search_locations = [
+            os.path.join(location, tail)
+            for location in locations
+            if isinstance(location, str) and os.path.isdir(os.path.join(location, tail))
+        ]
+        return spec
     except (ImportError, ValueError, OSError, TypeError):
         return None
 
@@ -1418,14 +1426,12 @@ def _in_unimported(spec: importlib.machinery.ModuleSpec, name: str, rest: list[s
     if not rest:
         return True
     submodule = _find_submodule(f"{name}.{rest[0]}", spec) if len(rest) > 1 else None
-    in_file = (
-        None if submodule is None else _in_unimported(submodule, f"{name}.{rest[0]}", rest[1:])
-    )
-    if in_file is not None:
-        return in_file
+    if submodule is not None and _in_unimported(submodule, f"{name}.{rest[0]}", rest[1:]):
+        return True
     origin = spec.origin
     if not spec.has_location or origin is None or not origin.endswith(".py"):
-        return True
+        # A namespace package (no loader) binds nothing but its submodules.
+        return spec.loader is not None or submodule is None
     try:
         with open(origin, "rb") as source:
             tree = ast.parse(source.read(), origin)
@@ -1662,7 +1668,8 @@ async def _warn_unknown_listeners() -> None:
     cannot judge without running code (``_names_existing_code``), is not
     reported here: a function by its module and qualname, an instance
     listener by its class or method, each judged in the module its id names
-    (a submodule's own file, whatever its package does). Nor are a sibling's listeners: a
+    (a submodule's file, or a class its package defines). A lookup that
+    fails counts as code it cannot judge. Nor are a sibling's listeners: a
     function's id names its module, and an instance listener's id its
     registering package. ``modulith outbox status`` counts every listener no
     module registers."""
@@ -1691,11 +1698,18 @@ async def _warn_unknown_listeners() -> None:
             exc_info=True,
         )
         return
-    unknown = {
-        lid: n
-        for lid, n in counts.items()
-        if lid.startswith(prefixes) and not _names_existing_code(lid)
-    }
+    unknown = {}
+    for lid, n in counts.items():
+        if not lid.startswith(prefixes):
+            continue
+        try:
+            exists = _names_existing_code(lid)
+        except Exception:
+            # A lookup that fails is code only running it could judge.
+            logger.debug("outbox sweep: cannot judge listener %s", lid, exc_info=True)
+            continue
+        if not exists:
+            unknown[lid] = n
     if unknown:
         logger.warning(
             "outbox: %d pending publication(s) name a listener of %s that this worker "
@@ -2381,7 +2395,9 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
 
     The row is delivered under the fence the configured claim strategy gives
     ``retry_all_dead_lettered`` (``_dispatch_resubmitted``), and a dead-lettered
-    row first gets a fresh attempt budget. Returns ``"retried"`` once the row
+    row first gets a fresh attempt budget: one the store's ``is_dead_lettered``
+    capability flags, which a raised threshold leaves flagged, or else one
+    whose count reached the threshold. Returns ``"retried"`` once the row
     was delivered here, ``"held"`` when another dispatcher holds its claim or
     lock (or the lock pool had no free connection) and the row was left to it,
     and ``"not_found"`` for an unknown or already completed id.
@@ -2407,7 +2423,13 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     if pub is None:
         logger.warning("force_retry: publication %s not found or already complete", publication_id)
         return "not_found"
-    if pub.attempt_count >= _dead_letter_after_attempts:
+    # A stored flag outlives a raised threshold; without one the count decides.
+    flagged = getattr(_store, "is_dead_lettered", None)
+    if (
+        await flagged(pub.id)
+        if flagged is not None
+        else pub.attempt_count >= _dead_letter_after_attempts
+    ):
         await _reopen(pub)
     return "retried" if await _dispatch_resubmitted(pub) else "held"
 

@@ -25,7 +25,6 @@ import stat
 import struct
 import sys
 import tomllib
-import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -511,6 +510,11 @@ def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> No
         )
 
 
+# (opened, also existing) SQLite files already announced in this process: one
+# boot builds several engines from the same URL.
+_announced_sqlite_files: set[tuple[str, str]] = set()
+
+
 def _sqlalchemy_url(url: Any) -> Any:
     """``make_url``, reading a URL string as SQLAlchemy 2.1 does on 2.0 too: with
     its database name percent-decoded, so "%40" there is an "@". A port that is
@@ -518,8 +522,9 @@ def _sqlalchemy_url(url: Any) -> Any:
     does not: a password written without "@host" after it is read as the port.
     A SQLite URL whose decoded path names a file that does not exist, while
     the path as written names one, raises a ConfigurationError: SQLite would
-    create it empty. In URI mode both are the file SQLite opens, which
-    decodes the path once more."""
+    create it empty; so does one whose decoded path holds a null byte. When
+    both files exist, it logs a WARNING once per process. In
+    URI mode both are the file SQLite opens, which decodes the path once more."""
     from sqlalchemy.engine import make_url
 
     if not isinstance(url, str):
@@ -537,18 +542,33 @@ def _sqlalchemy_url(url: Any) -> Any:
     elif written and "%" in url:
         written = _sqlalchemy_url_as_written(url).database
     if written and parsed.database != written and parsed.get_backend_name() == "sqlite":
+        if "\0" in (parsed.database or ""):
+            # Every SQLite driver refuses a file name holding one.
+            raise ConfigurationError(
+                f'the SQLite path {written} holds "%00", which decodes to a null byte: '
+                '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
+                'reads it; write a literal "%" as "%25"'
+            )
         new, old = _sqlite_file(parsed), _sqlite_file(parsed.set(database=written))
-        if new and old and new != old and os.path.exists(old[0]) and not os.path.exists(new[0]):
+        if new and old and new != old and os.path.exists(old[0]):
             fix = (
                 ', and SQLite decodes a URI\'s path once more; write each "%" in the path as'
                 if new[1]
                 else '; write a literal "%" as'
             )
-            raise ConfigurationError(
-                f"the SQLite file {new[0]} does not exist, but {old[0]} does: "
+            reason = (
                 '"%" in a SQLite URL starts a percent-encoded character, as SQLAlchemy 2.1 '
                 f'reads it{fix} "%25" to open that file'
             )
+            if not os.path.exists(new[0]):
+                raise ConfigurationError(
+                    f"the SQLite file {new[0]} does not exist, but {old[0]} does: {reason}"
+                )
+            if (new[0], old[0]) not in _announced_sqlite_files:
+                _announced_sqlite_files.add((new[0], old[0]))
+                logger.warning(
+                    "the SQLite URL opens %s, and %s exists too: %s instead", new[0], old[0], reason
+                )
     return parsed
 
 
@@ -557,13 +577,14 @@ def _sqlite_file(parsed: Any) -> tuple[str, bool] | None:
     decoded its name: SQLAlchemy hands a URI's path over after "file:", and
     SQLite decodes it up to a raw "?" or "#". None for a URI in memory or a URL
     SQLAlchemy refuses."""
-    from sqlalchemy.exc import SAWarning, SQLAlchemyError
+    from sqlalchemy.exc import SQLAlchemyError
 
+    # Only "uri" bears on the name. Without it SQLAlchemy 2.1 warns of any other
+    # argument, as the engine already does once; hiding that here with
+    # warnings.catch_warnings() would make the engine's warning repeat.
+    probe = parsed.set(query={k: v for k, v in parsed.query.items() if k == "uri"})
     try:
-        with warnings.catch_warnings():
-            # The engine warns of a query argument SQLite ignores; it would warn twice.
-            warnings.simplefilter("ignore", SAWarning)
-            (name,), options = parsed.get_dialect()().create_connect_args(parsed)
+        (name,), options = probe.get_dialect()().create_connect_args(probe)
     except (ImportError, ValueError, SQLAlchemyError):
         return None
     if not (options.get("uri") and name.startswith("file:")):

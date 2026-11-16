@@ -1173,11 +1173,18 @@ class _Proxy:
         writer.close()
 
 
+# Each backend with its default driver, and Postgres with psycopg as well: the
+# integration lane fails on any skip, so no backend-driver pair may skip.
+_BACKEND_DRIVERS = pytest.mark.parametrize(
+    ("broker_engine", "driver"),
+    [("postgres", None), ("postgres", "psycopg"), ("mysql", None)],
+    indirect=["broker_engine"],
+)
+
+
 def _driver_url(broker_engine: Any, driver: str | None) -> Any:
     if driver is None:
         return broker_engine.url
-    if broker_engine.dialect.name != "postgresql":
-        pytest.skip(f"{driver} is a PostgreSQL driver")
     return broker_engine.url.set(drivername=f"postgresql+{driver}")
 
 
@@ -1187,7 +1194,7 @@ def _one_slot(broker_engine: Any) -> dict[str, Any]:
     return {"pool_size": 1, "max_overflow": 0, **({"schema": schema} if schema else {})}
 
 
-@pytest.mark.parametrize("driver", [None, "psycopg"])
+@_BACKEND_DRIVERS
 async def test_a_call_cancelled_during_the_connection_check_frees_its_pool_slot(
     broker_engine: Any, driver: str | None
 ) -> None:
@@ -1226,7 +1233,7 @@ async def test_a_call_cancelled_during_the_connection_check_frees_its_pool_slot(
             await broker.close()
 
 
-@pytest.mark.parametrize("driver", [None, "psycopg"])
+@_BACKEND_DRIVERS
 async def test_a_call_cancelled_while_the_pool_drops_a_closed_connection_frees_its_slot(
     broker_engine: Any, driver: str | None
 ) -> None:
@@ -1267,7 +1274,7 @@ async def test_a_call_cancelled_while_the_pool_drops_a_closed_connection_frees_i
         await broker.close()
 
 
-@pytest.mark.parametrize("driver", [None, "psycopg"])
+@_BACKEND_DRIVERS
 async def test_a_call_cancelled_mid_query_frees_its_pool_slot(
     broker_engine: Any, driver: str | None
 ) -> None:
@@ -1304,7 +1311,7 @@ async def test_a_call_cancelled_mid_query_frees_its_pool_slot(
             await broker.close()
 
 
-@pytest.mark.parametrize("driver", [None, "psycopg"])
+@_BACKEND_DRIVERS
 async def test_the_connection_check_costs_one_round_trip(
     broker_engine: Any, driver: str | None
 ) -> None:

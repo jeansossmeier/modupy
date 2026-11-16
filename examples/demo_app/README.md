@@ -307,7 +307,7 @@ export MODULITH_OUTBOX=postgres MODULITH_OUTBOX_URL=postgresql+asyncpg://modulit
 ```bash
 $ python -m shop.schema
 $ modulith migrate
-migrated postgresql+psycopg://modulith:***@localhost:55433/modulith to head
+migrated postgresql+psycopg://***@localhost:55433/modulith to head
 $ uvicorn shop.main:app
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 ```

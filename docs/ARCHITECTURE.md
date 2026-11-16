@@ -614,7 +614,10 @@ default, because the lease columns (`claim_owner`, `claim_token`,
 `claim_until`) arrive in `0003_outbox_claim_leases`, the claim/scan indexes
 in `0005_outbox_scan_indexes`, `dispatch_started` in
 `0007_outbox_dispatch_started`, and `trace_context` in
-`0008_outbox_trace_context`. Against a schema missing any of those columns
+`0008_outbox_trace_context`; `0009_outbox_ts_microseconds` then stores the
+timestamps to the microsecond on MySQL and MariaDB, and
+`0010_outbox_sqlite_pending` indexes the incomplete rows on SQLite. Against a
+schema missing any of those columns
 the blast radius is not confined to delivery: `EventPublicationRow` maps
 every one of them unconditionally, so `save()`'s
 bound-session path enlists a row naming those columns in the caller's own

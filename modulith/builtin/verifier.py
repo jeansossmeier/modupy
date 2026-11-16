@@ -1272,25 +1272,35 @@ class _NameUsageCollector(ast.NodeVisitor):
         namespace: _Scope | None = None,
     ) -> None:
         # The metadata of ``Annotated[T, *metadata]`` runs (FastAPI calls
-        # ``Depends(Cls)``), so it is a runtime use; the rest is a type position,
-        # except the class FastAPI's class shortcut calls for a parameter. A
-        # postponed or quoted one resolves in *namespace*, never for None.
+        # ``Depends(Cls)``), so it is a runtime use, but not for a parameter
+        # FastAPI refuses; the rest is a type position, except the class
+        # FastAPI's class shortcut calls for a parameter. A postponed or quoted
+        # one resolves in *namespace*, never for None.
         if annotation is None:
             return
         unquoted = _unquoted(annotation)
+        postponed = self._postponed or unquoted is not annotation
+        scope = namespace if postponed else self._scope
+        called, markers, refused = (
+            _parameter_markers(unquoted, default, self._names, scope, self._scope)
+            if parameter and scope is not None
+            else (unquoted, [], False)
+        )
+        if refused:
+            return
         for node in ast.walk(unquoted):
             for item in (_annotated_items(node) or [])[1:]:
                 self.visit(item)
-        postponed = self._postponed or unquoted is not annotation
-        scope = namespace if postponed else self._scope
         if (
             parameter
             and scope is not None
             and (
-                called := _shortcut_called_type(unquoted, default, self._names, scope, self._scope)
+                found := _shortcut_called_type(
+                    called, markers, default, self._names, scope, self._scope
+                )
             )
         ):
-            self.visit(called)
+            self.visit(found)
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         # Argument/return annotations are NOT runtime uses — skip them so an
@@ -2261,14 +2271,17 @@ class _Names(ast.NodeVisitor):
         known, kind = run.recall(self._kinds, node)
         if known:
             return kind
-        if (
-            outer := run.enter(node.name, self.package, counts=self.module_name is not None)
-        ) is None:
+        counts = self.module_name is not None
+        if (outer := run.enter(node.name, self.package, counts=counts)) is None:
             return None
         read: list[ast.ClassDef] = []
         try:
             for each in self._classes:
-                if not run.recall(self._kinds, each)[0]:
+                # in a file that counts, one the cut changed is kept for a read a file
+                # deeper than this one, so it is read again
+                entry = self._kinds.get(each)
+                cut = counts and entry is not None and entry[2] < 0
+                if cut or not run.recall(self._kinds, each)[0]:
                     read.append(each)
                     self._kinds[each] = None, run.frame, 0
                     self._kinds[each] = self._kind_of(each), run.frame, 0
@@ -2339,6 +2352,16 @@ class _Names(ast.NodeVisitor):
         names, binder, name = found
         now = names is self and self._runs_with(scope, binder)
         return names._holds_model(binder, name, number if now else None, self.run.reached)
+
+    def holds_model(self, node: ast.expr, scope: _Scope) -> bool:
+        """Whether the dotted name *node* holds a pydantic model in *scope*
+        once the module ran (see ``_holds_model``)."""
+        parts = _dotted_ast_name(node)
+        found = self._lookup(parts, scope) if parts else None
+        if not isinstance(found, tuple):
+            return found in _MODEL_BASES
+        names, binder, name = found
+        return names._holds_model(binder, name, None, self.run.reached)
 
     def _holds_model(self, binder: _Scope, name: str, before: int | None, reached: int) -> bool:
         """Whether *name*, in *binder*, a scope of the file, holds a model just
@@ -2724,25 +2747,21 @@ def _union_members(node: ast.expr) -> list[ast.expr] | None:
     return [member for item in items for member in (_union_members(item) or [item])]
 
 
-def _shortcut_called_type(
+def _parameter_markers(
     annotation: ast.expr,
     default: ast.expr | None,
     names: _Names,
     scope: _Scope,
     default_scope: _Scope,
-) -> ast.expr | None:
-    """The class FastAPI calls for a parameter annotated *annotation* (unquoted)
-    whose dependency is its class shortcut, or None. The parameter's marker is
-    the last of FastAPI's markers in the metadata, an ``Annotated`` in the
-    first argument merged in and a ``Union`` of one type (repeated, nested or
-    not) collapsed as Python does, or else a ``Depends`` or ``Security``
-    *default*; FastAPI refuses a route with a marker in both, or with one in
-    the metadata and a pydantic 2 ``Field()`` default. A marker is a call, or a
-    module name that may hold one, and the shortcut must surely be one (see
-    ``_Names.calls``). *names* resolves the annotation's names in *scope* and
-    the default's in *default_scope*. FastAPI calls a subscripted type's
-    generic, and no ``Optional`` or union; it never resolves a quoted type
-    inside the annotation."""
+) -> tuple[ast.expr, list[ast.expr], bool]:
+    """For a parameter annotated *annotation* (unquoted): its type, an
+    ``Annotated`` in the first argument merged in and a ``Union`` of one type
+    (repeated, nested or not) collapsed as Python does; the metadata that may
+    be FastAPI's markers (a call, or a module name that may hold one, see
+    ``_Names.calls``); and whether FastAPI refuses the route for it, as it
+    does for a marker in the metadata and a marker or a pydantic 2 ``Field()``
+    as the *default*. *names* resolves the annotation's names in *scope* and
+    the default's in *default_scope*."""
     called = annotation
     metadata: list[ast.expr] = []
     while True:
@@ -2755,8 +2774,30 @@ def _shortcut_called_type(
         else:
             break
     markers = [item for item in metadata if names.may_be(item, scope, _PARAMETER_MARKERS)]
-    if markers and names.may_be(default, default_scope, (*_PARAMETER_MARKERS, *_FIELD_INFOS)):
-        return None
+    refused = bool(markers) and names.may_be(
+        default, default_scope, (*_PARAMETER_MARKERS, *_FIELD_INFOS)
+    )
+    return called, markers, refused
+
+
+def _shortcut_called_type(
+    called: ast.expr,
+    markers: list[ast.expr],
+    default: ast.expr | None,
+    names: _Names,
+    scope: _Scope,
+    default_scope: _Scope,
+) -> ast.expr | None:
+    """The class FastAPI calls for a parameter of a route it accepts, whose
+    type and markers ``_parameter_markers`` gave, when its dependency is its
+    class shortcut, or None. The parameter's marker is the last of FastAPI's
+    markers in the metadata, or else a ``Depends`` or ``Security`` *default*,
+    and the shortcut must surely be one. FastAPI calls no ``Optional`` or
+    union, and never resolves a quoted type inside the annotation. Of a
+    subscripted type it calls a generic model's (``Page[Item]`` is a model);
+    for any other (``Repo[Item]``, ``List[Tool]``) it reads the signature
+    ``(*args, **kwargs)`` as two query parameters and calls the class only
+    with both given, which verify reads as no call."""
     if not (
         names.is_class_shortcut(markers[-1], scope)
         if markers
@@ -2765,7 +2806,9 @@ def _shortcut_called_type(
         return None
     if isinstance(called, ast.BinOp) or _union_members(called) is not None:
         return None
-    return called.value if isinstance(called, ast.Subscript) else called
+    if isinstance(called, ast.Subscript):
+        return called.value if names.holds_model(called.value, scope) else None
+    return called
 
 
 def _unquoted(annotation: ast.expr) -> ast.expr:

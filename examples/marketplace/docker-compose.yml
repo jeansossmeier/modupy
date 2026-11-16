@@ -10,7 +10,9 @@ services:
     volumes:
       - marketplace-postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U marketplace"]
+      # Over TCP: on first start the image runs its init on a server that
+      # listens on the socket only, which a socket check takes for the real one.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U marketplace"]
       interval: 1s
       timeout: 3s
       retries: 30

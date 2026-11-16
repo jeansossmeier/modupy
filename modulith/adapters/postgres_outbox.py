@@ -81,7 +81,9 @@ try:
         type_coerce,
         update,
     )
+    from sqlalchemy import __version__ as sqlalchemy_version
     from sqlalchemy import event as sa_event
+    from sqlalchemy.dialects import sqlite as sqlite_dialect
     from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
     from sqlalchemy.dialects.mysql import LONGBLOB as MySQLLongBlob
     from sqlalchemy.dialects.sqlite import DATETIME as SQLiteDateTime
@@ -244,6 +246,14 @@ class EventPublicationRow(Base):
         # of completed rows. The predicate applies on Postgres; on other
         # dialects SQLAlchemy emits a plain index on published_at.
         Index("idx_pending", "published_at", postgresql_where=text("completed_at IS NULL")),
+        # SQLite's idx_pending holds every row, so the incomplete rows get
+        # revision 0010's partial index there, made by create_all as well.
+        Index(
+            "ix_event_publications_sqlite_pending",
+            "is_dead_lettered",
+            "published_at",
+            sqlite_where=text("completed_at IS NULL"),
+        ).ddl_if(dialect="sqlite"),
         # Not the whole picture on Postgres: the sweep's
         # ``coalesce(last_attempt_at, published_at)`` ordering is served by an
         # expression index that only migration 0005 creates, because a
@@ -307,13 +317,40 @@ _LOOP_BOUND_DRIVERS = frozenset({"asyncpg", "aiomysql", "asyncmy"})
 # pool pings it the next time (see PostgresPublicationStore._keep_to_own_loop).
 _HANDED_OUT = "modulith_handed_out"
 
+# Driver connection classes already warned about for having no ``_loop``.
+_loopless_drivers: set[type] = set()
+
+
+def _missing_pre_ping_internal(pool: Any) -> str | None:
+    """The first SQLAlchemy internal the store's own pre-ping needs that this
+    release lacks, or None: every release from 2.0.0 to 2.1.8 has both."""
+    from sqlalchemy.pool import base
+
+    if not hasattr(pool, "_pre_ping"):
+        return "Pool._pre_ping"
+    if not hasattr(getattr(base, "_ConnectionRecord", None), "fresh"):
+        return "sqlalchemy.pool.base._ConnectionRecord.fresh"
+    return None
+
 
 def _other_loop(dbapi_connection: Any) -> asyncio.AbstractEventLoop | None:
     """The loop a loop-bound driver's connection belongs to, when that is not
     the running loop. asyncpg, aiomysql and asyncmy connections keep that loop
-    as ``_loop``."""
-    loop = getattr(getattr(dbapi_connection, "driver_connection", None), "_loop", None)
+    as ``_loop``; a driver release without it gets a WARNING, once."""
+    driver_connection = getattr(dbapi_connection, "driver_connection", None)
+    loop = getattr(driver_connection, "_loop", None)
     if loop is None:
+        kind = type(driver_connection)
+        if driver_connection is not None and not hasattr(driver_connection, "_loop"):
+            if kind not in _loopless_drivers:
+                _loopless_drivers.add(kind)
+                logger.warning(
+                    "%s.%s connections have no _loop, so the outbox store cannot tell "
+                    "which event loop opened one: the pool hands any of them to a call "
+                    "from any loop",
+                    kind.__module__,
+                    kind.__qualname__,
+                )
         return None
     try:
         running = asyncio.get_running_loop()
@@ -639,6 +676,22 @@ def _counted(column: Any, dialect: str) -> Any:
     return case((valid, column), else_=0)
 
 
+# SQLite uses a partial index only for a query that spells the values of the
+# index's WHERE clause, not one that binds them, so the last query of a listing
+# and revision 0010's index over the rows it reads share this text.
+_SQLITE_UNSET_PUBLISHED = str(
+    _readable(EventPublicationRow.published_at, "sqlite")
+    .is_(None)
+    .compile(dialect=sqlite_dialect.dialect(), compile_kwargs={"literal_binds": True})
+)
+Index(
+    "ix_event_publications_sqlite_unset",
+    EventPublicationRow.is_dead_lettered,
+    EventPublicationRow.id,
+    sqlite_where=text(f"completed_at IS NULL AND {_SQLITE_UNSET_PUBLISHED}"),
+).ddl_if(dialect="sqlite")
+
+
 def _published_by(cutoff: datetime, dialect: str) -> Any:
     """Rows published at or before ``cutoff``, and rows whose publish time
     reads as unset: their age is unknown, so nothing holds them back. Each
@@ -865,13 +918,27 @@ class PostgresPublicationStore:
         # With a loop-bound driver, pool listeners keep every connection on
         # the engine (the store's and the application's own sessions) to the
         # loop that opened it; the lock pool copies them (see _keep_to_own_loop).
+        # One live store per engine holds them (see _remove_pool_listeners).
         self._pool_listener_target: Any = None
         self._pre_ping = False
+        # The connection records this store's pre-ping marked fresh.
+        self._marked_fresh: weakref.WeakSet[Any] = weakref.WeakSet()
         if engine.dialect.driver in _LOOP_BOUND_DRIVERS:
-            self._pool_listener_target = engine.sync_engine
-            self._pre_ping = engine.sync_engine.pool._pre_ping
-            for name, listener in self._pool_listeners():
-                sa_event.listen(engine.sync_engine, name, listener)
+            pool = engine.sync_engine.pool
+            missing = _missing_pre_ping_internal(pool)
+            if missing is None:
+                self._pre_ping = pool._pre_ping
+            elif getattr(pool, "_pre_ping", True):
+                logger.warning(
+                    "SQLAlchemy %s has no %s, so the outbox store leaves pool_pre_ping's "
+                    "connection test to SQLAlchemy, which runs it before the store checks "
+                    "the connection's event loop: a call can test a connection another "
+                    "loop opened",
+                    sqlalchemy_version,
+                    missing,
+                )
+            if not any(s._pool_listener_target is engine.sync_engine for s in _store_stack):
+                self._add_pool_listeners()
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite
         # (tests) has no row locking and would reject the clause, so gate on it.
         self._supports_skip_locked = engine.dialect.name == "postgresql"
@@ -933,6 +1000,7 @@ class PostgresPublicationStore:
                 raise InvalidatePoolError()
             info[_HANDED_OUT] = True
             connection_record.fresh = True
+            self._marked_fresh.add(connection_record)
 
     def _close_on_its_loop(self, dbapi_connection: Any, connection_record: Any) -> None:
         """Pool ``close`` listener for a loop-bound driver: the pool closes a
@@ -948,13 +1016,40 @@ class PostgresPublicationStore:
         with contextlib.suppress(RuntimeError):  # the loop is closed
             loop.call_soon_threadsafe(_terminate, self._engine.dialect, dbapi_connection)
 
-    def _remove_pool_listeners(self) -> None:
+    def _add_pool_listeners(self) -> None:
+        self._pool_listener_target = self._engine.sync_engine
+        for name, listener in self._pool_listeners():
+            sa_event.listen(self._pool_listener_target, name, listener)
+
+    def _remove_pool_listeners(self, *, hand_over: bool = True) -> None:
+        """Take this store's pool listeners off its engine. Another live store
+        on the engine takes them over, so a connection is still checked and
+        pinged once; with none left, the connections this store marked fresh
+        get SQLAlchemy's own pre-ping again."""
         target, self._pool_listener_target = self._pool_listener_target, None
         if target is None:
             return
         for name, listener in self._pool_listeners():
             if sa_event.contains(target, name, listener):
                 sa_event.remove(target, name, listener)
+        heir = next(
+            (
+                store
+                for store in _store_stack
+                if hand_over
+                and store is not self
+                and not store._disposed
+                and store._engine.sync_engine is target
+            ),
+            None,
+        )
+        if heir is not None:
+            heir._marked_fresh = self._marked_fresh
+            heir._add_pool_listeners()
+            return
+        for record in list(self._marked_fresh):
+            record.fresh = False
+        self._marked_fresh = weakref.WeakSet()
 
     def _check_cross_loop_usage(self) -> None:
         """Warn once when this store is used from a second loop.
@@ -1338,7 +1433,8 @@ class PostgresPublicationStore:
                 # 0005's pending index and sorting those. Every version of both
                 # reads this index hint; MariaDB 11 and older ignore the optimizer
                 # hint ``NO_ORDER_INDEX``, and MySQL before 8.0.20 warns about it.
-                stmt = select(EventPublicationRow).where(*where, unset)
+                tail = text(_SQLITE_UNSET_PUBLISHED) if dialect == "sqlite" else unset
+                stmt = select(EventPublicationRow).where(*where, tail)
                 for mysql_family in ("mysql", "mariadb"):
                     stmt = stmt.with_hint(
                         EventPublicationRow, "IGNORE INDEX FOR ORDER BY (PRIMARY)", mysql_family
@@ -1360,6 +1456,19 @@ class PostgresPublicationStore:
         async with self._open_session() as s:
             row = await s.get(EventPublicationRow, publication_id)
             return _row_to_pub(row) if row is not None else None
+
+    async def is_dead_lettered(self, publication_id: UUID) -> bool:
+        """Whether the row carries the dead-letter flag, used by
+        ``force_retry``. A write sets the flag from the threshold of its
+        time, so a row dead-lettered before the threshold was raised keeps
+        it, and the sweep never takes it, until a retry reopens it."""
+        async with self._open_session() as s:
+            flag = await s.scalar(
+                select(EventPublicationRow.is_dead_lettered).where(
+                    EventPublicationRow.id == publication_id
+                )
+            )
+            return bool(flag)
 
     # ----- claim_strategy="lease" — atomic claim + token fencing ----------
 
@@ -2067,7 +2176,7 @@ def _reset_for_testing() -> None:
     for store in _store_stack:
         for task in list(store._inflight):
             _cancel_task_threadsafe(task)
-        store._remove_pool_listeners()
+        store._remove_pool_listeners(hand_over=False)
     _store_stack.clear()
     _active_store = None
     if _hook_installed:

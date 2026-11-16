@@ -220,13 +220,73 @@ def test_the_sqlite_pending_index_is_added_and_dropped_by_its_migration(tmp_path
         "CREATE INDEX ix_event_publications_sqlite_pending ON event_publications"
         " (is_dead_lettered, published_at) WHERE completed_at IS NULL"
     )
+    assert "ix_event_publications_sqlite_unset" in _objects(db, "index")
 
     command.downgrade(cfg, "0009_outbox_ts_microseconds")
     assert pending_index() is None
+    assert "ix_event_publications_sqlite_unset" not in _objects(db, "index")
     assert "idx_pending" in _objects(db, "index")
 
     command.upgrade(cfg, "head")
     assert pending_index() is not None
+    assert "ix_event_publications_sqlite_unset" in _objects(db, "index")
+
+
+def test_create_all_makes_the_sqlite_pending_indexes_on_sqlite_only(tmp_path: Path) -> None:
+    """``Base.metadata.create_all`` made only ``idx_pending``, which holds every
+    row on SQLite, so a table it made lacked revision 0010's indexes and its
+    listings read every row, slower than 0.13.2's. The store's metadata now
+    declares them, for SQLite alone. (The query that uses the second is
+    tested in test_outbox_fixes.py, on tables made both ways.)"""
+    from sqlalchemy import create_engine, create_mock_engine, make_url
+
+    from modulith.adapters.postgres_outbox import Base
+
+    def index_sql(db: Path) -> dict[str, str]:
+        conn = sqlite3.connect(db)
+        try:
+            rows = conn.execute(
+                "SELECT name, sql FROM sqlite_master"
+                " WHERE name LIKE 'ix_event_publications_sqlite_%'"
+            ).fetchall()
+        finally:
+            conn.close()
+        return {name: " ".join(sql.split()) for name, sql in rows}
+
+    def create_all_ddl(url: str) -> list[str]:
+        ddl: list[str] = []
+        dialect = make_url(url).get_dialect()()
+
+        def executor(sql: Any, *_: Any, **__: Any) -> None:
+            ddl.append(str(sql.compile(dialect=dialect)))
+
+        Base.metadata.create_all(create_mock_engine(url, executor), checkfirst=False)
+        return ddl
+
+    created = tmp_path / "create-all.db"
+    engine = create_engine(f"sqlite:///{created}")
+    try:
+        Base.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+    migrated = tmp_path / "migrated.db"
+    command.upgrade(_cfg(migrated), "head")
+
+    made, migrated_sql = index_sql(created), index_sql(migrated)
+    assert (
+        made.keys()
+        == migrated_sql.keys()
+        == {
+            "ix_event_publications_sqlite_pending",
+            "ix_event_publications_sqlite_unset",
+        }
+    )
+    pending = "ix_event_publications_sqlite_pending"
+    assert made[pending] == migrated_sql[pending]
+    for url in ("postgresql://", "mysql://"):
+        ddl = create_all_ddl(url)
+        assert any("idx_pending" in statement for statement in ddl), (url, ddl)
+        assert not any("sqlite_pending" in statement for statement in ddl), (url, ddl)
 
 
 def test_trace_context_migration_keeps_rows_written_before_it(tmp_path: Path) -> None:

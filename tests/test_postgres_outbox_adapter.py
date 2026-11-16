@@ -1373,6 +1373,144 @@ async def test_pre_ping_still_replaces_a_connection_the_server_closed(
 
 
 @pytest.mark.integration
+async def test_after_the_store_is_disposed_pre_ping_replaces_a_connection_the_server_closed(
+    postgres_url: str,
+) -> None:
+    """The store marks every connection it pings fresh, so SQLAlchemy's own
+    ping skips it. Once the store is disposed, SQLAlchemy's ping is back for
+    each of them: a call on one the server has closed gets a new connection
+    instead of failing."""
+    engine = create_async_engine(postgres_url, pool_pre_ping=True, pool_size=1, max_overflow=0)
+    admin = create_async_engine(postgres_url, poolclass=NullPool)
+    store = PostgresPublicationStore(engine=engine)
+    try:
+        for _ in range(2):
+            async with engine.connect() as conn:
+                pid = (await conn.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        await store.dispose()
+        async with admin.connect() as conn:
+            await conn.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("SELECT pg_backend_pid()"))).scalar_one() != pid
+    finally:
+        await engine.dispose()
+        await admin.dispose()
+
+
+@pytest.mark.integration
+async def test_two_stores_on_one_engine_ping_a_connection_once_a_checkout(
+    postgres_url: str,
+) -> None:
+    """Two live stores on one engine share one set of pool listeners, so with
+    ``pool_pre_ping`` the pool pings a connection it hands out again once,
+    not once per store. Disposing the store that holds the listeners hands
+    them to the other, and disposing that one takes them off the engine."""
+    engine = create_async_engine(postgres_url, pool_pre_ping=True, pool_size=1, max_overflow=0)
+    dialect: Any = engine.dialect
+    pings: list[Any] = []
+    do_ping = dialect.do_ping
+
+    def counting(dbapi_connection: Any) -> bool:
+        pings.append(dbapi_connection)
+        return bool(do_ping(dbapi_connection))
+
+    dialect.do_ping = counting
+    first = PostgresPublicationStore(engine=engine)
+    second = PostgresPublicationStore(engine=engine)
+
+    async def call() -> None:
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+
+    try:
+        for _ in range(3):
+            await call()
+        assert len(pings) == 2  # each checkout but the first
+        await first.dispose()
+        await call()
+        assert len(pings) == 3
+        assert all(
+            sa_event.contains(engine.sync_engine, name, fn)
+            for name, fn in _store_pool_listeners(second)
+        )
+    finally:
+        await second.dispose()
+        await engine.dispose()
+    assert not any(
+        sa_event.contains(engine.sync_engine, name, fn)
+        for store in (first, second)
+        for name, fn in _store_pool_listeners(store)
+    )
+
+
+@pytest.mark.parametrize(
+    ("missing", "named"),
+    [("pool", "Pool._pre_ping"), ("record", "sqlalchemy.pool.base._ConnectionRecord.fresh")],
+)
+async def test_without_the_sqlalchemy_internals_the_store_leaves_pre_ping_to_sqlalchemy(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, missing: str, named: str
+) -> None:
+    """The store's own pre-ping reads the pool's pre-ping setting and marks
+    connection records fresh. A SQLAlchemy release without either gets a
+    WARNING naming the release and the internal, and the store leaves the
+    test to SQLAlchemy's own pre-ping."""
+    import sqlalchemy
+
+    pytest.importorskip("asyncpg")
+    engine = create_async_engine(_UNREACHABLE_ASYNCPG, pool_pre_ping=True)
+    if missing == "pool":
+        monkeypatch.delattr(engine.sync_engine.pool, "_pre_ping")
+    else:
+        monkeypatch.delattr("sqlalchemy.pool.base._ConnectionRecord.fresh")
+    with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
+        store = PostgresPublicationStore(engine=engine)
+    try:
+        assert store._pre_ping is False
+        assert [
+            r.getMessage() for r in caplog.records if r.name == "modulith.adapters.postgres"
+        ] == [
+            f"SQLAlchemy {sqlalchemy.__version__} has no {named}, so the outbox store leaves "
+            "pool_pre_ping's connection test to SQLAlchemy, which runs it before the store "
+            "checks the connection's event loop: a call can test a connection another loop "
+            "opened"
+        ]
+    finally:
+        monkeypatch.undo()
+        await store.dispose()
+        await engine.dispose()
+
+
+def test_the_installed_sqlalchemy_has_the_internals_the_store_pre_ping_uses() -> None:
+    pytest.importorskip("asyncpg")
+    engine = create_async_engine(_UNREACHABLE_ASYNCPG, pool_pre_ping=True)
+    assert postgres_outbox._missing_pre_ping_internal(engine.sync_engine.pool) is None
+
+
+def test_a_driver_connection_without_a_loop_is_named_in_one_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The store tells which loop opened a connection from the driver
+    connection's ``_loop``. A driver release without it gets a WARNING the
+    first time, and the pool hands its connections to any loop."""
+
+    class Loopless:
+        pass
+
+    class Adapted:
+        driver_connection = Loopless()
+
+    monkeypatch.setattr(postgres_outbox, "_loopless_drivers", set(), raising=False)
+    with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
+        assert postgres_outbox._other_loop(Adapted()) is None
+        assert postgres_outbox._other_loop(Adapted()) is None
+    assert [r.getMessage() for r in caplog.records if r.name == "modulith.adapters.postgres"] == [
+        f"{Loopless.__module__}.{Loopless.__qualname__} connections have no _loop, so the "
+        "outbox store cannot tell which event loop opened one: the pool hands any of them "
+        "to a call from any loop"
+    ]
+
+
+@pytest.mark.integration
 async def test_disposing_the_engine_from_another_loop_closes_a_running_loops_connections_there(
     postgres_url: str,
 ) -> None:
@@ -2326,8 +2464,12 @@ async def test_advisory_after_commit_delivers_a_burst_larger_than_the_pool(
     lock for the whole listener call. A burst of committing requests larger
     than the engine's pool, with listeners that use that same engine, must
     still be delivered promptly: the held lock connections must not starve
-    the listeners and the store's own reads of the pool they wait on."""
-    pool_timeout = 2.0
+    the listeners and the store's own reads of the pool they wait on.
+
+    The pool waits twice as long as the test waits for the deliveries, so a
+    wait ends only when a connection frees up: a starved pool hangs the
+    burst on any machine, and a slow machine still delivers it."""
+    pool_timeout = 120.0
     small = create_async_engine(
         pg_engine.url, pool_size=2, max_overflow=0, pool_timeout=pool_timeout
     ).execution_options(**pg_engine.get_execution_options())
@@ -2355,7 +2497,7 @@ async def test_advisory_after_commit_delivers_a_burst_larger_than_the_pool(
         with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
             started = loop.time()
             await asyncio.gather(*(committing_request(v) for v in range(6)))
-            await asyncio.wait_for(store.wait_for_dispatch(), timeout=15)
+            await asyncio.wait_for(store.wait_for_dispatch(), timeout=pool_timeout / 2)
             elapsed = loop.time() - started
     finally:
         await store.dispose()
@@ -2956,6 +3098,34 @@ async def test_a_cancelled_delivery_whose_release_fails_still_stops(
         await sweep
 
     assert "could not release publication" in caplog.text
+    held = await store.claim_batch(
+        owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
+    )
+    assert held == []
+
+
+async def test_a_cancelled_error_nothing_aimed_at_the_sweep_leaves_the_row_to_its_lease(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``CancelledError`` no stop sent (a driver awaiting a future
+    cancelled elsewhere) can come from the completion write after the
+    listener ran. Only a stop releases the row: whether that write landed
+    is unknown, so the row keeps its lease, and the retry loop's sweep
+    contains the error rather than ending."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    await store.save(_pub(1))
+
+    async def stray_cancel(publication_id: Any, token: str, mode: str) -> bool:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(store, "complete_claim", stray_cancel)
+    with caplog.at_level(logging.ERROR, logger="modulith.outbox"):
+        assert await outbox._guarded_sweep(timedelta(0)) is False
+
+    assert received == [1]
+    assert "outbox sweep failed" in caplog.text
     held = await store.claim_batch(
         owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
     )

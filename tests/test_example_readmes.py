@@ -1119,6 +1119,15 @@ class Runbook:
     def _stop_serve(self, serve: _Serve, *, check: bool) -> None:
         documented = self._ports()
         self._serves.remove(serve)
+        # A line can come a while after a later step's request (a worker that
+        # crashes on the event it publishes): wait for it as an eventual step does.
+        deadline = time.monotonic() + self.eventually_timeout
+        while (
+            check
+            and _missing_line(serve.command.output, _map_back(serve.text(), documented))
+            and time.monotonic() < deadline
+        ):
+            time.sleep(self.eventually_interval)
         with contextlib.suppress(ProcessLookupError):
             os.killpg(serve.process.pid, signal.SIGINT)
         _stop_group(serve.process, self.stop_wait)
@@ -1948,6 +1957,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+        if self.path == "/hello" and "--late-line" in sys.argv:
+            threading.Timer(1.0, print, ("printed late",), {"flush": True}).start()
 
     def log_message(self, *args):
         pass
@@ -2137,10 +2148,31 @@ def test_a_serve_whose_log_lacks_an_expected_line_fails_when_it_stops(tmp_path: 
         *_bash("$ python server.py", "never printed"),
         steps=(SERVE,),
         files=SERVED,
+        eventually_timeout=1.0,
     )
 
     assert "'never printed'" in _reason(message)
     assert "listening on" in message
+    assert _all_gone(runbook)
+
+
+def test_a_serve_line_logged_after_a_later_step_is_waited_for_before_the_stop(
+    tmp_path: Path,
+) -> None:
+    """A serve can log a documented line only a while after a later step's
+    request, as a worker that crashes on the event the request publishes
+    does. The serve was stopped as soon as the section's steps ran, so under
+    load such a line had not come yet and the runbook failed."""
+    command = "python server.py --late-line"
+    runbook = _run(
+        tmp_path,
+        *_bash(
+            f"$ {command}", "listening on 8000", "printed late", f"$ {HELLO}", "hello from 8000"
+        ),
+        steps=(Step(command, serve=True), Step(HELLO)),
+        files=SERVED,
+    )
+
     assert _all_gone(runbook)
 
 

@@ -1159,8 +1159,8 @@ def test_a_quoted_class_inside_an_annotation_is_not_fastapis_to_call(make_fake_a
 
 def test_fastapi_calls_the_type_of_a_parameters_last_dependency(make_fake_app) -> None:
     """Python merges an ``Annotated`` in another's first argument, and FastAPI
-    takes a parameter's last ``Depends``. It calls only a parameter's type, the
-    generic of a subscripted one, never an ``Optional`` or union."""
+    takes a parameter's last ``Depends``. It calls only a parameter's type,
+    never an ``Optional`` or union."""
     violations = _orders_violations(
         make_fake_app,
         """
@@ -1210,6 +1210,64 @@ def test_fastapi_refuses_or_skips_a_parameter_whose_markers_conflict(make_fake_a
 
     assert len(violations) == 1
     assert "imports type(s) Item, Note, Stock from inventory" in violations[0].message
+
+
+def test_fastapi_calls_a_subscripted_type_only_when_it_is_a_generic_model(make_fake_app) -> None:
+    """``Repo[Item]`` of a plain generic class is typing's alias, whose
+    signature FastAPI reads as ``(*args, **kwargs)``: two required query
+    parameters, so a request without them is refused and calls no class. A
+    generic model's ``Page[Item]`` is a model, which FastAPI calls. Verify
+    read both as calls, so ``Repo`` passed as a runtime use."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from fakeapp.inventory.generics import Page, Repo
+        from fakeapp.inventory.models import Item
+
+        def a(repo: Repo[Item] = Depends()): ...
+
+        def b(repo: "Repo[Item]" = Depends()): ...
+
+        def c(page: Annotated[Page[Item], Depends()]): ...
+        """,
+        extra_files={
+            "inventory/generics.py": (
+                "from typing import Generic, TypeVar\n\nfrom pydantic import BaseModel\n\n"
+                "T = TypeVar('T')\n\n\nclass Repo(Generic[T]): ...\n\n\n"
+                "class Page(BaseModel, Generic[T]):\n    items: list[T] = []\n"
+            )
+        },
+    )
+
+    messages = sorted(v.message for v in violations)
+    assert len(messages) == 2
+    assert "imports type(s) Item from inventory" in messages[0]
+    assert "imports type(s) Repo from inventory" in messages[1]
+
+
+def test_a_parameter_fastapi_refuses_calls_no_class_of_its_metadata(make_fake_app) -> None:
+    """FastAPI refuses a route whose parameter has a marker in its
+    ``Annotated`` metadata and a marker default, so it never calls the
+    metadata's ``Depends(Stock)``, which verify still counted as a call."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends
+        from fakeapp.inventory.models import Gadget, Note, Stock, Tool
+
+        def a(gadget: Annotated[Gadget, Depends(Stock)] = Depends()): ...
+
+        def b(note: Annotated[Note, Depends(Tool)]): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Gadget, Note, Stock from inventory" in violations[0].message
 
 
 def test_fastapi_calls_the_field_types_of_a_dataclass_namedtuple_or_model(make_fake_app) -> None:
@@ -2987,6 +3045,37 @@ def test_a_read_the_follow_limit_cut_is_kept_for_reads_that_start_as_deep(
     ] * 20
     assert len([r for r in caplog.records if "past the limit" in r.getMessage()]) == 1
     assert lookups < 400
+
+
+@pytest.mark.parametrize("pa_first", [True, False])
+def test_a_class_the_cut_changed_is_reused_only_by_a_read_from_as_deep(
+    make_fake_app, pa_first: bool
+) -> None:
+    """``A`` and ``C(A)`` share a file that ``orders`` reaches 3 files deep
+    through ``p0`` and 2 through ``q0``, and ``A``'s base is a model 98 files
+    on, so ``PA(A)`` is read past the limit and ``PC(C)`` within it. Reading
+    ``C`` reads ``A`` first; that read took the answer the cut gave ``A`` for
+    a read one file deeper, so with ``PA`` above ``PC`` verify read ``PC`` as
+    no model and flagged ``Gadget``, which FastAPI calls for it."""
+    files = {f"inventory/x{i}.py": f"from .x{i + 1} import M\n" for i in range(97)}
+    files["inventory/x97.py"] = "from pydantic import BaseModel\nclass M(BaseModel): ...\n"
+    files["inventory/f.py"] = "from .x0 import M\nclass A(M): ...\nclass C(A): ...\n"
+    files["inventory/p0.py"] = "from .p1 import A\n"
+    files["inventory/p1.py"] = "from .f import A\n"
+    files["inventory/q0.py"] = "from .f import C\n"
+    files["inventory/kit.py"] = "class Alpha: ...\nclass Gadget: ...\n"
+    pa = "class PA(A):\n    alpha: Annotated[Alpha, Depends()]\n"
+    pc = "class PC(C):\n    gadget: Annotated[Gadget, Depends()]\n"
+    orders = (
+        "from typing import Annotated\nfrom fastapi import Depends\n"
+        "from fakeapp.inventory.kit import Alpha, Gadget\n"
+        "from fakeapp.inventory.p0 import A\nfrom fakeapp.inventory.q0 import C\n\n"
+        + (pa + pc if pa_first else pc + pa)
+    )
+
+    violations = _orders_violations(make_fake_app, orders, extra_files=files)
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Alpha"]
 
 
 def test_the_follow_limit_counts_a_chain_that_mixes_imports_bases_and_marker_variables(

@@ -2304,6 +2304,54 @@ def test_worker_refuses_an_outbox_url_its_engine_cannot_use_in_one_line(
     assert sorted(p.name for p in data.iterdir()) == ["w%40.db"]
 
 
+@pytest.mark.parametrize(
+    ("broker", "url", "error"),
+    [
+        # SQLite would create the decoded file empty beside the one as written.
+        ("database", "sqlite+aiosqlite:///{}/w%40.db", "error: the SQLite file "),
+        (
+            "database",
+            "nosuchdialect+nosuchdriver://app:SECa@db/app",
+            "error: broker URL nosuchdialect+nosuchdriver://***@db/app cannot be used ",
+        ),
+        (
+            "database",
+            "postgresql+nosuchdriver://app:SECa@127.0.0.1/app",
+            "error: broker URL postgresql+nosuchdriver://***@127.0.0.1/app cannot be used ",
+        ),
+        (
+            "redis-streams",
+            "redis://:SECa[b@127.0.0.1:1/0",
+            "error: could not bootstrap the application: ValueError: Invalid IPv6 URL. ",
+        ),
+    ],
+)
+def test_worker_refuses_a_broker_url_its_adapter_cannot_use_in_one_line(
+    make_fake_app, monkeypatch, capsys, tmp_path, broker: str, url: str, error: str
+) -> None:
+    """Under plain uvicorn, as the Dockerfile ``modulith extract`` writes runs
+    it, a broker URL the adapter refused at bootstrap printed a traceback of
+    80 to 110 lines, ending without a hint for a raw ``[`` in a Redis
+    password. It is now one line and exit 1, as the CLI prints it."""
+    make_fake_app({"orders": "raise AssertionError('orders was imported')\n"})
+    _set_worker_env(monkeypatch, "orders")
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "w%40.db").write_bytes(b"")
+    monkeypatch.setenv("MODULITH_BROKER", broker)
+    monkeypatch.setenv("MODULITH_BROKER_URL", url.format(data))
+
+    with pytest.raises(SystemExit) as exc_info:
+        create_app()
+
+    assert exc_info.value.code == 1
+    stderr = capsys.readouterr().err
+    assert stderr.startswith(error), stderr
+    assert len(stderr.splitlines()) == 1, stderr
+    assert "SEC" not in stderr
+    assert sorted(p.name for p in data.iterdir()) == ["w%40.db"]
+
+
 def test_worker_refuses_a_misread_url_in_one_line_before_importing_its_module(
     make_fake_app, monkeypatch, capsys
 ) -> None:

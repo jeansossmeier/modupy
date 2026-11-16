@@ -50,5 +50,6 @@ def test_the_catalog_command_delivers_the_listing_to_inventory(database: str) ->
         "incomplete:    0",
         "completed:     1",
         "dead-lettered: 0",
+        "no listener:   0",
     ]
     assert on_hand == [(10,)]

@@ -133,12 +133,15 @@ modupy decodes `%xx` in a database name or SQLite path on SQLAlchemy 2.0 as
 2.1 does, so on either version write a literal `%` there as `%25`: on 2.0,
 modupy 0.13.2 opened `lit%40.db` as written, and now opens `lit@.db`. In URI
 mode (`uri=true`), SQLite decodes a `file:` path once more, up to its first raw
-`?` or `#`, so there write a literal `%` as `%2525` and a `?` as `%253F`, on
-either version: on 2.0, 0.13.2 opened `file:p%2540.db` as `p%40.db`, and
-modupy now opens `p@.db`. A SQLite URL whose decoded path names a file that
-does not exist, while the path as written names one, is refused at startup
-rather than opened as a new, empty store; in URI mode both are the file SQLite
-opens.
+`?` or `#`, so there write a literal `%` as `%2525`, a `?` as `%253F` and a
+`#` as `%2523`, on either version: on 2.0, 0.13.2 opened `file:p%2540.db` as
+`p%40.db`, and modupy now opens `p@.db`. A SQLite URL whose decoded path
+names a file that does not exist, while the path as written names one, is
+refused at startup rather than opened as a new, empty store; in URI mode both
+are the file SQLite opens. When both files exist, modupy opens the decoded one
+and logs a WARNING naming both, once per process. A `%00`, which decodes to a
+null byte that no SQLite driver accepts in a file name, is refused naming
+`%25`.
 
 - modupy builds a `PostgresPublicationStore` on its own engine for that URL
   and binds it in every process: the single-process server, each
@@ -230,9 +233,14 @@ opens.
 
   Outbox tables created from the store's ORM metadata
   (`Base.metadata.create_all`) instead of the migrations can adopt them later:
-  migrations `0001`, `0003`, `0005`, `0007` and `0008` skip each table,
-  column and index that is already there, so the rows stay. Offline `--sql`
-  output has no connection to inspect and skips nothing.
+  migrations `0001`, `0003`, `0005`, `0007`, `0008` and `0010` skip each
+  table, column and index that is already there, so the rows stay. Offline
+  `--sql` output has no connection to inspect and skips nothing but `0010`'s
+  indexes (`CREATE INDEX IF NOT EXISTS`). On SQLite, `create_all` also makes
+  `0010`'s indexes over the incomplete rows, but only with the table: a table
+  it made before this release gets them from `modulith migrate`, and without
+  them every page of `outbox failing` and `outbox dead-letter` reads the
+  completed rows too, and the last page the whole table.
 - In a single-process app, call `modulith.bootstrap()` and then
   `outbox.start()` in the lifespan's startup half. Bootstrap binds the store,
   and it is lazy: without the explicit call it first runs at the first
@@ -377,7 +385,9 @@ modulith outbox dead-letter         # inspect stuck events
 
 `retry` delivers the row at once, ignoring its backoff, under the same claim or
 advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
-budget, and a claim left on it is released: the store releases a row's claim
+budget, also one the SQL store dead-lettered before `dead_letter_after_attempts`
+was raised past its count (the store keeps the flag, and the sweep never takes
+such a row), and a claim left on it is released: the store releases a row's claim
 whenever a claimed delivery dead-letters it, so one still there was left by a
 delivery under another claim strategy or by another writer, and the command
 delivers the row. A row another dispatcher holds is left to its holder: the
@@ -401,11 +411,11 @@ listener belongs to the module whose import
 registered it, which can be another module that imported the function, and a
 worker imports only its own modules, so it leaves a listener whose code still
 exists to `status`, and also one whose code it cannot judge without running
-it. Only the module the id names counts: a dotted path below a package is
-looked up as a submodule's file first, even when the package binds the same
-name, and, when there is no such file or it binds nothing of the name that
-follows, as a class the package defines, so nothing in a package hides its
-submodules' listeners and no submodule file hides its package's classes.
+it. Only the module the id names counts: a dotted path below a package names
+a submodule's file or a class the package defines, and the code exists when
+either has it, so nothing in a package hides its submodules' listeners and no
+submodule file hides its package's classes. A namespace package (a directory
+without `__init__.py`) binds nothing but its submodules.
 Left to
 `status` then: a nested function or lambda; a function or class directly in
 a module that defines a module-level `__getattr__`; and, in a module read
@@ -419,8 +429,9 @@ class binds other than by `def` or `class`, anything in a module that names
 `exec`, `eval` or `__builtins__`, imports the builtins module, or names
 `globals`, `vars`, `locals`, `setattr`, `__import__` or `import_module`
 other than to call it (`ns = globals`), a module that is not a `.py` source
-file (an extension, bytecode only, a namespace package), and a file it
-cannot read or parse.
+file (an extension, bytecode only), a namespace package with no submodule of
+the name that follows, a file it cannot read or parse, and a lookup that
+fails, such as an import hook that raises.
 During a rolling
 deploy a worker still on the old code reports a new listener's rows this way
 until the new worker delivers them. Rows of a listener that is gone stay until
@@ -467,11 +478,29 @@ the process with asyncpg. With asyncpg, aiomysql or asyncmy, the pool never
 hands a call a connection that another event loop opened: the call gets a new
 connection, and the other loop's connection is closed on that loop the next
 time that loop runs, or, if that loop is closed, dropped so that its socket
-closes when Python frees it. This holds for every
+closes when Python frees it. With aiomysql, Python then prints `Exception
+ignored in: <function Connection.__del__ ...>`, ending in `RuntimeError: Event
+loop is closed`, on stderr, because aiomysql tries to close the socket through
+its closed loop; the socket and the server session close all the same. This
+holds for every
 connection of the store's engine, the application's own sessions on it
 included, from the moment the store is created until it is disposed, and it
 costs a new connection each time a call would have taken one another loop
-opened. psycopg connections work from any loop. On SQLite,
+opened. The new connection takes the old one's place in the pool, so the pool
+stays within `pool_size + max_overflow` and no call waits for a free
+connection because of a switch. The database server keeps the old connection
+until its loop runs again or is closed: two running loops that take turns
+hold up to twice the pool's connections on the server, and each loop that
+stops without being closed keeps the ones it opened that were still in the
+pool, up to `pool_size + max_overflow`, until it is closed or freed, so many
+such loops can reach the server's connection limit. `asyncio.run()` closes
+its loop. A connection the application never gives back to the pool is
+closed by SQLAlchemy when Python frees it, on whichever thread frees it, with
+a SQLAlchemy warning. SQLAlchemy sets up an engine's first connection under
+a lock that belongs to the loop opening it: a call from another loop that
+opens a connection before that setup has finished can hang, so let the
+engine's first call finish on one loop before other loops use it. psycopg
+connections work from any loop. On SQLite,
 connections work from any loop, but the pool's wait queue belongs to the first
 loop that ever waited for a free connection. Another loop that later has to
 wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
@@ -514,9 +543,10 @@ all when both do or the count reads as 0; and a lease expiry (`claim_until`)
 that reads as unset holds nothing, so the next sweep claims the row,
 charging a delivery that claim cut off as it does for a lapsed lease.
 `outbox retry` delivers such a row when it carries no claim token. The store
-writes a token with every lease, so the command leaves a row with one to the
-sweep, as it does a row whose lease lapsed: taking it over would drop that
-charge. It says the row is held and exits 1. The row is then delivered,
+writes a token with every lease, so the command leaves a failing row with one
+to the sweep, as it does a row whose lease lapsed: taking it over would drop
+that charge. It says the row is held and exits 1. A dead-lettered row with one
+is delivered instead, since its reopen releases the claim. The row is then delivered,
 charged and dead-lettered like any other. A real time far in the future still
 holds the row until then. `outbox failing` and `outbox dead-letter` list the
 rows whose
@@ -823,6 +853,13 @@ the check cannot read as a supported release is refused even when the server
 supports the clause. There is no unlocked fallback, because under InnoDB's
 REPEATABLE READ two consumers would claim the same rows.
 
+The `database` extra keeps PyMySQL below 1.2.1, because aiomysql 0.3.2, its
+latest release, imports a PyMySQL function that 1.2.1 removed. With PyMySQL
+1.2.1 or 1.2.2 installed anyway, `import aiomysql` fails with `ImportError`;
+from 1.2.3 on, the name is back as a string, so every query with a `bytes`
+value fails with `TypeError: 'str' object is not callable`, which includes
+every publish to the broker.
+
 **Configuration:**
 
 In `pyproject.toml`:
@@ -945,7 +982,9 @@ avoids the need: run `modulith migrate` with the table owner's credentials
 before the application starts, which applies migration
 `0006_broker_dispatch_started`. A role that does not own a table lacking the
 column fails at start-up with a `ConfigurationError` that names the column, the
-command and the migration.
+command and the migration. A role the database refuses a table to makes the
+`modulith outbox` and `modulith broker` commands exit 1 with one line quoting
+the refusal.
 
 **Tuning:**
 

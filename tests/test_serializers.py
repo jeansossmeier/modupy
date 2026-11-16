@@ -1399,6 +1399,24 @@ def test_a_slots_dataclass_subclass_decodes_while_the_class_it_replaced_is_uncol
     assert restored.twin == kid(x=1, y=2)
 
 
+def test_dataclass_slots_builds_its_class_from_the_replaced_ones_own_fields_dict() -> None:
+    """Decode tells the class @dataclass(slots=True) replaced from the one it
+    returned by this CPython detail alone; if a Python release changes it,
+    decode needs a gc cycle for such a class again, or raises where a method
+    calls zero-arg super() on Python < 3.14."""
+    from modulith.serializers import _replaced_by_slots
+
+    replaced = type("Kid", (TwinBase,), {"__annotations__": {"y": int}, "y": 0})
+    kid: Any = dataclass(slots=True)(replaced)
+
+    assert kid is not replaced
+    assert kid.__dict__["__dataclass_fields__"] is replaced.__dict__["__dataclass_fields__"]
+    assert "__slots__" in kid.__dict__
+    assert "__slots__" not in replaced.__dict__
+    assert _replaced_by_slots(replaced, [replaced, kid])
+    assert not _replaced_by_slots(kid, [replaced, kid])
+
+
 def _make_slots_kid() -> Any:
     @dataclass(slots=True)
     class SlotsKid(TwinBase):
@@ -1533,6 +1551,53 @@ def test_a_tag_two_live_classes_carry_costs_one_gc_cycle_however_often_it_is_dec
         with pytest.raises(ValueError, match="carried by 2 subclasses"):
             serializer.deserialize(payload, _fqcn(TwinHolder))
 
+    assert len(collections) == 1
+
+
+def test_a_tag_two_live_classes_carry_costs_one_gc_cycle_when_threads_first_decode_it_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Threads decoding the tag at the same time each found it not yet
+    collected for and each ran a gc cycle of its own."""
+    import threading
+    import time
+
+    twins = [_make_twin(), _make_twin()]
+    payload = (
+        b'{"twin":{"__modulith_union_type__":"' + _fqcn(twins[0]).encode() + b'","value":{"x":1}}}'
+    )
+    collect = gc.collect
+    collections: list[object] = []
+    threads = 8
+
+    def counting_collect(*args: int) -> int:
+        collections.append(args)
+        if len(collections) == 1:  # the first cycle waits for any other to start
+            deadline = time.monotonic() + 0.5
+            while len(collections) < threads and time.monotonic() < deadline:
+                time.sleep(0.001)
+        return collect(*args)
+
+    monkeypatch.setattr(gc, "collect", counting_collect)
+    serializer = JsonEventSerializer(allowed_event_types=[TwinHolder])
+    start = threading.Barrier(threads)
+    errors: list[BaseException] = []
+
+    def decode() -> None:
+        start.wait()
+        try:
+            serializer.deserialize(payload, _fqcn(TwinHolder))
+        except BaseException as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=decode) for _ in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+
+    assert len(errors) == threads
+    assert all("carried by 2 subclasses" in str(error) for error in errors), errors
     assert len(collections) == 1
 
 

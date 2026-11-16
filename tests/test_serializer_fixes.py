@@ -1641,3 +1641,49 @@ def test_a_24_outside_the_hour_still_decodes(text: str) -> None:
     )
 
     assert restored.stamp == restored.on == datetime.fromisoformat(text)
+
+
+@dataclass
+class _Line:
+    sku: str
+    qty: int
+    price: float
+
+
+@dataclass
+class _Lines:
+    seq: Sequence[_Line] = ()
+    by_sku: Mapping[str, _Line] = field(default_factory=dict)
+    listed: list[_Line] = field(default_factory=list)
+
+
+@pytest.mark.parametrize("shape", ["seq", "by_sku", "listed"])
+def test_a_collection_of_dataclasses_encodes_each_item_in_fewer_calls_than_0_13_2(
+    shape: str,
+) -> None:
+    """In a Sequence or Mapping each item's fields are walked by annotation, so
+    serialize can refuse what a consumer would reject. The walk made about 19
+    Python calls per item, and such an event encoded at 1.4 to 1.7 times the
+    time of 0.13.2, which made 11 or 12; a scalar field, and an item of its
+    declared class, now cost no calls of their own."""
+    lines = [_Line(f"s{i}", i, i * 1.5) for i in range(100)]
+    ev = {
+        "seq": _Lines(seq=lines),
+        "by_sku": _Lines(by_sku={line.sku: line for line in lines}),
+        "listed": _Lines(listed=lines),
+    }[shape]
+    ser = JsonEventSerializer()
+    ser.serialize(ev)  # resolves and caches the annotations
+    calls = 0
+
+    def count(frame: types.FrameType, event: str, arg: object) -> None:
+        nonlocal calls
+        calls += event == "call"
+
+    sys.setprofile(count)
+    try:
+        ser.serialize(ev)
+    finally:
+        sys.setprofile(None)
+
+    assert calls < 11 * len(lines), calls

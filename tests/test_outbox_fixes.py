@@ -31,7 +31,17 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-from sqlalchemy import column, func, insert, literal_column, select, table, text, update
+from sqlalchemy import (
+    column,
+    create_engine,
+    func,
+    insert,
+    literal_column,
+    select,
+    table,
+    text,
+    update,
+)
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -1089,6 +1099,187 @@ async def test_a_submodule_file_that_binds_nothing_of_a_listener_leaves_it_to_it
     assert reported == {lid for lid, gone in _SHADOWCLS_LISTENERS.items() if gone}
 
 
+_NSDIR_PACKAGE = """
+    class Ns:
+        async def on_ns(self, event):
+            pass
+
+    class Part:
+        class Inner:
+            async def on_inner(self, event):
+                pass
+"""
+
+# The same layout in the hosted package and in a subpackage it never imports:
+# ``Ns/`` and ``pure/`` are directories without ``__init__.py``.
+_NSDIR_FILES = {
+    "__init__.py": "",
+    **{
+        f"{package}{relpath}": source
+        for package in ("orders/", "orders/unloaded/")
+        for relpath, source in {
+            "__init__.py": _NSDIR_PACKAGE,
+            "Ns/other.py": "x = 1\n",
+            "Part.py": "class Inner:\n    pass\n",
+            "pure/mod.py": "async def on_m(event):\n    pass\n",
+        }.items()
+    },
+}
+
+# Listener id -> whether a worker hosting nsdirpkg.orders reports it.
+_NSDIR_LISTENERS = {
+    "nsdirpkg.orders.on_gone": True,
+    **{
+        lid.format(p=package): gone
+        for package in ("nsdirpkg.orders", "nsdirpkg.orders.unloaded")
+        for lid, gone in {
+            "nsdirpkg.orders:{p}.Ns.on_ns": False,
+            "{p}.Ns.other.x": False,
+            "{p}.Ns.other.gone": True,
+            "nsdirpkg.orders:{p}.Part.Inner.on_inner": False,
+            "nsdirpkg.orders:{p}.Part.Inner.on_gone": True,
+            "{p}.pure.mod.on_m": False,
+            "{p}.pure.mod.on_gone": True,
+        }.items()
+    },
+}
+
+
+async def test_a_namespace_directory_is_judged_by_its_files(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A directory without ``__init__.py`` below a package the worker never
+    imported made the lookup raise ``KeyError`` (CPython builds such a
+    namespace portion's path from its parent in ``sys.modules``), so every
+    sweep failed with a traceback and reported nothing. Below any package, a
+    function gone from a ``.py`` file in such a directory was not reported,
+    although a namespace package binds nothing else. And a submodule file
+    that defines the next name of a path but not the rest (``Part.py``
+    defining ``Inner`` without ``on_inner``) hid the package's own class of
+    that path. Now a namespace directory is judged by its files, and an id
+    names existing code when its file or its package has it."""
+    reported = await _reported_by_a_worker(
+        engine, caplog, tmp_path, monkeypatch, "nsdirpkg.orders", _NSDIR_FILES, _NSDIR_LISTENERS
+    )
+
+    assert reported == {lid for lid, gone in _NSDIR_LISTENERS.items() if gone}
+
+
+async def test_a_lookup_that_raises_counts_as_code_it_cannot_judge(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An import hook that raised while the worker looked for a listener's
+    file failed the whole sweep, every minute. The lookup's error now leaves
+    that listener to ``outbox status``, as code only running it could judge."""
+    package = tmp_path / "hookpkg" / "orders"
+    package.mkdir(parents=True)
+    (tmp_path / "hookpkg" / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.import_module("hookpkg.orders")
+    for name in ("hookpkg", "hookpkg.orders"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.pop(name))
+
+    def failing_hook(path: str) -> Any:
+        if path == str(package):
+            raise RuntimeError("the hook failed")
+        raise ImportError(path)
+
+    monkeypatch.setattr(sys, "path_hooks", [failing_hook, *sys.path_hooks])
+    monkeypatch.setattr(sys, "path_importer_cache", {})
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="none", start_loop=False)
+    _bootstrap_with_listener(record)
+    _runtime.host_module("hookpkg.orders")
+    await store.save(_pub(1))
+    await store.save(_pub(2, listener="hookpkg.orders.handlers.on_x"))
+
+    with caplog.at_level(logging.DEBUG, logger="modulith.outbox"):
+        await outbox._sweep(timedelta(0))
+
+    assert received == [1]
+    assert _unknown_listener_warnings(caplog) == []
+    assert "cannot judge listener hookpkg.orders.handlers.on_x" in caplog.text
+
+
+_EDGEPKG_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": "from . import nulpath\n",
+    "orders/frombuiltins.py": "from builtins import exec as run\n\nrun('made = None')\n",
+    "orders/viaget.py": "import sys\n\nsys.modules.get(__name__).made = None\n",
+    "orders/viavars.py": "import sys\n\nvars(sys.modules[__name__])['made'] = None\n",
+    "orders/readsonly.py": """
+        import sys
+
+        doc = sys.modules[__name__].__doc__
+
+        async def on_ok(event):
+            pass
+    """,
+    "orders/plainfn.py": "def Part():\n    pass\n",
+    "orders/declared.py": "global made\nmade = None\n",
+    "orders/matched.py": """
+        match {"k": 1}:
+            case {**on_rest}:
+                pass
+
+        match [1]:
+            case [*on_star]:
+                pass
+
+        match 1:
+            case on_cap:
+                pass
+    """,
+    # a path entry that makes the import system raise ValueError, after the real one
+    "orders/nulpath/__init__.py": "__path__.append('no\\0such')\n",
+    "orders/nulpath/real.py": "async def on_ok(event):\n    pass\n",
+}
+
+# Listener id -> whether a worker hosting edgepkg.orders reports it.
+_EDGEPKG_LISTENERS = {
+    "edgepkg.orders.frombuiltins.made": False,
+    "edgepkg.orders.viaget.made": False,
+    "edgepkg.orders.viavars.made": False,
+    "edgepkg.orders.readsonly.on_ok": False,
+    "edgepkg.orders.readsonly.on_gone": True,
+    "edgepkg.orders:edgepkg.orders.plainfn.Part.on_x": True,
+    "edgepkg.orders.declared.made": False,
+    "edgepkg.orders.declared.on_gone": True,
+    "edgepkg.orders.matched.on_rest": False,
+    "edgepkg.orders.matched.on_star": False,
+    "edgepkg.orders.matched.on_cap": False,
+    "edgepkg.orders.matched.on_gone": True,
+    "edgepkg.orders.nulpath.real.on_ok": False,
+    "edgepkg.orders.nulpath.missing.on_x": True,
+}
+
+
+async def test_a_module_read_from_source_is_judged_by_each_way_it_binds_a_name(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A module the worker reads from source binds a name by a ``match``
+    capture, or may bind any through ``from builtins import``, a write
+    through ``sys.modules.get(...)`` or ``vars(module)``; a ``global``
+    statement, a read of the module object, a ``def`` where the id names a
+    class, and a package path entry the import system raises ``ValueError``
+    on bind nothing, so the names those leave unbound are reported."""
+    reported = await _reported_by_a_worker(
+        engine, caplog, tmp_path, monkeypatch, "edgepkg.orders", _EDGEPKG_FILES, _EDGEPKG_LISTENERS
+    )
+
+    assert reported == {lid for lid, gone in _EDGEPKG_LISTENERS.items() if gone}
+
+
 async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
     engine: Any,
     caplog: pytest.LogCaptureFixture,
@@ -1706,6 +1897,72 @@ async def test_retry_delivers_a_mysql_dead_lettered_row_a_claim_was_left_on(
         )
 
 
+async def _assert_retry_reopens_by_the_stored_dead_letter_flag(engine: Any, lapsed: str) -> None:
+    """A row the store dead-lettered at 5 attempts keeps its flag once
+    ``dead_letter_after_attempts`` is raised to 10, and the sweep never takes
+    it, but ``outbox retry`` reopened only a row whose count reached the
+    threshold: the claim refused the flagged row, the command answered
+    "held" and delivered nothing. It now reopens by the store's flag. A
+    failing row past a lowered threshold, which the store has not flagged,
+    had its count reset to 0 before the command answered "held"; it now
+    keeps its count, as the store does not count it dead-lettered."""
+    dead = _pub(1, attempt_count=5, last_error="boom", last_attempt_at=datetime.now(UTC))
+    failing = _pub(2, attempt_count=7, last_error="boom", last_attempt_at=datetime.now(UTC))
+    for threshold, publication in ((5, dead), (10, failing)):
+        store = PostgresPublicationStore(engine=engine, dead_letter_after_attempts=threshold)
+        await store.save(publication)
+    await _store_raw(
+        engine,
+        f"claim_owner = 'gone', claim_token = 'left', dispatch_started = true, claim_until = {lapsed}",
+        failing.id,
+    )
+
+    for threshold, publication, outcome, attempts in (
+        (10, dead, "retried", None),
+        (5, failing, "held", 7),
+    ):
+        _runtime._reset_for_testing()
+        outbox._reset_for_testing()
+        store = PostgresPublicationStore(engine=engine)
+        outbox.configure(
+            store,
+            JsonEventSerializer(),
+            claim_strategy="lease",
+            start_loop=False,
+            dead_letter_after_attempts=threshold,
+        )
+        _bootstrap_with_listener(record)
+        assert await outbox.force_retry(publication.id) == outcome
+        row = await store.find_by_id(publication.id)
+        assert row is not None
+        if attempts is None:
+            assert row.completed_at is not None
+        else:
+            assert (row.completed_at, row.attempt_count) == (None, attempts)
+    assert received == [1]
+
+
+async def test_retry_reopens_by_the_stored_dead_letter_flag(engine: Any) -> None:
+    await _assert_retry_reopens_by_the_stored_dead_letter_flag(
+        engine, "'2000-01-01 00:00:00.000000'"
+    )
+
+
+@pytest.mark.integration
+async def test_retry_reopens_by_the_stored_postgres_dead_letter_flag(pg_engine: Any) -> None:
+    await _assert_retry_reopens_by_the_stored_dead_letter_flag(
+        pg_engine, "'2000-01-01 00:00:00+00'"
+    )
+
+
+@pytest.mark.integration
+async def test_retry_reopens_by_the_stored_mysql_dead_letter_flag(mysql_url: str) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_retry_reopens_by_the_stored_dead_letter_flag(
+            mysql_engine, "'2000-01-01 00:00:00'"
+        )
+
+
 def _sqlite_timestamp_shapes() -> list[Any]:
     """Values another writer can store around the form the store writes, and
     random edits of that form."""
@@ -2116,22 +2373,30 @@ async def test_a_listing_tells_mysql_and_mariadb_not_to_walk_the_primary_key(
         assert "/*+" not in sql, sql
 
 
-async def test_a_sqlite_listing_reads_only_incomplete_rows_for_unset_publish_times(
-    tmp_path: Path,
+@pytest.mark.parametrize("made_by", ["migrate", "create_all"])
+async def test_a_sqlite_listing_reads_only_the_rows_with_unset_publish_times(
+    tmp_path: Path, made_by: str
 ) -> None:
     """A listing's last page asks for the rows whose publish time reads as
     unset, by id. SQLite's ``idx_pending`` holds every row's publish time,
     completed rows too, so SQLite served that query by walking the whole
-    table along its primary key: seven seconds at a million rows. Migration
-    0010 indexes only the incomplete rows on SQLite, and the query now reads
-    those alone."""
+    table along its primary key: seven seconds at a million rows. Indexing
+    only the incomplete rows still read and sorted every one of them, about
+    a second at 200,000. Migration 0010 and the store's metadata now index
+    the incomplete rows whose publish time reads as unset, by id, and the
+    query reads those alone, in order."""
     db = tmp_path / "outbox.db"
-    migrations = Config()
-    migrations.set_main_option(
-        "script_location", str(Path(postgres_outbox.__file__).parent / "migrations")
-    )
-    migrations.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
-    command.upgrade(migrations, "head")
+    if made_by == "migrate":
+        migrations = Config()
+        migrations.set_main_option(
+            "script_location", str(Path(postgres_outbox.__file__).parent / "migrations")
+        )
+        migrations.set_main_option("sqlalchemy.url", f"sqlite:///{db}")
+        command.upgrade(migrations, "head")
+    else:
+        sync_engine = create_engine(f"sqlite:///{db}")
+        postgres_outbox.Base.metadata.create_all(sync_engine)
+        sync_engine.dispose()
     with sqlite3.connect(db) as conn:
         conn.execute(
             "INSERT INTO event_publications (id, event_type, payload, listener, published_at,"
@@ -2172,8 +2437,8 @@ async def test_a_sqlite_listing_reads_only_incomplete_rows_for_unset_publish_tim
     assert listed == [2666, 1334]
     assert len(plans) == 2
     for plan in plans:
-        assert "ix_event_publications_sqlite_pending" in plan, plan
-        assert "sqlite_autoindex" not in plan, plan
+        assert "ix_event_publications_sqlite_unset" in plan, plan
+        assert "TEMP B-TREE" not in plan, plan
 
 
 _TIED_SECOND = datetime(2026, 1, 1, 5, tzinfo=UTC)
