@@ -3383,6 +3383,12 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
             filename=DEFAULT_BROKER_DB_FILENAME,
             state_dir=_broker_opt(opts, "state_dir", "STATE_DIR"),
             label="database broker SQLite file",
+            move=(
+                "move the state below a directory this user or root owns with "
+                "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR, "
+                "or give the broker a database with [tool.modulith.broker_options].url "
+                "or MODULITH_BROKER_URL"
+            ),
         )
         url = URL.create("sqlite+aiosqlite", database=str(db_path))
         logger.warning(

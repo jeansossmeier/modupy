@@ -1715,14 +1715,14 @@ def _loose_ancestor(tmp_path: Path, mode: int, state_exists: bool) -> tuple[Path
 
 
 def _assert_ancestor_rejected(loose: Path, state: Path, state_exists: bool) -> str:
-    """The refusal, which names the directory and the settings that move the state."""
+    """The refusal of a broker built in code, which names the directory and the
+    argument that moves the store, not settings such a broker never reads."""
     with pytest.raises(ConfigurationError) as excinfo:
         ShmBroker(shm_name=str(state / "hints"), db_path=str(state / "q.db"))
 
     assert str(loose) in str(excinfo.value)
-    assert "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR" in str(
-        excinfo.value
-    )
+    assert "give ShmBroker a db_path below a directory this user or root owns" in str(excinfo.value)
+    assert "MODULITH_BROKER" not in str(excinfo.value)
     assert state.exists() is state_exists
     assert not (state / "q.db").exists()
     return str(excinfo.value)
@@ -1736,7 +1736,7 @@ def test_unsticky_other_writable_ancestor_is_rejected_naming_it(
 ) -> None:
     loose, state = _loose_ancestor(tmp_path, mode, state_exists)
 
-    assert "remove their write access, or move the state" in _assert_ancestor_rejected(
+    assert "remove their write access, or give ShmBroker a db_path" in _assert_ancestor_rejected(
         loose, state, state_exists
     )
 
@@ -1790,8 +1790,9 @@ def test_an_ancestor_owned_by_a_third_user_is_rejected_whatever_its_mode(
     loose, state = _loose_ancestor(tmp_path, mode, state_exists)
     monkeypatch.setattr(Path, "lstat", _ancestor_stat_reports(loose, uid=loose.stat().st_uid + 1))
 
-    assert "have this user or root own it, or move the state" in _assert_ancestor_rejected(
-        loose, state, state_exists
+    assert (
+        "have this user or root own it, or give ShmBroker a db_path"
+        in _assert_ancestor_rejected(loose, state, state_exists)
     )
 
 
@@ -1807,6 +1808,72 @@ def test_sticky_world_writable_ancestor_such_as_tmp_stays_accepted(tmp_path: Pat
         assert (state / "q.db").is_file()
     finally:
         asyncio.run(broker.close())
+
+
+@posix_only
+def test_a_hint_file_below_a_loose_ancestor_names_shm_name_for_a_broker_built_in_code(
+    tmp_path: Path,
+) -> None:
+    """A broker built in code reads no configuration, and its hint file moves with
+    shm_name; the refusal named only the settings of one built from configuration."""
+    loose, hints = _loose_ancestor(tmp_path, 0o777, state_exists=True)
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        ShmBroker(shm_name=str(hints / "q.hints"), db_path=str(tmp_path / "store" / "q.db"))
+
+    message = str(excinfo.value)
+    assert str(loose) in message
+    assert "give ShmBroker a shm_name path below a directory this user or root owns" in message
+    assert "MODULITH_BROKER" not in message
+
+
+@posix_only
+def test_a_state_dir_below_a_loose_ancestor_names_the_settings_that_move_it(
+    make_fake_app: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.delenv("MODULITH_BROKER_STATE_DIR", raising=False)
+    loose, state = _loose_ancestor(tmp_path, 0o777, state_exists=False)
+    configure(
+        package="fakeapp",
+        topology="processes",
+        broker="shm",
+        broker_options={"state_dir": str(state)},
+    )
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _runtime.ensure_bootstrapped()
+
+    message = str(excinfo.value)
+    assert str(loose) in message
+    assert "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR" in message
+    assert "ShmBroker" not in message
+
+
+@posix_only
+def test_a_hint_path_below_a_loose_ancestor_names_hint_path(
+    make_fake_app: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The refusal of a hint file that hint_path puts outside the state directory
+    named state_dir, sqlite_path and url, none of which moves it."""
+    make_fake_app({"orders": ""})
+    for suffix in ("STATE_DIR", "HINT_PATH", "SHM_NAME"):
+        monkeypatch.delenv(f"MODULITH_BROKER_{suffix}", raising=False)
+    loose, hints = _loose_ancestor(tmp_path, 0o777, state_exists=True)
+    configure(
+        package="fakeapp",
+        topology="processes",
+        broker="shm",
+        broker_options={"state_dir": str(tmp_path / "state"), "hint_path": str(hints / "q.hints")},
+    )
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _runtime.ensure_bootstrapped()
+
+    message = str(excinfo.value)
+    assert "SHM hint file ancestor directory" in message and str(loose) in message
+    assert "[tool.modulith.broker_options].hint_path or MODULITH_BROKER_HINT_PATH" in message
+    assert "sqlite_path" not in message
 
 
 async def test_registration_logs_explicit_state_directory_at_info(

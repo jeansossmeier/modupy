@@ -132,7 +132,8 @@ def _acl_lets_others_write(path: Path) -> bool:
     )
 
 
-# What moves the broker's state, for an error that asks to move it.
+# What moves the broker's state, for an error that asks to move it: the settings
+# of an SHM broker built from configuration, unless the caller names its own.
 _MOVE_STATE = (
     "move the state below a directory this user or root owns with "
     "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR "
@@ -140,7 +141,9 @@ _MOVE_STATE = (
 )
 
 
-def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str) -> None:
+def _reject_shared_writable_ancestors(
+    directories: tuple[Path, ...], label: str, move: str = _MOVE_STATE
+) -> None:
     """Reject an ancestor another user could use to replace the state directory.
 
     Anyone with write access to a directory can rename the private directory
@@ -156,6 +159,8 @@ def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str)
       trade-off as OpenSSH ``StrictModes``). Any other group-writable
       directory is rejected;
     - a POSIX ACL entry giving another user or group write access is rejected.
+
+    ``move`` names what moves the state, for the broker as it was built.
     """
     if os.name != "posix":
         return
@@ -169,7 +174,7 @@ def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str)
                 f"{label} ancestor directory {directory} is owned by uid {info.st_uid}, "
                 f"neither the current user (uid {os.geteuid()}) nor root, so its owner "
                 "could replace the private directory below it; have this user or root "
-                f"own it, or {_MOVE_STATE}."
+                f"own it, or {move}."
             )
         mode = info.st_mode
         if mode & stat.S_ISVTX:
@@ -180,17 +185,17 @@ def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str)
                 f"{label} ancestor directory {directory} is writable by other users "
                 f"(mode {stat.S_IMODE(mode):04o}, uid {info.st_uid}, gid {info.st_gid}) "
                 "without the sticky bit, so they could replace the private directory "
-                f"below it; remove their write access, or {_MOVE_STATE}."
+                f"below it; remove their write access, or {move}."
             )
         if _acl_lets_others_write(directory):
             raise ConfigurationError(
                 f"{label} ancestor directory {directory} has an ACL entry giving other "
                 "users write access, so they could replace the private directory below "
-                f"it; remove the entry (getfacl {directory} lists it), or {_MOVE_STATE}."
+                f"it; remove the entry (getfacl {directory} lists it), or {move}."
             )
 
 
-def _ensure_private_directory(path: Path, label: str) -> None:
+def _ensure_private_directory(path: Path, label: str, move: str = _MOVE_STATE) -> None:
     _reject_linked_components(path, label)
     missing: list[Path] = []
     component = path
@@ -211,7 +216,7 @@ def _ensure_private_directory(path: Path, label: str) -> None:
         break
 
     _reject_shared_writable_ancestors(
-        (component, *component.parents) if missing else tuple(component.parents), label
+        (component, *component.parents) if missing else tuple(component.parents), label, move
     )
     created: list[Path] = []
     for component in reversed(missing):
@@ -260,14 +265,16 @@ def resolve_state_directory(
     package: str | None,
     *,
     state_dir: str | PathLike[str] | None = None,
+    move: str = _MOVE_STATE,
 ) -> Path:
-    """Return an absolute package-namespaced state directory and secure it."""
+    """Return an absolute package-namespaced state directory and secure it;
+    a refusal names ``move`` as what moves it."""
     path = (
         _absolute_unresolved(state_dir)
         if state_dir is not None
         else default_state_directory(package)
     )
-    _ensure_private_directory(path, "broker state")
+    _ensure_private_directory(path, "broker state", move)
     return path
 
 
@@ -353,9 +360,11 @@ def resolve_state_file(
     path: str | PathLike[str] | None = None,
     create: bool = True,
     label: str = "broker state file",
+    move: str = _MOVE_STATE,
 ) -> Path:
-    """Resolve and securely create or validate one private broker state file."""
-    directory = resolve_state_directory(package, state_dir=state_dir)
+    """Resolve and securely create or validate one private broker state file;
+    a refusal of a directory above it names ``move`` as what moves it."""
+    directory = resolve_state_directory(package, state_dir=state_dir, move=move)
     if path is None:
         result = directory / filename
     else:
@@ -368,7 +377,7 @@ def resolve_state_file(
                 raise ConfigurationError(
                     f"{label} relative path {path!r} points outside {directory}."
                 )
-    _ensure_private_directory(result.parent, label)
+    _ensure_private_directory(result.parent, label, move)
     _reject_linked_components(result, label)
     try:
         existing = result.lstat()

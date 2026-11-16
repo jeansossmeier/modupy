@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -5129,6 +5130,35 @@ def test_implicit_database_rejects_symlink_final_path(
         _runtime.ensure_bootstrapped()
 
     assert target.read_bytes() == b"unchanged"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+def test_implicit_database_below_a_loose_ancestor_names_the_settings_that_move_it(
+    make_fake_app: Any, monkeypatch: Any, tmp_path: Path
+) -> None:
+    """The database broker has no sqlite_path setting, which the refusal named."""
+    from modulith import ConfigurationError, configure
+
+    make_fake_app({"orders": ""})
+    monkeypatch.delenv("MODULITH_BROKER_STATE_DIR", raising=False)
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    loose.chmod(0o777)
+    configure(
+        package="fakeapp",
+        topology="processes",
+        broker="database",
+        broker_options={"state_dir": str(loose / "state")},
+    )
+
+    with pytest.raises(ConfigurationError) as excinfo:
+        _runtime.ensure_bootstrapped()
+
+    message = str(excinfo.value)
+    assert str(loose) in message
+    assert "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR" in message
+    assert "[tool.modulith.broker_options].url or MODULITH_BROKER_URL" in message
+    assert "sqlite_path" not in message
 
 
 async def test_ensure_schema_survives_concurrent_sqlite_bootstrap(tmp_path: Path) -> None:
