@@ -513,14 +513,22 @@ opens a connection before that setup has finished can hang, so let the
 engine's first call finish on one loop before other loops use it. psycopg
 and SQLite connections work from any loop. On every driver, SQLite included,
 the pool's wait queue belongs to the first loop that ever waited for a free
-connection. Another loop that later has to wait raises `RuntimeError: <Queue>
-is bound to a different event loop`, or stalls for up to `pool_timeout`
-before the call goes ahead. Waiting happens only once every pooled and
-overflow connection is checked out, so both depend on load. modupy logs one
-warning the first time a store call comes from a loop other than the first
-one that called the store. Keep every publish for one outbox engine on one
-loop; a pool large enough that no call ever waits avoids both, and short of
-that a larger pool only makes them rarer. `outbox.shutdown()` closes the
+connection, and another loop that later has to wait raises `RuntimeError:
+<Queue> is bound to a different event loop`, or stalls for up to
+`pool_timeout` before the call goes ahead. So the store's own calls from a
+second loop, while the first one is open, take connections from a pool of
+that loop's own, with the engine's settings, event listeners and execution
+options, and never wait on the engine's queue. Each such loop can hold up to
+`pool_size + max_overflow` more connections on the server: the store frees
+a closed loop's connections the next time it makes a pool for a loop, and
+closes the rest when it is disposed. The application's own sessions on the
+engine still share its pool, so a session that has to wait after another
+loop did raises or stalls as above. Waiting happens only once every pooled
+and overflow connection is checked out, so it depends on load. modupy logs
+one warning the first time a store call comes from a loop other than the
+first one that called the store. Keep the application's sessions on one
+engine on one loop; a pool large enough that no session ever waits avoids
+the error, and short of that a larger pool only makes it rarer. `outbox.shutdown()` closes the
 pool of the engine built from `outbox_url` before it disposes the store, so
 with asyncpg, aiomysql or asyncmy each connection, `publish_sync()`'s
 included, is closed on its own loop; for a store you bind yourself, dispose

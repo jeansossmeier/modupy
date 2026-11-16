@@ -46,7 +46,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
+import threading
 import weakref
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
@@ -88,11 +90,12 @@ try:
     from sqlalchemy.dialects.mysql import LONGBLOB as MySQLLongBlob
     from sqlalchemy.dialects.sqlite import DATETIME as SQLiteDateTime
     from sqlalchemy.engine import Engine
+    from sqlalchemy.engine.base import OptionEngine
     from sqlalchemy.exc import DBAPIError, DisconnectionError, InvalidatePoolError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
     from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
-    from sqlalchemy.pool import SingletonThreadPool, StaticPool
+    from sqlalchemy.pool import AsyncAdaptedQueuePool, Pool, SingletonThreadPool, StaticPool
 except ImportError as exc:  # pragma: no cover — exercised in a subprocess test
     raise ImportError(
         "modulith.adapters.postgres_outbox requires SQLAlchemy (async). "
@@ -363,6 +366,16 @@ def _idle_records(pool: Any) -> list[Any] | None:
     return None
 
 
+def _wait_queue_loop(pool: Any) -> asyncio.AbstractEventLoop | None:
+    """The loop an ``AsyncAdaptedQueuePool``'s wait queue is bound to: the
+    first one that waited for a free connection, or None while none has."""
+    try:
+        queue = vars(pool._pool).get("_queue")
+        return None if queue is None else cast(asyncio.AbstractEventLoop | None, queue._loop)
+    except (AttributeError, TypeError):
+        return None
+
+
 def _other_loop(dbapi_connection: Any) -> asyncio.AbstractEventLoop | None:
     """The loop a loop-bound driver's connection belongs to, when that is not
     the running loop. asyncpg, aiomysql and asyncmy connections keep that loop
@@ -405,6 +418,60 @@ def _terminate(dialect: Any, dbapi_connection: Any) -> None:
         dialect.do_terminate(dbapi_connection)
     except Exception:
         logger.debug("closing a connection on its own event loop failed", exc_info=True)
+
+
+class _OwnPoolEngine(OptionEngine):
+    """An engine's dialect, URL, events and execution options over a pool of
+    its own; a plain ``OptionEngine`` uses the engine's pool."""
+
+    pool = cast(Pool, None)  # set per instance, in place of the engine's
+
+
+def _lock_engine_of(sync_engine: Engine) -> AsyncEngine:
+    """An engine over a pool of the same settings as ``sync_engine``'s, for
+    advisory-lock connections held across a dispatch."""
+    return AsyncEngine(Engine(sync_engine.pool.recreate(), sync_engine.dialect, sync_engine.url))
+
+
+class _LoopPools:
+    """The pools of a store's calls from one more event loop, see
+    ``PostgresPublicationStore._pools_of_this_loop``."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._sync_engine = engine.sync_engine
+        copy = _OwnPoolEngine(self._sync_engine, {})
+        copy.pool = self._sync_engine.pool.recreate()
+        self.engine = AsyncEngine(copy)
+        self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False)
+        self._lock_engine: AsyncEngine | None = None
+
+    def lock_engine(self) -> AsyncEngine:
+        if self._lock_engine is None:
+            self._lock_engine = _lock_engine_of(self._sync_engine)
+        return self._lock_engine
+
+    def _engines(self) -> list[AsyncEngine]:
+        return [e for e in (self.engine, self._lock_engine) if e is not None]
+
+    async def dispose(self) -> None:
+        """Close the idle connections, each on its own loop (see
+        ``PostgresPublicationStore._close_on_its_loop``)."""
+        for engine in self._engines():
+            await engine.dispose()
+
+    def terminate_idle(self) -> None:
+        """Free what the idle connections of a closed loop's pools hold."""
+        from modulith.adapters.db_broker import _terminate_idle_connections
+
+        for engine in self._engines():
+            # On a thread with no event loop, as the database broker does.
+            terminator = threading.Thread(
+                target=_terminate_idle_connections,
+                args=(engine.sync_engine.pool, engine.sync_engine.dialect),
+                name="modulith-outbox-closed-loop",
+            )
+            terminator.start()
+            terminator.join()
 
 
 def _schedule_after_commit_dispatch(session: Session) -> None:
@@ -945,6 +1012,11 @@ class PostgresPublicationStore:
         # seen, mirroring db_broker.py's DatabaseBroker._used_loop_ref.
         self._used_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._cross_loop_warned = False
+        # The loop whose store calls use the engine's own pool, and the pools
+        # of the other loops store calls come from (see _pools_of_this_loop).
+        self._pool_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
+        self._loop_pools: dict[asyncio.AbstractEventLoop, _LoopPools] = {}
+        self._loop_pools_lock = threading.Lock()
         # With a loop-bound driver, pool listeners keep every connection on
         # the engine (the store's and the application's own sessions) to the
         # loop that opened it; the lock pool copies them (see _keep_to_own_loop).
@@ -1117,14 +1189,12 @@ class PostgresPublicationStore:
         opened: the call gets a new connection, and the other loop's
         connection is closed on that loop the next time that loop runs, or, if
         that loop is closed, dropped so that its socket closes when Python
-        frees it (see ``_keep_to_own_loop``). On every driver, SQLite included,
-        SQLAlchemy's ``AsyncAdaptedQueue`` binds to whichever loop first waits
-        on it, and another loop that later waits for a free connection raises
-        ``RuntimeError: <Queue ...> is bound to a different event loop`` or
-        stalls for up to ``pool_timeout`` before it goes ahead. The warning,
-        the first time a store call comes from a loop other than the first one
-        that made a store call, surfaces those costs early instead of leaving
-        them to opaque failures.
+        frees it (see ``_keep_to_own_loop``). The store's own calls from
+        another loop take connections from a pool of that loop's own (see
+        ``_pools_of_this_loop``), which holds more connections on the server.
+        The warning, the first time a store call comes from a loop other than
+        the first one that made a store call, surfaces those costs early
+        instead of leaving them to opaque failures.
         """
         loop = asyncio.get_running_loop()
         if self._used_loop_ref is None:
@@ -1140,23 +1210,63 @@ class PostgresPublicationStore:
         if not self._cross_loop_warned:
             logger.warning(
                 "PostgresPublicationStore engine first used on one event loop is "
-                "now used from another. Unlike the database broker, the store "
-                "does not hand calls to the loop that owns its engine. Through "
-                "asyncpg, aiomysql or asyncmy, a call opens a new connection "
-                "instead of taking one another loop opened, so each switch costs "
-                "a connection; on any driver, a loop that has to wait for a free "
-                "connection after another loop did raises 'Queue is bound to a "
-                "different event loop' or stalls for up to pool_timeout. Keep "
-                "every publish and dispatch for one "
-                "store on one loop (await publish() rather than publish_sync())."
+                "now used from another. The store's calls from another loop take "
+                "connections from a pool of that loop's own, so each such loop can "
+                "hold up to pool_size + max_overflow more connections on the "
+                "database server until it is closed or the store is disposed. The "
+                "application's own sessions on this engine still share its pool: "
+                "one that has to wait for a free connection after another loop did "
+                "raises 'Queue is bound to a different event loop' or stalls for up "
+                "to pool_timeout, and through asyncpg, aiomysql or asyncmy one that "
+                "would take a connection another loop opened opens a new one. Keep "
+                "the application's sessions on one engine on one loop."
             )
             self._cross_loop_warned = True
 
     def _open_session(self) -> Any:
         """The single chokepoint every read/write method opens a session
-        through — see ``_check_cross_loop_usage``."""
+        through — see ``_check_cross_loop_usage`` and ``_pools_of_this_loop``."""
+        own = self._pools_of_this_loop()
+        return (self._sessionmaker if own is None else own.sessionmaker)()
+
+    def _pools_of_this_loop(self) -> _LoopPools | None:
+        """The pools the running loop's store calls use, or None for the
+        engine's own.
+
+        SQLAlchemy's ``AsyncAdaptedQueue`` binds to whichever loop first waits
+        on it, and another loop that later waits for a free connection raises
+        ``RuntimeError: <Queue ...> is bound to a different event loop`` or
+        stalls for up to ``pool_timeout``. So one loop's store calls use the
+        engine's pool: the first loop's, or once that loop is closed, the next
+        one's whose calls the pool's wait queue does not refuse. Each other
+        loop gets pools of its own: a copy of the engine (its dialect, URL,
+        events and execution options) over a new pool of the same settings,
+        and a lock pool. The pools of a closed loop are freed when the store
+        next makes pools for a loop, and all of them when it is disposed. A
+        disposed store, and an engine whose pool is not a queue, use the
+        engine's pool."""
         self._check_cross_loop_usage()
-        return self._sessionmaker()
+        loop = asyncio.get_running_loop()
+        ref = self._pool_loop_ref
+        if ref is not None and ref() is loop:
+            return None
+        pool = self._engine.sync_engine.pool
+        if not isinstance(pool, AsyncAdaptedQueuePool):
+            return None
+        with self._loop_pools_lock:
+            own = self._loop_pools.get(loop)
+            if own is not None or self._disposed:
+                return own
+            home = None if self._pool_loop_ref is None else self._pool_loop_ref()
+            if (home is None or home.is_closed()) and _wait_queue_loop(pool) in (None, loop):
+                self._pool_loop_ref = weakref.ref(loop)
+                return None
+            closed = [other for other in self._loop_pools if other.is_closed()]
+            freed = [self._loop_pools.pop(other) for other in closed]
+            own = self._loop_pools[loop] = _LoopPools(self._engine)
+        for pools in freed:
+            pools.terminate_idle()
+        return own
 
     async def save(self, publication: EventPublication) -> None:
         """Persist a publication.
@@ -1912,7 +2022,6 @@ class PostgresPublicationStore:
                 f"{self._engine.dialect.name!r}"
             )
         lock_key = publication_id.int & 0x7FFFFFFFFFFFFFFF  # fit signed bigint
-        self._check_cross_loop_usage()
         try:
             conn = await self._lock_connection_engine().connect()
         except PoolTimeoutError as exc:
@@ -1952,17 +2061,18 @@ class PostgresPublicationStore:
 
     def _lock_connection_engine(self) -> AsyncEngine:
         """The engine advisory-lock connections come from: the store engine's
-        URL, dialect and connection factory over a separate pool.
+        URL, dialect and connection factory over a separate pool, one for each
+        loop that has pools of its own (see ``_pools_of_this_loop``).
 
         Raises ``ConfigurationError`` once the store is disposed: a sweep that
         outlives ``dispose()`` must not build a pool nothing will dispose."""
         if self._disposed:
             raise ConfigurationError("store is disposed")
+        own = self._pools_of_this_loop()
+        if own is not None:
+            return own.lock_engine()
         if self._lock_engine is None:
-            sync_engine = self._engine.sync_engine
-            self._lock_engine = AsyncEngine(
-                Engine(sync_engine.pool.recreate(), sync_engine.dialect, sync_engine.url)
-            )
+            self._lock_engine = _lock_engine_of(self._engine.sync_engine)
         return self._lock_engine
 
     async def unlock_publication(self, handle: object, publication_id: UUID) -> None:
@@ -2178,7 +2288,9 @@ class PostgresPublicationStore:
         previous store; creation-order disposal never resurrects an
         already-disposed one). When no live store remains, unregisters the
         global after-commit listener so it stops firing on every commit in the
-        host application and doesn't leak across process/test lifetimes.
+        host application and doesn't leak across process/test lifetimes. It
+        closes the pools the store made for its calls from other event loops;
+        the engine's own pool stays open.
 
         Ordering hazard: dispose only after every session that publications
         were saved through has committed. A session that commits *after* the
@@ -2192,6 +2304,13 @@ class PostgresPublicationStore:
         if self._lock_engine is not None:
             await self._lock_engine.dispose()
             self._lock_engine = None
+        with self._loop_pools_lock:
+            loop_pools, self._loop_pools = self._loop_pools, {}
+        for loop, pools in loop_pools.items():
+            if loop.is_closed():
+                pools.terminate_idle()
+            else:
+                await pools.dispose()
         self._deactivate()
 
     def _deactivate(self) -> None:
@@ -2241,6 +2360,25 @@ def _reset_for_testing() -> None:
     if _hook_installed:
         _remove_session_hooks()
         _hook_installed = False
+
+
+def _forget_loop_pools_in_child() -> None:
+    """Give each live store in a forked child a new lock and none of the
+    parent's pools of other loops, as in a new process.
+
+    A copied lock stays locked for good when another parent thread held it
+    at fork time, because no child thread exists to release it. The copied
+    pools hold the parent's connections, which only the parent may close, and
+    the loops of the parent's other threads never run in the child, so the
+    child's first loop takes the engine's pool again."""
+    for store in _store_stack:
+        store._pool_loop_ref = None
+        store._loop_pools = {}
+        store._loop_pools_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # absent on Windows
+    os.register_at_fork(after_in_child=_forget_loop_pools_in_child)
 
 
 async def _poll_until_done(task: asyncio.Task[None]) -> None:
