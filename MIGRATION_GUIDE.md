@@ -530,14 +530,30 @@ events to the listener, with the value unchanged:
   field, item or key. 0.13.2 consumers on Python 3.14 delivered the next
   midnight and those on 3.11 to 3.13 raised; this release's consumers raise
   on every version (see below).
-- An event that nests itself through a union inside an abstract collection
-  (`kids: Sequence[Node | int]`, `Mapping[str, Node | int]`) more than 248
-  levels deep at the default recursion limit, or on Python 3.11 more than
-  198 levels through a `Sequence`. `serialize` raises `RecursionError` for
-  it, not `TypeError`. 0.13.2 wrote up to 495 levels (247 on 3.11) and its
-  consumers delivered the parsed JSON; this release decodes such items by
-  annotation, which takes more of the stack per level, so a consumer could
-  not decode a deeper one.
+- An event that nests itself through a union with a member other than
+  `None` (`Node | int`) and an abstract collection (`Sequence`, `Mapping`,
+  `AbstractSet`), one inside the other, directly or with more containers or
+  unions between, in a dataclass field or a `TypedDict` value (a
+  `NamedTuple` field nests as deep as in 0.13.2), deeper than the levels
+  below. `serialize` raises `RecursionError` for it, not `TypeError`. 0.13.2
+  wrote deeper ones and its consumers delivered the parsed JSON; this
+  release decodes such items by annotation, which takes more of the stack
+  per level, so a consumer could not decode a deeper one. The deepest one
+  written at the default recursion limit with `serialize` called near the
+  top of the stack, by the unions and containers between the class and
+  itself, not counting an `Optional`, measured up to five:
+  - On Python 3.13 and 3.14, every such event: 331 levels through two
+    (`Sequence[Node | int]`, `Sequence[Node] | int`), where 0.13.2 wrote 494
+    or 495; 248 through three (`Sequence[list[Node | int]]`, 0.13.2: 329 or
+    330; `Sequence[Node | int] | int`, 0.13.2: 494); 198 through four and
+    165 through five (0.13.2: 329 or 330).
+  - On Python 3.11, only one with two unions or more: 198 levels through
+    `Sequence[Node | int] | int` or `AbstractSet[Node | int] | int` (0.13.2:
+    246 or 247); 141 through four or five with two unions, a `Sequence` or
+    `AbstractSet` and no `Mapping` or `dict`
+    (`Sequence[list[Node | int] | int]`); and through five with three unions
+    and a collection other than a `Mapping` or `dict`, 141 beside a
+    `Mapping` or `dict` and 123 without (0.13.2: 164 for each of these).
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 

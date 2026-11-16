@@ -213,8 +213,13 @@ def _build(cls: Any, values: dict[str, Any]) -> Any:
     instance after construction (``object.__setattr__`` so a frozen dataclass
     accepts them).
     """
+    # dataclasses.fields(cls)'s fields, read without its generator: a frame fewer at the deepest
     deferred = (
-        {f.name for f in dataclasses.fields(cls) if not f.init}
+        {
+            f.name
+            for f in cls.__dataclass_fields__.values()
+            if not f.init and f._field_type is dataclasses._FIELD  # type: ignore[attr-defined]
+        }
         if dataclasses.is_dataclass(cls)
         else set()
     )
@@ -394,11 +399,12 @@ def _isinstance(obj: Any, cls: type) -> bool:
         return False
 
 
-# isinstance's answer for a parsed JSON list or dict under an abstract collection
-# class, without ABCMeta.__instancecheck__'s frames at the deepest point of a decode.
+# isinstance's answer for a parsed JSON value, or a collection decode builds, under an
+# abstract collection class, without ABCMeta.__instancecheck__'s frames at the deepest
+# point of a decode: more of them while a process has not yet checked that pair.
 _JSON_ABC_FITS = {
     (id(kind), id(abstract)): issubclass(kind, abstract)
-    for kind in (list, dict)
+    for kind in (list, dict, str, int, float, bool, type(None), tuple, set, frozenset)
     for abstract in _ABSTRACT_CONTAINERS
 }
 
@@ -413,9 +419,13 @@ def _fits(obj: Any, hint: Any) -> bool:
     # Loops, not generator expressions: decode checks this at every nesting level,
     # and a frame fewer here lets it go as deep as serialize does.
     hint = _unwrap_alias(hint)
-    args = typing.get_args(hint)
-    if typing.get_origin(hint) in (Union, types.UnionType):
-        for member in args:
+    while typing.get_origin(hint) in (Union, types.UnionType):
+        members = typing.get_args(hint)
+        if obj is not None and len(members) == 2 and type(None) in members:
+            # Optional[X] fits a value as X does: no frame per nesting level
+            hint = _unwrap_alias(members[members[0] is type(None)])
+            continue
+        for member in members:
             if _fits(obj, member):
                 return True
         return False
@@ -438,6 +448,7 @@ def _fits(obj: Any, hint: Any) -> bool:
             fits = False
     if not fits and not (cls is float and isinstance(obj, int)):
         return False
+    args = typing.get_args(hint)  # after the class check: no frames deeper for a mismatch
     if not args:
         return True
     if isinstance(obj, dict):
@@ -814,18 +825,35 @@ def _to_jsonable_typed(
                 or members[0]
             )
             if not tag_unions:  # untagged: decode tries every member, so check them all
-                encoded = _to_jsonable_typed(obj, member, tag_unions, checked and False)
+                encoded = (
+                    # the call's first branch, a frame fewer per nesting level
+                    _dataclass_to_jsonable(obj, tag_unions, checked and False)
+                    if type(obj) is member
+                    and hasattr(member, "__dataclass_fields__")
+                    and not isinstance(obj, (dict, type))
+                    else _to_jsonable_typed(obj, member, tag_unions, checked and False)
+                )
                 if checked:
                     _check_decodes(obj, encoded, hint)
                 return encoded
+            # decode reads each member's tag up to this one, so read them too: as deep a stack
+            for candidate in members:
+                tag = _hint_tag(candidate)
+                if candidate is member:
+                    break
             return {
-                _UNION_TAG: _hint_tag(member),
+                _UNION_TAG: tag,
                 "value": _to_jsonable_typed(obj, member, tag_unions, checked),
             }
         if members:
+            member = _unwrap_alias(members[0])
             # Optional[int] and Optional[float] deliver what they cannot parse (see _coerce)
-            checked = checked and _unwrap_alias(members[0]) not in (int, float)
-            return _to_jsonable_typed(obj, members[0], tag_unions, checked)
+            checked = checked and member not in (int, float)
+            origin = typing.get_origin(member)
+            if origin is None or origin is Union or origin is types.UnionType:
+                return _to_jsonable_typed(obj, members[0], tag_unions, checked)
+            # Optional[list[X]] encodes as list[X] below, no frame per nesting level
+            hint = member
     if origin in _ABSTRACT_CONTAINERS:
         origin = _ABSTRACT_CONTAINERS[origin]
         tag_unions = False
@@ -1547,7 +1575,11 @@ def _coerce(value: Any, hint: Any) -> Any:
     if origin is Union or origin is types.UnionType:  # members are this union's
         if _is_tagged(value):
             tag = value[_UNION_TAG]
-            tagged_member = next((member for member in members if _hint_tag(member) == tag), None)
+            tagged_member = None
+            for member in members:  # a loop: no frame deeper than serialize's tag
+                if _hint_tag(member) == tag:
+                    tagged_member = member
+                    break
             if tagged_member is not None:
                 cls = _member_class(tagged_member)
                 siblings = [
@@ -1585,9 +1617,17 @@ def _coerce(value: Any, hint: Any) -> Any:
         # that decodes it. A value no member decodes raises, never reaching
         # the listener raw: two keys read as one when they are why, which an
         # abstract collection keeps as parsed JSON (see _keep_json).
-        found, result = _coerce_fitting(value, members)
-        if found:
-            return result
+        token = _strict_scalars.set(True)  # _coerce_fitting, inline: a frame fewer per level
+        try:
+            for member in members:
+                try:
+                    result = _coerce(value, member)
+                except (ValueError, TypeError, ArithmeticError):
+                    continue
+                if _fits(result, member):
+                    return result
+        finally:
+            _strict_scalars.reset(token)
         why: _MergedKeys | None = None
         try:
             for member in members[:-1]:
@@ -1612,6 +1652,8 @@ def _coerce(value: Any, hint: Any) -> Any:
     # stay raw JSON strings, silently breaking equality.
     abstract = _ABSTRACT_CONTAINERS.get(origin)
     if abstract is not None:
+        if not isinstance(value, (list, dict)):
+            return value  # what each branch below gives it, with no call deeper
         args = typing.get_args(hint)
         fits = _JSON_ABC_FITS.get((id(type(value)), id(origin)))
         if fits is None:

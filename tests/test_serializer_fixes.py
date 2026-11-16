@@ -2232,9 +2232,8 @@ print(json.dumps(deepest))
 """
 
 # How deep 0.13.2 encoded each chain at the default recursion limit, on 3.11 and on
-# 3.12+, measured; a union in an abstract collection now takes fewer levels (see
-# MIGRATION_GUIDE.md): 0.13.2 took 247 and 495, as it decoded none of it.
-# A union in a Mapping still takes 247 on 3.11.
+# 3.12+, measured; a union in an abstract collection now takes fewer levels on 3.12+
+# (see MIGRATION_GUIDE.md): 0.13.2 took 495, as it decoded none of it.
 _DEPTH_0_13_2 = {
     "OptionalChain": (247, 330),
     "UnionChain": (247, 330),
@@ -2251,8 +2250,8 @@ _DEPTH_0_13_2 = {
     "ListOptionalChain": (165, 247),
     "MappingOptionalChain": (247, 495),
     "DictOptionalChain": (165, 247),
-    "SequenceUnionChain": (198, 248),
-    "MappingUnionChain": (247, 248),
+    "SequenceUnionChain": (247, 331),
+    "MappingUnionChain": (247, 331),
     "UnionListChain": (165, 247),
     "OptionalListChain": (165, 247),
     "TypedDictChain": (329, 496),
@@ -2295,3 +2294,164 @@ def test_the_deepest_chain_serialize_takes_decodes_in_every_container_and_is_as_
     }
     assert undecodable == {}
     assert shallower == {}
+
+
+_EVERY_SHAPE = """
+import abc
+import collections.abc
+import itertools
+import json
+import sys
+import types
+import warnings
+
+from modulith.serializers import JsonEventSerializer
+
+warnings.simplefilter("ignore")  # deserialize's no-allowlist warning
+# A shape is a node (dc: the event class; td: a TypedDict, nt: a NamedTuple, each in
+# an event's field) holding itself through wrappers, outermost first:
+# "dc__U_Seq" is `kids: Union[Sequence[dc__U_Seq], int]`.
+ANN = {
+    "O": "Optional[{}]", "U": "Union[{}, int]", "Seq": "Sequence[{}]", "L": "list[{}]",
+    "Map": "Mapping[str, {}]", "D": "dict[str, {}]", "T": "tuple[{}, ...]",
+    "FT": "tuple[int, Optional[{}]]", "FS": "frozenset[{}]", "S": "set[{}]",
+    "AS": "AbstractSet[{}]",
+}
+WRAP = {
+    "O": lambda x: x, "U": lambda x: x, "Seq": lambda x: [x], "L": lambda x: [x],
+    "Map": lambda x: {"k": x}, "D": lambda x: {"k": x}, "T": lambda x: (x,),
+    "FT": lambda x: (0, x), "FS": lambda x: frozenset([x]), "S": lambda x: {x},
+    "AS": lambda x: frozenset([x]),
+}
+EMPTY = {
+    "O": "None", "U": "0", "Seq": "field(default_factory=list)",
+    "L": "field(default_factory=list)", "Map": "field(default_factory=dict)",
+    "D": "field(default_factory=dict)", "T": "()", "FT": "(0, None)", "FS": "frozenset()",
+    "S": "field(default_factory=set)", "AS": "frozenset()",
+}
+NT_EMPTY = {**EMPTY, "Seq": "()", "L": "()", "Map": "{}", "D": "{}"}
+CONTAINERS = ["Seq", "L", "Map", "D", "T", "FT", "FS", "S", "AS"]
+SETS = {"FS", "S", "AS"}
+HASHABLE = {"O", "U", "T", "FT", "FS", "AS"}
+
+
+def valid(wraps):
+    # a set's items hash all the way down (a node hashes by identity), and
+    # Optional[Union[...]] is one union
+    for i, w in enumerate(wraps):
+        if w in SETS and not all(x in HASHABLE for x in wraps[i + 1 :]):
+            return False
+    return not any(a in "OU" and b in "OU" for a, b in zip(wraps, wraps[1:]))
+
+
+shapes = []
+for node in ("dc", "td", "nt"):
+    shapes += [(node, ("O",)), (node, ("U",))]
+    for m1, c, m2 in itertools.product(["", "O", "U"], CONTAINERS, ["", "O", "U"]):
+        if node == "dc" or c not in SETS:  # a TypedDict is no set item
+            shapes.append((node, tuple(w for w in (m1, c, m2) if w)))
+pair = ["Seq", "L", "Map", "D", "T", "FS", "S", "AS"]
+for m1, c1, mid, c2, m2 in itertools.product(["", "O", "U"], pair, ["", "U"], pair, ["", "U"]):
+    shapes.append(("dc", tuple(w for w in (m1, c1, mid, c2, m2) if w)))
+shapes = [shape for shape in dict.fromkeys(shapes) if valid(shape[1])]
+
+code = [
+    "from __future__ import annotations",
+    "from collections.abc import Mapping, Sequence",
+    "from collections.abc import Set as AbstractSet",
+    "from dataclasses import dataclass, field",
+    "from typing import NamedTuple, Optional, TypedDict, Union",
+]
+for node, wraps in shapes:
+    name = f"{node}__{'_'.join(wraps)}"
+    ann = "{}"
+    for w in reversed(wraps):
+        ann = ANN[w].format(ann)
+    if node == "dc":
+        code.append(f"@dataclass(eq=False)\\nclass {name}:\\n    kids: {ann.format(name)} = {EMPTY[wraps[0]]}")
+    elif node == "td":
+        code.append(f"class {name}_N(TypedDict, total=False):\\n    kid: {ann.format(name + '_N')}")
+        code.append(f"@dataclass\\nclass {name}:\\n    v: {name}_N = field(default_factory=dict)")
+    else:
+        code.append(f"class {name}_N(NamedTuple):\\n    kid: {ann.format(name + '_N')} = {NT_EMPTY[wraps[0]]}")
+        code.append(f"@dataclass\\nclass {name}:\\n    v: {name}_N = {name}_N()")
+module = types.ModuleType("shapes")
+sys.modules["shapes"] = module
+exec("\\n\\n".join(code), module.__dict__)
+
+
+def chain(node, wraps, n):
+    name = f"{node}__{'_'.join(wraps)}"
+    inner = getattr(module, name + "_N", None)
+    x = getattr(module, name)() if node == "dc" else {} if node == "td" else inner()
+    for _ in range(n):
+        for w in reversed(wraps):
+            x = WRAP[w](x)
+        x = getattr(module, name)(x) if node == "dc" else {"kid": x} if node == "td" else inner(x)
+    return x if node == "dc" else getattr(module, name)(x)
+
+
+ser = JsonEventSerializer()
+
+
+def encodes(node, wraps, n):
+    try:
+        ser.serialize(chain(node, wraps, n))
+    except RecursionError:
+        return False
+    return True
+
+
+sys.setrecursionlimit(1000)
+deepest = {}
+for node, wraps in shapes:
+    low, high = 0, 1
+    while high < 5000 and encodes(node, wraps, high):
+        low, high = high, high * 2
+    while high - low > 1:
+        mid = (low + high) // 2
+        if encodes(node, wraps, mid):
+            low = mid
+        else:
+            high = mid
+    name = f"{node}__{'_'.join(wraps)}"
+    data = ser.serialize(chain(node, wraps, low))
+    for abstract in vars(collections.abc).values():  # as a consumer that never checked one
+        if isinstance(abstract, abc.ABCMeta):
+            abstract._abc_caches_clear()
+    try:
+        ser.deserialize(data, f"shapes.{name}")
+        deepest[name] = [low, "decodes"]
+    except RecursionError as exc:
+        deepest[name] = [low, repr(exc)]
+print(json.dumps(deepest))
+"""
+
+
+def test_the_deepest_event_serialize_takes_decodes_for_every_union_and_container_shape(
+    tmp_path: Path,
+) -> None:
+    """Decode took a frame or more than encode at the deepest point of a union of
+    an abstract collection (``Union[Sequence[Node], int]``), of a container in a
+    union, or of one in a TypedDict, also two levels deep: decode read the tag of a
+    union member that did not match, reached a member, a field's hints or an
+    ``Optional``'s container through a call encode did not make, or, in a process
+    that had not yet checked an ``int`` against ``Sequence``, ran ABCMeta's checks.
+    Such an event published and then failed every consumer attempt with
+    RecursionError. Each decode here starts with the abstract collection classes'
+    caches cleared, as in such a process."""
+    # The modulith this test imported, not one in the working directory.
+    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
+    proc = subprocess.run(
+        [sys.executable, "-c", _EVERY_SHAPE],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    deepest = json.loads(proc.stdout)
+
+    assert len(deepest) == 783
+    assert {name: got for name, got in deepest.items() if got[1] != "decodes"} == {}
