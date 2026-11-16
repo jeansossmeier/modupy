@@ -336,8 +336,16 @@ def _missing_pre_ping_internal(pool: Any) -> str | None:
 def _idle_records(pool: Any) -> list[Any] | None:
     """The records of the connections idle in ``pool``, or None where the store
     cannot reach them: an ``AsyncAdaptedQueuePool`` keeps them in the asyncio
-    queue it makes at its first check-in, and a ``NullPool`` keeps none."""
-    from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
+    queue it makes at its first check-in, a ``NullPool`` keeps none, and a
+    ``StaticPool``, ``AssertionPool`` or ``SingletonThreadPool`` keeps its one
+    connection (per thread) from its first checkout on, idle or in use."""
+    from sqlalchemy.pool import (
+        AssertionPool,
+        AsyncAdaptedQueuePool,
+        NullPool,
+        SingletonThreadPool,
+        StaticPool,
+    )
 
     if isinstance(pool, NullPool):
         return []
@@ -345,6 +353,11 @@ def _idle_records(pool: Any) -> list[Any] | None:
         if isinstance(pool, AsyncAdaptedQueuePool):
             queue = vars(pool._pool).get("_queue")
             return [] if queue is None else list(queue._queue)
+        if isinstance(pool, (StaticPool, AssertionPool)):
+            record = vars(pool).get("connection" if isinstance(pool, StaticPool) else "_conn")
+            return [] if record is None else [record]
+        if isinstance(pool, SingletonThreadPool):
+            return list(pool._all_conns)
     except (AttributeError, TypeError):
         pass
     return None

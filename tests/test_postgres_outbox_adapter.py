@@ -42,7 +42,13 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, SingletonThreadPool, StaticPool
+from sqlalchemy.pool import (
+    AssertionPool,
+    AsyncAdaptedQueuePool,
+    NullPool,
+    SingletonThreadPool,
+    StaticPool,
+)
 
 from modulith import EventPublication, event, publish
 from modulith.adapters import postgres_outbox
@@ -1446,6 +1452,20 @@ async def test_an_aiomysql_connection_used_before_the_store_existed_is_pinged_on
 ) -> None:
     await _assert_a_connection_used_before_the_store_existed_is_pinged_on_its_loop(
         create_async_engine(mysql_url, pool_pre_ping=True, pool_size=1, max_overflow=0), held
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("pool_class", [StaticPool, AssertionPool])
+async def test_the_connection_of_a_single_connection_pool_used_before_the_store_is_pinged_on_its_loop(
+    postgres_url: str, pool_class: type, held: bool
+) -> None:
+    """The store reached the connections idle in an ``AsyncAdaptedQueuePool``
+    only, so the one connection of these pools, idle when the store was
+    created, was pinged from the loop of the call that took it next."""
+    await _assert_a_connection_used_before_the_store_existed_is_pinged_on_its_loop(
+        create_async_engine(postgres_url, poolclass=pool_class, pool_pre_ping=True), held
     )
 
 
@@ -4139,7 +4159,7 @@ _needs_asyncpg = pytest.mark.skipif(
 )
 
 
-def _pg_engine_with_pool(pool_class: type) -> AsyncEngine:
+def _pg_engine_with_pool(pool_class: type, pre_ping: bool = False) -> AsyncEngine:
     """An asyncpg engine over ``pool_class``; no connection is made.
 
     ``create_async_engine`` rejects ``SingletonThreadPool`` for an async
@@ -4147,10 +4167,31 @@ def _pg_engine_with_pool(pool_class: type) -> AsyncEngine:
     builds its lock engine."""
     if pool_class is SingletonThreadPool:
         sync_engine = create_async_engine(_PG_URL).sync_engine
-        return AsyncEngine(
-            Engine(SingletonThreadPool(cast(Any, None)), sync_engine.dialect, sync_engine.url)
-        )
-    return create_async_engine(_PG_URL, poolclass=pool_class)
+        pool = SingletonThreadPool(cast(Any, None), pre_ping=pre_ping)
+        return AsyncEngine(Engine(pool, sync_engine.dialect, sync_engine.url))
+    return create_async_engine(_PG_URL, poolclass=pool_class, pool_pre_ping=pre_ping)
+
+
+@_needs_asyncpg
+@pytest.mark.parametrize("pool_class", [StaticPool, AssertionPool, SingletonThreadPool])
+async def test_a_single_connection_pool_gets_no_warning_when_the_store_comes_first(
+    pool_class: type, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With ``pool_pre_ping``, the store marks the connections already in the
+    pool when it is created. It reached them only in an
+    ``AsyncAdaptedQueuePool``, so a store created before a pool of one
+    connection made it warned "create the store before the engine's first
+    connection" all the same. It now reaches that connection and warns no
+    more."""
+    eng = _pg_engine_with_pool(pool_class, pre_ping=True)
+    with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
+        store = PostgresPublicationStore(engine=eng)
+    try:
+        assert store._pre_ping
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+    finally:
+        await store.dispose()
+        await eng.dispose()
 
 
 @_needs_asyncpg

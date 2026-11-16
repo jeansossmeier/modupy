@@ -493,8 +493,9 @@ holds for every
 connection of the store's engine, the application's own sessions on it and
 the connections it used before it created the store included, from the moment
 the store is created until it is disposed (on a pool other than SQLAlchemy's
-`AsyncAdaptedQueuePool` or `NullPool`, a WARNING says the store cannot see
-those earlier connections: create the store first there), and it
+`AsyncAdaptedQueuePool`, `NullPool`, `StaticPool`, `AssertionPool` or
+`SingletonThreadPool`, a WARNING says the store cannot see those earlier
+connections: create the store first there), and it
 costs a new connection each time a call would have taken one another loop
 opened. The new connection takes the old one's place in the pool, so the pool
 stays within `pool_size + max_overflow` and no call waits for a free
