@@ -859,6 +859,41 @@ def _install_sqlite_pragmas(engine: Any, busy_timeout_ms: int, synchronous: str)
         cursor.close()
 
 
+def _missing_pool_internal() -> str | None:
+    """The first SQLAlchemy internal ``_checkin_safe_pool``'s records use that
+    this release lacks, or None: every release from 2.0.0 to 2.1.8 has them."""
+    import inspect
+
+    from sqlalchemy.pool import AsyncAdaptedQueuePool, base
+
+    record = getattr(base, "_ConnectionRecord", None)
+    if record is None:
+        return "sqlalchemy.pool.base._ConnectionRecord"
+    if not hasattr(AsyncAdaptedQueuePool, "_create_connection"):
+        return "Pool._create_connection"
+    fairy = getattr(base, "_ConnectionFairy", None)
+    if fairy is None:
+        return "sqlalchemy.pool.base._ConnectionFairy"
+    for cls, attribute in (
+        (record, "fairy_ref"),
+        (record, "dbapi_connection"),
+        (fairy, "dbapi_connection"),
+        (fairy, "_connection_record"),
+    ):
+        if not hasattr(cls, attribute):
+            return f"{cls.__name__}.{attribute}"
+    for method, names in (
+        ("__init__", ("pool",)),
+        ("invalidate", ("e", "soft")),
+        ("checkin", ("_fairy_was_created",)),
+        ("_checkin_failed", ("err", "_fairy_was_created")),
+    ):
+        function = getattr(record, method, None)
+        if function is None or not set(names) <= set(inspect.signature(function).parameters):
+            return f"_ConnectionRecord.{method}({', '.join(names)})"
+    return None
+
+
 @functools.cache
 def _checkin_safe_pool() -> Any:
     """The pool class of the PostgreSQL and MySQL engines modupy builds.
@@ -877,16 +912,7 @@ def _checkin_safe_pool() -> Any:
     import sqlalchemy
     from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
 
-    try:
-        from sqlalchemy.pool.base import _ConnectionRecord
-    except ImportError:
-        missing: str | None = "sqlalchemy.pool.base._ConnectionRecord"
-    else:
-        missing = (
-            None
-            if hasattr(AsyncAdaptedQueuePool, "_create_connection")
-            else "Pool._create_connection"
-        )
+    missing = _missing_pool_internal()
     if missing is not None:
         logger.warning(
             "SQLAlchemy %s has no %s, so the database broker and outbox engines use "
@@ -896,6 +922,7 @@ def _checkin_safe_pool() -> Any:
             missing,
         )
         return AsyncAdaptedQueuePool
+    from sqlalchemy.pool.base import _ConnectionRecord
 
     class Record(_ConnectionRecord):
         def invalidate(self, e: BaseException | None = None, soft: bool = False) -> None:

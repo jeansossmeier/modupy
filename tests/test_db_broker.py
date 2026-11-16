@@ -4242,25 +4242,64 @@ def fresh_pool_class() -> Any:
     _checkin_safe_pool.cache_clear()
 
 
+def _invalidate_without_soft(self: Any, e: BaseException | None = None) -> None:
+    """A ``_ConnectionRecord.invalidate`` whose release dropped ``soft``."""
+
+
+_BASE = "sqlalchemy.pool.base."
+
+
 @pytest.mark.parametrize(
-    ("internal", "named"),
+    ("internal", "replacement", "named"),
     [
-        ("sqlalchemy.pool.base._ConnectionRecord", "sqlalchemy.pool.base._ConnectionRecord"),
-        ("sqlalchemy.pool.base.Pool._create_connection", "Pool._create_connection"),
+        (_BASE + "_ConnectionRecord", None, _BASE + "_ConnectionRecord"),
+        (_BASE + "Pool._create_connection", None, "Pool._create_connection"),
+        (_BASE + "_ConnectionFairy", None, _BASE + "_ConnectionFairy"),
+        (_BASE + "_ConnectionRecord.fairy_ref", None, "_ConnectionRecord.fairy_ref"),
+        (_BASE + "_ConnectionRecord.dbapi_connection", None, "_ConnectionRecord.dbapi_connection"),
+        (_BASE + "_ConnectionFairy.dbapi_connection", None, "_ConnectionFairy.dbapi_connection"),
+        (
+            _BASE + "_ConnectionFairy._connection_record",
+            None,
+            "_ConnectionFairy._connection_record",
+        ),
+        (
+            _BASE + "_ConnectionRecord.invalidate",
+            _invalidate_without_soft,
+            "_ConnectionRecord.invalidate(e, soft)",
+        ),
+        (
+            _BASE + "_ConnectionRecord.checkin",
+            None,
+            "_ConnectionRecord.checkin(_fairy_was_created)",
+        ),
+        (
+            _BASE + "_ConnectionRecord._checkin_failed",
+            None,
+            "_ConnectionRecord._checkin_failed(err, _fairy_was_created)",
+        ),
     ],
 )
 async def test_without_the_sqlalchemy_internals_the_engine_uses_sqlalchemys_pool(
-    monkeypatch: Any, caplog: Any, fresh_pool_class: Any, internal: str, named: str
+    monkeypatch: Any,
+    caplog: Any,
+    fresh_pool_class: Any,
+    internal: str,
+    replacement: Any,
+    named: str,
 ) -> None:
-    """A SQLAlchemy release without an internal the pool fix needs gets
-    SQLAlchemy's own pool and a WARNING naming the release and the internal.
-    Before, every PostgreSQL and MySQL broker refused to start with an error
-    that blamed its URL."""
+    """A SQLAlchemy release without an internal the pool fix needs, or with
+    a method that takes other arguments, gets SQLAlchemy's own pool and a
+    WARNING naming the release and the internal. Before, every PostgreSQL and
+    MySQL broker refused to start with an error that blamed its URL."""
     import sqlalchemy
     from sqlalchemy.pool import AsyncAdaptedQueuePool
 
     pytest.importorskip("asyncpg", reason="needs the modupy[postgres] extra (asyncpg)")
-    monkeypatch.delattr(internal)
+    if replacement is None:
+        monkeypatch.delattr(internal)
+    else:
+        monkeypatch.setattr(internal, replacement)
     with caplog.at_level(logging.WARNING, logger="modulith.adapters.db"):
         broker = DatabaseBroker("postgresql+asyncpg://user:pass@localhost/db")
     try:
@@ -4272,6 +4311,12 @@ async def test_without_the_sqlalchemy_internals_the_engine_uses_sqlalchemys_pool
         ]
     finally:
         await broker.close()
+
+
+def test_the_installed_sqlalchemy_has_every_internal_the_pool_fix_uses() -> None:
+    from modulith.adapters.db_broker import _missing_pool_internal
+
+    assert _missing_pool_internal() is None
 
 
 def _interrupt_the_close(pool: Any) -> None:
