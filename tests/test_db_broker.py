@@ -4267,42 +4267,41 @@ _BASE = "sqlalchemy.pool.base."
 @pytest.mark.parametrize(
     ("internal", "replacement", "named"),
     [
-        (_BASE + "_ConnectionRecord", None, _BASE + "_ConnectionRecord"),
-        (_BASE + "Pool._create_connection", None, "Pool._create_connection"),
-        (_BASE + "_ConnectionFairy", None, _BASE + "_ConnectionFairy"),
-        (_BASE + "_ConnectionRecord.fairy_ref", None, "_ConnectionRecord.fairy_ref"),
-        (_BASE + "_ConnectionRecord.dbapi_connection", None, "_ConnectionRecord.dbapi_connection"),
-        (_BASE + "_ConnectionFairy.dbapi_connection", None, "_ConnectionFairy.dbapi_connection"),
+        (_BASE + "_ConnectionRecord", None, "no " + _BASE + "_ConnectionRecord"),
+        (_BASE + "Pool._create_connection", None, "no Pool._create_connection"),
+        (_BASE + "_ConnectionFairy", None, "no " + _BASE + "_ConnectionFairy"),
+        (_BASE + "_ConnectionRecord.fairy_ref", None, "no _ConnectionRecord.fairy_ref"),
+        (
+            _BASE + "_ConnectionRecord.dbapi_connection",
+            None,
+            "no _ConnectionRecord.dbapi_connection",
+        ),
+        (_BASE + "_ConnectionFairy.dbapi_connection", None, "no _ConnectionFairy.dbapi_connection"),
         (
             _BASE + "_ConnectionFairy._connection_record",
             None,
-            "_ConnectionFairy._connection_record",
+            "no _ConnectionFairy._connection_record",
         ),
         (
             _BASE + "_ConnectionRecord.invalidate",
             _invalidate_without_soft,
-            "_ConnectionRecord.invalidate(e, soft)",
+            "_ConnectionRecord.invalidate(self, e=None), "
+            "where modupy's pool needs (self, e=None, soft=False)",
         ),
         (
             _BASE + "_ConnectionRecord.invalidate",
             _invalidate_with_a_reason,
-            "_ConnectionRecord.invalidate(e, soft)",
+            "_ConnectionRecord.invalidate(self, e=None, soft=False, reason=''), "
+            "where modupy's pool needs (self, e=None, soft=False)",
         ),
         (
             _BASE + "_ConnectionRecord._checkin_failed",
             _checkin_failed_keyword_only,
-            "_ConnectionRecord._checkin_failed(err, _fairy_was_created)",
+            "_ConnectionRecord._checkin_failed(self, *, err, _fairy_was_created=True), "
+            "where modupy's pool needs (self, err, _fairy_was_created=True)",
         ),
-        (
-            _BASE + "_ConnectionRecord.checkin",
-            None,
-            "_ConnectionRecord.checkin(_fairy_was_created)",
-        ),
-        (
-            _BASE + "_ConnectionRecord._checkin_failed",
-            None,
-            "_ConnectionRecord._checkin_failed(err, _fairy_was_created)",
-        ),
+        (_BASE + "_ConnectionRecord.checkin", None, "no _ConnectionRecord.checkin"),
+        (_BASE + "_ConnectionRecord._checkin_failed", None, "no _ConnectionRecord._checkin_failed"),
     ],
 )
 async def test_without_the_sqlalchemy_internals_the_engine_uses_sqlalchemys_pool(
@@ -4316,7 +4315,9 @@ async def test_without_the_sqlalchemy_internals_the_engine_uses_sqlalchemys_pool
     """A SQLAlchemy release without an internal the pool fix needs, or with
     a method that takes other arguments, gets SQLAlchemy's own pool and a
     WARNING naming the release and the internal. Before, every PostgreSQL and
-    MySQL broker refused to start with an error that blamed its URL."""
+    MySQL broker refused to start with an error that blamed its URL. The
+    WARNING said a method that takes other arguments was missing; it now
+    shows the method's parameters and the ones the pool needs."""
     import sqlalchemy
     from sqlalchemy.pool import AsyncAdaptedQueuePool
 
@@ -4330,7 +4331,7 @@ async def test_without_the_sqlalchemy_internals_the_engine_uses_sqlalchemys_pool
     try:
         assert type(broker.engine.sync_engine.pool) is AsyncAdaptedQueuePool
         assert [record.getMessage() for record in caplog.records] == [
-            f"SQLAlchemy {sqlalchemy.__version__} has no {named}, so the database broker "
+            f"SQLAlchemy {sqlalchemy.__version__} has {named}, so the database broker "
             "and outbox engines use SQLAlchemy's own pool: a call cancelled while that pool "
             "closes a connection can keep the connection's pool slot until garbage collection"
         ]
