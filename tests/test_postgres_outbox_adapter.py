@@ -3104,6 +3104,34 @@ async def test_a_cancelled_delivery_whose_release_fails_still_stops(
     assert held == []
 
 
+async def test_a_cancelled_error_nothing_aimed_at_the_sweep_leaves_the_row_to_its_lease(
+    engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``CancelledError`` no stop sent (a driver awaiting a future
+    cancelled elsewhere) can come from the completion write after the
+    listener ran. Only a stop releases the row: whether that write landed
+    is unknown, so the row keeps its lease, and the retry loop's sweep
+    contains the error rather than ending."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(record)
+    await store.save(_pub(1))
+
+    async def stray_cancel(publication_id: Any, token: str, mode: str) -> bool:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(store, "complete_claim", stray_cancel)
+    with caplog.at_level(logging.ERROR, logger="modulith.outbox"):
+        assert await outbox._guarded_sweep(timedelta(0)) is False
+
+    assert received == [1]
+    assert "outbox sweep failed" in caplog.text
+    held = await store.claim_batch(
+        owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
+    )
+    assert held == []
+
+
 async def test_a_listener_raising_cancelled_error_is_charged_like_a_listener_failure(
     engine: Any,
 ) -> None:

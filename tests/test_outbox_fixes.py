@@ -1208,6 +1208,78 @@ async def test_a_lookup_that_raises_counts_as_code_it_cannot_judge(
     assert "cannot judge listener hookpkg.orders.handlers.on_x" in caplog.text
 
 
+_EDGEPKG_FILES = {
+    "__init__.py": "",
+    "orders/__init__.py": "from . import nulpath\n",
+    "orders/frombuiltins.py": "from builtins import exec as run\n\nrun('made = None')\n",
+    "orders/viaget.py": "import sys\n\nsys.modules.get(__name__).made = None\n",
+    "orders/viavars.py": "import sys\n\nvars(sys.modules[__name__])['made'] = None\n",
+    "orders/readsonly.py": """
+        import sys
+
+        doc = sys.modules[__name__].__doc__
+
+        async def on_ok(event):
+            pass
+    """,
+    "orders/plainfn.py": "def Part():\n    pass\n",
+    "orders/declared.py": "global made\nmade = None\n",
+    "orders/matched.py": """
+        match {"k": 1}:
+            case {**on_rest}:
+                pass
+
+        match [1]:
+            case [*on_star]:
+                pass
+
+        match 1:
+            case on_cap:
+                pass
+    """,
+    # a path entry that makes the import system raise ValueError, after the real one
+    "orders/nulpath/__init__.py": "__path__.append('no\\0such')\n",
+    "orders/nulpath/real.py": "async def on_ok(event):\n    pass\n",
+}
+
+# Listener id -> whether a worker hosting edgepkg.orders reports it.
+_EDGEPKG_LISTENERS = {
+    "edgepkg.orders.frombuiltins.made": False,
+    "edgepkg.orders.viaget.made": False,
+    "edgepkg.orders.viavars.made": False,
+    "edgepkg.orders.readsonly.on_ok": False,
+    "edgepkg.orders.readsonly.on_gone": True,
+    "edgepkg.orders:edgepkg.orders.plainfn.Part.on_x": True,
+    "edgepkg.orders.declared.made": False,
+    "edgepkg.orders.declared.on_gone": True,
+    "edgepkg.orders.matched.on_rest": False,
+    "edgepkg.orders.matched.on_star": False,
+    "edgepkg.orders.matched.on_cap": False,
+    "edgepkg.orders.matched.on_gone": True,
+    "edgepkg.orders.nulpath.real.on_ok": False,
+    "edgepkg.orders.nulpath.missing.on_x": True,
+}
+
+
+async def test_a_module_read_from_source_is_judged_by_each_way_it_binds_a_name(
+    engine: Any,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A module the worker reads from source binds a name by a ``match``
+    capture, or may bind any through ``from builtins import``, a write
+    through ``sys.modules.get(...)`` or ``vars(module)``; a ``global``
+    statement, a read of the module object, a ``def`` where the id names a
+    class, and a package path entry the import system raises ``ValueError``
+    on bind nothing, so the names those leave unbound are reported."""
+    reported = await _reported_by_a_worker(
+        engine, caplog, tmp_path, monkeypatch, "edgepkg.orders", _EDGEPKG_FILES, _EDGEPKG_LISTENERS
+    )
+
+    assert reported == {lid for lid, gone in _EDGEPKG_LISTENERS.items() if gone}
+
+
 async def test_a_listener_in_a_module_file_it_cannot_read_is_not_reported(
     engine: Any,
     caplog: pytest.LogCaptureFixture,
