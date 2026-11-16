@@ -380,28 +380,42 @@ def _fits(obj: Any, hint: Any) -> bool:
     a hint it cannot check (``Any``, ``Literal``, a forward reference) fits,
     and so does an ``int`` where ``float`` is declared.
     """
+    # Loops, not generator expressions: decode checks this at every nesting level,
+    # and a frame fewer here lets it go as deep as serialize does.
     hint = _unwrap_alias(hint)
     args = typing.get_args(hint)
     if typing.get_origin(hint) in (Union, types.UnionType):
-        return any(_fits(obj, member) for member in args)
+        for member in args:
+            if _fits(obj, member):
+                return True
+        return False
     if typing.is_typeddict(hint):
         hints = _event_hints(hint)
-        return isinstance(obj, dict) and all(_fits(v, hints.get(k)) for k, v in obj.items())
-    cls = None if hint is Any else _member_class(hint)
-    if cls is None:
+        if not isinstance(obj, dict):
+            return False
+        for key, value in obj.items():
+            if not _fits(value, hints.get(key)):
+                return False
+        return True
+    cls = typing.get_origin(hint) or hint  # _member_class's, hint being unwrapped
+    if hint is Any or not isinstance(cls, type):
         return True
     if not _isinstance(obj, cls) and not (cls is float and isinstance(obj, int)):
         return False
     if not args:
         return True
     if isinstance(obj, dict):
-        return len(args) != 2 or all(
-            _fits(k, args[0]) and _fits(v, args[1]) for k, v in obj.items()
-        )
+        if len(args) == 2:
+            for key, value in obj.items():
+                if not (_fits(key, args[0]) and _fits(value, args[1])):
+                    return False
+        return True
     if isinstance(obj, tuple) and not (len(args) == 2 and args[1] is Ellipsis):
         return len(obj) == len(args) and all(map(_fits, obj, args))
     if isinstance(obj, (list, tuple, set, frozenset)):
-        return all(_fits(v, args[0]) for v in obj)
+        for value in obj:
+            if not _fits(value, args[0]):
+                return False
     return True
 
 
@@ -1346,17 +1360,33 @@ def _decode_or_keep(
     try:
         return decode()
     except kept as exc:
-        where = repr(hint)
-        if where not in _kept_json_warned:
-            _kept_json_warned.add(where)
-            logger.warning(
-                "a %s value did not decode by its annotations (%s: %s), so the listener "
-                "gets it as parsed JSON, as modulith 0.13.2 delivered it",
-                where,
-                type(exc).__name__,
-                exc,
-            )
-        return value
+        return _keep_json(value, hint, exc)
+
+
+def _keep_json(value: Any, hint: Any, exc: Exception) -> Any:
+    """``value``, the parsed JSON ``hint`` did not decode, logged once per ``hint``."""
+    where = repr(hint)
+    if where not in _kept_json_warned:
+        _kept_json_warned.add(where)
+        logger.warning(
+            "a %s value did not decode by its annotations (%s: %s), so the listener "
+            "gets it as parsed JSON, as modulith 0.13.2 delivered it",
+            where,
+            type(exc).__name__,
+            exc,
+        )
+    return value
+
+
+def _refuse_merged_keys(value: dict[Any, Any], key_hint: Any) -> None:
+    """Raise when ``key_hint`` decodes two of ``value``'s keys as one."""
+    merged = _merged_keys(value, lambda key: _coerce_key(key, key_hint))
+    if merged is not None:
+        first, second, one = merged
+        raise _MergedKeys(
+            f"dict keys {first!r} and {second!r} both decode as {one!r} under "
+            f"{_hint_name(key_hint)}; refusing to drop one entry"
+        )
 
 
 # A date part ``fromisoformat`` takes, its one-character separator (any, a newline
@@ -1400,6 +1430,16 @@ def _coerce(value: Any, hint: Any) -> Any:
     origin = typing.get_origin(hint)
     if origin is Union or origin is types.UnionType:
         members = [a for a in typing.get_args(hint) if a is not type(None)]
+        single = _unwrap_alias(members[0]) if len(members) == 1 else int
+        if single not in (int, float) and not _is_tagged(value):
+            # Optional[X] decodes exactly like X: read as X below, no frame per nesting level
+            hint = single
+            if hint is Any or hint is object:
+                return value
+            origin = typing.get_origin(hint)
+            if origin is Union or origin is types.UnionType:  # an alias of a union
+                return _coerce(value, hint)
+    if origin is Union or origin is types.UnionType:  # members are this union's
         if _is_tagged(value):
             tag = value[_UNION_TAG]
             tagged_member = next((member for member in members if _hint_tag(member) == tag), None)
@@ -1427,15 +1467,13 @@ def _coerce(value: Any, hint: Any) -> Any:
             if owner is None:
                 raise ValueError(f"union type tag {tag!r} names no member of {hint!r}")
             return _coerce(value, owner)
-        if len(members) == 1:  # Optional[X] decodes exactly like X
-            if _unwrap_alias(members[0]) in (int, float):
-                # except a string int() or float() cannot parse, which is never
-                # version skew: 0.13.2 delivered it unchanged
-                try:
-                    return _coerce(value, members[0])
-                except (ValueError, TypeError):
-                    return value
-            return _coerce(value, members[0])
+        if len(members) == 1:  # Optional[int] or Optional[float], read as int or float
+            # except a string int() or float() cannot parse, which is never
+            # version skew: 0.13.2 delivered it unchanged
+            try:
+                return _coerce(value, members[0])
+            except (ValueError, TypeError):
+                return value
         # An untagged value (stored before union tags) takes the first member
         # it decodes to with no string parsed into a number or bool, so
         # int | str keeps "7" a string; else, as in 0.13.2, the first member
@@ -1472,12 +1510,26 @@ def _coerce(value: Any, hint: Any) -> Any:
         if _fits(value, hint):
             return value
         args = typing.get_args(hint)
-        concrete = types.GenericAlias(abstract, args) if args else abstract
-        if not _may_hold_dataclass(hint):
-            # A value it cannot decode raises, as in a list or dict, except two keys
-            # read as one: 0.13.2 delivered the parsed JSON, both entries kept.
-            return _decode_or_keep(value, hint, lambda: _coerce(value, concrete), _MergedKeys)
-        return _decode_or_keep(value, hint, lambda: _coerce(value, concrete))
+        # A value it cannot decode raises, as in a list or dict, except two keys
+        # read as one: 0.13.2 delivered the parsed JSON, both entries kept.
+        kept = (
+            (TypeError, ValueError, ArithmeticError) if _may_hold_dataclass(hint) else _MergedKeys
+        )
+        try:
+            # The list and dict branches below, inline: no frame more per nesting level.
+            if abstract is list and args and isinstance(value, list):
+                return [_coerce(v, args[0]) for v in value]
+            if abstract is dict and len(args) == 2 and isinstance(value, dict):
+                entries = {}
+                for key, item in value.items():  # a loop: no frame per level on 3.11
+                    entry = _coerce_key(key, args[0])
+                    entries[entry] = _coerce(item, args[1])
+                if len(entries) < len(value):
+                    _refuse_merged_keys(value, args[0])
+                return entries
+            return _coerce(value, types.GenericAlias(abstract, args) if args else abstract)
+        except kept as exc:
+            return _keep_json(value, hint, exc)
     if origin is list:
         args = typing.get_args(hint)
         return [_coerce(v, args[0]) for v in value] if args and isinstance(value, list) else value
@@ -1502,18 +1554,12 @@ def _coerce(value: Any, hint: Any) -> Any:
     if origin is dict:
         args = typing.get_args(hint)
         if len(args) == 2 and isinstance(value, dict):
-            decoded = {_coerce_key(k, args[0]): _coerce(v, args[1]) for k, v in value.items()}
-            merged = (
-                _merged_keys(value, lambda key: _coerce_key(key, args[0]))
-                if len(decoded) < len(value)
-                else None
-            )
-            if merged is not None:
-                first, second, one = merged
-                raise _MergedKeys(
-                    f"dict keys {first!r} and {second!r} both decode as {one!r} under "
-                    f"{_hint_name(args[0])}; refusing to drop one entry"
-                )
+            decoded = {}
+            for key, item in value.items():  # a loop: no frame per nesting level on 3.11
+                entry = _coerce_key(key, args[0])
+                decoded[entry] = _coerce(item, args[1])
+            if len(decoded) < len(value):
+                _refuse_merged_keys(value, args[0])
             return decoded
         return value
 
@@ -1572,7 +1618,10 @@ def _coerce(value: Any, hint: Any) -> Any:
             _warn_unknown_subclass_tag(tag, _hint_tag(hint))
             return decoded
         sub_hints = _safe_type_hints(hint)
-        return _build(hint, {k: _coerce(v, sub_hints.get(k)) for k, v in value.items()})
+        fields = {}
+        for key, item in value.items():  # a loop: no frame per nesting level on 3.11
+            fields[key] = _coerce(item, sub_hints.get(key))
+        return _build(hint, fields)
     if typing.is_typeddict(hint) and isinstance(value, dict):
         if _fits(value, hint):
             return value

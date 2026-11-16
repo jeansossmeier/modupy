@@ -1835,3 +1835,83 @@ def test_an_event_nested_as_deep_as_0_13_2_encoded_still_encodes(tmp_path: Path)
     )
 
     assert proc.returncode == 0, proc.stderr[-2000:]
+
+
+_DEEP_COLLECTIONS = """
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Optional
+
+from modulith.serializers import JsonEventSerializer
+
+
+@dataclass
+class InSeq:
+    a: int
+    kids: "Sequence[InSeq]" = field(default_factory=list)
+
+
+@dataclass
+class InMap:
+    a: int
+    kids: "Mapping[str, InMap]" = field(default_factory=dict)
+
+
+@dataclass
+class InSeqOpt:
+    a: int
+    kids: "Sequence[Optional[InSeqOpt]]" = field(default_factory=list)
+
+
+@dataclass
+class InMapOpt:
+    a: int
+    kids: "Mapping[str, Optional[InMapOpt]]" = field(default_factory=dict)
+
+
+sys.setrecursionlimit(1000)
+kind, depth = globals()[sys.argv[1]], int(sys.argv[2])
+node = None
+for i in range(depth):
+    if kind in (InSeq, InSeqOpt):
+        node = kind(i, [] if node is None else [node])
+    else:
+        node = kind(i, {} if node is None else {"k": node})
+ser = JsonEventSerializer(allowed_event_types=[kind])
+data = ser.serialize(node)
+print("encoded", flush=True)
+got = ser.deserialize(data, f"__main__.{kind.__name__}")
+levels = 0
+while got is not None:
+    assert type(got) is kind, type(got)
+    levels += 1
+    kids = list(got.kids.values()) if isinstance(got.kids, dict) else list(got.kids)
+    got = kids[0] if kids else None
+assert levels == depth, levels
+"""
+
+
+@pytest.mark.parametrize("kind", ["InSeq", "InMap", "InSeqOpt", "InMapOpt"])
+def test_a_chain_nested_in_sequences_or_mappings_as_deep_as_0_13_2_took_round_trips(
+    kind: str, tmp_path: Path
+) -> None:
+    """At the default recursion limit 0.13.2 took a chain of dataclasses, each
+    holding the next in a Sequence or Mapping, 495 levels deep on Python 3.12+
+    and 248 on 3.11, and handed it over as parsed JSON. Encoded and decoded by
+    annotation, through more frames a level, it stopped at 331 levels at encode
+    and 199 at decode on 3.12+, and fewer with Optional items or on 3.11, so an
+    event encode took could still fail at the consumer."""
+    depth = 495 if sys.version_info >= (3, 12) else 248
+    # The modulith this test imported, not one in the working directory.
+    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEP_COLLECTIONS, kind, str(depth)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-2000:]
