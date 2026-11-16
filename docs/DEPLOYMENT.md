@@ -482,7 +482,15 @@ closes when Python frees it. This holds for every
 connection of the store's engine, the application's own sessions on it
 included, from the moment the store is created until it is disposed, and it
 costs a new connection each time a call would have taken one another loop
-opened. psycopg connections work from any loop. On SQLite,
+opened. The new connection takes the old one's place in the pool, so the pool
+stays within `pool_size + max_overflow` and no call waits for a free
+connection because of a switch. The database server keeps the old connection
+until its loop runs again or is closed: two running loops that take turns
+hold up to twice the pool's connections on the server, and each loop that
+stops without being closed keeps the ones it opened that were still in the
+pool, up to `pool_size + max_overflow`, until it is closed or freed, so many
+such loops can reach the server's connection limit. `asyncio.run()` closes
+its loop. psycopg connections work from any loop. On SQLite,
 connections work from any loop, but the pool's wait queue belongs to the first
 loop that ever waited for a free connection. Another loop that later has to
 wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
