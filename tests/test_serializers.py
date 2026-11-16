@@ -1601,6 +1601,61 @@ def test_a_tag_two_live_classes_carry_costs_one_gc_cycle_when_threads_first_deco
     assert len(collections) == 1
 
 
+def test_a_decode_needing_no_gc_cycle_runs_while_another_thread_s_cycle_waits_for_a_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A finalizer the cycle runs may take a lock another thread holds while it
+    decodes any subclass tag. That decode waited for the lock held through the
+    cycle, which waited for the decoding thread's lock: both hung."""
+    import threading
+
+    @dataclass
+    class Lone(TwinBase):
+        pass
+
+    twins = [_make_twin(), _make_twin()]
+    tied = (
+        b'{"twin":{"__modulith_union_type__":"' + _fqcn(twins[0]).encode() + b'","value":{"x":1}}}'
+    )
+    serializer = JsonEventSerializer(allowed_event_types=[TwinHolder])
+    lone_payload = serializer.serialize(TwinHolder(twin=Lone(x=1)))
+    held = threading.Lock()
+    lone_holds, collecting = threading.Event(), threading.Event()
+    collect = gc.collect
+
+    def collect_taking_the_lock(*args: int) -> int:
+        collecting.set()
+        with held:  # what a finalizer the cycle runs may do
+            return collect(*args)
+
+    monkeypatch.setattr(gc, "collect", collect_taking_the_lock)
+    outcomes: list[object] = []
+
+    def decode_lone_holding_the_lock() -> None:
+        with held:
+            lone_holds.set()
+            collecting.wait(5)
+            outcomes.append(serializer.deserialize(lone_payload, _fqcn(TwinHolder)))
+
+    def decode_tied() -> None:
+        try:
+            serializer.deserialize(tied, _fqcn(TwinHolder))
+        except ValueError as exc:
+            outcomes.append(exc)
+
+    lone = threading.Thread(target=decode_lone_holding_the_lock, daemon=True)
+    lone.start()
+    assert lone_holds.wait(5)
+    tie = threading.Thread(target=decode_tied, daemon=True)
+    tie.start()
+    lone.join(10)
+    tie.join(10)
+
+    assert not lone.is_alive() and not tie.is_alive()
+    assert outcomes[0] == TwinHolder(twin=Lone(x=1))
+    assert "carried by 2 subclasses" in str(outcomes[1])
+
+
 @dataclass
 class FanBase:
     x: int = 0

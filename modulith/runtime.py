@@ -828,7 +828,7 @@ class Runtime:
             logger.debug(
                 "could not serialize %s for hook publications; hooks receive "
                 "an empty payload for this event",
-                type(event).__name__,
+                f"{type(event).__module__}.{type(event).__qualname__}",
                 exc_info=True,
             )
             return b""

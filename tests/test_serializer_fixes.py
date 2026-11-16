@@ -11,6 +11,7 @@ import gc
 import json
 import logging
 import math
+import os
 import subprocess
 import sys
 import types
@@ -1672,6 +1673,13 @@ def test_a_collection_of_dataclasses_encodes_each_item_in_fewer_calls_than_0_13_
         "by_sku": _Lines(by_sku={line.sku: line for line in lines}),
         "listed": _Lines(listed=lines),
     }[shape]
+    calls = _calls_to_serialize(ev)
+
+    assert calls < 11 * len(lines), calls
+
+
+def _calls_to_serialize(ev: Any) -> int:
+    """The Python calls one encode of ``ev`` makes once its annotations are cached."""
     ser = JsonEventSerializer()
     ser.serialize(ev)  # resolves and caches the annotations
     calls = 0
@@ -1685,5 +1693,85 @@ def test_a_collection_of_dataclasses_encodes_each_item_in_fewer_calls_than_0_13_
         ser.serialize(ev)
     finally:
         sys.setprofile(None)
+    return calls
 
-    assert calls < 11 * len(lines), calls
+
+class _Status(Enum):
+    NEW = "new"
+    PAID = "paid"
+
+
+@dataclass
+class _RichLine:
+    sku: str
+    qty: int
+    price: Decimal
+    status: _Status
+    note: str | None = None
+
+
+@dataclass
+class _Shapes:
+    rich: Sequence[_RichLine] = ()
+    counts: Mapping[str, int] = field(default_factory=dict)
+    ids: list[UUID] = field(default_factory=list)
+
+
+@pytest.mark.parametrize(("shape", "per_item"), [("rich", 12), ("counts", 1), ("ids", 6)])
+def test_rich_items_int_values_and_uuids_encode_in_fewer_calls_than_0_13_2(
+    shape: str, per_item: int
+) -> None:
+    """0.13.2 made about 18 Python calls per item of a dataclass with a Decimal,
+    Enum or Optional field in a Sequence, 2.4 per int in a Mapping and 7 to 9
+    per UUID in a list. Walked by annotation, these encoded at 1.1 to 4.3 times
+    its time; an item's fields now come from a plan kept on its class, and a
+    value of its field's plain class goes straight to its JSON form."""
+    ev = {
+        "rich": _Shapes(rich=[_RichLine(f"s{i}", i, Decimal(i), _Status.PAID) for i in range(100)]),
+        "counts": _Shapes(counts={f"k{i}": i for i in range(100)}),
+        "ids": _Shapes(ids=[UUID(int=i) for i in range(100)]),
+    }[shape]
+
+    calls = _calls_to_serialize(ev)
+
+    assert calls < per_item * 100, calls
+
+
+_DEEP_EVENT = """
+import sys
+from dataclasses import dataclass
+from typing import Optional
+
+from modulith.serializers import JsonEventSerializer
+
+
+@dataclass
+class Node:
+    a: int
+    child: "Optional[Node]" = None
+
+
+sys.setrecursionlimit(1000)
+node = None
+for i in range(int(sys.argv[1])):
+    node = Node(i, node)
+JsonEventSerializer().serialize(node)
+"""
+
+
+def test_an_event_nested_as_deep_as_0_13_2_encoded_still_encodes(tmp_path: Path) -> None:
+    """At the default recursion limit 0.13.2 encoded an ``Optional[Node]`` chain
+    331 levels deep on Python 3.12+, three frames a level; encoding a field
+    through one more call per level stopped it at 248."""
+    # The modulith this test imported, not one in the working directory.
+    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEP_EVENT, "331"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert proc.returncode == 0, proc.stderr[-2000:]
