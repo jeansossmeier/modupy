@@ -387,7 +387,8 @@ modulith outbox dead-letter         # inspect stuck events
 advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
 budget, also one the SQL store dead-lettered before `dead_letter_after_attempts`
 was raised past its count (the store keeps the flag, and the sweep never takes
-such a row), and a claim left on it is released: the store releases a row's claim
+such a row) and one whose count is past a lowered value that no sweep has
+flagged yet, and a claim left on it is released: the store releases a row's claim
 whenever a claimed delivery dead-letters it, so one still there was left by a
 delivery under another claim strategy or by another writer, and the command
 delivers the row. A row another dispatcher holds is left to its holder: the
