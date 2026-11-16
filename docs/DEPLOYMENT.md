@@ -838,8 +838,9 @@ back at once, also when the cancel interrupts the close of that connection,
 so the next call does not wait out `pool_timeout` and fail. The `postgres`
 extra requires psycopg 3.3.9 or newer because older releases raise
 `ProgrammingError` there in place of the cancel. This pool relies on
-SQLAlchemy internals; on a release without them, modupy logs a WARNING at
-startup and uses SQLAlchemy's own pool. An engine you build yourself and pass
+SQLAlchemy internals; on a release without them, or where one of them takes
+other parameters, modupy logs a WARNING at startup and uses SQLAlchemy's own
+pool. An engine you build yourself and pass
 as `DatabaseBroker(engine=...)` is used as you built it:
 `create_async_engine(..., pool_pre_ping=True)` runs SQLAlchemy's own test,
 three round trips on asyncpg, and a call cancelled during it can hold its

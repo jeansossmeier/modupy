@@ -4246,6 +4246,20 @@ def _invalidate_without_soft(self: Any, e: BaseException | None = None) -> None:
     """A ``_ConnectionRecord.invalidate`` whose release dropped ``soft``."""
 
 
+def _invalidate_with_a_reason(
+    self: Any, e: BaseException | None = None, soft: bool = False, reason: str = ""
+) -> None:
+    """A ``_ConnectionRecord.invalidate`` whose release added a parameter the
+    pool passes, which the override would refuse with ``TypeError``."""
+
+
+def _checkin_failed_keyword_only(
+    self: Any, *, err: BaseException, _fairy_was_created: bool = True
+) -> None:
+    """A ``_ConnectionRecord._checkin_failed`` whose release made its
+    parameters keyword-only."""
+
+
 _BASE = "sqlalchemy.pool.base."
 
 
@@ -4267,6 +4281,16 @@ _BASE = "sqlalchemy.pool.base."
             _BASE + "_ConnectionRecord.invalidate",
             _invalidate_without_soft,
             "_ConnectionRecord.invalidate(e, soft)",
+        ),
+        (
+            _BASE + "_ConnectionRecord.invalidate",
+            _invalidate_with_a_reason,
+            "_ConnectionRecord.invalidate(e, soft)",
+        ),
+        (
+            _BASE + "_ConnectionRecord._checkin_failed",
+            _checkin_failed_keyword_only,
+            "_ConnectionRecord._checkin_failed(err, _fairy_was_created)",
         ),
         (
             _BASE + "_ConnectionRecord.checkin",
