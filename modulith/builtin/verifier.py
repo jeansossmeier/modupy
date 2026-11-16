@@ -2271,14 +2271,17 @@ class _Names(ast.NodeVisitor):
         known, kind = run.recall(self._kinds, node)
         if known:
             return kind
-        if (
-            outer := run.enter(node.name, self.package, counts=self.module_name is not None)
-        ) is None:
+        counts = self.module_name is not None
+        if (outer := run.enter(node.name, self.package, counts=counts)) is None:
             return None
         read: list[ast.ClassDef] = []
         try:
             for each in self._classes:
-                if not run.recall(self._kinds, each)[0]:
+                # in a file that counts, one the cut changed is kept for a read a file
+                # deeper than this one, so it is read again
+                entry = self._kinds.get(each)
+                cut = counts and entry is not None and entry[2] < 0
+                if cut or not run.recall(self._kinds, each)[0]:
                     read.append(each)
                     self._kinds[each] = None, run.frame, 0
                     self._kinds[each] = self._kind_of(each), run.frame, 0

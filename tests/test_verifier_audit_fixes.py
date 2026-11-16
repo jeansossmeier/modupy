@@ -3047,6 +3047,37 @@ def test_a_read_the_follow_limit_cut_is_kept_for_reads_that_start_as_deep(
     assert lookups < 400
 
 
+@pytest.mark.parametrize("pa_first", [True, False])
+def test_a_class_the_cut_changed_is_reused_only_by_a_read_from_as_deep(
+    make_fake_app, pa_first: bool
+) -> None:
+    """``A`` and ``C(A)`` share a file that ``orders`` reaches 3 files deep
+    through ``p0`` and 2 through ``q0``, and ``A``'s base is a model 98 files
+    on, so ``PA(A)`` is read past the limit and ``PC(C)`` within it. Reading
+    ``C`` reads ``A`` first; that read took the answer the cut gave ``A`` for
+    a read one file deeper, so with ``PA`` above ``PC`` verify read ``PC`` as
+    no model and flagged ``Gadget``, which FastAPI calls for it."""
+    files = {f"inventory/x{i}.py": f"from .x{i + 1} import M\n" for i in range(97)}
+    files["inventory/x97.py"] = "from pydantic import BaseModel\nclass M(BaseModel): ...\n"
+    files["inventory/f.py"] = "from .x0 import M\nclass A(M): ...\nclass C(A): ...\n"
+    files["inventory/p0.py"] = "from .p1 import A\n"
+    files["inventory/p1.py"] = "from .f import A\n"
+    files["inventory/q0.py"] = "from .f import C\n"
+    files["inventory/kit.py"] = "class Alpha: ...\nclass Gadget: ...\n"
+    pa = "class PA(A):\n    alpha: Annotated[Alpha, Depends()]\n"
+    pc = "class PC(C):\n    gadget: Annotated[Gadget, Depends()]\n"
+    orders = (
+        "from typing import Annotated\nfrom fastapi import Depends\n"
+        "from fakeapp.inventory.kit import Alpha, Gadget\n"
+        "from fakeapp.inventory.p0 import A\nfrom fakeapp.inventory.q0 import C\n\n"
+        + (pa + pc if pa_first else pc + pa)
+    )
+
+    violations = _orders_violations(make_fake_app, orders, extra_files=files)
+
+    assert [v.message.split(" from ")[0] for v in violations] == ["orders imports type(s) Alpha"]
+
+
 def test_the_follow_limit_counts_a_chain_that_mixes_imports_bases_and_marker_variables(
     make_fake_app, caplog: pytest.LogCaptureFixture
 ) -> None:
