@@ -450,7 +450,11 @@ def _missing_loop_pool_internal(pool: Any) -> str | None:
         return "sqlalchemy.pool.QueuePool._pool"
     if not hasattr(type(queue), "_queue"):
         return "sqlalchemy.util.queue.AsyncAdaptedQueue._queue"
-    if not hasattr(getattr(queue, "__dict__", {}).get("_queue", asyncio.Queue), "_loop"):
+    try:  # read as _wait_queue_loop and _idle_records read it
+        made = vars(queue).get("_queue", asyncio.Queue)
+    except TypeError:  # a type that keeps no __dict__
+        return "sqlalchemy.util.queue.AsyncAdaptedQueue.__dict__"
+    if not hasattr(made, "_loop"):
         return "asyncio.Queue._loop"
     return None
 

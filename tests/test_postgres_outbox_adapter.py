@@ -2142,6 +2142,25 @@ class _Without:
         return getattr(self._wrapped, name)
 
 
+class _WithoutDict:
+    """Stands in for ``wrapped``, an ``AsyncAdaptedQueue``, as a type with
+    ``__slots__``: its class answers ``_queue``, and it keeps no ``__dict__``."""
+
+    __slots__ = ("_wrapped",)
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    @property
+    def _queue(self) -> Any:
+        return self._wrapped._queue
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "__dict__":
+            raise AttributeError(name)
+        return getattr(self._wrapped, name)
+
+
 _SHARED_POOL_WARNING = (
     "SQLAlchemy {} on Python {} has no {}, so the outbox store's calls from every event loop "
     "share the engine's pool, as in 0.13.2: one from a second loop that has to wait for a "
@@ -2155,6 +2174,7 @@ _SHARED_POOL_WARNING = (
     [
         "OptionEngine(proxied, execution_options)",
         "sqlalchemy.util.queue.AsyncAdaptedQueue._queue",
+        "sqlalchemy.util.queue.AsyncAdaptedQueue.__dict__",
         "asyncio.Queue._loop",
     ],
 )
@@ -2167,10 +2187,12 @@ async def test_without_the_internals_of_other_loops_pools_the_store_shares_the_e
     """The pools of a second loop's store calls copy the engine through
     ``OptionEngine(proxied, execution_options)``, and the store reads which
     loop the engine's wait queue is bound to through the asyncio queue
-    SQLAlchemy keeps as ``_queue`` and its ``_loop``. A release without one
-    got no WARNING: a changed ``OptionEngine`` failed every such call with
-    ``TypeError``, and with an unreadable wait queue the store went on as if
-    no loop had ever waited on it. Now the store names the release and the
+    SQLAlchemy keeps as ``_queue`` in the wait queue's ``__dict__`` and its
+    ``_loop``. A release without one got no WARNING: a changed ``OptionEngine``
+    failed every such call with ``TypeError``, and with an unreadable wait
+    queue the store went on as if no loop had ever waited on it, also with a
+    wait queue type that keeps no ``__dict__``, which the check read past but
+    the store's readers could not. Now the store names the release and the
     internal in one WARNING, and every loop's calls share the engine's pool,
     as in 0.13.2."""
     import platform
@@ -2191,6 +2213,8 @@ async def test_without_the_internals_of_other_loops_pools_the_store_shares_the_e
         monkeypatch.setattr(postgres_outbox._OwnPoolEngine, "__init__", changed)
     elif missing.endswith("._queue"):
         monkeypatch.setattr(pool, "_pool", _Without(pool._pool, "_queue"))
+    elif missing.endswith(".__dict__"):
+        monkeypatch.setattr(pool, "_pool", _WithoutDict(pool._pool))
     else:
         monkeypatch.setitem(vars(pool._pool), "_queue", _Without(pool._pool._queue, "_loop"))
     with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
