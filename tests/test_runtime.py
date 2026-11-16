@@ -728,7 +728,9 @@ def _assert_one_debug_record_names_the_failed_encode(
 ) -> None:
     records = [r for r in caplog.records if "for hook publications" in r.getMessage()]
     assert [(r.name, r.levelno) for r in records] == [("modulith", logging.DEBUG)]
-    assert "Blob" in records[0].getMessage()
+    # The qualified name, as hook 6 documents it: Blob is local to its test.
+    assert f"could not serialize {__name__}." in records[0].getMessage()
+    assert ".<locals>.Blob for hook publications" in records[0].getMessage()
     assert records[0].exc_info is not None and records[0].exc_info[0] is error
 
 

@@ -1904,8 +1904,8 @@ async def _assert_retry_reopens_by_the_stored_dead_letter_flag(engine: Any, laps
     threshold: the claim refused the flagged row, the command answered
     "held" and delivered nothing. It now reopens by the store's flag. A
     failing row past a lowered threshold, which the store has not flagged,
-    had its count reset to 0 before the command answered "held"; it now
-    keeps its count, as the store does not count it dead-lettered."""
+    is reopened by its count, as in 0.13.2, so its count is 0 when the claim
+    left on it answers "held" and the sweep delivers it."""
     dead = _pub(1, attempt_count=5, last_error="boom", last_attempt_at=datetime.now(UTC))
     failing = _pub(2, attempt_count=7, last_error="boom", last_attempt_at=datetime.now(UTC))
     for threshold, publication in ((5, dead), (10, failing)):
@@ -1919,7 +1919,7 @@ async def _assert_retry_reopens_by_the_stored_dead_letter_flag(engine: Any, laps
 
     for threshold, publication, outcome, attempts in (
         (10, dead, "retried", None),
-        (5, failing, "held", 7),
+        (5, failing, "held", 0),
     ):
         _runtime._reset_for_testing()
         outbox._reset_for_testing()
@@ -1961,6 +1961,56 @@ async def test_retry_reopens_by_the_stored_mysql_dead_letter_flag(mysql_url: str
         await _assert_retry_reopens_by_the_stored_dead_letter_flag(
             mysql_engine, "'2000-01-01 00:00:00'"
         )
+
+
+async def _assert_retry_delivers_a_row_past_a_lowered_threshold(engine: Any, strategy: str) -> None:
+    """A failing row at 7 attempts, which the store did not flag under a
+    threshold of 10, is past a ``dead_letter_after_attempts`` lowered to 5.
+    ``outbox retry`` reopened only a flagged row, so under ``advisory_lock``
+    the dispatch re-read the count, skipped the row as dead-lettered and the
+    command answered "retried" having delivered nothing; the next sweep then
+    dead-lettered it untried. It reopens the row by its count, as 0.13.2 did."""
+    failing = _pub(1, attempt_count=7, last_error="boom", last_attempt_at=datetime.now(UTC))
+    await PostgresPublicationStore(engine=engine, dead_letter_after_attempts=10).save(failing)
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock" and engine.dialect.name != "postgresql":
+        _stub_advisory_lock(store)
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        claim_strategy=strategy,
+        start_loop=False,
+        dead_letter_after_attempts=5,
+    )
+    _bootstrap_with_listener(record)
+
+    assert await outbox.force_retry(failing.id) == "retried"
+    assert received == [1]
+    row = await store.find_by_id(failing.id)
+    assert row is not None
+    assert row.completed_at is not None
+
+
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_retry_delivers_a_row_past_a_lowered_threshold(engine: Any, strategy: str) -> None:
+    await _assert_retry_delivers_a_row_past_a_lowered_threshold(engine, strategy)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_retry_delivers_a_postgres_row_past_a_lowered_threshold(
+    pg_engine: Any, strategy: str
+) -> None:
+    await _assert_retry_delivers_a_row_past_a_lowered_threshold(pg_engine, strategy)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_retry_delivers_a_mysql_row_past_a_lowered_threshold(
+    mysql_url: str, strategy: str
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_retry_delivers_a_row_past_a_lowered_threshold(mysql_engine, strategy)
 
 
 def _sqlite_timestamp_shapes() -> list[Any]:

@@ -2229,8 +2229,11 @@ async def _dispose_owned_resources(task_loop: asyncio.AbstractEventLoop | None) 
     store, engine = owned
 
     async def dispose() -> None:
-        await store.dispose()
+        # The engine first: until the store is disposed, its pool listeners close a
+        # connection another loop opened (publish_sync()'s) on that loop.
+        await store.wait_for_dispatch()
         await engine.dispose()
+        await store.dispose()
 
     if task_loop is None or task_loop is asyncio.get_running_loop():
         await dispose()
@@ -2395,9 +2398,10 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
 
     The row is delivered under the fence the configured claim strategy gives
     ``retry_all_dead_lettered`` (``_dispatch_resubmitted``), and a dead-lettered
-    row first gets a fresh attempt budget: one the store's ``is_dead_lettered``
-    capability flags, which a raised threshold leaves flagged, or else one
-    whose count reached the threshold. Returns ``"retried"`` once the row
+    row first gets a fresh attempt budget: one whose count reached the
+    threshold, which a lowered threshold leaves unflagged, or one the store's
+    ``is_dead_lettered`` capability flags, which a raised threshold leaves
+    flagged. Returns ``"retried"`` once the row
     was delivered here, ``"held"`` when another dispatcher holds its claim or
     lock (or the lock pool had no free connection) and the row was left to it,
     and ``"not_found"`` for an unknown or already completed id.
@@ -2423,12 +2427,10 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     if pub is None:
         logger.warning("force_retry: publication %s not found or already complete", publication_id)
         return "not_found"
-    # A stored flag outlives a raised threshold; without one the count decides.
+    # A stored flag outlives a raised threshold; a lowered one leaves the count past it unflagged.
     flagged = getattr(_store, "is_dead_lettered", None)
-    if (
-        await flagged(pub.id)
-        if flagged is not None
-        else pub.attempt_count >= _dead_letter_after_attempts
+    if pub.attempt_count >= _dead_letter_after_attempts or (
+        flagged is not None and await flagged(pub.id)
     ):
         await _reopen(pub)
     return "retried" if await _dispatch_resubmitted(pub) else "held"

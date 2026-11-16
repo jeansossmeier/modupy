@@ -110,10 +110,13 @@ the host, which the driver's errors would print, so modupy refuses such a URL
 at startup, naming the setting but not the URL. Write an `@` in the database
 name or a query value as `%40` too: without a password, SQLAlchemy reads
 `host:port/db?...` up to an `@` as the user name and password, and the rest
-as the host. A URL that reads the same as such a misread one is refused too,
-so also write a `?` in the password as `%3F`, a `/` that starts the password
-or follows its leading digits (`8/x`) as `%2F`, and a `?`, `#` or `[` in the
-user name as `%3F`, `%23` or `%5B`. Any other `/`, `#` or space in the
+as the host. A URL that reads the same as such a misread one is refused too.
+A `?` in the password works as written (`app:p?q@db`), unless the text after
+it could be the URL's options: write it as `%3F` when an `=` comes after it,
+before the URL's own `?` (`app:p?a=b@db`), or when it starts the password or
+follows its leading digits (`8?x`). Write a `/` that starts the password or
+follows its leading digits (`8/x`) as `%2F`, and a `?`, `#` or `[` in the
+user name as `%3F`, `%23` or `%5B`. Any other `/`, `?`, `#` or space in the
 password works as written. The same holds for the database broker's URL; a
 Redis broker URL is refused for a raw `/`, `?` or `#` before its `@` (`%2F`,
 `%3F`, `%23`), where redis-py ends the password. A URL whose port is not a
@@ -121,13 +124,14 @@ number is refused the same way, because the driver's error quotes it: that
 is what a password written without `@host` after it becomes.
 
 One misread passes the check: with no password, a port that is not a
-number, such as an unexpanded `${DB_PORT}`, and an `@` in the path,
-`postgresql+asyncpg://h:${DB_PORT}/d@b` reads as user `h`, password
-`${DB_PORT}/d` and host `b`, just as `app:x/TOPSECRET@db` reads as a
-password holding a `/`. Nothing in the URL tells the two apart, so the
-driver reports host `b` unreachable instead of modupy refusing the port.
-No part of a password or query value shows, since a `?` before that `@` is
-refused.
+number, such as an unexpanded `${DB_PORT}`, and an `@` in the path or in a
+bare word after `?`. `postgresql+asyncpg://h:${DB_PORT}/d@b` reads as user
+`h`, password `${DB_PORT}/d` and host `b`, just as `app:x/TOPSECRET@db`
+reads as a password holding a `/`, and `h:${DB_PORT}?x@b` reads the same way
+as `app:p?q@db`. Nothing in the URL tells them apart, so the driver reports
+host `b` unreachable instead of modupy refusing the port. No part of a
+password or of an option's value shows: a value needs an `=`, and an `=`
+between that `?` and the host is refused.
 
 modupy decodes `%xx` in a database name or SQLite path on SQLAlchemy 2.0 as
 2.1 does, so on either version write a literal `%` there as `%25`: on 2.0,
@@ -306,13 +310,15 @@ async def lifespan(app: FastAPI):
     bootstrap()  # the sweep dispatches nothing until the runtime is bootstrapped
     outbox.start()  # crash-recovery sweep + retry loop on the server's loop
     yield
-    # Teardown order matters: drain/unregister the store's after-commit hook
-    # (store.dispose) BEFORE outbox.shutdown() stops the retry loop, and
-    # dispose the engine LAST — both prior steps still need it to flush
-    # in-flight dispatches and let the sweep in progress finish.
-    await store.dispose()
+    # Teardown order matters: drain the store's in-flight after-commit
+    # dispatches BEFORE outbox.shutdown() stops the retry loop (both still
+    # need the engine), close the engine's pool while the store still closes
+    # each connection on the event loop that opened it, and dispose the store,
+    # which unregisters its after-commit hook, last.
+    await store.wait_for_dispatch()
     await outbox.shutdown()
     await async_engine.dispose()
+    await store.dispose()
 
 
 app = FastAPI(lifespan=lifespan)  # or your own ASGI app with an equivalent shutdown hook
@@ -387,7 +393,8 @@ modulith outbox dead-letter         # inspect stuck events
 advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
 budget, also one the SQL store dead-lettered before `dead_letter_after_attempts`
 was raised past its count (the store keeps the flag, and the sweep never takes
-such a row), and a claim left on it is released: the store releases a row's claim
+such a row) and one whose count is past a lowered value that no sweep has
+flagged yet, and a claim left on it is released: the store releases a row's claim
 whenever a claimed delivery dead-letters it, so one still there was left by a
 delivery under another claim strategy or by another writer, and the command
 delivers the row. A row another dispatcher holds is left to its holder: the
@@ -483,8 +490,11 @@ ignored in: <function Connection.__del__ ...>`, ending in `RuntimeError: Event
 loop is closed`, on stderr, because aiomysql tries to close the socket through
 its closed loop; the socket and the server session close all the same. This
 holds for every
-connection of the store's engine, the application's own sessions on it
-included, from the moment the store is created until it is disposed, and it
+connection of the store's engine, the application's own sessions on it and
+the connections it used before it created the store included, from the moment
+the store is created until it is disposed (on a pool other than SQLAlchemy's
+`AsyncAdaptedQueuePool` or `NullPool`, a WARNING says the store cannot see
+those earlier connections: create the store first there), and it
 costs a new connection each time a call would have taken one another loop
 opened. The new connection takes the old one's place in the pool, so the pool
 stays within `pool_size + max_overflow` and no call waits for a free
@@ -500,15 +510,21 @@ a SQLAlchemy warning. SQLAlchemy sets up an engine's first connection under
 a lock that belongs to the loop opening it: a call from another loop that
 opens a connection before that setup has finished can hang, so let the
 engine's first call finish on one loop before other loops use it. psycopg
-connections work from any loop. On SQLite,
-connections work from any loop, but the pool's wait queue belongs to the first
-loop that ever waited for a free connection. Another loop that later has to
-wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
-waiting happens only once every pooled and overflow connection is checked
-out, so the SQLite failure depends on load. modupy logs one warning the first
-time a store call comes from a loop other than the first one that called the
-store. Keep every publish for one outbox engine on one loop; a larger pool only
-delays the SQLite failure. Unlike the outbox store,
+and SQLite connections work from any loop. On every driver, SQLite included,
+the pool's wait queue belongs to the first loop that ever waited for a free
+connection. Another loop that later has to wait raises `RuntimeError: <Queue>
+is bound to a different event loop`, or stalls for up to `pool_timeout`
+before the call goes ahead. Waiting happens only once every pooled and
+overflow connection is checked out, so both depend on load. modupy logs one
+warning the first time a store call comes from a loop other than the first
+one that called the store. Keep every publish for one outbox engine on one
+loop; a pool large enough that no call ever waits avoids both, and short of
+that a larger pool only makes them rarer. `outbox.shutdown()` closes the
+pool of the engine built from `outbox_url` before it disposes the store, so
+with asyncpg, aiomysql or asyncmy each connection, `publish_sync()`'s
+included, is closed on its own loop; for a store you bind yourself, dispose
+the engine before the store, as the lifespan under **Wiring the store
+yourself** does. Unlike the outbox store,
 the database broker hands a call from another loop to the loop that owns its
 engine; see [A. SQLite Database Broker](#a-sqlite-database-broker-zero-infrastructure).
 This also applies to the store bound from `outbox_url`.
@@ -725,7 +741,7 @@ MODULITH_BROKER_STATE_DIR=/var/lib/myapp/modulith \
   modulith run myapp.main:app --topology processes
 ```
 
-modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). On Linux, an ancestor with a POSIX ACL entry giving another user or group write access is refused too (`getfacl` lists the entries); other ACL systems are not read. Windows has no such checks.
+modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). On Linux, an ancestor with a POSIX ACL entry giving another user or group write access is refused too (`getfacl` lists the entries); other ACL systems are not read. The refusal names the directory and what to change: its owner, its write access or ACL entry, or `[tool.modulith.broker_options].state_dir` (`MODULITH_BROKER_STATE_DIR`) to move the state below a directory the service user or root owns. Windows has no such checks.
 
 **Set `state_dir` for the SHM broker in production.** Without it, the `shm`
 store lives in a per-user directory named after a digest of the package's
@@ -837,8 +853,9 @@ back at once, also when the cancel interrupts the close of that connection,
 so the next call does not wait out `pool_timeout` and fail. The `postgres`
 extra requires psycopg 3.3.9 or newer because older releases raise
 `ProgrammingError` there in place of the cancel. This pool relies on
-SQLAlchemy internals; on a release without them, modupy logs a WARNING at
-startup and uses SQLAlchemy's own pool. An engine you build yourself and pass
+SQLAlchemy internals; on a release without them, or where one of them takes
+other parameters, modupy logs a WARNING at startup and uses SQLAlchemy's own
+pool. An engine you build yourself and pass
 as `DatabaseBroker(engine=...)` is used as you built it:
 `create_async_engine(..., pool_pre_ping=True)` runs SQLAlchemy's own test,
 three round trips on asyncpg, and a call cancelled during it can hold its

@@ -487,7 +487,10 @@ def test_an_ancestor_another_user_may_write_through_an_acl_is_rejected(tmp_path:
     if result.returncode:
         pytest.skip(f"no POSIX ACL support here: {result.stderr.strip()}")
 
-    with pytest.raises(ConfigurationError, match=rf"{re.escape(str(ancestor))} has an ACL entry"):
+    with pytest.raises(
+        ConfigurationError,
+        match=rf"{re.escape(str(ancestor))} has an ACL entry.*remove the entry .*MODULITH_BROKER_STATE_DIR",
+    ):
         resolve_state_directory("acme.orders", state_dir=ancestor / "state")
 
     assert not (ancestor / "state").exists()

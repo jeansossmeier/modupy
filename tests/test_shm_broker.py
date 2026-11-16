@@ -1714,13 +1714,18 @@ def _loose_ancestor(tmp_path: Path, mode: int, state_exists: bool) -> tuple[Path
     return loose, state
 
 
-def _assert_ancestor_rejected(loose: Path, state: Path, state_exists: bool) -> None:
+def _assert_ancestor_rejected(loose: Path, state: Path, state_exists: bool) -> str:
+    """The refusal, which names the directory and the settings that move the state."""
     with pytest.raises(ConfigurationError) as excinfo:
         ShmBroker(shm_name=str(state / "hints"), db_path=str(state / "q.db"))
 
     assert str(loose) in str(excinfo.value)
+    assert "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR" in str(
+        excinfo.value
+    )
     assert state.exists() is state_exists
     assert not (state / "q.db").exists()
+    return str(excinfo.value)
 
 
 @posix_only
@@ -1731,7 +1736,9 @@ def test_unsticky_other_writable_ancestor_is_rejected_naming_it(
 ) -> None:
     loose, state = _loose_ancestor(tmp_path, mode, state_exists)
 
-    _assert_ancestor_rejected(loose, state, state_exists)
+    assert "remove their write access, or move the state" in _assert_ancestor_rejected(
+        loose, state, state_exists
+    )
 
 
 @posix_only
@@ -1783,7 +1790,9 @@ def test_an_ancestor_owned_by_a_third_user_is_rejected_whatever_its_mode(
     loose, state = _loose_ancestor(tmp_path, mode, state_exists)
     monkeypatch.setattr(Path, "lstat", _ancestor_stat_reports(loose, uid=loose.stat().st_uid + 1))
 
-    _assert_ancestor_rejected(loose, state, state_exists)
+    assert "have this user or root own it, or move the state" in _assert_ancestor_rejected(
+        loose, state, state_exists
+    )
 
 
 @posix_only

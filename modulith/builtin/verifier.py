@@ -1621,8 +1621,8 @@ _PARAMETER_MARKERS = (
 _PYDANTIC_FIELDS = tuple(
     f"{module}.{name}" for module in _PYDANTIC_MODULES for name in ("Field", "fields.Field")
 )
-# pydantic 2's field helpers: FastAPI refuses one as the default of a parameter with a marker
-# in ``Annotated`` (pydantic.v1's ``FieldInfo`` is another class, which it ignores).
+# pydantic 2's field helpers: FastAPI refuses one as the default of a parameter whose last marker
+# in ``Annotated`` is no ``Depends`` (pydantic.v1's ``FieldInfo`` is another class, which it ignores).
 _FIELD_INFOS = ("pydantic.Field", "pydantic.fields.Field")
 _DATACLASS_FIELDS = ("dataclasses.field",)
 _PYDANTIC_DATACLASSES = tuple(f"{module}.dataclasses.dataclass" for module in _PYDANTIC_MODULES)
@@ -2759,9 +2759,10 @@ def _parameter_markers(
     (repeated, nested or not) collapsed as Python does; the metadata that may
     be FastAPI's markers (a call, or a module name that may hold one, see
     ``_Names.calls``); and whether FastAPI refuses the route for it, as it
-    does for a marker in the metadata and a marker or a pydantic 2 ``Field()``
-    as the *default*. *names* resolves the annotation's names in *scope* and
-    the default's in *default_scope*."""
+    does for a marker in the metadata and a ``Depends()`` *default*, or a
+    ``Query()``-like or pydantic 2 ``Field()`` default while the metadata's
+    last marker is no ``Depends``. *names* resolves the annotation's names in
+    *scope* and the default's in *default_scope*."""
     called = annotation
     metadata: list[ast.expr] = []
     while True:
@@ -2774,8 +2775,12 @@ def _parameter_markers(
         else:
             break
     markers = [item for item in metadata if names.may_be(item, scope, _PARAMETER_MARKERS)]
-    refused = bool(markers) and names.may_be(
-        default, default_scope, (*_PARAMETER_MARKERS, *_FIELD_INFOS)
+    refused = bool(markers) and (
+        names.may_be(default, default_scope, _CLASS_SHORTCUTS)
+        or (
+            names.may_be(default, default_scope, (*_PARAMETER_MARKERS, *_FIELD_INFOS))
+            and not names.may_be(markers[-1], scope, _CLASS_SHORTCUTS)
+        )
     )
     return called, markers, refused
 
@@ -2797,7 +2802,9 @@ def _shortcut_called_type(
     subscripted type it calls a generic model's (``Page[Item]`` is a model);
     for any other (``Repo[Item]``, ``List[Tool]``) it reads the signature
     ``(*args, **kwargs)`` as two query parameters and calls the class only
-    with both given, which verify reads as no call."""
+    with both given, which verify reads as no call. Beside a ``Query()``-like
+    or ``Field()`` *default*, which FastAPI also builds a field of the type
+    for, it calls only a type pydantic takes, which verify reads as a model."""
     if not (
         names.is_class_shortcut(markers[-1], scope)
         if markers
@@ -2808,6 +2815,8 @@ def _shortcut_called_type(
         return None
     if isinstance(called, ast.Subscript):
         return called.value if names.holds_model(called.value, scope) else None
+    if markers and names.may_be(default, default_scope, (*_PARAMETER_MARKERS, *_FIELD_INFOS)):
+        return called if names.holds_model(called, scope) else None
     return called
 
 

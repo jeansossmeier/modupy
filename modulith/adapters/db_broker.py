@@ -861,7 +861,8 @@ def _install_sqlite_pragmas(engine: Any, busy_timeout_ms: int, synchronous: str)
 
 def _missing_pool_internal() -> str | None:
     """The first SQLAlchemy internal ``_checkin_safe_pool``'s records use that
-    this release lacks, or None: every release from 2.0.0 to 2.1.8 has them."""
+    this release lacks, or whose parameters differ from those its records take
+    and pass, or None: every release from 2.0.0 to 2.1.8 has them all."""
     import inspect
 
     from sqlalchemy.pool import AsyncAdaptedQueuePool, base
@@ -882,15 +883,21 @@ def _missing_pool_internal() -> str | None:
     ):
         if not hasattr(cls, attribute):
             return f"{cls.__name__}.{attribute}"
-    for method, names in (
-        ("__init__", ("pool",)),
-        ("invalidate", ("e", "soft")),
-        ("checkin", ("_fairy_was_created",)),
-        ("_checkin_failed", ("err", "_fairy_was_created")),
+    empty, positional = inspect.Parameter.empty, inspect.Parameter.POSITIONAL_OR_KEYWORD
+    for method, defaults in (
+        ("__init__", {"pool": empty, "connect": True}),
+        ("invalidate", {"e": None, "soft": False}),
+        ("checkin", {"_fairy_was_created": True}),
+        ("_checkin_failed", {"err": empty, "_fairy_was_created": True}),
     ):
         function = getattr(record, method, None)
-        if function is None or not set(names) <= set(inspect.signature(function).parameters):
-            return f"_ConnectionRecord.{method}({', '.join(names)})"
+        found = [] if function is None else inspect.signature(function).parameters.values()
+        # Exactly these, as the overrides take and pass them: one more parameter
+        # SQLAlchemy passes would raise TypeError in an override.
+        if [(p.name, p.kind, p.default) for p in found] != [
+            (name, positional, default) for name, default in {"self": empty, **defaults}.items()
+        ]:
+            return f"_ConnectionRecord.{method}({', '.join(defaults)})"
     return None
 
 

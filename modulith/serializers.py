@@ -394,10 +394,13 @@ _subclass_memo: contextvars.ContextVar[dict[tuple[type, str], type | None] | Non
 
 # Live classes that still shared a tag after the gc cycle a decode ran for them.
 _collected_ties: weakref.WeakSet[type] = weakref.WeakSet()
-# Held while a tag's classes are looked up and collected for, so a thread that
-# waited sees what the holder collected for and holds none of them during its
-# cycle. Reentrant: a finalizer that cycle runs may decode.
+# Held while a tag's classes are looked up, never during the gc cycle, which may
+# run a finalizer that takes a lock a decoding thread holds. Reentrant: a cycle
+# Python starts on its own while it is held may run a finalizer that decodes.
 _tie_lock = threading.RLock()
+# The thread running the cycle a tie needs and the event set when it ends: a
+# thread that needs a cycle then waits for it, holding none of the classes.
+_collecting: tuple[int, threading.Event] | None = None
 
 
 def _tagged_subclasses(base: type, tag: str) -> list[type]:
@@ -466,17 +469,36 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     memoized per ``(base, tag)`` so a payload repeating a tag walks the tree
     once, not once per value.
     """
+    global _collecting
     memo = _subclass_memo.get()
     if memo is not None and (base, tag) in memo:
         return memo[(base, tag)]
-    with _tie_lock:
-        matches = _bound_first(_tagged_subclasses(base, tag))
-        if len(matches) > 1 and not _collected_ties.issuperset(matches):
-            del matches  # so the collection can free a lingering one
-            gc.collect()
+    while True:
+        with _tie_lock:
             matches = _bound_first(_tagged_subclasses(base, tag))
-            if len(matches) > 1:
-                _collected_ties.update(matches)
+            if len(matches) < 2 or _collected_ties.issuperset(matches):
+                break
+            if _collecting is not None:
+                if _collecting[0] == threading.get_ident():
+                    break  # a finalizer of this thread's own cycle decodes
+                running = _collecting[1]
+            else:
+                cycle = threading.Event()
+                _collecting, running = (threading.get_ident(), cycle), None
+        del matches  # so the collection can free a lingering one
+        if running is not None:
+            running.wait()
+            continue
+        try:
+            gc.collect()
+        finally:
+            with _tie_lock:
+                matches = _bound_first(_tagged_subclasses(base, tag))
+                if len(matches) > 1:
+                    _collected_ties.update(matches)
+                _collecting = None
+                cycle.set()
+        break
     if len(matches) > 1:
         raise ValueError(
             f"nested type tag {tag!r} is carried by {len(matches)} subclasses of "
@@ -721,7 +743,13 @@ def _to_jsonable_typed(
                 for i, value in enumerate(obj)
             ]
         item_hint = args[0] if args else None
-        return [_to_jsonable_typed(value, item_hint, tag_unions, checked) for value in obj]
+        plain, nullable = _plain_class(item_hint)
+        return [
+            (value if plain in _JSON_SCALARS or value is None else _to_jsonable(value))
+            if type(value) is plain or (nullable and value is None)
+            else _to_jsonable_typed(value, item_hint, tag_unions, checked)
+            for value in obj
+        ]
     if origin is dict and isinstance(obj, dict) and len(typing.get_args(hint)) == 2:
         key_hint, value_hint = typing.get_args(hint)
         key_type = _unwrap_alias(key_hint)
@@ -732,7 +760,7 @@ def _to_jsonable_typed(
         encoded = {}
         decoded: dict[Any, Any] = {}
         for key, value in obj.items():
-            wire_key = _encode_dict_key(key)
+            wire_key = key if type(key) is str else _encode_dict_key(key)
             if reread and (union_key or type(key) is not key_type):
                 # json.dumps writes the key as a string, which decode parses by key_hint
                 (text,) = json.loads(json.dumps({wire_key: None}))
@@ -744,7 +772,11 @@ def _to_jsonable_typed(
                             f"dict key {key!r}",
                             f"no consumer could decode it as {_hint_name(key_hint)} ({exc})",
                         ) from None
-            encoded[wire_key] = _to_jsonable_typed(value, value_hint, tag_unions, checked)
+            encoded[wire_key] = (
+                value
+                if type(value) is value_hint and value_hint in _JSON_SCALARS
+                else _to_jsonable_typed(value, value_hint, tag_unions, checked)
+            )
         _sortable(encoded, obj)  # first: two keys JSON writes as one lose an entry anywhere
         merged = _merged_keys(obj, lambda key: decoded.get(key, key)) if decoded else None
         if merged is not None:
@@ -831,18 +863,67 @@ def _to_jsonable_typed(
     return _to_jsonable(obj)
 
 
+def _plain_class(hint: Any) -> tuple[type | None, bool]:
+    """The class whose exact instances every branch of ``_to_jsonable_typed``
+    hands to ``_to_jsonable`` under ``hint``, and whether it does so for
+    ``None`` too: a class that is no dataclass, ``dict``, metaclass, alias or
+    ``object``, or ``Optional[X]`` of one (a union of more members tags even
+    ``None``); else ``(None, False)``."""
+    try:
+        nullable = False
+        if typing.get_origin(hint) in (Union, types.UnionType):
+            members = [member for member in typing.get_args(hint) if member is not type(None)]
+            if len(members) != 1:
+                return None, False
+            hint, nullable = members[0], True
+        if (
+            isinstance(hint, type)
+            and hint is not object
+            and not issubclass(hint, (dict, type))
+            and not hasattr(hint, "__dataclass_fields__")
+            and _unwrap_alias(hint) is hint
+        ):
+            return hint, nullable
+    except Exception:  # a hint no check reads: the full walk decides
+        pass
+    return None, False
+
+
+def _encode_plan(obj: Any) -> tuple[tuple[str, Any, type | None, bool], ...]:
+    """Each stored field of the dataclass instance ``obj``: its name, its hint
+    and the hint's ``_plain_class``, kept on its class once the class's hints
+    are (see ``_safe_type_hints``)."""
+    cls = type(obj)
+    hints = _safe_type_hints(cls)
+    plan = tuple(
+        (field.name, hints.get(field.name), *_plain_class(hints.get(field.name)))
+        for field in _stored_fields(obj)
+    )
+    if cls.__dict__.get(_HINTS_ATTR) is hints:
+        with contextlib.suppress(Exception):
+            type.__setattr__(cls, _PLAN_ATTR, plan)
+    return plan
+
+
 def _dataclass_to_jsonable(obj: Any, tag_unions: bool, checked: bool | None) -> Any:
     """The fields of the dataclass instance ``obj``, each encoded by its annotation."""
-    hints = _safe_type_hints(type(obj))
     encoded = {}
-    for field in _stored_fields(obj):
-        value, hint = getattr(obj, field.name), hints.get(field.name)
-        # As _to_jsonable_typed's first line, without its two calls per field.
-        encoded[field.name] = (
-            value
-            if type(value) is hint and hint in _JSON_SCALARS
-            else _encode_field(field.name, value, hint, tag_unions, checked)
-        )
+    for name, hint, plain, nullable in type(obj).__dict__.get(_PLAN_ATTR) or _encode_plan(obj):
+        value = getattr(obj, name)
+        # What _to_jsonable_typed gives a scalar or plain value, without its calls.
+        if type(value) is hint and hint in _JSON_SCALARS:
+            encoded[name] = value
+            continue
+        try:  # _encode_field's work, one frame fewer per nesting level
+            encoded[name] = (
+                (value if plain in _JSON_SCALARS or value is None else _to_jsonable(value))
+                if type(value) is plain or (nullable and value is None)
+                else _to_jsonable_typed(value, hint, tag_unions, checked)
+            )
+        except _RefusedValue as exc:
+            if exc.field is not None:
+                raise
+            raise exc.at(field=name) from None
     return encoded
 
 
@@ -977,6 +1058,7 @@ def _event_type_name(event_type: str | type) -> str:
 # module-level cache, even a weak-keyed one, keeps alive a class its own hints
 # refer to (a dataclass with a field of its own type).
 _HINTS_ATTR = "__modulith_type_hints__"
+_PLAN_ATTR = "__modulith_encode_plan__"
 
 
 def _safe_type_hints(obj: Any) -> dict[str, Any]:
@@ -1538,7 +1620,14 @@ class JsonEventSerializer:
                 raw = _instance_attrs(event)
                 _check_rebuildable(cls, raw)
             hints = _event_hints(cls)
-            encoded = {key: _encode_field(key, value, hints.get(key)) for key, value in raw.items()}
+            encoded: dict[str, Any] = {}
+            for key, value in raw.items():
+                try:  # _encode_field's work, one frame fewer for the deepest event
+                    encoded[key] = _to_jsonable_typed(value, hints.get(key))
+                except _RefusedValue as exc:
+                    if exc.field is not None:
+                        raise
+                    raise exc.at(field=key) from None
         except _RefusedValue as exc:
             raise TypeError(str(exc.at(event=_event_type_name(cls)))) from None
         return json.dumps(encoded, separators=(",", ":"), sort_keys=True).encode("utf-8")

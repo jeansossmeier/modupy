@@ -909,7 +909,11 @@ def _run_on_a_thread(loop: asyncio.AbstractEventLoop, coro: Any) -> Any:
 
 
 def _store_pool_listeners(store: PostgresPublicationStore) -> list[tuple[str, Any]]:
-    return [("checkout", store._keep_to_own_loop), ("close", store._close_on_its_loop)]
+    return [
+        ("checkout", store._keep_to_own_loop),
+        ("checkin", store._mark_checked_in),
+        ("close", store._close_on_its_loop),
+    ]
 
 
 def _record_handovers(engine: AsyncEngine) -> list[Any]:
@@ -1370,6 +1374,196 @@ async def test_pre_ping_still_replaces_a_connection_the_server_closed(
         await store.dispose()
         await engine.dispose()
         await admin.dispose()
+
+
+async def _assert_a_connection_used_before_the_store_existed_is_pinged_on_its_loop(
+    engine: AsyncEngine, held: bool
+) -> None:
+    """SQLAlchemy's ``pool_pre_ping`` runs before checkout listeners. The store
+    marks each connection it hands out, so that ping skips it and the store
+    pings it after the loop check. One the application took from the pool
+    before it created the store had no mark, idle or ``held`` across the
+    creation, so a call from another loop pinged it from that loop: with
+    asyncpg, ``attached to a different loop``. Now the store marks the idle
+    ones when it is created and each one checked in, and the call gets a
+    connection of its own."""
+    dialect: Any = engine.dialect
+    name = "_do_ping_w_event" if hasattr(dialect, "_do_ping_w_event") else "do_ping"
+    ping = getattr(dialect, name)
+    of_other_loops: list[Any] = []
+
+    def recording(dbapi_connection: Any) -> bool:
+        if postgres_outbox._other_loop(dbapi_connection) is not None:
+            of_other_loops.append(dbapi_connection)
+        return bool(ping(dbapi_connection))
+
+    setattr(dialect, name, recording)
+    elsewhere = asyncio.new_event_loop()
+    store = None
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        if held:
+            conn = await engine.connect()
+            await conn.execute(text("SELECT 1"))
+            store = PostgresPublicationStore(engine=engine)
+            await conn.close()
+        else:
+            store = PostgresPublicationStore(engine=engine)
+        assert _run_on_a_thread(elsewhere, store.count_open()) == 0
+        assert await store.count_open() == 0
+        assert of_other_loops == []
+        _run_on_a_thread(elsewhere, asyncio.sleep(0))  # closes its connection there
+    finally:
+        if store is not None:
+            await store.dispose()
+        await engine.dispose()
+        elsewhere.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("modupy_engine", [False, True])
+async def test_an_asyncpg_connection_used_before_the_store_existed_is_pinged_on_its_loop(
+    postgres_url: str, modupy_engine: bool, held: bool
+) -> None:
+    from sqlalchemy.engine import make_url
+
+    from modulith.adapters.db_broker import _create_server_engine
+
+    engine = (
+        _create_server_engine(make_url(postgres_url), True, pool_size=1, max_overflow=0)
+        if modupy_engine
+        else create_async_engine(postgres_url, pool_pre_ping=True, pool_size=1, max_overflow=0)
+    )
+    await _assert_a_connection_used_before_the_store_existed_is_pinged_on_its_loop(engine, held)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("held", [False, True])
+async def test_an_aiomysql_connection_used_before_the_store_existed_is_pinged_on_its_loop(
+    mysql_url: str, held: bool
+) -> None:
+    await _assert_a_connection_used_before_the_store_existed_is_pinged_on_its_loop(
+        create_async_engine(mysql_url, pool_pre_ping=True, pool_size=1, max_overflow=0), held
+    )
+
+
+async def test_a_pool_whose_idle_connections_the_store_cannot_reach_gets_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The store reaches the idle connections of an ``AsyncAdaptedQueuePool``
+    through its queue. A release that keeps them elsewhere, or another pool
+    class, gets a WARNING: a connection the application used before it
+    created the store is pinged by SQLAlchemy from whichever loop takes it."""
+    pytest.importorskip("asyncpg")
+    engine = create_async_engine(_UNREACHABLE_ASYNCPG, pool_pre_ping=True)
+    monkeypatch.delattr(engine.sync_engine.pool, "_pool")
+    with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
+        store = PostgresPublicationStore(engine=engine)
+    try:
+        assert [
+            r.getMessage() for r in caplog.records if r.name == "modulith.adapters.postgres"
+        ] == [
+            "the outbox store cannot reach the idle connections in the engine's "
+            "AsyncAdaptedQueuePool, "
+            "so one the application used before it created the store gets pool_pre_ping's "
+            "connection test from whichever loop takes it next; create the store before "
+            "the engine's first connection"
+        ]
+    finally:
+        monkeypatch.undo()
+        await store.dispose()
+        await engine.dispose()
+
+
+async def _assert_shutdown_closes_each_connection_on_its_own_loop(url: str) -> None:
+    """``outbox.shutdown()`` disposes the store and the engine it built from
+    ``outbox_url``. It disposed the store first, which took its pool listeners
+    off, so closing the pool then closed ``publish_sync()``'s connections from
+    the shutdown loop while their loop still ran: with asyncpg, a SQLAlchemy
+    ERROR ``Exception closing connection`` for each. The engine goes first now,
+    and each connection is closed on the loop that opened it."""
+    from sqlalchemy.engine import make_url
+
+    from modulith.adapters.db_broker import _create_server_engine
+    from modulith.sync import _get_or_create_loop
+
+    daemon = _get_or_create_loop()
+    engine = _create_server_engine(make_url(url), True, pool_size=5, max_overflow=0)
+    store = PostgresPublicationStore(engine=engine)
+    opened_on: dict[int, str] = {}
+    closed_elsewhere: list[str] = []
+
+    def opened(dbapi_connection: Any, record: Any) -> None:
+        opened_on[id(dbapi_connection.driver_connection)] = threading.current_thread().name
+
+    sa_event.listen(engine.sync_engine, "connect", opened)
+    dialect: Any = engine.dialect
+
+    def recording(close: Any) -> Any:
+        def closing(dbapi_connection: Any) -> None:
+            opener = opened_on.get(id(getattr(dbapi_connection, "driver_connection", None)))
+            if opener is not None and opener != threading.current_thread().name:
+                closed_elsewhere.append(opener)
+            close(dbapi_connection)
+
+        return closing
+
+    for name in ("do_close", "do_terminate"):
+        setattr(dialect, name, recording(getattr(dialect, name)))
+
+    def on_daemon(coro: Any) -> Any:
+        return asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, daemon))
+
+    async def save() -> None:
+        await store.save(
+            EventPublication(
+                id=uuid4(),
+                payload=b"{}",
+                event_type="x.E",
+                listener="l",
+                published_at=datetime.now(UTC),
+            )
+        )
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        for _ in range(3):
+            await asyncio.gather(save(), on_daemon(save()), on_daemon(save()))
+        await on_daemon(save())  # a daemon-loop connection idle in the pool
+        assert len(set(opened_on.values())) == 2
+        outbox._owned_resources = (store, engine)
+        await outbox._dispose_owned_resources(None)
+        await on_daemon(asyncio.sleep(0.2))  # runs the closes sent to the daemon loop
+
+        assert closed_elsewhere == []
+    finally:
+        outbox._owned_resources = None
+        await store.dispose()
+        await engine.dispose()
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        await engine.dispose()
+
+
+@pytest.mark.integration
+async def test_shutdown_closes_each_asyncpg_connection_on_its_own_loop(
+    postgres_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.ERROR):
+        await _assert_shutdown_closes_each_connection_on_its_own_loop(postgres_url)
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+@pytest.mark.integration
+async def test_shutdown_closes_each_aiomysql_connection_on_its_own_loop(
+    mysql_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.ERROR):
+        await _assert_shutdown_closes_each_connection_on_its_own_loop(mysql_url)
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 @pytest.mark.integration

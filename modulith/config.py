@@ -417,7 +417,7 @@ def _redact_url_at(text: str, match: re.Match[str]) -> tuple[str, int, int]:
 
 
 _URLLIB_NETLOC_END = re.compile(r"[/?#]")
-_PORT_AND_PATH = re.compile(r"\d*/")
+_PORT_AND_PATH = re.compile(r"\d*[/?]")
 
 
 def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
@@ -432,8 +432,12 @@ def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
     as in a SQLite file's path or a socket URL: no reading puts a secret in a
     host it does not read. Without a password, SQLAlchemy reads the host's
     port, path or query up to a later "@" as one, and the host and its query
-    or fragment as the user name: a "?" there, a password of digits up to a
-    "/", or a "#" or "[" in the user name may be that text.
+    or fragment as the user name: a password of digits up to a "/" or "?",
+    a "?" in the password with an "=" after it, in the password, the host or
+    the database name, or a "?", "#" or "[" in the user name may be that
+    text. Any other "?" in a password passes: the query it could start holds
+    no "key=value" before the URL's own query, so no option's value is read
+    as the host.
     """
     if redis:
         try:
@@ -451,8 +455,11 @@ def _driver_misreads_userinfo(url: str, *, redis: bool) -> bool:
     userinfo_ats = user.count("@") + 1 if raw.username is not None else 0
     if url.count("@") > userinfo_ats and (raw.host or raw.password is not None):
         return True
+    # The options a "?" could start run on past the "@", through what SQLAlchemy
+    # reads as the host and database name: an "=" there is a key=value's.
+    options = password.partition("?")[2] + (raw.host or "") + (raw.database or "")
     return (
-        "?" in password
+        ("?" in password and "=" in unquote(options))
         or _PORT_AND_PATH.match(password) is not None
         or any(c in user for c in "?#[")
     )
