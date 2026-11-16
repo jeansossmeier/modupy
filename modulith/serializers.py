@@ -513,31 +513,35 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
     if memo is not None and (base, tag) in memo:
         return memo[(base, tag)]
     while True:
-        with _tie_lock:
-            matches = _bound_first(_tagged_subclasses(base, tag))
-            if len(matches) < 2 or _collected_ties.issuperset(matches):
-                break
-            if _collecting is not None:
-                if _collecting[0] == threading.get_ident():
-                    break  # a finalizer of this thread's own cycle decodes
-                running = _collecting[1]
-            else:
-                cycle = threading.Event()
-                _collecting, running = (threading.get_ident(), cycle), None
-        del matches  # so the collection can free a lingering one
-        if running is not None:
-            running.wait()
-            continue
+        cycle = None
         try:
+            with _tie_lock:
+                matches = _bound_first(_tagged_subclasses(base, tag))
+                if len(matches) < 2 or _collected_ties.issuperset(matches):
+                    break
+                if _collecting is not None:
+                    if _collecting[0] == threading.get_ident():
+                        break  # a finalizer of this thread's own cycle decodes
+                    running = _collecting[1]
+                else:
+                    cycle = threading.Event()
+                    _collecting, running = (threading.get_ident(), cycle), None
+            del matches  # so the collection can free a lingering one
+            if running is not None:
+                running.wait()
+                continue
             gc.collect()
             with _tie_lock:
                 matches = _bound_first(_tagged_subclasses(base, tag))
                 if len(matches) > 1:
                     _collected_ties.update(matches)
         finally:
-            # Whatever raised, threads waiting for this cycle wake and look again.
-            _collecting = None
-            cycle.set()
+            # Whatever raised once the cycle was marked running, threads waiting
+            # for it wake and look again.
+            if cycle is not None:
+                if _collecting is not None and _collecting[1] is cycle:
+                    _collecting = None
+                cycle.set()
         break
     if len(matches) > 1:
         raise ValueError(

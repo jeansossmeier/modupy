@@ -10,6 +10,7 @@ from __future__ import annotations
 import abc
 import gc
 import logging
+import re
 import sys
 import types
 import warnings
@@ -1722,6 +1723,65 @@ def test_threads_waiting_for_a_gc_cycle_wake_when_the_lookup_after_it_raises(
     assert not waiter.is_alive() and not later.is_alive()
     assert "carried by 2 subclasses" in str(outcomes["waiter"])
     assert "carried by 2 subclasses" in str(outcomes["later"])
+
+
+def test_a_gc_cycle_marked_running_is_unmarked_when_releasing_the_lock_that_marked_it_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``KeyboardInterrupt`` landing as the thread that marked the cycle running
+    released the lock, before the block that unmarks it began, left it marked
+    running for good: every later decode of a tied tag waited for it forever."""
+    import threading
+
+    from modulith import serializers
+
+    twins = [_make_twin(), _make_twin()]
+    payload = (
+        b'{"twin":{"__modulith_union_type__":"' + _fqcn(twins[0]).encode() + b'","value":{"x":1}}}'
+    )
+    # Put back at teardown, so a cycle left marked running cannot hang later tests.
+    monkeypatch.setattr(serializers, "_collecting", None)
+    lock = threading.RLock()
+    raised: list[int] = []
+
+    class LockInterruptedOnceTheCycleIsMarked:
+        def __enter__(self) -> None:
+            lock.acquire()
+
+        def __exit__(self, *exc_info: object) -> None:
+            lock.release()
+            marked = serializers._collecting
+            if not raised and marked is not None and marked[0] == threading.get_ident():
+                raised.append(marked[0])
+                raise KeyboardInterrupt
+
+    monkeypatch.setattr(serializers, "_tie_lock", LockInterruptedOnceTheCycleIsMarked())
+    serializer = JsonEventSerializer(allowed_event_types=[TwinHolder])
+    outcomes: dict[str, BaseException] = {}
+    first_decoded, later_decoded = threading.Event(), threading.Event()
+
+    def decode(name: str, decoded: threading.Event) -> None:
+        try:
+            serializer.deserialize(payload, _fqcn(TwinHolder))
+        except BaseException as exc:
+            outcomes[name] = exc
+        decoded.set()
+        if name == "first":  # alive, so the later decode runs under another thread ident
+            later_decoded.wait(10)
+
+    first = threading.Thread(target=decode, args=("first", first_decoded), daemon=True)
+    first.start()
+    assert first_decoded.wait(10)
+    later = threading.Thread(target=decode, args=("later", later_decoded), daemon=True)
+    later.start()
+    later.join(5)
+    later_decoded.set()
+    first.join(10)
+
+    assert raised and isinstance(outcomes["first"], KeyboardInterrupt)
+    assert not later.is_alive()
+    # Twins an earlier test made may still be alive too.
+    assert re.search(r"carried by \d+ subclasses", str(outcomes["later"]))
 
 
 @dataclass
