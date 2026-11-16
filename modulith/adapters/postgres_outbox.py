@@ -81,6 +81,7 @@ try:
         type_coerce,
         update,
     )
+    from sqlalchemy import __version__ as sqlalchemy_version
     from sqlalchemy import event as sa_event
     from sqlalchemy.dialects import sqlite as sqlite_dialect
     from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
@@ -316,13 +317,40 @@ _LOOP_BOUND_DRIVERS = frozenset({"asyncpg", "aiomysql", "asyncmy"})
 # pool pings it the next time (see PostgresPublicationStore._keep_to_own_loop).
 _HANDED_OUT = "modulith_handed_out"
 
+# Driver connection classes already warned about for having no ``_loop``.
+_loopless_drivers: set[type] = set()
+
+
+def _missing_pre_ping_internal(pool: Any) -> str | None:
+    """The first SQLAlchemy internal the store's own pre-ping needs that this
+    release lacks, or None: every release from 2.0.0 to 2.1.8 has both."""
+    from sqlalchemy.pool import base
+
+    if not hasattr(pool, "_pre_ping"):
+        return "Pool._pre_ping"
+    if not hasattr(getattr(base, "_ConnectionRecord", None), "fresh"):
+        return "sqlalchemy.pool.base._ConnectionRecord.fresh"
+    return None
+
 
 def _other_loop(dbapi_connection: Any) -> asyncio.AbstractEventLoop | None:
     """The loop a loop-bound driver's connection belongs to, when that is not
     the running loop. asyncpg, aiomysql and asyncmy connections keep that loop
-    as ``_loop``."""
-    loop = getattr(getattr(dbapi_connection, "driver_connection", None), "_loop", None)
+    as ``_loop``; a driver release without it gets a WARNING, once."""
+    driver_connection = getattr(dbapi_connection, "driver_connection", None)
+    loop = getattr(driver_connection, "_loop", None)
     if loop is None:
+        kind = type(driver_connection)
+        if driver_connection is not None and not hasattr(driver_connection, "_loop"):
+            if kind not in _loopless_drivers:
+                _loopless_drivers.add(kind)
+                logger.warning(
+                    "%s.%s connections have no _loop, so the outbox store cannot tell "
+                    "which event loop opened one: the pool hands any of them to a call "
+                    "from any loop",
+                    kind.__module__,
+                    kind.__qualname__,
+                )
         return None
     try:
         running = asyncio.get_running_loop()
@@ -896,7 +924,19 @@ class PostgresPublicationStore:
         # The connection records this store's pre-ping marked fresh.
         self._marked_fresh: weakref.WeakSet[Any] = weakref.WeakSet()
         if engine.dialect.driver in _LOOP_BOUND_DRIVERS:
-            self._pre_ping = engine.sync_engine.pool._pre_ping
+            pool = engine.sync_engine.pool
+            missing = _missing_pre_ping_internal(pool)
+            if missing is None:
+                self._pre_ping = pool._pre_ping
+            elif getattr(pool, "_pre_ping", True):
+                logger.warning(
+                    "SQLAlchemy %s has no %s, so the outbox store leaves pool_pre_ping's "
+                    "connection test to SQLAlchemy, which runs it before the store checks "
+                    "the connection's event loop: a call can test a connection another "
+                    "loop opened",
+                    sqlalchemy_version,
+                    missing,
+                )
             if not any(s._pool_listener_target is engine.sync_engine for s in _store_stack):
                 self._add_pool_listeners()
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite

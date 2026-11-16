@@ -1443,6 +1443,73 @@ async def test_two_stores_on_one_engine_ping_a_connection_once_a_checkout(
     )
 
 
+@pytest.mark.parametrize(
+    ("missing", "named"),
+    [("pool", "Pool._pre_ping"), ("record", "sqlalchemy.pool.base._ConnectionRecord.fresh")],
+)
+async def test_without_the_sqlalchemy_internals_the_store_leaves_pre_ping_to_sqlalchemy(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, missing: str, named: str
+) -> None:
+    """The store's own pre-ping reads the pool's pre-ping setting and marks
+    connection records fresh. A SQLAlchemy release without either gets a
+    WARNING naming the release and the internal, and the store leaves the
+    test to SQLAlchemy's own pre-ping."""
+    import sqlalchemy
+
+    pytest.importorskip("asyncpg")
+    engine = create_async_engine(_UNREACHABLE_ASYNCPG, pool_pre_ping=True)
+    if missing == "pool":
+        monkeypatch.delattr(engine.sync_engine.pool, "_pre_ping")
+    else:
+        monkeypatch.delattr("sqlalchemy.pool.base._ConnectionRecord.fresh")
+    with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
+        store = PostgresPublicationStore(engine=engine)
+    try:
+        assert store._pre_ping is False
+        assert [
+            r.getMessage() for r in caplog.records if r.name == "modulith.adapters.postgres"
+        ] == [
+            f"SQLAlchemy {sqlalchemy.__version__} has no {named}, so the outbox store leaves "
+            "pool_pre_ping's connection test to SQLAlchemy, which runs it before the store "
+            "checks the connection's event loop: a call can test a connection another loop "
+            "opened"
+        ]
+    finally:
+        monkeypatch.undo()
+        await store.dispose()
+        await engine.dispose()
+
+
+def test_the_installed_sqlalchemy_has_the_internals_the_store_pre_ping_uses() -> None:
+    pytest.importorskip("asyncpg")
+    engine = create_async_engine(_UNREACHABLE_ASYNCPG, pool_pre_ping=True)
+    assert postgres_outbox._missing_pre_ping_internal(engine.sync_engine.pool) is None
+
+
+def test_a_driver_connection_without_a_loop_is_named_in_one_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The store tells which loop opened a connection from the driver
+    connection's ``_loop``. A driver release without it gets a WARNING the
+    first time, and the pool hands its connections to any loop."""
+
+    class Loopless:
+        pass
+
+    class Adapted:
+        driver_connection = Loopless()
+
+    monkeypatch.setattr(postgres_outbox, "_loopless_drivers", set(), raising=False)
+    with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
+        assert postgres_outbox._other_loop(Adapted()) is None
+        assert postgres_outbox._other_loop(Adapted()) is None
+    assert [r.getMessage() for r in caplog.records if r.name == "modulith.adapters.postgres"] == [
+        f"{Loopless.__module__}.{Loopless.__qualname__} connections have no _loop, so the "
+        "outbox store cannot tell which event loop opened one: the pool hands any of them "
+        "to a call from any loop"
+    ]
+
+
 @pytest.mark.integration
 async def test_disposing_the_engine_from_another_loop_closes_a_running_loops_connections_there(
     postgres_url: str,
