@@ -330,6 +330,22 @@ def _hint_tag(hint: Any) -> str:
     return repr(hint)
 
 
+# Generic hints, whose attributes name no alias: a typing one answers _unwrap_alias's
+# attribute checks in Python, frames deep at every nesting level of a decode.
+_NEVER_ALIASES = frozenset(
+    type(hint)
+    for hint in (
+        list[int],
+        int | None,
+        typing.Optional[int],  # noqa: UP045
+        typing.Union[int, str],  # noqa: UP007
+        typing.List[int],  # noqa: UP006
+        typing.Literal[1],
+        collections.abc.Callable[[], None],
+    )
+)
+
+
 def _unwrap_alias(hint: Any) -> Any:
     """Resolve ``NewType`` and ``type X = ...`` aliases to the type they name.
 
@@ -339,6 +355,8 @@ def _unwrap_alias(hint: Any) -> Any:
     name) or that cycles back to itself stays opaque, so its field is not
     coerced.
     """
+    if type(hint) in _NEVER_ALIASES:
+        return hint
     seen: set[int] = set()
     while id(hint) not in seen:
         seen.add(id(hint))
@@ -373,6 +391,15 @@ def _isinstance(obj: Any, cls: type) -> bool:
         return False
 
 
+# isinstance's answer for a parsed JSON list or dict under an abstract collection
+# class, without ABCMeta.__instancecheck__'s frames at the deepest point of a decode.
+_JSON_ABC_FITS = {
+    (id(kind), id(abstract)): issubclass(kind, abstract)
+    for kind in (list, dict)
+    for abstract in _ABSTRACT_CONTAINERS
+}
+
+
 def _fits(obj: Any, hint: Any) -> bool:
     """Whether ``obj`` and, for a parameterized container, its items match ``hint``.
 
@@ -400,7 +427,13 @@ def _fits(obj: Any, hint: Any) -> bool:
     cls = typing.get_origin(hint) or hint  # _member_class's, hint being unwrapped
     if hint is Any or not isinstance(cls, type):
         return True
-    if not _isinstance(obj, cls) and not (cls is float and isinstance(obj, int)):
+    fits = _JSON_ABC_FITS.get((id(type(obj)), id(cls)))
+    if fits is None:
+        try:
+            fits = isinstance(obj, cls)
+        except TypeError:  # e.g. a non-runtime-checkable Protocol
+            fits = False
+    if not fits and not (cls is float and isinstance(obj, int)):
         return False
     if not args:
         return True
@@ -839,7 +872,7 @@ def _to_jsonable_typed(
         merged = _merged_keys(obj, lambda key: decoded.get(key, key)) if decoded else None
         if merged is not None:
             first, second, one = merged
-            # an abstract collection or a TypedDict keeps the parsed JSON (_decode_or_keep)
+            # an abstract collection or a TypedDict keeps the parsed JSON (_keep_json)
             outcome = (
                 "and, unable to keep both entries, refuse the event"
                 if checked and tag_unions
@@ -859,13 +892,16 @@ def _to_jsonable_typed(
         hints = _event_hints(hint)
         # A TypedDict's values decode by its annotations, kept as parsed JSON on failure.
         read = rebuilt if dataclasses.is_dataclass(hint) or typing.is_typeddict(hint) else None
-        encoded = _sortable(
-            {
-                _encode_dict_key(key): _encode_field(key, value, hints.get(key), tag_unions, read)
-                for key, value in obj.items()
-            },
-            obj,
-        )
+        encoded = {}
+        for key, value in obj.items():  # a loop: no frame per nesting level
+            wire_key = _encode_dict_key(key)
+            try:  # _encode_field's work, one frame fewer per nesting level
+                encoded[wire_key] = _to_jsonable_typed(value, hints.get(key), tag_unions, read)
+            except _RefusedValue as exc:
+                if exc.field is not None:
+                    raise
+                raise exc.at(field=key) from None
+        _sortable(encoded, obj)
         if rebuilt:
             _check_decodes(obj, encoded, hint)
         return encoded
@@ -1305,9 +1341,10 @@ def _event_hints(cls: type) -> dict[str, Any]:
         # cls is a plain `type` here, so __init__ access is sound; mypy's
         # instance-__init__ caveat doesn't apply to resolving annotations.
         init = cls.__init__  # type: ignore[misc]
-        hints = hints | {
-            key: hint for key, hint in _safe_type_hints(init).items() if hint is not None
-        }
+        if not isinstance(init, types.WrapperDescriptorType):  # dict's or object's has none
+            hints = hints | {
+                key: hint for key, hint in _safe_type_hints(init).items() if hint is not None
+            }
     return hints
 
 
@@ -1347,29 +1384,16 @@ class _MergedKeys(ValueError):
     """Two keys of a stored dict that its key type decodes as one key."""
 
 
-def _decode_or_keep(
-    value: Any,
-    hint: Any,
-    decode: Callable[[], Any],
-    kept: type[Exception] | tuple[type[Exception], ...] = (TypeError, ValueError, ArithmeticError),
-) -> Any:
-    """Decode a value modulith 0.13.2 delivered as parsed JSON, else keep that JSON.
+def _keep_json(value: Any, hint: Any, exc: Exception) -> Any:
+    """``value``, the parsed JSON ``hint`` did not decode, logged once per ``hint``.
 
     An abstract collection that may hold a dataclass (see
     ``_may_hold_dataclass``), or a ``TypedDict``, value that does not decode by its
     annotations (a row 0.13.2 wrote with a subclass's fields, or with a field
     the consumer's class lacks) still reaches the listener as 0.13.2 handed it
     over, with one WARNING per annotation; any other abstract collection only
-    when ``kept`` (two keys read as one) is why.
+    when two keys read as one are why.
     """
-    try:
-        return decode()
-    except kept as exc:
-        return _keep_json(value, hint, exc)
-
-
-def _keep_json(value: Any, hint: Any, exc: Exception) -> Any:
-    """``value``, the parsed JSON ``hint`` did not decode, logged once per ``hint``."""
     where = repr(hint)
     if where not in _kept_json_warned:
         _kept_json_warned.add(where)
@@ -1484,7 +1508,7 @@ def _coerce(value: Any, hint: Any) -> Any:
         # int | str keeps "7" a string; else, as in 0.13.2, the first member
         # that decodes it. A value no member decodes raises, never reaching
         # the listener raw: two keys read as one when they are why, which an
-        # abstract collection keeps as parsed JSON (see _decode_or_keep).
+        # abstract collection keeps as parsed JSON (see _keep_json).
         found, result = _coerce_fitting(value, members)
         if found:
             return result
@@ -1512,18 +1536,29 @@ def _coerce(value: Any, hint: Any) -> Any:
     # stay raw JSON strings, silently breaking equality.
     abstract = _ABSTRACT_CONTAINERS.get(origin)
     if abstract is not None:
-        if _fits(value, hint):
-            return value
         args = typing.get_args(hint)
-        # A value it cannot decode raises, as in a list or dict, except two keys
-        # read as one: 0.13.2 delivered the parsed JSON, both entries kept.
-        kept = (
-            (TypeError, ValueError, ArithmeticError) if _may_hold_dataclass(hint) else _MergedKeys
-        )
+        fits = _JSON_ABC_FITS.get((id(type(value)), id(origin)))
+        if fits is None:
+            fits = _fits(value, hint)
+        elif fits and args:  # _fits's item checks for a parsed list or dict, inline
+            if type(value) is dict:
+                for key, item in value.items():
+                    if len(args) == 2 and not (_fits(key, args[0]) and _fits(item, args[1])):
+                        fits = False
+                        break
+            else:
+                for item in value:
+                    if not _fits(item, args[0]):
+                        fits = False
+                        break
+        if fits:
+            return value
         try:
-            # The list and dict branches below, inline: no frame more per nesting level.
+            # The list, set and dict branches below, inline: no frame more per nesting level.
             if abstract is list and args and isinstance(value, list):
                 return [_coerce(v, args[0]) for v in value]
+            if abstract is not dict and args and isinstance(value, list):
+                return abstract([_coerce(v, args[0]) for v in value])
             if abstract is dict and len(args) == 2 and isinstance(value, dict):
                 entries = {}
                 for key, item in value.items():  # a loop: no frame per level on 3.11
@@ -1533,7 +1568,11 @@ def _coerce(value: Any, hint: Any) -> Any:
                     _refuse_merged_keys(value, args[0])
                 return entries
             return _coerce(value, types.GenericAlias(abstract, args) if args else abstract)
-        except kept as exc:
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            # A value it cannot decode raises, as in a list or dict, except two keys
+            # read as one: 0.13.2 delivered the parsed JSON, both entries kept.
+            if not isinstance(exc, _MergedKeys) and not _may_hold_dataclass(hint):
+                raise
             return _keep_json(value, hint, exc)
     if origin is list:
         args = typing.get_args(hint)
@@ -1548,12 +1587,13 @@ def _coerce(value: Any, hint: Any) -> Any:
                 return tuple(value)
             # A set element must be hashable; the wire turned tuple elements into lists.
             return container(tuple(v) if isinstance(v, list) else v for v in value)
+        # List comprehensions, not generator expressions: no frame per nesting level on 3.12+.
         if container is not tuple:
-            return container(_coerce(v, args[0]) for v in value)
+            return container([_coerce(v, args[0]) for v in value])
         if len(args) == 2 and args[1] is Ellipsis:
-            return tuple(_coerce(v, args[0]) for v in value)
+            return tuple([_coerce(v, args[0]) for v in value])
         # Items past the declared arity were stored as plain JSON; keep them.
-        return tuple(_coerce(v, args[i] if i < len(args) else None) for i, v in enumerate(value))
+        return tuple([_coerce(v, args[i] if i < len(args) else None) for i, v in enumerate(value)])
     if container in (set, frozenset, tuple):
         return value
     if origin is dict:
@@ -1628,12 +1668,19 @@ def _coerce(value: Any, hint: Any) -> Any:
             fields[key] = _coerce(item, sub_hints.get(key))
         return _build(hint, fields)
     if typing.is_typeddict(hint) and isinstance(value, dict):
-        if _fits(value, hint):
-            return value
         sub_hints = _event_hints(hint)
-        return _decode_or_keep(
-            value, hint, lambda: {k: _coerce(v, sub_hints.get(k)) for k, v in value.items()}
-        )
+        for key, item in value.items():  # _fits's check, inline: a frame fewer per level
+            if not _fits(item, sub_hints.get(key)):
+                break
+        else:
+            return value
+        try:
+            entries = {}
+            for key, item in value.items():  # a loop: no frame per nesting level
+                entries[key] = _coerce(item, sub_hints.get(key))
+            return entries
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            return _keep_json(value, hint, exc)
     if isinstance(hint, type) and _is_tagged(value):
         # A dataclass stored under a non-dataclass declared class: the base
         # cannot be built itself, so the tag must name an imported subclass.
@@ -1893,7 +1940,9 @@ class JsonEventSerializer:
         hints = _event_hints(cls)
         token = _subclass_memo.set({})
         try:
-            kwargs = {key: _coerce(val, hints.get(key)) for key, val in raw.items()}
+            kwargs = {}
+            for key, val in raw.items():  # a loop: no frame more for the deepest event on 3.11
+                kwargs[key] = _coerce(val, hints.get(key))
         finally:
             _subclass_memo.reset(token)
         return _build(cls, kwargs)

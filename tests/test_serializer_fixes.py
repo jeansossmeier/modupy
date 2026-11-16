@@ -1915,3 +1915,303 @@ def test_a_chain_nested_in_sequences_or_mappings_as_deep_as_0_13_2_took_round_tr
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr[-2000:]
+
+
+_DEEPEST_CHAINS = """
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any, NamedTuple, Optional, TypedDict, Union
+
+from modulith.serializers import JsonEventSerializer
+
+
+@dataclass
+class OptionalChain:
+    kid: Optional[OptionalChain] = None
+
+
+@dataclass
+class UnionChain:
+    kid: Union[UnionChain, int] = 0
+
+
+@dataclass
+class ListChain:
+    kids: list[ListChain] = field(default_factory=list)
+
+
+@dataclass
+class DictChain:
+    kids: dict[str, DictChain] = field(default_factory=dict)
+
+
+@dataclass
+class TupleChain:
+    kids: tuple[TupleChain, ...] = ()
+
+
+@dataclass
+class FixedTupleChain:
+    kids: tuple[int, Optional[FixedTupleChain]] = (0, None)
+
+
+@dataclass(eq=False)
+class SetChain:
+    kids: set[SetChain] = field(default_factory=set)
+
+
+@dataclass(eq=False)
+class FrozensetChain:
+    kids: frozenset[FrozensetChain] = frozenset()
+
+
+@dataclass(eq=False)
+class AbstractSetChain:
+    kids: AbstractSet[AbstractSetChain] = frozenset()
+
+
+@dataclass
+class SequenceChain:
+    kids: Sequence[SequenceChain] = field(default_factory=list)
+
+
+@dataclass
+class MappingChain:
+    kids: Mapping[str, MappingChain] = field(default_factory=dict)
+
+
+@dataclass
+class SequenceOptionalChain:
+    kids: Sequence[Optional[SequenceOptionalChain]] = field(default_factory=list)
+
+
+@dataclass
+class ListOptionalChain:
+    kids: list[Optional[ListOptionalChain]] = field(default_factory=list)
+
+
+@dataclass
+class MappingOptionalChain:
+    kids: Mapping[str, Optional[MappingOptionalChain]] = field(default_factory=dict)
+
+
+@dataclass
+class DictOptionalChain:
+    kids: dict[str, Optional[DictOptionalChain]] = field(default_factory=dict)
+
+
+@dataclass
+class SequenceUnionChain:
+    kids: Sequence[Union[SequenceUnionChain, int]] = field(default_factory=list)
+
+
+@dataclass
+class MappingUnionChain:
+    kids: Mapping[str, Union[MappingUnionChain, int]] = field(default_factory=dict)
+
+
+@dataclass
+class UnionListChain:
+    kids: Union[list[UnionListChain], int] = 0
+
+
+@dataclass
+class OptionalListChain:
+    kids: Optional[list[OptionalListChain]] = None
+
+
+class Fits(TypedDict, total=False):
+    kid: Fits
+
+
+class Parsed(TypedDict, total=False):  # its date does not fit as parsed
+    on: date
+    kid: Parsed
+
+
+class Through(TypedDict, total=False):
+    kids: Sequence[Through]
+
+
+@dataclass
+class TypedDictChain:
+    v: Fits = field(default_factory=dict)
+
+
+@dataclass
+class SequenceTypedDictChain:
+    v: Sequence[Fits] = field(default_factory=list)
+
+
+@dataclass
+class ParsedTypedDictChain:
+    v: Parsed = field(default_factory=dict)
+
+
+@dataclass
+class SequenceParsedTypedDictChain:
+    v: Sequence[Parsed] = field(default_factory=list)
+
+
+@dataclass
+class TypedDictSequenceChain:
+    v: Through = field(default_factory=dict)
+
+
+class Pair(NamedTuple):
+    kid: Optional[Pair] = None
+
+
+@dataclass
+class NamedTupleChain:
+    v: Pair = Pair()
+
+
+@dataclass
+class AnyChain:
+    v: Any = None
+
+
+def chain(kind, n):
+    name = kind.__name__
+    if name in ("OptionalChain", "UnionChain"):
+        node = kind()
+        for _ in range(n):
+            node = kind(node)
+        return node
+    if name in ("TupleChain", "FixedTupleChain", "SetChain", "FrozensetChain", "AbstractSetChain"):
+        wrap = {"TupleChain": tuple, "FixedTupleChain": lambda kids: (0, *kids), "SetChain": set}
+        node = kind()
+        for _ in range(n):
+            node = kind(wrap.get(name, frozenset)([node]))
+        return node
+    if name in ("DictChain", "MappingChain", "MappingOptionalChain", "DictOptionalChain", "MappingUnionChain"):
+        node = kind()
+        for _ in range(n):
+            node = kind({"k": node})
+        return node
+    if "TypedDict" in name:
+        key = "kids" if name == "TypedDictSequenceChain" else "kid"
+        value = {"on": date(2024, 1, 2)} if "Parsed" in name else {}
+        for _ in range(n):
+            value = {**value, key: [value] if key == "kids" else value}
+        return kind([value] if name.startswith("Sequence") else value)
+    if name == "NamedTupleChain":
+        pair = Pair()
+        for _ in range(n):
+            pair = Pair(pair)
+        return kind(pair)
+    if name == "AnyChain":
+        value = []
+        for _ in range(n):
+            value = [value]
+        return kind(value)
+    node = kind()
+    for _ in range(n):
+        node = kind([node])
+    return node
+
+
+ser = JsonEventSerializer()
+
+
+def encodes(kind, n):
+    try:
+        ser.serialize(chain(kind, n))
+    except RecursionError:
+        return False
+    return True
+
+
+sys.setrecursionlimit(1000)
+deepest = {}
+for name in sys.argv[1:]:
+    kind = globals()[name]
+    low, high = 0, 1
+    while high < 5000 and encodes(kind, high):
+        low, high = high, high * 2
+    while high - low > 1:
+        mid = (low + high) // 2
+        if encodes(kind, mid):
+            low = mid
+        else:
+            high = mid
+    try:
+        ser.deserialize(ser.serialize(chain(kind, low)), f"__main__.{name}")
+        decoded = "decodes"
+    except RecursionError as exc:
+        decoded = repr(exc)
+    deepest[name] = [low, decoded]
+print(json.dumps(deepest))
+"""
+
+# How deep 0.13.2 encoded each chain at the default recursion limit, on 3.11 and on
+# 3.12+, measured; a union in an abstract collection now takes fewer levels (see
+# MIGRATION_GUIDE.md): 0.13.2 took 247 and 495, as it decoded none of it.
+# A union in a Mapping still takes 247 on 3.11.
+_DEPTH_0_13_2 = {
+    "OptionalChain": (247, 330),
+    "UnionChain": (247, 330),
+    "ListChain": (198, 330),
+    "DictChain": (198, 330),
+    "TupleChain": (198, 330),
+    "FixedTupleChain": (164, 247),
+    "SetChain": (198, 330),
+    "FrozensetChain": (198, 330),
+    "AbstractSetChain": (247, 495),
+    "SequenceChain": (247, 495),
+    "MappingChain": (247, 495),
+    "SequenceOptionalChain": (247, 495),
+    "ListOptionalChain": (165, 247),
+    "MappingOptionalChain": (247, 495),
+    "DictOptionalChain": (165, 247),
+    "SequenceUnionChain": (198, 248),
+    "MappingUnionChain": (247, 248),
+    "UnionListChain": (165, 247),
+    "OptionalListChain": (165, 247),
+    "TypedDictChain": (329, 496),
+    "SequenceTypedDictChain": (493, 990),
+    "ParsedTypedDictChain": (329, 496),
+    "SequenceParsedTypedDictChain": (493, 990),
+    "TypedDictSequenceChain": (247, 495),
+    "NamedTupleChain": (494, 991),
+    "AnyChain": (494, 991),
+}
+
+
+def test_the_deepest_chain_serialize_takes_decodes_in_every_container_and_is_as_deep_as_0_13_2(
+    tmp_path: Path,
+) -> None:
+    """Decode took fewer levels than encode through a tuple, a set or a frozenset
+    (a generator expression, a frame more per level on 3.12+), an abstract Set, or a
+    TypedDict it parses, and by a few frames on 3.11: such an event published and
+    then failed every consumer attempt with RecursionError. A TypedDict, in a field
+    or a Sequence, also took fewer levels than 0.13.2 at encode."""
+    # The modulith this test imported, not one in the working directory.
+    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEPEST_CHAINS, *_DEPTH_0_13_2],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    deepest = json.loads(proc.stdout)
+    line = 1 if sys.version_info >= (3, 12) else 0
+
+    undecodable = {name: got for name, got in deepest.items() if got[1] != "decodes"}
+    shallower = {
+        name: (got[0], _DEPTH_0_13_2[name][line])
+        for name, got in deepest.items()
+        if got[0] < _DEPTH_0_13_2[name][line]
+    }
+    assert undecodable == {}
+    assert shallower == {}
