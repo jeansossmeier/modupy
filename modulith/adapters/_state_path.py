@@ -132,6 +132,14 @@ def _acl_lets_others_write(path: Path) -> bool:
     )
 
 
+# What moves the broker's state, for an error that asks to move it.
+_MOVE_STATE = (
+    "move the state below a directory this user or root owns with "
+    "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR "
+    "(or the sqlite_path or url that names its file)"
+)
+
+
 def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str) -> None:
     """Reject an ancestor another user could use to replace the state directory.
 
@@ -160,7 +168,8 @@ def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str)
             raise ConfigurationError(
                 f"{label} ancestor directory {directory} is owned by uid {info.st_uid}, "
                 f"neither the current user (uid {os.geteuid()}) nor root, so its owner "
-                "could replace the private directory below it; choose another path."
+                "could replace the private directory below it; have this user or root "
+                f"own it, or {_MOVE_STATE}."
             )
         mode = info.st_mode
         if mode & stat.S_ISVTX:
@@ -171,13 +180,13 @@ def _reject_shared_writable_ancestors(directories: tuple[Path, ...], label: str)
                 f"{label} ancestor directory {directory} is writable by other users "
                 f"(mode {stat.S_IMODE(mode):04o}, uid {info.st_uid}, gid {info.st_gid}) "
                 "without the sticky bit, so they could replace the private directory "
-                "below it; tighten its permissions or choose another path."
+                f"below it; remove their write access, or {_MOVE_STATE}."
             )
         if _acl_lets_others_write(directory):
             raise ConfigurationError(
                 f"{label} ancestor directory {directory} has an ACL entry giving other "
                 "users write access, so they could replace the private directory below "
-                f"it; remove the entry (getfacl {directory} lists it) or choose another path."
+                f"it; remove the entry (getfacl {directory} lists it), or {_MOVE_STATE}."
             )
 
 

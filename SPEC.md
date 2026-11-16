@@ -951,8 +951,12 @@ The supervisor ([§9.3](#93-the-supervisor)) sets both variables for every worke
   misread, say) is one line on stderr and exit 1, as under `modulith run`.
   So is a durable outbox it cannot bind once the modules are imported: an
   `outbox_url` its engine cannot use (an unknown dialect, a SQLite path that
-  would open a new, empty file) or no store bound at all. Every other error,
-  the application's and its plugins' included, keeps its traceback
+  would open a new, empty file) or no store bound at all. So is a broker URL
+  bootstrap cannot use: an unknown dialect or a driver that is not installed,
+  a Redis URL redis-py cannot parse, or a database broker SQLite file that
+  fails its check. So is any `ConfigurationError` bootstrap raises, a
+  plugin's included. Every other error, the application's and its plugins'
+  included, keeps its traceback
 - Imports that module's package. Sibling module packages it imports are
   loaded too, but a listener runs only in the worker of the module whose
   import registered it, including a module package an entry-point plugin
