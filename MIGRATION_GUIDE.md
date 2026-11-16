@@ -693,6 +693,28 @@ module that is really named `tests` or `test` stops being one: its
 and its routes are not served. Rename it before you upgrade. A `tests/`
 directory inside a module is unchanged: it is part of that module.
 
+### Upgrading from 0.13.2: shapes `use-contracts` no longer flags
+
+`use-contracts` no longer flags a few rare shapes that 0.13.2 flagged, where
+FastAPI calls nothing for the type or refuses the route, because verify
+reads every name whatever the order of statements and does not run the
+app's code. Check these by hand if you relied on 0.13.2 for them:
+
+- On every Python version: a `@dataclass` with an
+  `Annotated[Gadget, Depends()]` field that no route uses as a dependency; a
+  model base that a class decorator replaces with a plain class; a model's
+  field naming a marker (`Annotated[Gadget, S()]`) that the module, or the
+  function defining the model, imports only after the `class` statement; in
+  a `from __future__ import annotations` file, a marker rebound by a function
+  that only another file calls (`global Depends`), or by the function around
+  the one that defines the model; a marker appended to `__all__` after a
+  module in an import cycle star-imported it.
+- On Python 3.13 and older: a marker imported after the endpoint, `__init__`
+  or model field that names it, at module level, in a class body or in the
+  function defining the route; a stdlib dataclass's or `NamedTuple`'s field
+  naming a marker imported after the class; with FastAPI before 0.163, a
+  `field` that only `from fastapi.params import *` would bind.
+
 ---
 
 ## Step 6 (optional) — Process-per-module (when one module needs more CPU)

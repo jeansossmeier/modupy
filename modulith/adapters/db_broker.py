@@ -860,21 +860,21 @@ def _install_sqlite_pragmas(engine: Any, busy_timeout_ms: int, synchronous: str)
 
 
 def _missing_pool_internal() -> str | None:
-    """The first SQLAlchemy internal ``_checkin_safe_pool``'s records use that
-    this release lacks, or whose parameters differ from those its records take
-    and pass, or None: every release from 2.0.0 to 2.1.8 has them all."""
+    """What this release lacks, or has with other parameters, of the SQLAlchemy
+    internals ``_checkin_safe_pool``'s records use, as words that follow
+    "SQLAlchemy X has", or None: every release from 2.0.0 to 2.1.8 has them all."""
     import inspect
 
     from sqlalchemy.pool import AsyncAdaptedQueuePool, base
 
     record = getattr(base, "_ConnectionRecord", None)
     if record is None:
-        return "sqlalchemy.pool.base._ConnectionRecord"
+        return "no sqlalchemy.pool.base._ConnectionRecord"
     if not hasattr(AsyncAdaptedQueuePool, "_create_connection"):
-        return "Pool._create_connection"
+        return "no Pool._create_connection"
     fairy = getattr(base, "_ConnectionFairy", None)
     if fairy is None:
-        return "sqlalchemy.pool.base._ConnectionFairy"
+        return "no sqlalchemy.pool.base._ConnectionFairy"
     for cls, attribute in (
         (record, "fairy_ref"),
         (record, "dbapi_connection"),
@@ -882,7 +882,7 @@ def _missing_pool_internal() -> str | None:
         (fairy, "_connection_record"),
     ):
         if not hasattr(cls, attribute):
-            return f"{cls.__name__}.{attribute}"
+            return f"no {cls.__name__}.{attribute}"
     empty, positional = inspect.Parameter.empty, inspect.Parameter.POSITIONAL_OR_KEYWORD
     for method, defaults in (
         ("__init__", {"pool": empty, "connect": True}),
@@ -891,13 +891,24 @@ def _missing_pool_internal() -> str | None:
         ("_checkin_failed", {"err": empty, "_fairy_was_created": True}),
     ):
         function = getattr(record, method, None)
-        found = [] if function is None else inspect.signature(function).parameters.values()
+        if function is None:
+            return f"no _ConnectionRecord.{method}"
+        needed = inspect.Signature(
+            [
+                inspect.Parameter(name, positional, default=default)
+                for name, default in {"self": empty, **defaults}.items()
+            ]
+        )
+        found = [
+            p.replace(annotation=empty) for p in inspect.signature(function).parameters.values()
+        ]
         # Exactly these, as the overrides take and pass them: one more parameter
         # SQLAlchemy passes would raise TypeError in an override.
-        if [(p.name, p.kind, p.default) for p in found] != [
-            (name, positional, default) for name, default in {"self": empty, **defaults}.items()
-        ]:
-            return f"_ConnectionRecord.{method}({', '.join(defaults)})"
+        if found != list(needed.parameters.values()):
+            return (
+                f"_ConnectionRecord.{method}{inspect.Signature(found)}, "
+                f"where modupy's pool needs {needed}"
+            )
     return None
 
 
@@ -922,7 +933,7 @@ def _checkin_safe_pool() -> Any:
     missing = _missing_pool_internal()
     if missing is not None:
         logger.warning(
-            "SQLAlchemy %s has no %s, so the database broker and outbox engines use "
+            "SQLAlchemy %s has %s, so the database broker and outbox engines use "
             "SQLAlchemy's own pool: a call cancelled while that pool closes a "
             "connection can keep the connection's pool slot until garbage collection",
             sqlalchemy.__version__,
@@ -3383,6 +3394,12 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
             filename=DEFAULT_BROKER_DB_FILENAME,
             state_dir=_broker_opt(opts, "state_dir", "STATE_DIR"),
             label="database broker SQLite file",
+            move=(
+                "move the state below a directory this user or root owns with "
+                "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR, "
+                "or give the broker a database with [tool.modulith.broker_options].url "
+                "or MODULITH_BROKER_URL"
+            ),
         )
         url = URL.create("sqlite+aiosqlite", database=str(db_path))
         logger.warning(

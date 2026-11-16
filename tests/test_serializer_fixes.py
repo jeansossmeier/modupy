@@ -1737,6 +1737,66 @@ def test_rich_items_int_values_and_uuids_encode_in_fewer_calls_than_0_13_2(
     assert calls < per_item * 100, calls
 
 
+@dataclass
+class _Collections:
+    mixed: Sequence[int | str] = ()
+    maybe_lines: Sequence[_Line | None] = ()
+    ids: Mapping[str, UUID] = field(default_factory=dict)
+    prices: Mapping[str, Decimal] = field(default_factory=dict)
+    maybe_counts: Mapping[str, int | None] = field(default_factory=dict)
+    statuses: Mapping[str, _Status] = field(default_factory=dict)
+    grid: Sequence[Sequence[int]] = ()
+    dict_ids: dict[str, UUID] = field(default_factory=dict)
+    dict_prices: dict[str, Decimal] = field(default_factory=dict)
+    dict_statuses: dict[str, _Status] = field(default_factory=dict)
+
+
+@pytest.mark.parametrize(
+    ("shape", "per_item"),
+    [
+        ("mixed", 1),
+        ("maybe_lines", 6),
+        ("ids", 3),
+        ("prices", 2),
+        ("maybe_counts", 2),
+        ("statuses", 5),
+        ("grid", 1.2),
+        ("dict_ids", 8),
+        ("dict_prices", 7),
+        ("dict_statuses", 10),
+    ],
+)
+def test_items_of_the_class_their_annotation_names_encode_in_no_more_calls_than_0_13_2(
+    shape: str, per_item: float
+) -> None:
+    """``per_item`` is the fewest Python calls per item 0.13.2 made on 3.11, 3.13
+    and 3.14. Walked by annotation, each of these items cost more, up to 49 calls
+    for an ``int | str`` in a Sequence, and such an event encoded at 1.1 to 32
+    times 0.13.2's time; an item of the exact class its annotation names now
+    skips the walk."""
+    n = 100
+    ev = {
+        "mixed": _Collections(mixed=[i if i % 2 else f"s{i}" for i in range(n)]),
+        "maybe_lines": _Collections(
+            maybe_lines=[_Line(f"s{i}", i, i * 1.5) if i % 2 else None for i in range(n)]
+        ),
+        "ids": _Collections(ids={f"k{i}": UUID(int=i) for i in range(n)}),
+        "prices": _Collections(prices={f"k{i}": Decimal(i) for i in range(n)}),
+        "maybe_counts": _Collections(
+            maybe_counts={f"k{i}": i if i % 2 else None for i in range(n)}
+        ),
+        "statuses": _Collections(statuses={f"k{i}": _Status.NEW for i in range(n)}),
+        "grid": _Collections(grid=[list(range(10)) for _ in range(n // 10)]),
+        "dict_ids": _Collections(dict_ids={f"k{i}": UUID(int=i) for i in range(n)}),
+        "dict_prices": _Collections(dict_prices={f"k{i}": Decimal(i) for i in range(n)}),
+        "dict_statuses": _Collections(dict_statuses={f"k{i}": _Status.NEW for i in range(n)}),
+    }[shape]
+
+    calls = _calls_to_serialize(ev) - _calls_to_serialize(_Collections())
+
+    assert calls <= per_item * n, calls
+
+
 _DEEP_EVENT = """
 import sys
 from dataclasses import dataclass
@@ -1775,3 +1835,83 @@ def test_an_event_nested_as_deep_as_0_13_2_encoded_still_encodes(tmp_path: Path)
     )
 
     assert proc.returncode == 0, proc.stderr[-2000:]
+
+
+_DEEP_COLLECTIONS = """
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Optional
+
+from modulith.serializers import JsonEventSerializer
+
+
+@dataclass
+class InSeq:
+    a: int
+    kids: "Sequence[InSeq]" = field(default_factory=list)
+
+
+@dataclass
+class InMap:
+    a: int
+    kids: "Mapping[str, InMap]" = field(default_factory=dict)
+
+
+@dataclass
+class InSeqOpt:
+    a: int
+    kids: "Sequence[Optional[InSeqOpt]]" = field(default_factory=list)
+
+
+@dataclass
+class InMapOpt:
+    a: int
+    kids: "Mapping[str, Optional[InMapOpt]]" = field(default_factory=dict)
+
+
+sys.setrecursionlimit(1000)
+kind, depth = globals()[sys.argv[1]], int(sys.argv[2])
+node = None
+for i in range(depth):
+    if kind in (InSeq, InSeqOpt):
+        node = kind(i, [] if node is None else [node])
+    else:
+        node = kind(i, {} if node is None else {"k": node})
+ser = JsonEventSerializer(allowed_event_types=[kind])
+data = ser.serialize(node)
+print("encoded", flush=True)
+got = ser.deserialize(data, f"__main__.{kind.__name__}")
+levels = 0
+while got is not None:
+    assert type(got) is kind, type(got)
+    levels += 1
+    kids = list(got.kids.values()) if isinstance(got.kids, dict) else list(got.kids)
+    got = kids[0] if kids else None
+assert levels == depth, levels
+"""
+
+
+@pytest.mark.parametrize("kind", ["InSeq", "InMap", "InSeqOpt", "InMapOpt"])
+def test_a_chain_nested_in_sequences_or_mappings_as_deep_as_0_13_2_took_round_trips(
+    kind: str, tmp_path: Path
+) -> None:
+    """At the default recursion limit 0.13.2 took a chain of dataclasses, each
+    holding the next in a Sequence or Mapping, 495 levels deep on Python 3.12+
+    and 248 on 3.11, and handed it over as parsed JSON. Encoded and decoded by
+    annotation, through more frames a level, it stopped at 331 levels at encode
+    and 199 at decode on 3.12+, and fewer with Optional items or on 3.11, so an
+    event encode took could still fail at the consumer."""
+    depth = 495 if sys.version_info >= (3, 12) else 248
+    # The modulith this test imported, not one in the working directory.
+    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEP_COLLECTIONS, kind, str(depth)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr[-2000:]

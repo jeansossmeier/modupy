@@ -141,6 +141,20 @@ def _non_negative_finite_float(value: Any, name: str) -> float:
     return number
 
 
+# What moves a file of an SHM broker, in a refusal of a directory above it: the
+# constructor's arguments when it is built in code, the settings when from
+# configuration (the hint file's; _state_path's default for the store).
+_MOVE_DB_PATH = "give ShmBroker a db_path below a directory this user or root owns"
+_MOVE_SHM_NAME = (
+    "give ShmBroker a shm_name path below a directory this user or root owns "
+    "(a plain shm_name puts the hint file beside db_path)"
+)
+_MOVE_HINT_PATH = (
+    "move the hint file below a directory this user or root owns with "
+    "[tool.modulith.broker_options].hint_path or MODULITH_BROKER_HINT_PATH"
+)
+
+
 def _resolve_notifier_path(shm_name: str, db_path: str) -> Path:
     """Make simple names converge beside SQLite while preserving explicit paths."""
     candidate = Path(shm_name).expanduser()
@@ -249,6 +263,7 @@ class ShmBroker:
                 None,
                 filename=DEFAULT_SHM_BROKER_DB_FILENAME,
                 label="SHM SQLite database",
+                move=_MOVE_DB_PATH,
             )
         else:
             unresolved_db_path = Path(os.path.abspath(os.path.expanduser(db_path)))
@@ -258,6 +273,7 @@ class ShmBroker:
                 state_dir=unresolved_db_path.parent,
                 path=unresolved_db_path,
                 label="SHM SQLite database",
+                move=_MOVE_DB_PATH,
             )
         notifier_path = _resolve_notifier_path(shm_name, str(resolved_db_path))
         notifier_path = resolve_state_file(
@@ -267,6 +283,7 @@ class ShmBroker:
             path=notifier_path,
             create=False,
             label="SHM hint file",
+            move=_MOVE_SHM_NAME,
         )
         self._ring = ShmRing(
             notifier_path,
@@ -301,6 +318,7 @@ class ShmBroker:
             path=notifier_path,
             create=False,
             label="SHM hint file",
+            move=_MOVE_SHM_NAME,
         )
         # A hint file that outlived a store reset (SQLite files deleted, hint
         # file kept) holds a peak the new store has not reached, so every new
@@ -787,6 +805,7 @@ def _resolve_shm_paths(
         path=hint_value,
         create=False,
         label="SHM hint file",
+        move=_MOVE_HINT_PATH,
     )
     return state_dir, sqlite_path, hint_path
 

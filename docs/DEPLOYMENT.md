@@ -30,7 +30,7 @@ This guide covers scaling modupy from a single-process monolith to a distributed
 - [Health Checks and Monitoring](#health-checks-and-monitoring)
 - [Operational Playbooks](#operational-playbooks)
 - [Migration Path: Monolith → Processes → Microservices](#migration-path-monolith--processes--microservices), with [What `modulith extract` copies and checks](#what-modulith-extract-copies-and-checks)
-- [Troubleshooting](#troubleshooting)
+- [Troubleshooting](#troubleshooting), with [URLs in error messages](#urls-in-error-messages)
 - [Reference: Supervisor, Proxy, and Boundary Environment Variables](#reference-supervisor-proxy-and-boundary-environment-variables)
 - [Reference: Broker Comparison](#reference-broker-comparison)
 - [Next Steps](#next-steps)
@@ -493,8 +493,9 @@ holds for every
 connection of the store's engine, the application's own sessions on it and
 the connections it used before it created the store included, from the moment
 the store is created until it is disposed (on a pool other than SQLAlchemy's
-`AsyncAdaptedQueuePool` or `NullPool`, a WARNING says the store cannot see
-those earlier connections: create the store first there), and it
+`AsyncAdaptedQueuePool`, `NullPool`, `StaticPool`, `AssertionPool` or
+`SingletonThreadPool`, a WARNING says the store cannot see those earlier
+connections: create the store first there), and it
 costs a new connection each time a call would have taken one another loop
 opened. The new connection takes the old one's place in the pool, so the pool
 stays within `pool_size + max_overflow` and no call waits for a free
@@ -509,17 +510,31 @@ closed by SQLAlchemy when Python frees it, on whichever thread frees it, with
 a SQLAlchemy warning. SQLAlchemy sets up an engine's first connection under
 a lock that belongs to the loop opening it: a call from another loop that
 opens a connection before that setup has finished can hang, so let the
-engine's first call finish on one loop before other loops use it. psycopg
-and SQLite connections work from any loop. On every driver, SQLite included,
+engine's first call finish on one loop before other loops use it. With
+`pool_pre_ping`, the store pings a connection once per checkout, after it
+checks the connection's loop, in place of SQLAlchemy's own ping, also with
+two stores on one engine, and hands the ping back to SQLAlchemy when it is
+disposed. On a SQLAlchemy release whose pool lacks what this check reads,
+the store logs a WARNING and leaves the ping to SQLAlchemy; a driver whose
+connections do not say which loop opened them gets one WARNING and no
+check. psycopg and SQLite connections work from any loop. On every driver, SQLite included,
 the pool's wait queue belongs to the first loop that ever waited for a free
-connection. Another loop that later has to wait raises `RuntimeError: <Queue>
-is bound to a different event loop`, or stalls for up to `pool_timeout`
-before the call goes ahead. Waiting happens only once every pooled and
-overflow connection is checked out, so both depend on load. modupy logs one
-warning the first time a store call comes from a loop other than the first
-one that called the store. Keep every publish for one outbox engine on one
-loop; a pool large enough that no call ever waits avoids both, and short of
-that a larger pool only makes them rarer. `outbox.shutdown()` closes the
+connection, and another loop that later has to wait raises `RuntimeError:
+<Queue> is bound to a different event loop`, or stalls for up to
+`pool_timeout` before the call goes ahead. So the store's own calls from a
+second loop, while the first one is open, take connections from a pool of
+that loop's own, with the engine's settings, event listeners and execution
+options, and never wait on the engine's queue. Each such loop can hold up to
+`pool_size + max_overflow` more connections on the server: the store frees
+a closed loop's connections the next time it makes a pool for a loop, and
+closes the rest when it is disposed. The application's own sessions on the
+engine still share its pool, so a session that has to wait after another
+loop did raises or stalls as above. Waiting happens only once every pooled
+and overflow connection is checked out, so it depends on load. modupy logs
+one warning the first time a store call comes from a loop other than the
+first one that called the store. Keep the application's sessions on one
+engine on one loop; a pool large enough that no session ever waits avoids
+the error, and short of that a larger pool only makes it rarer. `outbox.shutdown()` closes the
 pool of the engine built from `outbox_url` before it disposes the store, so
 with asyncpg, aiomysql or asyncmy each connection, `publish_sync()`'s
 included, is closed on its own loop; for a store you bind yourself, dispose
@@ -741,7 +756,7 @@ MODULITH_BROKER_STATE_DIR=/var/lib/myapp/modulith \
   modulith run myapp.main:app --topology processes
 ```
 
-modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). On Linux, an ancestor with a POSIX ACL entry giving another user or group write access is refused too (`getfacl` lists the entries); other ACL systems are not read. The refusal names the directory and what to change: its owner, its write access or ACL entry, or `[tool.modulith.broker_options].state_dir` (`MODULITH_BROKER_STATE_DIR`) to move the state below a directory the service user or root owns. Windows has no such checks.
+modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). On Linux, an ancestor with a POSIX ACL entry giving another user or group write access is refused too (`getfacl` lists the entries); other ACL systems are not read. The refusal names the directory and what to change: its owner, its write access or ACL entry, or what moves the state below a directory the service user or root owns: `[tool.modulith.broker_options].state_dir` (`MODULITH_BROKER_STATE_DIR`), a `url` (`MODULITH_BROKER_URL`) in place of the database broker's embedded file, `hint_path` (`MODULITH_BROKER_HINT_PATH`) for an SHM hint file `hint_path` puts elsewhere, or, for an `ShmBroker` built in code, its `db_path` or `shm_name` argument. Windows has no such checks.
 
 **Set `state_dir` for the SHM broker in production.** Without it, the `shm`
 store lives in a per-user directory named after a digest of the package's
@@ -2235,6 +2250,55 @@ A process a dead worker started (a fork-started pool child, say) can outlive it 
 2. Database broker — increase concurrency: `MODULITH_BROKER_DISPATCH_CONCURRENCY=20` (default 10)
 3. Redis broker — neither knob exists; add workers instead (`[tool.modulith.workers]`)
 4. Profile with `modupy[otel]` and check span duration
+
+### URLs in error messages
+
+modupy masks a connection URL wherever it prints one, so an alert that
+matches error text holding a URL may need updating.
+
+The broker store line and `modulith migrate`'s success line mask the user
+name, the password and the whole query and fragment. For a URL that names a
+host, they keep the scheme, host, port and database:
+`migrated postgresql+psycopg://***@db.example.com:5432/app%40x?*** to head`.
+The database is percent-encoded as SQLAlchemy 2.1 writes it, on 2.0 too. A
+URL with a user name or password but no host prints as
+`<redacted broker URL>`, such as one with a socket path in its query
+(`postgresql+psycopg://app@/mydb?host=/run/pg`).
+
+Any other message that quotes a URL (`scheme://…`) prints it by these rules.
+The URL's first word runs to a space or quote; its `:` is the first `:` on
+its line. Where an `@` is looked for: the rest of the message when no `/`
+comes before that `:`, else the rest of the line.
+
+- No `:`, no `@` after the `:`, or a `/` in the first word before the `:`:
+  the first word alone is the URL. It prints as the store line prints a URL,
+  so `redis://alice@cache:6379` prints as `redis://***@cache:6379`. (When that
+  word holds another `scheme://` and an `@` follows, the third rule applies
+  instead.)
+- The user name and password print as `***` and the host stays
+  (`redis://***@cache:6379/0`) when all of these hold:
+  - the `:` is in the first word;
+  - the text before it holds no `?`, `#` or `[`;
+  - exactly one `@` follows the scheme where an `@` is looked for;
+  - the text between the `:` and that `@` can't be a port followed by words
+    (`cache:6379. Ask ops@example.com`);
+  - nor can it be a port that isn't a number, followed by a query or
+    fragment (`h:x?k=me@SECb`: no space or quote before its first `/`, `?` or
+    `#`, and a `?` or `#` from there on).
+- Otherwise the URL prints as `<redacted broker URL>`, and everything
+  through the word after the last `@` (where an `@` is looked for) is
+  dropped. So `url (redis://cache:6379) refused; contact ops@example.com`
+  prints as `url (<redacted broker URL>`.
+- The rest of the message is hidden from the first `?` or `#` after a `***@`
+  host, or after the `scheme://` of any other URL. The text up to that `?`
+  or `#` prints, then `***`.
+  - When that `?` or `#` lies inside the URL's own span, nothing after the
+    URL prints: `redis://us?er:SECa@cache:6379 failed` prints as
+    `<redacted broker URL>`.
+  - This doesn't apply when that `?` or `#` is the message's last character,
+    or comes after a later URL's scheme. So
+    `redis://cache:6379/0 refused. Is it up? Retry later` prints as
+    `redis://cache:6379/0 refused. Is it up?***`.
 
 ---
 
