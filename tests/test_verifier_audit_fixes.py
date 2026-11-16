@@ -1270,6 +1270,72 @@ def test_a_parameter_fastapi_refuses_calls_no_class_of_its_metadata(make_fake_ap
     assert "imports type(s) Gadget, Note, Stock from inventory" in violations[0].message
 
 
+def test_a_depends_last_in_the_metadata_beside_a_query_or_field_default_is_called(
+    make_fake_app,
+) -> None:
+    """FastAPI takes the metadata's ``Depends(Stock)`` when it is the last
+    marker there, beside a ``Query()`` or pydantic ``Field()`` default too, and
+    calls ``Stock``. It refuses only a ``Depends()`` default, or such a default
+    while a ``Query()``-like marker is last. Verify read every marker or
+    ``Field()`` default as a route FastAPI refuses, so it flagged ``Stock``."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends, Query
+        from pydantic import Field
+        from fakeapp.inventory.models import Gadget, Item, Stock, Tool
+
+        def a(stock: Annotated[int, Depends(Stock)] = Query()): ...
+
+        def b(tool: Annotated[int, Query(), Depends(Tool)] = Field(None)): ...
+
+        def c(gadget: Annotated[int, Depends(Gadget)] = Depends()): ...
+
+        def d(item: Annotated[int, Depends(Item), Query()] = Query()): ...
+        """,
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Gadget, Item from inventory" in violations[0].message
+
+
+def test_a_model_s_class_shortcut_beside_a_query_or_field_default_is_called(
+    make_fake_app,
+) -> None:
+    """Beside a ``Query()`` or ``Field()`` default FastAPI also builds a field
+    of the parameter's type, which pydantic takes for a model, so it calls the
+    model ``Order`` that ``Annotated[Order, Depends()]`` names; a plain class
+    such as ``Note`` it refuses as the field's type. Verify called neither."""
+    violations = _orders_violations(
+        make_fake_app,
+        """
+        from typing import Annotated
+
+        from fastapi import Depends, Query
+        from pydantic import Field
+        from fakeapp.inventory.models import Note
+        from fakeapp.inventory.schemas import Order, Receipt
+
+        def a(order: Annotated[Order, Depends()] = Query()): ...
+
+        def b(receipt: Annotated[Receipt, Depends()] = Field(None)): ...
+
+        def c(note: Annotated[Note, Depends()] = Query()): ...
+        """,
+        extra_files={
+            "inventory/schemas.py": (
+                "from pydantic import BaseModel\n\n\nclass Order(BaseModel): ...\n\n\n"
+                "class Receipt(BaseModel): ...\n"
+            )
+        },
+    )
+
+    assert len(violations) == 1
+    assert "imports type(s) Note from inventory" in violations[0].message
+
+
 def test_fastapi_calls_the_field_types_of_a_dataclass_namedtuple_or_model(make_fake_app) -> None:
     """FastAPI reads the ``__init__`` of a class used as a dependency, and a
     dataclass's, NamedTuple's or pydantic model's takes its fields. A plain
