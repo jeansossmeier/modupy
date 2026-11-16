@@ -30,7 +30,7 @@ This guide covers scaling modupy from a single-process monolith to a distributed
 - [Health Checks and Monitoring](#health-checks-and-monitoring)
 - [Operational Playbooks](#operational-playbooks)
 - [Migration Path: Monolith → Processes → Microservices](#migration-path-monolith--processes--microservices), with [What `modulith extract` copies and checks](#what-modulith-extract-copies-and-checks)
-- [Troubleshooting](#troubleshooting)
+- [Troubleshooting](#troubleshooting), with [URLs in error messages](#urls-in-error-messages)
 - [Reference: Supervisor, Proxy, and Boundary Environment Variables](#reference-supervisor-proxy-and-boundary-environment-variables)
 - [Reference: Broker Comparison](#reference-broker-comparison)
 - [Next Steps](#next-steps)
@@ -510,8 +510,14 @@ closed by SQLAlchemy when Python frees it, on whichever thread frees it, with
 a SQLAlchemy warning. SQLAlchemy sets up an engine's first connection under
 a lock that belongs to the loop opening it: a call from another loop that
 opens a connection before that setup has finished can hang, so let the
-engine's first call finish on one loop before other loops use it. psycopg
-and SQLite connections work from any loop. On every driver, SQLite included,
+engine's first call finish on one loop before other loops use it. With
+`pool_pre_ping`, the store pings a connection once per checkout, after it
+checks the connection's loop, in place of SQLAlchemy's own ping, also with
+two stores on one engine, and hands the ping back to SQLAlchemy when it is
+disposed. On a SQLAlchemy release whose pool lacks what this check reads,
+the store logs a WARNING and leaves the ping to SQLAlchemy; a driver whose
+connections do not say which loop opened them gets one WARNING and no
+check. psycopg and SQLite connections work from any loop. On every driver, SQLite included,
 the pool's wait queue belongs to the first loop that ever waited for a free
 connection, and another loop that later has to wait raises `RuntimeError:
 <Queue> is bound to a different event loop`, or stalls for up to
@@ -2244,6 +2250,55 @@ A process a dead worker started (a fork-started pool child, say) can outlive it 
 2. Database broker — increase concurrency: `MODULITH_BROKER_DISPATCH_CONCURRENCY=20` (default 10)
 3. Redis broker — neither knob exists; add workers instead (`[tool.modulith.workers]`)
 4. Profile with `modupy[otel]` and check span duration
+
+### URLs in error messages
+
+modupy masks a connection URL wherever it prints one, so an alert that
+matches error text holding a URL may need updating.
+
+The broker store line and `modulith migrate`'s success line mask the user
+name, the password and the whole query and fragment. For a URL that names a
+host, they keep the scheme, host, port and database:
+`migrated postgresql+psycopg://***@db.example.com:5432/app%40x?*** to head`.
+The database is percent-encoded as SQLAlchemy 2.1 writes it, on 2.0 too. A
+URL with a user name or password but no host prints as
+`<redacted broker URL>`, such as one with a socket path in its query
+(`postgresql+psycopg://app@/mydb?host=/run/pg`).
+
+Any other message that quotes a URL (`scheme://…`) prints it by these rules.
+The URL's first word runs to a space or quote; its `:` is the first `:` on
+its line. Where an `@` is looked for: the rest of the message when no `/`
+comes before that `:`, else the rest of the line.
+
+- No `:`, no `@` after the `:`, or a `/` in the first word before the `:`:
+  the first word alone is the URL. It prints as the store line prints a URL,
+  so `redis://alice@cache:6379` prints as `redis://***@cache:6379`. (When that
+  word holds another `scheme://` and an `@` follows, the third rule applies
+  instead.)
+- The user name and password print as `***` and the host stays
+  (`redis://***@cache:6379/0`) when all of these hold:
+  - the `:` is in the first word;
+  - the text before it holds no `?`, `#` or `[`;
+  - exactly one `@` follows the scheme where an `@` is looked for;
+  - the text between the `:` and that `@` can't be a port followed by words
+    (`cache:6379. Ask ops@example.com`);
+  - nor can it be a port that isn't a number, followed by a query or
+    fragment (`h:x?k=me@SECb`: no space or quote before its first `/`, `?` or
+    `#`, and a `?` or `#` from there on).
+- Otherwise the URL prints as `<redacted broker URL>`, and everything
+  through the word after the last `@` (where an `@` is looked for) is
+  dropped. So `url (redis://cache:6379) refused; contact ops@example.com`
+  prints as `url (<redacted broker URL>`.
+- The rest of the message is hidden from the first `?` or `#` after a `***@`
+  host, or after the `scheme://` of any other URL. The text up to that `?`
+  or `#` prints, then `***`.
+  - When that `?` or `#` lies inside the URL's own span, nothing after the
+    URL prints: `redis://us?er:SECa@cache:6379 failed` prints as
+    `<redacted broker URL>`.
+  - This doesn't apply when that `?` or `#` is the message's last character,
+    or comes after a later URL's scheme. So
+    `redis://cache:6379/0 refused. Is it up? Retry later` prints as
+    `redis://cache:6379/0 refused. Is it up?***`.
 
 ---
 
