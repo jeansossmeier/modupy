@@ -1295,7 +1295,8 @@ class PostgresPublicationStore:
         (psycopg, SQLite), a new loop takes over a closed loop's pools when
         ``_LoopPools.movable`` says it can, connections and all. The other
         pools of a closed loop are freed when the store next makes pools for
-        a loop, and all of them when it is disposed. A
+        a loop (see ``_LoopPools.terminate_idle``), and all of them when it is
+        disposed (see ``dispose``). A
         disposed store, an engine whose pool is not a queue, and a release
         without the internals these pools need (see
         ``_missing_loop_pool_internal``) use the engine's pool."""
@@ -2350,8 +2351,10 @@ class PostgresPublicationStore:
         already-disposed one). When no live store remains, unregisters the
         global after-commit listener so it stops firing on every commit in the
         host application and doesn't leak across process/test lifetimes. It
-        closes the pools the store made for its calls from other event loops;
-        the engine's own pool stays open.
+        closes the pools the store made for its calls from other event loops,
+        each connection on the loop that opened it, so a loop that is stopped
+        and not closed closes its asyncpg, aiomysql or asyncmy connections only
+        if it runs again; the engine's own pool stays open.
 
         Ordering hazard: dispose only after every session that publications
         were saved through has committed. A session that commits *after* the

@@ -532,10 +532,17 @@ pools of its own instead when a call on the closed loop had to wait for a
 connection or the loop closed with one checked out. On a SQLAlchemy or Python
 release that lacks the private internals these pools need, the store logs a
 WARNING naming the release and the internal, and its calls from every loop
-share the engine's pool, as in 0.13.2. Each such loop can hold up to
-`pool_size + max_overflow` more connections on the server: the store frees
-a closed loop's connections the next time it makes a pool for a loop, and
-closes the rest when it is disposed. The application's own sessions on the
+share the engine's pool, as in 0.13.2. Each loop other than the first can
+hold up to `pool_size + max_overflow` more connections on the server. The
+store frees the idle connections of a closed loop's pools that no loop takes
+over the next time it makes pools for a loop, and when it is disposed: their
+asyncpg and aiomysql sessions end at once, and each socket's file descriptor
+closes when Python frees it. Disposing the store also closes the idle
+connections of each open loop's pools on that loop. A running loop does so
+at once, but a loop that is stopped and not closed can still run again, so
+its asyncpg, aiomysql and asyncmy connections stay open on the server until
+it runs again or, once that loop is gone, until Python frees them; psycopg
+and SQLite ones close at once. `asyncio.run()` closes its loop. The application's own sessions on the
 engine still share its pool, so a session that has to wait after another
 loop did raises or stalls as above. Waiting happens only once every pooled
 and overflow connection is checked out, so it depends on load. modupy logs
@@ -843,10 +850,10 @@ This has two consequences:
   ownership and replaces the connection pool. The old pool's connections
   belong to the stopped loop and cannot be reused, so its idle ones are
   terminated at once: a SQLite connection stops its thread and closes its
-  database, and a PostgreSQL (asyncpg) connection ends its server session,
-  though its socket is closed only by the garbage collector. aiomysql closes a
-  connection only through its loop, so a MySQL connection's session and socket
-  wait for the garbage collector. A call submitted to a running owner that
+  database, and a PostgreSQL (asyncpg) connection ends its server session.
+  aiomysql closes a connection only through its loop, so modupy shuts a MySQL
+  connection's socket down, which ends its session. Each socket's file
+  descriptor is still closed only by the garbage collector. A call submitted to a running owner that
   stops before serving it fails with a `RuntimeError`. A call to an owner that
   keeps running but does not start it within 30 seconds fails with a
   `TimeoutError`. Neither wait is configurable. Once the owner starts a call,

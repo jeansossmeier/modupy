@@ -1737,6 +1737,70 @@ async def test_the_pools_of_other_loops_close_with_their_loop_and_with_the_store
         elsewhere.close()
 
 
+@pytest.mark.integration
+async def test_the_aiomysql_sessions_of_a_closed_loop_end_when_the_store_frees_its_pools(
+    mysql_url: str,
+) -> None:
+    """aiomysql closes a connection only through the loop that opened it. When
+    the store freed a closed loop's pools, as it next made pools for a loop or
+    was disposed, their server sessions stayed until the garbage collector
+    ran: 30 to 60 stayed after ``runtime.shutdown()`` in an application whose
+    short-lived loops called the store. The store now shuts their sockets
+    down, which ends each session at once."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.pool import NullPool
+
+    database = make_url(mysql_url).database
+    engine = create_async_engine(mysql_url, pool_size=1, max_overflow=0)
+    watcher = create_async_engine(mysql_url, poolclass=NullPool)
+
+    async def sessions_settle_at(expected: int) -> int:
+        count = -1
+        for _ in range(50):
+            async with watcher.connect() as conn:
+                count = (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM information_schema.processlist "
+                            "WHERE db = :db AND id <> CONNECTION_ID()"
+                        ),
+                        {"db": database},
+                    )
+                ).scalar_one()
+            if count == expected:
+                break
+            await asyncio.sleep(0.1)
+        return count
+
+    def on_a_short_loop() -> None:
+        thread = threading.Thread(target=asyncio.run, args=(store.count_open(),))
+        thread.start()
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    store = PostgresPublicationStore(engine=engine)
+    gc.collect()
+    gc.disable()  # the collector would end the sessions too
+    try:
+        assert await store.count_open() == 0
+        assert await sessions_settle_at(1) == 1
+        on_a_short_loop()
+        assert await sessions_settle_at(2) == 2
+        on_a_short_loop()  # frees the pools of the first short loop
+        assert await sessions_settle_at(2) == 2
+        await store.dispose()  # frees the second short loop's
+        assert await sessions_settle_at(1) == 1
+        await engine.dispose()
+        assert await sessions_settle_at(0) == 0
+    finally:
+        gc.enable()
+        await store.dispose()
+        await engine.dispose()
+        await watcher.dispose()
+
+
 async def test_a_pool_whose_idle_connections_the_store_cannot_reach_gets_a_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

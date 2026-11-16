@@ -1006,14 +1006,17 @@ async def test_calls_succeed_after_the_owning_loop_closed_and_this_loop_took_ove
     assert [row["payload"] for row in rows] == [payload] * 3
 
 
-@pytest.mark.parametrize("broker_engine", ["postgres"], indirect=True)
+@pytest.mark.parametrize("broker_engine", ["postgres", "mysql"], indirect=True)
 async def test_a_loop_takeover_ends_the_abandoned_connections_server_session_without_gc(
     broker_engine: Any,
 ) -> None:
     """asyncpg can end a server session without the closed loop its connection
-    is bound to, so the takeover must end it, not the garbage collector."""
+    is bound to, so the takeover must end it, not the garbage collector.
+    aiomysql closes only through that loop, and its session stayed until the
+    collector ran; the takeover now shuts its socket down, which ends it."""
     from sqlalchemy import text
 
+    postgres = broker_engine.dialect.name == "postgresql"
     await broker_engine.dispose()
     broker = DatabaseBroker(engine=broker_engine)
     abandoned: list[int] = []
@@ -1021,7 +1024,8 @@ async def test_a_loop_takeover_ends_the_abandoned_connections_server_session_wit
     async def first_owner() -> None:
         await broker.subscribe([_TARGET], "g")
         async with broker.engine.connect() as conn:
-            abandoned.append((await conn.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+            session = "SELECT pg_backend_pid()" if postgres else "SELECT CONNECTION_ID()"
+            abandoned.append((await conn.execute(text(session))).scalar_one())
 
     gc.collect()
     gc.disable()
@@ -1033,8 +1037,12 @@ async def test_a_loop_takeover_ends_the_abandoned_connections_server_session_wit
         async with broker.engine.connect() as conn:
             for _ in range(50):  # the server ends the session just after it is told to
                 result = await conn.execute(
-                    text("SELECT count(*) FROM pg_stat_activity WHERE pid = ANY(:pids)"),
-                    {"pids": abandoned},
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE pid = :pid"
+                        if postgres
+                        else "SELECT count(*) FROM information_schema.processlist WHERE id = :pid"
+                    ),
+                    {"pid": abandoned[0]},
                 )
                 live = result.scalar_one()
                 if live == 0:
