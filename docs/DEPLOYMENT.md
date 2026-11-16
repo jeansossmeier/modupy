@@ -478,7 +478,11 @@ the process with asyncpg. With asyncpg, aiomysql or asyncmy, the pool never
 hands a call a connection that another event loop opened: the call gets a new
 connection, and the other loop's connection is closed on that loop the next
 time that loop runs, or, if that loop is closed, dropped so that its socket
-closes when Python frees it. This holds for every
+closes when Python frees it. With aiomysql, Python then prints `Exception
+ignored in: <function Connection.__del__ ...>`, ending in `RuntimeError: Event
+loop is closed`, on stderr, because aiomysql tries to close the socket through
+its closed loop; the socket and the server session close all the same. This
+holds for every
 connection of the store's engine, the application's own sessions on it
 included, from the moment the store is created until it is disposed, and it
 costs a new connection each time a call would have taken one another loop
