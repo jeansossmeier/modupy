@@ -531,29 +531,43 @@ events to the listener, with the value unchanged:
   midnight and those on 3.11 to 3.13 raised; this release's consumers raise
   on every version (see below).
 - An event that nests itself through a union with a member other than
-  `None` (`Node | int`) and an abstract collection (`Sequence`, `Mapping`,
-  `AbstractSet`), one inside the other, directly or with more containers or
-  unions between, in a dataclass field or a `TypedDict` value (a
-  `NamedTuple` field nests as deep as in 0.13.2), deeper than the levels
+  `None` (`Node | int`) and an abstract collection (`Sequence`,
+  `MutableSequence`, `Iterable`, `Collection`, `AbstractSet`, `MutableSet`,
+  `Mapping` or `MutableMapping`, or an `OrderedDict` or `defaultdict`, which
+  decode the same way), one inside the other, directly or with more
+  containers or unions between, in a dataclass field or a `TypedDict` value
+  (a `NamedTuple` field nests as deep as in 0.13.2), deeper than the levels
   below. `serialize` raises `RecursionError` for it, not `TypeError`. 0.13.2
   wrote deeper ones and its consumers delivered the parsed JSON; this
   release decodes such items by annotation, which takes more of the stack
   per level, so a consumer could not decode a deeper one. The deepest one
   written at the default recursion limit with `serialize` called near the
   top of the stack, by the unions and containers between the class and
-  itself, not counting an `Optional`, measured up to five:
-  - On Python 3.13 and 3.14, every such event: 331 levels through two
-    (`Sequence[Node | int]`, `Sequence[Node] | int`), where 0.13.2 wrote 494
-    or 495; 248 through three (`Sequence[list[Node | int]]`, 0.13.2: 329 or
-    330; `Sequence[Node | int] | int`, 0.13.2: 494); 198 through four and
-    165 through five (0.13.2: 329 or 330).
-  - On Python 3.11, only one with two unions or more: 198 levels through
-    `Sequence[Node | int] | int` or `AbstractSet[Node | int] | int` (0.13.2:
-    246 or 247); 141 through four or five with two unions, a `Sequence` or
-    `AbstractSet` and no `Mapping` or `dict`
-    (`Sequence[list[Node | int] | int]`); and through five with three unions
-    and a collection other than a `Mapping` or `dict`, 141 beside a
-    `Mapping` or `dict` and 123 without (0.13.2: 164 for each of these).
+  itself, not counting an `Optional`, measured up to five, against the
+  deepest one 0.13.2 wrote and its consumers decoded in a process that had
+  decoded none before (they decoded no `set` or `frozenset` of an
+  `AbstractSet` at all):
+  - On Python 3.13 and 3.14, every such event: 328 levels through two
+    (`Sequence[Node | int]`, `Sequence[Node] | int`; 329 for some on 3.14),
+    245 or 246 through three (`Sequence[list[Node | int]]`,
+    `Sequence[Node | int] | int`), 196 or 197 through four and 164 through
+    five; 0.13.2: 491 or 492 levels with one container, 327 or 328 with two
+    and 246 with three.
+  - On Python 3.11, with two unions, a `Sequence`, `MutableSequence`,
+    `Iterable`, `Collection`, `AbstractSet` or `MutableSet`, and no mapping
+    (a `Mapping`, `MutableMapping`, `dict`, `OrderedDict` or `defaultdict`):
+    196 levels with one container (`Sequence[Node | int] | int`, 0.13.2:
+    245 or 246), 140 with two (`Sequence[list[Node | int] | int]`, 0.13.2:
+    163 or 164) and 109 with three
+    (`Sequence[list[list[Node | int]] | int]`, 0.13.2: 122 or 123). With
+    three unions and two containers, one of them an abstract collection, an
+    `OrderedDict` or a `defaultdict` and one not a mapping: 140 levels beside
+    a mapping and 123 without (0.13.2: 163 or 164).
+- Any other event at the deepest level 0.13.2 wrote and its consumers
+  decoded: this release writes at most one level fewer, as `serialize`
+  leaves two frames of the stack for the consumer's decode, which takes
+  more than `serialize` at some values (it tries a union's earlier members,
+  or looks a subclass tag up).
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 

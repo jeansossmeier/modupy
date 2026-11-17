@@ -7,6 +7,9 @@ still sent with 0.13.2's bytes and decodes to the documented form.
 from __future__ import annotations
 
 import abc
+import collections.abc
+import contextlib
+import functools
 import gc
 import json
 import logging
@@ -15,8 +18,9 @@ import os
 import subprocess
 import sys
 import types
+import typing
 import weakref
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import (
     Callable,
     Collection,
@@ -33,7 +37,15 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Any, DefaultDict, Protocol, TypedDict  # noqa: UP035
+from typing import (  # noqa: UP035
+    Any,
+    DefaultDict,
+    Generic,
+    NamedTuple,
+    Protocol,
+    TypedDict,
+    TypeVar,
+)
 from uuid import UUID
 
 import pytest
@@ -1071,6 +1083,25 @@ def test_a_nested_subclass_tag_builds_no_class_the_event_type_gate_refuses(
         )
 
     assert victim.read_text() == "kept"
+    assert _meta_lookups == []
+
+
+@dataclass
+class HoldsDataNamingNoSubclass:
+    item: DataBase | None = None
+
+
+def test_reading_ahead_the_subclasses_a_tag_can_build_runs_none_the_gate_refuses() -> None:
+    """Decode reads the hints of each subclass a nested tag can build before it
+    starts, as the tag lookup does, running no code of a subclass the event type gate
+    refuses (a metaclass's here), also for an event that names none of them."""
+    _meta_lookups.clear()
+
+    decoded = JsonEventSerializer(allowed_event_types=[HoldsDataNamingNoSubclass]).deserialize(
+        b'{"item":null}', _fqcn(HoldsDataNamingNoSubclass)
+    )
+
+    assert decoded == HoldsDataNamingNoSubclass()
     assert _meta_lookups == []
 
 
@@ -2250,8 +2281,8 @@ _DEPTH_0_13_2 = {
     "ListOptionalChain": (165, 247),
     "MappingOptionalChain": (247, 495),
     "DictOptionalChain": (165, 247),
-    "SequenceUnionChain": (247, 331),
-    "MappingUnionChain": (247, 331),
+    "SequenceUnionChain": (247, 330),
+    "MappingUnionChain": (247, 330),
     "UnionListChain": (165, 247),
     "OptionalListChain": (165, 247),
     "TypedDictChain": (329, 496),
@@ -2455,3 +2486,513 @@ def test_the_deepest_event_serialize_takes_decodes_for_every_union_and_container
 
     assert len(deepest) == 783
     assert {name: got for name, got in deepest.items() if got[1] != "decodes"} == {}
+
+
+# A tree whose leaf class a decode first meets at the bottom, where it reads the
+# class's hints; its source, executed afresh, is a process that has not read them yet.
+_STAMPED_TREE = """
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional, Union
+{prelude}
+
+@dataclass
+class Leaf:{extra}
+    when: {when} = None
+
+
+@dataclass
+class Tree:
+    kids: Sequence[Union[Tree, Leaf]] = ()
+"""
+
+
+def _at_each_recursion_limit(
+    attempt: Callable[[], str], prepare: Callable[[], object] = lambda: None
+) -> list[str]:
+    """Run ``attempt`` under each recursion limit from just above this call's stack
+    depth up, until it returns ``"ok"`` three times in a row; name each outcome.
+    ``prepare`` runs before each attempt, under the limit this call started with."""
+    frame: types.FrameType | None = sys._getframe()
+    depth = 0
+    while frame is not None:
+        frame, depth = frame.f_back, depth + 1
+    previous = sys.getrecursionlimit()
+    outcomes: list[str] = []
+    try:
+        for limit in range(depth + 5, depth + 2000):
+            sys.setrecursionlimit(previous)
+            prepare()
+            try:
+                sys.setrecursionlimit(limit)
+            except RecursionError:  # below this call's depth, where 3.11 counts C calls too
+                continue
+            try:
+                outcomes.append(attempt())
+            except Exception as exc:
+                outcomes.append(type(exc).__name__)
+            if outcomes[-3:] == ["ok"] * 3:
+                break
+    finally:
+        sys.setrecursionlimit(previous)
+    return outcomes
+
+
+@pytest.mark.parametrize(
+    ("prelude", "when", "extra"),
+    [
+        pytest.param("", "Optional[datetime]", "", id="annotation"),
+        # a name no import gives, read first, sends the read down its fallbacks
+        pytest.param(
+            "",
+            "Optional[datetime]",
+            "\n    note: Undefined = None",
+            id="fallback",
+            marks=pytest.mark.xfail(
+                sys.version_info >= (3, 14),
+                reason="3.14's FORWARDREF format keeps an annotation it ran out of stack "
+                "evaluating as a ForwardRef, as it keeps one that does not resolve",
+                strict=True,
+            ),
+        ),
+        pytest.param(
+            "type When = Optional[datetime]",
+            "When",
+            "",
+            id="type-alias",
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement"),
+        ),
+    ],
+)
+def test_a_consumer_out_of_stack_reading_a_class_s_hints_raises_recursion_error(
+    prelude: str, when: str, extra: str
+) -> None:
+    """Reading a class's hints, or a ``type`` alias's value, that ran out of stack
+    was taken for an annotation that does not resolve: the field went undecoded, so a
+    process decoding the class for the first time near the recursion limit, as at the
+    deepest leaf of a tree, delivered its ``datetime`` as the stored string, with no
+    error. 0.13.2 consumers did the same."""
+    source = _STAMPED_TREE.format(prelude=prelude, when=when, extra=extra)
+
+    def fresh() -> types.ModuleType:
+        for clear in typing._cleanups:  # type: ignore[attr-defined]  # cold, as in a new process
+            clear()
+        module = types.ModuleType("stamped_tree")
+        sys.modules["stamped_tree"] = module
+        exec(source, module.__dict__)
+        return module
+
+    built = fresh()
+    tree = built.Leaf(when=datetime(2024, 1, 2, 3, 4, 5))
+    for _ in range(30):
+        tree = built.Tree(kids=[tree])
+    payload = JsonEventSerializer(allowed_event_types=[built.Tree]).serialize(tree)
+
+    def attempt() -> str:
+        module = fresh()
+        got = JsonEventSerializer(allowed_event_types=[module.Tree]).deserialize(
+            payload, "stamped_tree.Tree"
+        )
+        while isinstance(got, module.Tree):
+            got = got.kids[0]
+        return "ok" if isinstance(got.when, datetime) else f"when is a {type(got.when).__name__}"
+
+    try:
+        outcomes = _at_each_recursion_limit(attempt)
+    finally:
+        sys.modules.pop("stamped_tree", None)
+    assert set(outcomes) == {"RecursionError", "ok"}, outcomes
+
+
+@dataclass
+class CheckedLeafTree:
+    kids: list[CheckedLeafTree] = field(default_factory=list)
+    stamps: Sequence[datetime | str] = ()
+
+
+def test_serialize_out_of_stack_checking_a_value_decodes_raises_recursion_error() -> None:
+    """``serialize`` decodes an untagged union item to check a consumer takes it; that
+    check running out of stack was taken for a consumer refusing the value, so an
+    event nested close to the recursion limit raised ``TypeError`` ("no consumer could
+    decode it"), not ``RecursionError``."""
+    tree = CheckedLeafTree(stamps=[datetime(2024, 1, 2)])
+    for _ in range(30):
+        tree = CheckedLeafTree(kids=[tree])
+    serializer = JsonEventSerializer(allowed_event_types=[CheckedLeafTree])
+    expected = serializer.serialize(tree)
+
+    def attempt() -> str:
+        return "ok" if serializer.serialize(tree) == expected else "other bytes"
+
+    outcomes = _at_each_recursion_limit(attempt)
+    assert set(outcomes) == {"RecursionError", "ok"}, outcomes
+
+
+# Trees whose deepest value took decode more frames than serialize took there, each
+# with a builder of its bottom and of a level around a tree.
+_DEEPEST_VALUES = """
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Union
+
+
+@dataclass
+class Base:
+    x: int = 0
+
+
+@dataclass
+class Sub(Base):
+    y: int = 0
+
+
+@dataclass
+class Leaf:
+    v: int = 0
+
+
+@dataclass
+class Bag:
+    d: dict[str, dict[str, int]] = field(default_factory=lambda: {"a": {"b": 1}})
+
+
+@dataclass
+class LeafTree:  # decode first meets Leaf at the bottom
+    kids: Sequence[Union[LeafTree, Leaf]] = ()
+
+
+@dataclass
+class SubclassTree:  # decode looks the bottom's tag up among Base's subclasses
+    kid: Union[list[SubclassTree], Base] = field(default_factory=list)
+
+
+@dataclass
+class NestedUnionTree:  # decode tries the list member of each union on an int
+    kids: Union[list[Union[Sequence[Union[NestedUnionTree, int]], int]], int] = 0
+
+
+@dataclass
+class LeafUnionTree:  # decode tries the Sequence member on the bottom's Leaf
+    kids: Union[Sequence[Union[LeafUnionTree, int]], Leaf] = field(default_factory=Leaf)
+
+
+@dataclass
+class KeptTree:  # decode keeps the Bag's dict as parsed JSON under Mapping, warning of it
+    kids: Sequence[Union[Mapping[str, Union[KeptTree, Leaf]], Bag]] = ()
+
+
+TREES = {
+    "LeafTree": (lambda: LeafTree(kids=[Leaf()]), lambda kid: LeafTree(kids=[kid])),
+    "SubclassTree": (lambda: SubclassTree(kid=Sub()), lambda kid: SubclassTree(kid=[kid])),
+    # Late, a subclass of Base created after the consumer decoded a SubclassTree
+    "LateSubclassTree": (lambda: SubclassTree(kid=Late()), lambda kid: SubclassTree(kid=[kid])),
+    "NestedUnionTree": (NestedUnionTree, lambda kid: NestedUnionTree(kids=[[kid]])),
+    "LeafUnionTree": (LeafUnionTree, lambda kid: LeafUnionTree(kids=[kid])),
+    "KeptTree": (lambda: KeptTree(kids=[Bag()]), lambda kid: KeptTree(kids=[{"k": kid}])),
+}
+"""
+
+_LATE_SUBCLASS = """
+@dataclass
+class Late(Base):
+    z: int = 0
+"""
+
+
+@pytest.mark.parametrize(
+    "tree",
+    [
+        "LeafTree",
+        "SubclassTree",
+        "LateSubclassTree",
+        "NestedUnionTree",
+        "LeafUnionTree",
+        "KeptTree",
+    ],
+)
+def test_a_new_consumer_decodes_an_event_at_the_stack_depth_serialize_wrote_it_at(
+    tree: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a process that had not decoded the event type yet, decode took more frames
+    than serialize at an event's deepest value: it read the hints of a class it first
+    met there, also a subclass created after it first decoded the event type, looked
+    a tag up among a class's subclasses, tried a union's earlier members, or logged
+    that it kept a value as parsed JSON. An event serialize wrote at a stack depth
+    then raised RecursionError in a consumer decoding it at that depth."""
+    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    monkeypatch.setitem(sys.modules, "deepest_values", types.ModuleType("deepest_values"))
+
+    def load() -> types.ModuleType:
+        module = types.ModuleType("deepest_values")
+        sys.modules["deepest_values"] = module
+        exec(_DEEPEST_VALUES, module.__dict__)
+        return module
+
+    module = load()
+    exec(_LATE_SUBCLASS, module.__dict__)
+    bottom, wrap = module.TREES[tree]
+    event = bottom()
+    for _ in range(10):
+        event = wrap(event)
+    producer = JsonEventSerializer(allowed_event_types=[type(event)])
+    payload = producer.serialize(event)
+    name = f"deepest_values.{type(event).__qualname__}"
+
+    def new_consumer() -> None:
+        consumer = load()
+        if tree == "LateSubclassTree":
+            first = consumer.SubclassTree(kid=[consumer.SubclassTree(kid=consumer.Sub())])
+            producer.deserialize(producer.serialize(first), name)
+        exec(_LATE_SUBCLASS, consumer.__dict__)
+        for clear in typing._cleanups:  # type: ignore[attr-defined]
+            clear()
+        for abstract in vars(collections.abc).values():
+            if isinstance(abstract, abc.ABCMeta):
+                abstract._abc_caches_clear()  # type: ignore[attr-defined]
+        serializers._kept_json_warned.clear()
+
+    def write() -> str:
+        return "ok" if producer.serialize(event) == payload else "other bytes"
+
+    got: list[Any] = []
+
+    def read() -> str:
+        got.append(producer.deserialize(payload, name))
+        return "ok"
+
+    written = _at_each_recursion_limit(write)
+    decoded = _at_each_recursion_limit(read, prepare=new_consumer)
+    assert set(written) == set(decoded) == {"RecursionError", "ok"}, (written, decoded)
+    more = decoded.index("ok") - written.index("ok")
+    assert more <= 0, f"a new consumer needs {more} frames more than serialize took"
+    assert producer.serialize(got[-1]) == payload
+
+
+# ---------------------------------------------------------------------------
+# Decode work grows with the event, not exponentially with its nesting
+# ---------------------------------------------------------------------------
+
+
+@dataclass(eq=False)
+class OrderedDictUnionNode:
+    kids: OrderedDict[str, OrderedDictUnionNode] | int = 0
+
+
+@dataclass(eq=False)
+class DefaultDictUnionNode:
+    kids: defaultdict[str, DefaultDictUnionNode] | int = 0
+
+
+class OrderedDictUnionDict(TypedDict, total=False):
+    kid: OrderedDict[str, OrderedDictUnionDict] | int
+
+
+class SpotPoint(NamedTuple):
+    x: int
+    y: int
+
+
+_Held = TypeVar("_Held")
+
+
+@dataclass
+class GenericCell(Generic[_Held]):
+    held: int = 0
+
+
+class CounterBesideUnionDict(TypedDict, total=False):
+    kid: Sequence[CounterBesideUnionDict | int]
+    counts: Counter[str]
+
+
+class NamedTupleBesideUnionDict(TypedDict, total=False):
+    kid: Sequence[NamedTupleBesideUnionDict | int]
+    at: SpotPoint
+
+
+class GenericBesideUnionDict(TypedDict, total=False):
+    kid: Sequence[GenericBesideUnionDict | int]
+    cell: GenericCell[int]
+
+
+class SequenceUnionDict(TypedDict, total=False):
+    kid: Sequence[SequenceUnionDict] | int
+
+
+class StrictIntUnionDict(TypedDict, total=False):
+    kid: StrictIntUnionDict | int
+    n: int
+
+
+@dataclass
+class TypedDictHolder:
+    od: OrderedDictUnionDict = field(default_factory=lambda: OrderedDictUnionDict())
+    counter: CounterBesideUnionDict = field(default_factory=lambda: CounterBesideUnionDict())
+    named: NamedTupleBesideUnionDict = field(default_factory=lambda: NamedTupleBesideUnionDict())
+    generic: GenericBesideUnionDict = field(default_factory=lambda: GenericBesideUnionDict())
+    seq: SequenceUnionDict = field(default_factory=lambda: SequenceUnionDict())
+    strict: StrictIntUnionDict = field(default_factory=lambda: StrictIntUnionDict())
+
+
+@dataclass
+class TypedDictItemsHolder:
+    items: Sequence[CounterBesideUnionDict | int] = ()
+
+
+@dataclass
+class LegacyUnionNode:
+    kids: list[LegacyUnionNode | LegacyUnionLeaf] = field(default_factory=list)
+
+
+@dataclass
+class LegacyUnionLeaf:
+    m: int = 0
+
+
+@dataclass
+class OneClassUnionNode:
+    kids: list[OneClassUnionNode] | list[int] = field(default_factory=list)
+
+
+def _nest(depth: int, leaf: Any, wrap: Callable[[Any], Any]) -> Any:
+    for _ in range(depth):
+        leaf = wrap(leaf)
+    return leaf
+
+
+_TAG = "__modulith_union_type__"
+_ENCODER = JsonEventSerializer()
+
+# Each case: the event type and its bytes at a nesting depth.
+_NESTED_UNION_ROWS: dict[str, tuple[type, Callable[[int], bytes]]] = {
+    "an OrderedDict member": (
+        OrderedDictUnionNode,
+        lambda n: _ENCODER.serialize(
+            _nest(n, OrderedDictUnionNode(), lambda x: OrderedDictUnionNode(OrderedDict(k=x)))
+        ),
+    ),
+    "a defaultdict member": (
+        DefaultDictUnionNode,
+        lambda n: _ENCODER.serialize(
+            _nest(
+                n,
+                DefaultDictUnionNode(),
+                lambda x: DefaultDictUnionNode(defaultdict(DefaultDictUnionNode, k=x)),
+            )
+        ),
+    ),
+    "a TypedDict's OrderedDict member": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(
+            TypedDictHolder(od=_nest(n, {}, lambda x: {"kid": OrderedDict(k=x)}))
+        ),
+    ),
+    "a TypedDict with a Counter beside its union": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(
+            TypedDictHolder(counter=_nest(n, {}, lambda x: {"kid": [x], "counts": Counter(a=1)}))
+        ),
+    ),
+    "a TypedDict with a NamedTuple beside its union": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(
+            TypedDictHolder(named=_nest(n, {}, lambda x: {"kid": [x], "at": SpotPoint(1, 2)}))
+        ),
+    ),
+    "a TypedDict with a generic dataclass beside its union": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(
+            TypedDictHolder(generic=_nest(n, {}, lambda x: {"kid": [x], "cell": GenericCell(1)}))
+        ),
+    ),
+    "an int where a TypedDict goes": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(TypedDictHolder(seq=_nest(n, 0, lambda x: {"kid": [x]}))),
+    ),
+    "a string where a TypedDict's int goes, stored untagged": (
+        TypedDictHolder,
+        lambda n: json.dumps(
+            {"strict": _nest(n, {"n": "7"}, lambda x: {"kid": x, "n": 0})}
+        ).encode(),
+    ),
+    "an untagged row whose deepest item no member decodes": (
+        LegacyUnionNode,
+        lambda n: json.dumps(_nest(n, {"zz": 1}, lambda x: {"kids": [x]})).encode(),
+    ),
+    "a tagged union of one class's members whose deepest item none decodes": (
+        OneClassUnionNode,
+        lambda n: json.dumps(
+            _nest(
+                n,
+                {"zz": 1},
+                lambda x: {"kids": {_TAG: f"list[{_fqcn(OneClassUnionNode)}]", "value": [x]}},
+            )
+        ).encode(),
+    ),
+}
+
+
+def _reads(monkeypatch: pytest.MonkeyPatch, run: Callable[[], object]) -> int:
+    """How many times ``run`` decodes a value or checks one against its annotation,
+    nested ones included."""
+    calls = 0
+
+    def counting(read: Callable[[Any, Any], Any]) -> Callable[[Any, Any], Any]:
+        def counted(value: Any, hint: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls > 50_000:
+                raise AssertionError(f"read a value more than {calls - 1} times")
+            return read(value, hint)
+
+        return counted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(serializers, "_coerce", counting(serializers._coerce))
+        patch.setattr(serializers, "_fits", counting(serializers._fits))
+        run()
+    return calls
+
+
+def _decode(event_type: type, data: bytes) -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[event_type])
+    with contextlib.suppress(TypeError, ValueError):  # a row no member decodes
+        serializer.deserialize(data, _fqcn(event_type))
+
+
+@pytest.mark.parametrize("case", list(_NESTED_UNION_ROWS))
+def test_decode_reads_a_nest_of_unions_once_per_level(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A union retried a member whose decode did not come back as its declared class
+    (an ``OrderedDict``, ``defaultdict``, ``Counter``, ``NamedTuple`` or generic
+    dataclass decodes as parsed JSON or a ``dict``, and a TypedDict holding one fits
+    no better), took a string where an int goes, or raised: it decoded the value a
+    second time, and so did each union around it, so the work doubled per nesting
+    level. An event of 16 such levels that serialize wrote took seconds to decode,
+    and one of 30 never finished. Each level's check of its value against its
+    annotation also walked every level below it again."""
+    event_type, build = _NESTED_UNION_ROWS[case]
+    rows = [build(depth) for depth in (6, 12, 18)]
+    reads = [_reads(monkeypatch, functools.partial(_decode, event_type, data)) for data in rows]
+    # the same number of reads per level, wherever the level is
+    assert reads[2] - reads[1] == reads[1] - reads[0], reads
+
+
+def test_serialize_checks_a_nest_of_unions_in_an_abstract_collection_once_per_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``serialize`` decodes an untagged union item of an abstract collection to check
+    a consumer takes it; through a union retried per level, that check doubled its
+    work per level too, so publishing such an event hung its producer."""
+    events = [
+        TypedDictItemsHolder([_nest(depth, {}, lambda x: {"kid": [x], "counts": Counter(a=1)})])
+        for depth in (6, 12, 18)
+    ]
+    reads = [_reads(monkeypatch, functools.partial(_ENCODER.serialize, event)) for event in events]
+    assert reads[2] - reads[1] == reads[1] - reads[0], reads
