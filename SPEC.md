@@ -375,7 +375,14 @@ Fields decode by their annotations:
   listener unchanged. An untagged value in a multi-member union (a row stored
   before union tags) decodes as the first member it decodes to with no string
   parsed into a number or `bool` (so `int | str` keeps `"7"` a string), else
-  as the first member that decodes it, and raises when none does.
+  as the first member that decodes it, and raises when none does. Decode
+  finds that member before it builds any object, so it builds each object
+  once, and the class's `__init__` and `__post_init__` get values no other
+  object got. Only when a class's own code refuses its value (raises
+  `ValueError`, `TypeError` or `ArithmeticError`) does decode build another
+  member, as 0.13.2 did, from the same parsed JSON: a list or dict that decode
+  hands over as parsed (under `Sequence[str]` or `Any`) and that code changed
+  in place reaches the next member changed.
 - A `date` field holding a `datetime` (a `datetime` is a `date`) decodes as
   that `datetime`. An Enum member whose value JSON lacks (a tuple, a
   `Decimal`) is stored in that value's JSON form and decodes back to the

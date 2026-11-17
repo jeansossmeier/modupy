@@ -569,6 +569,28 @@ events to the listener, with the value unchanged:
   more than `serialize` at some values (it tries a union's earlier members,
   or looks a subclass tag up).
 
+  A consumer decodes these depths with as much of the stack left as
+  `serialize` had, on the same Python version and recursion limit, before
+  any stack a class's own `__post_init__` or `__init__` takes as decode
+  builds the class. modulith's consumers decode 19 to 23 frames from the
+  bottom of the stack (11 to 14 on `publish_sync`'s own thread): the
+  outbox's dispatch after commit and its retry loop, and the database,
+  Redis Streams and SHM broker workers (in-memory dispatch decodes
+  nothing). A request handler's `publish` encodes about 41 frames down, so
+  its consumers have stack to spare. A script's `publish` at the top of
+  `asyncio.run`, or `publish_sync` from a thread, encodes 10 to 13 frames
+  down: when another process's retry loop delivers such an event, one up to
+  6 levels short of the deepest one `serialize` writes (8 on Python 3.11,
+  where C calls count against the limit too) can fail with `RecursionError`
+  at every attempt. A producer on Python 3.13 or 3.14 writes some events up
+  to 164 levels deeper than a consumer on 3.11 decodes (0.13.2: 82).
+  modulith keeps no more than those two frames in reserve: how much more a
+  consumer needs depends on where the application publishes, and a larger
+  reserve would cut what every producer writes, request handlers included,
+  without covering another Python version, a lower recursion limit or a
+  `deserialize` called deeper. Raise the consumer's recursion limit
+  (`sys.setrecursionlimit`), or nest such events less deep.
+
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
 - A non-dataclass event whose constructor does not accept its stored

@@ -2996,3 +2996,353 @@ def test_serialize_checks_a_nest_of_unions_in_an_abstract_collection_once_per_le
     ]
     reads = [_reads(monkeypatch, functools.partial(_ENCODER.serialize, event)) for event in events]
     assert reads[2] - reads[1] == reads[1] - reads[0], reads
+
+
+# ---------------------------------------------------------------------------
+# A union's attempts hand no class's code what another attempt built or handed it
+# ---------------------------------------------------------------------------
+
+# How many instances of each class decode builds.
+_built: Counter[str] = Counter()
+
+
+class Hue(Enum):
+    """Its member value is a tuple, which JSON writes as a list: decode asks _missing_."""
+
+    RED = (255, 0, 0)
+
+    @classmethod
+    def _missing_(cls, value: object) -> None:
+        _built["Hue"] += 1
+        return None
+
+
+@dataclass
+class Marked:
+    n: int = 0
+    hue: Hue = Hue.RED
+
+    def __post_init__(self) -> None:
+        _built["Marked"] += 1
+        self.handed = 0  # how many classes' code got this instance
+
+
+# One hint object for every class's field, as an alias gives it.
+MarkedOrList = list[Marked] | Marked
+
+
+def _mark(marked: MarkedOrList, tags: Sequence[str]) -> None:
+    """Change in place what a class was given: each Marked, and a parsed list."""
+    for each in marked if isinstance(marked, list) else [marked]:
+        each.handed += 1
+    if isinstance(tags, list):
+        tags.append("+")
+
+
+@dataclass
+class Marking:
+    marked: MarkedOrList = field(default_factory=list)
+    tags: Sequence[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        _built["Marking"] += 1
+        _mark(self.marked, self.tags)
+
+
+@dataclass(init=False)
+class MarkingByInit:
+    marked: MarkedOrList
+    tags: Sequence[str]
+
+    def __init__(self, marked: MarkedOrList, tags: Sequence[str]) -> None:
+        _built["Marking"] += 1
+        self.marked, self.tags = marked, tags
+        _mark(marked, tags)
+
+
+@dataclass
+class Refusing:
+    """Takes a Marking's fields, and refuses them once it has marked its Marked."""
+
+    marked: MarkedOrList = field(default_factory=list)
+    tags: Sequence[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        _mark(self.marked, ())
+        raise ValueError("no Refusing is sent")
+
+
+class MarkingDict(TypedDict, total=False):
+    box: Marking
+    counts: Counter[str]
+
+
+@dataclass
+class MarkingHolder:
+    first: Sequence[OrderedDict[str, Marking] | int] = ()
+    second: Sequence[int | OrderedDict[str, Marking]] = ()
+    mapping: Mapping[str, defaultdict[str, Marking] | int] = field(default_factory=dict)
+    typed: Iterable[MarkingDict | int] = ()
+    by_init: MutableSequence[OrderedDict[str, MarkingByInit] | int] = field(default_factory=list)
+    nested: Collection[Sequence[OrderedDict[str, Marking] | int] | int] = ()
+    refused: MutableMapping[str, Refusing | Marking] = field(default_factory=dict)
+    legacy: list[tuple[Marking, int] | int] = field(default_factory=list)
+
+
+def _marking() -> Marking:
+    return Marking(marked=[Marked(1)], tags=["t"])
+
+
+# Each case: the field set, a union around each Marking that retries its members.
+_MARKING_ROWS: dict[str, Callable[[], bytes]] = {
+    "an OrderedDict member, first": lambda: _ENCODER.serialize(
+        MarkingHolder(first=[OrderedDict(k=_marking())])
+    ),
+    "an OrderedDict member, second": lambda: _ENCODER.serialize(
+        MarkingHolder(second=[OrderedDict(k=_marking())])
+    ),
+    "a defaultdict member": lambda: _ENCODER.serialize(
+        MarkingHolder(mapping={"m": defaultdict(Marking, k=_marking())})
+    ),
+    "a TypedDict member with a Counter": lambda: _ENCODER.serialize(
+        MarkingHolder(typed=[MarkingDict(box=_marking(), counts=Counter(a=1))])
+    ),
+    "a class with its own __init__": lambda: _ENCODER.serialize(
+        MarkingHolder(by_init=[OrderedDict(k=MarkingByInit(marked=[Marked(1)], tags=["t"]))])
+    ),
+    "a union in a union": lambda: _ENCODER.serialize(
+        MarkingHolder(nested=[[OrderedDict(k=_marking())]])
+    ),
+    "a member whose own code refuses the value": lambda: _ENCODER.serialize(
+        MarkingHolder(refused={"m": _marking()})
+    ),
+    "a string where an int goes, stored untagged": lambda: json.dumps(
+        {"legacy": [[json.loads(_ENCODER.serialize(_marking())), "7"]]}
+    ).encode(),
+}
+
+
+def _markings(value: Any) -> list[Any]:
+    """Every Marking, MarkingByInit and Marked in a decoded value."""
+    found: list[Any] = []
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (Marking, MarkingByInit)):
+            found.append(item)
+            pending.append(item.marked)
+        elif isinstance(item, Marked):
+            found.append(item)
+        elif isinstance(item, MarkingHolder):
+            pending.extend(vars(item).values())
+        elif isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    return found
+
+
+@pytest.mark.parametrize("case", list(_MARKING_ROWS))
+def test_a_union_retrying_its_members_hands_each_class_values_no_attempt_handed_another(
+    case: str,
+) -> None:
+    """A union decodes its first member, and when the value it gets back does not fit
+    the member (an OrderedDict or defaultdict decodes as a dict, a TypedDict holding
+    one fits no better, a string stays one where an int goes), or that member's own
+    code refuses it, decodes another. The second attempt took the objects the first
+    had built and handed a class's ``__post_init__`` or ``__init__``, and the parsed
+    lists it had handed one, so a class that changes what it is given in place
+    changed them twice: a Marked got marked twice, a list two "+". An Enum's
+    ``_missing_`` still runs once for a value, as it did then."""
+    payload = _MARKING_ROWS[case]()
+    _built.clear()
+
+    decoded = JsonEventSerializer(allowed_event_types=[MarkingHolder]).deserialize(
+        payload, _fqcn(MarkingHolder)
+    )
+
+    found = _markings(decoded)
+    markings = [item for item in found if not isinstance(item, Marked)]
+    marked = [item for item in found if isinstance(item, Marked)]
+    assert len(markings) == len(marked) == 1, found
+    # the refused attempt built a Marked of its own; no other attempt built anything
+    refused = case == "a member whose own code refuses the value"
+    assert (markings[0].tags, marked[0].handed, _built) == (
+        ["t", "+", "+"],  # sent with one "+", decoded with one more
+        1,
+        {"Marking": 1, "Marked": 2 if refused else 1, "Hue": 1},
+    )
+
+
+# ---------------------------------------------------------------------------
+# A warm decode walks no subclass tree; one meeting a class defined since decodes
+# again, running no class's code twice
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Crowded:
+    n: int = 0
+
+
+@dataclass
+class Uncrowded:
+    n: int = 0
+
+
+@dataclass
+class HoldsCrowded:
+    item: Crowded = field(default_factory=Crowded)
+
+
+@dataclass
+class HoldsUncrowded:
+    item: Uncrowded = field(default_factory=Uncrowded)
+
+
+def _calls_to_decode(serializer: JsonEventSerializer, event: Any) -> int:
+    payload = serializer.serialize(event)
+    serializer.deserialize(payload, _fqcn(type(event)))
+    calls = 0
+
+    def count(frame: types.FrameType, what: str, arg: object) -> None:
+        nonlocal calls
+        calls += what in ("call", "c_call")
+
+    sys.setprofile(count)
+    try:
+        serializer.deserialize(payload, _fqcn(type(event)))
+    finally:
+        sys.setprofile(None)
+    return calls
+
+
+def test_a_warm_decode_takes_as_many_calls_however_many_subclasses_a_class_it_holds_has() -> None:
+    """Decode counted the subclasses of each class in the subclass trees it had read
+    the hints of, at every decode, to see whether one had gained a subclass: an event
+    that can hold a class with 200 subclasses took more than twice as long to decode
+    as one holding a class with none."""
+    subclasses = [make_dataclass(f"Crowd{i}", [], bases=(Crowded,)) for i in range(200)]
+    serializer = JsonEventSerializer(allowed_event_types=[HoldsCrowded, HoldsUncrowded])
+
+    crowded = _calls_to_decode(serializer, HoldsCrowded())
+    uncrowded = _calls_to_decode(serializer, HoldsUncrowded())
+
+    assert crowded == uncrowded, f"{crowded - uncrowded} calls more, {len(subclasses)} subclasses"
+
+
+_RESTARTING = """
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+
+counts = {}
+
+
+def count(name):
+    counts[name] = counts.get(name, 0) + 1
+
+
+class Hue(Enum):
+    RED = (255, 0, 0)  # JSON writes it as a list, which decode hands to _missing_
+
+    @classmethod
+    def _missing_(cls, value):
+        count("Hue")
+
+
+@dataclass
+class Counted:
+    tags: Sequence[str] = field(default_factory=list)
+    hue: Hue = Hue.RED
+
+    def __post_init__(self):
+        count("Counted")
+        if isinstance(self.tags, list):
+            self.tags.append("+")
+
+
+@dataclass
+class Refusing:
+    tags: Sequence[str] = field(default_factory=list)
+    hue: Hue = Hue.RED
+
+    def __post_init__(self):
+        count("Refusing")
+        raise ValueError("no Refusing is sent")
+
+
+@dataclass
+class Base:
+    x: int = 0
+
+
+@dataclass
+class Restarting:
+    counted: Counted = field(default_factory=Counted)
+    either: Refusing | Counted = field(default_factory=Counted)
+    later: Base = field(default_factory=Base)
+"""
+
+_LATER = """
+@dataclass
+class Later(Base):
+    y: int = 0
+"""
+
+
+def test_a_decode_meeting_a_class_defined_since_runs_each_classs_code_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A consumer that has decoded an event type meets a subclass defined since: decode
+    reads its hints near the top of the stack and decodes again, so that it goes as
+    deep as serialize does. What the first decode's classes built, refused or looked up
+    is handed back to the second, which runs none of their code again: each object is
+    built once, a list it changes in place changes once, an Enum's _missing_ runs once
+    per value, and a member that refused its value is not tried again."""
+    monkeypatch.setitem(sys.modules, "restarting", types.ModuleType("restarting"))
+
+    def load() -> types.ModuleType:
+        module = types.ModuleType("restarting")
+        sys.modules["restarting"] = module
+        exec(_RESTARTING, module.__dict__)
+        return module
+
+    producer = load()
+    exec(_LATER, producer.__dict__)
+    wire = json.loads(
+        JsonEventSerializer(allowed_event_types=["restarting.Restarting"]).serialize(
+            producer.Restarting(
+                counted=producer.Counted(tags=["t"]),
+                either=producer.Counted(tags=["e"]),
+                later=producer.Later(y=1),
+            )
+        )
+    )
+    wire["either"] = wire["either"]["value"]  # stored untagged, as before union tags
+    payload = json.dumps(wire).encode()
+    consumer = load()
+    serializer = JsonEventSerializer(allowed_event_types=["restarting.Restarting"])
+    serializer.deserialize(serializer.serialize(consumer.Restarting()), "restarting.Restarting")
+    exec(_LATER, consumer.__dict__)
+    consumer.counts.clear()
+    read_ahead = serializers._read_hints_ahead
+    reads: list[type] = []
+
+    def reading_ahead(cls: type, *args: Any, **kwargs: Any) -> None:
+        reads.append(cls)
+        read_ahead(cls, *args, **kwargs)
+
+    monkeypatch.setattr(serializers, "_read_hints_ahead", reading_ahead)
+
+    decoded = serializer.deserialize(payload, "restarting.Restarting")
+
+    assert len(reads) == 2, "decode did not start again"  # before decoding, and again
+    assert type(decoded.later) is consumer.Later
+    assert (decoded.counted.tags, decoded.either.tags, consumer.counts) == (
+        ["t", "+", "+"],  # sent with one "+", decoded with one more
+        ["e", "+", "+"],
+        {"Counted": 2, "Refusing": 1, "Hue": 2},
+    )
