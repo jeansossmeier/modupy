@@ -376,13 +376,17 @@ Fields decode by their annotations:
   before union tags) decodes as the first member it decodes to with no string
   parsed into a number or `bool` (so `int | str` keeps `"7"` a string), else
   as the first member that decodes it, and raises when none does. Decode
-  finds that member before it builds any object, so it builds each object
-  once, and the class's `__init__` and `__post_init__` get values no other
-  object got. Only when a class's own code refuses its value (raises
-  `ValueError`, `TypeError` or `ArithmeticError`) does decode build another
-  member, as 0.13.2 did, from the same parsed JSON: a list or dict that decode
-  hands over as parsed (under `Sequence[str]` or `Any`) and that code changed
-  in place reaches the next member changed.
+  finds that member before it builds any object, running no class's code,
+  then builds the value once, as that member, so each object is built once
+  and the class's `__init__` and `__post_init__` get values no other object
+  got. When that member's own code refuses the value (raises `ValueError`,
+  `TypeError` or `ArithmeticError`), that is the value's error, and no other
+  member is tried, where 0.13.2 built the next one: an abstract collection or
+  `TypedDict` holding the value reaches the listener as its parsed JSON, with
+  a WARNING, and anywhere else (a row stored before 0.9.0, which wrote no
+  union tags) the error propagates and the consumer dead-letters the row. Two
+  classes with the same fields that only their own code tells apart are told
+  apart by their tag in a `list`, a `dict` or a union field.
 - A `date` field holding a `datetime` (a `datetime` is a `date`) decodes as
   that `datetime`. An Enum member whose value JSON lacks (a tuple, a
   `Decimal`) is stored in that value's JSON form and decodes back to the
@@ -421,6 +425,14 @@ Fields decode by their annotations:
   `Optional[float]` field, and under `Any`, `object` or no annotation (at any
   depth) or in a dict under an annotated class that is not a dataclass, which
   decode hands over as is, it is sent as before.
+- An event that nests lists and dicts more than 200 deep, the event's own
+  dict counted, makes `serialize` raise `TypeError` naming the event type and
+  the field. One 200 deep takes at most about 610 frames to encode or decode,
+  so a consumer decodes the deepest event `serialize` writes with 350 of the
+  default 1,000 frames used already, on any Python version and in a process
+  meeting its classes first. Decode sets no such limit: a row an older
+  release wrote deeper decodes while the stack lasts, and raises
+  `RecursionError` past it.
 - A dict key, which JSON always writes as a string, decodes by the key
   annotation: `int`, `float` and `bool` keys parse back, a union key takes
   the first member that decodes it (so a key changes type where an earlier

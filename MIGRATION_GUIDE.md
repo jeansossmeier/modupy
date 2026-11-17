@@ -530,66 +530,23 @@ events to the listener, with the value unchanged:
   field, item or key. 0.13.2 consumers on Python 3.14 delivered the next
   midnight and those on 3.11 to 3.13 raised; this release's consumers raise
   on every version (see below).
-- An event that nests itself through a union with a member other than
-  `None` (`Node | int`) and an abstract collection (`Sequence`,
-  `MutableSequence`, `Iterable`, `Collection`, `AbstractSet`, `MutableSet`,
-  `Mapping` or `MutableMapping`, or an `OrderedDict` or `defaultdict`, which
-  decode the same way), one inside the other, directly or with more
-  containers or unions between, in a dataclass field or a `TypedDict` value
-  (a `NamedTuple` field nests as deep as in 0.13.2), deeper than the levels
-  below. `serialize` raises `RecursionError` for it, not `TypeError`. 0.13.2
-  wrote deeper ones and its consumers delivered the parsed JSON; this
-  release decodes such items by annotation, which takes more of the stack
-  per level, so a consumer could not decode a deeper one. The deepest one
-  written at the default recursion limit with `serialize` called near the
-  top of the stack, by the unions and containers between the class and
-  itself, not counting an `Optional`, measured up to five, against the
-  deepest one 0.13.2 wrote and its consumers decoded in a process that had
-  decoded none before (they decoded no `set` or `frozenset` of an
-  `AbstractSet` at all):
-  - On Python 3.13 and 3.14, every such event: 328 levels through two
-    (`Sequence[Node | int]`, `Sequence[Node] | int`; 329 for some on 3.14),
-    245 or 246 through three (`Sequence[list[Node | int]]`,
-    `Sequence[Node | int] | int`), 196 or 197 through four and 164 through
-    five; 0.13.2: 491 or 492 levels with one container, 327 or 328 with two
-    and 246 with three.
-  - On Python 3.11, with two unions, a `Sequence`, `MutableSequence`,
-    `Iterable`, `Collection`, `AbstractSet` or `MutableSet`, and no mapping
-    (a `Mapping`, `MutableMapping`, `dict`, `OrderedDict` or `defaultdict`):
-    196 levels with one container (`Sequence[Node | int] | int`, 0.13.2:
-    245 or 246), 140 with two (`Sequence[list[Node | int] | int]`, 0.13.2:
-    163 or 164) and 109 with three
-    (`Sequence[list[list[Node | int]] | int]`, 0.13.2: 122 or 123). With
-    three unions and two containers, one of them an abstract collection, an
-    `OrderedDict` or a `defaultdict` and one not a mapping: 140 levels beside
-    a mapping and 123 without (0.13.2: 163 or 164).
-- Any other event at the deepest level 0.13.2 wrote and its consumers
-  decoded: this release writes at most one level fewer, as `serialize`
-  leaves two frames of the stack for the consumer's decode, which takes
-  more than `serialize` at some values (it tries a union's earlier members,
-  or looks a subclass tag up).
-
-  A consumer decodes these depths with as much of the stack left as
-  `serialize` had, on the same Python version and recursion limit, before
-  any stack a class's own `__post_init__` or `__init__` takes as decode
-  builds the class. modulith's consumers decode 19 to 23 frames from the
-  bottom of the stack (11 to 14 on `publish_sync`'s own thread): the
-  outbox's dispatch after commit and its retry loop, and the database,
-  Redis Streams and SHM broker workers (in-memory dispatch decodes
-  nothing). A request handler's `publish` encodes about 41 frames down, so
-  its consumers have stack to spare. A script's `publish` at the top of
-  `asyncio.run`, or `publish_sync` from a thread, encodes 10 to 13 frames
-  down: when another process's retry loop delivers such an event, one up to
-  6 levels short of the deepest one `serialize` writes (8 on Python 3.11,
-  where C calls count against the limit too) can fail with `RecursionError`
-  at every attempt. A producer on Python 3.13 or 3.14 writes some events up
-  to 164 levels deeper than a consumer on 3.11 decodes (0.13.2: 82).
-  modulith keeps no more than those two frames in reserve: how much more a
-  consumer needs depends on where the application publishes, and a larger
-  reserve would cut what every producer writes, request handlers included,
-  without covering another Python version, a lower recursion limit or a
-  `deserialize` called deeper. Raise the consumer's recursion limit
-  (`sys.setrecursionlimit`), or nest such events less deep.
+- An event that nests lists and dicts more than 200 deep, the event's own
+  dict counted. `serialize` raises `TypeError` for it, naming the event type
+  and the field, or `RecursionError` where encoding it runs out of stack
+  first. For a class
+  that nests itself, 200 is the event and 199 more below it through an
+  `Optional[Node]` field (a dict a level), 99 more through a `list`,
+  `Sequence`, `dict` or `Mapping` of it, also with a `Node | int` union in a
+  `Sequence` (a list or dict and the node's dict a level), and 66 more
+  through a `list[Node | int]` (a list, the union tag's dict and the node's
+  dict a level). 0.13.2 wrote events as deep as its stack went, about 490
+  levels at most, and its consumers decoded them while their stack lasted,
+  or failed every attempt. Decode sets no limit, so a row 0.13.2 wrote
+  deeper still decodes on this release while the stack lasts, but the event
+  it decodes to cannot be published again. An event 200 deep takes at most
+  606 frames to encode and 536 to decode on Python 3.11 (402 on 3.12 to
+  3.14), so a consumer decodes it with 350 of the default 1,000 frames used,
+  on any Python version and in a process meeting its classes first.
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
@@ -696,6 +653,17 @@ Rows already stored decode as before, except:
   (it always named the first member of one class) decodes as `["1", "2"]`
   instead of `[1, 2]`. An untagged value no member decodes raises instead of
   reaching the listener raw.
+- An untagged union value is built once, as the member decode picks for it
+  before any class's code runs. When that member's own `__post_init__` or
+  `__init__` refuses it (raises `ValueError`, `TypeError` or
+  `ArithmeticError`), no other member is tried, where 0.13.2 built the next
+  one. Inside an abstract collection or a `TypedDict`, whose union items
+  carry no tag, the collection reaches the listener as its parsed JSON, as
+  0.13.2 delivered it, with one WARNING per annotation. In a row stored
+  before 0.9.0, which wrote no union tags, the consumer raises that error and
+  dead-letters the row: drain such rows on 0.13.2 before upgrading. Two
+  classes with the same fields that only their own code tells apart are told
+  apart by their tag in a `list`, a `dict` or a union field.
 - The `"null"` key of a `dict[Optional[int], X]` (a `None` key, as JSON
   writes it) decodes as `None`, where 0.13.2 delivered the string `"null"`.
 - A key a `Decimal` member of a union or `Optional` key type cannot parse
