@@ -361,7 +361,7 @@ def _unwrap_alias(hint: Any) -> Any:
     ``_hint_tag``: stored union tags name a ``NewType`` member by its repr.
     An alias whose lazy value cannot be evaluated (a ``TYPE_CHECKING``-only
     name) or that cycles back to itself stays opaque, so its field is not
-    coerced.
+    coerced; running out of stack evaluating it raises ``RecursionError``.
     """
     if type(hint) in _NEVER_ALIASES:
         return hint
@@ -373,6 +373,8 @@ def _unwrap_alias(hint: Any) -> Any:
         elif type(hint).__name__ == "TypeAliasType":  # typing's or typing_extensions'
             try:
                 hint = hint.__value__
+            except RecursionError:
+                raise
             except Exception:
                 return hint
         else:
@@ -723,7 +725,9 @@ def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
     token = _decode_memo.set({})
     try:
         _coerce(encoded, hint)
-    except Exception as exc:  # whatever the decode raises, the refusal is a TypeError
+    except RecursionError:
+        raise  # no refusal: a consumer at this stack depth runs out of stack too
+    except Exception as exc:  # whatever else the decode raises, the refusal is a TypeError
         raise _RefusedValue(
             f"{type(obj).__qualname__} {obj!r}",
             f"no consumer could decode it as {_hint_name(hint)} ({exc})",
@@ -1386,13 +1390,17 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
     from its own ``__dict__``, so a subclass never sees its base's), and the
     returned dict is then shared, so callers must not change it. A fallback
     result is not cached, so a name defined later still resolves on the next
-    call.
+    call. Running out of stack is no annotation that fails to resolve: it
+    raises ``RecursionError``, where a field read with no hint would decode as
+    its stored JSON.
     """
     cached: dict[str, Any] | None = getattr(obj, "__dict__", {}).get(_HINTS_ATTR)
     if cached is not None:
         return cached
     try:
         resolved = typing.get_type_hints(obj)
+    except RecursionError:
+        raise
     except Exception:
         pass
     else:
@@ -1408,8 +1416,13 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
         # in its dict, so the per-annotation fallback below finds nothing;
         # FORWARDREF turns each unresolvable name into a ForwardRef (which
         # ``_coerce`` leaves alone) and keeps the rest.
-        with contextlib.suppress(Exception):
+        try:
             partial = typing.get_type_hints(obj, format=annotationlib.Format.FORWARDREF)
+        except RecursionError:
+            raise
+        except Exception:
+            pass
+        else:
             return {name: hint for name, hint in partial.items() if name != "return"}
 
     if isinstance(obj, type):
@@ -1438,6 +1451,8 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
                 continue
             try:
                 hints[name] = eval(annotation, dict(globalns))
+            except RecursionError:
+                raise
             except Exception:
                 hints[name] = None  # unresolvable → leave this field uncoerced
     return hints

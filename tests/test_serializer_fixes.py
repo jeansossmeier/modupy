@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import types
+import typing
 import weakref
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import (
@@ -2465,6 +2466,144 @@ def test_the_deepest_event_serialize_takes_decodes_for_every_union_and_container
 
     assert len(deepest) == 783
     assert {name: got for name, got in deepest.items() if got[1] != "decodes"} == {}
+
+
+# A tree whose leaf class a decode first meets at the bottom, where it reads the
+# class's hints; its source, executed afresh, is a process that has not read them yet.
+_STAMPED_TREE = """
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional, Union
+{prelude}
+
+@dataclass
+class Leaf:{extra}
+    when: {when} = None
+
+
+@dataclass
+class Tree:
+    kids: Sequence[Union[Tree, Leaf]] = ()
+"""
+
+
+def _at_each_recursion_limit(attempt: Callable[[], str]) -> list[str]:
+    """Run ``attempt`` under each recursion limit from just above this call's stack
+    depth up, until it returns ``"ok"`` three times in a row; name each outcome."""
+    frame: types.FrameType | None = sys._getframe()
+    depth = 0
+    while frame is not None:
+        frame, depth = frame.f_back, depth + 1
+    previous = sys.getrecursionlimit()
+    outcomes: list[str] = []
+    try:
+        for limit in range(depth + 5, depth + 2000):
+            try:
+                sys.setrecursionlimit(limit)
+            except RecursionError:  # below this call's depth, where 3.11 counts C calls too
+                continue
+            try:
+                outcomes.append(attempt())
+            except Exception as exc:
+                outcomes.append(type(exc).__name__)
+            if outcomes[-3:] == ["ok"] * 3:
+                break
+    finally:
+        sys.setrecursionlimit(previous)
+    return outcomes
+
+
+@pytest.mark.parametrize(
+    ("prelude", "when", "extra"),
+    [
+        pytest.param("", "Optional[datetime]", "", id="annotation"),
+        # a name no import gives, read first, sends the read down its fallbacks
+        pytest.param(
+            "",
+            "Optional[datetime]",
+            "\n    note: Undefined = None",
+            id="fallback",
+            marks=pytest.mark.xfail(
+                sys.version_info >= (3, 14),
+                reason="3.14's FORWARDREF format keeps an annotation it ran out of stack "
+                "evaluating as a ForwardRef, as it keeps one that does not resolve",
+                strict=True,
+            ),
+        ),
+        pytest.param(
+            "type When = Optional[datetime]",
+            "When",
+            "",
+            id="type-alias",
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement"),
+        ),
+    ],
+)
+def test_a_consumer_out_of_stack_reading_a_class_s_hints_raises_recursion_error(
+    prelude: str, when: str, extra: str
+) -> None:
+    """Reading a class's hints, or a ``type`` alias's value, that ran out of stack
+    was taken for an annotation that does not resolve: the field went undecoded, so a
+    process decoding the class for the first time near the recursion limit, as at the
+    deepest leaf of a tree, delivered its ``datetime`` as the stored string, with no
+    error. 0.13.2 consumers did the same."""
+    source = _STAMPED_TREE.format(prelude=prelude, when=when, extra=extra)
+
+    def fresh() -> types.ModuleType:
+        for clear in typing._cleanups:  # type: ignore[attr-defined]  # cold, as in a new process
+            clear()
+        module = types.ModuleType("stamped_tree")
+        sys.modules["stamped_tree"] = module
+        exec(source, module.__dict__)
+        return module
+
+    built = fresh()
+    tree = built.Leaf(when=datetime(2024, 1, 2, 3, 4, 5))
+    for _ in range(30):
+        tree = built.Tree(kids=[tree])
+    payload = JsonEventSerializer(allowed_event_types=[built.Tree]).serialize(tree)
+
+    def attempt() -> str:
+        module = fresh()
+        got = JsonEventSerializer(allowed_event_types=[module.Tree]).deserialize(
+            payload, "stamped_tree.Tree"
+        )
+        while isinstance(got, module.Tree):
+            got = got.kids[0]
+        return "ok" if isinstance(got.when, datetime) else f"when is a {type(got.when).__name__}"
+
+    try:
+        outcomes = _at_each_recursion_limit(attempt)
+    finally:
+        sys.modules.pop("stamped_tree", None)
+    assert set(outcomes) == {"RecursionError", "ok"}, outcomes
+
+
+@dataclass
+class CheckedLeafTree:
+    kids: list[CheckedLeafTree] = field(default_factory=list)
+    stamps: Sequence[datetime | str] = ()
+
+
+def test_serialize_out_of_stack_checking_a_value_decodes_raises_recursion_error() -> None:
+    """``serialize`` decodes an untagged union item to check a consumer takes it; that
+    check running out of stack was taken for a consumer refusing the value, so an
+    event nested close to the recursion limit raised ``TypeError`` ("no consumer could
+    decode it"), not ``RecursionError``."""
+    tree = CheckedLeafTree(stamps=[datetime(2024, 1, 2)])
+    for _ in range(30):
+        tree = CheckedLeafTree(kids=[tree])
+    serializer = JsonEventSerializer(allowed_event_types=[CheckedLeafTree])
+    expected = serializer.serialize(tree)
+
+    def attempt() -> str:
+        return "ok" if serializer.serialize(tree) == expected else "other bytes"
+
+    outcomes = _at_each_recursion_limit(attempt)
+    assert set(outcomes) == {"RecursionError", "ok"}, outcomes
 
 
 # ---------------------------------------------------------------------------
