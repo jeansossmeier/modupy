@@ -3172,3 +3172,177 @@ def test_a_union_retrying_its_members_hands_each_class_values_no_attempt_handed_
         1,
         {"Marking": 1, "Marked": 2 if refused else 1, "Hue": 1},
     )
+
+
+# ---------------------------------------------------------------------------
+# A warm decode walks no subclass tree; one meeting a class defined since decodes
+# again, running no class's code twice
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Crowded:
+    n: int = 0
+
+
+@dataclass
+class Uncrowded:
+    n: int = 0
+
+
+@dataclass
+class HoldsCrowded:
+    item: Crowded = field(default_factory=Crowded)
+
+
+@dataclass
+class HoldsUncrowded:
+    item: Uncrowded = field(default_factory=Uncrowded)
+
+
+def _calls_to_decode(serializer: JsonEventSerializer, event: Any) -> int:
+    payload = serializer.serialize(event)
+    serializer.deserialize(payload, _fqcn(type(event)))
+    calls = 0
+
+    def count(frame: types.FrameType, what: str, arg: object) -> None:
+        nonlocal calls
+        calls += what in ("call", "c_call")
+
+    sys.setprofile(count)
+    try:
+        serializer.deserialize(payload, _fqcn(type(event)))
+    finally:
+        sys.setprofile(None)
+    return calls
+
+
+def test_a_warm_decode_takes_as_many_calls_however_many_subclasses_a_class_it_holds_has() -> None:
+    """Decode counted the subclasses of each class in the subclass trees it had read
+    the hints of, at every decode, to see whether one had gained a subclass: an event
+    that can hold a class with 200 subclasses took more than twice as long to decode
+    as one holding a class with none."""
+    subclasses = [make_dataclass(f"Crowd{i}", [], bases=(Crowded,)) for i in range(200)]
+    serializer = JsonEventSerializer(allowed_event_types=[HoldsCrowded, HoldsUncrowded])
+
+    crowded = _calls_to_decode(serializer, HoldsCrowded())
+    uncrowded = _calls_to_decode(serializer, HoldsUncrowded())
+
+    assert crowded == uncrowded, f"{crowded - uncrowded} calls more, {len(subclasses)} subclasses"
+
+
+_RESTARTING = """
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+
+counts = {}
+
+
+def count(name):
+    counts[name] = counts.get(name, 0) + 1
+
+
+class Hue(Enum):
+    RED = (255, 0, 0)  # JSON writes it as a list, which decode hands to _missing_
+
+    @classmethod
+    def _missing_(cls, value):
+        count("Hue")
+
+
+@dataclass
+class Counted:
+    tags: Sequence[str] = field(default_factory=list)
+    hue: Hue = Hue.RED
+
+    def __post_init__(self):
+        count("Counted")
+        if isinstance(self.tags, list):
+            self.tags.append("+")
+
+
+@dataclass
+class Refusing:
+    tags: Sequence[str] = field(default_factory=list)
+    hue: Hue = Hue.RED
+
+    def __post_init__(self):
+        count("Refusing")
+        raise ValueError("no Refusing is sent")
+
+
+@dataclass
+class Base:
+    x: int = 0
+
+
+@dataclass
+class Restarting:
+    counted: Counted = field(default_factory=Counted)
+    either: Refusing | Counted = field(default_factory=Counted)
+    later: Base = field(default_factory=Base)
+"""
+
+_LATER = """
+@dataclass
+class Later(Base):
+    y: int = 0
+"""
+
+
+def test_a_decode_meeting_a_class_defined_since_runs_each_classs_code_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A consumer that has decoded an event type meets a subclass defined since: decode
+    reads its hints near the top of the stack and decodes again, so that it goes as
+    deep as serialize does. What the first decode's classes built, refused or looked up
+    is handed back to the second, which runs none of their code again: each object is
+    built once, a list it changes in place changes once, an Enum's _missing_ runs once
+    per value, and a member that refused its value is not tried again."""
+    monkeypatch.setitem(sys.modules, "restarting", types.ModuleType("restarting"))
+
+    def load() -> types.ModuleType:
+        module = types.ModuleType("restarting")
+        sys.modules["restarting"] = module
+        exec(_RESTARTING, module.__dict__)
+        return module
+
+    producer = load()
+    exec(_LATER, producer.__dict__)
+    wire = json.loads(
+        JsonEventSerializer(allowed_event_types=["restarting.Restarting"]).serialize(
+            producer.Restarting(
+                counted=producer.Counted(tags=["t"]),
+                either=producer.Counted(tags=["e"]),
+                later=producer.Later(y=1),
+            )
+        )
+    )
+    wire["either"] = wire["either"]["value"]  # stored untagged, as before union tags
+    payload = json.dumps(wire).encode()
+    consumer = load()
+    serializer = JsonEventSerializer(allowed_event_types=["restarting.Restarting"])
+    serializer.deserialize(serializer.serialize(consumer.Restarting()), "restarting.Restarting")
+    exec(_LATER, consumer.__dict__)
+    consumer.counts.clear()
+    read_ahead = serializers._read_hints_ahead
+    reads: list[type] = []
+
+    def reading_ahead(cls: type, *args: Any, **kwargs: Any) -> None:
+        reads.append(cls)
+        read_ahead(cls, *args, **kwargs)
+
+    monkeypatch.setattr(serializers, "_read_hints_ahead", reading_ahead)
+
+    decoded = serializer.deserialize(payload, "restarting.Restarting")
+
+    assert len(reads) == 2, "decode did not start again"  # before decoding, and again
+    assert type(decoded.later) is consumer.Later
+    assert (decoded.counted.tags, decoded.either.tags, consumer.counts) == (
+        ["t", "+", "+"],  # sent with one "+", decoded with one more
+        ["e", "+", "+"],
+        {"Counted": 2, "Refusing": 1, "Hue": 2},
+    )

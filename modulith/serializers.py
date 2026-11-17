@@ -672,6 +672,30 @@ class _Shadow:
         self.cls = cls
 
 
+# The _decode_memo key that, during deserialize, holds what each class's code gave decode
+# (an instance, an Enum member, or a _Raised error), with the key decode met it by and
+# the JSON value that key has the id of, in order: a list while decode may still start
+# again (see _HintsUnread), then that list by key, for the second decode to take
+# instead of running that code again.
+_CLASS_RESULTS: tuple[int, ...] = ()
+
+
+class _Raised:
+    """An error a class's code raised, as ``_CLASS_RESULTS`` keeps it."""
+
+    __slots__ = ("exc",)
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+
+class _HintsUnread(BaseException):
+    """Raised during deserialize where decode meets a class whose hints it has not read:
+    reading them takes frames, so deserialize reads them near the top of the stack and
+    decodes again. Not an ``Exception``, so no handler of decode's takes it for an error
+    of the value."""
+
+
 def _refuses_keywords(cls: type, names: Iterable[str]) -> bool:
     """Whether ``cls(**dict.fromkeys(names))`` fails binding the keywords to its
     ``__init__`` before any code of ``cls`` runs: under type's own ``__call__`` and
@@ -709,22 +733,37 @@ def _refuses_keywords(cls: type, names: Iterable[str]) -> bool:
 def _enum_call(hint: Any, value: Any, arg: Any) -> Any:
     """``hint(arg)``, ``arg`` read from the JSON ``value``. Code of ``hint`` (its
     ``_missing_``) may run in it, so what a dry run's call gave (see ``_dry_run``) is
-    kept in ``_decode_memo`` for the decode after it, which then runs none."""
+    kept in ``_decode_memo`` for the decode after it, and what any other call gave in
+    ``_CLASS_RESULTS`` for the decode deserialize may start again: neither runs it again."""
     memo = _decode_memo.get()
     key = (id(value), id(hint), id(type(arg)))  # a string's hint(s) and hint(int(s)) apart
     known = None if memo is None else memo.get(key)
-    if known is None:
-        try:
-            known = (True, hint(arg), value, hint)
-        except (ValueError, TypeError, ArithmeticError) as exc:
-            if memo is None or not _dry_run.get():
+    if known is not None:
+        got = known[0]
+    else:
+        dry = _dry_run.get()
+        found = None if memo is None else memo.get(_CLASS_RESULTS)
+        results = None if found is None else found[0]
+        given = results.get(key) if type(results) is dict and not dry else None
+        if not given:
+            try:
+                got = hint(arg)
+            except (ValueError, TypeError, ArithmeticError) as exc:
+                got = _Raised(exc)
+                if dry and memo is not None:
+                    memo[key] = (got, value)
+                elif type(results) is list:
+                    results.append((key, got, value))
                 raise
-            known = (False, exc.with_traceback(None), value, hint)
-        if memo is not None and _dry_run.get():
-            memo[key] = known
-    if known[0]:
-        return known[1]
-    raise known[1]
+            if dry and memo is not None:
+                memo[key] = (got, value)
+            elif type(results) is list:
+                results.append((key, got, value))
+            return got
+        got = given.pop()
+    if type(got) is _Raised:
+        raise got.exc.with_traceback(None)
+    return got
 
 
 def _coerce_int(value: Any) -> Any:
@@ -806,7 +845,7 @@ def _hint_name(hint: Any) -> str:
 def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
     """Refuse ``obj`` when the decode of ``hint`` rejects ``encoded``, its JSON form."""
     token = _decode_memo.set({})
-    dry = _dry_run.set(False)
+    dry = _dry_run.set(False) if _dry_run.get() else None
     try:
         _coerce(encoded, hint)
     except RecursionError:
@@ -817,7 +856,8 @@ def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
             f"no consumer could decode it as {_hint_name(hint)} ({exc})",
         ) from None
     finally:
-        _dry_run.reset(dry)
+        if dry is not None:
+            _dry_run.reset(dry)
         _decode_memo.reset(token)
 
 
@@ -1486,6 +1526,8 @@ def _event_type_name(event_type: str | type) -> str:
 # refer to (a dataclass with a field of its own type).
 _HINTS_ATTR = "__modulith_type_hints__"
 _PLAN_ATTR = "__modulith_encode_plan__"
+# The classes whose hints do not all resolve, which are read again where met.
+_partly_hinted: weakref.WeakSet[type] = weakref.WeakSet()
 
 
 def _safe_type_hints(obj: Any) -> dict[str, Any]:
@@ -1505,11 +1547,17 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
     result is not cached, so a name defined later still resolves on the next
     call. Running out of stack is no annotation that fails to resolve: it
     raises ``RecursionError``, where a field read with no hint would decode as
-    its stored JSON.
+    its stored JSON. During deserialize's first decode, a class with no hints
+    cached and none that failed to resolve raises ``_HintsUnread``.
     """
     cached: dict[str, Any] | None = getattr(obj, "__dict__", {}).get(_HINTS_ATTR)
     if cached is not None:
         return cached
+    memo = _decode_memo.get()
+    found = None if memo is None else memo.get(_CLASS_RESULTS)
+    if found is not None and type(found[0]) is list and isinstance(obj, type):
+        if obj not in _partly_hinted:
+            raise _HintsUnread
     try:
         resolved = typing.get_type_hints(obj)
     except RecursionError:
@@ -1518,11 +1566,14 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
         pass
     else:
         complete = {name: hint for name, hint in resolved.items() if name != "return"}
-        with contextlib.suppress(Exception):  # a built-in takes no attribute: no cache
+        try:
             if isinstance(obj, type):  # past a metaclass __setattr__ (an Enum's)
                 type.__setattr__(obj, _HINTS_ATTR, complete)
             else:
                 setattr(obj, _HINTS_ATTR, complete)
+        except Exception:  # a built-in takes no attribute: no cache, so read where met
+            if isinstance(obj, type):
+                _partly_hinted.add(obj)
         return complete
     if sys.version_info >= (3, 14):
         # Under deferred annotations a class has no ``__annotations__`` entry
@@ -1536,6 +1587,8 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
         except Exception:
             pass
         else:
+            if isinstance(obj, type):
+                _partly_hinted.add(obj)
             return {name: hint for name, hint in partial.items() if name != "return"}
 
     if isinstance(obj, type):
@@ -1568,6 +1621,8 @@ def _safe_type_hints(obj: Any) -> dict[str, Any]:
                 raise
             except Exception:
                 hints[name] = None  # unresolvable → leave this field uncoerced
+    if isinstance(obj, type):
+        _partly_hinted.add(obj)
     return hints
 
 
@@ -1591,17 +1646,15 @@ def _event_hints(cls: type) -> dict[str, Any]:
     return hints
 
 
-# Each event class deserialize has read every hint for, with each class of the
-# subclass trees it read and how many subclasses that class had (see _read_hints_ahead).
-_hints_read_ahead: weakref.WeakKeyDictionary[type, list[tuple[weakref.ref[type], int]]] = (
-    weakref.WeakKeyDictionary()
-)
+# Each event class deserialize has read every hint for (see _read_hints_ahead).
+_hints_read_ahead: weakref.WeakSet[type] = weakref.WeakSet()
 
 
-def _read_hints_ahead(cls: type) -> None:
+def _read_hints_ahead(cls: type, again: bool = False) -> None:
     """Read the hints of every dataclass and ``TypedDict`` an event of ``cls`` can hold,
     and of each subclass of theirs a nested tag can build, near the top of the stack:
-    once, and again once a class in their subclass trees has gained or lost one.
+    once, and ``again`` when decode met a class whose hints were not read (a subclass
+    defined since; see ``_HintsUnread``).
 
     Decode reads a class's hints where it first meets one of its values. Reading
     them takes frames, so in a process that had not met the class of an event's
@@ -1609,15 +1662,8 @@ def _read_hints_ahead(cls: type) -> None:
     tree is read as ``_subclass_for_tag`` reads it: no code of a subclass the
     event type gate refuses runs.
     """
-    known = _hints_read_ahead.get(cls)
-    if known is not None:
-        for ref, count in known:
-            klass = ref()
-            if klass is None or len(type.__subclasses__(klass)) != count:
-                break
-        else:
-            return
-    counted: list[tuple[weakref.ref[type], int]] = []
+    if not again and cls in _hints_read_ahead:
+        return
     seen: set[int] = set()
     walked: set[int] = set()
     stack = list(_event_hints(cls).values())
@@ -1643,10 +1689,9 @@ def _read_hints_ahead(cls: type) -> None:
                     continue
                 walked.add(id(parent))
                 subclasses = type.__subclasses__(parent)
-                counted.append((weakref.ref(parent), len(subclasses)))
                 pending.extend(subclasses)
                 stack.extend(sub for sub in subclasses if _builds_as_event(sub))
-    _hints_read_ahead[cls] = counted
+    _hints_read_ahead.add(cls)
 
 
 def _coerce_key(key: Any, hint: Any) -> Any:
@@ -1830,6 +1875,9 @@ def _coerce(value: Any, hint: Any) -> Any:
         # built or a value another attempt handed a class's code.
         memo = _decode_memo.get() if type(value) is list or type(value) is dict else None
         real = memo is not None and not _dry_run.get()
+        # what a refused real decode's classes gave is no class's to take again
+        found = memo.get(_CLASS_RESULTS) if real and memo is not None else None
+        results = None if found is None else found[0]
         strict = _strict_scalars.get()
         why: _MergedKeys | None = None
         known: tuple[Any, ...] | None = None
@@ -1853,14 +1901,17 @@ def _coerce(value: Any, hint: Any) -> Any:
                     if known[0] and _fits(known[1], member):
                         if not real:
                             return known[1]
+                        logged = len(results) if type(results) is list else 0
                         try:  # a class's own code may refuse what the dry run took
                             decoded = _coerce(value, member)
                         except (ValueError, TypeError, ArithmeticError) as exc:
                             if memo is not None:
                                 memo[key] = (False, exc.with_traceback(None), value, member)
-                            continue
-                        if _fits(decoded, member):
-                            return decoded
+                        else:
+                            if _fits(decoded, member):
+                                return decoded
+                        if type(results) is list:
+                            del results[logged:]
             finally:
                 _strict_scalars.reset(token)
             for index, member in enumerate(second):
@@ -1878,12 +1929,15 @@ def _coerce(value: Any, hint: Any) -> Any:
                     if memo is not None:
                         memo[key] = known
                 if known[0] and real:
+                    logged = len(results) if type(results) is list else 0
                     try:
                         return _coerce(value, member)
                     except (ValueError, TypeError, ArithmeticError) as exc:
                         known = (False, exc.with_traceback(None), value, member)
                         if memo is not None:
                             memo[key] = known
+                        if type(results) is list:
+                            del results[logged:]
                 if known[0]:
                     return known[1]
                 if not isinstance(known[1], (ValueError, TypeError)):
@@ -2037,11 +2091,31 @@ def _coerce(value: Any, hint: Any) -> Any:
             decoded = _coerce(value["value"], hint)
             _warn_unknown_subclass_tag(tag, _hint_tag(hint))
             return decoded
+        memo = _decode_memo.get()
+        found = None if memo is None else memo.get(_CLASS_RESULTS)
+        results = None if found is None else found[0]
+        if type(results) is dict and not _dry_run.get():
+            given = results.get((id(value), id(hint)))
+            if given:  # what the first decode built here (see _HintsUnread)
+                built = given.pop()
+                if type(built) is _Raised:
+                    raise built.exc.with_traceback(None)
+                return built
         sub_hints = _safe_type_hints(hint)
         fields = {}
         for key, item in value.items():  # a loop: no frame per nesting level on 3.11
             fields[key] = _coerce(item, sub_hints.get(key))
-        return _build(hint, fields)
+        if type(results) is not list:
+            return _build(hint, fields)
+        try:
+            built = _build(hint, fields)
+        except (ValueError, TypeError, ArithmeticError) as exc:
+            if not _dry_run.get():
+                results.append(((id(value), id(hint)), _Raised(exc), value))
+            raise
+        if type(built) is not _Shadow:
+            results.append(((id(value), id(hint)), built, value))
+        return built
     if typing.is_typeddict(hint) and isinstance(value, dict):
         sub_hints = _event_hints(hint)
         for key, item in value.items():  # _fits's check, inline: a frame fewer per level
@@ -2229,6 +2303,8 @@ class JsonEventSerializer:
         Keys are sorted for stable, diffable output in the outbox table.
         """
         cls = type(event)
+        # a class's code serializing during a deserialize reads hints where it needs them
+        memo_token = None if _decode_memo.get() is None else _decode_memo.set(None)
         try:
             if dataclasses.is_dataclass(event) and not isinstance(event, type):
                 raw = {f.name: getattr(event, f.name) for f in _stored_fields(event)}
@@ -2238,6 +2314,9 @@ class JsonEventSerializer:
             encoded = _encode_fields(raw, _event_hints(cls), _DECODE_EXCESS)
         except _RefusedValue as exc:
             raise TypeError(str(exc.at(event=_event_type_name(cls)))) from None
+        finally:
+            if memo_token is not None:
+                _decode_memo.reset(memo_token)
         return json.dumps(encoded, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
     def check_payload_size(self, data: bytes, operation: str) -> None:
@@ -2304,19 +2383,37 @@ class JsonEventSerializer:
             else _resolve_class(event_type)
         )
         raw = json.loads(data.decode("utf-8"))
-        _read_hints_ahead(cls)
-        hints = _event_hints(cls)
         token = _subclass_memo.set({})
-        memo_token = _decode_memo.set({})
+        memo: dict[tuple[int, ...], tuple[Any, ...]] = {}
+        memo_token = _decode_memo.set(memo)
         owed: list[tuple[Any, Exception]] = []
         owed_token = _kept_json_owed.set(owed)
-        dry_token = _dry_run.set(False)  # also when a finalizer decodes during a dry run
+        # also when a finalizer decodes during a dry run
+        dry_token = _dry_run.set(False) if _dry_run.get() else None
         try:
+            _read_hints_ahead(cls)  # with no class results kept yet: no decode to start again
+            hints = _event_hints(cls)
+            results: list[tuple[Any, ...]] = []
+            memo[_CLASS_RESULTS] = (results,)
             kwargs = {}
-            for key, val in raw.items():  # a loop: no frame more for the deepest event on 3.11
-                kwargs[key] = _coerce(val, hints.get(key))
+            try:
+                for key, val in raw.items():  # a loop: no frame more for the deepest event on 3.11
+                    kwargs[key] = _coerce(val, hints.get(key))
+            except _HintsUnread:
+                # Decode met a class whose hints were not read: read them here, then
+                # decode again, taking what each class's code gave the first decode.
+                given: dict[Any, list[Any]] = {}
+                for found in reversed(results):
+                    given.setdefault(found[0], []).append(found[1])
+                memo[_CLASS_RESULTS] = (given,)
+                _read_hints_ahead(cls, again=True)
+                owed.clear()
+                kwargs = {}
+                for key, val in raw.items():
+                    kwargs[key] = _coerce(val, hints.get(key))
         finally:
-            _dry_run.reset(dry_token)
+            if dry_token is not None:
+                _dry_run.reset(dry_token)
             _kept_json_owed.reset(owed_token)
             _decode_memo.reset(memo_token)
             _subclass_memo.reset(token)
