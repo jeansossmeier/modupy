@@ -560,7 +560,8 @@ the engine before the store, as the lifespan under **Wiring the store
 yourself** does. Unlike the outbox store,
 the database broker hands a call from another loop to the loop that owns its
 engine; see [A. SQLite Database Broker](#a-sqlite-database-broker-zero-infrastructure).
-This also applies to the store bound from `outbox_url`.
+This also applies to the store bound from `outbox_url`. A forked child gets
+pools of its own, see **After `os.fork()`** there.
 
 **Replica clocks.** Replicas that share an outbox table must keep their clocks
 within about a second of each other: run NTP or chrony on every host. Unlike
@@ -864,6 +865,16 @@ This has two consequences:
   no-subscriber policy keeps its full `no_subscriber_wait_timeout_seconds`.
 
 modupy logs one warning the first time a call arrives from a second loop.
+
+**After `os.fork()`.** A child forked after the parent used the broker or an
+outbox store, such as a fork-started `multiprocessing` or
+`ProcessPoolExecutor` child, starts as a new process would. The broker has
+no owning loop there, so the child's first loop owns it, and the broker's
+engine and each store's engine get a new connection pool, as do the store's
+lock pools; the application's own sessions on such an engine use the new pool
+too. The parent's loops never run in the child, and the child never uses,
+ends or closes the connections it copied: that would take over or end the
+parent's sessions. It keeps them unused, their sockets open, until it exits.
 
 **Closed connections.** On PostgreSQL and MySQL, the engine modupy builds from
 the broker URL tests a pooled connection each time a call takes it and

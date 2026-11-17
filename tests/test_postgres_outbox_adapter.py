@@ -1121,6 +1121,93 @@ def test_a_child_forked_while_a_parent_thread_checks_a_loop_is_not_blocked(
         stopped.close()
 
 
+@pytest.mark.integration
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("running", [False, True], ids=["stopped", "running"])
+@pytest.mark.parametrize("driver", ["asyncpg", "psycopg", "aiomysql"])
+def test_a_forked_childs_store_calls_leave_the_parents_connections_alone(
+    request: pytest.FixtureRequest, driver: str, running: bool
+) -> None:
+    """A child forked after the store's loop used it copies the engine's pool
+    and the lock pool, with the parent's idle connections in them. Through
+    psycopg, whose connections work from any loop, the child's calls took the
+    parent's connections and so shared its sessions. The child gets pools of
+    its own and frees nothing of the parent's, even when its collector runs."""
+    from sqlalchemy.engine import make_url
+
+    pytest.importorskip(driver)
+    url = make_url(request.getfixturevalue("mysql_url" if driver == "aiomysql" else "postgres_url"))
+    engine = create_async_engine(
+        url.set(drivername=f"{url.get_backend_name()}+{driver}"), pool_size=1, max_overflow=0
+    )
+    store = PostgresPublicationStore(engine=engine)
+    session = "SELECT CONNECTION_ID()" if driver == "aiomysql" else "SELECT pg_backend_pid()"
+    key = uuid4()
+
+    async def sessions() -> set[int]:
+        await store.count_open()
+        async with engine.connect() as conn:
+            got = {int((await conn.execute(text(session))).scalar_one())}
+        if store.supports_advisory_lock:
+            handle = cast(Any, await store.try_lock_publication(key))
+            assert handle is not None
+            try:
+                got.add(int((await handle.execute(text(session))).scalar_one()))
+            finally:
+                await store.unlock_publication(handle, key)
+        return got
+
+    async def create() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    if running:
+        thread.start()
+
+    def on_loop(coro: Any) -> Any:
+        if not running:
+            return loop.run_until_complete(coro)
+        return asyncio.run_coroutine_threadsafe(coro, loop).result(30)
+
+    try:
+        on_loop(create())
+        before = on_loop(sessions())
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+            pid = os.fork()
+        if pid == 0:
+            code = 3
+            try:
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                signal.alarm(20)
+                code = 1 if asyncio.run(sessions()) & before else 0
+                gc.collect()  # what the child dropped of the parent's is freed now
+            except Exception:
+                code = 2
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        try:
+            after = on_loop(asyncio.wait_for(sessions(), 10))
+        except Exception as exc:
+            after = repr(exc)
+        child = os.waitstatus_to_exitcode(status)
+        assert (child, after) == (0, before), "child: 0 = own sessions, 1 = parent's, 2 = failed"
+    finally:
+
+        async def close() -> None:
+            await store.dispose()
+            await engine.dispose()
+
+        on_loop(close())
+        if running:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(10)
+        loop.close()
+
+
 async def _assert_a_setup_loop_is_not_a_second_loop(url: str, caplog: Any) -> None:
     """A setup loop creates the tables on the engine and disposes it before
     the serving loop's first store call: only one loop ever called the
@@ -2055,6 +2142,25 @@ class _Without:
         return getattr(self._wrapped, name)
 
 
+class _WithoutDict:
+    """Stands in for ``wrapped``, an ``AsyncAdaptedQueue``, as a type with
+    ``__slots__``: its class answers ``_queue``, and it keeps no ``__dict__``."""
+
+    __slots__ = ("_wrapped",)
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    @property
+    def _queue(self) -> Any:
+        return self._wrapped._queue
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "__dict__":
+            raise AttributeError(name)
+        return getattr(self._wrapped, name)
+
+
 _SHARED_POOL_WARNING = (
     "SQLAlchemy {} on Python {} has no {}, so the outbox store's calls from every event loop "
     "share the engine's pool, as in 0.13.2: one from a second loop that has to wait for a "
@@ -2068,6 +2174,7 @@ _SHARED_POOL_WARNING = (
     [
         "OptionEngine(proxied, execution_options)",
         "sqlalchemy.util.queue.AsyncAdaptedQueue._queue",
+        "sqlalchemy.util.queue.AsyncAdaptedQueue.__dict__",
         "asyncio.Queue._loop",
     ],
 )
@@ -2080,10 +2187,12 @@ async def test_without_the_internals_of_other_loops_pools_the_store_shares_the_e
     """The pools of a second loop's store calls copy the engine through
     ``OptionEngine(proxied, execution_options)``, and the store reads which
     loop the engine's wait queue is bound to through the asyncio queue
-    SQLAlchemy keeps as ``_queue`` and its ``_loop``. A release without one
-    got no WARNING: a changed ``OptionEngine`` failed every such call with
-    ``TypeError``, and with an unreadable wait queue the store went on as if
-    no loop had ever waited on it. Now the store names the release and the
+    SQLAlchemy keeps as ``_queue`` in the wait queue's ``__dict__`` and its
+    ``_loop``. A release without one got no WARNING: a changed ``OptionEngine``
+    failed every such call with ``TypeError``, and with an unreadable wait
+    queue the store went on as if no loop had ever waited on it, also with a
+    wait queue type that keeps no ``__dict__``, which the check read past but
+    the store's readers could not. Now the store names the release and the
     internal in one WARNING, and every loop's calls share the engine's pool,
     as in 0.13.2."""
     import platform
@@ -2104,6 +2213,8 @@ async def test_without_the_internals_of_other_loops_pools_the_store_shares_the_e
         monkeypatch.setattr(postgres_outbox._OwnPoolEngine, "__init__", changed)
     elif missing.endswith("._queue"):
         monkeypatch.setattr(pool, "_pool", _Without(pool._pool, "_queue"))
+    elif missing.endswith(".__dict__"):
+        monkeypatch.setattr(pool, "_pool", _WithoutDict(pool._pool))
     else:
         monkeypatch.setitem(vars(pool._pool), "_queue", _Without(pool._pool._queue, "_loop"))
     with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):

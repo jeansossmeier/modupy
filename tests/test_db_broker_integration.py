@@ -22,15 +22,21 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
+import signal
+import threading
+import warnings
+from collections.abc import Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from uuid import uuid4
 
 import pytest
 
 from modulith import event
+from modulith.adapters import db_broker
 from modulith.adapters.db_broker import (
     DatabaseBroker,
     DatabaseConsumer,
@@ -60,6 +66,7 @@ class WidgetCreated:
 
 
 _EVENT_TYPE = f"{WidgetCreated.__module__}.{WidgetCreated.__qualname__}"
+_T = TypeVar("_T")
 
 
 @pytest.fixture(params=["postgres", "mysql"])
@@ -1053,6 +1060,79 @@ async def test_a_loop_takeover_ends_the_abandoned_connections_server_session_wit
         assert live == 0
     finally:
         gc.enable()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.parametrize("running", [False, True], ids=["stopped", "running"])
+@pytest.mark.parametrize("backend", ["postgres", "mysql"])
+def test_a_forked_childs_broker_calls_leave_the_parents_connection_alone(
+    request: pytest.FixtureRequest, backend: str, running: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child forked after the broker's loop used it copies that loop and the
+    pool's connection, but no thread runs the loop there. Copied stopped, the
+    child's call took it over and ended the connection it copied, which ended
+    the parent's session, so the parent's next call failed; copied running,
+    the child's call waited for it and timed out. The child gets a pool of its
+    own and frees nothing of the parent's, even when its collector runs."""
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    monkeypatch.setattr(db_broker, "_CROSS_LOOP_WAIT_SECONDS", 2.0)  # the wait, cut short
+    url = request.getfixturevalue(f"{backend}_url")
+    engine = create_async_engine(url, pool_size=1, max_overflow=0)
+    broker = DatabaseBroker(engine=engine)
+    session = "SELECT pg_backend_pid()" if backend == "postgres" else "SELECT CONNECTION_ID()"
+
+    async def call() -> int:
+        await broker.subscribe([_TARGET], "fork")
+        async with engine.connect() as conn:
+            return int((await conn.execute(text(session))).scalar_one())
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    if running:
+        thread.start()
+
+    def on_loop(coro: Coroutine[Any, Any, _T]) -> _T:
+        if not running:
+            return loop.run_until_complete(coro)
+        return asyncio.run_coroutine_threadsafe(coro, loop).result(30)
+
+    try:
+        before = on_loop(call())
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+            pid = os.fork()
+        if pid == 0:
+            code = 3
+            try:
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                signal.alarm(20)
+                code = 1 if asyncio.run(call()) == before else 0
+                gc.collect()  # what the child dropped of the parent's is freed now
+            except Exception:
+                code = 2
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        try:
+            after: int | str = on_loop(asyncio.wait_for(call(), 10))
+        except Exception as exc:
+            after = repr(exc)
+        child = os.waitstatus_to_exitcode(status)
+        assert (child, after) == (0, before), "child: 0 = own session, 1 = parent's, 2 = failed"
+    finally:
+
+        async def drop() -> None:
+            async with engine.begin() as conn:
+                await conn.run_sync(broker_schema()[0].drop_all)
+            await engine.dispose()
+
+        on_loop(drop())
+        if running:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(10)
+        loop.close()
 
 
 async def _end_session(broker_engine: Any, session: int) -> None:

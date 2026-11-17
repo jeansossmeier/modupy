@@ -759,6 +759,41 @@ def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
             record.dbapi_connection = None
 
 
+# What a forked child copied of its parent's pools, kept unused while it runs:
+# using, ending or closing one of their connections there takes over or ends the
+# parent's session, and so can freeing one (asyncpg's and aiomysql's finalizers
+# end or close it through the parent's loop).
+_parents_pools: list[Any] = []
+
+
+def _keep_parents_pools(sync_engine: Any, *kept: Any) -> None:
+    """In a forked child, give ``sync_engine`` a pool of its own, and keep its
+    copy of the parent's pool, and ``kept``, untouched until the child exits."""
+    _parents_pools.extend((sync_engine.pool, *kept))
+    sync_engine.dispose(close=False)
+
+
+_live_brokers: weakref.WeakSet[DatabaseBroker] = weakref.WeakSet()
+
+
+def _forget_owner_in_child() -> None:
+    """Give each live broker in a forked child a new lock, no owning loop and a
+    pool of its own, as in a new process.
+
+    A copied lock stays locked for good when another parent thread held it
+    at fork time, because no child thread exists to release it. The parent's
+    loops never run in the child: a call would wait for one copied running,
+    and taking over one copied stopped would end the parent's connections."""
+    for broker in _live_brokers:
+        broker._owner_lock = threading.Lock()
+        broker._used_loop_ref = None
+        _keep_parents_pools(broker._engine.sync_engine)
+
+
+if hasattr(os, "register_at_fork"):  # absent on Windows
+    os.register_at_fork(after_in_child=_forget_owner_in_child)
+
+
 def _is_sqlite_url(url: Any) -> bool:
     """True when ``url`` names the SQLite backend (any driver), resolved via
     ``make_url`` rather than string-matching so ``sqlite+aiosqlite://`` and a
@@ -1565,6 +1600,7 @@ class DatabaseBroker:
         self._owner_lock = threading.Lock()
         self._cross_loop_warned = False
         self._server_version: str | None = None
+        _live_brokers.add(self)
 
     @property
     def engine(self) -> Any:
@@ -1607,7 +1643,8 @@ class DatabaseBroker:
         ownership instead: nothing is left to run the call, and the pool is
         replaced. Its connections are bound to the old loop and cannot be
         reused or closed on this one, so its idle ones are terminated, see
-        ``_terminate_idle_connections``.
+        ``_terminate_idle_connections``. A forked child starts with no owner
+        and a pool of its own, see ``_forget_owner_in_child``.
         """
         loop = asyncio.get_running_loop()
         with self._owner_lock:
