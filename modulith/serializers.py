@@ -429,14 +429,23 @@ def _fits(obj: Any, hint: Any) -> bool:
             if _fits(obj, member):
                 return True
         return False
+    # Each walk of a container's items below is read once during a decode (see _decode_memo).
     if typing.is_typeddict(hint):
         hints = _event_hints(hint)
         if not isinstance(obj, dict):
             return False
+        memo = _decode_memo.get()
+        known = None if memo is None else memo.get((id(obj), id(hint)))
+        if known is not None:
+            return bool(known[0])
+        walked = True
         for key, value in obj.items():
             if not _fits(value, hints.get(key)):
-                return False
-        return True
+                walked = False
+                break
+        if memo is not None:
+            memo[(id(obj), id(hint))] = (walked, obj, hint)
+        return walked
     cls = typing.get_origin(hint) or hint  # _member_class's, hint being unwrapped
     if hint is Any or not isinstance(cls, type):
         return True
@@ -451,19 +460,27 @@ def _fits(obj: Any, hint: Any) -> bool:
     args = typing.get_args(hint)  # after the class check: no frames deeper for a mismatch
     if not args:
         return True
+    memo = _decode_memo.get()
+    known = None if memo is None else memo.get((id(obj), id(hint)))
+    if known is not None:
+        return bool(known[0])
+    walked = True
     if isinstance(obj, dict):
         if len(args) == 2:
             for key, value in obj.items():
                 if not (_fits(key, args[0]) and _fits(value, args[1])):
-                    return False
-        return True
-    if isinstance(obj, tuple) and not (len(args) == 2 and args[1] is Ellipsis):
-        return len(obj) == len(args) and all(map(_fits, obj, args))
-    if isinstance(obj, (list, tuple, set, frozenset)):
+                    walked = False
+                    break
+    elif isinstance(obj, tuple) and not (len(args) == 2 and args[1] is Ellipsis):
+        walked = len(obj) == len(args) and all(map(_fits, obj, args))
+    elif isinstance(obj, (list, tuple, set, frozenset)):
         for value in obj:
             if not _fits(value, args[0]):
-                return False
-    return True
+                walked = False
+                break
+    if memo is not None:
+        memo[(id(obj), id(hint))] = (walked, obj, hint)
+    return walked
 
 
 def _is_tagged(value: Any) -> bool:
@@ -609,29 +626,20 @@ def _subclass_for_tag(base: type, tag: str) -> type | None:
 
 
 # True while decode tells union members apart by the type a value already has
-# (see _coerce_fitting): a string then stays a string under int, float and bool.
+# (see _coerce's union branch): a string then stays a string under int, float and bool.
 _strict_scalars: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_strict_scalars", default=False
 )
 
-
-def _coerce_fitting(value: Any, members: list[Any]) -> tuple[bool, Any]:
-    """``(True, decoded)`` for the first of ``members`` that decodes ``value``
-    to its own type with no string parsed into a number or ``bool``, else
-    ``(False, None)``.
-    """
-    token = _strict_scalars.set(True)
-    try:
-        for member in members:
-            try:
-                result = _coerce(value, member)
-            except (ValueError, TypeError, ArithmeticError):
-                continue
-            if _fits(result, member):
-                return True, result
-        return False, None
-    finally:
-        _strict_scalars.reset(token)
+# During one decode, each union member's decode of a parsed list or dict, by
+# ``(id(value), id(member), strict)``, and each _fits walk of a container's items, by
+# ``(id(obj), id(hint))``, each kept with the objects it read so that no id is reused
+# while it is kept: a union retries its members, and so does each union around it,
+# which without these decoded a nest of unions' innermost value twice per level, and
+# each level's check walked every level below it again.
+_decode_memo: contextvars.ContextVar[dict[tuple[int, ...], tuple[Any, ...]] | None] = (
+    contextvars.ContextVar("_decode_memo", default=None)
+)
 
 
 def _coerce_int(value: Any) -> Any:
@@ -712,6 +720,7 @@ def _hint_name(hint: Any) -> str:
 
 def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
     """Refuse ``obj`` when the decode of ``hint`` rejects ``encoded``, its JSON form."""
+    token = _decode_memo.set({})
     try:
         _coerce(encoded, hint)
     except Exception as exc:  # whatever the decode raises, the refusal is a TypeError
@@ -719,6 +728,8 @@ def _check_decodes(obj: Any, encoded: Any, hint: Any) -> None:
             f"{type(obj).__qualname__} {obj!r}",
             f"no consumer could decode it as {_hint_name(hint)} ({exc})",
         ) from None
+    finally:
+        _decode_memo.reset(token)
 
 
 def _check_buildable(obj: Any, hint: type) -> None:
@@ -1059,7 +1070,7 @@ def _exact_encoding(hint: Any, tag_unions: bool, checked: bool | None) -> _Exact
     the class it hands to ``encode`` (``_to_jsonable``'s work for it, or the list
     branch's for a ``list`` under a list-like container), and the dataclass it
     encodes field by field (``None`` for neither). An untagged union of JSON scalars
-    returns each as itself, which decode takes back (see ``_coerce_fitting``)."""
+    returns each as itself, which decode takes back (see ``_strict_scalars``)."""
     try:
         known = _BUILTIN_ENCODINGS.get(hint)
     except Exception:  # a hint with no hash
@@ -1573,6 +1584,7 @@ def _coerce(value: Any, hint: Any) -> Any:
             if origin is Union or origin is types.UnionType:  # an alias of a union
                 return _coerce(value, hint)
     if origin is Union or origin is types.UnionType:  # members are this union's
+        first = second = members
         if _is_tagged(value):
             tag = value[_UNION_TAG]
             tagged_member = None
@@ -1587,24 +1599,23 @@ def _coerce(value: Any, hint: Any) -> Any:
                     for m in members
                     if m is not tagged_member and cls is not None and _member_class(m) is cls
                 ]
-                if siblings:
-                    # 0.13.2 tagged the first member of one class, so a list[str]
-                    # value may carry list[int]: take the member its items have.
-                    found, result = _coerce_fitting(value["value"], [tagged_member, *siblings])
-                    if found:
-                        return result
-                return _coerce(value["value"], tagged_member)
-            # A subclass of a class member: that member's branch reconstructs
-            # it and any failure propagates, never a raw tagged dict.
-            classes = [m for m in members if isinstance(m, type) and m is not object]
-            owner = next((c for c in classes if _subclass_for_tag(c, tag) is not None), None)
-            bases = [c for c in classes if dataclasses.is_dataclass(c)]
-            if owner is None and len(bases) == 1:
-                owner = bases[0]
-            if owner is None:
-                raise ValueError(f"union type tag {tag!r} names no member of {hint!r}")
-            return _coerce(value, owner)
-        if len(members) == 1:  # Optional[int] or Optional[float], read as int or float
+                if not siblings:
+                    return _coerce(value["value"], tagged_member)
+                # 0.13.2 tagged the first member of one class, so a list[str] value
+                # may carry list[int]: take the member its items have, else the tagged one.
+                value, first, second = value["value"], [tagged_member, *siblings], [tagged_member]
+            else:
+                # A subclass of a class member: that member's branch reconstructs
+                # it and any failure propagates, never a raw tagged dict.
+                classes = [m for m in members if isinstance(m, type) and m is not object]
+                owner = next((c for c in classes if _subclass_for_tag(c, tag) is not None), None)
+                bases = [c for c in classes if dataclasses.is_dataclass(c)]
+                if owner is None and len(bases) == 1:
+                    owner = bases[0]
+                if owner is None:
+                    raise ValueError(f"union type tag {tag!r} names no member of {hint!r}")
+                return _coerce(value, owner)
+        elif len(members) == 1:  # Optional[int] or Optional[float], read as int or float
             # except a string int() or float() cannot parse, which is never
             # version skew: 0.13.2 delivered it unchanged
             try:
@@ -1616,35 +1627,52 @@ def _coerce(value: Any, hint: Any) -> Any:
         # int | str keeps "7" a string; else, as in 0.13.2, the first member
         # that decodes it. A value no member decodes raises, never reaching
         # the listener raw: two keys read as one when they are why, which an
-        # abstract collection keeps as parsed JSON (see _keep_json).
-        token = _strict_scalars.set(True)  # _coerce_fitting, inline: a frame fewer per level
-        try:
-            for member in members:
-                try:
-                    result = _coerce(value, member)
-                except (ValueError, TypeError, ArithmeticError):
-                    continue
-                if _fits(result, member):
-                    return result
-        finally:
-            _strict_scalars.reset(token)
+        # abstract collection keeps as parsed JSON (see _keep_json). A member's
+        # decode of a list or dict is read once (see _decode_memo).
+        memo = _decode_memo.get() if type(value) is list or type(value) is dict else None
+        strict = _strict_scalars.get()
         why: _MergedKeys | None = None
+        known: tuple[Any, ...] | None = None
         try:
-            for member in members[:-1]:
-                try:
-                    return _coerce(value, member)
-                except _MergedKeys as exc:
-                    why = exc
-                except (ValueError, TypeError):
-                    continue
+            token = _strict_scalars.set(True)
             try:
-                return _coerce(value, members[-1])
-            except (ValueError, TypeError):
+                for member in first:
+                    key = (id(value), id(member), True)
+                    known = None if memo is None else memo.get(key)
+                    if known is None:
+                        try:
+                            known = (True, _coerce(value, member), value, member)
+                        except (ValueError, TypeError, ArithmeticError) as exc:
+                            known = (False, exc.with_traceback(None), value, member)
+                        if memo is not None:
+                            memo[key] = known
+                    if known[0] and _fits(known[1], member):
+                        return known[1]
+            finally:
+                _strict_scalars.reset(token)
+            for index, member in enumerate(second):
+                key = (id(value), id(member), strict)
+                known = None if memo is None else memo.get(key)
+                if known is None:
+                    try:
+                        known = (True, _coerce(value, member), value, member)
+                    except (ValueError, TypeError, ArithmeticError) as exc:
+                        known = (False, exc.with_traceback(None), value, member)
+                    if memo is not None:
+                        memo[key] = known
+                if known[0]:
+                    return known[1]
+                if not isinstance(known[1], (ValueError, TypeError)):
+                    raise known[1]  # an ArithmeticError propagates, as from the decode itself
+                if index < len(second) - 1:
+                    if isinstance(known[1], _MergedKeys):
+                        why = known[1]
+                    continue
                 if why is None:
-                    raise
+                    raise known[1]
                 raise why from None
         finally:
-            why = None  # the raised error's traceback holds this frame
+            why = known = None  # the raised error's traceback holds this frame
 
     # Parameterized containers: recurse into element/value types so rich inner
     # types survive the round-trip (list[datetime], dict[str, Decimal],
@@ -1740,7 +1768,7 @@ def _coerce(value: Any, hint: Any) -> Any:
     if hint is Decimal:
         return Decimal(value)
     # Scalars parse a string as 0.13.2 did ("7", "1.5", "true"), unless
-    # _coerce_fitting is telling union members apart.
+    # a union is telling its members apart (_strict_scalars).
     if hint is bool:
         if isinstance(value, bool) or _strict_scalars.get():
             return value
@@ -2057,10 +2085,12 @@ class JsonEventSerializer:
         raw = json.loads(data.decode("utf-8"))
         hints = _event_hints(cls)
         token = _subclass_memo.set({})
+        memo_token = _decode_memo.set({})
         try:
             kwargs = {}
             for key, val in raw.items():  # a loop: no frame more for the deepest event on 3.11
                 kwargs[key] = _coerce(val, hints.get(key))
         finally:
+            _decode_memo.reset(memo_token)
             _subclass_memo.reset(token)
         return _build(cls, kwargs)

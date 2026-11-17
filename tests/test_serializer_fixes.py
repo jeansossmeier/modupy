@@ -7,6 +7,8 @@ still sent with 0.13.2's bytes and decodes to the documented form.
 from __future__ import annotations
 
 import abc
+import contextlib
+import functools
 import gc
 import json
 import logging
@@ -16,7 +18,7 @@ import subprocess
 import sys
 import types
 import weakref
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import (
     Callable,
     Collection,
@@ -33,7 +35,15 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Any, DefaultDict, Protocol, TypedDict  # noqa: UP035
+from typing import (  # noqa: UP035
+    Any,
+    DefaultDict,
+    Generic,
+    NamedTuple,
+    Protocol,
+    TypedDict,
+    TypeVar,
+)
 from uuid import UUID
 
 import pytest
@@ -2455,3 +2465,228 @@ def test_the_deepest_event_serialize_takes_decodes_for_every_union_and_container
 
     assert len(deepest) == 783
     assert {name: got for name, got in deepest.items() if got[1] != "decodes"} == {}
+
+
+# ---------------------------------------------------------------------------
+# Decode work grows with the event, not exponentially with its nesting
+# ---------------------------------------------------------------------------
+
+
+@dataclass(eq=False)
+class OrderedDictUnionNode:
+    kids: OrderedDict[str, OrderedDictUnionNode] | int = 0
+
+
+@dataclass(eq=False)
+class DefaultDictUnionNode:
+    kids: defaultdict[str, DefaultDictUnionNode] | int = 0
+
+
+class OrderedDictUnionDict(TypedDict, total=False):
+    kid: OrderedDict[str, OrderedDictUnionDict] | int
+
+
+class SpotPoint(NamedTuple):
+    x: int
+    y: int
+
+
+_Held = TypeVar("_Held")
+
+
+@dataclass
+class GenericCell(Generic[_Held]):
+    held: int = 0
+
+
+class CounterBesideUnionDict(TypedDict, total=False):
+    kid: Sequence[CounterBesideUnionDict | int]
+    counts: Counter[str]
+
+
+class NamedTupleBesideUnionDict(TypedDict, total=False):
+    kid: Sequence[NamedTupleBesideUnionDict | int]
+    at: SpotPoint
+
+
+class GenericBesideUnionDict(TypedDict, total=False):
+    kid: Sequence[GenericBesideUnionDict | int]
+    cell: GenericCell[int]
+
+
+class SequenceUnionDict(TypedDict, total=False):
+    kid: Sequence[SequenceUnionDict] | int
+
+
+class StrictIntUnionDict(TypedDict, total=False):
+    kid: StrictIntUnionDict | int
+    n: int
+
+
+@dataclass
+class TypedDictHolder:
+    od: OrderedDictUnionDict = field(default_factory=lambda: OrderedDictUnionDict())
+    counter: CounterBesideUnionDict = field(default_factory=lambda: CounterBesideUnionDict())
+    named: NamedTupleBesideUnionDict = field(default_factory=lambda: NamedTupleBesideUnionDict())
+    generic: GenericBesideUnionDict = field(default_factory=lambda: GenericBesideUnionDict())
+    seq: SequenceUnionDict = field(default_factory=lambda: SequenceUnionDict())
+    strict: StrictIntUnionDict = field(default_factory=lambda: StrictIntUnionDict())
+
+
+@dataclass
+class TypedDictItemsHolder:
+    items: Sequence[CounterBesideUnionDict | int] = ()
+
+
+@dataclass
+class LegacyUnionNode:
+    kids: list[LegacyUnionNode | LegacyUnionLeaf] = field(default_factory=list)
+
+
+@dataclass
+class LegacyUnionLeaf:
+    m: int = 0
+
+
+@dataclass
+class OneClassUnionNode:
+    kids: list[OneClassUnionNode] | list[int] = field(default_factory=list)
+
+
+def _nest(depth: int, leaf: Any, wrap: Callable[[Any], Any]) -> Any:
+    for _ in range(depth):
+        leaf = wrap(leaf)
+    return leaf
+
+
+_TAG = "__modulith_union_type__"
+_ENCODER = JsonEventSerializer()
+
+# Each case: the event type and its bytes at a nesting depth.
+_NESTED_UNION_ROWS: dict[str, tuple[type, Callable[[int], bytes]]] = {
+    "an OrderedDict member": (
+        OrderedDictUnionNode,
+        lambda n: _ENCODER.serialize(
+            _nest(n, OrderedDictUnionNode(), lambda x: OrderedDictUnionNode(OrderedDict(k=x)))
+        ),
+    ),
+    "a defaultdict member": (
+        DefaultDictUnionNode,
+        lambda n: _ENCODER.serialize(
+            _nest(
+                n,
+                DefaultDictUnionNode(),
+                lambda x: DefaultDictUnionNode(defaultdict(DefaultDictUnionNode, k=x)),
+            )
+        ),
+    ),
+    "a TypedDict's OrderedDict member": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(
+            TypedDictHolder(od=_nest(n, {}, lambda x: {"kid": OrderedDict(k=x)}))
+        ),
+    ),
+    "a TypedDict with a Counter beside its union": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(
+            TypedDictHolder(counter=_nest(n, {}, lambda x: {"kid": [x], "counts": Counter(a=1)}))
+        ),
+    ),
+    "a TypedDict with a NamedTuple beside its union": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(
+            TypedDictHolder(named=_nest(n, {}, lambda x: {"kid": [x], "at": SpotPoint(1, 2)}))
+        ),
+    ),
+    "a TypedDict with a generic dataclass beside its union": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(
+            TypedDictHolder(generic=_nest(n, {}, lambda x: {"kid": [x], "cell": GenericCell(1)}))
+        ),
+    ),
+    "an int where a TypedDict goes": (
+        TypedDictHolder,
+        lambda n: _ENCODER.serialize(TypedDictHolder(seq=_nest(n, 0, lambda x: {"kid": [x]}))),
+    ),
+    "a string where a TypedDict's int goes, stored untagged": (
+        TypedDictHolder,
+        lambda n: json.dumps(
+            {"strict": _nest(n, {"n": "7"}, lambda x: {"kid": x, "n": 0})}
+        ).encode(),
+    ),
+    "an untagged row whose deepest item no member decodes": (
+        LegacyUnionNode,
+        lambda n: json.dumps(_nest(n, {"zz": 1}, lambda x: {"kids": [x]})).encode(),
+    ),
+    "a tagged union of one class's members whose deepest item none decodes": (
+        OneClassUnionNode,
+        lambda n: json.dumps(
+            _nest(
+                n,
+                {"zz": 1},
+                lambda x: {"kids": {_TAG: f"list[{_fqcn(OneClassUnionNode)}]", "value": [x]}},
+            )
+        ).encode(),
+    ),
+}
+
+
+def _reads(monkeypatch: pytest.MonkeyPatch, run: Callable[[], object]) -> int:
+    """How many times ``run`` decodes a value or checks one against its annotation,
+    nested ones included."""
+    calls = 0
+
+    def counting(read: Callable[[Any, Any], Any]) -> Callable[[Any, Any], Any]:
+        def counted(value: Any, hint: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls > 50_000:
+                raise AssertionError(f"read a value more than {calls - 1} times")
+            return read(value, hint)
+
+        return counted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(serializers, "_coerce", counting(serializers._coerce))
+        patch.setattr(serializers, "_fits", counting(serializers._fits))
+        run()
+    return calls
+
+
+def _decode(event_type: type, data: bytes) -> None:
+    serializer = JsonEventSerializer(allowed_event_types=[event_type])
+    with contextlib.suppress(TypeError, ValueError):  # a row no member decodes
+        serializer.deserialize(data, _fqcn(event_type))
+
+
+@pytest.mark.parametrize("case", list(_NESTED_UNION_ROWS))
+def test_decode_reads_a_nest_of_unions_once_per_level(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A union retried a member whose decode did not come back as its declared class
+    (an ``OrderedDict``, ``defaultdict``, ``Counter``, ``NamedTuple`` or generic
+    dataclass decodes as parsed JSON or a ``dict``, and a TypedDict holding one fits
+    no better), took a string where an int goes, or raised: it decoded the value a
+    second time, and so did each union around it, so the work doubled per nesting
+    level. An event of 16 such levels that serialize wrote took seconds to decode,
+    and one of 30 never finished. Each level's check of its value against its
+    annotation also walked every level below it again."""
+    event_type, build = _NESTED_UNION_ROWS[case]
+    rows = [build(depth) for depth in (6, 12, 18)]
+    reads = [_reads(monkeypatch, functools.partial(_decode, event_type, data)) for data in rows]
+    # the same number of reads per level, wherever the level is
+    assert reads[2] - reads[1] == reads[1] - reads[0], reads
+
+
+def test_serialize_checks_a_nest_of_unions_in_an_abstract_collection_once_per_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``serialize`` decodes an untagged union item of an abstract collection to check
+    a consumer takes it; through a union retried per level, that check doubled its
+    work per level too, so publishing such an event hung its producer."""
+    events = [
+        TypedDictItemsHolder([_nest(depth, {}, lambda x: {"kid": [x], "counts": Counter(a=1)})])
+        for depth in (6, 12, 18)
+    ]
+    reads = [_reads(monkeypatch, functools.partial(_ENCODER.serialize, event)) for event in events]
+    assert reads[2] - reads[1] == reads[1] - reads[0], reads
