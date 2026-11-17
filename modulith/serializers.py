@@ -147,6 +147,8 @@ def _may_hold_dataclass(hint: Any) -> bool:
     """
     try:
         return _holds_dataclass[hint]
+    except RecursionError:
+        raise
     except Exception:  # not seen yet, or a hint with no hash or weak reference
         pass
     seen: set[int] = set()
@@ -182,6 +184,10 @@ _holds_dataclass: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictiona
 
 
 _kept_json_warned: set[str] = set()
+# During deserialize, the hints and errors of the values _keep_json kept, to warn of.
+_kept_json_owed: contextvars.ContextVar[list[tuple[Any, Exception]] | None] = (
+    contextvars.ContextVar("_kept_json_owed", default=None)
+)
 
 
 def _stored_fields(obj: Any) -> tuple[dataclasses.Field[Any], ...]:
@@ -749,6 +755,28 @@ def _check_buildable(obj: Any, hint: type) -> None:
         )
 
 
+# The most frames deserialize, in a process that has not decoded the event type yet,
+# takes at an event's deepest value beyond what serialize takes there, both called at
+# the same stack depth: trying a union's earlier members, or finding a tagged subclass.
+_DECODE_EXCESS = 2
+
+
+def _encode_fields(raw: dict[str, Any], hints: dict[str, Any], spare: int) -> dict[str, Any]:
+    """``raw``'s values encoded by ``hints``, ``spare`` frames down the stack, so that
+    serialize runs out of stack on an event before its consumers' decode does."""
+    if spare > 1:
+        return _encode_fields(raw, hints, spare - 1)
+    encoded: dict[str, Any] = {}
+    for key, value in raw.items():
+        try:  # _encode_field's work, one frame fewer for the deepest event
+            encoded[key] = _to_jsonable_typed(value, hints.get(key))
+        except _RefusedValue as exc:
+            if exc.field is not None:
+                raise
+            raise exc.at(field=key) from None
+    return encoded
+
+
 def _encode_field(
     name: str, value: Any, hint: Any, tag_unions: bool = True, checked: bool | None = True
 ) -> Any:
@@ -1044,6 +1072,8 @@ def _plain_class(hint: Any) -> tuple[type | None, bool]:
             and _unwrap_alias(hint) is hint
         ):
             return hint, nullable
+    except RecursionError:
+        raise
     except Exception:  # a hint no check reads: the full walk decides
         pass
     return None, False
@@ -1077,6 +1107,8 @@ def _exact_encoding(hint: Any, tag_unions: bool, checked: bool | None) -> _Exact
     returns each as itself, which decode takes back (see ``_strict_scalars``)."""
     try:
         known = _BUILTIN_ENCODINGS.get(hint)
+    except RecursionError:
+        raise
     except Exception:  # a hint with no hash
         known = None
     if known is not None:
@@ -1134,6 +1166,8 @@ def _exact_encoding(hint: Any, tag_unions: bool, checked: bool | None) -> _Exact
                 functools.partial(_typeddict_to_jsonable, member, tag_unions, read),
                 None,
             )
+    except RecursionError:
+        raise
     except Exception:  # a hint no check reads, or a union of several: the full walk decides
         pass
     return _NO_IDS, None, _to_jsonable, None
@@ -1478,6 +1512,64 @@ def _event_hints(cls: type) -> dict[str, Any]:
     return hints
 
 
+# Each event class deserialize has read every hint for, with each class of the
+# subclass trees it read and how many subclasses that class had (see _read_hints_ahead).
+_hints_read_ahead: weakref.WeakKeyDictionary[type, list[tuple[weakref.ref[type], int]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _read_hints_ahead(cls: type) -> None:
+    """Read the hints of every dataclass and ``TypedDict`` an event of ``cls`` can hold,
+    and of each subclass of theirs a nested tag can build, near the top of the stack:
+    once, and again once a class in their subclass trees has gained or lost one.
+
+    Decode reads a class's hints where it first meets one of its values. Reading
+    them takes frames, so in a process that had not met the class of an event's
+    deepest value, decode needed more stack there than serialize took. A subclass
+    tree is read as ``_subclass_for_tag`` reads it: no code of a subclass the
+    event type gate refuses runs.
+    """
+    known = _hints_read_ahead.get(cls)
+    if known is not None:
+        for ref, count in known:
+            klass = ref()
+            if klass is None or len(type.__subclasses__(klass)) != count:
+                break
+        else:
+            return
+    counted: list[tuple[weakref.ref[type], int]] = []
+    seen: set[int] = set()
+    walked: set[int] = set()
+    stack = list(_event_hints(cls).values())
+    while stack:  # a loop: no frame per nesting level of the hints
+        part = _unwrap_alias(stack.pop())
+        if id(part) in seen:
+            continue
+        seen.add(id(part))
+        klass = typing.get_origin(part) or part
+        if klass is not typing.Literal:
+            stack.extend(typing.get_args(part))
+        if (
+            isinstance(klass, type)
+            and klass.__module__ not in _PLAIN_MODULES
+            and not issubclass(klass, Enum)
+        ):
+            if dataclasses.is_dataclass(klass) or typing.is_typeddict(klass):
+                stack.extend(_event_hints(klass).values())
+            pending = [klass]
+            while pending:
+                parent = pending.pop()
+                if id(parent) in walked:
+                    continue
+                walked.add(id(parent))
+                subclasses = type.__subclasses__(parent)
+                counted.append((weakref.ref(parent), len(subclasses)))
+                pending.extend(subclasses)
+                stack.extend(sub for sub in subclasses if _builds_as_event(sub))
+    _hints_read_ahead[cls] = counted
+
+
 def _coerce_key(key: Any, hint: Any) -> Any:
     """Decode a dict key: ``json.dumps`` wrote int, float and bool keys as strings.
 
@@ -1522,8 +1614,19 @@ def _keep_json(value: Any, hint: Any, exc: Exception) -> Any:
     annotations (a row 0.13.2 wrote with a subclass's fields, or with a field
     the consumer's class lacks) still reaches the listener as 0.13.2 handed it
     over, with one WARNING per annotation; any other abstract collection only
-    when two keys read as one are why.
+    when two keys read as one are why. During ``deserialize`` the WARNING is
+    logged once the decode returns: logging takes frames, so at an event's
+    deepest value decode needed more stack than serialize took.
     """
+    owed = _kept_json_owed.get()
+    if owed is None:
+        _warn_kept_json(hint, exc)
+    else:
+        owed.append((hint, exc.with_traceback(None)))
+    return value
+
+
+def _warn_kept_json(hint: Any, exc: Exception) -> None:
     where = repr(hint)
     if where not in _kept_json_warned:
         _kept_json_warned.add(where)
@@ -1534,7 +1637,6 @@ def _keep_json(value: Any, hint: Any, exc: Exception) -> Any:
             type(exc).__name__,
             exc,
         )
-    return value
 
 
 def _refuse_merged_keys(value: dict[Any, Any], key_hint: Any) -> None:
@@ -2021,15 +2123,7 @@ class JsonEventSerializer:
             else:
                 raw = _instance_attrs(event)
                 _check_rebuildable(cls, raw)
-            hints = _event_hints(cls)
-            encoded: dict[str, Any] = {}
-            for key, value in raw.items():
-                try:  # _encode_field's work, one frame fewer for the deepest event
-                    encoded[key] = _to_jsonable_typed(value, hints.get(key))
-                except _RefusedValue as exc:
-                    if exc.field is not None:
-                        raise
-                    raise exc.at(field=key) from None
+            encoded = _encode_fields(raw, _event_hints(cls), _DECODE_EXCESS)
         except _RefusedValue as exc:
             raise TypeError(str(exc.at(event=_event_type_name(cls)))) from None
         return json.dumps(encoded, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -2098,14 +2192,20 @@ class JsonEventSerializer:
             else _resolve_class(event_type)
         )
         raw = json.loads(data.decode("utf-8"))
+        _read_hints_ahead(cls)
         hints = _event_hints(cls)
         token = _subclass_memo.set({})
         memo_token = _decode_memo.set({})
+        owed: list[tuple[Any, Exception]] = []
+        owed_token = _kept_json_owed.set(owed)
         try:
             kwargs = {}
             for key, val in raw.items():  # a loop: no frame more for the deepest event on 3.11
                 kwargs[key] = _coerce(val, hints.get(key))
         finally:
+            _kept_json_owed.reset(owed_token)
             _decode_memo.reset(memo_token)
             _subclass_memo.reset(token)
+            for hint, exc in owed:
+                _warn_kept_json(hint, exc)
         return _build(cls, kwargs)

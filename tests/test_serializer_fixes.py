@@ -7,6 +7,7 @@ still sent with 0.13.2's bytes and decodes to the documented form.
 from __future__ import annotations
 
 import abc
+import collections.abc
 import contextlib
 import functools
 import gc
@@ -1082,6 +1083,25 @@ def test_a_nested_subclass_tag_builds_no_class_the_event_type_gate_refuses(
         )
 
     assert victim.read_text() == "kept"
+    assert _meta_lookups == []
+
+
+@dataclass
+class HoldsDataNamingNoSubclass:
+    item: DataBase | None = None
+
+
+def test_reading_ahead_the_subclasses_a_tag_can_build_runs_none_the_gate_refuses() -> None:
+    """Decode reads the hints of each subclass a nested tag can build before it
+    starts, as the tag lookup does, running no code of a subclass the event type gate
+    refuses (a metaclass's here), also for an event that names none of them."""
+    _meta_lookups.clear()
+
+    decoded = JsonEventSerializer(allowed_event_types=[HoldsDataNamingNoSubclass]).deserialize(
+        b'{"item":null}', _fqcn(HoldsDataNamingNoSubclass)
+    )
+
+    assert decoded == HoldsDataNamingNoSubclass()
     assert _meta_lookups == []
 
 
@@ -2261,8 +2281,8 @@ _DEPTH_0_13_2 = {
     "ListOptionalChain": (165, 247),
     "MappingOptionalChain": (247, 495),
     "DictOptionalChain": (165, 247),
-    "SequenceUnionChain": (247, 331),
-    "MappingUnionChain": (247, 331),
+    "SequenceUnionChain": (247, 330),
+    "MappingUnionChain": (247, 330),
     "UnionListChain": (165, 247),
     "OptionalListChain": (165, 247),
     "TypedDictChain": (329, 496),
@@ -2490,9 +2510,12 @@ class Tree:
 """
 
 
-def _at_each_recursion_limit(attempt: Callable[[], str]) -> list[str]:
+def _at_each_recursion_limit(
+    attempt: Callable[[], str], prepare: Callable[[], object] = lambda: None
+) -> list[str]:
     """Run ``attempt`` under each recursion limit from just above this call's stack
-    depth up, until it returns ``"ok"`` three times in a row; name each outcome."""
+    depth up, until it returns ``"ok"`` three times in a row; name each outcome.
+    ``prepare`` runs before each attempt, under the limit this call started with."""
     frame: types.FrameType | None = sys._getframe()
     depth = 0
     while frame is not None:
@@ -2501,6 +2524,8 @@ def _at_each_recursion_limit(attempt: Callable[[], str]) -> list[str]:
     outcomes: list[str] = []
     try:
         for limit in range(depth + 5, depth + 2000):
+            sys.setrecursionlimit(previous)
+            prepare()
             try:
                 sys.setrecursionlimit(limit)
             except RecursionError:  # below this call's depth, where 3.11 counts C calls too
@@ -2604,6 +2629,148 @@ def test_serialize_out_of_stack_checking_a_value_decodes_raises_recursion_error(
 
     outcomes = _at_each_recursion_limit(attempt)
     assert set(outcomes) == {"RecursionError", "ok"}, outcomes
+
+
+# Trees whose deepest value took decode more frames than serialize took there, each
+# with a builder of its bottom and of a level around a tree.
+_DEEPEST_VALUES = """
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Union
+
+
+@dataclass
+class Base:
+    x: int = 0
+
+
+@dataclass
+class Sub(Base):
+    y: int = 0
+
+
+@dataclass
+class Leaf:
+    v: int = 0
+
+
+@dataclass
+class Bag:
+    d: dict[str, dict[str, int]] = field(default_factory=lambda: {"a": {"b": 1}})
+
+
+@dataclass
+class LeafTree:  # decode first meets Leaf at the bottom
+    kids: Sequence[Union[LeafTree, Leaf]] = ()
+
+
+@dataclass
+class SubclassTree:  # decode looks the bottom's tag up among Base's subclasses
+    kid: Union[list[SubclassTree], Base] = field(default_factory=list)
+
+
+@dataclass
+class NestedUnionTree:  # decode tries the list member of each union on an int
+    kids: Union[list[Union[Sequence[Union[NestedUnionTree, int]], int]], int] = 0
+
+
+@dataclass
+class LeafUnionTree:  # decode tries the Sequence member on the bottom's Leaf
+    kids: Union[Sequence[Union[LeafUnionTree, int]], Leaf] = field(default_factory=Leaf)
+
+
+@dataclass
+class KeptTree:  # decode keeps the Bag's dict as parsed JSON under Mapping, warning of it
+    kids: Sequence[Union[Mapping[str, Union[KeptTree, Leaf]], Bag]] = ()
+
+
+TREES = {
+    "LeafTree": (lambda: LeafTree(kids=[Leaf()]), lambda kid: LeafTree(kids=[kid])),
+    "SubclassTree": (lambda: SubclassTree(kid=Sub()), lambda kid: SubclassTree(kid=[kid])),
+    # Late, a subclass of Base created after the consumer decoded a SubclassTree
+    "LateSubclassTree": (lambda: SubclassTree(kid=Late()), lambda kid: SubclassTree(kid=[kid])),
+    "NestedUnionTree": (NestedUnionTree, lambda kid: NestedUnionTree(kids=[[kid]])),
+    "LeafUnionTree": (LeafUnionTree, lambda kid: LeafUnionTree(kids=[kid])),
+    "KeptTree": (lambda: KeptTree(kids=[Bag()]), lambda kid: KeptTree(kids=[{"k": kid}])),
+}
+"""
+
+_LATE_SUBCLASS = """
+@dataclass
+class Late(Base):
+    z: int = 0
+"""
+
+
+@pytest.mark.parametrize(
+    "tree",
+    [
+        "LeafTree",
+        "SubclassTree",
+        "LateSubclassTree",
+        "NestedUnionTree",
+        "LeafUnionTree",
+        "KeptTree",
+    ],
+)
+def test_a_new_consumer_decodes_an_event_at_the_stack_depth_serialize_wrote_it_at(
+    tree: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a process that had not decoded the event type yet, decode took more frames
+    than serialize at an event's deepest value: it read the hints of a class it first
+    met there, also a subclass created after it first decoded the event type, looked
+    a tag up among a class's subclasses, tried a union's earlier members, or logged
+    that it kept a value as parsed JSON. An event serialize wrote at a stack depth
+    then raised RecursionError in a consumer decoding it at that depth."""
+    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    monkeypatch.setitem(sys.modules, "deepest_values", types.ModuleType("deepest_values"))
+
+    def load() -> types.ModuleType:
+        module = types.ModuleType("deepest_values")
+        sys.modules["deepest_values"] = module
+        exec(_DEEPEST_VALUES, module.__dict__)
+        return module
+
+    module = load()
+    exec(_LATE_SUBCLASS, module.__dict__)
+    bottom, wrap = module.TREES[tree]
+    event = bottom()
+    for _ in range(10):
+        event = wrap(event)
+    producer = JsonEventSerializer(allowed_event_types=[type(event)])
+    payload = producer.serialize(event)
+    name = f"deepest_values.{type(event).__qualname__}"
+
+    def new_consumer() -> None:
+        consumer = load()
+        if tree == "LateSubclassTree":
+            first = consumer.SubclassTree(kid=[consumer.SubclassTree(kid=consumer.Sub())])
+            producer.deserialize(producer.serialize(first), name)
+        exec(_LATE_SUBCLASS, consumer.__dict__)
+        for clear in typing._cleanups:  # type: ignore[attr-defined]
+            clear()
+        for abstract in vars(collections.abc).values():
+            if isinstance(abstract, abc.ABCMeta):
+                abstract._abc_caches_clear()  # type: ignore[attr-defined]
+        serializers._kept_json_warned.clear()
+
+    def write() -> str:
+        return "ok" if producer.serialize(event) == payload else "other bytes"
+
+    got: list[Any] = []
+
+    def read() -> str:
+        got.append(producer.deserialize(payload, name))
+        return "ok"
+
+    written = _at_each_recursion_limit(write)
+    decoded = _at_each_recursion_limit(read, prepare=new_consumer)
+    assert set(written) == set(decoded) == {"RecursionError", "ok"}, (written, decoded)
+    more = decoded.index("ok") - written.index("ok")
+    assert more <= 0, f"a new consumer needs {more} frames more than serialize took"
+    assert producer.serialize(got[-1]) == payload
 
 
 # ---------------------------------------------------------------------------
