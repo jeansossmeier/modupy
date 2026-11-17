@@ -7,14 +7,12 @@ still sent with 0.13.2's bytes and decodes to the documented form.
 from __future__ import annotations
 
 import abc
-import collections.abc
 import contextlib
 import functools
 import gc
 import json
 import logging
 import math
-import os
 import subprocess
 import sys
 import types
@@ -1905,587 +1903,190 @@ def test_items_of_another_class_than_their_annotation_encode_in_no_more_calls_th
 
     calls = _calls_to_serialize(ev) - _calls_to_serialize(_OtherClasses())
 
-    assert calls <= per_item * n, calls
+    # and one call, however many items, to read how deep what it wrote nests
+    assert calls <= per_item * n + 1, calls
 
 
-_DEEP_EVENT = """
-import sys
-from dataclasses import dataclass
-from typing import Optional
-
-from modulith.serializers import JsonEventSerializer
-
-
-@dataclass
-class Node:
-    a: int
-    child: "Optional[Node]" = None
-
-
-sys.setrecursionlimit(1000)
-node = None
-for i in range(int(sys.argv[1])):
-    node = Node(i, node)
-JsonEventSerializer().serialize(node)
-"""
-
-
-def test_an_event_nested_as_deep_as_0_13_2_encoded_still_encodes(tmp_path: Path) -> None:
-    """At the default recursion limit 0.13.2 encoded an ``Optional[Node]`` chain
-    331 levels deep on Python 3.12+, three frames a level; encoding a field
-    through one more call per level stopped it at 248."""
-    # The modulith this test imported, not one in the working directory.
-    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
-    proc = subprocess.run(
-        [sys.executable, "-c", _DEEP_EVENT, "331"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-    assert proc.returncode == 0, proc.stderr[-2000:]
-
-
-_DEEP_COLLECTIONS = """
-import sys
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Optional
-
-from modulith.serializers import JsonEventSerializer
-
-
-@dataclass
-class InSeq:
-    a: int
-    kids: "Sequence[InSeq]" = field(default_factory=list)
-
-
-@dataclass
-class InMap:
-    a: int
-    kids: "Mapping[str, InMap]" = field(default_factory=dict)
-
-
-@dataclass
-class InSeqOpt:
-    a: int
-    kids: "Sequence[Optional[InSeqOpt]]" = field(default_factory=list)
-
-
-@dataclass
-class InMapOpt:
-    a: int
-    kids: "Mapping[str, Optional[InMapOpt]]" = field(default_factory=dict)
-
-
-sys.setrecursionlimit(1000)
-kind, depth = globals()[sys.argv[1]], int(sys.argv[2])
-node = None
-for i in range(depth):
-    if kind in (InSeq, InSeqOpt):
-        node = kind(i, [] if node is None else [node])
-    else:
-        node = kind(i, {} if node is None else {"k": node})
-ser = JsonEventSerializer(allowed_event_types=[kind])
-data = ser.serialize(node)
-print("encoded", flush=True)
-got = ser.deserialize(data, f"__main__.{kind.__name__}")
-levels = 0
-while got is not None:
-    assert type(got) is kind, type(got)
-    levels += 1
-    kids = list(got.kids.values()) if isinstance(got.kids, dict) else list(got.kids)
-    got = kids[0] if kids else None
-assert levels == depth, levels
-"""
-
-
-@pytest.mark.parametrize("kind", ["InSeq", "InMap", "InSeqOpt", "InMapOpt"])
-def test_a_chain_nested_in_sequences_or_mappings_as_deep_as_0_13_2_took_round_trips(
-    kind: str, tmp_path: Path
-) -> None:
-    """At the default recursion limit 0.13.2 took a chain of dataclasses, each
-    holding the next in a Sequence or Mapping, 495 levels deep on Python 3.12+
-    and 248 on 3.11, and handed it over as parsed JSON. Encoded and decoded by
-    annotation, through more frames a level, it stopped at 331 levels at encode
-    and 199 at decode on 3.12+, and fewer with Optional items or on 3.11, so an
-    event encode took could still fail at the consumer."""
-    depth = 495 if sys.version_info >= (3, 12) else 248
-    # The modulith this test imported, not one in the working directory.
-    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
-    proc = subprocess.run(
-        [sys.executable, "-c", _DEEP_COLLECTIONS, kind, str(depth)],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr[-2000:]
-
-
-_DEEPEST_CHAINS = """
-from __future__ import annotations
-
-import json
-import sys
-from collections.abc import Mapping, Sequence
-from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
-from datetime import date
-from typing import Any, NamedTuple, Optional, TypedDict, Union
-
-from modulith.serializers import JsonEventSerializer
-
-
-@dataclass
-class OptionalChain:
-    kid: Optional[OptionalChain] = None
-
-
-@dataclass
-class UnionChain:
-    kid: Union[UnionChain, int] = 0
-
-
-@dataclass
-class ListChain:
-    kids: list[ListChain] = field(default_factory=list)
-
-
-@dataclass
-class DictChain:
-    kids: dict[str, DictChain] = field(default_factory=dict)
-
-
-@dataclass
-class TupleChain:
-    kids: tuple[TupleChain, ...] = ()
-
-
-@dataclass
-class FixedTupleChain:
-    kids: tuple[int, Optional[FixedTupleChain]] = (0, None)
+# ---------------------------------------------------------------------------
+# serialize writes an event at most 200 lists and dicts deep, and a consumer decodes
+# one that deep with 350 frames of its stack used already
+# ---------------------------------------------------------------------------
 
 
 @dataclass(eq=False)
-class SetChain:
-    kids: set[SetChain] = field(default_factory=set)
+class LimitChain:
+    kid: LimitChain | None = None
 
 
 @dataclass(eq=False)
-class FrozensetChain:
-    kids: frozenset[FrozensetChain] = frozenset()
-
-
-@dataclass(eq=False)
-class AbstractSetChain:
-    kids: AbstractSet[AbstractSetChain] = frozenset()
+class LimitTaggedChain:
+    kids: list[LimitTaggedChain | int] = field(default_factory=list)
 
 
 @dataclass
-class SequenceChain:
-    kids: Sequence[SequenceChain] = field(default_factory=list)
+class LimitAny:
+    value: Any = None
 
 
-@dataclass
-class MappingChain:
-    kids: Mapping[str, MappingChain] = field(default_factory=dict)
-
-
-@dataclass
-class SequenceOptionalChain:
-    kids: Sequence[Optional[SequenceOptionalChain]] = field(default_factory=list)
-
-
-@dataclass
-class ListOptionalChain:
-    kids: list[Optional[ListOptionalChain]] = field(default_factory=list)
-
-
-@dataclass
-class MappingOptionalChain:
-    kids: Mapping[str, Optional[MappingOptionalChain]] = field(default_factory=dict)
-
-
-@dataclass
-class DictOptionalChain:
-    kids: dict[str, Optional[DictOptionalChain]] = field(default_factory=dict)
-
-
-@dataclass
-class SequenceUnionChain:
-    kids: Sequence[Union[SequenceUnionChain, int]] = field(default_factory=list)
-
-
-@dataclass
-class MappingUnionChain:
-    kids: Mapping[str, Union[MappingUnionChain, int]] = field(default_factory=dict)
-
-
-@dataclass
-class UnionListChain:
-    kids: Union[list[UnionListChain], int] = 0
-
-
-@dataclass
-class OptionalListChain:
-    kids: Optional[list[OptionalListChain]] = None
-
-
-class Fits(TypedDict, total=False):
-    kid: Fits
-
-
-class Parsed(TypedDict, total=False):  # its date does not fit as parsed
-    on: date
-    kid: Parsed
-
-
-class Through(TypedDict, total=False):
-    kids: Sequence[Through]
-
-
-@dataclass
-class TypedDictChain:
-    v: Fits = field(default_factory=dict)
-
-
-@dataclass
-class SequenceTypedDictChain:
-    v: Sequence[Fits] = field(default_factory=list)
-
-
-@dataclass
-class ParsedTypedDictChain:
-    v: Parsed = field(default_factory=dict)
-
-
-@dataclass
-class SequenceParsedTypedDictChain:
-    v: Sequence[Parsed] = field(default_factory=list)
-
-
-@dataclass
-class TypedDictSequenceChain:
-    v: Through = field(default_factory=dict)
-
-
-class Pair(NamedTuple):
-    kid: Optional[Pair] = None
-
-
-@dataclass
-class NamedTupleChain:
-    v: Pair = Pair()
-
-
-@dataclass
-class AnyChain:
-    v: Any = None
-
-
-def chain(kind, n):
-    name = kind.__name__
-    if name in ("OptionalChain", "UnionChain"):
-        node = kind()
-        for _ in range(n):
-            node = kind(node)
-        return node
-    if name in ("TupleChain", "FixedTupleChain", "SetChain", "FrozensetChain", "AbstractSetChain"):
-        wrap = {"TupleChain": tuple, "FixedTupleChain": lambda kids: (0, *kids), "SetChain": set}
-        node = kind()
-        for _ in range(n):
-            node = kind(wrap.get(name, frozenset)([node]))
-        return node
-    if name in ("DictChain", "MappingChain", "MappingOptionalChain", "DictOptionalChain", "MappingUnionChain"):
-        node = kind()
-        for _ in range(n):
-            node = kind({"k": node})
-        return node
-    if "TypedDict" in name:
-        key = "kids" if name == "TypedDictSequenceChain" else "kid"
-        value = {"on": date(2024, 1, 2)} if "Parsed" in name else {}
-        for _ in range(n):
-            value = {**value, key: [value] if key == "kids" else value}
-        return kind([value] if name.startswith("Sequence") else value)
-    if name == "NamedTupleChain":
-        pair = Pair()
-        for _ in range(n):
-            pair = Pair(pair)
-        return kind(pair)
-    if name == "AnyChain":
-        value = []
-        for _ in range(n):
-            value = [value]
-        return kind(value)
-    node = kind()
-    for _ in range(n):
-        node = kind([node])
+def _limit_chain(links: int) -> LimitChain:
+    node = LimitChain()
+    for _ in range(links):
+        node = LimitChain(node)
     return node
 
 
-ser = JsonEventSerializer()
+def _limit_tagged_chain(links: int) -> LimitTaggedChain:
+    node = LimitTaggedChain()
+    for _ in range(links):
+        node = LimitTaggedChain([node])
+    return node
 
 
-def encodes(kind, n):
-    try:
-        ser.serialize(chain(kind, n))
-    except RecursionError:
-        return False
-    return True
+def _limit_any(links: int) -> LimitAny:
+    value: Any = 0
+    for _ in range(links):
+        value = [value]
+    return LimitAny(value)
 
 
-sys.setrecursionlimit(1000)
-deepest = {}
-for name in sys.argv[1:]:
-    kind = globals()[name]
-    low, high = 0, 1
-    while high < 5000 and encodes(kind, high):
-        low, high = high, high * 2
-    while high - low > 1:
-        mid = (low + high) // 2
-        if encodes(kind, mid):
-            low = mid
-        else:
-            high = mid
-    try:
-        ser.deserialize(ser.serialize(chain(kind, low)), f"__main__.{name}")
-        decoded = "decodes"
-    except RecursionError as exc:
-        decoded = repr(exc)
-    deepest[name] = [low, decoded]
-print(json.dumps(deepest))
-"""
-
-# How deep 0.13.2 encoded each chain at the default recursion limit, on 3.11 and on
-# 3.12+, measured; a union in an abstract collection now takes fewer levels on 3.12+
-# (see MIGRATION_GUIDE.md): 0.13.2 took 495, as it decoded none of it.
-_DEPTH_0_13_2 = {
-    "OptionalChain": (247, 330),
-    "UnionChain": (247, 330),
-    "ListChain": (198, 330),
-    "DictChain": (198, 330),
-    "TupleChain": (198, 330),
-    "FixedTupleChain": (164, 247),
-    "SetChain": (198, 330),
-    "FrozensetChain": (198, 330),
-    "AbstractSetChain": (247, 495),
-    "SequenceChain": (247, 495),
-    "MappingChain": (247, 495),
-    "SequenceOptionalChain": (247, 495),
-    "ListOptionalChain": (165, 247),
-    "MappingOptionalChain": (247, 495),
-    "DictOptionalChain": (165, 247),
-    "SequenceUnionChain": (247, 330),
-    "MappingUnionChain": (247, 330),
-    "UnionListChain": (165, 247),
-    "OptionalListChain": (165, 247),
-    "TypedDictChain": (329, 496),
-    "SequenceTypedDictChain": (493, 990),
-    "ParsedTypedDictChain": (329, 496),
-    "SequenceParsedTypedDictChain": (493, 990),
-    "TypedDictSequenceChain": (247, 495),
-    "NamedTupleChain": (494, 991),
-    "AnyChain": (494, 991),
-}
+def _json_depth(node: Any) -> int:
+    if isinstance(node, dict):
+        return 1 + max(map(_json_depth, node.values()), default=0)
+    if isinstance(node, list):
+        return 1 + max(map(_json_depth, node), default=0)
+    return 0
 
 
-def test_the_deepest_chain_serialize_takes_decodes_in_every_container_and_is_as_deep_as_0_13_2(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("build", "links", "depth", "name"),
+    [
+        (_limit_chain, 199, 200, "kid"),  # a dict a link
+        (_limit_tagged_chain, 66, 200, "kids"),  # a list, a union tag's dict and a dict a link
+        (_limit_any, 199, 200, "value"),  # a list a link, under no annotation
+    ],
+)
+def test_serialize_refuses_an_event_nested_deeper_than_200_lists_and_dicts(
+    build: Callable[[int], Any], links: int, depth: int, name: str
 ) -> None:
-    """Decode took fewer levels than encode through a tuple, a set or a frozenset
-    (a generator expression, a frame more per level on 3.12+), an abstract Set, or a
-    TypedDict it parses, and by a few frames on 3.11: such an event published and
-    then failed every consumer attempt with RecursionError. A TypedDict, in a field
-    or a Sequence, also took fewer levels than 0.13.2 at encode."""
-    # The modulith this test imported, not one in the working directory.
-    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
-    proc = subprocess.run(
-        [sys.executable, "-c", _DEEPEST_CHAINS, *_DEPTH_0_13_2],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
+    """serialize wrote an event as deep as its own stack went, which depended on its
+    caller, the Python version and the shape, and a consumer with less stack left
+    failed every attempt at it with RecursionError. It now refuses, naming the event
+    type and the field, what nests more than 200 lists and dicts, the event's own
+    dict counted, and writes what nests 200 or fewer as before."""
+    serializer = JsonEventSerializer(allowed_event_types=[LimitChain, LimitTaggedChain, LimitAny])
+    event = build(links)
+
+    payload = serializer.serialize(event)
+
+    assert _json_depth(json.loads(payload)) == depth
+    decoded = serializer.deserialize(payload, _fqcn(type(event)))
+    assert serializer.serialize(decoded) == payload
+    with pytest.raises(TypeError) as refused:
+        serializer.serialize(build(links + 1))
+    assert f"in field {name!r} of {_fqcn(type(event))}: it nests lists and dicts more than 200" in (
+        str(refused.value)
     )
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    deepest = json.loads(proc.stdout)
-    line = 1 if sys.version_info >= (3, 12) else 0
-
-    undecodable = {name: got for name, got in deepest.items() if got[1] != "decodes"}
-    shallower = {
-        name: (got[0], _DEPTH_0_13_2[name][line])
-        for name, got in deepest.items()
-        if got[0] < _DEPTH_0_13_2[name][line]
-    }
-    assert undecodable == {}
-    assert shallower == {}
 
 
-_EVERY_SHAPE = """
-import abc
-import collections.abc
-import itertools
+# Self-nesting events of the shapes that take the most frames a level: a dataclass chain
+# (encode), unions in abstract collections (decode), a subclass tag, a TypedDict.
+_AT_THE_LIMIT = """
+from __future__ import annotations
+
+import functools
 import json
 import sys
-import types
-import warnings
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Optional, TypedDict, Union
 
 from modulith.serializers import JsonEventSerializer
 
-warnings.simplefilter("ignore")  # deserialize's no-allowlist warning
-# A shape is a node (dc: the event class; td: a TypedDict, nt: a NamedTuple, each in
-# an event's field) holding itself through wrappers, outermost first:
-# "dc__U_Seq" is `kids: Union[Sequence[dc__U_Seq], int]`.
-ANN = {
-    "O": "Optional[{}]", "U": "Union[{}, int]", "Seq": "Sequence[{}]", "L": "list[{}]",
-    "Map": "Mapping[str, {}]", "D": "dict[str, {}]", "T": "tuple[{}, ...]",
-    "FT": "tuple[int, Optional[{}]]", "FS": "frozenset[{}]", "S": "set[{}]",
-    "AS": "AbstractSet[{}]",
+
+@dataclass(eq=False)
+class Chain:
+    kid: Optional[Chain] = None
+
+
+@dataclass(eq=False)
+class Unions:
+    kids: Union[Sequence[Union[Sequence[Union[Unions, int]], int]], int] = 0
+
+
+@dataclass(eq=False)
+class Base:
+    kid: Optional[Base] = None
+
+
+@dataclass(eq=False)
+class Sub(Base):
+    extra: int = 0
+
+
+class Row(TypedDict, total=False):
+    kid: Mapping[str, Row]
+
+
+@dataclass
+class Rows:
+    row: Row = field(default_factory=dict)
+
+
+SHAPES = {
+    "Chain": (Chain, Chain),
+    "Unions": (Unions, lambda event: Unions([[event]])),
+    "Sub": (Sub, Sub),
+    "Rows": (Rows, lambda event: Rows({"kid": {"k": event.row}})),
 }
-WRAP = {
-    "O": lambda x: x, "U": lambda x: x, "Seq": lambda x: [x], "L": lambda x: [x],
-    "Map": lambda x: {"k": x}, "D": lambda x: {"k": x}, "T": lambda x: (x,),
-    "FT": lambda x: (0, x), "FS": lambda x: frozenset([x]), "S": lambda x: {x},
-    "AS": lambda x: frozenset([x]),
-}
-EMPTY = {
-    "O": "None", "U": "0", "Seq": "field(default_factory=list)",
-    "L": "field(default_factory=list)", "Map": "field(default_factory=dict)",
-    "D": "field(default_factory=dict)", "T": "()", "FT": "(0, None)", "FS": "frozenset()",
-    "S": "field(default_factory=set)", "AS": "frozenset()",
-}
-NT_EMPTY = {**EMPTY, "Seq": "()", "L": "()", "Map": "{}", "D": "{}"}
-CONTAINERS = ["Seq", "L", "Map", "D", "T", "FT", "FS", "S", "AS"]
-SETS = {"FS", "S", "AS"}
-HASHABLE = {"O", "U", "T", "FT", "FS", "AS"}
 
 
-def valid(wraps):
-    # a set's items hash all the way down (a node hashes by identity), and
-    # Optional[Union[...]] is one union
-    for i, w in enumerate(wraps):
-        if w in SETS and not all(x in HASHABLE for x in wraps[i + 1 :]):
-            return False
-    return not any(a in "OU" and b in "OU" for a, b in zip(wraps, wraps[1:]))
-
-
-shapes = []
-for node in ("dc", "td", "nt"):
-    shapes += [(node, ("O",)), (node, ("U",))]
-    for m1, c, m2 in itertools.product(["", "O", "U"], CONTAINERS, ["", "O", "U"]):
-        if node == "dc" or c not in SETS:  # a TypedDict is no set item
-            shapes.append((node, tuple(w for w in (m1, c, m2) if w)))
-pair = ["Seq", "L", "Map", "D", "T", "FS", "S", "AS"]
-for m1, c1, mid, c2, m2 in itertools.product(["", "O", "U"], pair, ["", "U"], pair, ["", "U"]):
-    shapes.append(("dc", tuple(w for w in (m1, c1, mid, c2, m2) if w)))
-shapes = [shape for shape in dict.fromkeys(shapes) if valid(shape[1])]
-
-code = [
-    "from __future__ import annotations",
-    "from collections.abc import Mapping, Sequence",
-    "from collections.abc import Set as AbstractSet",
-    "from dataclasses import dataclass, field",
-    "from typing import NamedTuple, Optional, TypedDict, Union",
-]
-for node, wraps in shapes:
-    name = f"{node}__{'_'.join(wraps)}"
-    ann = "{}"
-    for w in reversed(wraps):
-        ann = ANN[w].format(ann)
-    if node == "dc":
-        code.append(f"@dataclass(eq=False)\\nclass {name}:\\n    kids: {ann.format(name)} = {EMPTY[wraps[0]]}")
-    elif node == "td":
-        code.append(f"class {name}_N(TypedDict, total=False):\\n    kid: {ann.format(name + '_N')}")
-        code.append(f"@dataclass\\nclass {name}:\\n    v: {name}_N = field(default_factory=dict)")
-    else:
-        code.append(f"class {name}_N(NamedTuple):\\n    kid: {ann.format(name + '_N')} = {NT_EMPTY[wraps[0]]}")
-        code.append(f"@dataclass\\nclass {name}:\\n    v: {name}_N = {name}_N()")
-module = types.ModuleType("shapes")
-sys.modules["shapes"] = module
-exec("\\n\\n".join(code), module.__dict__)
-
-
-def chain(node, wraps, n):
-    name = f"{node}__{'_'.join(wraps)}"
-    inner = getattr(module, name + "_N", None)
-    x = getattr(module, name)() if node == "dc" else {} if node == "td" else inner()
-    for _ in range(n):
-        for w in reversed(wraps):
-            x = WRAP[w](x)
-        x = getattr(module, name)(x) if node == "dc" else {"kid": x} if node == "td" else inner(x)
-    return x if node == "dc" else getattr(module, name)(x)
-
-
-ser = JsonEventSerializer()
-
-
-def encodes(node, wraps, n):
-    try:
-        ser.serialize(chain(node, wraps, n))
-    except RecursionError:
-        return False
-    return True
+def down(frames, call):
+    return call() if frames <= 1 else down(frames - 1, call)
 
 
 sys.setrecursionlimit(1000)
-deepest = {}
-for node, wraps in shapes:
-    low, high = 0, 1
-    while high < 5000 and encodes(node, wraps, high):
-        low, high = high, high * 2
-    while high - low > 1:
-        mid = (low + high) // 2
-        if encodes(node, wraps, mid):
-            low = mid
-        else:
-            high = mid
-    name = f"{node}__{'_'.join(wraps)}"
-    data = ser.serialize(chain(node, wraps, low))
-    for abstract in vars(collections.abc).values():  # as a consumer that never checked one
-        if isinstance(abstract, abc.ABCMeta):
-            abstract._abc_caches_clear()
-    try:
-        ser.deserialize(data, f"shapes.{name}")
-        deepest[name] = [low, "decodes"]
-    except RecursionError as exc:
-        deepest[name] = [low, repr(exc)]
-print(json.dumps(deepest))
+serializer = JsonEventSerializer(allowed_event_types=[Chain, Unions, Sub, Rows])
+if sys.argv[1] == "write":
+    written = {}
+    for name, (make, wrap) in SHAPES.items():
+        event = make()
+        while True:
+            try:
+                data = down(350, functools.partial(serializer.serialize, event))
+            except TypeError:
+                break
+            written[name] = data.hex()
+            event = wrap(event)
+    print(json.dumps(written))
+else:
+    for name, data in json.loads(sys.stdin.read()).items():
+        payload = bytes.fromhex(data)
+        event = down(350, functools.partial(serializer.deserialize, payload, "__main__." + name))
+        assert serializer.serialize(event) == payload, name
+    print("ok")
 """
 
 
-def test_the_deepest_event_serialize_takes_decodes_for_every_union_and_container_shape(
-    tmp_path: Path,
-) -> None:
-    """Decode took a frame or more than encode at the deepest point of a union of
-    an abstract collection (``Union[Sequence[Node], int]``), of a container in a
-    union, or of one in a TypedDict, also two levels deep: decode read the tag of a
-    union member that did not match, reached a member, a field's hints or an
-    ``Optional``'s container through a call encode did not make, or, in a process
-    that had not yet checked an ``int`` against ``Sequence``, ran ABCMeta's checks.
-    Such an event published and then failed every consumer attempt with
-    RecursionError. Each decode here starts with the abstract collection classes'
-    caches cleared, as in such a process."""
-    # The modulith this test imported, not one in the working directory.
-    env = {**os.environ, "PYTHONPATH": str(Path(serializers.__file__).parents[1])}
-    proc = subprocess.run(
-        [sys.executable, "-c", _EVERY_SHAPE],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=600,
+def test_the_deepest_event_serialize_writes_decodes_in_a_new_consumer_350_frames_down() -> None:
+    """Whether a consumer could decode the deepest event serialize wrote depended on
+    how much of the stack each side's caller had used (a script publishes 10 frames
+    down, the retry loop decodes 23 down), on the Python version of each and on
+    whether the consumer had met the event's classes before. At 200 levels each side
+    takes at most about 610 frames of the default 1,000, so each works with 350 frames
+    used already, in a process that has decoded nothing yet."""
+    run = functools.partial(
+        subprocess.run, capture_output=True, text=True, timeout=300, check=False
     )
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    deepest = json.loads(proc.stdout)
 
-    assert len(deepest) == 783
-    assert {name: got for name, got in deepest.items() if got[1] != "decodes"} == {}
+    written = run([sys.executable, "-c", _AT_THE_LIMIT, "write"])
+
+    assert written.returncode == 0, written.stderr
+    payloads = json.loads(written.stdout)
+    assert set(payloads) == {"Chain", "Unions", "Sub", "Rows"}
+    depths = {name: _json_depth(json.loads(bytes.fromhex(data))) for name, data in payloads.items()}
+    assert all(196 <= depth <= 200 for depth in depths.values()), depths
+    read = run([sys.executable, "-c", _AT_THE_LIMIT, "read"], input=written.stdout)
+    assert (read.returncode, read.stdout.strip()) == (0, "ok"), read.stderr
 
 
 # A tree whose leaf class a decode first meets at the bottom, where it reads the
@@ -2629,148 +2230,6 @@ def test_serialize_out_of_stack_checking_a_value_decodes_raises_recursion_error(
 
     outcomes = _at_each_recursion_limit(attempt)
     assert set(outcomes) == {"RecursionError", "ok"}, outcomes
-
-
-# Trees whose deepest value took decode more frames than serialize took there, each
-# with a builder of its bottom and of a level around a tree.
-_DEEPEST_VALUES = """
-from __future__ import annotations
-
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Union
-
-
-@dataclass
-class Base:
-    x: int = 0
-
-
-@dataclass
-class Sub(Base):
-    y: int = 0
-
-
-@dataclass
-class Leaf:
-    v: int = 0
-
-
-@dataclass
-class Bag:
-    d: dict[str, dict[str, int]] = field(default_factory=lambda: {"a": {"b": 1}})
-
-
-@dataclass
-class LeafTree:  # decode first meets Leaf at the bottom
-    kids: Sequence[Union[LeafTree, Leaf]] = ()
-
-
-@dataclass
-class SubclassTree:  # decode looks the bottom's tag up among Base's subclasses
-    kid: Union[list[SubclassTree], Base] = field(default_factory=list)
-
-
-@dataclass
-class NestedUnionTree:  # decode tries the list member of each union on an int
-    kids: Union[list[Union[Sequence[Union[NestedUnionTree, int]], int]], int] = 0
-
-
-@dataclass
-class LeafUnionTree:  # decode tries the Sequence member on the bottom's Leaf
-    kids: Union[Sequence[Union[LeafUnionTree, int]], Leaf] = field(default_factory=Leaf)
-
-
-@dataclass
-class KeptTree:  # decode keeps the Bag's dict as parsed JSON under Mapping, warning of it
-    kids: Sequence[Union[Mapping[str, Union[KeptTree, Leaf]], Bag]] = ()
-
-
-TREES = {
-    "LeafTree": (lambda: LeafTree(kids=[Leaf()]), lambda kid: LeafTree(kids=[kid])),
-    "SubclassTree": (lambda: SubclassTree(kid=Sub()), lambda kid: SubclassTree(kid=[kid])),
-    # Late, a subclass of Base created after the consumer decoded a SubclassTree
-    "LateSubclassTree": (lambda: SubclassTree(kid=Late()), lambda kid: SubclassTree(kid=[kid])),
-    "NestedUnionTree": (NestedUnionTree, lambda kid: NestedUnionTree(kids=[[kid]])),
-    "LeafUnionTree": (LeafUnionTree, lambda kid: LeafUnionTree(kids=[kid])),
-    "KeptTree": (lambda: KeptTree(kids=[Bag()]), lambda kid: KeptTree(kids=[{"k": kid}])),
-}
-"""
-
-_LATE_SUBCLASS = """
-@dataclass
-class Late(Base):
-    z: int = 0
-"""
-
-
-@pytest.mark.parametrize(
-    "tree",
-    [
-        "LeafTree",
-        "SubclassTree",
-        "LateSubclassTree",
-        "NestedUnionTree",
-        "LeafUnionTree",
-        "KeptTree",
-    ],
-)
-def test_a_new_consumer_decodes_an_event_at_the_stack_depth_serialize_wrote_it_at(
-    tree: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """In a process that had not decoded the event type yet, decode took more frames
-    than serialize at an event's deepest value: it read the hints of a class it first
-    met there, also a subclass created after it first decoded the event type, looked
-    a tag up among a class's subclasses, tried a union's earlier members, or logged
-    that it kept a value as parsed JSON. An event serialize wrote at a stack depth
-    then raised RecursionError in a consumer decoding it at that depth."""
-    monkeypatch.setattr(serializers, "_kept_json_warned", set())
-    monkeypatch.setitem(sys.modules, "deepest_values", types.ModuleType("deepest_values"))
-
-    def load() -> types.ModuleType:
-        module = types.ModuleType("deepest_values")
-        sys.modules["deepest_values"] = module
-        exec(_DEEPEST_VALUES, module.__dict__)
-        return module
-
-    module = load()
-    exec(_LATE_SUBCLASS, module.__dict__)
-    bottom, wrap = module.TREES[tree]
-    event = bottom()
-    for _ in range(10):
-        event = wrap(event)
-    producer = JsonEventSerializer(allowed_event_types=[type(event)])
-    payload = producer.serialize(event)
-    name = f"deepest_values.{type(event).__qualname__}"
-
-    def new_consumer() -> None:
-        consumer = load()
-        if tree == "LateSubclassTree":
-            first = consumer.SubclassTree(kid=[consumer.SubclassTree(kid=consumer.Sub())])
-            producer.deserialize(producer.serialize(first), name)
-        exec(_LATE_SUBCLASS, consumer.__dict__)
-        for clear in typing._cleanups:  # type: ignore[attr-defined]
-            clear()
-        for abstract in vars(collections.abc).values():
-            if isinstance(abstract, abc.ABCMeta):
-                abstract._abc_caches_clear()  # type: ignore[attr-defined]
-        serializers._kept_json_warned.clear()
-
-    def write() -> str:
-        return "ok" if producer.serialize(event) == payload else "other bytes"
-
-    got: list[Any] = []
-
-    def read() -> str:
-        got.append(producer.deserialize(payload, name))
-        return "ok"
-
-    written = _at_each_recursion_limit(write)
-    decoded = _at_each_recursion_limit(read, prepare=new_consumer)
-    assert set(written) == set(decoded) == {"RecursionError", "ok"}, (written, decoded)
-    more = decoded.index("ok") - written.index("ok")
-    assert more <= 0, f"a new consumer needs {more} frames more than serialize took"
-    assert producer.serialize(got[-1]) == payload
 
 
 # ---------------------------------------------------------------------------
@@ -3113,9 +2572,6 @@ _MARKING_ROWS: dict[str, Callable[[], bytes]] = {
     "a union in a union": lambda: _ENCODER.serialize(
         MarkingHolder(nested=[[OrderedDict(k=_marking())]])
     ),
-    "a member whose own code refuses the value": lambda: _ENCODER.serialize(
-        MarkingHolder(refused={"m": _marking()})
-    ),
     "a string where an int goes, stored untagged": lambda: json.dumps(
         {"legacy": [[json.loads(_ENCODER.serialize(_marking())), "7"]]}
     ).encode(),
@@ -3148,12 +2604,12 @@ def test_a_union_retrying_its_members_hands_each_class_values_no_attempt_handed_
 ) -> None:
     """A union decodes its first member, and when the value it gets back does not fit
     the member (an OrderedDict or defaultdict decodes as a dict, a TypedDict holding
-    one fits no better, a string stays one where an int goes), or that member's own
-    code refuses it, decodes another. The second attempt took the objects the first
-    had built and handed a class's ``__post_init__`` or ``__init__``, and the parsed
-    lists it had handed one, so a class that changes what it is given in place
-    changed them twice: a Marked got marked twice, a list two "+". An Enum's
-    ``_missing_`` still runs once for a value, as it did then."""
+    one fits no better, a string stays one where an int goes), decodes another. The
+    second attempt took the objects the first had built and handed a class's
+    ``__post_init__`` or ``__init__``, and the parsed lists it had handed one, so a
+    class that changes what it is given in place changed them twice: a Marked got
+    marked twice, a list two "+". An Enum's ``_missing_`` still runs once for a
+    value, as it did then."""
     payload = _MARKING_ROWS[case]()
     _built.clear()
 
@@ -3165,18 +2621,139 @@ def test_a_union_retrying_its_members_hands_each_class_values_no_attempt_handed_
     markings = [item for item in found if not isinstance(item, Marked)]
     marked = [item for item in found if isinstance(item, Marked)]
     assert len(markings) == len(marked) == 1, found
-    # the refused attempt built a Marked of its own; no other attempt built anything
-    refused = case == "a member whose own code refuses the value"
     assert (markings[0].tags, marked[0].handed, _built) == (
         ["t", "+", "+"],  # sent with one "+", decoded with one more
         1,
-        {"Marking": 1, "Marked": 2 if refused else 1, "Hue": 1},
+        {"Marking": 1, "Marked": 1, "Hue": 1},
     )
 
 
+def test_a_value_its_union_members_own_code_refuses_is_built_once_and_kept_as_parsed_json(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the member an untagged value's fields pick refused it in its own code,
+    decode built the value again for the next member, and again at every level of a
+    nest around it: an event 330 levels deep and 50 wide took over a minute. The
+    refusal is now the value's error, so each class's code runs once for it, and an
+    abstract collection that may hold a dataclass hands over its parsed JSON."""
+    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    payload = _ENCODER.serialize(MarkingHolder(refused={"m": _marking()}))
+    _built.clear()
+
+    with caplog.at_level(logging.WARNING, logger="modulith.serializers"):
+        decoded = JsonEventSerializer(allowed_event_types=[MarkingHolder]).deserialize(
+            payload, _fqcn(MarkingHolder)
+        )
+
+    assert decoded.refused == json.loads(payload)["refused"]
+    assert _built == {"Marked": 1, "Hue": 1}
+    assert ["no Refusing is sent" in record.getMessage() for record in caplog.records] == [True]
+
+
+@dataclass
+class NonNegative:
+    v: int
+
+    def __post_init__(self) -> None:
+        _built["NonNegative"] += 1
+        if self.v < 0:
+            raise ValueError("negative")
+
+
+@dataclass
+class AnyValue:
+    v: int
+
+    def __post_init__(self) -> None:
+        _built["AnyValue"] += 1
+
+
+@dataclass
+class LegacyChoice:
+    pick: NonNegative | AnyValue | None = None
+
+
+def test_an_untagged_union_row_its_first_fitting_member_refuses_raises_that_members_error() -> None:
+    """An untagged union value outside an abstract collection, as a row stored before
+    union tags holds it, went to the next member when the first one whose fields it
+    takes refused it in its own code, which ran for nothing, and a nest of them was
+    built again at every level. Decode now builds it once, as that member, and that
+    member's error is the row's, so the consumer dead-letters it."""
+    _built.clear()
+
+    with pytest.raises(ValueError, match="negative"):
+        JsonEventSerializer(allowed_event_types=[LegacyChoice]).deserialize(
+            b'{"pick":{"v":-1}}', _fqcn(LegacyChoice)
+        )
+
+    assert _built == {"NonNegative": 1}
+
+
+@dataclass
+class Unhashable:
+    k: int
+
+    def __post_init__(self) -> None:
+        _built["Unhashable"] += 1
+
+
+@dataclass
+class SetOrList:
+    items: set[Unhashable] | list[Unhashable] = field(default_factory=list)
+
+
+def test_an_untagged_set_or_list_of_an_unhashable_class_decodes_as_the_list_built_once() -> None:
+    """A dry run's stand-in hashed where the class's instances cannot, so the set member
+    passed it: decode built each item for the set, failed to hash them and built them
+    all again for the list. The stand-in now hashes as an instance does, so the dry
+    run refuses the set and each item is built once, for the list."""
+    _built.clear()
+
+    decoded = JsonEventSerializer(allowed_event_types=[SetOrList]).deserialize(
+        b'{"items":[{"k":1},{"k":2}]}', _fqcn(SetOrList)
+    )
+
+    assert _built == {"Unhashable": 2}
+    assert type(decoded.items) is list
+    assert [(type(item), item.k) for item in decoded.items] == [(Unhashable, 1), (Unhashable, 2)]
+
+
+@typing.runtime_checkable
+class HasTitle(Protocol):
+    title: str
+
+
+@dataclass
+class Titled(HasTitle):
+    title: str = ""
+
+
+@dataclass
+class TitledItems:
+    items: list[HasTitle] = field(default_factory=list)
+
+
+@dataclass
+class TitledOrAny:
+    items: list[HasTitle] | list[Any] = field(default_factory=list)
+
+
+def test_an_untagged_union_member_naming_a_protocol_with_data_takes_its_tagged_subclass() -> None:
+    """A dry run checked its stand-in with issubclass, which a runtime-checkable
+    Protocol with a data member refuses with TypeError, so the Protocol's member did
+    not fit and a later one handed the listener the tagged dicts. A stand-in now fits
+    a class by its bases."""
+    stored = _ENCODER.serialize(TitledItems(items=[Titled("a")]))
+
+    decoded = JsonEventSerializer(allowed_event_types=[TitledOrAny]).deserialize(
+        stored, _fqcn(TitledOrAny)
+    )
+
+    assert decoded.items == [Titled("a")]
+
+
 # ---------------------------------------------------------------------------
-# A warm decode walks no subclass tree; one meeting a class defined since decodes
-# again, running no class's code twice
+# A warm decode walks no subclass tree
 # ---------------------------------------------------------------------------
 
 
@@ -3229,120 +2806,3 @@ def test_a_warm_decode_takes_as_many_calls_however_many_subclasses_a_class_it_ho
     uncrowded = _calls_to_decode(serializer, HoldsUncrowded())
 
     assert crowded == uncrowded, f"{crowded - uncrowded} calls more, {len(subclasses)} subclasses"
-
-
-_RESTARTING = """
-from __future__ import annotations
-
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from enum import Enum
-
-counts = {}
-
-
-def count(name):
-    counts[name] = counts.get(name, 0) + 1
-
-
-class Hue(Enum):
-    RED = (255, 0, 0)  # JSON writes it as a list, which decode hands to _missing_
-
-    @classmethod
-    def _missing_(cls, value):
-        count("Hue")
-
-
-@dataclass
-class Counted:
-    tags: Sequence[str] = field(default_factory=list)
-    hue: Hue = Hue.RED
-
-    def __post_init__(self):
-        count("Counted")
-        if isinstance(self.tags, list):
-            self.tags.append("+")
-
-
-@dataclass
-class Refusing:
-    tags: Sequence[str] = field(default_factory=list)
-    hue: Hue = Hue.RED
-
-    def __post_init__(self):
-        count("Refusing")
-        raise ValueError("no Refusing is sent")
-
-
-@dataclass
-class Base:
-    x: int = 0
-
-
-@dataclass
-class Restarting:
-    counted: Counted = field(default_factory=Counted)
-    either: Refusing | Counted = field(default_factory=Counted)
-    later: Base = field(default_factory=Base)
-"""
-
-_LATER = """
-@dataclass
-class Later(Base):
-    y: int = 0
-"""
-
-
-def test_a_decode_meeting_a_class_defined_since_runs_each_classs_code_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A consumer that has decoded an event type meets a subclass defined since: decode
-    reads its hints near the top of the stack and decodes again, so that it goes as
-    deep as serialize does. What the first decode's classes built, refused or looked up
-    is handed back to the second, which runs none of their code again: each object is
-    built once, a list it changes in place changes once, an Enum's _missing_ runs once
-    per value, and a member that refused its value is not tried again."""
-    monkeypatch.setitem(sys.modules, "restarting", types.ModuleType("restarting"))
-
-    def load() -> types.ModuleType:
-        module = types.ModuleType("restarting")
-        sys.modules["restarting"] = module
-        exec(_RESTARTING, module.__dict__)
-        return module
-
-    producer = load()
-    exec(_LATER, producer.__dict__)
-    wire = json.loads(
-        JsonEventSerializer(allowed_event_types=["restarting.Restarting"]).serialize(
-            producer.Restarting(
-                counted=producer.Counted(tags=["t"]),
-                either=producer.Counted(tags=["e"]),
-                later=producer.Later(y=1),
-            )
-        )
-    )
-    wire["either"] = wire["either"]["value"]  # stored untagged, as before union tags
-    payload = json.dumps(wire).encode()
-    consumer = load()
-    serializer = JsonEventSerializer(allowed_event_types=["restarting.Restarting"])
-    serializer.deserialize(serializer.serialize(consumer.Restarting()), "restarting.Restarting")
-    exec(_LATER, consumer.__dict__)
-    consumer.counts.clear()
-    read_ahead = serializers._read_hints_ahead
-    reads: list[type] = []
-
-    def reading_ahead(cls: type, *args: Any, **kwargs: Any) -> None:
-        reads.append(cls)
-        read_ahead(cls, *args, **kwargs)
-
-    monkeypatch.setattr(serializers, "_read_hints_ahead", reading_ahead)
-
-    decoded = serializer.deserialize(payload, "restarting.Restarting")
-
-    assert len(reads) == 2, "decode did not start again"  # before decoding, and again
-    assert type(decoded.later) is consumer.Later
-    assert (decoded.counted.tags, decoded.either.tags, consumer.counts) == (
-        ["t", "+", "+"],  # sent with one "+", decoded with one more
-        ["e", "+", "+"],
-        {"Counted": 2, "Refusing": 1, "Hue": 2},
-    )
