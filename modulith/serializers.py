@@ -435,6 +435,77 @@ def _member_class(member: Any) -> type | None:
     return cls if isinstance(cls, type) else None
 
 
+def _alias_union_args(member: Any) -> tuple[Any, ...] | None:
+    """The members of the union ``member`` is an alias of, else ``None``."""
+    if isinstance(member, type) or type(member) in _NEVER_ALIASES:
+        return None
+    hint = _unwrap_alias(member)
+    if hint is member or typing.get_origin(hint) not in (Union, types.UnionType):
+        return None
+    return typing.get_args(hint)
+
+
+# _union_plan's: the members, the unions nesting them (a member's index, or an alias
+# and its own), and per member the aliases whose members end there, innermost first,
+# each with the index of its first member.
+_UnionPlan = tuple[list[Any], tuple[Any, ...], list[list[tuple[Any, int]]]]
+
+
+def _union_plan(members: list[Any] | tuple[Any, ...], keep_none: bool) -> _UnionPlan | None:
+    """``members`` with each alias of a union of two or more members besides ``None``
+    replaced by that union's members (``None`` among them only if ``keep_none``), in
+    their order, so that a value under stacked aliases is read with no frame per alias
+    at each nesting level; ``None`` when no member is such an alias. An alias met
+    again inside itself stays a member, read by a call as before."""
+    for member in members:
+        # a class or a generic is never an alias: no call for it, at every union decode
+        if (
+            not isinstance(member, type)
+            and type(member) not in _NEVER_ALIASES
+            and _alias_union_args(member) is not None
+        ):
+            break
+    else:
+        return None
+    leaves: list[Any] = []
+    ends: list[list[tuple[Any, int]]] = []
+    return leaves, _union_tree(members, keep_none, leaves, ends, frozenset()), ends
+
+
+def _union_tree(
+    members: list[Any] | tuple[Any, ...],
+    keep_none: bool,
+    leaves: list[Any],
+    ends: list[list[tuple[Any, int]]],
+    path: frozenset[int],
+) -> tuple[Any, ...]:
+    tree: list[Any] = []
+    for member in members:
+        args = None if id(member) in path else _alias_union_args(member)
+        if args is not None and sum(arg is not type(None) for arg in args) > 1:
+            start = len(leaves)
+            inner = [arg for arg in args if keep_none or arg is not type(None)]
+            tree.append((member, _union_tree(inner, keep_none, leaves, ends, path | {id(member)})))
+            ends[-1].append((member, start))
+            continue
+        tree.append(len(leaves))
+        leaves.append(member)
+        ends.append([])
+    return tuple(tree)
+
+
+def _union_error(tree: tuple[Any, ...], errors: list[Exception]) -> Exception:
+    """The error decode raises when no member of the plan's ``tree`` (see _UnionPlan)
+    takes a value, ``errors`` being each member's, as each alias's own decode raised
+    it: two keys read as one before its last member, else its last member's error."""
+    raised = [errors[node] if type(node) is int else _union_error(node[1], errors) for node in tree]
+    why = next((e for e in reversed(raised[:-1]) if isinstance(e, _MergedKeys)), None)
+    if why is None:
+        return raised[-1]
+    why.__cause__, why.__suppress_context__ = None, True  # as its `raise from None` set
+    return why
+
+
 def _isinstance(obj: Any, cls: type) -> bool:
     try:
         return isinstance(obj, cls)
@@ -468,7 +539,8 @@ def _fits(obj: Any, hint: Any) -> bool:
             # Optional[X] fits a value as X does: no frame per nesting level
             hint = _unwrap_alias(members[members[0] is type(None)])
             continue
-        for member in members:
+        plan = _union_plan(members, True)  # an alias of a union: its members, no frame more
+        for member in members if plan is None else plan[0]:
             if _fits(obj, member):
                 return True
         return False
@@ -954,7 +1026,8 @@ def _to_jsonable_typed(
             )
         hint = None
     origin = typing.get_origin(hint)
-    if origin is Union or origin is types.UnionType:
+    union, seen = hint, _NO_IDS  # the union decode is checked against; the aliases read
+    while origin is Union or origin is types.UnionType:
         members = [member for member in typing.get_args(hint) if member is not type(None)]
         if len(members) > 1:
             classes = [(candidate, _member_class(candidate)) for candidate in members]
@@ -979,6 +1052,18 @@ def _to_jsonable_typed(
                 or members[0]
             )
             if not tag_unions:  # untagged: decode tries every member, so check them all
+                inner = (
+                    member
+                    if isinstance(member, type) or id(member) in seen
+                    else _unwrap_alias(member)
+                )
+                if inner is not member and typing.get_origin(inner) in (Union, types.UnionType):
+                    args = typing.get_args(inner)  # distinct, so None is one at most
+                    if len(args) > 2 or type(None) not in args:
+                        # an alias of a union: its member is picked here, no frame per alias
+                        hint, seen = inner, seen | {id(member)}
+                        origin = typing.get_origin(hint)
+                        continue
                 encoded = (
                     # the call's first branch, a frame fewer per nesting level
                     _dataclass_to_jsonable(obj, tag_unions, checked and False)
@@ -988,7 +1073,7 @@ def _to_jsonable_typed(
                     else _to_jsonable_typed(obj, member, tag_unions, checked and False)
                 )
                 if checked:
-                    _check_decodes(obj, encoded, hint)
+                    _check_decodes(obj, encoded, union)
                 return encoded
             return {
                 _UNION_TAG: _hint_tag(member),
@@ -999,10 +1084,16 @@ def _to_jsonable_typed(
             # Optional[int] and Optional[float] deliver what they cannot parse (see _coerce)
             checked = checked and member not in (int, float)
             origin = typing.get_origin(member)
+            if (origin is Union or origin is types.UnionType) and id(members[0]) not in seen:
+                # an Optional of an alias of a union encodes as that union, no frame more
+                hint = union = member
+                seen |= {id(members[0])}
+                continue
             if origin is None or origin is Union or origin is types.UnionType:
                 return _to_jsonable_typed(obj, members[0], tag_unions, checked)
             # Optional[list[X]] encodes as list[X] below, no frame per nesting level
             hint = member
+        break
     if origin in _ABSTRACT_CONTAINERS:
         origin = _ABSTRACT_CONTAINERS[origin]
         tag_unions = False
@@ -1728,17 +1819,22 @@ def _coerce(value: Any, hint: Any) -> Any:
     if hint is Any or hint is object:
         return value
     origin = typing.get_origin(hint)
-    if origin is Union or origin is types.UnionType:
+    seen = _NO_IDS
+    while origin is Union or origin is types.UnionType:
         members = [a for a in typing.get_args(hint) if a is not type(None)]
         single = _unwrap_alias(members[0]) if len(members) == 1 else int
-        if single not in (int, float) and not _is_tagged(value):
-            # Optional[X] decodes exactly like X: read as X below, no frame per nesting level
-            hint = single
-            if hint is Any or hint is object:
-                return value
-            origin = typing.get_origin(hint)
-            if origin is Union or origin is types.UnionType:  # an alias of a union
+        if single in (int, float) or _is_tagged(value):
+            break
+        # Optional[X] decodes exactly like X: read as X below, no frame per nesting level,
+        # and an Optional of an alias of a union as that union, in this loop
+        hint = single
+        if hint is Any or hint is object:
+            return value
+        origin = typing.get_origin(hint)
+        if origin is Union or origin is types.UnionType:
+            if id(hint) in seen:  # an alias that reaches itself: a call, as before
                 return _coerce(value, hint)
+            seen |= {id(hint)}
     if origin is Union or origin is types.UnionType:  # members are this union's
         first = second = members
         if _is_tagged(value):
@@ -1793,6 +1889,12 @@ def _coerce(value: Any, hint: Any) -> Any:
         strict = _strict_scalars.get()
         why: _MergedKeys | None = None
         known: tuple[Any, ...] | None = None
+        # An alias of a union among the members reads as its own members, picked and
+        # refused as that alias's own decode, a frame deeper, picked and refused them.
+        plan = _union_plan(members, False) if first is members else None
+        if plan is not None:
+            first = second = plan[0]
+        tried: list[tuple[Any, ...]] = []  # each member's decode, with a plan
         try:
             token = _strict_scalars.set(True)
             try:
@@ -1813,8 +1915,23 @@ def _coerce(value: Any, hint: Any) -> Any:
                     if known[0] and _fits(known[1], member):
                         # what a class's own code then refuses is the value's error
                         return _coerce(value, member) if real else known[1]
+                    if plan is None:
+                        continue
+                    index = len(tried)  # this member's, as every member before it is in tried
+                    tried.append(known)
+                    for alias, start in plan[2][index]:
+                        # the alias's decode gave its first member's that decodes the
+                        # value or raises an ArithmeticError: taken if it fits the alias
+                        for pick in range(start, index + 1):
+                            if tried[pick][0] or not isinstance(
+                                tried[pick][1], (ValueError, TypeError)
+                            ):
+                                break
+                        if tried[pick][0] and _fits(tried[pick][1], alias):
+                            return _coerce(value, first[pick]) if real else tried[pick][1]
             finally:
                 _strict_scalars.reset(token)
+            tried.clear()
             for index, member in enumerate(second):
                 key = (id(value), id(member), strict)
                 known = None if memo is None else memo.get(key)
@@ -1833,6 +1950,11 @@ def _coerce(value: Any, hint: Any) -> Any:
                     return _coerce(value, member) if real else known[1]
                 if not isinstance(known[1], (ValueError, TypeError)):
                     raise known[1]  # an ArithmeticError propagates, as from the decode itself
+                if plan is not None:
+                    tried.append(known)
+                    if index < len(second) - 1:
+                        continue
+                    raise _union_error(plan[1], [failed[1] for failed in tried])
                 if index < len(second) - 1:
                     if isinstance(known[1], _MergedKeys):
                         why = known[1]
@@ -1842,6 +1964,7 @@ def _coerce(value: Any, hint: Any) -> Any:
                 raise why from None
         finally:
             why = known = None  # the raised error's traceback holds this frame
+            tried.clear()
 
     # Parameterized containers: recurse into element/value types so rich inner
     # types survive the round-trip (list[datetime], dict[str, Decimal],

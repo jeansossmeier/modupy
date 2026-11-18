@@ -1989,7 +1989,8 @@ def test_serialize_refuses_an_event_nested_deeper_than_200_lists_and_dicts(
 
 
 # Self-nesting events of the shapes that take the most frames a level: a dataclass chain
-# (encode), unions in abstract collections (decode), a subclass tag, a TypedDict.
+# (encode), unions in abstract collections (decode), a subclass tag, a TypedDict, and
+# aliases of unions stacked in a union (a `type` statement's on 3.12+).
 _AT_THE_LIMIT = """
 from __future__ import annotations
 
@@ -1998,7 +1999,13 @@ import json
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional, TypedDict, Union
+
+try:
+    from typing import TypeAliasType
+except ImportError:  # 3.11
+    from typing_extensions import TypeAliasType
 
 from modulith.serializers import JsonEventSerializer
 
@@ -2032,12 +2039,36 @@ class Rows:
     row: Row = field(default_factory=dict)
 
 
+@dataclass(eq=False)
+class Aliased:
+    kids: Sequence[Optional[Aliased1]] = ()
+
+
+Aliased4 = TypeAliasType("Aliased4", Union[Aliased, datetime])
+Aliased3 = TypeAliasType("Aliased3", Union[Aliased4, float])
+Aliased2 = TypeAliasType("Aliased2", Union[Aliased3, str])
+Aliased1 = TypeAliasType("Aliased1", Union[Aliased2, int])
+
 SHAPES = {
     "Chain": (Chain, Chain),
     "Unions": (Unions, lambda event: Unions([[event]])),
     "Sub": (Sub, Sub),
     "Rows": (Rows, lambda event: Rows({"kid": {"k": event.row}})),
+    "Aliased": (Aliased, lambda event: Aliased([event, None])),
 }
+if sys.version_info >= (3, 12):
+    exec(compile('''
+type Queue = Sequence[Queue1 | None]
+type Queue1 = Queue2 | int
+type Queue2 = Queue3 | str
+type Queue3 = Queue | Chain
+
+
+@dataclass(eq=False)
+class Queued:
+    items: Queue = ()
+''', "<pep695>", "exec", dont_inherit=True), globals())
+    SHAPES["Queued"] = (Queued, lambda event: Queued([event.items, None]))
 
 
 def down(frames, call):
@@ -2045,7 +2076,7 @@ def down(frames, call):
 
 
 sys.setrecursionlimit(1000)
-serializer = JsonEventSerializer(allowed_event_types=[Chain, Unions, Sub, Rows])
+serializer = JsonEventSerializer(allowed_event_types=[make for make, _ in SHAPES.values()])
 if sys.argv[1] == "write":
     written = {}
     for name, (make, wrap) in SHAPES.items():
@@ -2070,10 +2101,12 @@ else:
 def test_the_deepest_event_serialize_writes_decodes_in_a_new_consumer_350_frames_down() -> None:
     """Whether a consumer could decode the deepest event serialize wrote depended on
     how much of the stack each side's caller had used (a script publishes 10 frames
-    down, the retry loop decodes 23 down), on the Python version of each and on
-    whether the consumer had met the event's classes before. At 200 levels each side
-    takes at most about 610 frames of the default 1,000, so each works with 350 frames
-    used already, in a process that has decoded nothing yet."""
+    down, the retry loop decodes 23 down), on the Python version of each, on
+    whether the consumer had met the event's classes before and, each alias of a
+    union stacked in a union costing a frame a level, on how many its type stacked.
+    At 200 levels each side takes at most about 610 frames of the default 1,000, so
+    each works with 350 frames used already, in a process that has decoded nothing
+    yet."""
     run = functools.partial(
         subprocess.run, capture_output=True, text=True, timeout=300, check=False
     )
@@ -2082,7 +2115,8 @@ def test_the_deepest_event_serialize_writes_decodes_in_a_new_consumer_350_frames
 
     assert written.returncode == 0, written.stderr
     payloads = json.loads(written.stdout)
-    assert set(payloads) == {"Chain", "Unions", "Sub", "Rows"}
+    pep695 = {"Queued"} if sys.version_info >= (3, 12) else set()
+    assert set(payloads) == {"Chain", "Unions", "Sub", "Rows", "Aliased", *pep695}
     depths = {name: _json_depth(json.loads(bytes.fromhex(data))) for name, data in payloads.items()}
     assert all(196 <= depth <= 200 for depth in depths.values()), depths
     read = run([sys.executable, "-c", _AT_THE_LIMIT, "read"], input=written.stdout)
