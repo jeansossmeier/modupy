@@ -673,6 +673,13 @@ Rows already stored decode as before, except:
   written by hand or by another producer. Two classes with the same fields
   that only their own code tells apart are told apart by their tag in a
   `list`, a `dict`, a `TypedDict` or a union field.
+- A value under `Optional[A]` or `A | None`, `A` an alias of a union, in a
+  dataclass field or a `list`, `tuple`, `dict` or `TypedDict`, decodes as the
+  member its tag names, where 0.13.2 raised `ValueError` ("names no
+  member"), so the row dead-lettered, and a `TypedDict` got the tagged dict.
+  `serialize` writes the bytes 0.13.2 wrote, so once consumers run this
+  release, `modulith outbox retry <event-id>` delivers such dead-lettered
+  rows. A 0.13.2 consumer still reads these rows as it did.
 - The `"null"` key of a `dict[Optional[int], X]` (a `None` key, as JSON
   writes it) decodes as `None`, where 0.13.2 delivered the string `"null"`.
 - A key a `Decimal` member of a union or `Optional` key type cannot parse

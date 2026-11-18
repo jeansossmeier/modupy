@@ -1823,7 +1823,15 @@ def _coerce(value: Any, hint: Any) -> Any:
     while origin is Union or origin is types.UnionType:
         members = [a for a in typing.get_args(hint) if a is not type(None)]
         single = _unwrap_alias(members[0]) if len(members) == 1 else int
-        if single in (int, float) or _is_tagged(value):
+        if single in (int, float) or (
+            _is_tagged(value)
+            # serialize tags a value under an Optional of an alias of a union with the
+            # member of that union holding it, read below; any other tag is the lone member's
+            and (
+                typing.get_origin(single) not in (Union, types.UnionType)
+                or value[_UNION_TAG] == _hint_tag(members[0])
+            )
+        ):
             break
         # Optional[X] decodes exactly like X: read as X below, no frame per nesting level,
         # and an Optional of an alias of a union as that union, in this loop

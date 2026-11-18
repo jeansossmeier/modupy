@@ -20,7 +20,7 @@ from dataclasses import InitVar, dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum, IntEnum
-from typing import TYPE_CHECKING, Any, NewType, Set, Tuple, cast  # noqa: UP035
+from typing import TYPE_CHECKING, Any, NewType, Set, Tuple, TypedDict, cast  # noqa: UP035
 from uuid import UUID, uuid4
 
 import pytest
@@ -2101,6 +2101,133 @@ def test_a_union_alias_that_reaches_itself_raises_recursion_error_rather_than_lo
         serializer.serialize(event_type(value))
     with pytest.raises(RecursionError):
         serializer.deserialize(json.dumps({"value": row}).encode(), _fqcn(event_type))
+
+
+@dataclass(frozen=True)
+class AliasedShape:
+    x: int
+
+
+@dataclass(frozen=True)
+class AliasedShapeSub(AliasedShape):
+    y: int
+
+
+IntOrStr = TypeAliasType("IntOrStr", int | str)
+IntOrStrAgain = TypeAliasType("IntOrStrAgain", IntOrStr)
+IntOrStrOrNone = TypeAliasType("IntOrStrOrNone", int | str | None)
+PointOrDates = TypeAliasType("PointOrDates", UnionPoint | list[date])
+MaybeShape = TypeAliasType("MaybeShape", AliasedShape | None)
+
+
+class OptionalAliasItem(TypedDict):
+    x: IntOrStr | None
+
+
+@dataclass(frozen=True)
+class OptionalUnionAliases:
+    value: IntOrStr | None = None
+    again: IntOrStrAgain | None = None
+    with_none: IntOrStrOrNone | None = None
+    point: PointOrDates | None = None
+    shape: MaybeShape | None = None
+    items: list[IntOrStr | None] = field(default_factory=list)
+    by_key: dict[str, IntOrStr | None] = field(default_factory=dict)
+    fixed: tuple[PointOrDates | None, ...] = ()
+    item: OptionalAliasItem = field(default_factory=lambda: OptionalAliasItem(x=None))
+
+
+_OPTIONAL_UNION_ALIASES_695 = """
+type IntOrStr = int | str
+type IntOrStrAgain = IntOrStr
+type IntOrStrOrNone = int | str | None
+type PointOrDates = UnionPoint | list[date]
+type MaybeShape = AliasedShape | None
+
+
+class OptionalAliasItem695(TypedDict):
+    x: IntOrStr | None
+
+
+@dataclass(frozen=True)
+class OptionalUnionAliases695:
+    value: IntOrStr | None = None
+    again: IntOrStrAgain | None = None
+    with_none: IntOrStrOrNone | None = None
+    point: PointOrDates | None = None
+    shape: MaybeShape | None = None
+    items: list[IntOrStr | None] = field(default_factory=list)
+    by_key: dict[str, IntOrStr | None] = field(default_factory=dict)
+    fixed: tuple[PointOrDates | None, ...] = ()
+    item: OptionalAliasItem695 = field(default_factory=lambda: {"x": None})
+"""
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "TypeAliasType",
+        pytest.param(
+            "type statement",
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 needs 3.12+"),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "values",
+    [
+        {
+            "value": 5,
+            "again": "s",
+            "with_none": 7,
+            "point": UnionPoint(1, datetime(2020, 1, 1, tzinfo=UTC)),
+            "shape": AliasedShapeSub(1, 2),
+            "items": [5, None, "s"],
+            "by_key": {"a": "s", "b": None},
+            "fixed": ([date(2020, 1, 2)], None),
+            "item": {"x": 5},
+        },
+        {
+            "value": "s",
+            "again": 5,
+            "with_none": "t",
+            "point": [date(2020, 1, 3)],
+            "item": {"x": "s"},
+        },
+        {"shape": AliasedShape(3)},
+        {},
+    ],
+)
+def test_an_optional_of_an_alias_of_a_union_round_trips(
+    kind: str, values: dict[str, Any], monkeypatch
+) -> None:
+    """``serialize`` writes a value under an Optional of an alias of a union with the
+    tag of the union's member that holds it, as it writes the union written out (``int
+    | str | None``, ``None`` with the first member's tag), and so did 0.13.2. But
+    decode looked for a tag naming the alias itself and raised "union type tag ...
+    names no member", in a field, a list, a dict or a tuple, ``None`` included, so
+    every such event dead-lettered, and a ``TypedDict`` got the tagged dict. Decode
+    now reads the tag among the alias's members, and a row tagged with the alias
+    itself still decodes."""
+    event_type: type = OptionalUnionAliases
+    if kind == "type statement":
+        namespace: dict[str, Any] = {**globals(), "__name__": __name__}
+        exec(compile(_OPTIONAL_UNION_ALIASES_695, "<pep695>", "exec", dont_inherit=True), namespace)
+        event_type = namespace["OptionalUnionAliases695"]
+        monkeypatch.setattr(sys.modules[__name__], event_type.__name__, event_type, raising=False)
+    serializer = JsonEventSerializer(allowed_event_types=[event_type])
+    event = event_type(**values)
+
+    restored = serializer.deserialize(serializer.serialize(event), _fqcn(event_type))
+    alias_tagged = serializer.deserialize(
+        b'{"value":{"__modulith_union_type__":"IntOrStr",'
+        b'"value":{"__modulith_union_type__":"builtins.int","value":5}}}',
+        _fqcn(event_type),
+    )
+
+    assert restored == event
+    assert repr(restored) == repr(event)  # each value of its own class
+    assert alias_tagged == event_type(value=5)
 
 
 @dataclass

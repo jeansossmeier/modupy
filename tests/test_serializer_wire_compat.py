@@ -37,6 +37,7 @@ from typing import Any, Generic, Literal, NewType, Optional, TypedDict, TypeVar,
 from uuid import UUID
 
 import pytest
+from typing_extensions import TypeAliasType
 
 from modulith.serializers import JsonEventSerializer
 
@@ -155,6 +156,8 @@ class TDPlain(TypedDict):
     either: int | str
 
 
+IntOrStr = TypeAliasType("IntOrStr", int | str)
+ItemOrDates = TypeAliasType("ItemOrDates", Item | list[date])
 T = TypeVar("T")
 
 
@@ -257,6 +260,13 @@ case("U_set_list", set[int] | list[int], {1, 2}, [1, 2])
 case("U_color_level", Color | Level, Color.RED, Level.LOW)
 case("U_item_special_other", Item | Other, SpecialItem("a", 1, Decimal("2"), Decimal("1")))
 case("U_typing_union", Union[int, str, None], 3, "s", None)  # noqa: UP007
+# An Optional of an alias of a union: serialize tags the value with that union's
+# member, the bytes of the union written out, which 0.13.2's decode refused.
+case("U_alias_int_str", IntOrStr, 7, "x")
+case("U_opt_alias_int_str", Optional[IntOrStr], 7, "x", None)  # noqa: UP045
+case("U_opt_alias_item_dates", Optional[ItemOrDates], Item("a", 1, Decimal("2")), [D], None)  # noqa: UP045
+case("L_opt_alias_int_str", list[Optional[IntOrStr]], [7, None, "x"])  # noqa: UP045
+case("D_opt_alias_int_str", dict[str, Optional[IntOrStr]], {"a": 7, "b": None})  # noqa: UP045
 # containers
 case("L_int", list[int], [1, 2])
 case("L_dec", list[Decimal], [Decimal("1"), Decimal("2.5")])
@@ -767,6 +777,16 @@ GOLDEN: dict[str, tuple[bytes | str, str | None]] = {
     'U_typing_union[0]': (b'{"v":{"__modulith_union_type__":"builtins.int","value":3}}', "('U_typing_union', (('v', ('int', '3')),))"),
     'U_typing_union[1]': (b'{"v":{"__modulith_union_type__":"builtins.str","value":"s"}}', '(\'U_typing_union\', ((\'v\', (\'str\', "\'s\'")),))'),
     'U_typing_union[2]': (b'{"v":{"__modulith_union_type__":"builtins.int","value":null}}', "('U_typing_union', (('v', ('NoneType', 'None')),))"),
+    'U_alias_int_str[0]': (b'{"v":{"__modulith_union_type__":"builtins.int","value":7}}', "('U_alias_int_str', (('v', ('int', '7')),))"),
+    'U_alias_int_str[1]': (b'{"v":{"__modulith_union_type__":"builtins.str","value":"x"}}', '(\'U_alias_int_str\', ((\'v\', (\'str\', "\'x\'")),))'),
+    'U_opt_alias_int_str[0]': (b'{"v":{"__modulith_union_type__":"builtins.int","value":7}}', "'!ValueError'"),
+    'U_opt_alias_int_str[1]': (b'{"v":{"__modulith_union_type__":"builtins.str","value":"x"}}', "'!ValueError'"),
+    'U_opt_alias_int_str[2]': (b'{"v":{"__modulith_union_type__":"builtins.int","value":null}}', "'!ValueError'"),
+    'U_opt_alias_item_dates[0]': (b'{"v":{"__modulith_union_type__":"test_serializer_wire_compat.Item","value":{"price":"2","qty":1,"sku":"a"}}}', "'!ValueError'"),
+    'U_opt_alias_item_dates[1]': (b'{"v":{"__modulith_union_type__":"list[datetime.date]","value":["2024-05-06"]}}', "'!ValueError'"),
+    'U_opt_alias_item_dates[2]': (b'{"v":{"__modulith_union_type__":"test_serializer_wire_compat.Item","value":null}}', "'!ValueError'"),
+    'L_opt_alias_int_str[0]': (b'{"v":[{"__modulith_union_type__":"builtins.int","value":7},{"__modulith_union_type__":"builtins.int","value":null},{"__modulith_union_type__":"builtins.str","value":"x"}]}', "'!ValueError'"),
+    'D_opt_alias_int_str[0]': (b'{"v":{"a":{"__modulith_union_type__":"builtins.int","value":7},"b":{"__modulith_union_type__":"builtins.int","value":null}}}', "'!ValueError'"),
     'L_int[0]': (b'{"v":[1,2]}', "('L_int', (('v', ('list', (('int', '1'), ('int', '2')))),))"),
     'L_dec[0]': (b'{"v":["1","2.5"]}', '(\'L_dec\', ((\'v\', (\'list\', ((\'Decimal\', "Decimal(\'1\')"), (\'Decimal\', "Decimal(\'2.5\')")))),))'),
     'L_float_dec[0]': (b'{"v":["1.5"]}', "('L_float_dec', (('v', ('list', (('float', '1.5'),))),))"),
@@ -1347,6 +1367,10 @@ DECODE_CHANGES: dict[str, Change] = {
         '(\'D_dec_str_key\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'bogus\\\'")\', (\'str\', "\'x\'")),))),))',
         'a Decimal key member that cannot parse the string raises InvalidOperation, which 0.13.2 did not catch; the str member now takes it',
     ),
+    'D_opt_alias_int_str[0]': Change(
+        '(\'D_opt_alias_int_str\', ((\'v\', (\'dict\', ((\'(\\\'str\\\', "\\\'a\\\'")\', (\'int\', \'7\')), (\'(\\\'str\\\', "\\\'b\\\'")\', (\'NoneType\', \'None\'))))),))',
+        '0.13.2 read an Optional of an alias of a union as the alias alone, so the tag of the union member serialize wrote named no member and every consumer raised; it now decodes as the union written out does',
+    ),
     'D_optdec_key[0]': Change(
         '(\'D_optdec_key\', ((\'v\', (\'dict\', (("(\'NoneType\', \'None\')", (\'str\', "\'x\'")),))),))',
         "a Decimal key member that cannot parse 'null' raises InvalidOperation, which 0.13.2 did not catch; it now decodes back to None",
@@ -1354,6 +1378,10 @@ DECODE_CHANGES: dict[str, Change] = {
     'D_optint_key[1]': Change(
         '(\'D_optint_key\', ((\'v\', (\'dict\', (("(\'NoneType\', \'None\')", (\'str\', "\'n\'")),))),))',
         "json.dumps writes a None key as 'null'; under Optional[int] it decodes back to None (0.13.2 delivered 'null')",
+    ),
+    'L_opt_alias_int_str[0]': Change(
+        '(\'L_opt_alias_int_str\', ((\'v\', (\'list\', ((\'int\', \'7\'), (\'NoneType\', \'None\'), (\'str\', "\'x\'")))),))',
+        '0.13.2 read an Optional of an alias of a union as the alias alone, so the tag of the union member serialize wrote named no member and every consumer raised; it now decodes as the union written out does',
     ),
     'L_uuid_not_str[0]': Change(
         "'!TypeError'",
@@ -1390,6 +1418,30 @@ DECODE_CHANGES: dict[str, Change] = {
     'U_listint_liststr[2]': Change(
         '(\'U_listint_liststr\', ((\'v\', (\'list\', ((\'str\', "\'a\'"),))),))',
         '0.13.2 mis-tagged this list[str] value list[int] and rebuilt ints or raised; it now decodes as the member its items have, unparsed',
+    ),
+    'U_opt_alias_int_str[0]': Change(
+        "('U_opt_alias_int_str', (('v', ('int', '7')),))",
+        '0.13.2 read an Optional of an alias of a union as the alias alone, so the tag of the union member serialize wrote named no member and every consumer raised; it now decodes as the union written out does',
+    ),
+    'U_opt_alias_int_str[1]': Change(
+        '(\'U_opt_alias_int_str\', ((\'v\', (\'str\', "\'x\'")),))',
+        '0.13.2 read an Optional of an alias of a union as the alias alone, so the tag of the union member serialize wrote named no member and every consumer raised; it now decodes as the union written out does',
+    ),
+    'U_opt_alias_int_str[2]': Change(
+        "('U_opt_alias_int_str', (('v', ('NoneType', 'None')),))",
+        '0.13.2 read an Optional of an alias of a union as the alias alone, so the tag of the union member serialize wrote named no member and every consumer raised; it now decodes as the union written out does',
+    ),
+    'U_opt_alias_item_dates[0]': Change(
+        '(\'U_opt_alias_item_dates\', ((\'v\', (\'Item\', ((\'price\', (\'Decimal\', "Decimal(\'2\')")), (\'qty\', (\'int\', \'1\')), (\'sku\', (\'str\', "\'a\'"))))),))',
+        '0.13.2 read an Optional of an alias of a union as the alias alone, so the tag of the union member serialize wrote named no member and every consumer raised; it now decodes as the union written out does',
+    ),
+    'U_opt_alias_item_dates[1]': Change(
+        "('U_opt_alias_item_dates', (('v', ('list', (('date', 'datetime.date(2024, 5, 6)'),))),))",
+        '0.13.2 read an Optional of an alias of a union as the alias alone, so the tag of the union member serialize wrote named no member and every consumer raised; it now decodes as the union written out does',
+    ),
+    'U_opt_alias_item_dates[2]': Change(
+        "('U_opt_alias_item_dates', (('v', ('NoneType', 'None')),))",
+        '0.13.2 read an Optional of an alias of a union as the alias alone, so the tag of the union member serialize wrote named no member and every consumer raised; it now decodes as the union written out does',
     ),
     'U_uuid_int_float[0]': Change(
         "'!TypeError'",

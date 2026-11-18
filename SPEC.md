@@ -367,7 +367,9 @@ Fields decode by their annotations:
   with no dataclass member, or more than one, it raises `ValueError`. A tagged
   value in a union never reaches the listener as the raw tagged dict: its
   reconstruction errors propagate.
-- An `Optional[X]` field decodes exactly like an `X` field: a value that does
+- An `Optional[X]` field decodes exactly like an `X` field, `X` an alias of a
+  union too, whose value carries the tag of the union member holding it, as
+  under the union written out: a value that does
   not decode, such as an Enum value or a nested field the consumer's version
   of the class does not know, raises instead of reaching the listener in its
   JSON form. The one exception, kept from 0.13.2, is a string an
