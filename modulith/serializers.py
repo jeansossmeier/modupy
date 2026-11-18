@@ -580,7 +580,8 @@ def _fits(obj: Any, hint: Any, seen: frozenset[int] = frozenset()) -> bool:
     # Each walk of a container's items below is read once during a decode (see _decode_memo).
     if typing.is_typeddict(hint):
         hints = _event_hints(hint)
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or _is_tagged(obj):
+            # a tagged union value names its member: it is no TypedDict's own value
             return False
         memo = _decode_memo.get()
         known = None if memo is None else memo.get((id(obj), id(hint)))

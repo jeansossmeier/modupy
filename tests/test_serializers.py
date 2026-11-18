@@ -2324,6 +2324,58 @@ def test_an_optional_of_an_alias_of_a_union_round_trips(
     assert alias_tagged == event_type(value=5)
 
 
+class UnionMemberItem(TypedDict):
+    a: int
+
+
+TypedDictOrInt = TypeAliasType("TypedDictOrInt", UnionMemberItem | int)
+
+
+class TaggedUnionItems(TypedDict, total=False):
+    shape_first: AliasedShape | UnionMemberItem
+    typed_dict_first: UnionMemberItem | int
+    aliased: TypedDictOrInt | None
+    items: list[UnionMemberItem | int]
+
+
+@dataclass(frozen=True)
+class TypedDictUnionMembers:
+    item: TaggedUnionItems
+    shapes: Sequence[UnionMemberItem | AliasedShape] = field(default_factory=list)
+
+
+@pytest.mark.parametrize(
+    ("item", "shapes"),
+    [
+        ({"shape_first": AliasedShape(1)}, []),
+        ({"shape_first": AliasedShapeSub(1, 2)}, []),
+        ({"aliased": {"a": 2}, "typed_dict_first": {"a": 1}}, []),
+        ({"aliased": 6, "typed_dict_first": 5}, []),
+        ({"aliased": None, "items": [{"a": 1}, 5]}, []),
+        ({}, [AliasedShapeSub(1, 2)]),
+    ],
+)
+def test_a_tagged_union_value_under_a_typeddict_decodes_as_the_member_its_tag_names(
+    item: dict[str, Any], shapes: list[AliasedShape]
+) -> None:
+    """Decode hands a ``TypedDict`` item over unchanged when its parsed JSON already
+    fits the item's annotation, and any dict fitted a ``TypedDict``, a tagged union
+    value too. So where the union holds a ``TypedDict`` member the listener got the
+    tagged dict, for a dataclass member's value (``Shape | Item``), the
+    ``TypedDict``'s own and an ``int`` alike, in a list and under an alias too, and a
+    ``Sequence`` holding such a union did the same for a dataclass subclass's tagged
+    value. 0.13.2 wrote the same bytes and handed every ``TypedDict`` item over as
+    parsed JSON. A tagged dict now fits no ``TypedDict``, so each value decodes as the
+    member its tag names."""
+    serializer = JsonEventSerializer(allowed_event_types=[TypedDictUnionMembers])
+    event = TypedDictUnionMembers(cast(TaggedUnionItems, item), shapes)
+
+    restored = serializer.deserialize(serializer.serialize(event), _fqcn(TypedDictUnionMembers))
+
+    assert restored == event
+    assert repr(restored) == repr(event)  # each value of its own class
+
+
 @dataclass
 class ShapeBase:
     x: int
