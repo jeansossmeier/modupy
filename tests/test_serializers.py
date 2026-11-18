@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import abc
 import gc
+import json
 import logging
 import re
 import sys
 import types
 import warnings
+from collections.abc import Callable, Sequence
 from dataclasses import InitVar, dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -1917,6 +1919,188 @@ def test_union_tag_for_a_newtype_member_is_still_the_members_repr() -> None:
 
     assert b'"ref":{"__modulith_union_type__":"' + __name__.encode() + b'.UnionUserId"' in stored
     assert b'"dates":{"__modulith_union_type__":"builtins.str"' in stored
+
+
+@dataclass(eq=False)
+class FlatUnionNode:
+    kids: Sequence[FlatUnionNode | datetime | str | int | None] = ()
+
+
+@dataclass(eq=False)
+class StackedUnionNode:
+    kids: Sequence[StackedTop | None] = ()
+
+
+StackedLow = TypeAliasType("StackedLow", StackedUnionNode | datetime)
+StackedMid = TypeAliasType("StackedMid", StackedLow | str)
+StackedTop = TypeAliasType("StackedTop", StackedMid | int)
+
+
+def _frames_needed(call: Callable[[], object]) -> int:
+    """The fewest frames above this call's that ``call`` returns what it returns
+    now with, the recursion limit bisected."""
+    frame: types.FrameType | None = sys._getframe()
+    depth = 0
+    while frame is not None:
+        frame, depth = frame.f_back, depth + 1
+    previous = sys.getrecursionlimit()
+    want = repr(call())
+
+    def works(frames: int) -> bool:
+        try:
+            sys.setrecursionlimit(depth + frames)  # 3.11 refuses one below its depth
+            got = repr(call())
+        except RecursionError:
+            return False
+        finally:
+            sys.setrecursionlimit(previous)
+        return got == want
+
+    low, high = 1, 4000  # low fails, high works
+    assert works(high)
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (low, middle) if works(middle) else (middle, high)
+    return high
+
+
+@pytest.mark.parametrize("side", ["serialize", "deserialize"])
+def test_stacked_union_aliases_take_the_frames_of_their_union_written_out(side: str) -> None:
+    """Each alias of a union among a union's members, and an Optional of one, cost a
+    frame a nesting level on each side, so the deepest event serialize writes took
+    more stack than the frames the docs give, and with three such aliases a consumer
+    350 frames down failed it with RecursionError. Each side now reads such an alias
+    as its members, a level taking the frames of the same union written out."""
+    serializer = JsonEventSerializer(allowed_event_types=[FlatUnionNode, StackedUnionNode])
+
+    def frames(node_type: type[FlatUnionNode] | type[StackedUnionNode]) -> int:
+        node: Any = node_type()
+        for _ in range(40):
+            node = node_type([node, None])
+        payload = serializer.serialize(node)
+        if side == "serialize":
+            return _frames_needed(lambda: serializer.serialize(node))
+        return _frames_needed(lambda: serializer.deserialize(payload, _fqcn(node_type)))
+
+    stacked, flat = frames(StackedUnionNode), frames(FlatUnionNode)
+
+    assert stacked <= flat + 3, (stacked, flat)
+
+
+class _PassedThrough:
+    """No dataclass: decode hands it its parsed JSON."""
+
+
+class _AnyTupleMeta(type):
+    def __instancecheck__(cls, obj: object) -> bool:
+        return isinstance(obj, tuple)
+
+
+class _AnyTuple(metaclass=_AnyTupleMeta):
+    """Every tuple is an instance."""
+
+
+PassedOrTuple = TypeAliasType("PassedOrTuple", tuple[_PassedThrough, ...] | _AnyTuple)
+
+
+@dataclass
+class UnionAliasPick:
+    aliased: PassedOrTuple | list[int]
+    written_out: tuple[_PassedThrough, ...] | _AnyTuple | list[int]
+
+
+def test_an_alias_of_a_union_among_untagged_union_members_picks_as_its_own_decode() -> None:
+    """A row without union tags reads an alias of a union among a union's members as
+    the alias's own decode would: no member of the alias both decodes ``[1]`` and
+    fits it, so the alias takes its first member's ``(1,)``, which fits the alias,
+    before ``list[int]`` is tried. The same members written out in one union give
+    ``[1]``. Pins the pick a call per alias made, before aliases read as members."""
+    serializer = JsonEventSerializer(allowed_event_types=[UnionAliasPick])
+
+    restored = serializer.deserialize(b'{"aliased":[1],"written_out":[1]}', _fqcn(UnionAliasPick))
+
+    assert restored.aliased == (1,)
+    assert restored.written_out == [1]
+
+
+class _KeyNumber(IntEnum):
+    ONE = 1
+
+
+@dataclass
+class _NeedsX:
+    x: int
+
+
+ByNumberOrNeedsX = TypeAliasType("ByNumberOrNeedsX", dict[_KeyNumber, str] | _NeedsX)
+
+
+@dataclass
+class UnionAliasRefusal:
+    value: dict[int, str] | ByNumberOrNeedsX
+
+
+@dataclass
+class UnionAliasRefusalWrittenOut:
+    value: dict[int, str] | dict[_KeyNumber, str] | _NeedsX
+
+
+@pytest.mark.parametrize(
+    ("event_type", "refusal"),
+    [
+        (UnionAliasRefusal, "both decode as 1 under int;"),
+        (UnionAliasRefusalWrittenOut, "both decode as <_KeyNumber.ONE: 1> under _KeyNumber;"),
+    ],
+)
+def test_an_alias_of_a_union_among_untagged_union_members_refuses_as_its_own_decode(
+    event_type: type, refusal: str
+) -> None:
+    """When no member decodes a row without union tags, the refusal raised is the one
+    the alias's own decode would have given the union around it: two keys read as one
+    under ``int`` here, where the same members written out in one union refuse under
+    the enum. Pins the refusal a call per alias raised, before aliases read as members."""
+    serializer = JsonEventSerializer(allowed_event_types=[event_type])
+
+    with pytest.raises(ValueError, match=re.escape(f"keys '1' and '01' {refusal}")):
+        serializer.deserialize(b'{"value":{"1":"a","01":"b"}}', _fqcn(event_type))
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 type statements need 3.12+")
+@pytest.mark.parametrize(
+    ("alias_source", "annotation", "value", "row"),
+    [
+        ("type Itself = Itself | None", "Itself", 5, 5),  # an Optional of itself
+        ("type Itself = Itself | int", "Sequence[Itself]", ["x"], ["x"]),
+        (
+            "type Itself = Other | str\ntype Other = Itself | int",
+            "Sequence[Itself | None]",
+            [None],
+            ["x"],
+        ),
+    ],
+)
+@pytest.mark.timeout(10)
+def test_a_union_alias_that_reaches_itself_raises_recursion_error_rather_than_looping(
+    alias_source: str, annotation: str, value: object, row: object, monkeypatch
+) -> None:
+    """An alias of a union that reaches itself with no container in between is read
+    by a call, as before, when it comes round again, so a value none of its members
+    take raises RecursionError, on either side, rather than looping forever."""
+    namespace: dict[str, object] = {
+        "dataclass": dataclass,
+        "Sequence": Sequence,
+        "__name__": __name__,
+    }
+    source = f"{alias_source}\n@dataclass\nclass SelfReaching:\n    value: {annotation}\n"
+    exec(compile(source, "<pep695>", "exec", dont_inherit=True), namespace)  # 3.11 can't parse
+    event_type = cast(type, namespace["SelfReaching"])
+    monkeypatch.setattr(sys.modules[__name__], "SelfReaching", event_type, raising=False)
+    serializer = JsonEventSerializer(allowed_event_types=[event_type])
+
+    with pytest.raises(RecursionError):
+        serializer.serialize(event_type(value))
+    with pytest.raises(RecursionError):
+        serializer.deserialize(json.dumps({"value": row}).encode(), _fqcn(event_type))
 
 
 @dataclass

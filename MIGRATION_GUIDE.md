@@ -539,14 +539,19 @@ events to the listener, with the value unchanged:
   `Sequence`, `dict` or `Mapping` of it, also with a `Node | int` union in a
   `Sequence` (a list or dict and the node's dict a level), and 66 more
   through a `list[Node | int]` (a list, the union tag's dict and the node's
-  dict a level). 0.13.2 wrote events as deep as its stack went, about 490
-  levels at most, and its consumers decoded them while their stack lasted,
-  or failed every attempt. Decode sets no limit, so a row 0.13.2 wrote
-  deeper still decodes on this release while the stack lasts, but the event
-  it decodes to cannot be published again. An event 200 deep takes at most
-  606 frames to encode and 536 to decode on Python 3.11 (402 on 3.12 to
-  3.14), so a consumer decodes it with 350 of the default 1,000 frames used,
-  on any Python version and in a process meeting its classes first.
+  dict a level). 0.13.2 wrote events as deep as its stack went, up to 714
+  levels on Python 3.11 (about 495 for most shapes) and 993 on 3.12 to 3.14,
+  and its consumers decoded them while their stack lasted, or failed every
+  attempt. Decode sets no limit, so a row 0.13.2 wrote deeper still decodes
+  on this release while the stack lasts, but the event it decodes to cannot
+  be published again. An event 200 deep takes at most 606 frames to encode,
+  and 536 to decode on Python 3.11 (405 on 3.12 to 3.14), so a consumer
+  decodes it with 350 of the default 1,000 frames used, on any Python
+  version and in a process meeting its classes first. A worker hosting
+  several modules does not fail the publish of such an event where it sends
+  one only in case a module in another process listens (when it is not told
+  which events those consume) or to retry a failed listener: it keeps the
+  event for its own listeners and logs one WARNING per event type.
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
@@ -654,16 +659,20 @@ Rows already stored decode as before, except:
   instead of `[1, 2]`. An untagged value no member decodes raises instead of
   reaching the listener raw.
 - An untagged union value is built once, as the member decode picks for it
-  before any class's code runs. When that member's own `__post_init__` or
+  before it builds any object, though picking can run a class hook such as
+  an Enum's `_missing_`. When that member's own `__post_init__` or
   `__init__` refuses it (raises `ValueError`, `TypeError` or
   `ArithmeticError`), no other member is tried, where 0.13.2 built the next
-  one. Inside an abstract collection or a `TypedDict`, whose union items
-  carry no tag, the collection reaches the listener as its parsed JSON, as
-  0.13.2 delivered it, with one WARNING per annotation. In a row stored
-  before 0.9.0, which wrote no union tags, the consumer raises that error and
-  dead-letters the row: drain such rows on 0.13.2 before upgrading. Two
-  classes with the same fields that only their own code tells apart are told
-  apart by their tag in a `list`, a `dict` or a union field.
+  one. Inside an abstract collection, whose union items `serialize` writes
+  with no tag, or a `TypedDict` in a row written without union tags, the
+  collection reaches the listener as its parsed JSON, as 0.13.2 delivered
+  it, with a WARNING logged once per annotation per process, naming the
+  annotation. Anywhere else the consumer raises that error and dead-letters
+  the row, whichever writer left the tags out: a row stored before 0.9.0,
+  which wrote none (drain such rows on 0.13.2 before upgrading), or one
+  written by hand or by another producer. Two classes with the same fields
+  that only their own code tells apart are told apart by their tag in a
+  `list`, a `dict`, a `TypedDict` or a union field.
 - The `"null"` key of a `dict[Optional[int], X]` (a `None` key, as JSON
   writes it) decodes as `None`, where 0.13.2 delivered the string `"null"`.
 - A key a `Decimal` member of a union or `Optional` key type cannot parse
