@@ -680,6 +680,12 @@ Rows already stored decode as before, except:
   `serialize` writes the bytes 0.13.2 wrote, so once consumers run this
   release, `modulith outbox retry <event-id>` delivers such dead-lettered
   rows. A 0.13.2 consumer still reads these rows as it did.
+- A value under an alias of a union that reaches itself with no container in
+  between (`type Hole = Hole | None`) in an abstract collection or a
+  `TypedDict`, which 0.13.2 delivered as parsed JSON, raises `RecursionError`
+  naming the alias. `serialize` refuses such a value the same way, except a
+  few it writes without reading the alias again (`5` under
+  `type X = X | int` in a `TypedDict` item), which decode then refuses.
 - The `"null"` key of a `dict[Optional[int], X]` (a `None` key, as JSON
   writes it) decodes as `None`, where 0.13.2 delivered the string `"null"`.
 - A key a `Decimal` member of a union or `Optional` key type cannot parse

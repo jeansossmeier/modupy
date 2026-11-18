@@ -2435,13 +2435,13 @@ def _reads(monkeypatch: pytest.MonkeyPatch, run: Callable[[], object]) -> int:
     nested ones included."""
     calls = 0
 
-    def counting(read: Callable[[Any, Any], Any]) -> Callable[[Any, Any], Any]:
-        def counted(value: Any, hint: Any) -> Any:
+    def counting(read: Callable[..., Any]) -> Callable[..., Any]:
+        def counted(value: Any, hint: Any, *seen: Any) -> Any:
             nonlocal calls
             calls += 1
             if calls > 50_000:
                 raise AssertionError(f"read a value more than {calls - 1} times")
-            return read(value, hint)
+            return read(value, hint, *seen)
 
         return counted
 

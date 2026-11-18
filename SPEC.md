@@ -275,6 +275,18 @@ Fields decode by their annotations:
   an alias whose value cannot be evaluated at runtime (a `TYPE_CHECKING`-only
   name) or that refers back to itself is left opaque: those fields pass
   through as their JSON values.
+- An alias of a union that reaches itself with no container in between
+  (`type Hole = Hole | None`, `type X = Y | None` with `type Y = X | None`)
+  makes `serialize` and `deserialize` raise `RecursionError` naming the alias
+  as soon as a value comes back to it (as a dict key, `serialize` refuses it
+  with its usual `TypeError`, which names the alias): no member before that
+  point took the value, so reading it again could only go round once more.
+  `serialize` still writes some such values without reading the alias again
+  (`5` under `type X = X | int`, which the `int` member takes, and `None`
+  under `type X = int | X`), and decode refuses those rows where it checks
+  the value against the alias: in a `TypedDict` item, and `None` in an
+  abstract collection too. An alias with a container in between
+  (`type Tree = Sequence[Tree | None] | Leaf`) decodes as usual.
 - A parameterized generic dataclass, such as `Box[int]` for a
   `@dataclass class Box(Generic[T])`, is not reconstructed, even from a value
   of exactly that class: the listener receives the plain `dict` of its stored

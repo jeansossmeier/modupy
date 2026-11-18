@@ -12,6 +12,7 @@ import gc
 import json
 import logging
 import re
+import subprocess
 import sys
 import types
 import warnings
@@ -2101,6 +2102,99 @@ def test_a_union_alias_that_reaches_itself_raises_recursion_error_rather_than_lo
         serializer.serialize(event_type(value))
     with pytest.raises(RecursionError):
         serializer.deserialize(json.dumps({"value": row}).encode(), _fqcn(event_type))
+
+
+# Each alias kind and position below, as a field of one event: an alias of a union
+# reaching itself with no container in between, and a recursive alias that is legal.
+_REACHES_ITSELF = """
+import json
+import re
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Optional, TypedDict
+
+from modulith.serializers import JsonEventSerializer
+
+POSITIONS = {
+    "field": ("{a}", "x"),
+    "Optional": ("Optional[{a}]", "x"),
+    "union": ("{a} | int", "x"),
+    "Sequence": ("Sequence[{a}]", ["x"]),
+    "list": ("list[{a}]", ["x"]),
+    "tuple": ("tuple[{a}, ...]", ["x"]),
+    "set": ("set[{a}]", ["x"]),
+    "Mapping": ("Mapping[str, {a}]", {"k": "x"}),
+    "dict": ("dict[str, {a}]", {"k": "x"}),
+    "TypedDict": ("Item", {"x": "x"}),
+}
+aliases, first = sys.argv[1], sys.argv[2]
+source = aliases + "\\nclass Item(TypedDict):\\n    x: " + first + "\\n"
+source += "type Tree = Sequence[Tree | None] | Leaf\\n@dataclass\\nclass Leaf:\\n    n: int\\n"
+source += "@dataclass\\nclass Grown:\\n    tree: Tree\\n"
+for name, (annotation, _) in POSITIONS.items():
+    source += f"@dataclass\\nclass In_{name}:\\n    v: {annotation.format(a=first)}\\n"
+exec(compile(source, "<pep695>", "exec", dont_inherit=True), globals())
+classes = {name: globals()["In_" + name] for name in POSITIONS}
+serializer = JsonEventSerializer(allowed_event_types=[Grown, *classes.values()])
+grown = Grown([Leaf(1), None, [Leaf(2), [None]]])
+assert serializer.deserialize(serializer.serialize(grown), "__main__.Grown") == grown
+report = {}
+for name, (_, value) in POSITIONS.items():
+    row = json.dumps({"v": value}).encode()
+    for side, call in (
+        ("serialize", lambda: serializer.serialize(classes[name](value))),
+        ("deserialize", lambda: serializer.deserialize(row, "__main__.In_" + name)),
+    ):
+        start = time.monotonic()
+        try:
+            call()
+            got = "no error"
+        except RecursionError as exc:
+            got = str(exc)
+        report[f"{name} {side}"] = (got, time.monotonic() - start)
+print(json.dumps(report))
+"""
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 type statements need 3.12+")
+@pytest.mark.parametrize(
+    ("aliases", "first"),
+    [
+        ("type Hole = Hole | None", "Hole"),
+        ("type X = Y | None\ntype Y = X | None", "X"),
+        ("type X = Y | None\ntype Y = Z | None\ntype Z = X | None", "X"),
+        ("type X = X | int", "X"),
+    ],
+)
+def test_an_alias_of_a_union_that_reaches_itself_is_refused_at_once_naming_it(
+    aliases: str, first: str
+) -> None:
+    """An alias of a union that reaches itself with no container in between was read
+    again for the same value. Under ``Sequence``, ``Mapping`` or a ``TypedDict``,
+    decoding one only ``None`` fits (``type Hole = Hole | None``, or two or three such
+    aliases in a ring) went round one loop forever, calling nothing, so no
+    ``RecursionError`` ever came and the consumer stopped for good; anywhere else each
+    side raised ``RecursionError`` only when the stack ran out, naming nothing. 0.13.2
+    raised that too, but passed a value under ``Sequence``, ``Mapping`` or a ``TypedDict``
+    through as parsed JSON. Each side now raises ``RecursionError`` naming the alias as
+    soon as it comes round again, and a recursive alias with a container between still
+    works."""
+    names = "|".join(re.findall(r"type (\w+)", aliases))
+
+    done = subprocess.run(
+        [sys.executable, "-c", _REACHES_ITSELF, aliases, first],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert done.returncode == 0, done.stderr
+    for case, (error, seconds) in json.loads(done.stdout).items():
+        assert re.match(rf"type alias ({names}) reaches itself", error), (case, error)
+        assert seconds < 1, (case, seconds)
 
 
 @dataclass(frozen=True)
