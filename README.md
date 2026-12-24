@@ -19,14 +19,30 @@ The outbox needs a few lines of session wiring, and splitting what modules share
 When an AI feature misbehaves, `modulith run --topology processes` gives its module a process of its own without changing its code, as long as it follows the [layout below](#lay-out-your-project), and the rest of the app keeps answering: [measured here](#keep-a-misbehaving-ai-feature-from-taking-the-api-down).
 modupy is not an AI framework; it is the backend your AI framework runs in.
 
+Start a project with pip:
+
 ```bash
-pip install 'modupy[fastapi,cli]'
+pip install 'modupy[fastapi,cli]' pytest httpx2
+modulith init myapp && cd myapp
+pytest
+modulith dev myapp.main:app
 ```
+
+or with uv, which needs nothing installed first:
+
+```bash
+uvx --from 'modupy[cli]' modulith init myapp --install && cd myapp
+uv run pytest
+uv run modulith dev myapp.main:app
+```
+
+Then open <http://127.0.0.1:8000/docs> and send the first order.
+To add modupy to an app you have, start with [the audit](#already-have-a-codebase).
 
 modupy installs the `modulith` package, so you `import modulith`, run the `modulith` command and configure `[tool.modulith]`.
 `pip install modulith` installs an unrelated project.
 
-[Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
+[Is it right for you?](#is-modupy-right-for-you) · [Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
 
 > Pre-1.0 alpha: breaking changes can land in 0.x releases. See [Status](#status).
 
@@ -336,6 +352,7 @@ $ curl -s localhost:8000/inventory/ord-1
 pip install 'modupy[fastapi,cli]'
 ```
 
+In a uv project, run `uv add 'modupy[fastapi,cli]'`.
 `fastapi` brings FastAPI and uvicorn, and `cli` adds the `modulith` command.
 The other extras are `postgres` (the durable outbox), `redis` and `database` (brokers for more than one machine), `otel` (tracing), `test` (what the pytest fixtures use) and `all`.
 The core alone, `pip install modupy`, has one dependency: `pluggy`.
@@ -369,7 +386,7 @@ myproject/
 
 Four rules keep this working:
 
-- Every module is a package with an `__init__.py`, and its `@listener` functions must be imported from there (for example `from . import handlers`) so they register.
+- Every module is a package with an `__init__.py`, and its `@listener` functions must be imported from there (for example `from . import handlers`) so they register. `modulith doctor` and `modulith dev` name a file whose listeners nothing imports.
 - Names that start with `_` are private to their module.
 - A module with routes re-exports its `router` from `__init__.py`, because a module running in its own process serves exactly that `router` under `/<module>`. A listener-only module like `payments` needs none.
 - A check every route of a module needs, such as a login check or a rate limit, goes on that module's own `router`: `APIRouter(dependencies=[Depends(require_user)])`. A module in its own process serves its routes without `main.py`'s middleware, exception handlers and `dependencies`, including the ones `main.py` passes to `include_router`. Under the process topology, `modulith run` and `modulith dev` name each of these in a startup warning, but only moving the check onto the router makes it run. App-wide middleware such as CORS goes in a proxy in front of modupy.
@@ -426,6 +443,7 @@ $ curl -s localhost:8000/inventory/ord-1
 {"order_id":"ord-1","reserved":true}
 ```
 
+The API docs do move: each module serves its own, at `/orders/docs` and `/inventory/docs`, and `/docs` answers 404.
 `contracts` only defines events, so it gets no process of its own.
 The warnings at startup are about the default broker's production settings, which [step 3](#3-give-busy-modules-their-own-processes) covers.
 
@@ -438,6 +456,7 @@ from modulith.testing import Scenario
 
 
 def test_an_order_gets_paid(scenario: Scenario) -> None:
+    # Import app code inside the test: each test gets a fresh copy of your modules.
     from myapp.contracts.events import PaymentReceived
     from myapp.orders import create_order
 
@@ -446,7 +465,7 @@ def test_an_order_gets_paid(scenario: Scenario) -> None:
     assert payment.order_id == "ord-1"
 ```
 
-Save it under `tests/`; the imports sit inside the test because each test gets a fresh copy of your modules.
+Save it under `tests/`:
 
 ```bash
 pip install pytest httpx2
@@ -557,6 +576,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 ```
+
+Your tests use this `outbox_url` too, so before the next `pytest`, point `MODULITH_OUTBOX_URL` at a throwaway database in a fixture ([how](https://github.com/jeansossmeier/modupy/blob/main/modulith/skill/references/testing.md#apps-with-the-outbox)), or mark a test `@pytest.mark.modulith_no_outbox` to run it without the outbox.
 
 Watch delivery, and fix it when a listener keeps failing:
 
@@ -672,7 +693,7 @@ Every setting directly under `[tool.modulith]` except the `own_process` list can
 | `modulith init myapp` | writes the quickstart project, with its tests, a `.gitignore` and the AI skill, into a new `myapp` directory, or with `.` into the current one; `--empty` without the sample modules, `--install` with a ready `.venv`, `--ci github` with a CI workflow | starting a project |
 | `modulith add module billing` | adds a module with a router and its test, and mounts the router in `main.py` | growing a project |
 | `modulith skill install` | copies the modupy skill for AI coding assistants into `.claude/skills` and `.agents/skills` | starting a project, and after each upgrade |
-| `modulith dev myapp.main:app` | runs with auto-reload and prints boundary warnings at startup | local development |
+| `modulith dev myapp.main:app` | runs with auto-reload and prints, at startup, boundary warnings and the listeners nothing imports | local development |
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
 | `modulith verify` | checks module boundaries and exits 1 on a violation | CI, and AI agents |
 | `modulith info` | shows the detected package, modules and settings | finding your way |
@@ -689,7 +710,7 @@ Every setting directly under `[tool.modulith]` except the `own_process` list can
 | `modulith openapi` | merges every module's API into one OpenAPI file | API portals and clients |
 | `modulith audit` | assesses an existing codebase and writes `MIGRATION.md`; an existing file is replaced only with `--force` | adopting modupy |
 
-Commands that inspect your modules find your package through `[tool.modulith].package`, else `[project].name`.
+Commands that inspect your modules find your package through `[tool.modulith].package`, else `[project].name`, next to `pyproject.toml` or in `src/` there.
 `disabled_rules = ["use-contracts"]` under `[tool.modulith.verify]` turns off boundary rules by their rule name, whether a built-in rule or one a plugin contributes, in `verify`, `doctor` and the `strict_boundaries` startup check; `parse-error` cannot be turned off.
 Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules, `verify` included, so run them only on code you trust and where your app's dependencies are installed.
 `modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
