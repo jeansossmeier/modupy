@@ -262,6 +262,43 @@ async def _until(predicate: Any, *, timeout: float = 10.0, interval: float = 0.0
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("backend", ["postgres", "mysql"])
+async def test_processes_starting_together_on_an_empty_database_all_start(
+    request: pytest.FixtureRequest, backend: str
+) -> None:
+    """The peers whose CREATE TABLE met another's still running failed to start:
+    PostgreSQL reports a unique violation in its catalog, MySQL error 1684."""
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    url = make_url(request.getfixturevalue(f"{backend}_url"))
+    admin = create_async_engine(url, isolation_level="AUTOCOMMIT")
+
+    async def start(name: str, group: str) -> None:
+        broker = DatabaseBroker(url=url.set(database=name).render_as_string(hide_password=False))
+        try:
+            await broker.subscribe([_TARGET], group)
+        finally:
+            await broker.close()
+
+    try:
+        for _ in range(5):
+            name = f"modupy_test_{uuid4().hex}"
+            async with admin.connect() as conn:
+                await conn.execute(text(f"CREATE DATABASE {name}"))
+            try:
+                results = await asyncio.gather(
+                    *(start(name, f"group-{i}") for i in range(4)), return_exceptions=True
+                )
+            finally:
+                async with admin.connect() as conn:
+                    await conn.execute(text(f"DROP DATABASE {name}"))
+            assert results == [None] * 4
+    finally:
+        await admin.dispose()
+
+
 async def test_roundtrip_publish_claim_dispatch_ack(broker_engine: Any) -> None:
     delivered: list[str] = []
 

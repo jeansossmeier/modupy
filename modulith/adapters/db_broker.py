@@ -462,6 +462,10 @@ def _is_sqlite_table_locked(exc: BaseException) -> bool:
     return _is_sqlite_locked(exc) and "database table is locked" in message
 
 
+# "Table ... was skipped since its definition is being modified by concurrent DDL".
+_MYSQL_CONCURRENT_DDL_ERROR = 1684
+
+
 def _is_already_exists(exc: BaseException) -> bool:
     """True for a 'relation/table already exists' DDL error across the three
     supported dialects — the benign loser of a cross-process CREATE TABLE race.
@@ -470,14 +474,20 @@ def _is_already_exists(exc: BaseException) -> bool:
     so two workers bootstrapping the same fresh DB can both pass the existence
     check and both issue CREATE; the loser gets Postgres 'already exists',
     MySQL 1050 'Table ... already exists', or SQLite 'table ... already
-    exists' — all of which carry the 'already exists' substring. The
+    exists' — all of which carry the 'already exists' substring. PostgreSQL
+    reports a peer still creating the table as a unique violation in its
+    catalog (``_is_pg_catalog_unique_race``), and MySQL as error 1684. The
     column backfill in ``_add_missing_message_columns`` races the same way;
     its loser gets 'duplicate column name' on MySQL and SQLite."""
     from sqlalchemy.exc import OperationalError, ProgrammingError
 
+    if _is_pg_catalog_unique_race(exc):
+        return True
     if not isinstance(exc, OperationalError | ProgrammingError):
         return False
     orig = getattr(exc, "orig", None)
+    if getattr(orig, "args", ())[:1] == (_MYSQL_CONCURRENT_DDL_ERROR,):
+        return True
     message = (str(orig) if orig is not None else str(exc)).lower()
     return "already exists" in message or "duplicate column name" in message
 
@@ -535,8 +545,16 @@ def _is_privilege_error(exc: BaseException) -> bool:
     )
 
 
-def _is_pg_namespace_unique_race(exc: BaseException) -> bool:
-    """True only for PostgreSQL's concurrent CREATE SCHEMA unique race."""
+# The unique indexes of PostgreSQL's catalog that two concurrent CREATE SCHEMA
+# or CREATE TABLE statements for the same name meet in.
+_PG_CATALOG_NAME_INDEXES = frozenset(
+    {"pg_namespace_nspname_index", "pg_type_typname_nsp_index", "pg_class_relname_nsp_index"}
+)
+
+
+def _is_pg_catalog_unique_race(exc: BaseException) -> bool:
+    """True only for the loser of PostgreSQL's concurrent CREATE SCHEMA or
+    CREATE TABLE race."""
     from sqlalchemy.exc import IntegrityError
 
     if not isinstance(exc, IntegrityError):
@@ -556,7 +574,7 @@ def _is_pg_namespace_unique_race(exc: BaseException) -> bool:
         or getattr(cause, "constraint_name", None)
         or getattr(cause_diag, "constraint_name", None)
     )
-    return sqlstate == "23505" and constraint == "pg_namespace_nspname_index"
+    return sqlstate == "23505" and constraint in _PG_CATALOG_NAME_INDEXES
 
 
 _VERSION_SEPARATOR = re.compile(r"[.\-+]")
@@ -1708,11 +1726,11 @@ class DatabaseBroker:
         ``create_all`` does a SELECT-then-CREATE per table, so two workers
         bootstrapping the same fresh DB at once can race: both see a table
         missing, both CREATE it, and the loser fails with 'already exists'
-        or SQLITE_BUSY. Retries both; on a second 'already exists' the peer
-        finished the schema and we mark ready (partial creates are reconciled
-        by the first successful create_all after the race). A SQLite file still
-        locked when the schema deadline passes raises ``TimeoutError``, as
-        ``_write`` does.
+        (see ``_is_already_exists``) or SQLITE_BUSY. Retries both; on a second
+        'already exists' the peer finished the schema and we mark ready
+        (partial creates are reconciled by the first successful create_all
+        after the race). A SQLite file still locked when the schema deadline
+        passes raises ``TimeoutError``, as ``_write`` does.
         """
         if self._schema_is_ready():
             return
@@ -1761,7 +1779,7 @@ class DatabaseBroker:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    if _is_already_exists(exc) or _is_pg_namespace_unique_race(exc):
+                    if _is_already_exists(exc):
                         logger.debug("broker schema create raced with a peer — reconciling")
                         try:
                             await create_schema()

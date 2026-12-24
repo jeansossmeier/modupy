@@ -64,7 +64,7 @@ from modulith.adapters.db_broker import (
     _create_server_engine,
     _delivery_message_id,
     _is_already_exists,
-    _is_pg_namespace_unique_race,
+    _is_pg_catalog_unique_race,
     _is_sqlite_locked,
     _is_sqlite_url,
     _make_db_consumer,
@@ -5499,7 +5499,22 @@ def test_is_already_exists_matches_concurrent_create_errors() -> None:
     assert not _is_already_exists(ValueError("unrelated"))
 
 
-def test_pg_namespace_unique_race_classifier_is_exact() -> None:
+@pytest.mark.parametrize(
+    "index",
+    ["pg_namespace_nspname_index", "pg_type_typname_nsp_index", "pg_class_relname_nsp_index"],
+)
+def test_a_peers_unfinished_create_counts_as_already_exists(index: str) -> None:
+    from sqlalchemy.exc import IntegrityError, OperationalError
+
+    violation = type(
+        "UniqueViolation", (Exception,), {"sqlstate": "23505", "constraint_name": index}
+    )
+    assert _is_already_exists(IntegrityError("CREATE TABLE", {}, violation()))
+    skipped = Exception(1684, "Table 'x' was skipped since its definition is being modified")
+    assert _is_already_exists(OperationalError("SHOW CREATE TABLE", {}, skipped))
+
+
+def test_pg_catalog_unique_race_classifier_is_exact() -> None:
     from sqlalchemy.exc import IntegrityError
 
     namespace_race = IntegrityError("s", {}, _PostgresNamespaceRaceError())
@@ -5532,11 +5547,11 @@ def test_pg_namespace_unique_race_classifier_is_exact() -> None:
         )(),
     )
 
-    assert _is_pg_namespace_unique_race(namespace_race) is True
-    assert _is_pg_namespace_unique_race(wrapped_namespace_race) is True
-    assert _is_pg_namespace_unique_race(other_constraint) is False
-    assert _is_pg_namespace_unique_race(other_code) is False
-    assert _is_pg_namespace_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
+    assert _is_pg_catalog_unique_race(namespace_race) is True
+    assert _is_pg_catalog_unique_race(wrapped_namespace_race) is True
+    assert _is_pg_catalog_unique_race(other_constraint) is False
+    assert _is_pg_catalog_unique_race(other_code) is False
+    assert _is_pg_catalog_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
 
 
 async def test_ensure_schema_reconciles_postgres_namespace_unique_race() -> None:
