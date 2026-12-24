@@ -171,6 +171,8 @@ class Settlement:
 
 
 RefundOrCharge = TypeAliasType("RefundOrCharge", Refund | Charge)
+ChargeOrInt = TypeAliasType("ChargeOrInt", Charge | int)
+ChargeIntOrText = TypeAliasType("ChargeIntOrText", str | ChargeOrInt)
 
 
 class Moves(TypedDict):
@@ -187,6 +189,8 @@ class Statement:
     lists: Sequence[list[Refund | Charge]] = ()
     aliased: Sequence[RefundOrCharge | int] = ()
     maybe_aliased: Sequence[RefundOrCharge | None] = ()
+    alias_last: Sequence[Refund | ChargeIntOrText] = ()
+    list_alias_last: list[Refund | ChargeIntOrText] = field(default_factory=list)
     or_dict: Sequence[Refund | dict[str, Any]] = ()
     typed: Moves | None = None
 
@@ -205,6 +209,7 @@ _FIVE = Decimal("5")
         ("lists", [[Charge(_FIVE)]]),
         ("aliased", [Charge(_FIVE), 3, FeeCharge(_FIVE)]),
         ("maybe_aliased", [Charge(_FIVE), None]),
+        ("alias_last", [Charge(_FIVE), Refund(_FIVE), 3, "x"]),
         ("or_dict", [Refund(_FIVE), {"a": 1}, {"amount": "5"}]),
         ("or_dict", [Refund(_FIVE)]),
         ("typed", {"first": Refund(_FIVE)}),
@@ -219,6 +224,15 @@ def test_a_union_item_of_an_abstract_collection_arrives_as_its_own_class(
     restored = getattr(_round_trip(Statement(**{name: value})), name)
 
     assert repr(restored) == repr(value)  # each value of its own class
+
+
+def test_a_union_value_an_alias_after_another_member_holds_arrives_as_its_own_class() -> None:
+    """A value no member's own class matched took the first member, though a later one
+    was an alias of a union holding its class: a Charge arrived as a Refund, and an
+    ``int | Alias`` field refused the alias's strings."""
+    value = [Charge(_FIVE), Refund(_FIVE), 3, "x"]
+
+    assert _round_trip(Statement(list_alias_last=value)).list_alias_last == value
 
 
 def test_only_a_dataclass_or_dict_beside_a_dataclass_is_tagged_in_an_abstract_collection() -> None:

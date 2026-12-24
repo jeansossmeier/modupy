@@ -1015,6 +1015,13 @@ def _encode_field(
         raise exc.at(field=name) from None
 
 
+def _alias_holds(member: Any, obj: Any) -> bool:
+    """Whether ``member`` is an alias of a union, one of whose members' classes ``obj`` has."""
+    plan = _union_plan((member,), False)
+    classes = [] if plan is None else map(_member_class, plan[0])
+    return any(cls is not None and _isinstance(obj, cls) for cls in classes)
+
+
 def _names_member(obj: Any, member: Any, classes: list[tuple[Any, type | None]]) -> bool:
     """Whether ``obj`` carries the tag of its union ``member`` in an abstract collection
     too: a dataclass, or a dict where another of the ``classes`` is a dataclass, since
@@ -1116,6 +1123,7 @@ def _to_jsonable_typed(
                 or next(
                     (m for m, cls in classes if cls is not None and _isinstance(obj, cls)), None
                 )
+                or next((m for m in members if _alias_holds(m, obj)), None)
                 or members[0]
             )
             if not tag_unions and not _names_member(obj, member, classes):
