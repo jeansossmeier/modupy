@@ -268,6 +268,89 @@ def test_extract_env_example_configures_the_runtime_outbox_and_scopes_the_db_url
     assert lines[lines.index("MODULITH_DB_URL=") - 1].startswith("# Alembic migrations only")
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_a_service_extracted_from_an_in_memory_app_starts_with_the_files_written_for_it(
+    explicit: bool, tmp_path: Path, monkeypatch, make_fake_app
+):
+    """A worker refuses broker='memory': it reaches no other process."""
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\n' + ('broker = "memory"\n' if explicit else "")
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MODULITH_BROKER", raising=False)
+    out_dir = tmp_path / "orders-service"
+    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+    assert result.exit_code == 0, result.output
+
+    written = [
+        line.split("=", 1)
+        for line in (out_dir / ".env.example").read_text().splitlines()
+        if not line.startswith("#")
+    ]
+    started = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from fastapi.testclient import TestClient; import modulith._worker as worker\n"
+            "with TestClient(worker.create_app()) as client:\n"
+            "    print(client.get('/health').json()['status'])",
+        ],
+        cwd=out_dir,
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("MODULITH_")},
+            **dict(written),
+            "MODULITH_BROKER_STATE_DIR": str(tmp_path / "state"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert (started.returncode, started.stdout.strip()) == (0, "ready"), started.stderr
+
+
+@pytest.mark.parametrize(
+    ("declared", "copied", "image"),
+    [
+        (">=3.12", ">=3.12", "3.12"),
+        (">=3.12.4,<4", ">=3.12.4,<4", "3.12"),
+        ("~=3.13", "~=3.13", "3.13"),
+        ("==3.12.*", "==3.12.*", "3.12"),
+        (">=3.9,!=3.9.1", ">=3.9,!=3.9.1", "3.11"),
+        ("<3.99", "<3.99", None),
+        (None, None, None),
+    ],
+)
+def test_the_service_runs_on_the_python_the_source_project_requires(
+    declared: str | None,
+    copied: str | None,
+    image: str | None,
+    tmp_path,
+    monkeypatch,
+    make_fake_app,
+):
+    """On an older one, newer syntax in the module is a SyntaxError at startup.
+    Without a lower bound, the interpreter that just imported the copy will do."""
+    make_fake_app({"orders": ""})
+    requires = f'requires-python = "{declared}"\n' if declared else ""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "fakeapp"\nversion = "1"\n{requires}'
+        '[tool.modulith]\npackage = "fakeapp"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    out_dir = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+
+    assert result.exit_code == 0, result.output
+    running = f"{sys.version_info.major}.{sys.version_info.minor}"
+    project = tomllib.loads((out_dir / "pyproject.toml").read_text())["project"]
+    assert project["requires-python"] == (copied or f">={running}")
+    dockerfile = (out_dir / "Dockerfile").read_text()
+    assert dockerfile.startswith(f"FROM python:{image or running}-slim\n")
+
+
 def test_extract_readme_lists_the_outbox_variables_and_scopes_the_db_url():
     table = _readme_section(_extracted_readme(), "Environment variables")
 

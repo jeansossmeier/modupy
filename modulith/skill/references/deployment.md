@@ -246,7 +246,7 @@ extracted 'payments' to payments-service (8 file(s)):
 
 **Before you run it**
 
-- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; it does not refuse a `memory` or `shm` configuration, it just writes a service that cannot receive anything (`MODULITH_BROKER=memory` in `.env.example`).
+- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; it does not refuse a `memory` or `shm` configuration, it just writes a service that receives nothing from the main app (for `memory`, `MODULITH_BROKER` is blank in `.env.example`, and the service starts on a local `shm` store of its own).
 - `modulith verify` is clean for that module and it shares no table with another module.
 - The module's third-party dependencies are installed where you run `extract`: it imports the extracted copy to check it.
 - `--output` (default `<module>-service`) does not exist or is empty, and is outside the package.
@@ -254,8 +254,8 @@ extracted 'payments' to payments-service (8 file(s)):
 **What it writes**
 
 - the module, the contracts package, and every package-level helper file they import (listed in the generated README under "Copied helper modules");
-- `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
-- `Dockerfile`: installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set;
+- `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies` and `requires-python`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
+- `Dockerfile`: starts from the oldest Python `requires-python` accepts (the version `extract` runs on when it names none), installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set;
 - `.env.example`: `MODULITH_BROKER`, `MODULITH_BROKER_URL`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and the other variables to fill in;
 - `README.md`: how to run it, and "Extraction notes" for anything you must finish by hand.
 
