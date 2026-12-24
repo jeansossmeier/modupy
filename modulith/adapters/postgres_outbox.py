@@ -459,6 +459,18 @@ def _missing_loop_pool_internal(pool: Any) -> str | None:
     return None
 
 
+def _delivery_limit(pool: Any) -> int:
+    """How many after-commit deliveries an event loop runs at once: two thirds
+    of the connections the engine's ``pool`` can open, so a burst of them
+    leaves the application the rest. A pool that sets no limit (``NullPool``,
+    ``max_overflow=-1``) counts as SQLAlchemy's default of 15."""
+    connections = 15
+    with contextlib.suppress(AttributeError):  # only a QueuePool has these
+        if pool._max_overflow >= 0:
+            connections = pool.size() + pool._max_overflow
+    return max(1, connections * 2 // 3)
+
+
 def _lock_engine_of(sync_engine: Engine) -> AsyncEngine:
     """An engine over a pool of the same settings as ``sync_engine``'s, for
     advisory-lock connections held across a dispatch."""
@@ -1046,6 +1058,11 @@ class PostgresPublicationStore:
             dead_letter_after_attempts if dead_letter_after_attempts is not None else 10
         )
         self._inflight: set[asyncio.Task[None]] = set()
+        self._delivery_limit = _delivery_limit(engine.sync_engine.pool)
+        # One semaphore per loop: asyncio's belong to the loop that waits on them.
+        self._delivery_slots: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
         # Cross-loop usage detector for _open_session(), the chokepoint every
         # read/write method routes through: a weakref.ref to the first loop
         # seen, mirroring db_broker.py's DatabaseBroker._used_loop_ref.
@@ -2208,6 +2225,23 @@ class PostgresPublicationStore:
     # ----- Dispatch + lifecycle -------------------------------------------
 
     async def _dispatch_after_commit(self, publication_id: UUID) -> None:
+        """Deliver a committed publication once one of the running loop's
+        delivery slots is free (see ``_delivery_limit``).
+
+        A slot is held for the whole delivery, because the listener draws on
+        the pool too, so listeners that never return can take every slot. The
+        rows that wait are committed and unclaimed, so a sweep delivers those
+        older than ``retry_stale_seconds``, and their turn here then finds them
+        completed. A listener's own commits only schedule deliveries, so it
+        gives its slot back before they need one."""
+        loop = asyncio.get_running_loop()
+        slots = self._delivery_slots.get(loop)
+        if slots is None:
+            slots = self._delivery_slots[loop] = asyncio.Semaphore(self._delivery_limit)
+        async with slots:
+            await self._dispatch_committed(publication_id)
+
+    async def _dispatch_committed(self, publication_id: UUID) -> None:
         """Load a committed publication and dispatch it to its listener.
 
         Runs with no bound session (cleared below) so any failure re-save in

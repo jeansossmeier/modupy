@@ -494,6 +494,20 @@ function it wraps (nested partials unwrapped), so the id is the same in every
 process; two partials of one function share an id, and publishing to them is
 refused with a `ConfigurationError`.
 
+**How many deliveries run at once.** After a commit each event loop runs at
+most two thirds as many deliveries at once as the engine's pool can open
+connections: 10 with SQLAlchemy's default pool (`pool_size=5`,
+`max_overflow=10`), 10 with a pool that sets no limit (`NullPool`,
+`max_overflow=-1`), and at least 1. The rest wait their turn, so a transaction
+that publishes thousands of events leaves connections for your requests. A
+delivery keeps its place until its listener returns. Slow listeners therefore
+hold the others up, and a listener must not wait for the delivery of an event
+it published itself. A row that waits longer than `retry_stale_seconds` is
+delivered by the next sweep, one row at a time. To run more at once, give the
+store an engine with a larger pool
+([Wiring the store yourself](#durable-single-process-outbox-pattern)); the
+engine built from `outbox_url` has the default pool.
+
 **One event loop per engine.** Drive one `PostgresPublicationStore`/outbox
 `AsyncEngine` from a single event loop. `await publish()` on the app loop and
 `publish_sync()` (which runs on a daemon-thread loop — see below) share the

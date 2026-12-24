@@ -165,7 +165,7 @@ More rules that follow from this:
 
 ## Delivery, retries and dead letters
 
-- After the commit, each listener's row is delivered at once, in a background task. The publishing request does not wait for it.
+- After the commit, each listener's row is delivered at once, in a background task. The publishing request does not wait for it. At most 10 deliveries run at once with the default pool; the rest wait their turn.
 - A listener that raises costs its row one attempt. The row is due again 1 s after the first failure, then 2 s, 4 s and so on, doubling up to `max_retry_backoff_seconds` (300), and the next sweep picks it up. The sweep runs every `retry_interval_seconds` (30).
 - After `dead_letter_after_attempts` (10) failed attempts the row becomes a **dead letter**: it is kept, never retried again on its own, and one ERROR is logged: `publication <id> dead-lettered after 10 attempt(s): <last error>`.
 - A failing listener logs nothing before that. Look with `modulith outbox failing`.

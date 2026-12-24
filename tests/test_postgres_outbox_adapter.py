@@ -4869,3 +4869,212 @@ async def test_the_lock_connection_timeout_the_adapter_raises_is_the_protocol_on
         await store.unlock_publication(holder, holder_id)
         await store.dispose()
         await eng.dispose()
+
+
+# ---------------------------------------------------------------------------
+# A burst of after-commit deliveries leaves connections for the application
+# ---------------------------------------------------------------------------
+
+
+async def _publish_committed(engine: Any, *values: int) -> None:
+    """Publish one event per value in one transaction and commit it."""
+    async with async_sessionmaker(engine)() as session:
+        token = bind_session(session)
+        try:
+            for value in values:
+                await publish(G04Event(value=value))
+            await session.commit()
+        finally:
+            unbind_session(token)
+
+
+async def _pooled_engine(tmp_path: Path, **pool: Any) -> Any:
+    eng = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'pooled.db'}", **pool)
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    return eng
+
+
+async def test_a_burst_of_deliveries_leaves_the_application_a_connection(tmp_path: Path) -> None:
+    """Each committed event got a delivery task at once, so the deliveries of
+    one large transaction took every connection of the pool, and any other
+    query of the application waited for the whole burst, or failed after
+    ``pool_timeout``. Here every running listener holds a connection."""
+    eng = await _pooled_engine(
+        tmp_path, poolclass=AsyncAdaptedQueuePool, pool_size=3, max_overflow=0, pool_timeout=20
+    )
+    store = PostgresPublicationStore(engine=eng)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    release = asyncio.Event()
+    running = peak = 0
+
+    async def holds_a_connection(event: G04Event) -> None:
+        nonlocal running, peak
+        async with eng.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+            running += 1
+            peak = max(peak, running)
+            await release.wait()
+            running -= 1
+        received.append(event.value)
+
+    _bootstrap_with_listener(holds_a_connection)
+    try:
+        await _publish_committed(eng, *range(12))
+        async with asyncio.timeout(10):
+            while running < 2:
+                await asyncio.sleep(0.01)
+            async with eng.connect() as conn:  # an unrelated request
+                assert await conn.scalar(text("SELECT 1")) == 1
+        release.set()
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=20)
+    finally:
+        release.set()
+        await store.dispose()
+        await eng.dispose()
+
+    assert sorted(received) == list(range(12))
+    assert peak == 2
+
+
+async def test_a_listener_that_publishes_does_not_wait_for_its_own_delivery_slot(
+    tmp_path: Path,
+) -> None:
+    """With one delivery at a time, a listener that publishes and commits
+    returns before the delivery it scheduled starts, on a pool of one
+    connection too."""
+    eng = await _pooled_engine(
+        tmp_path, poolclass=AsyncAdaptedQueuePool, pool_size=1, max_overflow=0, pool_timeout=5
+    )
+    store = PostgresPublicationStore(engine=eng)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+
+    async def counts_down(event: G04Event) -> None:
+        received.append(event.value)
+        if event.value:
+            await _publish_committed(eng, event.value - 1)
+
+    _bootstrap_with_listener(counts_down)
+    try:
+        await _publish_committed(eng, 3)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=20)
+        completed = await _completed_rows(eng)
+    finally:
+        await store.dispose()
+        await eng.dispose()
+
+    assert received == [3, 2, 1, 0]
+    assert completed == 4
+
+
+async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
+    """Cancelling deliveries that wait for a slot, and the one that holds it,
+    leaves the rest their turn: none waits for a wake-up that never comes."""
+    eng = await _pooled_engine(tmp_path, poolclass=AsyncAdaptedQueuePool, pool_size=1)
+    store = PostgresPublicationStore(engine=eng)
+    store._delivery_limit = 1
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def first_blocks(event: G04Event) -> None:
+        if not started.is_set():
+            started.set()
+            await release.wait()
+        received.append(event.value)
+
+    _bootstrap_with_listener(first_blocks)
+    try:
+        for value in range(5):
+            await _publish_committed(eng, value)
+        tasks = sorted(store._inflight, key=lambda task: int(task.get_name().rpartition("-")[2]))
+        await asyncio.wait_for(started.wait(), timeout=10)
+        for task in tasks[:3]:  # the one delivering and the two next in line
+            task.cancel()
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=10)
+    finally:
+        await store.dispose()
+        await eng.dispose()
+
+    assert received == [3, 4]
+
+
+async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> None:
+    """A semaphore belongs to the loop that waits on it, so deliveries that
+    fill one loop's slots neither break nor hold up another loop's."""
+    store = PostgresPublicationStore(engine=engine)
+    store._delivery_limit = 1
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    release = asyncio.Event()
+
+    async def blocks_on_zero(event: G04Event) -> None:
+        if event.value == 0:
+            await release.wait()
+        received.append(event.value)
+
+    _bootstrap_with_listener(blocks_on_zero)
+
+    async def elsewhere() -> None:
+        await _publish_committed(engine, 1, 2)
+        loop = asyncio.get_running_loop()
+        await asyncio.gather(*(t for t in list(store._inflight) if t.get_loop() is loop))
+
+    await _publish_committed(engine, 0, 3)
+    await asyncio.wait_for(asyncio.to_thread(asyncio.run, elsewhere()), timeout=20)
+    assert sorted(received) == [1, 2]
+    release.set()
+    await asyncio.wait_for(store.wait_for_dispatch(), timeout=20)
+    await store.dispose()
+
+    assert received[2:] == [0, 3]
+
+
+@pytest.mark.parametrize(
+    ("pool", "limit"),
+    [
+        pytest.param({"poolclass": AsyncAdaptedQueuePool}, 10, id="default-queue-pool"),
+        pytest.param(
+            {"poolclass": AsyncAdaptedQueuePool, "pool_size": 40, "max_overflow": 20},
+            40,
+            id="large",
+        ),
+        pytest.param(
+            {"poolclass": AsyncAdaptedQueuePool, "pool_size": 1, "max_overflow": 0}, 1, id="one"
+        ),
+        pytest.param(
+            {"poolclass": AsyncAdaptedQueuePool, "pool_size": 5, "max_overflow": -1},
+            10,
+            id="no-overflow-limit",
+        ),
+        pytest.param({"poolclass": NullPool}, 10, id="null-pool"),
+        pytest.param({"poolclass": StaticPool}, 10, id="static-pool"),
+    ],
+)
+async def test_the_pool_decides_how_many_deliveries_run_at_once(
+    tmp_path: Path, pool: dict[str, Any], limit: int
+) -> None:
+    """Two thirds of the connections the pool can open; a pool that sets no
+    limit counts as SQLAlchemy's default of 15. Every event is delivered."""
+    eng = await _pooled_engine(tmp_path, **pool)
+    store = PostgresPublicationStore(engine=eng)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    running = peak = 0
+
+    async def counts(event: G04Event) -> None:
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        received.append(event.value)
+
+    _bootstrap_with_listener(counts)
+    try:
+        await _publish_committed(eng, *range(45))
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=30)
+    finally:
+        await store.dispose()
+        await eng.dispose()
+
+    assert store._delivery_limit == limit
+    assert sorted(received) == list(range(45))
+    assert peak <= limit
