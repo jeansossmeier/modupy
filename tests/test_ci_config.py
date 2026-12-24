@@ -34,6 +34,7 @@ from packaging.requirements import Requirement
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
+DEPENDABOT_YML = REPO_ROOT / ".github" / "dependabot.yml"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 ISSUE_TEMPLATE_CONFIG = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml"
 
@@ -1250,6 +1251,21 @@ def test_ci_fails_when_the_lockfile_is_stale() -> None:
         for job in _jobs()
         for step in _job_steps(job)
     ), "ci.yml must run `uv lock --check` in some job"
+
+
+def test_dependabot_ignores_only_the_versions_a_cap_excludes() -> None:
+    """An ignored range left behind when its cap moves would hide releases the
+    extras allow, so each one must start where every extra's cap ends."""
+    requirements = [Requirement(req) for reqs in _optional_dependencies().values() for req in reqs]
+    for update in yaml.safe_load(DEPENDABOT_YML.read_text(encoding="utf-8"))["updates"]:
+        for entry in update.get("ignore", []):
+            name = entry["dependency-name"]
+            specifiers = [str(s) for req in requirements if req.name == name for s in req.specifier]
+            caps = {s.removeprefix("<") for s in specifiers if re.match(r"<\d", s)}
+            assert {v.removeprefix(">=") for v in entry["versions"]} == caps, (
+                f"dependabot.yml ignores {name} {entry['versions']!r}, but pyproject.toml "
+                f"caps it below {sorted(caps)!r}"
+            )
 
 
 def test_ci_runs_on_a_weekly_schedule() -> None:

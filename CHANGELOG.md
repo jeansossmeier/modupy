@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - modupy requires pluggy 1.4 or newer (was 1.3): with 1.3, bootstrap failed with `AttributeError` whenever a plugin was disabled.
 - The `postgres` extra requires psycopg 3.3.9 or newer (was 3.1): with older psycopg, a cancel during the new connection test raises `ProgrammingError: can't change 'autocommit' now` instead of cancelling. If you pin psycopg lower, upgrade or set `pool_pre_ping = false`.
 - The `test` extra requires pytest-asyncio 0.23.4 or newer (was 0.23): 0.23.0 to 0.23.3 install beside pytest 8 and 9, where they crash collecting a test package.
+- The `database` extra allows cryptography 51 (`<52.0`, was `<51.0`).
 - `modulith k8s-manifest` and `modulith openapi` refuse to replace an existing `--output` file unless `--force` is given, so scripts that regenerate one need it. 0.13.2 overwrote it.
 
 ### Fixed
