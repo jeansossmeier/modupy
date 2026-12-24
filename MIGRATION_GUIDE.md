@@ -48,8 +48,9 @@ Markdown report. It never replaces a file that already exists: when
 `MIGRATION.md` (or the `--output` file) is there, it exits with code 1
 naming the file and leaves it unchanged, and `--force` replaces it. Run
 from the project root without a path, it audits your
-application package: `src/` holding one package, otherwise the one top-level
-package (`app/`), and that package's subpackages are the module candidates.
+application package: the one `[tool.modulith] package` names, else `src/`
+holding one package, otherwise the one top-level package (`app/`), and that
+package's subpackages are the module candidates.
 Loose-script directories without an `__init__.py` (`tools/`, `bin/`) beside
 the package don't count, and tests, docs, scripts, examples, migrations,
 virtualenvs, hidden, build and unreadable directories are ignored when it

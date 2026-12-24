@@ -1925,9 +1925,10 @@ def audit(
     path: Path | None = typer.Argument(
         None,
         help="Directory whose subdirectories are the module candidates "
-        "(default: the application package under the current directory)",
+        r"(default: the package \[tool.modulith] names, else the application package "
+        "under the current directory)",
     ),
-    output: Path = typer.Option(Path("MIGRATION.md")),
+    output: Path = typer.Option(Path("MIGRATION.md"), help="File to write the report to."),
     force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
     """Analyze an existing codebase for modulith readiness.
@@ -1954,12 +1955,22 @@ def audit(
 
     try:
         cfg = load_configuration()
+        pyproject = _find_pyproject()
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    root = find_audit_root(Path(".")) if path is None else path
-    result = audit_codebase(root, contracts_module=cfg.contracts_module)
+    configured = (
+        _project_package_dir(pyproject.parent if pyproject else Path.cwd(), cfg.package)
+        if path is None and cfg.package
+        else None
+    )
+    root = configured or path or find_audit_root(Path("."))
+    result = audit_codebase(
+        root,
+        contracts_module=cfg.contracts_module,
+        package=cfg.package if configured else None,
+    )
     report = render_report(result)
     _write_output(output, report, force=force, what="audit report")
     typer.echo(f"audited {result.audited_root}")

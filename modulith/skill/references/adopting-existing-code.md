@@ -37,7 +37,7 @@ readiness score: 0/100
 wrote audit report to MIGRATION.md
 ```
 
-- Without a path it audits the application package: the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. A `tests/` directory inside a candidate counts with it; one directly in the audited directory is skipped.
+- Without a path it audits the application package: the one `[tool.modulith] package` names, else the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. A `tests/` directory inside a candidate counts with it; one directly in the audited directory is skipped.
 - `modulith audit myapp` audits exactly that directory: its subdirectories are the module candidates.
 - It writes the report itself and prints only the summary above. It never replaces a report: the second run exits 1 with `error: MIGRATION.md already exists; pass --force to overwrite it or --output to write the report elsewhere.` Use `--force` to replace it or `--output audit.md` to write elsewhere.
 - Also exit 1: `path does not exist: nosuchdir`, `not a directory: myapp/main.py (pass the directory to audit)`, and an `--output` in a missing directory (`error: could not write audit report to reports/audit.md (...). Create the directory or pass a writable --output path.`).

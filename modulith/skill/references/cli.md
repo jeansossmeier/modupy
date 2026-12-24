@@ -316,7 +316,7 @@ Reads an existing codebase without importing it and writes a report: proposed mo
 
 | Option | Default | Effect |
 |---|---|---|
-| `PATH` | the application package under the current directory | the directory whose subdirectories are the module candidates |
+| `PATH` | the package `[tool.modulith] package` names, else the application package under the current directory | the directory whose subdirectories are the module candidates |
 | `--output` | `MIGRATION.md` | the report file |
 | `--force` | off | replace an existing report |
 
