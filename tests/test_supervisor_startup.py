@@ -5,6 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -154,3 +158,146 @@ async def test_forwarding_headers_the_proxy_ignores_are_reported_once(
     for message in logged:
         assert "from 10.0.0.7, which FORWARDED_ALLOW_IPS does not list" in message
         assert "6.6.6.6" not in message
+
+
+# ---------------------------------------------------------------------------
+# Events that stay in their publisher's worker
+# ---------------------------------------------------------------------------
+
+_CONTRACTS = """
+    from dataclasses import dataclass
+    from modulith import event, externalized
+
+    {mark}
+    @event
+    @dataclass(frozen=True)
+    class OrderPlaced:
+        order_id: str
+"""
+
+_LISTENS = """
+    from modulith import listener
+    from fakeapp.contracts import OrderPlaced
+
+    @listener
+    async def on_order_placed(event: OrderPlaced) -> None: ...
+"""
+
+_PUBLISHES = """
+    from modulith import publish
+    from fakeapp.contracts import OrderPlaced
+
+    async def place_order(order_id: str) -> None:
+        await publish(OrderPlaced(order_id=order_id))
+"""
+
+_PUBLISHES_A_VARIABLE = """
+    from modulith import publish
+    from fakeapp.contracts import OrderPlaced
+
+    async def place_order(order_id: str) -> None:
+        placed = OrderPlaced(order_id=order_id)
+        await publish(placed)
+"""
+
+_MANIFEST = """
+    from modulith import declare_module
+
+    declare_module(publishes=["OrderPlaced"])
+"""
+
+
+def _fakeapp_inspection(tmp_path: Path, *, own_process: str = "") -> str:
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\npackage = "fakeapp"\nbroker = "shm"\n{own_process}\n', encoding="utf-8"
+    )
+    return _inspection_stderr(tmp_path, "fakeapp", tmp_path)
+
+
+def _inspection_stderr(project: Path, package: str, tmp_path: Path) -> str:
+    """What the child ``modulith run`` inspects the application in prints."""
+    out = tmp_path / "report.json"
+    child = subprocess.run(
+        [sys.executable, "-m", "modulith._inspect", package, "info", "0", "", "", str(out)],
+        cwd=project,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(project),
+            "MODULITH_BROKER": "shm",
+            "MODULITH_BROKER_STATE_DIR": str(tmp_path / "state"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
+    assert "orders" in json.loads(out.read_text(encoding="utf-8"))["modules"]
+    return child.stderr
+
+
+@pytest.mark.real_process
+@pytest.mark.parametrize(
+    ("orders", "manifest"),
+    [(_PUBLISHES + _LISTENS, ""), (_PUBLISHES_A_VARIABLE + _LISTENS, _MANIFEST)],
+    ids=["seen-in-the-source", "declared-in-the-manifest"],
+)
+def test_an_event_its_own_publisher_hears_warns_naming_who_misses_it(
+    make_fake_app, tmp_path: Path, orders: str, manifest: str
+) -> None:
+    """Such an event never leaves the publisher's worker, and nothing said so: the
+    other modules' listeners just never ran."""
+    make_fake_app(
+        {
+            "contracts": _CONTRACTS.format(mark=""),
+            "orders": orders,
+            "inventory": _LISTENS,
+            "payments": _LISTENS,
+        },
+        extra_files={"orders/_manifest.py": manifest} if manifest else None,
+    )
+
+    stderr = _fakeapp_inspection(tmp_path)
+
+    assert stderr.count("an event stays in the worker") == 1
+    assert "WARNING:  an event stays in the worker of the module that publishes it" in stderr
+    assert (
+        "\n  fakeapp.contracts.OrderPlaced from orders never reaches inventory, payments\n"
+        in stderr
+    )
+    assert "@externalized" in stderr
+
+
+@pytest.mark.real_process
+@pytest.mark.parametrize(
+    ("mark", "modules", "own_process"),
+    [
+        ("@externalized", {"orders": _PUBLISHES + _LISTENS, "inventory": _LISTENS}, ""),
+        ("", {"orders": _PUBLISHES, "inventory": _LISTENS, "payments": _LISTENS}, ""),
+        ("", {"orders": _PUBLISHES + _LISTENS, "inventory": ""}, ""),
+        (
+            "",
+            {"orders": _PUBLISHES + _LISTENS, "inventory": _LISTENS, "reports": _LISTENS},
+            'own_process = ["reports"]',
+        ),
+    ],
+    ids=["externalized", "publisher-does-not-listen", "nobody-else-listens", "shared-worker"],
+)
+def test_an_event_every_listener_receives_does_not_warn(
+    make_fake_app, tmp_path: Path, mark: str, modules: dict[str, str], own_process: str
+) -> None:
+    make_fake_app({"contracts": _CONTRACTS.format(mark=mark), **modules})
+
+    assert "stays in the worker" not in _fakeapp_inspection(tmp_path, own_process=own_process)
+
+
+@pytest.mark.real_process
+@pytest.mark.parametrize(
+    ("example", "package"),
+    [("quickstart", "myapp"), ("demo_app", "shop"), ("marketplace", "marketplace")],
+)
+def test_the_examples_events_reach_every_listener(
+    tmp_path: Path, example: str, package: str
+) -> None:
+    project = Path(__file__).parent.parent / "examples" / example
+
+    assert "stays in the worker" not in _inspection_stderr(project, package, tmp_path)

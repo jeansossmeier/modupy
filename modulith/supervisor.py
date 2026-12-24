@@ -1513,8 +1513,63 @@ async def run_supervised(
         await sup.stop()
 
 
+def _warn_about_events_kept_in_worker(package: str, names: list[str]) -> None:
+    """Warn about events some module never receives because their publisher hears them too.
+
+    Such an event stays in the worker that publishes it unless it is marked
+    ``@externalized`` (see ``Runtime._broker_route_target``); a worker hosting
+    several modules sends it anyway. The publishers are those ``modulith docs``
+    lists, from the manifests and from each module's source, which it can read
+    only so well: a publish it does not see goes unreported.
+    """
+    from .builtin.docs import _introspect_events
+    from .manifest import get_manifest
+    from .runtime import _runtime
+    from .types import ModuleInfo
+
+    bus, config, plugins = _runtime.event_bus, _runtime.config, _runtime.plugin_manager
+    if bus is None or config is None or plugins is None:
+        return  # derive_specs_from_config discovered the modules without a bootstrap
+    if plugins.hook.modulith_resolve_event_target.get_hookimpls():
+        return  # it may send any of them to the broker
+    sharing = [name for name in names if name not in config.own_process]
+    alone = names if not config.own_process or len(sharing) < 2 else config.own_process
+
+    def owner(handler: Callable[..., Any]) -> str | None:
+        # A listener in a file outside its owner's package, such as
+        # app/shared.py, can have another owner in each worker.
+        owning = _runtime._listener_owners.get(handler)
+        home = _runtime._owning_module_package((getattr(handler, "__module__", None) or "",))
+        return owning.rpartition(".")[2] if owning is not None and owning == home else None
+
+    lines = []
+    for event_type in bus.registered_event_types():
+        if getattr(event_type, "__modulith_externalized__", False):
+            continue
+        listening = {name for h in bus.listeners_for(event_type) if (name := owner(h))}
+        for name in sorted(listening.intersection(alone)):
+            if not (missing := sorted(listening - {name})):
+                continue
+            module = ModuleInfo(name=name, package=f"{package}.{name}")
+            manifest = get_manifest(module.package)
+            published = {*_introspect_events(module)[0], *(manifest.publishes if manifest else ())}
+            if event_type.__name__ in published:
+                lines.append(
+                    f"  {event_type.__module__}.{event_type.__qualname__} from {name} "
+                    f"never reaches {', '.join(missing)}"
+                )
+    if lines:
+        logger.warning(
+            "an event stays in the worker of the module that publishes it when that "
+            "module also listens to it:\n%s\nMark the event @externalized (from modulith "
+            "import externalized) and the other modules receive it too.",
+            "\n".join(sorted(lines)),
+        )
+
+
 def _log_http_surface(package: str, names: list[str]) -> None:
-    """Report the deployment's HTTP surface before any worker is spawned.
+    """Report the deployment's HTTP surface, and the events that stay inside one
+    worker, before any worker is spawned.
 
     A worker mounts exactly one thing — its module package's ``router``
     attribute — under ``/<module>``. A module whose ``APIRouter`` lives in a
@@ -1535,6 +1590,7 @@ def _log_http_surface(package: str, names: list[str]) -> None:
     module is a first-class shape), so it stays at INFO instead of training
     operators to ignore the warning.
     """
+    _warn_about_events_kept_in_worker(package, names)
     inspected = [
         (name, sys.modules[f"{package}.{name}"])
         for name in names

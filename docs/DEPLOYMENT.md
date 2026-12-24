@@ -2320,6 +2320,7 @@ Search this page for the words you see, without names and numbers.
 | `SHM SQLite store is full` | the default broker reached its size cap | [Sizing the Default SHM Store](#sizing-the-default-shm-store) |
 | `could not create private … directory` | the service user cannot write its state directory | [Running as a Non-Root User](#running-as-a-non-root-user) |
 | `SHM broker state_dir is not set` | undelivered events sit in a default directory | [set `state_dir`](#default-broker-shm) |
+| `an event stays in the worker of the module that publishes it` | the publishing module also listens to the event, so the modules named never receive it | mark it [`@externalized`](COOKBOOK.md#8-go-process-per-module-and-externalize-an-event) |
 | `404` `no worker route for '/…'` | no module has that name, or `/_modulith/*` is not mounted | check `modulith info`; for `/_modulith/*` set [a token](#actuator-access-_modulith) |
 | `404` `Not Found`, `exposes no 'router' attribute` | the module's package does not re-export its router | add `from myapp.orders.api import router as router` to its `__init__.py` |
 | `sets up what no worker runs` | `main.py` holds middleware or checks that workers skip | move the check to [the module's `router`](#durable-single-process-outbox-pattern) |
@@ -2340,7 +2341,7 @@ Search this page for the words you see, without names and numbers.
    - The listener is annotated with another class. Events match by exact class, so import the same class from `contracts` on both sides.
    - With the outbox on, the log says `discarded N outbox publication(s)`: publish before the commit.
    - The listener fails: `modulith outbox failing`, `modulith outbox dead-letter` and `modulith broker dead-letter` print its last error.
-   - With one process per module, the publishing module also listens to the event, which keeps it in that process: mark it [`@externalized`](COOKBOOK.md#8-go-process-per-module-and-externalize-an-event). Nothing reports this either.
+   - With one process per module, the publishing module also listens to the event, which keeps it in that process: mark it [`@externalized`](COOKBOOK.md#8-go-process-per-module-and-externalize-an-event). Startup logs the WARNING `an event stays in the worker of the module that publishes it`, with the event and the modules that miss it, when it can see the publish: a `publish(OrderCreated(...))` in the module, an event the module defines, or one its manifest lists under `publishes`.
    - With one process per module, the listener ran in its own process while you read in-memory state in another. Read it through that module's routes, or store it in a database.
 3. Inspect broker state:
    - Database: `SELECT * FROM broker_message WHERE status IN ('pending','claimed')` for work still in flight, and `WHERE status = 'dead'` for the dead-letter view. The column only ever holds `pending`, `claimed`, `done`, or `dead`.

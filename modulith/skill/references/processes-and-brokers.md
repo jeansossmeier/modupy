@@ -137,7 +137,12 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
 ## How an event crosses processes
 
 1. **An event with no listener in the publishing process goes to the broker automatically.** `orders` publishes `OrderCreated`; only `payments` and `inventory` listen; nothing to mark.
-2. **An event the publishing module also listens to stays in that process, unless it is marked `@externalized`.** Without the mark, the other modules' listeners never run and nothing warns.
+2. **An event the publishing module also listens to stays in that process, unless it is marked `@externalized`.** Without the mark, the other modules' listeners never run. Startup warns when it can see the publish (`publish(OrderCreated(...))` in the module's code, an event the module defines, or its manifest's `publishes`), not when the event reaches `publish()` through a variable:
+
+   ```text
+   WARNING:  an event stays in the worker of the module that publishes it when that module also listens to it:
+     myapp.contracts.events.OrderCreated from orders never reaches inventory, payments
+   ```
 
    ```python
    # myapp/contracts/events.py
