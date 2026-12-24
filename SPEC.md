@@ -1158,13 +1158,16 @@ Startup failure modes for the cross-process broker are deliberately loud:
 - A cross-process topology whose configured broker *scheme* has no registered
   adapter (typo, missing plugin, missing extra) logs a WARNING in the startup
   banner, and any cross-process publish in that state raises
-  `ConfigurationError` rather than dropping the event.
+  `ConfigurationError` rather than dropping the event. `modulith run` and
+  `modulith dev` stop with that error before they start a worker when any
+  module has a listener. Each message lists the brokers modupy ships and
+  suggests a close name (`redis` → `redis-streams`).
 
 ---
 
 ## Part X — Built-in Adapters
 
-Each adapter ships as an optional *extra* of the single `modupy` distribution so dependencies stay optional. `pip install 'modupy[postgres]'` pulls in the SQLAlchemy adapter; without it, the outbox can't use Postgres but everything else works. (Splitting adapters into separately-published packages remains a possible later move — see [Part XVI](#part-xvi--file-inventory) — but is not the shipped model.)
+Each adapter ships as an optional *extra* of the single `modupy` distribution so dependencies stay optional. `pip install 'modupy[postgres]'` pulls in the SQLAlchemy adapter; without it, the outbox can't use Postgres but everything else works, and a durable `outbox` with an `outbox_url` fails at startup with a `ConfigurationError` that names the extra to install. (Splitting adapters into separately-published packages remains a possible later move — see [Part XVI](#part-xvi--file-inventory) — but is not the shipped model.)
 
 ### 10.1 Postgres Outbox Store
 

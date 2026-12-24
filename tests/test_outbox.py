@@ -29,6 +29,7 @@ import importlib.util
 import inspect
 import logging
 import sqlite3
+import sys
 import threading
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -4365,6 +4366,36 @@ def test_publish_with_a_bound_session_and_no_store_warns_once(
     assert len(messages) == 1
     assert "no outbox store is bound" in messages[0]
     assert "auto_discover" in messages[0]
+
+
+def test_an_outbox_url_without_sqlalchemy_names_the_extra_to_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every command died with a traceback ending in ModuleNotFoundError."""
+    _bootstrap_postgres_outbox_url_without_discovery(tmp_path)
+    monkeypatch.setitem(sys.modules, "sqlalchemy", None)
+
+    with pytest.raises(ConfigurationError) as error:
+        _runtime.bind_configured_outbox()
+
+    assert str(error.value) == (
+        "outbox_url is set, but SQLAlchemy is not installed. Install 'modupy[postgres]', "
+        "or 'modupy[database]' for MySQL and SQLite."
+    )
+
+
+def test_an_unusable_outbox_url_error_shows_a_url_for_sqlite_too() -> None:
+    _runtime.configure(
+        package="outboxtest",
+        auto_discover=False,
+        outbox="postgres",
+        outbox_url="nosuchdialect:///./app.db",
+    )
+    _runtime.ensure_bootstrapped()
+    with pytest.raises(ConfigurationError, match="cannot be used") as error:
+        _runtime.bind_configured_outbox()
+    assert "postgresql+asyncpg://..." in str(error.value)
+    assert "sqlite+aiosqlite:///./app.db" in str(error.value)
 
 
 def test_a_missing_store_warning_asks_for_the_url_that_binds_one(

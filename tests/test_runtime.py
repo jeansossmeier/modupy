@@ -521,6 +521,26 @@ async def test_unregistered_default_scheme_raises_config_error(make_fake_app, ca
         await orders.place("o-1")
 
 
+@pytest.mark.parametrize(
+    ("broker", "suggested"),
+    [("redis", "redis-streams"), ("shn", "shm"), ("databse", "database"), ("rabbitmq", None)],
+)
+def test_an_unknown_broker_warning_names_the_ones_modupy_ships(
+    broker: str, suggested: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    configure(package="brokertest", auto_discover=False, topology="processes", broker=broker)
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        _runtime.ensure_bootstrapped()
+
+    (message,) = [r.getMessage() for r in caplog.records if "broker adapter" in r.getMessage()]
+    assert f"no broker adapter is registered for broker={broker!r}" in message
+    assert "modupy ships 'shm', 'database' and 'redis-streams'" in message
+    if suggested is None:
+        assert "Did you mean" not in message
+    else:
+        assert f"Did you mean {suggested!r}?" in message
+
+
 _EXPLICIT_TARGET_MODULE = """
     from dataclasses import dataclass
     from modulith import event, externalized, publish

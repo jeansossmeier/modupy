@@ -12,6 +12,7 @@ doesn't construct anything; the framework constructs itself when needed.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import importlib.machinery
 import logging
 import os
@@ -61,6 +62,15 @@ def _is_regular_package(module: Any) -> bool:
     spec = namespace.get("__spec__")
     return namespace.get("__path__") is not None and not isinstance(
         getattr(spec, "loader", None), importlib.machinery.NamespaceLoader
+    )
+
+
+def _broker_hint(scheme: str) -> str:
+    """What to configure instead of ``scheme``, which no adapter serves."""
+    close = difflib.get_close_matches(scheme, ("shm", "database", "redis-streams"), n=1, cutoff=0.5)
+    meant = f"Did you mean {close[0]!r}? " if close and close[0] != scheme else ""
+    return (
+        f"{meant}modupy ships 'shm', 'database' and 'redis-streams'; a plugin registers any other."
     )
 
 
@@ -571,7 +581,13 @@ class Runtime:
                     ", ".join(sorted(tuning)),
                 )
             return
-        from sqlalchemy import event
+        try:
+            from sqlalchemy import event
+        except ImportError as exc:
+            raise ConfigurationError(
+                "outbox_url is set, but SQLAlchemy is not installed. Install "
+                "'modupy[postgres]', or 'modupy[database]' for MySQL and SQLite."
+            ) from exc
         from sqlalchemy.exc import SQLAlchemyError
         from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -596,7 +612,8 @@ class Runtime:
             raise ConfigurationError(
                 f"outbox_url {_redact_broker_url(cfg.outbox_url)} cannot be used "
                 f"({type(exc).__name__}: {_redact_urls(str(exc))}). Set an async "
-                "SQLAlchemy URL such as postgresql+asyncpg://... and install its driver."
+                "SQLAlchemy URL such as postgresql+asyncpg://... or "
+                "sqlite+aiosqlite:///./app.db, and install its driver."
             ) from exc
         if cfg.outbox_options.get("sqlite_wal") and engine.dialect.name == "sqlite":
             event.listen(engine.sync_engine, "connect", _set_journal_mode_wal)
@@ -1228,7 +1245,7 @@ class Runtime:
                 f"topology={cfg.topology!r} this event crosses processes, so "
                 f"dropping it silently would lose it for every remote "
                 f"consumer. Install or register the broker adapter, or fix "
-                f"the configured scheme."
+                f"the configured scheme. {_broker_hint(scheme)}"
             )
         return f"{scheme}:{destination}"
 
@@ -1684,26 +1701,20 @@ class Runtime:
         else:
             logger.info("no modules discovered under %r", cfg.package)
         logger.info("outbox=%s, broker=%s, topology=%s", cfg.outbox, cfg.broker, cfg.topology)
-        registry = self._broker_registry
-        if (
-            cfg.topology != "single"
-            and registry is not None
-            and cfg.broker not in registry.schemes()
-        ):
+        missing = self.missing_broker_adapter()
+        if missing is not None:
             # A cross-process topology whose configured scheme has no adapter
             # is almost certainly a typo or a missing plugin. Publishing a
             # cross-process event in this state raises ConfigurationError
             # (see _maybe_route_to_broker); warn at startup too so the
             # mismatch is visible before the first publish. Not fatal here:
             # embedders and tests legitimately register brokers after
-            # bootstrap via runtime.broker_registry.
+            # bootstrap via runtime.broker_registry. ``modulith run`` and
+            # ``dev`` do refuse it, before they start a worker (_inspect.py).
             logger.warning(
-                "topology=%r but no broker adapter is registered for the "
-                "configured scheme %r (registered: %s) — cross-process "
-                "publishes will fail until one is registered",
+                "topology=%r: cross-process publishes will fail until an adapter is registered: %s",
                 cfg.topology,
-                cfg.broker,
-                registry.schemes() or "none",
+                missing,
             )
         if cfg.outbox == "memory" and not cfg.production:
             logger.info(
@@ -1713,6 +1724,21 @@ class Runtime:
                 '"Never lose an event" shows'
             )
         logger.info("ready")
+
+    def missing_broker_adapter(self) -> str | None:
+        """Why the configured cross-process broker cannot work, or None when it can."""
+        cfg, registry = self._config, self._broker_registry
+        if (
+            cfg is None
+            or registry is None
+            or cfg.topology == "single"
+            or cfg.broker in registry.schemes()
+        ):
+            return None
+        return (
+            f"no broker adapter is registered for broker={cfg.broker!r} "
+            f"(registered: {registry.schemes() or 'none'}). {_broker_hint(cfg.broker)}"
+        )
 
     # ----- Shutdown ---------------------------------------------------------
 

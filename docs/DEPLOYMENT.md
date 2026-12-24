@@ -2299,6 +2299,8 @@ Search this page for the words you see, without names and numbers.
 | `Unknown config keys`, `Unknown broker_options keys`, `Unknown broker environment variables` | a typo, or a key only another broker reads | use the name the message suggests, or remove the key |
 | `… cannot be read as written` | a raw `@`, `/`, `?`, `#` or `[` in a connection URL | [percent-encode it](#durable-single-process-outbox-pattern) |
 | `Cannot start in production mode with the default in-memory outbox` | `production = true` without a durable outbox | [set `outbox`](#durable-single-process-outbox-pattern) |
+| `outbox_url is set, but SQLAlchemy is not installed` | the image lacks the database extra | install `modupy[postgres]`, or `modupy[database]` for MySQL and SQLite |
+| `no broker adapter is registered for broker='…'` | `broker` names none modupy ships and no installed plugin registers it | use the name the message suggests, or install the plugin |
 | `no outbox store`, `no outbox store is bound` | `outbox` is set, but this process has no store | [set `outbox_url`](#durable-single-process-outbox-pattern) |
 | `was published with no session bound` | the outbox is on, but this publish was not saved to it | bind the session around the publish, or ignore it where direct delivery is what you want |
 | `no such table: event_publications`, `the database is missing a table` | modupy's tables do not exist yet | `modulith migrate` |

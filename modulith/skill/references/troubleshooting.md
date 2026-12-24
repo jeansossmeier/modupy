@@ -26,6 +26,8 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 | Routes answer without a login | [A login check stopped guarding routes](#a-login-check-stopped-guarding-routes) |
 | `TypeError: cannot JSON-serialize ...` | [An event will not serialize](#an-event-will-not-serialize) |
 | `database is locked` | ["database is locked" on SQLite](#database-is-locked-on-sqlite) |
+| `outbox_url is set, but SQLAlchemy is not installed` | install `modupy[postgres]`, or `modupy[database]` for MySQL and SQLite |
+| `no broker adapter is registered for broker='...'` | use the broker name the message suggests, or install the plugin that registers it |
 | Dead letters pile up | [A dead-letter pile](#a-dead-letter-pile) |
 | `broker group ... is not derived by any module` | [A retired module's consumer group](#a-retired-modules-consumer-group) |
 | `modulith outbox ...` says `no outbox store:` | [Outbox commands find no store](#outbox-commands-find-no-store) |
