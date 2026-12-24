@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import tomllib
@@ -291,6 +292,35 @@ def test_default_broker_warning_fires_only_on_defaulted_path(caplog) -> None:
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="modulith.config"):
         load_configuration(topology="processes", broker="database")
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("source", ["option", "environment", "default"])
+def test_default_broker_warning_names_the_directory_the_broker_uses(
+    tmp_path: Path, monkeypatch, caplog, source: str
+) -> None:
+    """It named a "private per-user state directory" even with state_dir set."""
+    from modulith.adapters._state_path import default_state_directory
+
+    options = {"state_dir": "/srv/option"} if source != "default" else {}
+    if source == "environment":
+        monkeypatch.setenv("MODULITH_BROKER_STATE_DIR", "/srv/environment")
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        load_configuration(topology="processes", package="shop", broker_options=options)
+
+    [record] = caplog.records
+    expected = default_state_directory("shop") if source == "default" else f"/srv/{source}"
+    assert f"in {expected}," in record.getMessage()
+
+
+def test_a_supervised_worker_does_not_repeat_the_default_broker_warning(
+    monkeypatch, caplog
+) -> None:
+    """modulith run prints it before it starts a worker; each worker said it again."""
+    monkeypatch.setenv("MODULITH_SUPERVISOR_PID", str(os.getppid()))
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        assert load_configuration(topology="processes").broker == "shm"
+
     assert caplog.records == []
 
 
@@ -1750,8 +1780,58 @@ def test_configure_broker_options_are_checked_against_the_broker_pyproject_names
     through configure() must not slip it past the broker pyproject.toml names."""
     (tmp_path / "pyproject.toml").write_text('[tool.modulith]\nbroker = "database"\n')
 
-    with pytest.raises(ConfigurationError, match=r"for broker='database': \['hint_path'\]"):
-        load_configuration(broker_options={"url": "sqlite+aiosqlite:///b.db", "hint_path": "/x"})
+    with pytest.raises(ConfigurationError, match=r"for broker='database': \['pool_sze'\]"):
+        load_configuration(broker_options={"url": "sqlite+aiosqlite:///b.db", "pool_sze": 5})
+
+
+def test_an_option_of_another_builtin_broker_is_ignored_with_one_warning(
+    tmp_path: Path, caplog
+) -> None:
+    """The README sets state_dir for the default broker and then swaps in Redis,
+    so refusing every key Redis does not read stopped that app from starting."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\nbroker = "redis-streams"\n\n[tool.modulith.broker_options]\n'
+        'state_dir = "/srv/state"\nshm_capacity = 64\nstream_prefix = "app"\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        cfg = load_configuration()
+        load_configuration()
+
+    assert cfg.broker == "redis-streams"
+    [message] = [record.getMessage() for record in caplog.records]
+    assert "broker='redis-streams' ignores" in message
+    assert "'shm_capacity' (shm)" in message
+    assert "'state_dir' (database, shm)" in message
+    assert "stream_prefix" not in message
+
+
+@pytest.mark.parametrize("named", ["", 'broker = "redis-streams"\n'])
+def test_an_option_the_running_or_the_configured_broker_reads_is_not_reported(
+    tmp_path: Path, monkeypatch, caplog, named: str
+) -> None:
+    """One options table serves Redis in production and shm on a laptop."""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\n{named}topology = "processes"\n\n[tool.modulith.broker_options]\n'
+        'state_dir = "/srv/state"\n' + ('stream_prefix = "app"\n' if named else "")
+    )
+    monkeypatch.setenv("MODULITH_BROKER", "shm")
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        assert load_configuration().broker == "shm"
+
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    ("broker", "typo"),
+    [("redis-streams", "poll_intervl_ms"), ("shm", "max_stream_lenn")],
+)
+def test_a_typo_of_another_broker_s_option_suggests_no_other_setting(
+    broker: str, typo: str
+) -> None:
+    """poll_block_ms was suggested for poll_interval_ms, a different setting."""
+    with pytest.raises(ConfigurationError, match=typo) as caught:
+        load_configuration(broker=broker, broker_options={typo: 50})
+    assert "Did you mean" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -1819,6 +1899,8 @@ def test_a_broker_env_typo_is_rejected_unless_the_supervisor_is_the_parent(
         ({"broker": "database"}, "MODULITH_BROKER_KAFKA_TOPIC", "events"),
         # Redis reads poll_block_ms from broker_options only, under any spelling
         ({"broker": "redis-streams"}, "MODULITH_BROKER_POLL_BLOCK_MSS", "50"),
+        # a typo of another broker's option is as harmless as the option itself
+        ({"broker": "shm"}, "MODULITH_BROKER_MAX_STREAM_LENN", "50"),
         # blank counts as unset
         ({"broker": "database"}, "MODULITH_BROKER_URLL", " "),
     ],

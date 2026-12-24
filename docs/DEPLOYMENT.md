@@ -2296,7 +2296,8 @@ Search this page for the words you see, without names and numbers.
 | `could not determine the application package`, `the application package '…' failed to import` | modupy took another name for your package, or runs outside the project | set `package = "myapp"` under `[tool.modulith]` and run from the project root |
 | `module discovery recorded import failure(s)` | a module raised while it was imported | fix the import the message names |
 | `boundary violations detected with strict_boundaries=True` | a violation or warning, with `strict_boundaries` on | `modulith verify --fail-on-warnings` lists them |
-| `Unknown config keys`, `Unknown broker_options keys`, `Unknown broker environment variables` | a typo, or a key only another broker reads | use the name the message suggests, or remove the key |
+| `Unknown config keys`, `Unknown broker_options keys`, `Unknown broker environment variables` | a typo | use the name the message suggests, or remove the key |
+| `broker='…' ignores these broker_options` | a key that only another built-in broker reads | nothing if another environment runs that broker; otherwise remove the key |
 | `… cannot be read as written` | a raw `@`, `/`, `?`, `#` or `[` in a connection URL | [percent-encode it](#durable-single-process-outbox-pattern) |
 | `Cannot start in production mode with the default in-memory outbox` | `production = true` without a durable outbox | [set `outbox`](#durable-single-process-outbox-pattern) |
 | `no outbox store`, `no outbox store is bound` | `outbox` is set, but this process has no store | [set `outbox_url`](#durable-single-process-outbox-pattern) |

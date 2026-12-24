@@ -25,7 +25,7 @@ import stat
 import struct
 import sys
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Set
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -213,7 +213,7 @@ class Configuration:
         return key in self.explicit_keys
 
 
-# Broker defaults already announced in this process. One boot resolves the
+# Broker choices already announced in this process. One boot resolves the
 # same configuration more than once — the CLI resolves it to place the topology
 # and Runtime.ensure_bootstrapped() resolves it again — so announcing on every
 # call would repeat one decision before the first worker starts. The key is the
@@ -222,12 +222,35 @@ class Configuration:
 _announced_broker_defaults: set[str] = set()
 
 
-def _announce_broker_default(decision: str, message: str, *args: object) -> None:
-    """Warn about an auto-selected broker the first time it is selected."""
-    if decision in _announced_broker_defaults:
+def _announce_once(decision: str, message: str, *args: object) -> None:
+    """Warn about an auto-selected broker, or options it ignores, the first time.
+
+    A worker ``modulith run`` supervises stays quiet: the launcher said it."""
+    if decision in _announced_broker_defaults or _is_supervised_worker():
         return
     _announced_broker_defaults.add(decision)
     logger.warning(message, *args)
+
+
+def _default_state_directory_text(package: str | None) -> str:
+    """The default state directory's path, or words when it cannot be known yet:
+    it depends on the package, which this call may not name, and on a home
+    directory, which only a process that starts the broker needs."""
+    from .adapters._state_path import default_state_directory
+
+    try:
+        if package:
+            return str(default_state_directory(package))
+    except RuntimeError:  # Path.home() found none
+        pass
+    return "the default state directory"
+
+
+def _is_supervised_worker() -> bool:
+    """Whether ``modulith run`` started this process as one of its workers. The
+    marker alone can leak into a process a worker starts."""
+    supervisor = os.environ.get("MODULITH_SUPERVISOR_PID", "")
+    return supervisor.isdigit() and int(supervisor) == os.getppid()
 
 
 def load_configuration(**overrides: Any) -> Configuration:
@@ -270,20 +293,27 @@ def load_configuration(**overrides: Any) -> Configuration:
                     "a broker URL infers the 'database' adapter, which cannot use it. "
                     "Set [tool.modulith] broker = 'redis-streams' (env MODULITH_BROKER)."
                 )
-            _announce_broker_default(
+            _announce_once(
                 f"database:{redacted}",
                 "topology='processes' with a broker URL but no broker "
                 "name \u2014 inferring the 'database' adapter for %s.",
                 redacted,
             )
         else:
-            _announce_broker_default(
+            state_dir = (
+                _env_str("MODULITH_BROKER_STATE_DIR")
+                or (explicit.get("broker_options") or {}).get("state_dir")
+                or _default_state_directory_text(explicit.get("package"))
+            )
+            _announce_once(
                 "shm",
                 "topology='processes' with no broker configured \u2014 defaulting to "
-                "the durable SHM broker with embedded SQLite (file '%s' in a "
-                "private per-user state directory). Set "
-                "[tool.modulith].broker explicitly to silence this warning.",
+                "the durable SHM broker with embedded SQLite (file '%s' in %s, unless "
+                "sqlite_path names another), which reaches this machine only. Set "
+                "[tool.modulith].broker explicitly to silence this warning: 'shm' to "
+                "keep it, 'database' or 'redis-streams' to reach other machines.",
                 DEFAULT_SHM_BROKER_DB_FILENAME,
+                state_dir,
             )
     return Configuration(**explicit, explicit_keys=explicit_keys)
 
@@ -1602,7 +1632,8 @@ def _validate_database_broker_options(options: dict[str, Any]) -> None:
 # Every key each built-in broker reads from [tool.modulith.broker_options]
 # (mirroring db_broker.py, shm_broker.py's _SHM_OPTION_ENV_SUFFIXES and
 # redis_broker.py), so a misspelled key fails at load instead of leaving the
-# broker on its default. Third-party brokers take arbitrary options.
+# broker on its default, and another broker's key is reported as ignored.
+# Third-party brokers take arbitrary options.
 _SHARED_BROKER_OPTION_KEYS = frozenset(
     {
         "url",
@@ -1666,7 +1697,7 @@ _BUILTIN_BROKER_OPTION_KEYS = {
     },
 }
 _ALL_BUILTIN_BROKER_OPTION_KEYS = frozenset().union(*_BUILTIN_BROKER_OPTION_KEYS.values())
-# The built-in brokers reading each key, for a hint when the broker is unknown.
+# The built-in brokers reading each key.
 _BROKER_OPTION_OWNERS = {
     key: ", ".join(broker for broker, keys in _BUILTIN_BROKER_OPTION_KEYS.items() if key in keys)
     for key in _ALL_BUILTIN_BROKER_OPTION_KEYS
@@ -1697,17 +1728,17 @@ _REMOVED_BROKER_OPTIONS = {
 
 
 def _validate_broker_option_keys(source: dict[str, Any], effective_broker: object) -> None:
-    """Reject a ``broker_options`` key the broker it was written for does not read.
+    """Reject a ``broker_options`` key no built-in broker reads, and warn about
+    one that only another built-in broker reads.
 
     ``source`` holds pyproject.toml and ``configure()`` arguments, the options'
-    own source winning, without environment variables. The keys are checked
-    against the broker it names, so an environment variable that switches
-    brokers at deploy time does not fail options tuned for the configured one.
-    When it names none, the broker may be named or inferred from the
-    environment alone (``MODULITH_BROKER``, a deploy URL), so the keys are
-    checked against every built-in broker's when a built-in broker runs, and a
-    hint says which brokers read the key it names. A third-party broker's are
-    not checked.
+    own source winning, without environment variables. When it names a broker,
+    a hint names only options that broker reads. When it names none, the broker
+    may be named or inferred from the environment alone (``MODULITH_BROKER``, a
+    deploy URL), so a hint says which brokers read the key it names. An option
+    of the broker named here is not reported when an environment variable
+    switches brokers at deploy time, nor is one of the broker then running. A
+    third-party broker's options are not checked.
     """
     options = source.get("broker_options")
     if not isinstance(options, dict):
@@ -1725,12 +1756,29 @@ def _validate_broker_option_keys(source: dict[str, Any], effective_broker: objec
         owners = _BROKER_OPTION_OWNERS
     else:
         return
-    unknown = {str(key) for key in options} - known
+    unknown = {str(key) for key in options} - _ALL_BUILTIN_BROKER_OPTION_KEYS
     if unknown:
         raise ConfigurationError(
             _unknown_keys_message(
-                label, unknown, known, owners=owners, removed=_REMOVED_BROKER_OPTIONS
+                label,
+                unknown,
+                known,
+                owners=owners,
+                removed=_REMOVED_BROKER_OPTIONS,
+                others=_ALL_BUILTIN_BROKER_OPTION_KEYS - known,
             )
+        )
+    running = effective_broker if effective_broker in _BUILTIN_BROKER_OPTION_KEYS else broker
+    read = _BUILTIN_BROKER_OPTION_KEYS[str(running)].union(
+        _BUILTIN_BROKER_OPTION_KEYS[broker] if broker else ()
+    )
+    if ignored := sorted(options.keys() - read):
+        _announce_once(
+            f"ignored broker_options:{running}:{ignored}",
+            "broker=%r ignores these broker_options, which only the brokers in "
+            "parentheses read: %s",
+            running,
+            ", ".join(f"{key!r} ({_BROKER_OPTION_OWNERS[key]})" for key in ignored),
         )
 
 
@@ -1741,8 +1789,9 @@ def _validate_broker_env_names(broker: str) -> None:
     (Redis only some of them), so a misspelled name would leave it on its
     default. The name of any built-in broker's option is accepted, since the
     CLI forwards a configuration's options under these names, and so is a name
-    close to none that ``broker`` reads there, as an unknown subtable is: either
-    has no effect on it, and the environment is shared with other tools.
+    closest to another broker's option or close to none, as an unknown subtable
+    is: neither has an effect on ``broker``, and the environment is shared with
+    other tools.
 
     A worker ``modulith run`` supervises skips the check: it inherits the
     environment its supervisor checked, plus a ``MODULITH_BROKER_<KEY>`` the
@@ -1750,10 +1799,9 @@ def _validate_broker_env_names(broker: str) -> None:
     Only the supervisor's own child is such a worker, as for its parent
     watchdog: the marker can leak into a process the worker starts.
     """
-    supervisor = os.environ.get("MODULITH_SUPERVISOR_PID", "")
-    if supervisor.isdigit() and int(supervisor) == os.getppid():
+    if _is_supervised_worker():
         return
-    options = sorted(_BUILTIN_BROKER_ENV_OPTION_KEYS[broker])
+    options = _BUILTIN_BROKER_ENV_OPTION_KEYS[broker]
     known = {option.upper() for option in _ALL_BUILTIN_BROKER_OPTION_KEYS}
     suggestions, removed = [], []
     for name, value in os.environ.items():
@@ -1763,9 +1811,9 @@ def _validate_broker_env_names(broker: str) -> None:
         if suffix.lower() in _REMOVED_BROKER_OPTIONS:
             removed.append(f" {name!r}: {_REMOVED_BROKER_OPTIONS[suffix.lower()]}.")
             continue
-        close = difflib.get_close_matches(suffix.lower(), options, n=1)
+        close = _closest_key(suffix.lower(), options, _ALL_BUILTIN_BROKER_OPTION_KEYS)
         if close:
-            suggestions.append(f"{name!r} -> 'MODULITH_BROKER_{close[0].upper()}'")
+            suggestions.append(f"{name!r} -> 'MODULITH_BROKER_{close.upper()}'")
     if suggestions or removed:
         guidance = (
             f" Did you mean: {', '.join(sorted(suggestions))}? broker={broker!r} reads "
@@ -1778,23 +1826,32 @@ def _validate_broker_env_names(broker: str) -> None:
         )
 
 
+def _closest_key(key: str, known: Set[str], others: Set[str] = frozenset()) -> str | None:
+    """The key of ``known`` that ``key`` probably misspells, or None when it is
+    closer to one of ``others``, which would be another setting's name."""
+    close = difflib.get_close_matches(key, sorted(known | others), n=1)
+    return close[0] if close and close[0] in known else None
+
+
 def _unknown_keys_message(
     label: str,
     unknown: set[str],
-    known: set[str] | frozenset[str],
+    known: Set[str],
     *,
     owners: dict[str, str] | None = None,
     removed: dict[str, str] | None = None,
+    others: Set[str] = frozenset(),
 ) -> str:
     """``owners`` labels a suggested key with who reads it; ``removed`` explains
-    a key a release removed instead of suggesting a close one."""
+    a key a release removed instead of suggesting a close one; a key closest to
+    one of ``others`` gets no suggestion (see ``_closest_key``)."""
     removed = removed or {}
     suggestions = []
     for key in sorted(unknown - removed.keys()):
-        close = difflib.get_close_matches(key, sorted(known), n=1)
+        close = _closest_key(key, known, others)
         if close:
-            owner = f" ({owners[close[0]]})" if owners else ""
-            suggestions.append(f"{key!r} -> {close[0]!r}{owner}")
+            owner = f" ({owners[close]})" if owners else ""
+            suggestions.append(f"{key!r} -> {close!r}{owner}")
     guidance = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
     notes = "".join(f" {removed[key]}." for key in sorted(unknown & removed.keys()))
     return f"Unknown {label}: {sorted(unknown)}. Valid keys: {sorted(known)}.{guidance}{notes}"
