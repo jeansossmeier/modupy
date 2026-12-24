@@ -50,6 +50,7 @@ import threading
 import time
 import typing
 import unittest.mock
+import warnings
 
 import pytest
 
@@ -123,6 +124,61 @@ def _application_package() -> str | None:
     return str(package) if package else _detect_from_pyproject_name()
 
 
+def _in_package(name: str, package: str) -> bool:
+    return name == package or name.startswith(package + ".")
+
+
+# Modules whose listeners a fixture's reset dropped: a module still loaded
+# afterwards never registers them again.
+_dropped_listener_modules: set[str] = set()
+# Warnings the next modulith_app gives, see _redeclared_tables.
+_redeclarations: list[str] = []
+
+
+def _note_dropped_listeners() -> None:
+    """Remember where the listeners the runtime holds now were declared."""
+    from .runtime import _runtime
+
+    handlers = [handler for _, handler in _runtime._pending_listeners]
+    bus = _runtime._event_bus
+    if bus is not None:
+        handlers += [h for kind in bus.registered_event_types() for h in bus.listeners_for(kind)]
+    _dropped_listener_modules.update(getattr(handler, "__module__", "") for handler in handlers)
+
+
+def _redeclared_tables(package: str, dropped: dict[str, Any]) -> list[str]:
+    """A warning for each application module still loaded that holds a SQLAlchemy
+    ``MetaData`` on which the ``dropped`` modules declared tables: imported
+    again, they declare each table a second time, which SQLAlchemy refuses."""
+    sqlalchemy = sys.modules.get("sqlalchemy")
+    if sqlalchemy is None or not dropped:
+        return []
+    holders: dict[int, str] = {}
+    for name, module in list(sys.modules.items()):
+        if _in_package(name, package):
+            for value in getattr(module, "__dict__", {}).values():
+                metadata = vars(value).get("metadata") if isinstance(value, type) else value
+                if isinstance(metadata, sqlalchemy.MetaData):
+                    holders.setdefault(id(metadata), name)
+    redeclared: dict[str, dict[str, str]] = {}
+    for name, module in sorted(dropped.items()):
+        for value in getattr(module, "__dict__", {}).values():
+            mapped = isinstance(value, type)
+            table = vars(value).get("__table__") if mapped else value
+            if isinstance(table, sqlalchemy.Table) and id(table.metadata) in holders:
+                tables = redeclared.setdefault(holders[id(table.metadata)], {})
+                tables.setdefault(table.key, value.__module__ if mapped else name)
+    return [
+        f"{holder} was imported before modulith_app started, at the top of a conftest.py or test "
+        f"file or in another fixture, so it stays loaded while "
+        f"{', '.join(sorted(set(tables.values())))} is imported again in every test. A test that "
+        "does so now fails with SQLAlchemy's "
+        + ", ".join(f"\"Table '{table}' is already defined\"" for table in sorted(tables))
+        + f". Import {holder} inside the tests, or in a fixture that requests modulith_app."
+        for holder, tables in redeclared.items()
+    ]
+
+
 @pytest.fixture
 def modulith_app() -> Iterator[ModulithTestApp]:
     """Provide a fresh modulith runtime for each test.
@@ -150,10 +206,19 @@ def modulith_app() -> Iterator[ModulithTestApp]:
     re-registration in a later test. Import such modules at collection time
     (module scope / conftest), before this fixture's snapshot, so they are
     never deleted.
+
+    The reverse trap is a module imported at collection time that others
+    register against: the SQLAlchemy ``Base`` a conftest imports keeps the
+    tables of the models each test imports again. The fixture warns when it
+    sees that. Import such a module inside the tests, or in a fixture that
+    requests this one.
     """
     from .runtime import _runtime
 
+    while _redeclarations:
+        warnings.warn(_redeclarations.pop(), RuntimeWarning, stacklevel=1)
     snapshot = set(sys.modules)
+    _note_dropped_listeners()
     _runtime._reset_for_testing()
 
     test_app = ModulithTestApp()
@@ -165,13 +230,15 @@ def modulith_app() -> Iterator[ModulithTestApp]:
         package = _application_package()
         _runtime._reset_for_testing()
         if package:
+            dropped = {}
             for name in set(sys.modules) - snapshot:
-                if name == package or name.startswith(package + "."):
-                    module = sys.modules.pop(name)
+                if _in_package(name, package):
+                    module = dropped[name] = sys.modules.pop(name)
                     parent_name, _, attr = name.rpartition(".")
                     parent = sys.modules.get(parent_name)
                     if parent is not None and vars(parent).get(attr) is module:
                         delattr(parent, attr)
+            _redeclarations[:] = _redeclared_tables(package, dropped)
 
 
 # ---------------------------------------------------------------------------
@@ -367,8 +434,12 @@ class Scenario:
         all listeners — and the events they publish in turn — have been
         dispatched and captured, so the poll loop usually finds the event on
         its first pass. The timeout is a safety net for genuinely async
-        fan-out and a clean failure mode when the event never arrives.
+        fan-out and a clean failure mode when the event never arrives. The
+        error lists what was published instead, and names the application
+        modules whose listeners are missing because they were imported before
+        the test.
         """
+        __tracebackhide__ = True
         if self._expected_type is None:
             raise ValueError("call expect_event(...) before within(...)")
         if self._initial_event is None and self._initial_call is None:
@@ -395,8 +466,29 @@ class Scenario:
             time.sleep(0.01)
 
         raise AssertionError(
-            f"expected event {self._expected_type.__name__} not seen within {seconds}s"
+            f"expected event {self._expected_type.__name__} not seen within {seconds}s; "
+            + self._published_instead(mark)
+            + _unregistered_listeners_hint()
         )
+
+    def _published_instead(self, mark: int) -> str:
+        """What the trigger published, for the message of a miss."""
+        events = self._app.published_events[mark:]
+        if not events:
+            return "nothing was published"
+        expected = typing.cast("type", self._expected_type)
+
+        def line(event: Any) -> str:
+            if isinstance(event, expected):
+                return f"\n  {event!r}, which matching() rejected"
+            if type(event).__qualname__ == expected.__qualname__:
+                return (
+                    f"\n  {event!r}, of another {expected.__qualname__} class: import the event "
+                    "class inside the test, as each test gets a fresh copy of your modules"
+                )
+            return f"\n  {event!r}"
+
+        return "published instead:" + "".join(map(line, events))
 
     def _fire_trigger(self, seconds: float, deadline: float) -> None:
         """Fire the publish/call trigger, bounded by the shared budget.
@@ -411,6 +503,7 @@ class Scenario:
         """
         from .sync import PublishSyncTimeout, publish_sync
 
+        __tracebackhide__ = True
         if self._initial_event is not None:
             try:
                 publish_sync(self._initial_event, timeout=seconds)
@@ -425,6 +518,7 @@ class Scenario:
         result_box: dict[str, Any] = {}
 
         def _invoke() -> None:
+            __tracebackhide__ = True
             try:
                 result_box["result"] = self._initial_call(  # type: ignore[misc]
                     *self._initial_call_args, **self._initial_call_kwargs
@@ -465,6 +559,7 @@ class Scenario:
         """
         from .sync import _get_or_create_loop
 
+        __tracebackhide__ = True
         future: Future[Any] = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
         try:
             future.result(timeout=max(0.0, deadline - time.monotonic()))
@@ -477,6 +572,24 @@ class Scenario:
                 # failure; surface it.
                 raise
             future.cancel()
+
+
+def _unregistered_listeners_hint() -> str:
+    """Names the application modules loaded before the test, whose listeners the
+    fixture's reset dropped, for the message of a missed event."""
+    package = _application_package()
+    names = sorted(
+        name
+        for name in _dropped_listener_modules
+        if package and _in_package(name, package) and name in sys.modules
+    )
+    if not names:
+        return ""
+    return (
+        f"\nThe listeners in {', '.join(names)} are not registered: a module imported before the "
+        "test loses them. Import application code inside the test, not at the top of the test file "
+        "or conftest.py: each test gets a fresh copy of your modules."
+    )
 
 
 @pytest.fixture
@@ -775,6 +888,18 @@ def _read_arg_files(args: typing.Iterable[str], config: pytest.Config) -> typing
         yield from _read_arg_files(text.splitlines(), config)
 
 
+def _parent_config_args(config: pytest.Config) -> list[str]:
+    """The parent's rootdir, conftest cut-off and ini file, which the child
+    would look for again from its test's folder: a ``setup.py`` or a pytest
+    table there would hide the ones the rest of the run uses. When the parent
+    has no ini file, the child may still find one above its test.
+    """
+    inipath = config.inipath
+    cutoff = config.getoption("confcutdir") or (inipath.parent if inipath else config.rootpath)
+    args = [f"--rootdir={config.rootpath}", f"--confcutdir={cutoff}"]
+    return [*args, "-c", str(inipath)] if inipath else args
+
+
 def _forwarded_parent_args(config: pytest.Config) -> list[str]:
     """The parent's ini ``addopts``, ``PYTEST_ADDOPTS`` and CLI args, in that
     order (pytest's own) and with ``@file`` arguments read as pytest read them,
@@ -885,7 +1010,8 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     protocol, so unmarked tests are completely unaffected.
 
     The child inherits the parent invocation's options (see
-    ``_forwarded_parent_args``), loads this plugin and pytest-xdist under the
+    ``_forwarded_parent_args``) and its rootdir, conftest cut-off and ini file
+    (see ``_parent_config_args``), loads this plugin and pytest-xdist under the
     parent's names and runs in-process under xdist
     (see ``_child_plugin_args``), runs in the directory the parent was
     started in, as an inline test does, and is killed after
@@ -918,6 +1044,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
         "-m",
         "pytest",
         *_forwarded_parent_args(item.config),
+        *_parent_config_args(item.config),
         f"{item.path}{sep}{rest}",
         *_child_plugin_args(item.config),
         "-p",
