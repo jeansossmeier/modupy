@@ -12,6 +12,7 @@ into one.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -56,7 +57,25 @@ def build_module_openapi(module_name: str, module: Any) -> dict[str, Any] | None
 
     app: FastAPI = FastAPI(title=f"modulith-{module_name}")
     app.include_router(router, prefix=f"/{module_name}")
-    return app.openapi()
+    doc = app.openapi()
+    for path_item in doc["paths"].values():
+        _separate_method_operation_ids(path_item)
+    return doc
+
+
+def _separate_method_operation_ids(path_item: dict[str, Any]) -> None:
+    """End an operationId several methods of one path share with each one's method.
+
+    FastAPI gives every method of an ``api_route`` the same id, ending in
+    whichever method the route's set yields first.
+    """
+    operations = {method: path_item[method] for method in _HTTP_METHODS & path_item.keys()}
+    uses = Counter(operation.get("operationId") for operation in operations.values())
+    for method, operation in operations.items():
+        operation_id = operation.get("operationId")
+        if operation_id is not None and uses[operation_id] > 1:
+            base, _, last = operation_id.rpartition("_")
+            operation["operationId"] = f"{base if last in operations else operation_id}_{method}"
 
 
 def _prefix_schema_ref(value: Any, module_name: str) -> Any:

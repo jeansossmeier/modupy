@@ -101,6 +101,43 @@ def test_build_module_openapi_mounts_router_under_module_prefix(make_fake_app) -
     assert "/health" not in doc["paths"]
 
 
+@pytest.mark.filterwarnings("ignore:Duplicate Operation ID")
+@pytest.mark.parametrize(
+    ("arguments", "ids"),
+    [
+        (
+            'methods=["GET", "POST"]',
+            {"get": "callback_hooks_callback_get", "post": "callback_hooks_callback_post"},
+        ),
+        (
+            'methods=["GET", "POST"], operation_id="cb"',
+            {"get": "cb_get", "post": "cb_post"},
+        ),
+    ],
+)
+def test_each_method_of_one_route_gets_its_own_operation_id(
+    arguments: str, ids: dict[str, str], make_fake_app
+) -> None:
+    """FastAPI gives them all one id, ending in whichever method its set
+    yields first, which the merge refuses as a duplicate."""
+    source = f"""
+from fastapi import APIRouter
+
+router = APIRouter()
+
+@router.api_route("/callback", {arguments})
+async def callback() -> None: ...
+"""
+    pkg = make_fake_app({"hooks": source})
+
+    doc = build_module_openapi("hooks", importlib.import_module(f"{pkg}.hooks"))
+
+    assert doc is not None
+    merged = merge_openapi({"hooks": doc}, title="t", version="1")
+    path_item = merged["paths"]["/hooks/callback"]
+    assert {method: operation["operationId"] for method, operation in path_item.items()} == ids
+
+
 def test_build_module_openapi_matches_worker_paths_minus_health(make_fake_app, monkeypatch) -> None:
     """Drift guard: build_module_openapi must stay in lockstep with the
     router-mounting shape _worker.create_app() actually uses in production,
