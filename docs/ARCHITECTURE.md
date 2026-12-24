@@ -296,12 +296,13 @@ the `disable` list) and entry-point plugins, and calls `pm.check_pending()` so a
 misspelled hook *name* fails at startup rather than silently never firing.
 
 The critical safety property here is the **observe-contract shield**. The
-per-listener observe hooks (`on_listener_dispatch` / `_complete` / `_error`)
-and `modulith_on_publish_error` are documented as observers that *never gate*
-dispatch. The manager enforces this: exceptions raised by those hook
-implementations, a plugin's own `wrapper=True` hookimpls included, are logged
-and swallowed. The shield is the outermost wrapper: its wrappers are
-`tryfirst` and it registers after every plugin the manager loads.
+per-listener observe hooks (`on_listener_dispatch` / `_complete` / `_error`),
+`modulith_after_event_published` and `modulith_on_publish_error` are
+documented as observers that *never gate* dispatch. The manager enforces this:
+exceptions raised by those hook implementations, a plugin's own `wrapper=True`
+hookimpls included, are logged and swallowed. The shield is the outermost
+wrapper: its wrappers are `tryfirst` and it registers after every plugin the
+manager loads.
 A failing span exporter or a broken alerting plugin can therefore never mask a
 listener's own outcome, and — crucially — can never kill the outbox retry loop:
 an unshielded observer exception propagating out of the retry task would stall
