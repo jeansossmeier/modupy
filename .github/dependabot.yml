@@ -19,6 +19,14 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # aiomysql 0.3.2, the latest release, cannot be imported with PyMySQL 1.2.1
+      # and 1.2.2, and with 1.2.3 and newer raises TypeError on every MySQL
+      # write, so pyproject.toml caps pymysql below 1.2.1. Remove this entry when
+      # that cap is lifted: once an aiomysql release newer than 0.3.2 passes the
+      # MySQL integration tests with the newest PyMySQL.
+      - dependency-name: "pymysql"
+        versions: [">=1.2.1"]
     labels:
       - "dependencies"
 
