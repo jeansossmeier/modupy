@@ -114,11 +114,11 @@ database = [
     "aiomysql>=0.2,<1.0",
     # MySQL 8 defaults to caching_sha2_password auth, which aiomysql can only
     # perform when `cryptography` is present — required in practice for MySQL 8.
-    # Verified through 50.0.2 (caching_sha2_password logins against MySQL 8.0 via
+    # Verified through 51.0.1 (caching_sha2_password logins against MySQL 8.0 via
     # aiomysql). 50.0.0 fixes CVE-2026-69247 (GHSA-g6cj-pr64-35w5, affects
     # >=44.0.0,<50.0.0), so the bound must keep admitting 50.x; it otherwise
     # tracks the next unverified major like every other extra here.
-    "cryptography>=41.0,<51.0",
+    "cryptography>=41.0,<52.0",
     "aiosqlite>=0.19,<1.0",
     "alembic>=1.13,<2.0",
     # PyMySQL 1.2.1 removed converters.escape_bytes_prefixed, which aiomysql
@@ -242,7 +242,7 @@ integration = [
     "aiomysql>=0.2,<1.0",
     # aiomysql needs cryptography to auth against MySQL 8 (caching_sha2_password);
     # bound and verification as in the `database` extra.
-    "cryptography>=41.0,<51.0",
+    "cryptography>=41.0,<52.0",
     # Bound as in the `postgres` extra.
     "psycopg[binary]>=3.3.9,<4.0",
     # Capped like the `database` extra: aiomysql breaks on PyMySQL >= 1.2.1.
