@@ -39,7 +39,7 @@ modulith run → myapp.main:app on http://0.0.0.0:8000
 
 In one process this hands over to uvicorn with `--host 0.0.0.0 --port 8000 --log-level info`; `uvicorn myapp.main:app --host 0.0.0.0` is the same thing. With `--topology processes` (or `topology = "processes"` in `pyproject.toml`) it runs the supervisor, the proxy and one worker per module.
 
-Behind nginx, an ingress or a load balancer, set `FORWARDED_ALLOW_IPS` on the `modulith run` process to the address it connects from (`FORWARDED_ALLOW_IPS=127.0.0.1` for nginx on the same host). Unset, the process topology's proxy trusts `X-Forwarded-For` and `X-Forwarded-Proto` from no address, so the modules see the ingress as the client and `http` as the scheme.
+Behind nginx, an ingress or a load balancer, set `FORWARDED_ALLOW_IPS` on the `modulith run` process to the address it connects from (`FORWARDED_ALLOW_IPS=127.0.0.1` for nginx on the same host). Unset, the process topology's proxy trusts `X-Forwarded-For` and `X-Forwarded-Proto` from no address, so the modules see the ingress as the client and `http` as the scheme, and one WARNING says so: `ignored X-Forwarded-For/X-Forwarded-Proto from 127.0.0.1, which FORWARDED_ALLOW_IPS does not list`.
 
 `modulith dev` is for development only: it binds `127.0.0.1`, reloads on change in one process, and turns boundary violations into warnings.
 

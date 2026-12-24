@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 
@@ -13,6 +14,7 @@ from modulith import ConfigurationError
 from modulith.supervisor import (
     WorkerSpec,
     _serve_uvicorn,
+    _trusting_forwarded_headers,
     run_supervised,
 )
 
@@ -107,3 +109,48 @@ async def test_the_url_is_logged_only_once_every_worker_answers(
         proxy.cancel()
         first_server.should_exit = True
         await asyncio.gather(proxy, first_task, return_exceptions=True)
+
+
+# ---------------------------------------------------------------------------
+# Forwarding headers from an address FORWARDED_ALLOW_IPS does not list
+# ---------------------------------------------------------------------------
+
+
+async def _seen_client_and_scheme(scope: Any, receive: Any, send: Any) -> None:
+    body = json.dumps([scope["client"][0], scope["scheme"]]).encode()
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": body})
+
+
+@pytest.mark.parametrize(
+    ("allowed", "headers", "seen", "warnings"),
+    [
+        ("", {"x-forwarded-for": "6.6.6.6\x1b[2J"}, ["10.0.0.7", "http"], 1),
+        ("192.0.2.1", {"x-forwarded-proto": "https"}, ["10.0.0.7", "http"], 1),
+        ("10.0.0.7", {"x-forwarded-for": "6.6.6.6"}, ["6.6.6.6", "http"], 0),
+        ("*", {"x-forwarded-proto": "https"}, ["10.0.0.7", "https"], 0),
+        ("", {}, ["10.0.0.7", "http"], 0),
+    ],
+    ids=["none-trusted", "another-trusted", "trusted", "all-trusted", "no-such-header"],
+)
+async def test_forwarding_headers_the_proxy_ignores_are_reported_once(
+    caplog: pytest.LogCaptureFixture,
+    allowed: str,
+    headers: dict[str, str],
+    seen: list[str],
+    warnings: int,
+) -> None:
+    """0.13.2 trusted 127.0.0.1, so behind an nginx on the same host an upgrade
+    turned every client into 127.0.0.1 and https into http without a word."""
+    app = _trusting_forwarded_headers(_seen_client_and_scheme, allowed)
+    transport = httpx.ASGITransport(app=app, client=("10.0.0.7", 40000))
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://proxy") as client:
+        answers = [(await client.get("/", headers=headers)).json() for _ in range(3)]
+
+    assert answers == [seen] * 3
+    logged = [r.getMessage() for r in caplog.records if r.name == "modulith.supervisor"]
+    assert len(logged) == warnings
+    for message in logged:
+        assert "from 10.0.0.7, which FORWARDED_ALLOW_IPS does not list" in message
+        assert "6.6.6.6" not in message

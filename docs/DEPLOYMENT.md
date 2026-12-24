@@ -796,6 +796,9 @@ Unset, the proxy trusts these headers from no address, 127.0.0.1 included
 (uvicorn's own default trusts it), so a client reaching the proxy through an
 SSH tunnel or `kubectl port-forward` cannot spoof them either; an nginx on the
 same host that sets them needs `FORWARDED_ALLOW_IPS=127.0.0.1`.
+The first `X-Forwarded-For` or `X-Forwarded-Proto` that arrives from an address
+it does not trust logs one WARNING, `ignored X-Forwarded-For/X-Forwarded-Proto
+from <address>`, once per process: when that address is your ingress, add it.
 Do not set it to `*`: that takes the first address in `X-Forwarded-For`, which
 the client itself writes when the ingress appends to the header, as nginx's
 `$proxy_add_x_forwarded_for` does.
@@ -2323,6 +2326,7 @@ Search this page for the words you see, without names and numbers.
 | `502` `backend unreachable`, `crashed N times in a row` | a worker is down | [Worker Crash Loop](#worker-crash-loop) |
 | `503` `proxy connection pool exhausted` | too many open requests to one worker | [raise `MODULITH_PROXY_MAX_CONNECTIONS`](#process-per-module-topology) |
 | `413` `request body too large` | the body is above the proxy's cap (10 MiB) | [raise `MODULITH_PROXY_MAX_BODY_BYTES`](#reference-supervisor-proxy-and-boundary-environment-variables); nginx has a cap of its own, 1 MB |
+| `ignored X-Forwarded-For/X-Forwarded-Proto from …` | the proxy does not trust that address, so workers see it as every client, and `http` | if it is your ingress, [set `FORWARDED_ALLOW_IPS`](#process-per-module-topology) |
 | `403` on a WebSocket | the proxy forwards HTTP only | [WebSockets](#process-per-module-topology) |
 | `broker group '…' is not derived by any module` | a removed or renamed module left its group behind | [Retiring a Module](#retiring-a-module) |
 | `port … is already in use` | another process holds the port | `--port` |

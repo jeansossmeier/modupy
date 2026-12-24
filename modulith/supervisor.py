@@ -1061,6 +1061,41 @@ def _rules_from_specs(specs: list[WorkerSpec]) -> list[RoutingRule]:
     ]
 
 
+def _trusting_forwarded_headers(app: Any, allowed: str) -> Any:
+    """``app`` behind uvicorn's proxy-headers middleware for the peers ``allowed`` lists.
+
+    The first request that brings those headers from any other peer logs one
+    WARNING. Behind an ingress the operator did not list, every client would
+    otherwise become the ingress and https become http with nothing to say so.
+    """
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    trusting: Any = ProxyHeadersMiddleware(app, trusted_hosts=allowed)
+    warned = False
+
+    async def serve(scope: Any, receive: Any, send: Any) -> None:
+        nonlocal warned
+        if not warned and scope["type"] != "lifespan" and scope.get("client"):
+            peer = scope["client"][0]
+            # uvicorn before 0.31 keeps the hosts in a plain set, "*" included.
+            trusted = peer in trusting.trusted_hosts or "*" in trusting.trusted_hosts
+            if not trusted and any(
+                name in (b"x-forwarded-for", b"x-forwarded-proto") for name, _ in scope["headers"]
+            ):
+                warned = True
+                logger.warning(
+                    "ignored X-Forwarded-For/X-Forwarded-Proto from %s, which "
+                    "FORWARDED_ALLOW_IPS does not list. If that is your ingress or load "
+                    "balancer, set FORWARDED_ALLOW_IPS to its address or network: until "
+                    "then workers take it for every client, and https for http. If it is a "
+                    "client, ignoring them is right. Logged once.",
+                    peer,
+                )
+        await trusting(scope, receive, send)
+
+    return serve
+
+
 async def _announce_ready(server: Any, host: str, worker_ports: Sequence[int]) -> None:
     """Log the deployment's URL once the proxy and every worker accept requests.
 
@@ -1109,19 +1144,20 @@ async def _serve_uvicorn(
     the addresses in ``FORWARDED_ALLOW_IPS``, and from no one when it is unset:
     uvicorn's own default trusts 127.0.0.1, which would let any client on this
     host (an SSH tunnel, ``kubectl port-forward``) choose the client address
-    and scheme the proxy forwards to every worker.
+    and scheme the proxy forwards to every worker. See
+    ``_trusting_forwarded_headers``.
 
     ``worker_ports`` are the workers to wait for before the ready line.
     """
     import uvicorn
 
     config = uvicorn.Config(
-        app,
+        _trusting_forwarded_headers(app, os.environ.get("FORWARDED_ALLOW_IPS", "")),
         host=host,
         port=port,
         log_level=logging.getLogger().getEffectiveLevel(),
         timeout_graceful_shutdown=_SHUTDOWN_TIMEOUT,
-        proxy_headers=bool(os.environ.get("FORWARDED_ALLOW_IPS")),
+        proxy_headers=False,
     )
     install_access_log_filter()
     quiet_httpx()
