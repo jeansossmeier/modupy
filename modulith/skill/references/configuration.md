@@ -56,7 +56,7 @@ from modulith import configure
 configure(production=os.environ.get("DEPLOY_ENV") == "prod")
 ```
 
-- It accepts every `[tool.modulith]` key, the tables as dicts, plus `disable_plugins=[...]`.
+- It accepts every `[tool.modulith]` key, the tables as dicts, plus `disable_plugins=[...]`. Any other name raises `ConfigurationError: Unknown config keys: ...` at the call.
 - It affects only the process that calls it. A call in `main.py` never reaches the `modulith` commands or the workers, which do not run `main.py`; put shared settings in `pyproject.toml`.
 - After bootstrap (the first `publish()` or `bootstrap()`) it raises `configure() cannot be called after modulith has bootstrapped. Call it at application startup, before any @listener registration or publish() call.`
 

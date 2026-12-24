@@ -584,7 +584,7 @@ from modulith import event, listener, publish, configure
 
 **`publish(event)`** — async. Dispatches to all registered listeners.
 
-**`configure(**kwargs)`** — overrides defaults before bootstrap. Most users never call it.
+**`configure(**kwargs)`** — overrides defaults before bootstrap. A key modupy does not know raises `ConfigurationError` at the call. Most users never call it.
 
 Applications adopting the process-per-module topology (Part IX) use a fifth name:
 

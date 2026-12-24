@@ -20,7 +20,7 @@ import sys
 import threading
 from collections.abc import Callable, Collection
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import UTC, datetime
 from types import ModuleType
 from typing import Any
@@ -36,6 +36,7 @@ from .config import (
     _redact_broker_url,
     _redact_urls,
     _sqlalchemy_url,
+    _unknown_keys_message,
     load_configuration,
 )
 from .discovery import detect_application_package
@@ -323,6 +324,10 @@ class Runtime:
                     "Call it at application startup, before any @listener "
                     "registration or publish() call."
                 )
+            known = {field.name for field in fields(Configuration)} - {"explicit_keys"}
+            known.add("disable_plugins")
+            if unknown := overrides.keys() - known:
+                raise ConfigurationError(_unknown_keys_message("config keys", unknown, known))
             # Runtime-level (non-Configuration) override: plugin names to skip
             # at bootstrap. Validated here — a bare string would silently
             # iterate as characters, disabling nothing.

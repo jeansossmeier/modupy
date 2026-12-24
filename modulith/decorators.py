@@ -574,7 +574,8 @@ def configure(**overrides: Any) -> None:
 
     Call this once at application startup, before any @listener
     decoration or publish() call. After bootstrap, configuration is
-    locked and configure() raises ConfigurationError.
+    locked and configure() raises ConfigurationError. It raises the same
+    for a key it does not know.
 
     Most projects don't need this — pyproject.toml and env vars cover
     the typical cases. Use configure() for runtime-computed values
