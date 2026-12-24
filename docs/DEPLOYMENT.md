@@ -2300,6 +2300,7 @@ Search this page for the words you see, without names and numbers.
 | `… cannot be read as written` | a raw `@`, `/`, `?`, `#` or `[` in a connection URL | [percent-encode it](#durable-single-process-outbox-pattern) |
 | `Cannot start in production mode with the default in-memory outbox` | `production = true` without a durable outbox | [set `outbox`](#durable-single-process-outbox-pattern) |
 | `no outbox store`, `no outbox store is bound` | `outbox` is set, but this process has no store | [set `outbox_url`](#durable-single-process-outbox-pattern) |
+| `was published with no session bound` | the outbox is on, but this publish was not saved to it | bind the session around the publish, or ignore it where direct delivery is what you want |
 | `no such table: event_publications`, `the database is missing a table` | modupy's tables do not exist yet | `modulith migrate` |
 | `discarded N outbox publication(s)` | `publish()` ran after the commit, or the transaction rolled back | publish before you commit |
 | `no registered listener '…'` | an outbox row belongs to a listener that was renamed, moved or removed | bring the listener back, or see [Retiring a Module](#retiring-a-module) |

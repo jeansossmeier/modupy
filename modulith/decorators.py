@@ -161,7 +161,8 @@ def _signature(target: Callable[..., Any], *, follow_wrapped: bool = True) -> in
             follow_wrapped=follow_wrapped,
             annotation_format=annotationlib.Format.FORWARDREF,
         )
-    return inspect.signature(target, follow_wrapped=follow_wrapped)
+    else:
+        return inspect.signature(target, follow_wrapped=follow_wrapped)
 
 
 def _refuse_extra_parameters(handler: Callable[..., Any]) -> None:

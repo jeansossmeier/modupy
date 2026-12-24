@@ -818,7 +818,7 @@ With an outbox: publish writes to a database table in the same transaction as th
 1. Install the extra for the store, `modupy[postgres]` (`modupy[database]` for MySQL or SQLite), and `modupy[cli]` for the `modulith` command.
 2. Set `outbox = "postgres"` and `outbox_url` (or `MODULITH_OUTBOX_URL`) under `[tool.modulith]`.
 3. Run `modulith migrate` to create the tables.
-4. Publish inside a session bound with `bind_session`/`unbind_session`, both from `modulith.builtin.outbox`. A `publish()` outside a bound session is delivered directly and saves nothing.
+4. Publish inside a session bound with `bind_session`/`unbind_session`, both from `modulith.builtin.outbox`. A `publish()` outside a bound session is delivered directly and saves nothing; the first one in a process logs a WARNING that names its event type.
 5. In the app's lifespan, call `bootstrap()` and `outbox.start()` on startup and `await outbox.shutdown()` on exit.
 
 [README.md](README.md#2-never-lose-an-event), "2. Never lose an event", shows each step in code, and recipe 6 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the options.

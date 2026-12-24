@@ -147,7 +147,7 @@ A `publish()` is durable only when both hold: a session is bound with `bind_sess
 | What you wrote | What happens |
 |---|---|
 | bind, `publish()`, `commit()`, unbind | one row per listener is saved with your data; listeners run after the commit, in the background |
-| `publish()` with no session bound | delivered directly, as with the memory outbox; nothing is saved; no warning |
+| `publish()` with no session bound | delivered directly, as with the memory outbox; nothing is saved; the first one in a process logs `WARNING: OrderCreated was published with no session bound: ...` |
 | bind, `publish()`, then rollback or close without a commit | the event is discarded and a WARNING is logged (text below) |
 | bind, `commit()`, then `publish()` with no later commit | same: discarded with the WARNING |
 
@@ -161,7 +161,7 @@ More rules that follow from this:
 - **Only the hop you bind is durable.** When the `payments` listener publishes `PaymentReceived` with no session bound, that second event is delivered directly. To make it durable, the listener opens its own session and binds it, exactly as `create_order` does.
 - Commit before the route returns. FastAPI runs a `yield` dependency's teardown after the response is sent, so a commit there can fail after the client already got a 200.
 - Use `await publish()`. `publish_sync()` runs on another event loop, and one outbox engine must be used from one loop.
-- With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly, with one WARNING per process that starts `outbox is 'postgres' but no outbox store is bound`.
+- With no `outbox_url`, or with `auto_discover = false`, bootstrap binds no store. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly, with one WARNING per process that starts `outbox is 'postgres' but no outbox store is bound`.
 
 ## Delivery, retries and dead letters
 

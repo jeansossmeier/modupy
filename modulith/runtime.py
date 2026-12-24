@@ -232,6 +232,8 @@ class Runtime:
         # ``outbox_url``; shutdown() disposes both.
         self._owned_outbox: tuple[Any, Any] | None = None
         self._warned_missing_outbox_store = False
+        self._warned_unbound_session = False
+        self._warned_unheard: set[str] = set()
         self._warned_unroutable: set[str] = set()
 
         # Plugins injected programmatically (not via entry points), registered
@@ -637,9 +639,16 @@ class Runtime:
         outbox path (bind a session + durable store), where the send
         happens after commit with retry/dead-letter handling.
         """
+        if isinstance(event, type):
+            raise TypeError(
+                f"publish() got the class {event.__qualname__}, not an event: "
+                f"write publish({event.__qualname__}(...))"
+            )
         self.ensure_bootstrapped()
         assert self._plugin_manager is not None  # for type-checker
         pm = self._plugin_manager
+        if not getattr(type(event), "__modulith_event__", False):
+            self._warn_once_if_unheard(type(event))
 
         pm.hook.modulith_before_event_published(event=event)
 
@@ -690,37 +699,69 @@ class Runtime:
             pm.hook.modulith_after_event_published(event=event, publication=receipt)
             return
 
-        self._warn_once_if_outbox_store_missing()
+        self._warn_once_if_outbox_skipped(type(event))
         await self._dispatch_with_hooks(event)
 
-    def _warn_once_if_outbox_store_missing(self) -> None:
-        """Warn once per process that a bound session's publish skipped the outbox.
+    def _warn_once_if_unheard(self, event_type: type) -> None:
+        """Warn once per type that an object of no ``@event`` class reached no listener.
 
-        With a non-memory ``outbox`` and a session bound but no store bound
-        (``auto_discover = false`` skips the ``outbox_url`` binding), the event
-        is dispatched in memory right away: not durable, and before the
-        business commit. Bootstrap cannot refuse this, because an application
-        may still call ``outbox.configure()`` after it.
+        A dict or a wrong object is published by mistake. Only the single
+        topology knows that no other process listens for it.
+        """
+        assert self._event_bus is not None
+        name = f"{event_type.__module__}.{event_type.__qualname__}"
+        if (
+            name in self._warned_unheard
+            or self._config is None
+            or self._config.topology != "single"
+            or self._event_bus.listeners_for(event_type)
+        ):
+            return
+        self._warned_unheard.add(name)
+        logger.warning(
+            "publish() got a %s, which is not an @event class and has no listener, so "
+            "nothing received it. Publish an instance of the class a listener annotates.",
+            name,
+        )
+
+    def _warn_once_if_outbox_skipped(self, event_type: type) -> None:
+        """Warn once per process and reason that a publish went past the outbox.
+
+        The application set an outbox, but this event is dispatched in memory
+        right away: either no session is bound, or one is and no store is
+        (without an ``outbox_url``, or with ``auto_discover = false``, which
+        skips binding it). Neither is refused: publishing outside a
+        transaction is supported, and an application may still call
+        ``outbox.configure()`` after bootstrap.
         """
         from .builtin import outbox
 
         cfg = self._config
-        if (
-            self._warned_missing_outbox_store
-            or cfg is None
-            or cfg.outbox == "memory"
-            or outbox._store is not None
-            or outbox._bound_session() is None
-        ):
+        if cfg is None or (cfg.outbox == "memory" and outbox._store is None):
             return
-        self._warned_missing_outbox_store = True
-        logger.warning(
-            "outbox is %r but no outbox store is bound, so a publish with a "
-            "transaction session bound is dispatched in memory: not durable, and "
-            "before the transaction commits. Call outbox.configure(), or set "
-            "auto_discover = true so outbox_url binds a store at bootstrap.",
-            cfg.outbox,
-        )
+        if outbox._bound_session() is None:
+            if not self._warned_unbound_session:
+                self._warned_unbound_session = True
+                logger.warning(
+                    "%s was published with no session bound: it is delivered in memory "
+                    "and not saved to the outbox. To make it durable, call "
+                    "outbox.bind_session(session) first and publish before the commit. "
+                    "(Logged once per process.)",
+                    event_type.__qualname__,
+                )
+        elif not self._warned_missing_outbox_store:
+            self._warned_missing_outbox_store = True
+            logger.warning(
+                "outbox is %r but no outbox store is bound, so a publish with a "
+                "transaction session bound is dispatched in memory: not durable, and "
+                "before the transaction commits. %s",
+                cfg.outbox,
+                "Call outbox.configure(), or set auto_discover = true so outbox_url "
+                "binds a store at bootstrap."
+                if cfg.outbox_url
+                else "Set outbox_url in [tool.modulith] (or MODULITH_OUTBOX_URL), or call "
+                "outbox.configure().",
+            )
 
     def _outbox_owns_dispatch(self) -> bool:
         """True when the durable outbox path will dispatch this publish.
@@ -1774,6 +1815,8 @@ class Runtime:
         self._remote_event_types = None
         self._consumer_built = False
         self._warned_missing_outbox_store = False
+        self._warned_unbound_session = False
+        self._warned_unheard = set()
         self._warned_unroutable = set()
         if self._owned_outbox is not None:
             from .adapters import postgres_outbox

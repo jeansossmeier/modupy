@@ -9,6 +9,7 @@ locally-defined event classes, whose annotations must stay real objects.
 import asyncio
 import contextlib
 import logging
+import re
 import sys
 import threading
 from dataclasses import dataclass
@@ -1133,6 +1134,85 @@ async def test_broker_route_failure_does_not_swallow_listener_failure(caplog) ->
     assert any("bad order total" in record.message for record in caplog.records), (
         "the listener failure vanished when the broker route raised"
     )
+
+
+# ---------------------------------------------------------------------------
+# A publish nothing can receive
+# ---------------------------------------------------------------------------
+
+
+@event
+@dataclass(frozen=True)
+class Announced:
+    n: int = 0
+
+
+@dataclass(frozen=True)
+class ConsumedElsewhere:
+    n: int = 0
+
+
+def test_publishing_the_event_class_is_refused() -> None:
+    """``publish(Announced)`` looked up listeners for ``type`` and did nothing."""
+    from modulith import publish, publish_sync
+
+    configure(package="classtest", auto_discover=False)
+    message = re.escape("got the class Announced, not an event: write publish(Announced(...))")
+    with pytest.raises(TypeError, match=message):
+        asyncio.run(publish(Announced))
+    with pytest.raises(TypeError, match=message):
+        publish_sync(Announced)
+
+
+async def test_an_object_that_is_no_event_and_has_no_listener_warns_once_per_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from modulith import publish
+
+    @dataclass(frozen=True)
+    class Unmarked:
+        n: int = 0
+
+    @dataclass(frozen=True)
+    class Heard:
+        n: int = 0
+
+    configure(package="unheardtest", auto_discover=False)
+
+    @listener
+    async def on_heard(evt: Heard) -> None: ...
+
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        await publish(Announced())
+        await publish(Heard())
+        await publish({"order_id": "o-1"})
+        await publish({"order_id": "o-2"})
+        await publish(Unmarked())
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert [m.partition(",")[0] for m in messages] == [
+        "publish() got a builtins.dict",
+        f"publish() got a {__name__}.{Unmarked.__qualname__}",
+    ]
+    assert "not an @event class and has no listener" in messages[0]
+
+
+async def test_an_unmarked_event_another_process_may_consume_does_not_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from modulith import publish
+
+    configure(package="unheardtest", auto_discover=False, topology="processes", broker="fake")
+    _runtime.ensure_bootstrapped()
+    broker = FakeBroker()
+    assert _runtime.broker_registry is not None
+    _runtime.broker_registry.register("fake", broker)
+
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        await publish(ConsumedElsewhere())
+
+    assert [target for target, _, _ in broker.published] == [f"{__name__}.ConsumedElsewhere"]
+    assert not [r for r in caplog.records if "@event" in r.getMessage()]
 
 
 # ---------------------------------------------------------------------------
