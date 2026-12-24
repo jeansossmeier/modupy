@@ -420,6 +420,12 @@ command prints that and exits 1, like an unknown id, and a row whose lease
 has lapsed is left to the next sweep. Run it again once the holder has
 finished or the sweep has taken the row.
 
+`purge` deletes 5,000 rows per transaction, so your application keeps
+publishing while it runs. On SQLite, where one transaction writes at a time, it
+also pauses after each batch for as long as the batch took: a million rows take
+a minute or two there. A purge that is interrupted keeps what it deleted; run it
+again for the rest.
+
 `status` also prints `no listener:` with the SQL store and `auto_discover` on:
 pending rows whose listener no module registers as it is imported, per listener
 id. The command imports every module but never runs the app's lifespan, so a

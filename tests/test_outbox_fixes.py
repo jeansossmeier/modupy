@@ -2958,6 +2958,86 @@ async def test_purging_with_an_age_past_the_datetime_range_does_not_raise(
     assert await store.count_open() == 1
 
 
+# ---------------------------------------------------------------------------
+# A purge leaves room for publishers
+# ---------------------------------------------------------------------------
+
+
+async def _insert_completed(
+    engine: Any, rows: int, row_class: Any = EventPublicationRow, **values: Any
+) -> None:
+    done = datetime.now(UTC) - timedelta(days=60)
+    defaults = {"event_type": "a.B", "payload": b"{}", "listener": "a.c", "attempt_count": 0}
+    async with engine.begin() as conn:
+        await conn.execute(
+            insert(row_class),
+            [
+                {**defaults, "id": uuid4(), "published_at": done, "completed_at": done, **values}
+                for _ in range(rows)
+            ],
+        )
+
+
+async def test_a_purge_commits_after_every_few_thousand_rows(engine: Any) -> None:
+    """The purge deleted every row in one transaction. On SQLite that held the
+    database's one write lock throughout, so publishers waited, and failed with
+    "database is locked" after 5 s."""
+    store = PostgresPublicationStore(engine=engine)
+    await _insert_completed(engine, 5501)
+    await _insert_completed(engine, 700, EventPublicationArchiveRow)
+    await _insert_completed(engine, 2, completed_at=datetime.now(UTC))
+    await store.save(_pub(1))
+    uncommitted = largest = 0
+
+    def deleted(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        nonlocal uncommitted, largest
+        if statement.startswith("DELETE"):
+            uncommitted += cursor.rowcount
+            largest = max(largest, uncommitted)
+
+    def committed(conn: Any) -> None:
+        nonlocal uncommitted
+        uncommitted = 0
+
+    sa_event.listen(engine.sync_engine, "after_cursor_execute", deleted)
+    sa_event.listen(engine.sync_engine, "commit", committed)
+
+    assert await store.purge_completed(timedelta(days=30)) == 6201
+
+    assert 0 < largest <= 5000
+    assert uncommitted == 0
+    assert await store.count_completed() == 2
+    assert await store.count_open() == 1
+
+
+@pytest.mark.integration
+async def test_a_mysql_purge_that_waits_for_a_row_does_not_block_publishers(
+    mysql_url: str,
+) -> None:
+    """The purge's DELETE scanned the whole table, and InnoDB locks what a
+    DELETE scans, gaps included. So it blocked every publish until its commit,
+    here until the locked row, the last the scan reaches, came free."""
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        store = PostgresPublicationStore(engine=mysql_engine)
+        await _insert_completed(mysql_engine, 4999)
+        last = _pub(1, id=UUID(int=2**128 - 1), completed_at=datetime.now(UTC) - timedelta(days=60))
+        await store.save(last)
+        async with mysql_engine.connect() as holder:
+            await holder.execute(
+                select(EventPublicationRow.id)
+                .where(EventPublicationRow.id == last.id)
+                .with_for_update()
+            )
+            purge = asyncio.create_task(store.purge_completed(timedelta(days=30)))
+            await asyncio.sleep(1)
+            assert not purge.done()
+            for value in range(5):
+                await asyncio.wait_for(store.save(_pub(value)), timeout=5)
+            await holder.rollback()
+        assert await asyncio.wait_for(purge, timeout=30) == 5000
+        assert await store.count_open() == 5
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("backend", ["postgres", "mysql"])
 def test_the_outbox_engine_replaces_a_pooled_connection_the_server_closed(

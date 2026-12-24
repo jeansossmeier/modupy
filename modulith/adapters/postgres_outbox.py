@@ -51,6 +51,7 @@ import os
 import platform
 import re
 import threading
+import time
 import weakref
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
@@ -321,6 +322,12 @@ _store_stack: list[PostgresPublicationStore] = []
 # Using one from another thread's loop races that loop's transport; asyncpg's
 # C protocol can crash the interpreter (SIGSEGV) instead of raising.
 _LOOP_BOUND_DRIVERS = frozenset({"asyncpg", "aiomysql", "asyncmy"})
+
+# How many ids ``purge_completed`` reads at a time, how many rows it deletes per
+# transaction, and per statement: SQLite before 3.32 takes at most 999 parameters.
+_PURGE_PAGE = 50_000
+_PURGE_BATCH = 5_000
+_PURGE_IDS = 500
 
 # record.info key: the pool handed this connection out before, so a pre-ping
 # pool pings it the next time (see PostgresPublicationStore._keep_to_own_loop).
@@ -2201,6 +2208,11 @@ class PostgresPublicationStore:
         report a truthful-looking zero every night while the archive grows
         without bound.
 
+        The rows go by id, in batches that commit one by one: one DELETE of
+        every old row blocked publishers until its commit, on SQLite through
+        the database's write lock and on MySQL through the locks InnoDB takes
+        on all it scans. A purge that is cut off keeps what it removed.
+
         An age reaching past the datetime range purges nothing, or every
         completed row when it is negative, instead of raising.
         """
@@ -2211,15 +2223,30 @@ class PostgresPublicationStore:
                 tzinfo=UTC
             )
         purged = 0
-        async with self._open_session() as s:
-            for table in (EventPublicationRow, EventPublicationArchiveRow):
-                stmt = delete(table).where(
-                    table.completed_at.is_not(None),
-                    table.completed_at <= cutoff,
-                )
-                result = await s.execute(stmt)
-                purged += int(cast(CursorResult[Any], result).rowcount or 0)
-            await s.commit()
+        for table in (EventPublicationRow, EventPublicationArchiveRow):
+            old = select(table.id).where(
+                table.completed_at.is_not(None), table.completed_at <= cutoff
+            )
+            removed = 1
+            while removed:
+                removed = 0
+                async with self._open_session() as s:
+                    ids = list(await s.scalars(old.limit(_PURGE_PAGE)))
+                for start in range(0, len(ids), _PURGE_BATCH):
+                    batch = ids[start : start + _PURGE_BATCH]
+                    began = time.monotonic()
+                    async with self._open_session() as s:
+                        for at in range(0, len(batch), _PURGE_IDS):
+                            result = await s.execute(
+                                delete(table).where(table.id.in_(batch[at : at + _PURGE_IDS]))
+                            )
+                            removed += int(cast(CursorResult[Any], result).rowcount or 0)
+                        await s.commit()
+                    if self._engine.dialect.name == "sqlite":
+                        # Publishers poll for the write lock, so leave it free
+                        # for as long as the batch held it.
+                        await asyncio.sleep(time.monotonic() - began)
+                purged += removed
         return purged
 
     # ----- Dispatch + lifecycle -------------------------------------------
