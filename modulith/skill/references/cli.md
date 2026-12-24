@@ -40,11 +40,12 @@ pip install 'modupy[fastapi,cli]'   # cli: the command; fastapi: FastAPI and uvi
 
 ## How the CLI finds the project and the package
 
-1. **The project** is the directory of the nearest `pyproject.toml`, looking in the current directory and then each parent. The CLI reads `[tool.modulith]` from that file only, and puts that directory first on the import path, so a package that sits beside `pyproject.toml` imports without `PYTHONPATH` and without being installed. Run commands from the project root or below it.
+1. **The project** is the directory of the nearest `pyproject.toml`, looking in the current directory and then each parent. The CLI reads `[tool.modulith]` from that file only, and puts that directory first on the import path, so a package that sits beside `pyproject.toml` imports without `PYTHONPATH` and without being installed. So does a package in `src/` there, except for `dev` and `run`, which start other processes: install the project for those (`pip install -e .`). Run commands from the project root or below it.
 2. **The package** is `MODULITH_PACKAGE`, else `[tool.modulith] package`, else `[project] name` with `-` turned into `_`. For `[project] name` the search continues upward past a `pyproject.toml` that has none.
-3. With none of the three, every command that needs the package exits 1:
+3. With none of the three, every command that needs the package exits 1. The first message means you are not in the project's folder, the second that its `pyproject.toml` has no name:
 
 ```text
+error: no pyproject.toml in /work or above. Run this from your project folder, or start a project with `modulith init myapp`.
 error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.
 ```
 
@@ -57,7 +58,7 @@ Settings, their environment variables and their precedence are in [configuration
 |---|---|
 | `info`, `verify`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only) |
 
-- A module that fails to import stops every command in the left column with exit 1 and the exception. Fix the import before anything else.
+- A module that fails to import stops every command in the left column with exit 1, the traceback from your first file on, and `<exception>: <message> (<file>:<line>)`. A module that calls `sys.exit()` when imported does too. Fix the import before anything else.
 - With `strict_boundaries = true`, a boundary violation (warnings included) stops `info`, `openapi`, `k8s-manifest`, the `outbox` and `broker` commands, and `run` / `dev` under the process topology, with exit 1 and `error: boundary violations detected with strict_boundaries=True:`. `verify`, `docs`, `doctor` and `extract` still run and report the violations themselves. Single-process `dev` only warns.
 
 ## Exit codes
@@ -266,7 +267,7 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker |
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology |
 
-Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
+Single process: prints `modulith: discovered modules: ...`, prints any boundary violations, and each file with a `@listener` that nothing imports, as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
 Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
 
 ### `modulith run`
@@ -423,7 +424,7 @@ skipped (no router): payments
 
 | Looks right | What actually happens | Do this |
 |---|---|---|
-| Running `modulith info` in the directory where you ran `modulith init myapp` | exit 1, no package: the project is `./myapp` | `cd myapp` first; the package is `myapp/myapp` |
+| Running `modulith info` in the directory where you ran `modulith init myapp` | exit 1, `no pyproject.toml in ... or above`: the project is `./myapp` | `cd myapp` first; the package is `myapp/myapp` |
 | Running commands from a subdirectory that has its own `pyproject.toml` | that nearer file is the project, and its `[tool.modulith]` (or the lack of one) wins | run from the project whose `pyproject.toml` holds `[tool.modulith]` |
 | Reading `modulith dev`'s clean start as "the boundaries are fine" | `dev` prints violations as warnings and starts anyway | `modulith verify` is the check; require exit 0 |
 | `modulith verify --update-baseline` to get back to exit 0 | it accepts every violation present, including the one you just wrote | fix the import; touch the baseline only when the user is adopting modupy on existing code |

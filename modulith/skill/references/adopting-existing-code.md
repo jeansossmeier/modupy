@@ -23,7 +23,7 @@ Install the command (`pip install 'modupy[cli]'`, or `uv add 'modupy[cli]'`), th
 package = "myapp"
 ```
 
-The package must import from the project root. In a `src/` layout that is not installed, every command fails the same way until you install the project or run with `PYTHONPATH=src`.
+The package must be next to `pyproject.toml` or in `src/` there. `dev` and `run` find a package in `src/` only once the project is installed (`pip install -e .`).
 
 ## Step 1: audit
 
