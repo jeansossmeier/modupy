@@ -419,6 +419,9 @@ Fields decode by their annotations:
   outbox reads its own timestamps. So `serialize` refuses one in a
   `datetime` or `date` field, and a key of a `dict[datetime | str, X]` keeps
   it as its string. A `datetime` value is never written with hour 24.
+- A payload that does not decode raises an error naming the event type and the
+  field (`cannot decode field 'total' of myapp.contracts.OrderPaid as Decimal:
+  ...`), which an outbox row or a database dead letter keeps as its last error.
 - An event that is not a dataclass is stored as its instance attributes and
   rebuilt as `cls(**attributes)`, so `serialize` raises `TypeError` when its
   `__init__` would not accept them by name: an attribute `__init__` does not

@@ -230,7 +230,7 @@ def test_a_union_value_an_alias_after_another_member_holds_arrives_as_its_own_cl
     """A value no member's own class matched took the first member, though a later one
     was an alias of a union holding its class: a Charge arrived as a Refund, and an
     ``int | Alias`` field refused the alias's strings."""
-    value = [Charge(_FIVE), Refund(_FIVE), 3, "x"]
+    value: list[Any] = [Charge(_FIVE), Refund(_FIVE), 3, "x"]
 
     assert _round_trip(Statement(list_alias_last=value)).list_alias_last == value
 

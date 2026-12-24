@@ -92,11 +92,12 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum, EnumType
 from typing import Any, Union
 from uuid import UUID
 
+from ._errors import exception_text
 from .config import (
     _MAX_PAYLOAD_BYTES_ENV,
     DEFAULT_MAX_PAYLOAD_BYTES,
@@ -2338,6 +2339,21 @@ def _unbound_name(signature: inspect.Signature, attrs: dict[str, Any]) -> str | 
     )
 
 
+def _decode_error(
+    exc: Exception, event_type: str, field: str | None = None, hint: Any = None
+) -> Exception:
+    """The error ``deserialize`` raises for ``exc``: of its kind (``ValueError`` when it is
+    none of these), naming the event type and the field ``exc`` does not."""
+    kinds = (TypeError, ValueError, InvalidOperation, OverflowError, ArithmeticError)
+    kind = next((kind for kind in kinds if isinstance(exc, kind)), ValueError)
+    where = event_type if field is None else f"field {field!r} of {event_type}"
+    where += "" if hint is None else f" as {_hint_name(hint)}"
+    text = exception_text(exc)
+    if not isinstance(exc, (TypeError, ValueError)):  # its text alone can say little
+        text = f"{type(exc).__name__}: {text}"
+    return kind(f"cannot decode {where}: {text}")
+
+
 class JsonEventSerializer:
     """JSON serializer over an event's dataclass fields.
 
@@ -2490,6 +2506,10 @@ class JsonEventSerializer:
         ``max_payload_bytes``): its size is checked before ``decode``/
         ``json.loads`` ever run, so an oversized broker/outbox row is
         rejected instead of allocated and parsed in full.
+
+        A payload that does not decode raises an error naming ``event_type`` and
+        the field, with the original error as its cause: a ``TypeError``,
+        ``ValueError`` or ``ArithmeticError`` when that is one, else a ``ValueError``.
         """
         self.check_payload_size(data, "deserialize")
         if self._allowed_event_types is not None and event_type not in self._allowed_event_types:
@@ -2517,17 +2537,29 @@ class JsonEventSerializer:
             if self._allowed_event_types is None
             else _resolve_class(event_type)
         )
-        raw = json.loads(data.decode("utf-8"))
+        name = hint = None
         token = _subclass_memo.set({})
         memo_token = _decode_memo.set({})
         # also when a finalizer decodes during a dry run
         dry_token = _dry_run.set(False) if _dry_run.get() else None
         try:
             hints = _event_hints(cls)
-            kwargs = {key: _coerce(val, hints.get(key)) for key, val in raw.items()}
+            kwargs = {}
+            for name, value in json.loads(data.decode("utf-8")).items():
+                hint = hints.get(name)
+                kwargs[name] = _coerce(value, hint)
+        except RecursionError:
+            raise
+        except Exception as exc:
+            raise _decode_error(exc, event_type, name, hint) from exc
         finally:
             if dry_token is not None:
                 _dry_run.reset(dry_token)
             _decode_memo.reset(memo_token)
             _subclass_memo.reset(token)
-        return _build(cls, kwargs)
+        try:
+            return _build(cls, kwargs)
+        except RecursionError:
+            raise
+        except Exception as exc:
+            raise _decode_error(exc, event_type) from exc
