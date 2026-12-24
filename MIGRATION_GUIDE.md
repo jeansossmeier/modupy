@@ -894,7 +894,6 @@ reads them differently:
   tag names the member the items match, so `["1", "2"]` is tagged
   `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of
   `[1, 2]`, and `["a"]` instead of failing.
-
 - A value under a `type` alias of an `Annotated` union (`type Reply =
   Annotated[Accepted | Refused, "reply"]`) now carries the tag of its member,
   as under the union itself, which 0.13.2 wrote without one. A 0.13.2 consumer
