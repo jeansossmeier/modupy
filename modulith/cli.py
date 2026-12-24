@@ -1227,6 +1227,7 @@ def init(
     if ci not in (None, "github"):
         typer.echo(f"error: --ci {ci!r} is not supported; the only choice is 'github'", err=True)
         raise typer.Exit(code=1)
+    through_uv = "UV" in os.environ  # set by `uv run` and `uvx`
     root = Path.cwd() / name if directory is None else directory
     skills_dirs = [root / ".claude" / "skills", root / ".agents" / "skills"] if skill else []
     try:
@@ -1244,8 +1245,18 @@ def init(
             name, root, existing_ok=directory is not None, empty=empty, github_ci=ci == "github"
         )
     except FileExistsError as exc:
-        taken = os.path.relpath(exc.filename or exc.args[0])
+        taken = Path(os.path.relpath(exc.filename or exc.args[0]))
         typer.echo(f"error: {taken} already exists; init never overwrites it", err=True)
+        if taken.name == "pyproject.toml":
+            command = "uvx --from 'modupy[cli]' modulith" if through_uv else "modulith"
+            typer.echo(
+                "init starts a new project, and that folder already is one. Start the new "
+                f"one outside it: `{command} init NAME{' --install' if through_uv else ''}`. "
+                "Or use modupy in the project that is there: set package under "
+                "[tool.modulith] to its package, then run "
+                f"`{'uv run ' if through_uv else ''}modulith add module NAME`.",
+                err=True,
+            )
         raise typer.Exit(code=1) from None
     except (OSError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
@@ -1274,6 +1285,8 @@ def init(
     )
     if install:
         run, steps = _install_starter(root, requirements(), cd)
+    elif through_uv:
+        run, steps = "uv run ", [_UV_SYNC]
     else:
         run, steps = "", [shlex.join(["pip", "install", *requirements()])]
     steps = [
@@ -1281,11 +1294,15 @@ def init(
         *steps,
         f"{run}pytest",
         f"{run}modulith dev {name}.main:app",
+        "  then open http://127.0.0.1:8000/docs",
         f"{run}modulith add module NAME  # a new module with its routes and a test",
     ]
     if not skill:
         steps.append(f"{run}modulith skill install  # teaches AI coding assistants modupy")
     typer.echo("next:\n" + "".join(f"  {step}\n" for step in steps), nl=False)
+
+
+_UV_SYNC = "uv sync --extra test"
 
 
 def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tuple[str, list[str]]:
@@ -1298,7 +1315,7 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
     the project files stay.
     """
     if shutil.which("uv"):
-        commands, run, steps = [["uv", "sync", "--extra", "test"]], "uv run ", []
+        commands, run, steps = [_UV_SYNC.split()], "uv run ", []
     else:
         scripts = root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
         commands = [

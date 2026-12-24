@@ -8,6 +8,7 @@ from modulith.testing import ModulithTestApp, Scenario
 def test_creating_an_order_fans_out_to_payments(
     scenario: Scenario, modulith_app: ModulithTestApp
 ) -> None:
+    # Import app code inside the test: each test gets a fresh copy of your modules.
     from myapp.contracts.events import OrderCreated, PaymentReceived
     from myapp.orders import create_order
 
