@@ -342,8 +342,18 @@ def _package_portions(package: str) -> list[Path]:
     in the import system's own order, for the full dotted path. As in the
     path finder, a directory holding ``__init__.py`` wins over a directory
     without one wherever it sits, and is then the only portion; with no such
-    regular package, every namespace directory is returned.
+    regular package, every namespace directory is returned. One verify run asks
+    for the same packages for every imported name, so it looks each up once.
     """
+    run = _verify_run.get()
+    if run is None:
+        return _look_up_portions(package)
+    if package not in run.portions:
+        run.portions[package] = _look_up_portions(package)
+    return run.portions[package]
+
+
+def _look_up_portions(package: str) -> list[Path]:
     parts = package.split(".")
     try:
         spec = importlib.util.find_spec(parts[0])
@@ -1069,15 +1079,24 @@ def _collect_imports(
     """Parse every ``.py`` file under the module's package; return imports.
 
     A file the scan cannot read contributes no imports; see ``_scan_files``
-    for *parse_errors*.
+    for *parse_errors*. Within a verify run, a call that asks for no parse
+    errors gets the imports the run collected already.
     """
+    run = _verify_run.get()
+    if run is not None and parse_errors is None and module.package in run.imports:
+        return run.imports[module.package]
 
     def scan(path: Path, package: str, tree: ast.Module) -> list[ImportRecord]:
         collector = _ImportCollector(path, package)
         collector.visit(tree)
         return collector.records
 
-    return [record for _, records in _scan_files(module, scan, parse_errors) for record in records]
+    imports = [
+        record for _, records in _scan_files(module, scan, parse_errors) for record in records
+    ]
+    if run is not None:
+        run.imports[module.package] = imports
+    return imports
 
 
 def _check_parse_errors(
@@ -1694,8 +1713,12 @@ class _Run:
     ``recall``),
     the reads under way, numbered as they start (``frame`` is the innermost),
     the first of them the read at hand met an answer of (``low``), whether it
-    met the cut (``met_cut``) and the deepest it went (``high``)."""
+    met the cut (``met_cut``) and the deepest it went (``high``). Also the
+    imports collected of each module and the directories found of each
+    package, which every rule asks for."""
 
+    imports: dict[str, list[ImportRecord]] = field(default_factory=dict)
+    portions: dict[str, list[Path]] = field(default_factory=dict)
     files: dict[str, _Names | None] = field(default_factory=dict)
     paths: dict[str, Path | None] = field(default_factory=dict)
     depth: int = 0
@@ -3212,7 +3235,8 @@ def collect_violations(
     ``[tool.modulith.verify].disabled_rules`` are dropped here, whichever plugin
     emitted them; ``parse-error`` is never dropped. A contracts module that
     discovery skips (see ``_undiscovered_contracts``) is checked with the rest.
-    The modules share one ``_Run``, so a file rule 4 follows is read once.
+    The modules share one ``_Run``, so a file rule 4 follows is read once, and
+    cycle detection reads no file again.
     """
     contracts = _undiscovered_contracts(modules)
     if contracts is not None:
@@ -3225,9 +3249,9 @@ def collect_violations(
                 module=module, all_modules=modules
             ):
                 violations.extend(result)
+        violations.extend(detect_cycles(modules))
     finally:
         _verify_run.reset(token)
-    violations.extend(detect_cycles(modules))
     disabled = _disabled_rules_from_config() - {"parse-error"}
     return [v for v in violations if v.rule not in disabled]
 

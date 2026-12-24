@@ -467,6 +467,48 @@ def test_a_baseline_that_is_not_utf_8_is_a_configuration_error(tmp_path: Path) -
 
 
 # ---------------------------------------------------------------------------
+# Work shared within one run
+# ---------------------------------------------------------------------------
+
+
+def test_one_run_parses_each_file_and_looks_each_package_up_once(
+    make_fake_app, monkeypatch
+) -> None:
+    make_fake_app(
+        {
+            "orders": "from fakeapp.payments import charge, refund\n",
+            "payments": "from fakeapp.orders import place\n",
+        },
+        extra_files={"orders/api.py": "from fakeapp.payments import charge\n"},
+    )
+    modules = [_module("orders"), _module("payments")]
+    parsed: list[str] = []
+    looked_up: list[str] = []
+    collect, look_up = verifier._ImportCollector, verifier._look_up_portions
+
+    def collecting(path: Path, package: str) -> verifier._ImportCollector:
+        parsed.append(path.name)
+        return collect(path, package)
+
+    def looking_up(package: str) -> list[Path]:
+        looked_up.append(package)
+        return look_up(package)
+
+    monkeypatch.setattr(verifier, "_ImportCollector", collecting)
+    monkeypatch.setattr(verifier, "_look_up_portions", looking_up)
+
+    first = verifier.collect_violations(modules, _BUILTINS)
+
+    assert [v.rule for v in first] == ["no-cyclic-dependency"]
+    assert sorted(parsed) == ["__init__.py", "__init__.py", "api.py"]
+    assert looked_up.count("fakeapp.payments") == 1
+
+    # Nothing outlives the run: the next one reads the files as they are then.
+    make_fake_app({"payments": ""})
+    assert verifier.collect_violations(modules, _BUILTINS) == []
+
+
+# ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 
