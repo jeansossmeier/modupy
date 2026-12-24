@@ -56,11 +56,11 @@ plain types, two dict keys its key type decodes as one such as ``"07"`` and
 too, a subclass of a declared dataclass that neither
 ``@dataclass`` decorated itself nor ``@event`` marks, in any container, a
 virtual subclass, an ``InitVar`` without a default, or a non-dataclass event
-whose constructor rejects its attributes. It also raises ``TypeError``,
-naming the event type and the field, for an event that nests lists and
-dicts more than 200 deep, its own dict counted, which a consumer is not sure
-to have the stack to decode. A few of these 0.13.2 sent and delivered;
-MIGRATION_GUIDE.md lists them.
+whose ``__init__``, one without ``**kwargs``, does not take its attributes. It
+also raises ``TypeError``, naming the event type and the field, for an event
+that nests lists and dicts more than 200 deep, its own dict counted, which a
+consumer is not sure to have the stack to decode. A few of these 0.13.2 sent
+and delivered; MIGRATION_GUIDE.md lists them.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -2251,13 +2251,19 @@ def _constructor_signature(cls: type) -> inspect.Signature | None:
 
 
 def _check_rebuildable(cls: type, attrs: dict[str, Any]) -> None:
-    """Refuse a non-dataclass event that ``deserialize``'s ``cls(**attrs)`` would reject."""
+    """Refuse a non-dataclass event that ``deserialize``'s ``cls(**attrs)`` would reject.
+
+    A signature can differ from what the constructor takes (pydantic's names aliases
+    and leaves out ignored extras), so it refuses nothing by itself.
+    """
     signature = _constructor_signature(cls)
     if signature is None:
         return
     try:
         signature.bind(**attrs)
     except TypeError as exc:
+        if not _refuses_keywords(cls, attrs):
+            return
         raise _RefusedValue(
             cls.__qualname__,
             f"deserialize rebuilds it as {cls.__qualname__}(**attributes), and its "
@@ -2367,7 +2373,7 @@ class JsonEventSerializer:
         Reads dataclass fields when the event is a dataclass (the
         documented ``@event @dataclass`` pattern), falling back to the
         instance attributes (``__dict__`` or ``__slots__``) otherwise, which
-        its constructor must accept by name. A value of the type its
+        its ``__init__`` must accept by name. A value of the type its
         annotation names decodes back equal; any other value is sent in its
         JSON form, as modulith 0.13.2 sent it, and ``TypeError`` means no
         consumer could decode the event (the module docstring lists both).

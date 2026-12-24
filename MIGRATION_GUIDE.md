@@ -823,8 +823,11 @@ events to the listener, with the value unchanged:
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
-- A non-dataclass event whose constructor does not accept its stored
-  attributes by name.
+- A non-dataclass event whose `__init__` does not accept its stored attributes
+  by name. One whose `__init__` takes `**kwargs` is still sent, so pydantic
+  events keep working, with field aliases (given `populate_by_name` or
+  `validate_by_name`) and with a `cached_property` already read too. A pydantic
+  event that only takes its aliases is sent and dead-letters, as in 0.13.2.
 - A value its field's type would reject on decode: `Decimal("1.5")` or
   `"abc"` in an `int` field, a non-member in an Enum field, an unparseable
   string or a dict in a `datetime`, `date`, `UUID`, `Decimal`, `int` or

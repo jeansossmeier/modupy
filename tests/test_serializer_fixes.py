@@ -47,6 +47,8 @@ from typing import (  # noqa: UP035
 from uuid import UUID
 
 import pytest
+from pydantic import BaseModel, ConfigDict
+from pydantic.alias_generators import to_camel
 
 from modulith import event, serializers
 from modulith.serializers import JsonEventSerializer
@@ -480,6 +482,46 @@ def test_non_dataclass_event_its_constructor_cannot_rebuild_fails_at_serialize(
 ) -> None:
     with pytest.raises(TypeError, match=match):
         JsonEventSerializer().serialize(event)
+
+
+class PopulatedByName(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+    order_id: UUID
+    total: Decimal
+
+
+class ValidatedByName(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+    order_id: UUID
+
+
+class CachedTotal(BaseModel):
+    price: Decimal
+    quantity: int
+
+    @functools.cached_property
+    def total(self) -> Decimal:
+        return self.price * self.quantity
+
+
+def _with_total_read(order: CachedTotal) -> CachedTotal:
+    assert order.total == 5
+    return order
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        PopulatedByName.model_validate({"orderId": UUID(int=1), "total": Decimal("9.90")}),
+        ValidatedByName.model_validate({"orderId": UUID(int=1)}),
+        _with_total_read(CachedTotal(price=Decimal("2.50"), quantity=2)),
+    ],
+    ids=lambda event: type(event).__name__,
+)
+def test_pydantic_event_its_signature_misdescribes_round_trips(event: Any) -> None:
+    """pydantic's ``__signature__`` names aliases and leaves out ignored extras,
+    both of which the constructor takes."""
+    assert _round_trip(event) == event
 
 
 @dataclass(frozen=True)

@@ -417,8 +417,12 @@ Fields decode by their annotations:
   it as its string. A `datetime` value is never written with hour 24.
 - An event that is not a dataclass is stored as its instance attributes and
   rebuilt as `cls(**attributes)`, so `serialize` raises `TypeError` when its
-  constructor would not accept them by name: an attribute `__init__` does not
-  take, or a required parameter it does not store.
+  `__init__` would not accept them by name: an attribute `__init__` does not
+  take, or a required parameter it does not store. An event whose `__init__`
+  takes `**kwargs`, such as a pydantic model, is sent without that check, as is
+  one whose class defines `__new__`. A pydantic model with field aliases
+  therefore needs `populate_by_name` or `validate_by_name`: without either it is
+  sent, and decoding it raises.
 - Scalar fields decode as in 0.13.2: an `int`, `float` or `bool` field
   parses a string (`"7"`, `"1.5"`, `"true"`), an `int` field takes a float or
   decimal string equal to an int (`2.0`, `"5.00"`, from a `Decimal`
