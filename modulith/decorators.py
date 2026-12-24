@@ -225,6 +225,24 @@ def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) ->
     return annotation
 
 
+def _refuse_generator(handler: Callable[..., Any]) -> None:
+    """Raise TypeError for a handler whose call only builds a generator.
+
+    Nothing iterates it, so its body would never run while every dispatch
+    path counted the event as handled.
+    """
+    named = handler
+    while isinstance(named, functools.partial):
+        named = named.func
+    for function in (named, getattr(named, "__call__", None)):  # noqa: B004
+        if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+            raise TypeError(
+                f"@listener {getattr(named, '__qualname__', repr(named))!r} contains a 'yield', "
+                "which makes it a generator function: calling it runs none of its body, so "
+                "it would never handle an event. Remove the 'yield'."
+            )
+
+
 def _normalize_listener_targets(targets: object) -> tuple[str, ...]:
     """Validate static broker targets attached to a listener."""
     if isinstance(targets, str) or not isinstance(targets, list | tuple):
@@ -350,6 +368,7 @@ def listener(
     seconds = _validate_listener_timeout(timeout)
 
     def register(handler: F) -> F:
+        _refuse_generator(handler)
         # functools.wraps chains can hide an async target behind a sync wrapper.
         # The reverse holds too: an async wrapper over a sync function returns a
         # coroutine that the sync path would discard unawaited.

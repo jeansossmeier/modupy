@@ -17,8 +17,10 @@ import inspect
 import subprocess
 import sys
 import textwrap
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -535,6 +537,51 @@ def test_listener_rejects_unannotated_event_arg() -> None:
         @listener
         async def handler(evt) -> None:  # type: ignore[no-untyped-def]
             pass
+
+
+class _YieldingHandler:
+    async def __call__(self, evt: E) -> AsyncIterator[None]:
+        yield
+
+    def on_event(self, evt: E) -> Iterator[None]:
+        yield
+
+
+async def _yielding_async(evt: E) -> AsyncIterator[None]:
+    yield
+
+
+def _yielding_sync(evt: E) -> Iterator[None]:
+    yield
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        _yielding_async,
+        _yielding_sync,
+        functools.partial(_yielding_async),
+        _YieldingHandler(),
+        _YieldingHandler().on_event,
+    ],
+    ids=["async", "sync", "partial", "callable-instance", "bound-method"],
+)
+def test_listener_rejects_a_generator_function(handler: Callable[..., Any]) -> None:
+    """Calling one only builds a generator: its body never ran, publish()
+    returned and the outbox marked the row delivered."""
+    with pytest.raises(TypeError, match="_[Yy]ielding.* contains a 'yield'"):
+        listener(handler)
+    assert _runtime._pending_listeners == []
+
+
+def test_listener_accepts_a_wrapper_that_drains_a_generator() -> None:
+    @functools.wraps(_yielding_sync)
+    def drain(evt: E) -> None:
+        for _ in _yielding_sync(evt):
+            pass
+
+    listener(drain)
+    assert [event_type for event_type, _ in _runtime._pending_listeners] == [E]
 
 
 # ---------------------------------------------------------------------------

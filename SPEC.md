@@ -580,7 +580,7 @@ from modulith import event, listener, publish, configure
 
 **`@event`** — marks a class as a domain event. Sets `__modulith_event__ = True`. Beyond that, an event is a regular class (typically a frozen dataclass).
 
-**`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)).
+**`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)). A generator function (one with a `yield`) raises `TypeError`: calling it would run none of its body.
 
 **`publish(event)`** — async. Dispatches to all registered listeners.
 
