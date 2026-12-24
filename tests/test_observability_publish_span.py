@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace import Span, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import Sampler
@@ -494,11 +494,10 @@ async def test_garbage_trace_context_dispatches_with_a_parentless_span(
 # ---------------------------------------------------------------------------
 
 
-class _RaisingProcessor(SpanProcessor):
-    """A span processor whose ``on_end`` raises, as a broken exporter would."""
-
-    def on_end(self, span: Any) -> None:
-        raise RuntimeError("processor down")
+def _raising_end(span: Any, end_time: int | None = None) -> None:
+    """``Span.end`` as a raising span processor makes it on an OpenTelemetry that
+    does not catch the processor's error itself, as 1.46 does."""
+    raise RuntimeError("processor down")
 
 
 class _RaisingSampler(Sampler):
@@ -531,9 +530,8 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
 async def test_raising_span_processor_does_not_fail_publish_after_delivery(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    provider = TracerProvider()
-    provider.add_span_processor(_RaisingProcessor())
-    monkeypatch.setattr(observability, "_tracer", provider.get_tracer("test"))
+    monkeypatch.setattr(Span, "end", _raising_end)
+    monkeypatch.setattr(observability, "_tracer", TracerProvider().get_tracer("test"))
     monkeypatch.setattr(observability, "_OTEL_AVAILABLE", True)
     calls: list[int] = []
 
