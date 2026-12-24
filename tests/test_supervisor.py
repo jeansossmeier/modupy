@@ -2290,29 +2290,32 @@ async def test_proxy_access_log_hides_the_query_string(caplog, no_access_filters
 
 
 @pytest.fixture
-def no_httpx_filters() -> Iterator[None]:
-    """Start from an ``httpx`` logger without filters, and leave it as found."""
+def fresh_httpx_logger() -> Iterator[None]:
+    """Start from an ``httpx`` logger without filters or a level, and leave it as found."""
     logger = logging.getLogger("httpx")
-    filters = logger.filters[:]
+    filters, level = logger.filters[:], logger.level
     logger.filters.clear()
+    logger.setLevel(logging.NOTSET)
     yield
     logger.filters[:] = filters
+    logger.setLevel(level)
 
 
 @pytest.mark.real_process
-async def test_proxy_process_httpx_lines_hide_the_query_string(
-    caplog, no_httpx_filters: None
+@pytest.mark.parametrize(("level", "shown"), [(logging.DEBUG, 2), (logging.INFO, 0)])
+async def test_proxy_process_shows_httpx_lines_only_when_debugging_without_the_query_string(
+    caplog, fresh_httpx_logger: None, level: int, shown: int
 ) -> None:
     """httpx logs every request it sends at INFO with the full URL, and the proxy
-    forwards through it, so the process ``run_supervised`` serves the proxy from
-    must keep the query string out of those lines.
+    forwards through it: a second line for each request, next to the access line,
+    and one that must not carry the query string when it shows.
 
     The requests come from a real httpx client in that process, so the record
     has whatever shape the installed httpx gives it, not one this test assumes.
     """
     import httpx
 
-    caplog.set_level(logging.INFO)
+    caplog.set_level(level)
     httpx_logger = logging.getLogger("httpx")
     seen = _LogLines()
     httpx_logger.addHandler(seen)
@@ -2335,7 +2338,7 @@ async def test_proxy_process_httpx_lines_hide_the_query_string(
 
         assert resp.status_code == 200
         line = f'HTTP Request: GET http://127.0.0.1:{port}/_modulith/health "HTTP/1.1 200 OK"'
-        assert seen.lines == [line, line]
+        assert seen.lines == [line] * shown
     finally:
         httpx_logger.removeHandler(seen)
         task.cancel()

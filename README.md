@@ -692,7 +692,7 @@ Every setting directly under `[tool.modulith]` except the `own_process` list can
 Commands that inspect your modules find your package through `[tool.modulith].package`, else `[project].name`.
 `disabled_rules = ["use-contracts"]` under `[tool.modulith.verify]` turns off boundary rules by their rule name, whether a built-in rule or one a plugin contributes, in `verify`, `doctor` and the `strict_boundaries` startup check; `parse-error` cannot be turned off.
 Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules, `verify` included, so run them only on code you trust and where your app's dependencies are installed.
-`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
+`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker, your own modules' loggers included unless your package configures logging itself; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
 With `strict_boundaries = true`, `run --topology processes` and `dev --topology=processes` refuse to start on warnings too, while `verify` still needs `--fail-on-warnings` for that; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
 Exit codes: 0 for success, 1 for violations or bad input, 2 for an internal error or a CLI usage error.
 

@@ -261,7 +261,7 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `--reload/--no-reload` | `--reload` | uvicorn's reload; single process only |
 | `--host` | `127.0.0.1` | bind address |
 | `--port` | `8000` | public port |
-| `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker |
+| `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker, your modules' own loggers included |
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology |
 
 Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
@@ -289,7 +289,7 @@ $ modulith run myapp.main:app --topology processes --host 127.0.0.1
 modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payments:9003], reverse proxy on http://127.0.0.1:8000
 ```
 
-- Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. Wait for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
+- Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. `INFO:  ready, every worker is up: http://127.0.0.1:8000` says when that is; a script waits for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
 - Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 

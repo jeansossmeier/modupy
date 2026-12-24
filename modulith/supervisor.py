@@ -48,16 +48,12 @@ import signal
 import socket
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from ._worker import (
-    LIVENESS_PROBE_TARGET,
-    LogTargetQueryFilter,
-    install_access_log_filter,
-    install_filter_once,
-)
+from ._worker import LIVENESS_PROBE_TARGET, install_access_log_filter, quiet_httpx
 
 if TYPE_CHECKING:
     from types import FrameType
@@ -177,6 +173,8 @@ _WORKER_HOST = "127.0.0.1"
 _WORKER_KEEPALIVE_SECONDS = 30
 # How often a respawn waiting for its port re-probes it.
 _PORT_POLL_INTERVAL = 0.1
+# How often a starting deployment is asked whether it is up yet.
+_READY_POLL_INTERVAL = 0.2
 
 
 def _port_held(port: int) -> bool:
@@ -886,17 +884,17 @@ class Supervisor:
 
         Each line is re-emitted at the severity the WORKER gave it, never at a
         fixed level: re-logging everything at INFO would put the supervisor's
-        own level filter in charge of what an operator sees, and since nothing
-        configures the root logger in a plain deployment, that would silently
-        swallow every warning a worker emits — including the one saying a
-        module exposes no ``router`` and therefore 404s every request.
+        own level filter in charge of what an operator sees, and with
+        ``--log-level warning`` that would swallow every warning a worker
+        emits — including the one saying a module exposes no ``router`` and
+        therefore 404s every request.
 
         ``default_level`` is the severity for a line that carries no level
         token, and differs by stream because the two streams mean different
-        things. On stderr an untagged line comes either through
-        ``logging.lastResort`` (nothing configures logging in a worker
-        process, and lastResort only emits WARNING and above) or from an
-        interpreter-level traceback, so WARNING is its floor. stdout is not a
+        things. A worker starts its log lines with their level (see
+        ``modulith._worker``), so on stderr an untagged line comes from a
+        traceback, a warning Python prints, or an application whose own log
+        format does not start with one: WARNING is its floor. stdout is not a
         logging stream at all — uvicorn logs to stderr — so a line there is
         application ``print()`` output making no severity claim, and stays at
         INFO. Untagged lines are never promoted past their floor, which is
@@ -1061,12 +1059,27 @@ def _rules_from_specs(specs: list[WorkerSpec]) -> list[RoutingRule]:
     ]
 
 
-# What httpx logs for each request it sends: method, URL, HTTP version, status
-# and reason phrase.
-_HTTPX_REQUEST_LINE = 'HTTP Request: %s %s "%s %d %s"'
+async def _announce_ready(server: Any, host: str, worker_ports: Sequence[int]) -> None:
+    """Log the deployment's URL once the proxy and every worker accept requests.
+
+    The proxy logs its own address before the workers it starts with are up, so
+    their startup lines bury it and it promises too much.
+    """
+    while not server.started:
+        await asyncio.sleep(_READY_POLL_INTERVAL)
+    for worker_port in worker_ports:
+        while not await _health_answer(_WORKER_HOST, worker_port, _LIVENESS_POLL_INTERVAL):
+            await asyncio.sleep(_READY_POLL_INTERVAL)
+    # The bound port, which --port 0 leaves to the system.
+    port = server.servers[0].sockets[0].getsockname()[1]
+    logger.info(
+        "ready, every worker is up: http://%s:%d", f"[{host}]" if ":" in host else host, port
+    )
 
 
-async def _serve_uvicorn(app: Any, host: str, port: int) -> None:
+async def _serve_uvicorn(
+    app: Any, host: str, port: int, *, worker_ports: Sequence[int] = ()
+) -> None:
     """Default proxy server: run uvicorn until a shutdown signal arrives.
 
     uvicorn installs its own SIGINT/SIGTERM handlers and ``serve()`` returns
@@ -1082,11 +1095,8 @@ async def _serve_uvicorn(app: Any, host: str, port: int) -> None:
     The access lines it writes carry no query string: the proxy sees every
     client's request, and tokens passed as query parameters must not reach the
     logs. Each worker does the same in ``create_app``. The proxy forwards
-    through httpx, which logs every request it sends at INFO with the URL it
-    requested, query string included; those lines lose the query too. A filter
-    rather than a higher level for the ``httpx`` logger, because that line is
-    this process's only record of which worker answered a forwarded request or
-    a readiness probe.
+    through httpx, whose own line per request names the worker replica that
+    answered; it shows at DEBUG only, without the query (see ``quiet_httpx``).
 
     After a shutdown signal, requests still in flight get ``_SHUTDOWN_TIMEOUT``
     seconds to finish, the time ``stop()`` then gives the workers, before
@@ -1098,6 +1108,8 @@ async def _serve_uvicorn(app: Any, host: str, port: int) -> None:
     uvicorn's own default trusts 127.0.0.1, which would let any client on this
     host (an SSH tunnel, ``kubectl port-forward``) choose the client address
     and scheme the proxy forwards to every worker.
+
+    ``worker_ports`` are the workers to wait for before the ready line.
     """
     import uvicorn
 
@@ -1110,15 +1122,19 @@ async def _serve_uvicorn(app: Any, host: str, port: int) -> None:
         proxy_headers=bool(os.environ.get("FORWARDED_ALLOW_IPS")),
     )
     install_access_log_filter()
-    install_filter_once("httpx", LogTargetQueryFilter(_HTTPX_REQUEST_LINE, 1))
+    quiet_httpx()
+    server = uvicorn.Server(config)
+    announcement = asyncio.create_task(_announce_ready(server, host, worker_ports))
     try:
-        await uvicorn.Server(config).serve()
+        await server.serve()
     except SystemExit as exc:
         # uvicorn exits 3 for a failed bind and for a failed app startup alike;
         # a port still in use afterwards says which one it was.
         if exc.code == 3 and _proxy_port_in_use(host, port):
             raise _port_in_use_error(port) from None
         raise
+    finally:
+        announcement.cancel()
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -1355,7 +1371,13 @@ async def run_supervised(
             "MODULITH_PROXY_MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS
         ),
     )
-    serve_fn = serve if serve is not None else _serve_uvicorn
+    serve_fn = (
+        serve
+        if serve is not None
+        else partial(
+            _serve_uvicorn, worker_ports=[port for spec in specs for port in _replica_ports(spec)]
+        )
+    )
 
     # A SIGTERM/SIGINT arriving after workers are spawned but before serve_fn
     # (uvicorn) installs its own handlers would hit Python's default signal
