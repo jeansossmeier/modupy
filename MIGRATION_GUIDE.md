@@ -747,6 +747,9 @@ events to the listener, with the value unchanged:
   0.13.2 consumers delivered the parsed JSON; this release decodes such a
   collection like a `list` or `dict` (see below), so its consumers raise on
   it.
+- Under a `type` alias of an `Annotated` type (`type Quantity =
+  Annotated[int, "units"]`), a value that type's decode rejects. This release
+  decodes such a field as the type (see below).
 - A dict two of whose keys would arrive as one: two JSON writes as one
   string, such as a `UUID` and its string, an Enum member and its value or a
   `date` and its ISO string, anywhere but directly under `Any` or in a bare
@@ -886,8 +889,16 @@ reads them differently:
   `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of
   `[1, 2]`, and `["a"]` instead of failing.
 
+- A value under a `type` alias of an `Annotated` union (`type Reply =
+  Annotated[Accepted | Refused, "reply"]`) now carries the tag of its member,
+  as under the union itself, which 0.13.2 wrote without one. A 0.13.2 consumer
+  hands its listener the tagged dict.
+
 Rows already stored decode as before, except:
 
+- A field declared through a `type` alias of an `Annotated` type
+  (`type Money = Annotated[Decimal, "EUR"]`) decodes as that type, where 0.13.2
+  delivered the parsed JSON (`"1.50"`).
 - An abstract collection's elements decode by their annotation
   (`Sequence[Item]` or `Iterable[Item]` as `Item` instances, `Sequence[int]`
   holding `["7"]` as `[7]`, `Mapping[str, Decimal]` or

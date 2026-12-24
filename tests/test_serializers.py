@@ -21,7 +21,16 @@ from dataclasses import InitVar, dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum, IntEnum
-from typing import TYPE_CHECKING, Any, NewType, Set, Tuple, TypedDict, cast  # noqa: UP035
+from typing import (  # noqa: UP035
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    NewType,
+    Set,
+    Tuple,
+    TypedDict,
+    cast,
+)
 from uuid import UUID, uuid4
 
 import pytest
@@ -989,6 +998,33 @@ def test_type_alias_field_deserializes_as_its_value() -> None:
 
     assert restored == original
     assert type(restored.at) is datetime
+
+
+Price = TypeAliasType("Price", Annotated[Decimal, "EUR"])
+Prices = TypeAliasType("Prices", list[Annotated[Decimal, "EUR"]])
+PriceOrDay = TypeAliasType("PriceOrDay", Annotated[Decimal | date, "either"])
+
+
+@dataclass(frozen=True)
+class AnnotatedAliases:
+    price: Price
+    maybe: Price | None
+    many: list[Price]
+    by_price: dict[Price, Price]
+    seen: Sequence[Price]
+    either: str | Price
+    inner: Prices
+    union: PriceOrDay
+
+
+def test_an_alias_of_an_annotated_type_decodes_as_that_type() -> None:
+    one = Decimal("1.50")
+    serializer = JsonEventSerializer(allowed_event_types=[AnnotatedAliases])
+    event = AnnotatedAliases(one, one, [one], {one: one}, [one], one, [one], date(2020, 1, 2))
+
+    restored = serializer.deserialize(serializer.serialize(event), _fqcn(AnnotatedAliases))
+
+    assert repr(restored) == repr(event)  # each value of its own class
 
 
 def _pep695_event(alias_source: str) -> type:

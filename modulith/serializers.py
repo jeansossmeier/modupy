@@ -396,7 +396,9 @@ _NEVER_ALIASES = frozenset(
 
 
 def _unwrap_alias(hint: Any) -> Any:
-    """Resolve ``NewType`` and ``type X = ...`` aliases to the type they name.
+    """Resolve ``NewType`` and ``type X = ...`` aliases to the type they name,
+    and an ``Annotated`` type, which ``get_type_hints`` strips anywhere but behind
+    an alias, to the type it annotates.
 
     Callers apply this to the hint itself, never to union members before
     ``_hint_tag``: stored union tags name a ``NewType`` member by its repr.
@@ -418,6 +420,8 @@ def _unwrap_alias(hint: Any) -> Any:
                 raise
             except Exception:
                 return hint
+        elif typing.get_origin(hint) is typing.Annotated:
+            hint = hint.__origin__
         else:
             return hint
     return hint

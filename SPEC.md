@@ -270,7 +270,9 @@ not it is set (see the subclass tags below).
 Fields decode by their annotations:
 
 - A `NewType` and a non-generic `type` alias (a `TypeAliasType`, including
-  chains of them) decode as the type they name.
+  chains of them) decode as the type they name, and `Annotated[X, ...]`
+  decodes as `X`, behind an alias (`type Money = Annotated[Decimal, "EUR"]`)
+  as in a field.
 - A parameterized generic alias such as `Pair[datetime]` is not unwrapped, and
   an alias whose value cannot be evaluated at runtime (a `TYPE_CHECKING`-only
   name) or that refers back to itself is left opaque: those fields pass
