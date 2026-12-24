@@ -296,7 +296,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 ### `modulith docs`
 
 ```text
-modulith docs [--output-dir PATH]
+modulith docs [--output-dir PATH | --output PATH]
 ```
 
 Writes Mermaid diagrams and one page per module to `--output-dir` (default `docs/modulith`): `architecture.mmd`, `events.mmd` and `modules/<module>.md`. Exit 1 when the directory cannot be written.

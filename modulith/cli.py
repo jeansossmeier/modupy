@@ -1643,7 +1643,12 @@ def verify(
 
 @app.command()
 def docs(
-    output_dir: Path = typer.Option(Path("docs/modulith")),
+    output_dir: Path = typer.Option(
+        Path("docs/modulith"),
+        "--output-dir",
+        "--output",
+        help="Directory to write the diagrams and canvases into.",
+    ),
 ) -> None:
     """Generate Mermaid diagrams and module canvases.
 
