@@ -25,7 +25,7 @@ Read this when:
 | A new module | `modulith add module shipping` | the module with a router and its test, mounted in `main.py` |
 | After every change, before you call the work done | `modulith verify` | exit 0 and `✓ no boundary violations` |
 | At the same moment | `pytest` | exit 0 and the number of tests that ran, which must not be 0 |
-| After a change to `[tool.modulith]`, the outbox wiring, the topology, a broker, a manifest or an event's fields | `modulith doctor` | exit 0; read every `⚠` line, they pass but they are findings |
+| After a change to `[tool.modulith]`, the outbox wiring, the topology, a broker, a manifest, a listener or an event's fields | `modulith doctor` | exit 0; read every `⚠` line, they pass but they are findings |
 | To watch it serve requests | `modulith dev myapp.main:app` | a server that does not return: run it in the background and stop it |
 
 ## Install and invoke
@@ -213,6 +213,7 @@ payments:
 
 - Exit 0: no `[ERROR]` was reported. Warnings print and pass unless `--fail-on-warnings`.
 - Exit 1: an `[ERROR]`; an invalid `--mode`; a corrupt baseline; an unwritable `--baseline` path.
+- A listener file that nothing imports is not a violation: `modulith doctor` reports it.
 - `--mode ratchet` with no baseline file reports everything, like `strict`.
 - Each rule and its fix: [modules-and-contracts.md](modules-and-contracts.md). Baselines and ratchet mode: [adopting-existing-code.md](adopting-existing-code.md).
 
@@ -243,6 +244,7 @@ overall: ok
 ```
 
 - Exit 1 only when a check reports an error (`overall: error`). `overall: warn` exits 0.
+- `listener registration` also warns of each file with a `@listener` that nothing imports, with the import to add.
 - It writes `.modulith-schemas.json` in the current directory: the first run records each event's fields, and a later run reports a changed or removed event once, as a warning, then records the new shape.
 - What each check means: [deployment.md](deployment.md).
 

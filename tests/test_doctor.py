@@ -18,15 +18,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
 from typer.testing import CliRunner
 
-from modulith import EventPublication, Violation, configure, hookimpl
+from modulith import EventPublication, ModuleInfo, Violation, configure, hookimpl
 from modulith.adapters._shm_ring import ShmRing
 from modulith.builtin import outbox
 from modulith.cli import app
@@ -36,7 +39,7 @@ from modulith.doctor import (
     render_report,
     run_doctor,
 )
-from modulith.runtime import _runtime
+from modulith.runtime import Runtime, _runtime
 from modulith.serializers import JsonEventSerializer
 
 from conftest import replace_current_event_loop
@@ -650,6 +653,122 @@ def test_listener_registration_error_when_declared_listener_missing(make_fake_ap
     check = _check(report, "listener registration")
     assert check.status == "error"
     assert any("orphan_listener" in d for d in check.details)
+
+
+_LISTENER_FILE = """
+from dataclasses import dataclass
+
+from modulith import event, listener as on
+
+
+@event
+@dataclass(frozen=True)
+class OrderPlaced:
+    order_id: str
+
+
+@on(timeout=5)
+async def ship(event: OrderPlaced) -> None: ...
+"""
+
+
+def test_listener_registration_warns_of_a_listener_file_nothing_imports(make_fake_app) -> None:
+    """Discovery imports ``__init__.py`` alone, so every command said all is well."""
+    make_fake_app({"shipping": ""}, extra_files={"shipping/handlers.py": _LISTENER_FILE})
+    configure(package="fakeapp")
+
+    check = _check(run_doctor(), "listener registration")
+
+    assert check.status == "warn"
+    assert check.summary == "1 file(s) with a listener that never runs"
+    assert check.details == [
+        "fakeapp/shipping/handlers.py defines a @listener, but nothing imports the file, so the "
+        "listener never runs: add `from fakeapp.shipping import handlers as handlers` at the "
+        "bottom of the __init__.py of fakeapp.shipping"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("shipping", "extra_files"),
+    [
+        pytest.param(
+            "from . import handlers\n", {"shipping/handlers.py": _LISTENER_FILE}, id="imported"
+        ),
+        pytest.param(
+            "",
+            {
+                "shipping/handlers.py": _LISTENER_FILE,
+                "main.py": "import fakeapp.shipping.handlers\n",
+            },
+            id="imported-by-main",
+        ),
+        pytest.param(
+            "",
+            {
+                "shipping/sub/__init__.py": "",
+                "shipping/sub/handlers.py": _LISTENER_FILE,
+                "shipping/wiring.py": "from .sub import handlers\n",
+            },
+            id="imported-by-a-file-not-loaded",
+        ),
+        pytest.param(
+            "",
+            {
+                "shipping/tests/__init__.py": "",
+                "shipping/tests/fakes.py": _LISTENER_FILE,
+                "shipping/test_flow.py": _LISTENER_FILE,
+            },
+            id="test-code",
+        ),
+        pytest.param(
+            "",
+            {
+                "shipping/factory.py": "def make():\n    from modulith import listener\n\n"
+                "    @listener\n    async def ship(event: object) -> None: ...\n",
+                "shipping/signals.py": "from blinker import listener\n\n\n"
+                "@listener\ndef ship(event: object) -> None: ...\n",
+            },
+            id="no-top-level-modulith-listener",
+        ),
+    ],
+)
+def test_listener_registration_accepts_a_listener_file_that_is_imported_or_is_none(
+    make_fake_app, shipping: str, extra_files: dict[str, str]
+) -> None:
+    make_fake_app({"shipping": shipping}, extra_files=extra_files)
+    configure(package="fakeapp")
+
+    assert _check(run_doctor(), "listener registration").status == "ok"
+
+
+@pytest.mark.parametrize(
+    ("example", "package"),
+    [
+        ("quickstart", "myapp"),
+        ("demo_app", "shop"),
+        ("marketplace", "marketplace"),
+        ("agent_desk", "desk"),
+        ("ai_studio", "studio"),
+    ],
+)
+def test_no_example_has_a_listener_file_nothing_imports(
+    monkeypatch, example: str, package: str
+) -> None:
+    """Read from the source alone: the examples' own dependencies are not here."""
+    from modulith.doctor import unimported_listeners
+
+    root = Path(__file__).resolve().parent.parent / "examples" / example
+    monkeypatch.syspath_prepend(str(root))
+    modules = [
+        ModuleInfo(name=init.parent.name, package=f"{package}.{init.parent.name}")
+        for init in (root / package).glob("[!_]*/__init__.py")
+    ]
+    assert modules
+    for module in modules:  # as discovery leaves it
+        monkeypatch.setitem(sys.modules, module.package, None)
+    rt = SimpleNamespace(modules=modules, config=SimpleNamespace(package=package))
+
+    assert unimported_listeners(cast("Runtime", rt)) == []
 
 
 # ---------------------------------------------------------------------------

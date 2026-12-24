@@ -20,7 +20,7 @@ pytest             # after: expect every test passed, and more than zero ran
 ```
 
 - Run them from the project root. If the project has a `.modulith-baseline.json`, use `modulith verify --mode=ratchet` ([adopting-existing-code.md](adopting-existing-code.md)).
-- After changing `[tool.modulith]`, the outbox, the topology, a broker, a manifest or an event's fields, also run `modulith doctor`.
+- After changing `[tool.modulith]`, the outbox, the topology, a broker, a manifest, a listener or an event's fields, also run `modulith doctor`.
 - When the project uses ruff, as the starter does, run `ruff check --fix myapp tests` and `ruff format myapp tests` too. Name the code: with ruff's preview mode on, `ruff format .` also rewrites the code blocks of the installed skill under `.claude/` and `.agents/`.
 
 ## 1. Start a new project

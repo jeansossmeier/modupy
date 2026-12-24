@@ -10,7 +10,8 @@ Output sections:
   2. Process-split readiness — % of cross-module interactions via events
   3. Schema drift — events whose definitions changed since the last check
   4. Outbox health — incomplete/dead-letter counts
-  5. Listener registration — declared vs actually registered
+  5. Listener registration — declared vs actually registered, and listeners in
+     files nothing imports
   6. SHM notifier — whether each SHM broker's hint ring attached
   7. Actuator token — missing bearer token on a multi-process actuator proxy
   8. Single-host broker — a per-host broker (shm/sqlite) under a container runtime
@@ -28,6 +29,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -568,8 +570,61 @@ def _check_outbox_health(rt: Runtime) -> HealthCheck:
     return HealthCheck("outbox health", "ok", summary)
 
 
+def unimported_listeners(rt: Runtime) -> list[str]:
+    """One line for each file of a module that defines a ``@listener`` but that
+    nothing imports, so the listener never registered.
+
+    Read from the source. A file that some other file of the application
+    imports is left out, loaded here or not: ``main.py`` may import it, and
+    bootstrap does not run ``main.py``.
+    """
+    from .audit import _TEST_DIRS, _iter_py_files
+    from .builtin.discovery import _is_pytest_file
+    from .builtin.docs import _defines_listener
+    from .builtin.verifier import _file_package, _ImportCollector, _package_dir, _portable_path
+
+    never: dict[str, tuple[Path, Any]] = {}
+    for module in rt.modules:
+        if (root := _package_dir(module.package)) is None:
+            continue
+        for path in _iter_py_files(root):
+            *folders, stem = path.relative_to(root).with_suffix("").parts
+            if _TEST_DIRS.intersection(folders) or _is_pytest_file(path):
+                continue
+            name = ".".join([module.package, *folders, *([] if stem == "__init__" else [stem])])
+            if name in sys.modules or (tree := _parse_file(path)) is None:
+                continue
+            if _defines_listener(tree):
+                never[name] = path, module
+    app = rt.config.package if never and rt.config is not None else None
+    app_root = _package_dir(app) if app else None
+    if app and app_root is not None:
+        for path in [*_iter_py_files(app_root), *app_root.parent.glob("*.py")]:
+            package = _file_package(app_root, app, path) if app_root in path.parents else ""
+            collector = _ImportCollector(path, package)
+            try:
+                if (tree := _parse_file(path)) is not None:
+                    collector.visit(tree)
+            except RecursionError:
+                continue
+            for record in collector.records:
+                never.pop(record.target_module, None)
+                for name in record.imported_names:
+                    never.pop(f"{record.target_module}.{name}", None)
+    lines = []
+    for name, (path, module) in never.items():
+        parent, _, stem = name.rpartition(".")
+        lines.append(
+            f"{_portable_path(path, module)} defines a @listener, but nothing imports the file, "
+            f"so the listener never runs: add `from {parent} import {stem} as {stem}` at the "
+            f"bottom of the __init__.py of {module.package}"
+        )
+    return lines
+
+
 def _check_listener_registration(rt: Runtime) -> HealthCheck:
-    """Compare manifest-declared listeners to actually-registered ones."""
+    """Compare manifest-declared listeners to actually-registered ones, and look
+    for listeners in files nothing imports."""
     from . import manifest as manifest_module
 
     bus = rt.event_bus
@@ -579,7 +634,8 @@ def _check_listener_registration(rt: Runtime) -> HealthCheck:
             registered.update(handlers)
 
     manifests = manifest_module.all_manifests()
-    if not manifests:
+    unimported = unimported_listeners(rt)
+    if not manifests and not unimported:
         return HealthCheck("listener registration", "ok", "no manifests declared")
 
     errors: list[str] = []
@@ -587,7 +643,16 @@ def _check_listener_registration(rt: Runtime) -> HealthCheck:
         errors.extend(f"[{pkg}] {e}" for e in manifest_module.verify_manifest(m, registered))
 
     if errors:
-        return HealthCheck("listener registration", "error", f"{len(errors)} issue(s)", errors[:5])
+        return HealthCheck(
+            "listener registration", "error", f"{len(errors)} issue(s)", [*errors, *unimported][:5]
+        )
+    if unimported:
+        return HealthCheck(
+            "listener registration",
+            "warn",
+            f"{len(unimported)} file(s) with a listener that never runs",
+            unimported[:5],
+        )
     declared = sum(len(m.listeners) for m in manifests.values())
     return HealthCheck(
         "listener registration", "ok", f"{declared} declared listener(s), all registered"

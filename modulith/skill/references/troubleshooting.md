@@ -35,13 +35,14 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 
 Work down the list; stop at the first cause that matches.
 
-1. **The file holding the `@listener` is never imported.** A module's `__init__.py` must import it; discovery imports only the package itself.
+1. **The file holding the `@listener` is never imported.** A module's `__init__.py` must import it; discovery imports only the package itself. `modulith doctor` names such a file, and so does single-process `modulith dev` at startup:
 
-   ```bash
-   python -c "import sys, myapp.payments; print('myapp.payments.handlers' in sys.modules)"
+   ```text
+   ⚠ listener registration — 1 file(s) with a listener that never runs
+       myapp/payments/handlers.py defines a @listener, but nothing imports the file, so the listener never runs: add `from myapp.payments import handlers as handlers` at the bottom of the __init__.py of myapp.payments
    ```
 
-   `False` means nothing imports `handlers.py`. Add `from myapp.payments import handlers as handlers  # noqa: E402` at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
+   Add `from myapp.payments import handlers as handlers  # noqa: E402` at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
 2. **The module is not discovered.** See the next section.
 3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
