@@ -731,7 +731,7 @@ def _assert_one_debug_record_names_the_failed_encode(
     # The qualified name, as hook 6 documents it: Blob is local to its test.
     assert f"could not serialize {__name__}." in records[0].getMessage()
     assert ".<locals>.Blob for hook publications" in records[0].getMessage()
-    assert records[0].exc_info is not None and records[0].exc_info[0] is error
+    assert records[0].exc_info and records[0].exc_info[0] is error
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
