@@ -418,6 +418,7 @@ $ curl -sX POST localhost:8000/orders \
 Events now cross process boundaries, so give the order a moment: until `payments` has charged it, the fulfilment route answers 404.
 An event that its own publisher also listens to does not cross: mark it `@externalized` (`from modulith import externalized`), or no other module receives it here and startup logs a WARNING ([Cookbook](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#8-go-process-per-module-and-externalize-an-event)).
 The proxy forwards HTTP only, so a WebSocket route answers 403 in this setup.
+In a worker `request.url_for(...)` names the worker's own address: send its `.path`, or put your public URL in front ([details](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology)).
 
 ```bash
 $ curl -s localhost:8000/orders/ord-1/fulfilment

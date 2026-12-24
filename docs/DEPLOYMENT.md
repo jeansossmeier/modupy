@@ -812,6 +812,14 @@ port, not the public one the client used; build public URLs from
 `X-Forwarded-Proto` and `X-Forwarded-Host`. A `Host` header whose port is not a number from 0 to 65535 gets `400`
 on every path, the actuator included, and no worker sees the request.
 
+**Links a module builds.** In a worker `request.url_for(...)`, `request.base_url` and `request.url` name the worker's own address, `http://127.0.0.1:9002/orders/ord-1`, not the public one as with one process. The proxy corrects a `Location` header, so redirects work; it leaves response bodies and other headers such as `Link` and `Content-Location` as the module wrote them. Send the path, which a client resolves against the address it called, in either topology:
+
+```python
+request.url_for("read_order", order_id=order_id).path  # "/orders/ord-1"
+```
+
+Where the link needs a host, in an email or a webhook, put your public base URL from your own settings in front of that path.
+
 **Request targets.** The proxy forwards the path to the matched module's worker without decoding it, so an encoded `%2F` stays one segment. httpx percent-encodes a few characters on the way out (`"`, `<`, `>`, `` ` ``, `{`, `}`), which leaves the decoded path unchanged. The proxy answers `400` for a request-target, as the server's HTTP parser presented it, that does not start with `/` or that contains a `.` or `..` path segment, literal or percent-encoded, and contacts no worker for it. It connects to each worker's loopback port directly and ignores `HTTP_PROXY`, `ALL_PROXY` and related proxy variables in its environment.
 
 **WebSockets.** The proxy forwards HTTP only: a WebSocket handshake gets `403`. A module with WebSocket routes needs the single-process setup.
