@@ -309,8 +309,11 @@ Fields decode by their annotations:
   its own annotation: `Sequence`, `MutableSequence`, `Iterable` and
   `Collection` as `list`, `Set` (`AbstractSet`) as `frozenset`, `MutableSet`
   as `set`, and `Mapping`, `MutableMapping`, `defaultdict` and `OrderedDict`
-  as `dict`. Union members inside an abstract collection
-  carry no tag, as in 0.13.2, and decode like an untagged union value (below).
+  as `dict`. A dataclass in a union inside an abstract collection carries the
+  tag of its member (below), and so does a dict in a union that names a
+  dataclass. Any other union value there carries no tag, as in 0.13.2, and
+  decodes like an untagged union value (below): an Enum member or a `date`
+  arrives as an earlier member that takes its string.
   A container of another kind than its field decodes as the field's: a
   `tuple` in a `Sequence` field (such as the default `()`) or a `list` field
   decodes as a `list`, a `list` in a `tuple` field as a `tuple`. Where the
@@ -388,8 +391,8 @@ Fields decode by their annotations:
   of the class does not know, raises instead of reaching the listener in its
   JSON form. The one exception, kept from 0.13.2, is a string an
   `Optional[int]` or `Optional[float]` field cannot parse: it reaches the
-  listener unchanged. An untagged value in a multi-member union (an abstract
-  collection's item, which `serialize` writes with no tag, or any value in a
+  listener unchanged. An untagged value in a multi-member union (a scalar in
+  an abstract collection, any item of one that 0.13.2 wrote, or any value in a
   row written without union tags) decodes as the first member it decodes to
   with no string parsed into a number or `bool` (so `int | str` keeps `"7"` a
   string), else as the first member that decodes it, and raises when none
@@ -404,9 +407,8 @@ Fields decode by their annotations:
   a WARNING logged once per annotation per process, naming the annotation,
   and anywhere else (a row stored before 0.9.0, which wrote no union tags, or
   one any other writer left them out of) the error propagates and the
-  consumer dead-letters the row. Two classes with the same fields that only
-  their own code tells apart are told apart by their tag in a `list`, a
-  `dict`, a `TypedDict` or a union field.
+  consumer dead-letters the row. A dataclass this release wrote is told apart
+  from another with the same fields by its tag, in every container.
 - A `date` field holding a `datetime` (a `datetime` is a `date`) decodes as
   that `datetime`. An Enum member whose value JSON lacks (a tuple, a
   `Decimal`) is stored in that value's JSON form and decodes back to the

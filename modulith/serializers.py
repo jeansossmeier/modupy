@@ -31,10 +31,13 @@ type where decode can convert it (a ``tuple`` in a ``list`` field as a list,
 ``Decimal("1.5")`` in a ``float`` field as ``1.5``, a ``date`` in a
 ``datetime`` field as midnight) and unchanged otherwise (a ``UUID`` in a
 ``str`` field as its string); union items inside an abstract collection,
-which carry no tag, as the first member that takes their JSON value
-unchanged, else the first that decodes it, built once: when that member's
-own code (its ``__post_init__``) refuses the value, the collection arrives as
-its parsed JSON, with a WARNING, and no other member is tried; a
+which carry no tag unless they are dataclasses (or dicts in a union with a
+dataclass), as the first member that takes their JSON value unchanged, else
+the first that decodes it (an Enum member or a ``date`` as an earlier member
+that has its string); a stored one that is an object with no tag, built once:
+when that member's own code (its ``__post_init__``) refuses the value, the
+collection arrives as its parsed JSON, with a WARNING, and no other member is
+tried; a
 key of a union-keyed dict, which JSON writes as a string, as the first key
 member that decodes that string (``"1"`` under ``dict[int | str, X]`` as
 ``1``, and ``1`` under ``dict[str | int, X]`` as ``"1"``), and as that
@@ -112,8 +115,9 @@ _UNION_TAG = "__modulith_union_type__"
 
 # Abstract collection hints (and the dict subclasses decode cannot rebuild)
 # decode as these concrete containers. modulith 0.13.2 wrote them with no type
-# tags and handed them over as parsed JSON, so they keep that wire format and
-# a decoded value that already fits stays as is.
+# tags and handed them over as parsed JSON, so they keep that wire format except
+# where the item's class would be lost, and a decoded value that already fits stays
+# as is.
 _ABSTRACT_CONTAINERS: dict[Any, type] = {
     collections.abc.Sequence: list,
     collections.abc.MutableSequence: list,
@@ -574,6 +578,8 @@ def _fits(obj: Any, hint: Any, seen: frozenset[int] = frozenset()) -> bool:
             member = members[members[0] is type(None)]
             hint = _unwrap_alias(member)
             continue
+        if _is_tagged(obj):  # its tag names its member: it is no dict member's own value
+            return False
         plan = _union_plan(members, True)  # an alias of a union: its members, no frame more
         for member in members if plan is None else plan[0]:
             if _fits(obj, member, seen):
@@ -1009,6 +1015,21 @@ def _encode_field(
         raise exc.at(field=name) from None
 
 
+def _names_member(obj: Any, member: Any, classes: list[tuple[Any, type | None]]) -> bool:
+    """Whether ``obj`` carries the tag of its union ``member`` in an abstract collection
+    too: a dataclass, or a dict where another of the ``classes`` is a dataclass, since
+    another member could take its bare fields."""
+    cls = _member_class(member)
+    return (
+        cls is not None
+        and _isinstance(obj, cls)
+        and (
+            dataclasses.is_dataclass(cls)
+            or (isinstance(obj, dict) and any(dataclasses.is_dataclass(c) for _, c in classes))
+        )
+    )
+
+
 def _to_jsonable_typed(
     obj: Any,
     hint: Any,
@@ -1023,8 +1044,9 @@ def _to_jsonable_typed(
 
     Union members and subclass instances in a field declared as their base
     class are wrapped as ``{_UNION_TAG: <tag>, "value": ...}``. Inside an
-    abstract collection (``tag_unions`` false) union values carry no tag, the
-    bytes modulith 0.13.2 wrote there. Where decode raises on a value it
+    abstract collection (``tag_unions`` false) only the union values
+    ``_names_member`` names carry a tag, and the others are the bytes modulith
+    0.13.2 wrote there. Where decode raises on a value it
     cannot rebuild (``checked`` true), a value of another type than its
     annotation that decode would reject (``"abc"`` in an ``int`` field, a
     non-member in an Enum field, a dataclass whose fields its declared
@@ -1096,7 +1118,8 @@ def _to_jsonable_typed(
                 )
                 or members[0]
             )
-            if not tag_unions:  # untagged: decode tries every member, so check them all
+            if not tag_unions and not _names_member(obj, member, classes):
+                # untagged: decode tries every member, so check them all
                 inner = member
                 if not isinstance(member, type):
                     if id(member) in seen:
@@ -1921,6 +1944,14 @@ def _coerce(value: Any, hint: Any, seen: frozenset[int] = frozenset()) -> Any:
                 if _hint_tag(member) == tag:
                     tagged_member = member
                     break
+            plan = _union_plan(members, False) if tagged_member is None else None
+            if plan is not None:
+                # an abstract collection's item names its member of an alias among these
+                members = plan[0]
+                for member in members:
+                    if _hint_tag(member) == tag:
+                        tagged_member = member
+                        break
             if tagged_member is not None:
                 cls = _member_class(tagged_member)
                 siblings = [
