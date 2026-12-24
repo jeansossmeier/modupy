@@ -2011,8 +2011,8 @@ def k8s_manifest(
     module's Service. The broker connection URL is never embedded in the
     manifest, nor needed to generate it — see the generated header comment for
     the `kubectl create secret` commands to run once per cluster/namespace.
-    Exits 1 without
-    writing when the --output file already exists, unless --force is passed.
+    Exits 1 without writing when the --output file already exists, unless
+    --force is passed.
     """
     from . import k8s
 
