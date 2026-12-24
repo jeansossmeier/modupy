@@ -82,6 +82,16 @@ def event(cls: type[T]) -> type[T]:
     return cls
 
 
+# A type checker that applies a class decorator's return type (pyright) would
+# turn the event class into ``Any`` from the implementation signature alone.
+@overload
+def externalized(cls: type[T], *, target: str | None = None) -> type[T]: ...
+
+
+@overload
+def externalized(*, target: str | None = None) -> Callable[[type[T]], type[T]]: ...
+
+
 def externalized(cls: type[T] | None = None, *, target: str | None = None) -> Any:
     """Mark an event as *externalized* — routed to the configured broker so
     workers in other processes can consume it (process-per-module topology).

@@ -705,12 +705,9 @@ def test_listener_preserves_the_handler_signature_for_type_checkers(tmp_path: Pa
     inside ``modulith`` itself (which runs under the project's own, looser
     settings) must not leak into this file's output.
     """
-    pytest.importorskip("mypy")
-
-    probe = tmp_path / "probe.py"
-    probe.write_text(
-        textwrap.dedent(
-            """
+    output = _mypy(
+        tmp_path,
+        """
             from dataclasses import dataclass
 
             from modulith import event, listener
@@ -733,10 +730,41 @@ def test_listener_preserves_the_handler_signature_for_type_checkers(tmp_path: Pa
             async def main() -> None:
                 await on_placed("nope")
                 await on_placed2()
-            """
-        )
+        """,
     )
 
+    # The bare form keeps the parameter type: a str where the event goes is an error.
+    assert "[arg-type]" in output, output
+    # The parameterized form keeps the arity AND is itself typed.
+    assert "[call-arg]" in output, output
+    assert "untyped-decorator" not in output, output
+
+
+def test_externalized_preserves_the_event_class_for_type_checkers(tmp_path: Path) -> None:
+    """Pyright applies a class decorator's return type, so ``-> Any`` turned every
+    ``@externalized`` class into ``Any``: no completion, no argument checks."""
+    output = _mypy(
+        tmp_path,
+        """
+            from modulith import externalized
+
+
+            class Placed: ...
+
+
+            reveal_type(externalized(Placed))
+            reveal_type(externalized(target="shm:placed")(Placed))
+        """,
+    )
+
+    assert output.count('Revealed type is "type[probe.Placed]"') == 2, output
+
+
+def _mypy(tmp_path: Path, source: str) -> str:
+    """What ``mypy --strict`` prints for ``source``."""
+    pytest.importorskip("mypy")
+    probe = tmp_path / "probe.py"
+    probe.write_text(textwrap.dedent(source))
     result = subprocess.run(
         [
             sys.executable,
@@ -753,12 +781,7 @@ def test_listener_preserves_the_handler_signature_for_type_checkers(tmp_path: Pa
         capture_output=True,
         text=True,
     )
-
-    # The bare form keeps the parameter type: a str where the event goes is an error.
-    assert "[arg-type]" in result.stdout, result.stdout
-    # The parameterized form keeps the arity AND is itself typed.
-    assert "[call-arg]" in result.stdout, result.stdout
-    assert "untyped-decorator" not in result.stdout, result.stdout
+    return result.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -802,7 +825,7 @@ def test_externalized_rejects_target_without_scheme_or_destination(target: str) 
 )
 def test_externalized_rejects_non_string_target(target: object) -> None:
     with pytest.raises(ConfigurationError) as excinfo:
-        externalized(target=target)  # type: ignore[arg-type]
+        externalized(target=target)  # type: ignore[call-overload]
 
     message = str(excinfo.value)
     assert repr(target) in message
