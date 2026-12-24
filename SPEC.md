@@ -1252,7 +1252,7 @@ but before the fenced acknowledgement commits can cause a duplicate.
 
 Canonical `state_dir`, `sqlite_path`, and `hint_path` resolve to absolute,
 package-namespaced paths under a private per-user directory (`0700` directories
-and `0600` files on POSIX, owned by the effective user; an ancestor directory owned by anyone but the effective user or root is rejected, as is one writable by other users without the sticky bit, through its mode bits or a Linux POSIX ACL entry; a group-writable ancestor passes only when its group is the effective user's own). Explicit SHM rejects DSNs and SQLAlchemy/network
+and `0600` files on POSIX, owned by the effective user; an ancestor directory owned by anyone but the effective user, root or the owner of `/` is rejected, or only logged as a `WARNING` when its owner also owns the working directory and nobody else can write to either; one writable by other users without the sticky bit, through its mode bits or a Linux POSIX ACL entry, is rejected; a group-writable ancestor passes only when its group is the effective user's own; a symlink on the way is followed only when it and its directory belong to root and nobody else can write to that directory). Explicit SHM rejects DSNs and SQLAlchemy/network
 URLs. WAL with `synchronous=NORMAL` survives application/process restart on the
 same disk; `FULL` is the explicit opt-in for OS-failure and power-loss
 durability.

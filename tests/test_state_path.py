@@ -509,3 +509,207 @@ def test_state_directory_rejects_regular_file_parent_with_configuration_error(
         match=r"parent component .* is not a directory",
     ):
         resolve_state_directory("acme.orders", state_dir=regular_file / "state")
+
+
+# --- Directories above the state that root, or the project's owner, controls ---
+
+_ME = os.geteuid() if hasattr(os, "geteuid") else 0
+_OTHER, _THIRD = _ME + 1, _ME + 2
+_posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX ownership")
+
+
+def _report(monkeypatch: pytest.MonkeyPatch, stats: dict[Path, tuple[int, int | None]]) -> None:
+    """Make ``Path.lstat`` report each path's (owner, permission bits).
+
+    Another owner needs root to set up, so it is injected at the stat boundary
+    for the paths under test; every other path keeps its real owner and mode.
+    """
+    real_lstat = Path.lstat
+
+    def lstat(self: Path) -> os.stat_result:
+        info = real_lstat(self)
+        if self not in stats:
+            return info
+        owner, bits = stats[self]
+        fields = list(info)
+        fields[stat.ST_UID] = owner
+        if bits is not None:
+            fields[stat.ST_MODE] = stat.S_IFMT(info.st_mode) | bits
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+
+@_posix_only
+def test_an_ancestor_of_the_owner_of_the_root_directory_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside a user namespace root is not mapped, so its directories, ``/``
+    first, show up under the overflow uid and no path could be accepted."""
+    _report(monkeypatch, {Path("/"): (65534, None), tmp_path: (65534, 0o755)})
+
+    state_dir = resolve_state_directory("acme.orders", state_dir=tmp_path / "state")
+
+    assert state_dir.is_dir()
+
+
+@_posix_only
+@pytest.mark.parametrize("owner_of_root", [0, 65534])
+def test_an_ancestor_of_another_user_is_refused_whoever_owns_the_root_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_of_root: int
+) -> None:
+    _report(monkeypatch, {Path("/"): (owner_of_root, None), tmp_path: (_OTHER, 0o755)})
+
+    with pytest.raises(ConfigurationError, match=rf"{tmp_path} is owned by uid {_OTHER}"):
+        resolve_state_directory("acme.orders", state_dir=tmp_path / "state")
+
+    assert not (tmp_path / "state").exists()
+
+
+def _system_link(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """``system/home -> var/home``, the layout of an image-based Linux."""
+    system = tmp_path / "system"
+    target = system / "var" / "home"
+    target.mkdir(parents=True)
+    link = system / "home"
+    link.symlink_to("var/home")
+    return system, link, target
+
+
+@_posix_only
+def test_state_below_a_symlink_only_root_could_make_is_kept_behind_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    system, link, target = _system_link(tmp_path)
+    _report(monkeypatch, {system: (0, 0o755), link: (0, None)})
+
+    path = resolve_state_file("acme.orders", filename="broker.db", state_dir=link / "state")
+
+    assert path == link / "state" / "broker.db"
+    assert (target / "state" / "broker.db").is_file()
+    assert stat.S_IMODE((target / "state").stat().st_mode) == 0o700
+
+
+@_posix_only
+@pytest.mark.parametrize(
+    ("directory", "link_owner"),
+    [
+        pytest.param((0, 0o1777), _OTHER, id="another-users-link-in-tmp"),
+        pytest.param((0, 0o1777), _ME, id="own-link-in-tmp"),
+        pytest.param((0, 0o1777), 0, id="roots-link-in-tmp"),
+        pytest.param((0, 0o775), 0, id="group-writable-directory"),
+        pytest.param((0, 0o755), _OTHER, id="another-users-link-in-roots-directory"),
+        pytest.param((_ME, 0o755), 0, id="roots-link-in-a-users-directory"),
+    ],
+)
+def test_a_symlink_root_alone_did_not_place_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    directory: tuple[int, int],
+    link_owner: int,
+) -> None:
+    if _ME == 0:
+        pytest.skip("every link here belongs to root")
+    system, link, target = _system_link(tmp_path)
+    _report(monkeypatch, {system: directory, link: (link_owner, None)})
+
+    with pytest.raises(ConfigurationError, match=rf"traverses symlink {link}"):
+        resolve_state_directory("acme.orders", state_dir=link / "state")
+
+    assert not (target / "state").exists()
+
+
+@_posix_only
+@pytest.mark.parametrize(("owner", "bits"), [(_OTHER, 0o755), (0, 0o777), (0, 0o775)])
+@pytest.mark.parametrize("where", ["above-the-link", "behind-the-link"])
+def test_a_directory_on_either_side_of_roots_symlink_must_be_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: int, bits: int, where: str
+) -> None:
+    system, link, target = _system_link(tmp_path)
+    unsafe = tmp_path if where == "above-the-link" else target
+    monkeypatch.setattr(os, "getegid", lambda: tmp_path.stat().st_gid + 1)
+    _report(monkeypatch, {system: (0, 0o755), link: (0, None), unsafe: (owner, bits)})
+
+    with pytest.raises(ConfigurationError, match=rf"ancestor directory {unsafe} is "):
+        resolve_state_directory("acme.orders", state_dir=link / "state")
+
+    assert not (target / "state").exists()
+
+
+@_posix_only
+def test_a_symlink_loop_above_the_state_is_a_configuration_error(tmp_path: Path) -> None:
+    (tmp_path / "loop").symlink_to("loop")
+
+    with pytest.raises(ConfigurationError, match="symbolic links"):
+        resolve_state_directory("acme.orders", state_dir=tmp_path / "loop" / "state")
+
+
+@pytest.fixture
+def mounted_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The working directory, a project folder that ``_report`` gives an owner."""
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(_state_path, "_warned_ancestors", set())
+    return project
+
+
+@_posix_only
+def test_state_in_a_project_mounted_from_its_owner_warns_once_and_starts(
+    mounted_project: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Root in a development container runs the project of the host's user: that
+    user already controls the code, so refusing their directory protects nothing."""
+    _report(monkeypatch, {mounted_project: (_OTHER, 0o755)})
+
+    for _ in range(2):
+        resolve_state_file("acme.orders", filename="broker.db", state_dir=".modulith")
+
+    assert (mounted_project / ".modulith" / "broker.db").is_file()
+    (record,) = caplog.records
+    assert record.levelname == "WARNING"
+    assert f"{mounted_project} is owned by uid {_OTHER}" in record.getMessage()
+
+
+@_posix_only
+@pytest.mark.parametrize(
+    ("project", "above"),
+    [
+        pytest.param((_OTHER, 0o777), (_OTHER, 0o755), id="working-directory-anyone-may-write"),
+        pytest.param((_OTHER, 0o1777), (_OTHER, 0o755), id="working-directory-like-tmp"),
+        pytest.param((_OTHER, 0o775), (_OTHER, 0o755), id="working-directory-a-group-may-write"),
+        pytest.param((0, 0o1777), (_OTHER, 0o755), id="tmp-itself"),
+        pytest.param((_OTHER, 0o755), (_THIRD, 0o755), id="directory-of-a-third-user"),
+        pytest.param((_OTHER, 0o755), (_OTHER, 0o777), id="directory-anyone-may-write"),
+        pytest.param((_OTHER, 0o755), (_OTHER, 0o1777), id="directory-like-tmp"),
+        pytest.param((_OTHER, 0o755), (_OTHER, 0o775), id="directory-a-group-may-write"),
+    ],
+)
+def test_owning_the_working_directory_excuses_nobody_else(
+    mounted_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    project: tuple[int, int],
+    above: tuple[int, int],
+) -> None:
+    elsewhere = mounted_project.parent / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setattr(os, "getegid", lambda: elsewhere.stat().st_gid + 1)
+    _report(monkeypatch, {mounted_project: project, elsewhere: above})
+
+    with pytest.raises(ConfigurationError, match=rf"ancestor directory {elsewhere} is "):
+        resolve_state_directory("acme.orders", state_dir=elsewhere / "state")
+
+    assert not (elsewhere / "state").exists()
+
+
+@_posix_only
+def test_a_deleted_working_directory_excuses_nobody(
+    mounted_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elsewhere = mounted_project.parent / "elsewhere"
+    elsewhere.mkdir()
+    _report(monkeypatch, {elsewhere: (_OTHER, 0o755)})
+    mounted_project.rmdir()
+
+    with pytest.raises(ConfigurationError, match=rf"{elsewhere} is owned by uid {_OTHER}"):
+        resolve_state_directory("acme.orders", state_dir=elsewhere / "state")
