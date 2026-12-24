@@ -48,8 +48,8 @@ def upgrade() -> None:
     # publish time, which every listing and sweep query on incomplete rows can
     # range over. The second holds the few whose publish time the store cannot
     # read, which the query that ends each listing reads by id. Postgres and
-    # MySQL/MariaDB have 0005's pending indexes instead. The store's metadata
-    # declares both, so a table create_all made has them.
+    # MySQL/MariaDB have 0005's pending indexes instead. The store's create_all
+    # makes both with the table.
     if _is_sqlite():
         op.create_index(
             _SQLITE_PENDING_INDEX,

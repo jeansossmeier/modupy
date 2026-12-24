@@ -25,7 +25,9 @@ from pathlib import Path
 
 import pytest
 from alembic import command
+from alembic.autogenerate import compare_metadata
 from alembic.config import Config
+from alembic.migration import MigrationContext
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
 
@@ -122,6 +124,18 @@ def test_alembic_upgrade_head_on_real_mysql(clean_mysql) -> None:
     assert "ix_event_publications_sqlite_pending" not in indexes
     archive_indexes = {ix["name"] for ix in insp.get_indexes("event_publications_archive")}
     assert "ix_event_publications_archive_completed_at" in archive_indexes
+
+
+def test_autogenerate_proposes_no_sqlite_index_on_mysql(clean_mysql) -> None:
+    """An application whose Alembic ``target_metadata`` includes the store's
+    got both SQLite-only indexes proposed for MySQL: autogenerate ignores
+    ``ddl_if``."""
+    from modulith.adapters.postgres_outbox import Base
+
+    _, engine = clean_mysql
+    Base.metadata.create_all(engine)
+    with engine.connect() as conn:
+        assert compare_metadata(MigrationContext.configure(conn), Base.metadata) == []
 
 
 def test_alembic_upgrade_head_creates_broker_schema_on_real_mysql(clean_mysql) -> None:

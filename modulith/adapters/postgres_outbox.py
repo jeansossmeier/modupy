@@ -63,6 +63,7 @@ try:
     # the ORM schema classes below need SQLAlchemy at import time. Guarded so
     # a base install fails with the actionable extra, not a bare ModuleNotFound.
     from sqlalchemy import (
+        DDL,
         Boolean,
         ColumnElement,
         CursorResult,
@@ -256,14 +257,6 @@ class EventPublicationRow(Base):
         # of completed rows. The predicate applies on Postgres; on other
         # dialects SQLAlchemy emits a plain index on published_at.
         Index("idx_pending", "published_at", postgresql_where=text("completed_at IS NULL")),
-        # SQLite's idx_pending holds every row, so the incomplete rows get
-        # revision 0010's partial index there, made by create_all as well.
-        Index(
-            "ix_event_publications_sqlite_pending",
-            "is_dead_lettered",
-            "published_at",
-            sqlite_where=text("completed_at IS NULL"),
-        ).ddl_if(dialect="sqlite"),
         # Not the whole picture on Postgres: the sweep's
         # ``coalesce(last_attempt_at, published_at)`` ordering is served by an
         # expression index that only migration 0005 creates, because a
@@ -839,12 +832,21 @@ _SQLITE_UNSET_PUBLISHED = str(
     .is_(None)
     .compile(dialect=sqlite_dialect.dialect(), compile_kwargs={"literal_binds": True})
 )
-Index(
-    "ix_event_publications_sqlite_unset",
-    EventPublicationRow.is_dead_lettered,
-    EventPublicationRow.id,
-    sqlite_where=text(f"completed_at IS NULL AND {_SQLITE_UNSET_PUBLISHED}"),
-).ddl_if(dialect="sqlite")
+# SQLite's idx_pending holds every row, so ``create_all`` makes revision 0010's
+# partial indexes over the incomplete rows with the table there. They are not
+# declared on the table: Alembic's autogenerate ignores ``ddl_if`` and would
+# propose them to an application on any database.
+for _sqlite_index in (
+    "ix_event_publications_sqlite_pending ON %(table)s (is_dead_lettered, published_at)"
+    " WHERE completed_at IS NULL",
+    "ix_event_publications_sqlite_unset ON %(table)s (is_dead_lettered, id)"
+    f" WHERE completed_at IS NULL AND {_SQLITE_UNSET_PUBLISHED}",
+):
+    sa_event.listen(
+        EventPublicationRow.__table__,
+        "after_create",
+        DDL(f"CREATE INDEX {_sqlite_index}").execute_if(dialect="sqlite"),  # type: ignore[no-untyped-call]
+    )
 
 
 def _published_by(cutoff: datetime, dialect: str) -> Any:
