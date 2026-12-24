@@ -1156,6 +1156,41 @@ async def test_broker_route_failure_does_not_swallow_listener_failure(caplog) ->
     )
 
 
+@pytest.mark.parametrize(
+    ("error", "logged"),
+    [(KeyError("missing"), "KeyError: 'missing'"), (TimeoutError(), "TimeoutError")],
+)
+async def test_a_failed_listener_is_logged_with_its_exception_type(
+    error: Exception, logged: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A KeyError was logged as ``'missing'``, with no word of what it was, on every
+    path: a direct publish, a broker delivery and the bus alone."""
+
+    @event
+    @dataclass(frozen=True)
+    class Opened:
+        n: int
+
+    @listener
+    async def triage(evt: Opened) -> None:
+        raise error
+
+    configure(package="logtype", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    bus = _runtime.event_bus
+    assert bus is not None
+
+    from modulith import publish
+
+    with caplog.at_level(logging.ERROR, logger="modulith"):
+        for run in (publish, lambda evt: _runtime.dispatch_local(evt, bus), bus.publish):
+            with pytest.raises(type(error)):
+                await run(Opened(n=1))
+
+    messages = [r.getMessage().partition("triage ")[2] for r in caplog.records]
+    assert messages == [f"failed for Opened: {logged}"] * 3
+
+
 def test_configure_refuses_an_unknown_key_at_the_call() -> None:
     """It was recorded, and raised only by the first publish or bootstrap."""
     with pytest.raises(ConfigurationError, match=r"\['brokr'\].*Did you mean: 'brokr' -> 'broker'"):

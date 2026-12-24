@@ -29,7 +29,7 @@ from uuid import uuid4
 
 import modulith
 
-from ._errors import exception_text
+from ._errors import exception_summary
 from .brokers import BrokerRegistry, ConsumerRegistry, _split_broker_target
 from .config import (
     Configuration,
@@ -1116,7 +1116,7 @@ class Runtime:
                     "listener %s failed for %s: %s",
                     getattr(handler, "__qualname__", repr(handler)),
                     type(event).__name__,
-                    exception_text(result),
+                    exception_summary(result),
                 )
                 failures.append((handler, result))
         return failures

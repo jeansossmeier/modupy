@@ -14,3 +14,9 @@ def exception_text(exc: BaseException) -> str:
         return repr(exc)
     except Exception:
         return type(exc).__name__
+
+
+def exception_summary(exc: BaseException) -> str:
+    """``Type: text``, for a log line with no traceback, or the class name alone."""
+    name, text = type(exc).__name__, exception_text(exc)
+    return name if text == name else f"{name}: {text}"
