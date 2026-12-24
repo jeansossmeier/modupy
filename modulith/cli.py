@@ -44,7 +44,7 @@ import tomllib
 import traceback
 from collections import defaultdict
 from collections.abc import Coroutine, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
@@ -69,6 +69,7 @@ from ._bootstrap_failure import (
 from .builtin import outbox, verifier
 from .config import (
     ConfigurationError,
+    _broker_url_in_secret,
     _find_pyproject,
     _read_pyproject_bytes,
     _redact_broker_url,
@@ -2008,8 +2009,9 @@ def k8s_manifest(
     One Deployment + Service per module discovered in the process-per-module
     topology, plus a single Ingress fanning out `/<module>` paths to each
     module's Service. The broker connection URL is never embedded in the
-    manifest — see the generated header comment for the `kubectl create
-    secret` commands to run once per cluster/namespace. Exits 1 without
+    manifest, nor needed to generate it — see the generated header comment for
+    the `kubectl create secret` commands to run once per cluster/namespace.
+    Exits 1 without
     writing when the --output file already exists, unless --force is passed.
     """
     from . import k8s
@@ -2017,8 +2019,20 @@ def k8s_manifest(
     to_stdout = str(output) == "-"
     if not to_stdout and output.is_file() and not force:
         _exit_output_exists(output)
-    _runtime.configure(topology="processes")
-    rt = _bootstrap_or_exit()
+    url_in_secret = _broker_url_in_secret.set(True)
+    try:
+        load_configuration(topology="processes")
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    finally:
+        _broker_url_in_secret.reset(url_in_secret)
+    # Off once checked: the database broker refuses production without a URL
+    # too, and the manifest does not carry the setting.
+    _runtime.configure(topology="processes", production=False)
+    # An import that prints must not land in the manifest on stdout.
+    with redirect_stdout(sys.stderr):
+        rt = _bootstrap_or_exit()
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
 
@@ -2108,14 +2122,26 @@ def _project_version() -> str | None:
     return str(version) if version else None
 
 
+def _holds_openapi_document(path: Path) -> bool:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(document, dict) and "openapi" in document
+
+
 @app.command()
 def openapi(
-    output: Path = typer.Option(Path("openapi.json"), help="Where to write the merged spec"),
+    output: Path = typer.Option(
+        Path("openapi.json"), help="Where to write the merged spec, or '-' for stdout"
+    ),
     title: str | None = typer.Option(None, help="Spec title (default: the app package name)"),
     api_version: str | None = typer.Option(
-        None, help="Spec version (default: [project].version, else 0.0.0)"
+        None, help=r"Spec version (default: \[project].version, else 0.0.0)"
     ),
-    force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
+    force: bool = typer.Option(
+        False, "--force", help="Overwrite an --output file that holds no OpenAPI document"
+    ),
 ) -> None:
     """Aggregate every module's OpenAPI document into one build-time spec.
 
@@ -2125,13 +2151,17 @@ def openapi(
     offline: importing each module, generating its document in isolation,
     and merging them (schema names prefixed per module to avoid collisions)
     into one JSON file suitable for a gateway, an API portal, or
-    client-generation tooling. Exits 1 without writing when the --output
-    file already exists, unless --force is passed.
+    client-generation tooling. An --output file that holds an OpenAPI
+    document is replaced; for any other existing file it exits 1 without
+    writing, unless --force is passed.
     """
     from . import openapi as openapi_module
 
-    if output.is_file() and not force:
-        _exit_output_exists(output)
+    to_stdout = str(output) == "-"
+    if not to_stdout and output.is_file() and not force:
+        force = _holds_openapi_document(output)
+        if not force:
+            _exit_output_exists(output)
 
     try:
         from fastapi.openapi.models import OpenAPI as FastAPIOpenAPI
@@ -2144,21 +2174,22 @@ def openapi(
         )
         raise typer.Exit(code=1) from None
 
-    rt = _bootstrap_or_exit()
-    cfg = rt.config
-    assert cfg is not None  # ensure_bootstrapped guarantees this
-
     docs: dict[str, dict[str, Any]] = {}
     skipped: list[str] = []
-    for info in sorted(rt.modules, key=lambda m: m.name):
-        if info.name == cfg.contracts_module:
-            continue
-        module = importlib.import_module(info.package)
-        doc = openapi_module.build_module_openapi(info.name, module)
-        if doc is None:
-            skipped.append(info.name)
-            continue
-        docs[info.name] = doc
+    # An import that prints must not land in the document on stdout.
+    with redirect_stdout(sys.stderr):
+        rt = _bootstrap_or_exit()
+        cfg = rt.config
+        assert cfg is not None  # ensure_bootstrapped guarantees this
+        for info in sorted(rt.modules, key=lambda m: m.name):
+            if info.name == cfg.contracts_module:
+                continue
+            module = importlib.import_module(info.package)
+            doc = openapi_module.build_module_openapi(info.name, module)
+            if doc is None:
+                skipped.append(info.name)
+                continue
+            docs[info.name] = doc
 
     if not docs:
         typer.echo("error: no module exposes a router — nothing to document", err=True)
@@ -2180,11 +2211,14 @@ def openapi(
         typer.echo(f"error: could not merge OpenAPI documents: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    _write_output(output, json.dumps(merged, indent=2) + "\n", force=force, what="OpenAPI document")
-
-    typer.echo(f"wrote OpenAPI for {len(docs)} module(s) to {output}")
+    text = json.dumps(merged, indent=2) + "\n"
+    if to_stdout:
+        typer.echo(text, nl=False)
+    else:
+        _write_output(output, text, force=force, what="OpenAPI document")
+        typer.echo(f"wrote OpenAPI for {len(docs)} module(s) to {output}")
     if skipped:
-        typer.echo(f"skipped (no router): {', '.join(skipped)}")
+        typer.echo(f"skipped (no router): {', '.join(skipped)}", err=to_stdout)
 
 
 # ---------------------------------------------------------------------------

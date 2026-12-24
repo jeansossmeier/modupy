@@ -26,6 +26,7 @@ import struct
 import sys
 import tomllib
 from collections.abc import Iterator, Set
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -103,6 +104,10 @@ def _validate_contracts_module(value: object) -> str:
 _VALID_TOPOLOGIES = ("single", "processes", "subinterpreters")
 _VALID_SUBSCRIPTION_SOURCES = ("manifest", "config", "listener")
 _VALID_ACTUATOR_MODES = ("auto", "token", "open", "disabled")
+
+# Set by ``modulith k8s-manifest``: the pods read the broker URL from a Secret,
+# so production mode may lack one on the machine that writes the manifest.
+_broker_url_in_secret: ContextVar[bool] = ContextVar("modulith_broker_url_in_secret", default=False)
 
 # Filenames used inside the package-namespaced per-user state directory.
 # They remain centralized so configuration warnings and adapters agree.
@@ -2035,7 +2040,8 @@ def _validate(data: dict[str, Any], broker_options_source: dict[str, Any] | None
     # Production + explicit database broker still needs a URL — otherwise
     # registration invents a per-host SQLite file and cross-host delivery splits.
     if (
-        data.get("production")
+        not _broker_url_in_secret.get()
+        and data.get("production")
         and effective_topology == "processes"
         and data.get("broker") == "database"
         and _configured_broker_url(data.get("broker_options")) is None

@@ -394,7 +394,7 @@ modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port
 | `--host` | none | Ingress host |
 | `--force` | off | replace an existing output file |
 
-One Deployment and Service per module, plus one Ingress. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. Exit 1 too when the output file exists and `--force` is absent. See [deployment.md](deployment.md).
+One Deployment and Service per module, plus one Ingress. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. Exit 1 too when the output file exists and `--force` is absent. It needs no broker URL: the pods read it from a Secret. See [deployment.md](deployment.md).
 
 ### `modulith openapi`
 
@@ -404,12 +404,12 @@ modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION] [--forc
 
 | Option | Default |
 |---|---|
-| `--output` | `openapi.json` |
+| `--output` | `openapi.json` (`-` for stdout) |
 | `--title` | the package name |
 | `--api-version` | `[project] version`, else `0.0.0` |
-| `--force` | off: an existing output file is not replaced |
+| `--force` | off: an existing file is replaced only when it holds an OpenAPI document |
 
-Merges every module's routes into one OpenAPI file. It needs FastAPI, and exits 1 when no module exposes a `router`, or when the output file exists and `--force` is absent.
+Merges every module's routes into one OpenAPI file. It needs FastAPI, and exits 1 when no module exposes a `router`, or when the output file exists, holds anything but an OpenAPI document and `--force` is absent. It never prints your app's own import-time output to stdout, so `--output -` can be piped.
 
 ```text
 $ modulith openapi

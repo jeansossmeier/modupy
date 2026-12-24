@@ -1450,7 +1450,7 @@ mkdir -p k8s   # k8s-manifest does not create the output directory
 modulith k8s-manifest --output k8s/modulith.yaml --image myapp:1.0.0 --namespace prod
 ```
 
-An existing `--output` file is not replaced: the command exits 1 without writing unless you pass `--force`, as `modulith audit` does. Regenerating into the same file therefore needs `--force`.
+An existing `--output` file is not replaced: the command exits 1 without writing unless you pass `--force`, as `modulith audit` does. Regenerating into the same file therefore needs `--force`. The machine that runs the command needs no broker URL, even with `production = true`: the pods read it from a Secret.
 
 Each pod runs one worker, so the Ingress and the Services do the routing that the proxy does under `modulith run`.
 
@@ -1707,10 +1707,11 @@ are deduplicated, but incompatible paths, components, top-level metadata,
 schema-key collisions, and duplicate operation IDs fail generation rather than
 discarding a definition. Install `modupy[fastapi]`; without FastAPI the command
 exits with that actionable installation instruction. Options: `--output`
-(default `openapi.json`), `--title` (default: the app package name),
-`--api-version` (default: `[project].version`, else `0.0.0`), and `--force`
-(replace an existing `--output` file, which the command otherwise refuses to
-overwrite, exiting 1). Because generation
+(default `openapi.json`, `-` for stdout), `--title` (default: the app package
+name), `--api-version` (default: `[project].version`, else `0.0.0`), and
+`--force`. An `--output` file that already holds an OpenAPI document is
+regenerated in place; any other existing file is refused with exit 1 unless you
+pass `--force`. Because generation
 imports application modules, run it only against trusted source. Alternatively,
 keep a checked-in schema generated from the single-process app.
 

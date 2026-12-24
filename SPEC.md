@@ -1443,9 +1443,14 @@ names are RFC-1123 labels with stable hashes for long inputs, ports must be
 1–65535, only supported broker environment contracts are emitted, and the
 contracts module is passed explicitly. OpenAPI generation requires the
 `fastapi` extra and rejects incompatible collisions or duplicate operation IDs
-instead of silently discarding definitions. Like `audit`, `k8s-manifest` and
-`openapi` exit 1 without writing when their `--output` file already exists,
-unless `--force` is passed.
+instead of silently discarding definitions; the methods of one route, which
+FastAPI gives one ID, each get their own (`..._get`, `..._post`). Like `audit`,
+`k8s-manifest` exits 1 without writing when its `--output` file already exists,
+unless `--force` is passed; `openapi` does so only when that file holds no
+OpenAPI document. With `--output -` both write the document, and nothing else,
+to stdout: what the application prints while it is imported goes to stderr.
+`k8s-manifest` needs no broker URL, in production either, since the pods read it
+from a Secret.
 
 ### Exit codes
 

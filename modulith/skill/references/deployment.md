@@ -181,7 +181,7 @@ Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (de
 Before applying:
 
 1. Configure a broker that pods can share. With `shm`, `memory`, or a `sqlite` broker URL the command exits 1; for `shm` the message is `the 'shm' broker only works within a single process/host and cannot back a Kubernetes deployment ...`.
-2. Create the Secret the manifest reads the broker URL from. The URL is never written into the file:
+2. Create the Secret the manifest reads the broker URL from. The URL is never written into the file, and the command does not need it:
 
    ```bash
    kubectl create secret generic myapp-broker --from-literal=url=<broker connection URL> --namespace shop
@@ -206,7 +206,7 @@ skipped (no router): payments
 ```
 
 - Merges every module's routes into one OpenAPI document, with paths under `/<module>` and each schema name prefixed with `<module>_`. Use it for API portals and client generators; under the process topology no running process serves a merged document.
-- Options: `--output` (default `openapi.json`), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`), `--force` (replace an existing output file; without it the command exits 1).
+- Options: `--output` (default `openapi.json`, `-` for stdout), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`), `--force` (replace an existing output file that holds no OpenAPI document; without it the command exits 1 for one, and regenerates its own document in place).
 - It imports your modules and needs FastAPI installed. It exits 1 when no module has a `router`, or when two modules cannot be merged (`error: could not merge OpenAPI documents: ...`).
 - It reads each module's `router`, not `main.py`, so routes defined on the app itself are absent.
 
