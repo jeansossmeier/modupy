@@ -190,6 +190,8 @@ WARNING:  worker orders exited with code 1; restarting in 2.0s
 | an `ImportError` or other traceback from your module | the module must import on its own: a worker imports only its module and the contracts, never `main.py` |
 | `worker orders crashed 6 times in a row with no healthy run in between ... giving up; not respawning.` | fix the cause, then restart `modulith run`; the supervisor will not try again |
 | `port 8000 is already in use; choose another --port` or `proxy port ... is also assigned to worker` | pick another `--port`, or move the workers with `--worker-port-base` |
+| `worker port 9001 (inventory) is already in use, perhaps by another modupy app` | two apps on one machine use the same default worker ports: give one `--worker-port-base 9101` |
+| `worker orders: port 9002 is in use, by another program or by a process the dead worker started` | stop that process (`ss -ltnp` names it), or move the workers with `--worker-port-base` |
 | nothing, and the worker simply hangs | set `worker_liveness_timeout_seconds` so the supervisor restarts a worker that stops answering |
 
 Other proxy answers: `503 {"detail":"no worker of this deployment serves /orders"}` (another program holds that worker's port), `503 {"detail":"proxy connection pool exhausted"}` (more than `MODULITH_PROXY_MAX_CONNECTIONS` requests in flight to one worker), `413 {"detail":"request body too large"}` (over `MODULITH_PROXY_MAX_BODY_BYTES`, 10 MiB by default).

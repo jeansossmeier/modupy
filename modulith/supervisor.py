@@ -198,7 +198,7 @@ def _port_held(port: int) -> bool:
         failure = exc
     else:
         return False
-    logger.warning("cannot probe port %d: %s; not waiting for it to be released", port, failure)
+    logger.warning("cannot probe port %d: %s; taking it as free", port, failure)
     return False
 
 
@@ -721,9 +721,9 @@ class Supervisor:
             if delay is None:
                 if port_still_held:
                     advice = (
-                        f"Port {port} was still held by another process, probably one "
-                        "the dead worker started, when it was last respawned: stop that "
-                        "process or move the workers with --worker-port-base, then "
+                        f"Port {port} was still held by another process, another program "
+                        "or one the dead worker started, when it was last respawned: stop "
+                        "that process or move the workers with --worker-port-base, then "
                         "restart the supervisor."
                     )
                 else:
@@ -849,7 +849,8 @@ class Supervisor:
         inherits its listening socket and can outlive it. Every respawn
         would then fail to bind, and each failure would count as a crash,
         so a hold of a few tens of seconds would make the breaker abandon the
-        module for good. Waiting here costs no crash. Past the bound the
+        module for good. Another program can take the port too, between two
+        workers. Waiting here costs no crash. Past the bound the
         respawn goes ahead, and the breaker handles a port that stays held.
         ``stop()`` ends the wait at once. The processes holding the port are
         left alone.
@@ -858,8 +859,9 @@ class Supervisor:
             return False
         bound = self._restart_max_delay
         logger.warning(
-            "worker %s: port %d is still in use, probably by a process the dead "
-            "worker started; waiting up to %gs for it to be released before respawning",
+            "worker %s: port %d is in use, by another program or by a process the dead "
+            "worker started; waiting up to %gs for it before respawning. Stop it, or move "
+            "the workers with --worker-port-base",
             name,
             port,
             bound,
@@ -1258,6 +1260,21 @@ def _check_replica_overlap(specs: list[WorkerSpec]) -> None:
             owners[port] = spec.module_name
 
 
+def _check_worker_ports_free(specs: list[WorkerSpec]) -> None:
+    """Refuse a worker port another program already listens on: that worker would
+    never bind, and restart until the crash-loop breaker abandons its module."""
+    from .config import ConfigurationError
+
+    for spec in specs:
+        for port in _replica_ports(spec):
+            if _port_held(port):
+                raise ConfigurationError(
+                    f"worker port {port} ({spec.module_name}) is already in use, perhaps by "
+                    "another modupy app; move the workers with --worker-port-base, "
+                    "[tool.modulith] worker_port_base or MODULITH_WORKER_PORT_BASE"
+                )
+
+
 async def run_supervised(
     specs: list[WorkerSpec],
     proxy_host: str,
@@ -1311,8 +1328,9 @@ async def run_supervised(
 
     Raises ``ConfigurationError`` before spawning anything when ``proxy_port``
     equals any worker replica's port (see ``_check_proxy_port``), when two
-    replicas share a port, or, with the default server, when another process
-    already listens on ``(proxy_host, proxy_port)``.
+    replicas share a port, when another process already listens on
+    ``(proxy_host, proxy_port)`` (with the default server) or on a worker's
+    port (with the default supervisor).
 
     ``supervisor`` and ``serve`` are injection seams for testing; production
     callers pass neither and get a real Supervisor plus a uvicorn server.
@@ -1337,6 +1355,9 @@ async def run_supervised(
     # An injected ``serve`` binds nothing of ours, so there is nothing to probe.
     if serve is None and _proxy_port_in_use(proxy_host, proxy_port):
         raise _port_in_use_error(proxy_port)
+    # Likewise an injected supervisor, which need not bind the specs' ports.
+    if supervisor is None:
+        _check_worker_ports_free(specs)
 
     deployment_token = secrets.token_hex(16)
     for spec in specs:

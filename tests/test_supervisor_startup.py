@@ -9,11 +9,57 @@ from typing import Any
 import httpx
 import pytest
 
+from modulith import ConfigurationError
 from modulith.supervisor import (
+    WorkerSpec,
     _serve_uvicorn,
+    run_supervised,
 )
 
 from conftest import _free_port, _serve
+
+# ---------------------------------------------------------------------------
+# A worker port another program holds
+# ---------------------------------------------------------------------------
+
+
+async def _no_app(scope: Any, receive: Any, send: Any) -> None:
+    raise AssertionError("no request reaches this app")
+
+
+@pytest.mark.parametrize("replica", [0, 1])
+async def test_run_supervised_refuses_a_worker_port_another_process_listens_on(
+    replica: int, monkeypatch
+) -> None:
+    """Two apps on the default worker ports: the second one's workers never bound,
+    and every request got a 503 while the log blamed the dead worker."""
+    spawned: list[str] = []
+
+    async def no_spawn(*argv: str, **_: Any) -> None:
+        spawned.append(argv[0])
+        raise AssertionError("a worker was spawned")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_spawn)
+    port = _free_port()
+    server, task = await _serve(_no_app, port, "h11")
+    try:
+        with pytest.raises(ConfigurationError) as exc_info:
+            await run_supervised(
+                [WorkerSpec("billing", "app", port - replica, worker_count=2)],
+                "127.0.0.1",
+                _free_port(),
+            )
+    finally:
+        server.should_exit = True
+        await task
+
+    assert str(exc_info.value) == (
+        f"worker port {port} (billing) is already in use, perhaps by another modupy app; "
+        "move the workers with --worker-port-base, [tool.modulith] worker_port_base or "
+        "MODULITH_WORKER_PORT_BASE"
+    )
+    assert spawned == []
+
 
 # ---------------------------------------------------------------------------
 # The ready line

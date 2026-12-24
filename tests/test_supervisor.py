@@ -1637,6 +1637,9 @@ async def test_respawn_waits_for_a_descendant_to_release_the_workers_port(
         assert len(waits) == 1
         assert "orders" in waits[0]
         assert "10s" in waits[0]
+        # The holder need not be the dead worker's: another program can take the port.
+        assert "in use, by another program or by a process the dead worker started" in waits[0]
+        assert "--worker-port-base" in waits[0]
     finally:
         _kill_descendants(pid_file)
         await sup.stop()
@@ -1669,7 +1672,7 @@ async def test_a_port_held_past_the_wait_still_ends_in_the_crash_loop_give_up(
         assert len(_messages(caplog, "bind failed", logging.WARNING)) == 1
         assert len(_messages(caplog, "giving up", logging.ERROR)) == 1
         (give_up,) = _messages(caplog, "giving up", logging.ERROR)
-        assert f"Port {port} was still held by another process" in give_up
+        assert f"Port {port} was still held by another process, another program or" in give_up
         assert "Fix the module" not in give_up
     finally:
         _kill_descendants(pid_file)

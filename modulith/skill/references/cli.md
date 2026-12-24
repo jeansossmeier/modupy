@@ -291,6 +291,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 
 - Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. `INFO:  ready, every worker is up: http://127.0.0.1:8000` says when that is; a script waits for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
 - Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
+- `run` and `dev` also exit 1 before starting anything when a port is taken: `error: port 8000 is already in use; choose another --port`, and under the process topology `error: worker port 9001 (inventory) is already in use, ...`, which `--worker-port-base` solves.
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 
 ### `modulith docs`
