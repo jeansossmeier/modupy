@@ -108,7 +108,8 @@ def open_database(
     max_store_bytes: int,
 ) -> sqlite3.Connection:
     """Open, tune, and migrate one connection on its owning worker thread."""
-    conn = sqlite3.connect(path, isolation_level=None)
+    # A fork closes the connection from the forking thread (_close_before_fork).
+    conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys=ON")

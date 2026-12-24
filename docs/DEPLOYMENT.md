@@ -933,6 +933,9 @@ lock pools; the application's own sessions on such an engine use the new pool
 too. The parent's loops never run in the child, and the child never uses,
 ends or closes the connections it copied: that would take over or end the
 parent's sessions. It keeps them unused, their sockets open, until it exits.
+The SHM broker works in such a child too: a fork first waits for the broker's
+SQLite call under way and closes its connection, and the parent and the child
+each open one of their own on their next call.
 
 **Closed connections.** On PostgreSQL and MySQL, the engine modupy builds from
 the broker URL tests a pooled connection each time a call takes it and
