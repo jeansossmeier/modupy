@@ -219,8 +219,8 @@ null byte that no SQLite driver accepts in a file name, is refused naming
   by default, swapping the async driver for the sync one Alembic runs on
   (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`, `+aiomysql`
   and `+asyncmy` `+pymysql`), and prints the target with its user name,
-  password and query masked. A driver that is not installed or an
-  unparsable URL fails in one line with exit 1. The same
+  password and query masked. A driver that is not installed, with the extra
+  to install, or an unparsable URL fails in one line with exit 1. The same
   migration chain also creates the `broker_*` tables of the database broker,
   which stay unused unless you select that broker.
 
@@ -252,6 +252,19 @@ null byte that no SQLite driver accepts in a file name, is refused naming
   store maps each of its columns on every save, so against a table that lacks
   one each publish fails, and with a bound session that takes the business
   transaction down with it.
+
+  **Rolling back to 0.13.2.** 0.13.2 runs on a database this release migrated,
+  but its `modulith migrate` stops with `Can't locate revision identified by
+  '0010_outbox_sqlite_pending'`, a revision it does not have. If your rollback
+  runs `modulith migrate`, first set the stored revision back to its last one:
+
+  ```sql
+  UPDATE modulith_alembic_version SET version_num = '0009_outbox_ts_microseconds';
+  ```
+
+  With `--schema orders` the table is `orders.modulith_alembic_version`. The
+  two indexes `0010` adds on SQLite can stay. When you upgrade again,
+  `modulith migrate` finds them and stores `0010` again.
 
   Outbox tables created from the store's ORM metadata
   (`Base.metadata.create_all`) instead of the migrations can adopt them later:
@@ -2324,6 +2337,7 @@ Search this page for the words you see, without names and numbers.
 | `Cannot start in production mode with the default in-memory outbox` | `production = true` without a durable outbox | [set `outbox`](#durable-single-process-outbox-pattern) |
 | `no outbox store`, `no outbox store is bound` | `outbox` is set, but this process has no store | [set `outbox_url`](#durable-single-process-outbox-pattern) |
 | `no such table: event_publications`, `the database is missing a table` | modupy's tables do not exist yet | `modulith migrate` |
+| `Can't locate revision identified by '0010_…'` | an older modupy runs `modulith migrate` on a database a newer one migrated | [Rolling back to 0.13.2](#durable-single-process-outbox-pattern) |
 | `discarded N outbox publication(s)` | `publish()` ran after the commit, or the transaction rolled back | publish before you commit |
 | `no registered listener '…'` | an outbox row belongs to a listener that was renamed, moved or removed | bring the listener back, or see [Retiring a Module](#retiring-a-module) |
 | `database is locked` | on SQLite, a write waited too long for another one | [publish before you flush](COOKBOOK.md#3-publish-from-async-code) |

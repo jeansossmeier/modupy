@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
+import io
 import json
 import logging
 import os
@@ -2764,6 +2765,15 @@ _SYNC_DRIVER_SUFFIXES = (
 )
 
 
+# The sync drivers SQLAlchemy may import to migrate, and how to get a working one.
+_MIGRATION_DRIVER_REMEDIES = {
+    "psycopg": "Install 'modupy[postgres]'.",
+    "psycopg2": "Write the URL as postgresql+psycopg:// and install 'modupy[postgres]'.",
+    "pymysql": "Install 'modupy[database]'.",
+    "MySQLdb": "Write the URL as mysql+pymysql:// and install 'modupy[database]'.",
+}
+
+
 def _migration_url(url: str) -> str:
     """Swap the async driver of an ``outbox_url`` for the sync one Alembic connects with."""
     scheme, separator, rest = url.partition("://")
@@ -2775,7 +2785,7 @@ def _migration_url(url: str) -> str:
 
 @app.command()
 def migrate(
-    revision: str = typer.Argument("head", help="Target revision (default: head)"),
+    revision: str = typer.Argument("head", help="Target revision"),
     url: str | None = typer.Option(
         None,
         "--url",
@@ -2820,9 +2830,12 @@ def migrate(
 
     x_args = [f"url={target}"] + ([f"schema={schema}"] if schema else [])
     ini = Path(__file__).parent / "adapters" / "alembic.ini"
-    config = Config(str(ini), cmd_opts=argparse.Namespace(x=x_args))
+    printed = io.StringIO()
+    config = Config(str(ini), stdout=printed, cmd_opts=argparse.Namespace(x=x_args))
     try:
         command.upgrade(config, revision)
+        if revision not in ("head", "heads"):
+            command.current(config)  # prints the revision the database is at
     # ImportError: the URL names a driver that is not installed; ValueError:
     # SQLAlchemy could not parse its port.
     except (CommandError, SQLAlchemyError, ConfigurationError, ImportError, ValueError) as exc:
@@ -2834,11 +2847,23 @@ def migrate(
             detail = (
                 f"the database is locked: {type(exc).__name__}: {detail}. {_SQLITE_LOCKED_HINT}"
             )
+        remedy = _MIGRATION_DRIVER_REMEDIES.get(getattr(exc, "name", None) or "")
+        if remedy:
+            detail = f"{detail}. {remedy}"
         typer.echo(f"error: migration failed: {detail}", err=True)
         raise typer.Exit(code=1) from None
     # As the store line does: SQLAlchemy's own rendering percent-encodes the
     # user name, which the refusal above made it read as written.
-    typer.echo(f"migrated {_redact_broker_url(_rendered_url(target))} to {revision}")
+    shown = _redact_broker_url(_rendered_url(target))
+    reached = " ".join(printed.getvalue().split()[:1]) or revision
+    # "+1" and "head-1" count steps, so only a name says where the database should be.
+    if re.search("[+-]", revision) or reached.startswith(revision):
+        typer.echo(f"migrated {shown} to {reached}")
+    else:
+        typer.echo(
+            f"{shown} is at {reached}, past {revision}: nothing changed, because "
+            "modulith migrate only upgrades"
+        )
 
 
 # ---------------------------------------------------------------------------

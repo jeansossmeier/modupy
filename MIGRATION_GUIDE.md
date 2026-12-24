@@ -315,10 +315,12 @@ modulith migrate
 ```
 
 Pass `--url <sqlalchemy url>` to migrate another database, and a revision
-(`modulith migrate <revision>`) to stop short of `head`. The chain creates the
-outbox tables and also the `broker_*` tables of the database broker. The chain
-records its revision in its own `modulith_alembic_version` table, so it can
-share a database with your application's Alembic history in `alembic_version`.
+(`modulith migrate <revision>`) to stop short of `head`. It only upgrades: on a
+database already past that revision it changes nothing and says so. The chain
+creates the outbox tables and also the `broker_*` tables of the database
+broker. It records its revision in its own `modulith_alembic_version` table, so
+it can share a database with your application's Alembic history in
+`alembic_version`.
 
 On MySQL and MariaDB, run `modulith migrate` again after upgrading modupy if
 you already have the outbox tables. Revision `0009` widens their timestamp
@@ -329,6 +331,9 @@ incomplete outbox rows, without which every page of `outbox failing` and
 `outbox dead-letter` reads the completed rows too, and the last page the whole
 table. A table `create_all` makes from this release on has them already; one
 it made before needs `modulith migrate` as well. Postgres needs no change.
+Going back to 0.13.2 after that takes one SQL statement if you run its
+`modulith migrate`; see **Rolling back to 0.13.2** in
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#durable-single-process-outbox-pattern).
 
 Bind your SQLAlchemy session to modupy around each transaction. The service
 function binds, publishes, commits and unbinds before the route returns:

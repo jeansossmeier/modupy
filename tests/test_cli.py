@@ -5965,6 +5965,36 @@ def test_migrate_revision_argument_stops_at_that_revision(tmp_path, monkeypatch)
     assert "broker_message" not in _sqlite_tables(db_file)
 
 
+def test_migrate_to_a_revision_the_database_is_past_says_where_it_is(tmp_path, monkeypatch) -> None:
+    """Alembic's upgrade to an older revision changes nothing and raises
+    nothing, so the command printed that it had migrated the database there."""
+    db_file = tmp_path / "ahead.db"
+    _migrate_project(tmp_path, monkeypatch)
+    url = f"sqlite:///{db_file}"
+    assert runner.invoke(app, ["migrate", "--url", url]).exit_code == 0
+
+    result = runner.invoke(app, ["migrate", "0008_outbox_trace_context", "--url", url])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == (
+        f"{url} is at {_packaged_head()}, past 0008_outbox_trace_context: "
+        "nothing changed, because modulith migrate only upgrades\n"
+    )
+    assert _sqlite_revision(db_file) == _packaged_head()
+
+
+def test_migrate_by_steps_prints_the_revision_it_reached(tmp_path, monkeypatch) -> None:
+    db_file = tmp_path / "steps.db"
+    _migrate_project(tmp_path, monkeypatch)
+    url = f"sqlite:///{db_file}"
+
+    first = runner.invoke(app, ["migrate", "+1", "--url", url])
+    abbreviated = runner.invoke(app, ["migrate", "0002", "--url", url])
+
+    assert first.output == f"migrated {url} to 0001_initial\n"
+    assert abbreviated.output == f"migrated {url} to 0002_broker_message\n"
+
+
 def test_migrate_without_a_url_names_both_accepted_forms(tmp_path, monkeypatch) -> None:
     _migrate_project(tmp_path, monkeypatch)
 
@@ -6161,6 +6191,38 @@ def test_migrate_reports_a_missing_driver_in_one_line(
     assert "s3cret" not in result.output
 
 
+@pytest.mark.parametrize(
+    ("url", "module", "remedy"),
+    [
+        ("postgresql+asyncpg://u@127.0.0.1:1/db", "psycopg", "Install 'modupy[postgres]'."),
+        (
+            "postgresql+psycopg2://u@127.0.0.1:1/db",
+            "psycopg2",
+            "Write the URL as postgresql+psycopg:// and install 'modupy[postgres]'.",
+        ),
+        ("mysql+aiomysql://u@127.0.0.1:1/db", "pymysql", "Install 'modupy[database]'."),
+        (
+            "mysql://u@127.0.0.1:1/db",
+            "MySQLdb",
+            "Write the URL as mysql+pymysql:// and install 'modupy[database]'.",
+        ),
+    ],
+)
+def test_migrate_without_its_driver_names_the_extra_to_install(
+    url: str, module: str, remedy: str, tmp_path, monkeypatch
+) -> None:
+    """Alembic connects with a sync driver the application itself never
+    imports, so ``No module named 'psycopg'`` alone did not say what to do."""
+    _migrate_project(tmp_path, monkeypatch)
+    monkeypatch.setitem(sys.modules, module, None)
+
+    result = runner.invoke(app, ["migrate", "--url", url])
+
+    assert result.exit_code == 1, result.output
+    assert module in result.stderr
+    assert result.stderr.endswith(f"{remedy}\n")
+
+
 def test_migrate_schema_option_reaches_the_migration_environment(tmp_path, monkeypatch) -> None:
     db_file = tmp_path / "schema.db"
     _migrate_project(tmp_path, monkeypatch)
@@ -6259,6 +6321,7 @@ def test_migrate_help_contains_literal_tool_modulith() -> None:
     assert "[tool.modulith]" in result.output, (
         "migrate --help must contain literal '[tool.modulith]' in the help text"
     )
+    assert result.output.count("default: head") == 1
 
 
 @pytest.mark.parametrize(
