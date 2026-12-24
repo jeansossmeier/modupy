@@ -497,6 +497,16 @@ async def test_proxy_forwards_only_the_headers_its_client_sent() -> None:
     assert calls[0].headers["accept"] == "text/html"
 
 
+async def test_proxy_drops_the_trailer_header_with_the_other_hop_by_hop_ones() -> None:
+    calls: list[httpx.Request] = []
+    transport = httpx.ASGITransport(app=_recording_proxy(calls))
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://shop") as client:
+        await client.get("/orders/ping", headers={"trailer": "Expires", "te": "trailers"})
+
+    assert not {"trailer", "te"} & set(calls[0].headers)
+
+
 async def _get_with_host(
     app: Any, path: str, host: str, base_url: str = "http://public.example.com:8080"
 ) -> httpx.Response:
