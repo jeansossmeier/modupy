@@ -839,7 +839,9 @@ class Runtime:
         Behaviorally equivalent to ``InMemoryEventBus.publish`` (listeners
         run concurrently; every failure is logged; the first exception is
         re-raised after all complete) but additionally fires the
-        per-listener observability hooks and the post-publish hook.
+        per-listener observability hooks and the post-publish hook, and
+        raises a listener's own ``CancelledError`` as a ``RuntimeError``
+        from it, because nothing cancelled this publish.
 
         The one divergence: a fan-out broker route failing after the listeners
         ran propagates instead of the first listener error — the fail-loud
@@ -919,7 +921,16 @@ class Runtime:
         pm.hook.modulith_after_event_published(event=event, publication=publish_pub)
 
         if failures:
-            raise failures[0][1]
+            handler, error = failures[0]
+            if isinstance(error, asyncio.CancelledError):
+                # The listener's own: a cancel of this task raises out of
+                # _run_listeners. Re-raised, it would pass ``except Exception``
+                # and a TaskGroup would drop it.
+                raise RuntimeError(
+                    f"listener {getattr(handler, '__qualname__', repr(handler))} raised "
+                    "CancelledError: something it awaited was cancelled"
+                ) from error
+            raise error
 
     async def dispatch_local(
         self,

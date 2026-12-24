@@ -1188,6 +1188,36 @@ async def test_cancelled_in_memory_publish_fires_the_publish_error_hook() -> Non
     assert [type(exc) for exc in hooks.errors] == [asyncio.CancelledError]
 
 
+async def test_a_listeners_own_cancelled_error_fails_the_publish_as_an_error() -> None:
+    """A listener can raise CancelledError itself, by awaiting a task something
+    else cancelled. Leaving publish() as a cancellation, it passed ``except
+    Exception`` and a TaskGroup dropped it, so a failed publish looked done."""
+
+    @event
+    @dataclass(frozen=True)
+    class HelperCancelled:
+        n: int
+
+    configure(package="canceltest", auto_discover=False)
+
+    @listener
+    async def awaits_a_cancelled_task(evt: HelperCancelled) -> None:
+        helper = asyncio.ensure_future(asyncio.sleep(30))
+        helper.cancel()
+        await helper
+
+    from modulith import publish
+
+    with pytest.raises(ExceptionGroup) as group:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(publish(HelperCancelled(n=1)))
+
+    (error,) = group.value.exceptions
+    assert isinstance(error, RuntimeError)
+    assert "awaits_a_cancelled_task raised CancelledError" in str(error)
+    assert isinstance(error.__cause__, asyncio.CancelledError)
+
+
 # ---------------------------------------------------------------------------
 # The in-memory payload is produced only for hooks that can actually read it
 # ---------------------------------------------------------------------------

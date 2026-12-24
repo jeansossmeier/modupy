@@ -356,7 +356,10 @@ flowchart TD
    `on_listener_complete` either way).
    On the in-memory path the listeners run inside step 2, so these hooks fire
    before the after hook, which fires even when a listener raised;
-   `publish()` then re-raises the first listener error.
+   `publish()` then re-raises the first listener error. A `CancelledError` the
+   listener raised itself (it awaited something that was cancelled) becomes a
+   `RuntimeError` naming the listener; only a cancel of the publishing task
+   leaves `publish()` as a cancellation.
    On the durable path they fire after commit (§7.1).
 
 On the in-memory path, which is every publish under the memory outbox, the
