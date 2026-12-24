@@ -1481,8 +1481,22 @@ def test_scalar_and_subtable_outbox_collision_is_loud(tmp_path: Path) -> None:
         "[tool.modulith.outbox]\n"
         'completion_mode = "immediate"\n'
     )
-    with pytest.raises(ConfigurationError, match=r"pyproject\.toml"):
+    with pytest.raises(ConfigurationError, match=r"pyproject\.toml") as exc_info:
         load_configuration()
+    assert "[tool.modulith.outbox_options]" in str(exc_info.value)
+
+
+def test_a_toml_error_about_anything_else_carries_no_note_about_outbox_keys(
+    tmp_path: Path,
+) -> None:
+    """A missing quote used to come with advice about the outbox subtable."""
+    (tmp_path / "pyproject.toml").write_text("[tool.modulith]\nbroker = redis-streams\n")
+    with pytest.raises(ConfigurationError) as exc_info:
+        load_configuration()
+
+    message = str(exc_info.value)
+    assert message.endswith("Invalid value (at line 2, column 10)")
+    assert "outbox" not in message
 
 
 def test_broker_and_broker_options_subtables_together_raise(tmp_path: Path) -> None:

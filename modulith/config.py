@@ -986,12 +986,14 @@ def _read_pyproject() -> dict[str, Any]:
     try:
         data = tomllib.loads(_read_pyproject_bytes(path).decode())
     except tomllib.TOMLDecodeError as exc:
-        raise ConfigurationError(
-            f"failed to parse {path}: {exc}. Note that TOML forbids one key "
-            'being both a scalar and a table — e.g. `outbox = "postgres"` '
-            "cannot coexist with a `[tool.modulith.outbox]` subtable "
-            "(outbox tuning belongs in [tool.modulith.outbox_options])."
-        ) from exc
+        message = f"failed to parse {path}: {exc}"
+        if "Cannot overwrite a value" in str(exc):
+            message += (
+                ". TOML allows a key once, and not as both a scalar and a table: "
+                '`outbox = "postgres"` cannot coexist with a `[tool.modulith.outbox]` '
+                "subtable (outbox tuning belongs in [tool.modulith.outbox_options])."
+            )
+        raise ConfigurationError(message) from exc
     except OSError as exc:
         raise ConfigurationError(
             f"could not read {path}: {exc}. Refusing to continue with default "
