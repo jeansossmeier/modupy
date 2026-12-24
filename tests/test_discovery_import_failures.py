@@ -102,6 +102,53 @@ def test_broken_module_package_fails_bootstrap(make_fake_app) -> None:
         _run(publish(object()))  # triggers bootstrap
 
 
+def test_an_import_error_is_shown_from_the_applications_first_frame(
+    make_fake_app, caplog: pytest.LogCaptureFixture, tmp_path
+) -> None:
+    """The frames of the import system and of discovery itself hid the two lines
+    that say what to fix, and the message named neither file nor line."""
+    from modulith import bootstrap, configure
+
+    make_fake_app(
+        {"orders": "from fakeapp.orders import service\n"},
+        extra_files={"orders/service.py": "import json\n\njson.loads('{')\n"},
+    )
+    configure(package="fakeapp")
+
+    with pytest.raises(ConfigurationError) as caught:
+        bootstrap()
+
+    package = tmp_path / "fakeapp" / "orders"
+    message = "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+    assert (
+        f"  - module 'fakeapp.orders' failed to import: JSONDecodeError: {message} "
+        f"({package / 'service.py'}:3)\n"
+    ) in str(caught.value)
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    lines = record.getMessage().splitlines()
+    assert lines[:3] == [
+        "module 'fakeapp.orders' failed to import",
+        "Traceback (most recent call last):",
+        f'  File "{package / "__init__.py"}", line 1, in <module>',
+    ]
+    # A library the application called stays, down to where it raised.
+    assert "decoder.py" in record.getMessage()
+    assert lines[-1].endswith(message)
+
+
+def test_a_syntax_error_names_its_own_file_and_line(make_fake_app, tmp_path) -> None:
+    from modulith import bootstrap, configure
+
+    make_fake_app({"orders": "x = 1\ndef broken(:\n"})
+    configure(package="fakeapp")
+
+    with pytest.raises(ConfigurationError) as caught:
+        bootstrap()
+
+    path = tmp_path / "fakeapp" / "orders" / "__init__.py"
+    assert f"SyntaxError: invalid syntax ({path}:2)" in str(caught.value)
+
+
 def test_broken_module_does_not_abort_healthy_sibling_discovery(make_fake_app) -> None:
     """Companion to the broken-package case: the loud failure is aggregated
     AFTER the walk — the healthy sibling module is still imported before

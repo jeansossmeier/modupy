@@ -39,6 +39,21 @@ _MODULITH_ROOT = Path(__file__).parent.resolve()
 _TEST_PACKAGES = frozenset({"tests", "test"})
 
 
+def _project_package_dir(root: Path, package: str) -> Path | None:
+    """The directory of *package* in the project at *root*, or in its ``src``.
+
+    Found by its path, without importing anything or asking whether it could be
+    imported. As in an import, a directory with ``__init__.py`` wins over one
+    without.
+    """
+    found = [
+        directory
+        for base in (root, root / "src")
+        if (directory := base.joinpath(*package.split("."))).is_dir()
+    ]
+    return next((d for d in found if (d / "__init__.py").is_file()), found[0] if found else None)
+
+
 def detect_application_package() -> str:
     """Detect the application's root package.
 

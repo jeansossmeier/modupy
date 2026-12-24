@@ -687,7 +687,7 @@ myapp/
 
 Discovery imports each module *package* (its `__init__.py`), not every submodule: `@listener` functions in `handlers.py` register only if the package imports them (`from . import handlers`) or a `_manifest.py` declares them.
 
-A `tests` or `test` package directly in the application package (`myapp/tests/`) is test code, not a module: discovery neither imports it nor gives it a worker, `modulith verify` does not check it, so it may import any module's API as a `tests/` beside the package may, and `modulith audit`, `modulith docs` and `modulith extract` skip it. A `tests/` directory inside a module is part of that module and is checked with it.
+A `tests` or `test` package directly in the application package (`myapp/tests/`) is test code, not a module: discovery neither imports it nor gives it a worker, `modulith verify` does not check it, so it may import any module's API as a `tests/` beside the package may, and `modulith audit`, `modulith docs` and `modulith extract` skip it. One that holds a `_manifest.py` or uses `@listener` or `APIRouter` looks like a module under a name discovery skips, so discovery logs one WARNING for it. A `tests/` directory inside a module is part of that module and is checked with it.
 
 A module with routes re-exports its `router` from `__init__.py`, because a module running in its own process serves exactly that `router` under `/<module>`. Nothing mounts `api.py` by itself: in a single process `main.py` includes each router.
 

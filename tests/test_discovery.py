@@ -226,6 +226,101 @@ def test_builtin_discovery_skips_a_tests_package_without_importing_it(
     assert _import_failures == {}
 
 
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param({"_manifest.py": ""}, id="manifest"),
+        pytest.param(
+            {
+                "handlers.py": "import modulith\n\n\n@modulith.listener\n"
+                "async def on_run(event: object) -> None: ...\n"
+            },
+            id="listener",
+        ),
+        pytest.param({"api.py": "import fastapi\n\nrouter = fastapi.APIRouter()\n"}, id="router"),
+    ],
+)
+def test_builtin_discovery_warns_of_a_skipped_tests_package_that_looks_like_a_module(
+    make_fake_app, caplog: pytest.LogCaptureFixture, files: dict[str, str]
+) -> None:
+    """An application that has a real module named ``tests`` loses its listeners
+    and routes to the skip, with nothing else to show it."""
+    from modulith.builtin.discovery import modulith_discover_modules
+
+    pkg = make_fake_app(
+        {"orders": "", "tests": "raise RuntimeError('imported')\n"},
+        extra_files={f"tests/{name}": source for name, source in files.items()},
+    )
+
+    modules = modulith_discover_modules(pkg)
+
+    assert [m.name for m in modules] == ["orders"]
+    [record] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert record.getMessage().startswith("fakeapp.tests is skipped as test code, but it holds")
+
+
+def test_builtin_discovery_says_nothing_of_a_tests_package_that_holds_tests(
+    make_fake_app, caplog: pytest.LogCaptureFixture
+) -> None:
+    from modulith.builtin.discovery import modulith_discover_modules
+
+    listener = """
+        from fastapi import APIRouter
+        from modulith import listener
+
+        router = APIRouter()
+
+        @listener
+        async def on_order(event: object) -> None: ...
+    """
+    pkg = make_fake_app(
+        {"orders": "", "tests": ""},
+        extra_files={
+            "tests/test_orders.py": listener,
+            "tests/conftest.py": listener,
+            "tests/helpers.py": '''
+                """Helpers for tests of an APIRouter and a listener."""
+
+                def make_listener():
+                    from modulith import listener
+
+                    @listener
+                    async def on_order(event: object) -> None: ...
+            ''',
+            "tests/broken.py": "listener = (\n",
+        },
+    )
+
+    modulith_discover_modules(pkg)
+
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_builtin_discovery_refuses_a_project_folder_named_like_its_package(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """From the folder above, ``import shop`` finds the project, a namespace
+    package whose one subpackage is the application."""
+    from modulith.builtin.discovery import modulith_discover_modules
+
+    package = tmp_path / "shop" / "shop"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (tmp_path / "shop" / "pyproject.toml").touch()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "shop", raising=False)
+
+    with pytest.raises(ConfigurationError) as caught:
+        modulith_discover_modules("shop")
+    monkeypatch.delitem(sys.modules, "shop", raising=False)
+
+    folder = tmp_path / "shop"
+    assert str(caught.value) == (
+        f"'shop' here is the project folder {folder}, not the package inside it. "
+        f"Run this from {folder}."
+    )
+
+
 def test_builtin_discovery_fails_loud_for_unimportable_app_package() -> None:
     """A missing or unimportable app package raises ConfigurationError so
     verify/doctor cannot go CI-green on an app that doesn't import — it

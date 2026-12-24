@@ -73,7 +73,7 @@ $ modulith info
     ...
 ```
 
-A module is a **direct subpackage** of the application package. It is skipped, silently, when:
+A module is a **direct subpackage** of the application package. It is skipped, silently except for the last case, when:
 
 | The directory | Fix |
 |---|---|
@@ -81,6 +81,7 @@ A module is a **direct subpackage** of the application package. It is skipped, s
 | has a name starting with `_` | rename it; a leading underscore means private |
 | is a single file, `myapp/shipping.py` | make it a package: `myapp/shipping/__init__.py` |
 | is nested deeper, `myapp/domain/shipping/` | move it directly under `myapp/` |
+| is named `test` or `tests`; one that holds a `_manifest.py`, a `@listener` or an `APIRouter` logs a WARNING | give it another name |
 
 Also check:
 

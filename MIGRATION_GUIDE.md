@@ -1008,7 +1008,9 @@ longer imports it at startup or gives it a worker under
 and `modulith audit`, `modulith docs` and `modulith extract` skip it. A
 module that is really named `tests` or `test` stops being one: its
 `@listener` functions no longer register, its `_manifest.py` is not read
-and its routes are not served. Rename it before you upgrade. A `tests/`
+and its routes are not served. Rename it before you upgrade. After the
+upgrade, discovery logs one WARNING naming a `tests` or `test` package that
+holds a `_manifest.py`, a `@listener` or an `APIRouter`. A `tests/`
 directory inside a module is unchanged: it is part of that module.
 
 ### Upgrading from 0.13.2: shapes `use-contracts` no longer flags
