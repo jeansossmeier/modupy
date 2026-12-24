@@ -1258,12 +1258,13 @@ drop privileges.
 
 Run `modulith` commands in the directory that holds `pyproject.toml`, the
 `WORKDIR` below. From a subdirectory, the CLI uses a `pyproject.toml` above it
-only when the current user or root owns it and every symlink on the way to it,
-and no other user can write to it or to the directories holding it and those
-symlinks, by mode bits or a Linux POSIX ACL entry. A source tree bind-mounted
-from the host belongs to your host user, so a root container refuses it there:
-keep the working directory at the project root, or run the container as that
-user (`--user 1000:1000`).
+unless that file, or a symlink or directory on the way to it, is less protected
+than the subdirectory itself: owned by a user who is neither the current user,
+root nor the subdirectory's owner, or writable by someone who cannot write to
+the subdirectory. A source tree bind-mounted from the host works in a root
+container, because your host user owns the subdirectory too. It is refused in a
+directory the container's root created inside that tree: run the container as
+the tree's owner there (`--user 1000:1000`).
 
 ### Single-Process
 

@@ -1086,7 +1086,7 @@ def _find_pyproject() -> Path | None:
     """Walk up from cwd looking for pyproject.toml. Returns first match.
 
     The file decides which package gets imported, so a match above the cwd
-    must be one another user could not have placed (see
+    must be at least as protected as the cwd itself (see
     ``_reject_untrusted_pyproject``). The cwd's own file is trusted: running a
     command in a directory is the choice to trust it.
     """
@@ -1143,124 +1143,123 @@ def _symlinks_followed(path: Path) -> list[Path]:
     return links
 
 
-def _replaceable_directory(directories: tuple[Path, ...]) -> Path | None:
-    """The first of ``directories`` whose owner or other writers could replace
-    what it holds, by the state directory's rules, or None."""
-    from .adapters._state_path import _reject_shared_writable_ancestors
-
-    for directory in dict.fromkeys(directories):
-        try:
-            _reject_shared_writable_ancestors((directory,), "pyproject.toml")
-        except ConfigurationError:
-            return directory
-    return None
-
-
-def _others_may_write(path: Path, info: os.stat_result, uid: int, gid: int) -> bool:
-    """Whether a user but the owner may write to ``path`` by the state
-    directory's rules, for modulith run as ``uid``:``gid``: through the mode
-    bits, outside group ``gid``, or an ACL entry for another user or group.
-    A sticky directory lets them replace only their own entries."""
+def _others_write(path: Path, info: os.stat_result, uids: Set[int], gids: Set[int]) -> str | None:
+    """How a user outside ``uids`` and ``gids`` may write to ``path``, or None:
+    through the mode bits or a Linux POSIX ACL entry. A sticky directory lets
+    them replace only their own entries."""
     from .adapters._state_path import _ACL_GROUP, _ACL_MASK, _ACL_USER, _ACL_WRITE
 
     mode = info.st_mode
     if stat.S_ISDIR(mode) and mode & stat.S_ISVTX:
-        return False
-    if mode & stat.S_IWOTH or (mode & stat.S_IWGRP and info.st_gid != gid):
-        return True
+        return None
+    if mode & stat.S_IWOTH:
+        return "is writable by every user"
+    if mode & stat.S_IWGRP and info.st_gid not in gids:
+        return f"is writable by the users of group {info.st_gid}"
     if sys.platform != "linux":
-        return False
+        return None
     # _acl_lets_others_write's parse, which judges for the current user's ids.
     try:
         acl = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
     except OSError:
-        return False
+        return None
     entries = [struct.unpack_from("<HHI", acl, offset) for offset in range(4, len(acl) - 7, 8)]
     mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), _ACL_WRITE)
-    return any(
+    if any(
         perm & mask & _ACL_WRITE
-        and ((tag == _ACL_USER and who not in {uid, 0}) or (tag == _ACL_GROUP and who != gid))
+        and ((tag == _ACL_USER and who not in uids) or (tag == _ACL_GROUP and who not in gids))
         for tag, perm, who in entries
-    )
+    ):
+        return "has an ACL entry giving other users write access"
+    return None
 
 
 def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
-    """Refuse a pyproject.toml above the cwd that another user could have placed.
+    """Refuse a pyproject.toml above the cwd that is less protected than the cwd.
 
-    ``opened`` describes the file itself (a symlink's target). The rules are
-    those of the broker state directory in ``modulith.adapters._state_path``:
-    the file, and every symlink on the way to it, must belong to the current
-    user or root, and no other user may write to the file, through its mode
-    bits or a POSIX ACL entry, nor to the directory holding it or any of those
-    symlinks. A group-writable one passes only in the user's own group (the
-    umask 002 layout), and a directory with the sticky bit, like /tmp,
-    passes. A root-owned file is the usual container layout, an image copied
-    in as root and run as an unprivileged user; a root process gets no
-    exemption, since whoever owns the file could otherwise choose the code
-    root runs.
+    ``opened`` describes the file itself (a symlink's target). Whoever owns the
+    cwd, or can write to it by its mode bits, already controls the code being
+    run, so the same user owning or writing the file above adds nothing: a
+    container's root in a subdirectory of a project bind-mounted from another
+    user, a CI clone or a mounted drive whose every directory is 0777. The
+    sticky bit takes that control away from everyone but the owner, so other
+    users' files stay refused above a cwd such as /tmp.
+
+    Beside the current user and root, then, only the cwd's owner may own the
+    file, a symlink on the way to it, or the directory holding any of those.
+    No other user may write to the file or those directories, through the mode
+    bits or a POSIX ACL entry, except through a group the user runs in (the
+    umask 002 layout) or one the cwd is writable by. A directory with the
+    sticky bit, like /tmp, passes. Whether a file's owner is a member of the
+    cwd's group is not looked up.
     """
     if os.name != "posix":
         return
-    from .adapters._state_path import _acl_lets_others_write
+    cwd = Path.cwd().lstat()
+    shared = not cwd.st_mode & stat.S_ISVTX
+    if shared and cwd.st_mode & stat.S_IWOTH:
+        return
+    euid, egid = os.geteuid(), os.getegid()
+    cwd_gids = {cwd.st_gid} if shared and cwd.st_mode & stat.S_IWGRP else set[int]()
+    trusted, trusted_gids = {euid, 0, cwd.st_uid}, {egid} | cwd_gids
 
-    euid = os.geteuid()
     links = [(link, link.lstat()) for link in _symlinks_followed(path)]
     target = Path(os.path.realpath(path)) if links else path
     subject = f"its target {target}" if links else "it"
-    directories = (path.parent, *(link.parent for link, _ in links), target.parent)
-    directory = _replaceable_directory(directories)
-    foreign_link = next(
-        ((link, info) for link, info in links if info.st_uid not in {euid, 0}), None
-    )
-    owner: tuple[int, int] | None = None
-    if foreign_link is not None:
-        offender, info = foreign_link
-        owner = (info.st_uid, info.st_gid)
-        which = (
-            "it is a symlink"
-            if offender == path
-            else f"the symlink {offender} it resolves through is"
-        )
-        problem = f"{which} owned by uid {info.st_uid}"
-    elif opened.st_uid not in {euid, 0}:
-        offender, owner = target, (opened.st_uid, opened.st_gid)
-        problem = f"{subject} is owned by uid {opened.st_uid}"
-    elif opened.st_mode & stat.S_IWOTH:
-        offender, problem = target, f"{subject} is writable by every user"
-    elif opened.st_mode & stat.S_IWGRP and opened.st_gid != os.getegid():
-        offender, problem = target, f"{subject} is writable by the users of group {opened.st_gid}"
-    elif _acl_lets_others_write(target):
-        offender, problem = target, f"{subject} has an ACL entry giving other users write access"
-    elif directory is not None:
-        info = directory.lstat()
-        offender = directory
-        which = "its directory" if directory == path.parent else "the directory"
-        if info.st_uid not in {euid, 0}:
-            owner = (info.st_uid, info.st_gid)
-            problem = f"{which} {offender} is owned by uid {info.st_uid}"
-        else:
-            detail = f"mode {stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid}"
-            if _acl_lets_others_write(directory):
-                detail += ", and an ACL entry giving other users write access"
-            problem = f"{which} {offender} lets other users replace it ({detail})"
-    else:
-        return
-    if owner is not None:
-        problem += (
-            f", not the current user (uid {euid}) or root"
-            if euid
-            else ", not the current user (root)"
-        )
-    # The advice names every change the checks above need, as they run for the
-    # user it says to run modulith as, so following it does not meet a second
-    # refusal for the next symlink, file or directory.
-    holders = [(item, item.lstat()) for item in dict.fromkeys(directories)]
+    holders = [
+        (item, item.lstat())
+        for item in dict.fromkeys((path.parent, *(link.parent for link, _ in links), target.parent))
+    ]
     foreign = [
         (item, info)
         for item, info in [*links, (target, opened), *holders]
-        if info.st_uid not in {euid, 0}
+        if info.st_uid not in trusted
     ]
+    foreign_link = next((link for link, _ in foreign if link in dict(links)), None)
+    grant = _others_write(target, opened, trusted, trusted_gids)
+    owner: int | None = None
+    if foreign_link is not None:
+        owner = dict(links)[foreign_link].st_uid
+        which = (
+            "it is a symlink"
+            if foreign_link == path
+            else f"the symlink {foreign_link} it resolves through is"
+        )
+        problem = f"{which} owned by uid {owner}"
+    elif opened.st_uid not in trusted:
+        owner = opened.st_uid
+        problem = f"{subject} is owned by uid {owner}"
+    elif grant is not None:
+        problem = f"{subject} {grant}"
+    else:
+        for holder, info in holders:
+            which = "its directory" if holder == path.parent else "the directory"
+            if info.st_uid not in trusted:
+                owner = info.st_uid
+                problem = f"{which} {holder} is owned by uid {owner}"
+                break
+            grant = _others_write(holder, info, trusted, trusted_gids)
+            if grant is not None:
+                detail = (
+                    f"mode {stat.S_IMODE(info.st_mode):04o}, uid {info.st_uid}, gid {info.st_gid}"
+                )
+                if "ACL" in grant:
+                    detail += f", and it {grant}"
+                problem = f"{which} {holder} lets other users replace it ({detail})"
+                break
+        else:
+            return
+    if owner is not None:
+        allowed = (
+            [f"the current user (uid {euid})", "root"] if euid else ["the current user (root)"]
+        )
+        if cwd.st_uid not in {euid, 0}:
+            allowed.append(f"the current directory's owner (uid {cwd.st_uid})")
+        problem += f", not {' or '.join(allowed)}"
 
+    # The advice names every change the checks above need, as they run for the
+    # user it says to run modulith as, so following it does not meet a second
+    # refusal for the next symlink, file or directory.
     def named(items: list[tuple[Path, os.stat_result]]) -> str:
         return " and ".join(
             f"the symlink {item}" if stat.S_ISLNK(info.st_mode) else str(item)
@@ -1271,13 +1270,12 @@ def _reject_untrusted_pyproject(path: Path, opened: os.stat_result) -> None:
         return tuple(
             str(item)
             for item, info in [(target, opened), *holders]
-            if _others_may_write(item, info, uid, gid)
+            if _others_write(item, info, {uid, 0, cwd.st_uid}, {gid} | cwd_gids)
         )
 
     def after_chmod(items: tuple[str, ...], action: str) -> str:
         return f"chmod go-w {' '.join(items)}, then {action}" if items else action
 
-    egid = os.getegid()
     if not foreign:
         items = chmod(euid, egid)
         whose = "their owners write to them" if len(items) > 1 else "its owner write to it"
