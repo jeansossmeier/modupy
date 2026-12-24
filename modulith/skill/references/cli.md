@@ -258,14 +258,15 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `APP_MODULE` | required | the ASGI app as `package.module:attribute`, for example `myapp.main:app` |
 | `--topology` | `[tool.modulith] topology`, else `single` | `processes` starts one worker per module behind a proxy |
 | `--isolate` | none | process topology with only this module started; the other modules' routes answer 404 |
-| `--reload/--no-reload` | `--reload` | uvicorn's reload; single process only |
+| `--reload/--no-reload` | `--reload` | uvicorn's reload; single process only, and `--topology processes` says so |
 | `--host` | `127.0.0.1` | bind address |
 | `--port` | `8000` | public port |
 | `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker, your modules' own loggers included |
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology |
 
 Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
-Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
+Works from the folder of `pyproject.toml` and from any folder below it.
+Exit 1 before starting: an invalid `--topology` or `--log-level`, an `APP_MODULE` without its `:app` (`error: invalid app module 'myapp': expected 'package.module:app', such as 'myapp.main:app'`; the process topology needs only the package), a port in use, a configuration error, or uvicorn not installed.
 
 ### `modulith run`
 
@@ -291,7 +292,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 
 - Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. `INFO:  ready, every worker is up: http://127.0.0.1:8000` says when that is; a script waits for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
 - Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
-- `run` and `dev` also exit 1 before starting anything when a port is taken: `error: port 8000 is already in use; choose another --port`, and under the process topology `error: worker port 9001 (inventory) is already in use, ...`, which `--worker-port-base` solves.
+- A port that is taken stops `run` and `dev` before they start anything: `error: port 8000 is already in use; choose another --port`, and under the process topology `error: worker port 9001 (inventory) is already in use, ...`, which `--worker-port-base` solves.
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 
 ### `modulith docs`
