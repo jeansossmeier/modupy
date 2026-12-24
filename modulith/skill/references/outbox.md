@@ -202,12 +202,15 @@ $ modulith outbox dead-letter
 
 $ modulith outbox dead-letter --retry-all
 resubmitted 1 dead-lettered publication(s)
+delivered: 1
+failed:    0
 ```
 
 What to know before running them:
 
 - `retry` and `dead-letter --retry-all` **run the listener inside the command's own process**. Run them where the listener's credentials, network access and environment are.
-- `retry` exits 0 once the listener was run, even when it raised again. Check `modulith outbox status` afterwards. It exits 1 for an id that is not a UUID, an unknown or already completed row, or a row another process is delivering.
+- `retry` exits 0 only when the event was delivered. When the listener raises again it prints the error and exits 1. It also exits 1 for an id that is not a UUID, an unknown or already completed row, or a row another process is delivering.
+- `dead-letter --retry-all` lists the events that failed again with their errors, and exits 1 if there are any.
 - With no store bound the commands exit 1 with a message that starts `no outbox store:`. The usual cause is a missing `outbox_url`.
 - `completed` stays 0 under `completion_mode = "delete"`.
 

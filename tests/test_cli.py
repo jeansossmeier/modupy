@@ -2463,11 +2463,104 @@ def test_outbox_retry_unknown_id_errors(make_fake_app, monkeypatch) -> None:
 
     assert result.exit_code == 1
     assert "not found" in result.stderr
-    assert "requested retry" not in result.stdout
+    assert result.stdout == ""
+
+
+@pytest.fixture
+def two_orders_one_declined(make_fake_app, monkeypatch) -> tuple[StubStore, UUID, UUID]:
+    """A store holding an event whose listener delivers it, and one whose
+    listener raises: their ids, in that order."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event, listener
+
+                @event
+                @dataclass(frozen=True)
+                class Ping:
+                    value: str
+
+                @listener
+                async def on_ping(evt: Ping) -> None:
+                    if evt.value == "bad":
+                        raise RuntimeError("card declined")
+            """
+        }
+    )
+    from modulith.runtime import _runtime
+
+    _runtime.ensure_bootstrapped()
+    import fakeapp.orders as orders
+
+    store = StubStore()
+    outbox.configure(store=store, serializer=JsonEventSerializer(), start_loop=False)
+    for value in ("good", "bad"):
+        pub = EventPublication(
+            id=uuid4(),
+            payload=JsonEventSerializer().serialize(orders.Ping(value=value)),
+            event_type="fakeapp.orders.Ping",
+            listener=outbox._listener_id(orders.on_ping),
+            published_at=datetime.now(UTC),
+        )
+        store.pubs[pub.id] = pub
+    good, bad = store.pubs
+    return store, good, bad
+
+
+def test_outbox_retry_whose_listener_fails_prints_its_error_and_exits_1(
+    two_orders_one_declined,
+) -> None:
+    """The command printed "requested retry" and exited 0 when the listener
+    raised again, so a script took the event for delivered."""
+    store, good, bad = two_orders_one_declined
+
+    delivered = runner.invoke(app, ["outbox", "retry", str(good)])
+    failed = runner.invoke(app, ["outbox", "retry", str(bad)])
+
+    assert (delivered.exit_code, delivered.stdout) == (0, f"delivered publication {good}\n")
+    assert (failed.exit_code, failed.stdout) == (1, "")
+    assert f"publication {bad} was not delivered: card declined\n" in failed.stderr
+    assert store.pubs[bad].completed_at is None
+
+
+def test_outbox_retry_all_counts_what_failed_again_and_exits_1(two_orders_one_declined) -> None:
+    """``--retry-all`` printed how many rows it resubmitted and exited 0,
+    whether or not their listeners failed again."""
+    store, good, bad = two_orders_one_declined
+    for pub in store.pubs.values():
+        pub.attempt_count = 10
+
+    first = runner.invoke(app, ["outbox", "dead-letter", "--retry-all"])
+    nothing_dead = runner.invoke(app, ["outbox", "dead-letter", "--retry-all"])
+    store.pubs[bad].payload = store.pubs[good].payload
+    store.pubs[bad].attempt_count = 10
+    fixed = runner.invoke(app, ["outbox", "dead-letter", "--retry-all"])
+
+    assert first.exit_code == 1
+    assert first.stdout == (
+        "resubmitted 2 dead-lettered publication(s)\n"
+        "delivered: 1\n"
+        "failed:    1\n"
+        f"  {bad}  fakeapp.orders.Ping  listener=fakeapp.orders.on_ping  "
+        "last_error=card declined\n"
+    )
+    assert (nothing_dead.exit_code, nothing_dead.stdout) == (
+        0,
+        "resubmitted 0 dead-lettered publication(s)\n",
+    )
+    assert (fixed.exit_code, fixed.stdout) == (
+        0,
+        "resubmitted 1 dead-lettered publication(s)\ndelivered: 1\nfailed:    0\n",
+    )
 
 
 class PeerHoldsEveryClaimStore(CappedScanStore):
     """``claim_publication`` finds every row claimed by a live peer."""
+
+    async def find_dead_lettered(self) -> list[EventPublication]:
+        return [pub for pub in self.pubs.values() if pub.attempt_count >= 10]
 
     async def claim_publication(
         self, publication_id: UUID, *, owner: str, lease_seconds: float
@@ -2496,9 +2589,18 @@ def test_outbox_retry_of_a_row_a_peer_holds_exits_1_and_says_it_was_left_to_its_
     result = runner.invoke(app, ["outbox", "retry", str(pub.id)])
 
     assert result.exit_code == 1
+    pub.attempt_count = 10
+    retry_all = runner.invoke(app, ["outbox", "dead-letter", "--retry-all"])
+
+    assert (retry_all.exit_code, retry_all.stdout) == (
+        0,
+        "resubmitted 1 dead-lettered publication(s)\n"
+        "delivered: 0\nfailed:    0\n"
+        "still pending, held by another dispatcher or a full broker store: 1\n",
+    )
     assert "left to its holder" in result.stderr
     assert str(pub.id) in result.stderr
-    assert "requested retry" not in result.stdout
+    assert result.stdout == ""
     assert store.pubs[pub.id].completed_at is None
 
 

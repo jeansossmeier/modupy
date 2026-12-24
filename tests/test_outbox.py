@@ -4479,6 +4479,9 @@ async def test_a_full_shm_store_hands_a_swept_route_claim_back_uncharged(tmp_pat
 
         assert publication.id not in store.claims
         assert store.rows[publication.id].attempt_count == 0
+        # A retry finds the store full as well: nothing is delivered or charged.
+        assert await outbox.force_retry(publication.id) == "held"
+        assert store.rows[publication.id].attempt_count == 0
     finally:
         await shm.close()
         shm._ring.unlink()

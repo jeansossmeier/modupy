@@ -408,7 +408,8 @@ modulith outbox dead-letter         # inspect stuck events
 ```
 
 `retry` delivers the row at once, ignoring its backoff, under the same claim or
-advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
+advisory lock the sweep takes. When the listener fails again it prints the
+error and exits 1. A dead-lettered row first gets a fresh attempt
 budget, also one the SQL store dead-lettered before `dead_letter_after_attempts`
 was raised past its count (the store keeps the flag, and the sweep never takes
 such a row) and one whose count is past a lowered value that no sweep has
@@ -416,9 +417,15 @@ flagged yet, and a claim left on it is released: the store releases a row's clai
 whenever a claimed delivery dead-letters it, so one still there was left by a
 delivery under another claim strategy or by another writer, and the command
 delivers the row. A row another dispatcher holds is left to its holder: the
-command prints that and exits 1, like an unknown id, and a row whose lease
-has lapsed is left to the next sweep. Run it again once the holder has
-finished or the sweep has taken the row.
+command prints that and exits 1, like an unknown id. Run it again once the
+holder has finished. A row whose lease has lapsed, because the process that
+was delivering it died, is taken over at once, and the delivery that was cut
+off is not charged as an attempt.
+
+`dead-letter --retry-all` does the same for every dead-lettered row. It prints
+how many were delivered and how many failed again, lists the failed ones with
+their errors, and exits 1 if there are any. Two runs at the same time share the
+rows, so neither delivers a row the other has taken.
 
 `purge` deletes 5,000 rows per transaction, so your application keeps
 publishing while it runs. On SQLite, where one transaction writes at a time, it
@@ -630,11 +637,7 @@ from the publish time when the last attempt time reads as unset, and not at
 all when both do or the count reads as 0; and a lease expiry (`claim_until`)
 that reads as unset holds nothing, so the next sweep claims the row,
 charging a delivery that claim cut off as it does for a lapsed lease.
-`outbox retry` delivers such a row when it carries no claim token. The store
-writes a token with every lease, so the command leaves a failing row with one
-to the sweep, as it does a row whose lease lapsed: taking it over would drop
-that charge. It says the row is held and exits 1. A dead-lettered row with one
-is delivered instead, since its reopen releases the claim. The row is then delivered,
+`outbox retry` delivers such a row at once, uncharged. The row is then delivered,
 charged and dead-lettered like any other. A real time far in the future still
 holds the row until then. `outbox failing` and `outbox dead-letter` list the
 rows whose

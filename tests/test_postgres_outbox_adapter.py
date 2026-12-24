@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, TypeVarTuple, Unpack, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -2921,15 +2921,16 @@ async def test_retry_all_leaves_a_row_a_peer_claimed_to_that_peer(engine: Any) -
     outbox.configure(store, JsonEventSerializer(), dead_letter_after_attempts=2, start_loop=False)
     _bootstrap_with_listener(record)
     await store.save(_pub(1, attempt_count=2, last_error="boom"))
-    real_save = store.save
+    real_reopen = store.reopen
 
-    async def save_then_peer_claims(publication: EventPublication) -> None:
-        await real_save(publication)
+    async def reopen_then_peer_claims(publication_id: UUID) -> bool:
+        reopened = await real_reopen(publication_id)
         await store.claim_batch(
             owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
         )
+        return reopened
 
-    store.save = save_then_peer_claims  # type: ignore[method-assign]
+    store.reopen = reopen_then_peer_claims  # type: ignore[method-assign]
 
     resubmitted = await outbox.retry_all_dead_lettered()
 

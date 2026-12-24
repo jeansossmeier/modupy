@@ -80,7 +80,7 @@ from .discovery import _detect_from_pyproject_name
 from .doctor import _is_access_denied, _is_missing_table
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
-from .types import Violation, ViolationSeverity
+from .types import EventPublication, Violation, ViolationSeverity
 
 app = typer.Typer(
     name="modulith",
@@ -2550,9 +2550,10 @@ def outbox_retry(publication_id: str) -> None:
     another dispatcher currently holds (a peer's claim or advisory lock) is
     left to that holder and not delivered here.
 
-    Exit code 1 when the id is not a UUID, names no retryable publication
-    (unknown, or already complete), or names one left to its holder —
-    success is only reported for ids that were actually delivered.
+    Exit code 1 when the attempt fails (the error is printed), or when the id
+    is not a UUID, names no retryable publication (unknown, or already
+    complete), or names one left to its holder — success is only reported for
+    ids that were actually delivered.
     """
     # Argument validation precedes environment preconditions.
     try:
@@ -2562,7 +2563,7 @@ def outbox_retry(publication_id: str) -> None:
         raise typer.Exit(code=1) from None
     _bootstrap_or_exit()
     _require_outbox_store()
-    outcome = _run_outbox_command(outbox.force_retry(pub_id))
+    outcome, last_error = _run_outbox_command(outbox._force_retry(pub_id))
     if outcome == "not_found":
         typer.echo(
             f"publication {pub_id} not found (or already complete) — nothing was retried",
@@ -2571,12 +2572,15 @@ def outbox_retry(publication_id: str) -> None:
         raise typer.Exit(code=1)
     if outcome == "held":
         typer.echo(
-            f"publication {pub_id} is held by another dispatcher — left to its holder, "
-            "nothing was retried",
+            f"publication {pub_id} is held by another dispatcher, or its broker's store is "
+            "full — left to its holder or the next sweep, nothing was retried",
             err=True,
         )
         raise typer.Exit(code=1)
-    typer.echo(f"requested retry of publication {pub_id}")
+    if outcome == "failed":
+        typer.echo(f"publication {pub_id} was not delivered: {last_error}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"delivered publication {pub_id}")
 
 
 @outbox_app.command("purge")
@@ -2601,14 +2605,14 @@ def outbox_purge(
     typer.echo(f"purged {deleted} completed publication(s) older than {older_than}")
 
 
-async def _retry_all_and_drain() -> int:
+async def _retry_all_and_drain() -> list[tuple[EventPublication, outbox.ForceRetryOutcome]]:
     """Resubmit every dead letter, then wait for the after-commit dispatches
     its listeners scheduled: they run on this loop, which ends with the command."""
-    count = await outbox.retry_all_dead_lettered()
+    attempts = await outbox._retry_dead_lettered()
     waiter = getattr(outbox._store, "wait_for_dispatch", None)
     if waiter is not None:
         await waiter()
-    return count
+    return attempts
 
 
 @outbox_app.command("dead-letter")
@@ -2624,7 +2628,9 @@ def outbox_dead_letter(
 
     Listing is the default; `--list` makes it explicit. `--list` and
     `--retry-all` are mutually exclusive — passing both is an error rather
-    than silently doing one.
+    than silently doing one. `--retry-all` counts the publications delivered
+    and those that failed again, lists the latter, and exits 1 if there are
+    any.
     """
     # Argument validation precedes environment preconditions: the flag
     # conflict must be reported even when no store is configured.
@@ -2636,8 +2642,22 @@ def outbox_dead_letter(
     _require_outbox_store()
 
     if retry_all:
-        count = _run_outbox_command(_retry_all_and_drain())
-        typer.echo(f"resubmitted {count} dead-lettered publication(s)")
+        attempts = _run_outbox_command(_retry_all_and_drain())
+        typer.echo(f"resubmitted {len(attempts)} dead-lettered publication(s)")
+        if not attempts:
+            return
+        failed = [pub for pub, outcome in attempts if outcome == "failed"]
+        held = sum(outcome == "held" for _, outcome in attempts)
+        typer.echo(f"delivered: {len(attempts) - len(failed) - held}")
+        typer.echo(f"failed:    {len(failed)}")
+        for pub in failed:
+            typer.echo(
+                f"  {pub.id}  {pub.event_type}  listener={pub.listener}  last_error={pub.last_error}"
+            )
+        if held:
+            typer.echo(f"still pending, held by another dispatcher or a full broker store: {held}")
+        if failed:
+            raise typer.Exit(code=1)
         return
 
     dead = _run_outbox_command(outbox.list_dead_lettered())

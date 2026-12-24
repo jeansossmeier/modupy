@@ -1366,8 +1366,8 @@ class PostgresPublicationStore:
 
         Inside a bound transaction: enlist the row in that session so it
         commits atomically, and queue its id for after-commit dispatch.
-        Outside a transaction (reopening a dead-lettered row, or a failure
-        re-save from a caller without ``record_attempt``): a *guarded partial
+        Outside a transaction (a re-save by a caller that knows neither
+        ``reopen`` nor ``record_attempt``): a *guarded partial
         upsert* — insert if new, otherwise update only the mutable
         attempt/error/dead-letter fields. It never reopens an
         already-completed row: a stale failed re-save (e.g. the crash sweep
@@ -1732,6 +1732,51 @@ class PostgresPublicationStore:
             )
             return bool(flag)
 
+    async def reopen(self, publication_id: UUID) -> bool:
+        """Give a dead-lettered row a fresh attempt budget, for a retry.
+
+        A single conditional UPDATE lands only while the row is stored,
+        incomplete and dead-lettered: flagged, or past a lowered
+        ``dead_letter_after_attempts`` with no live lease on it. False when it
+        is not: another retry reopened it first, or it was delivered since
+        and, under the delete and archive completion modes, removed.
+
+        It clears ``dispatch_started``, so the fresh budget is not charged for
+        an interruption from before the row died, and releases any claim on
+        it, so the retry can claim it at once: the store releases a row's
+        claim whenever a claimed delivery dead-letters it, so one still there
+        was left by a delivery under another claim strategy or by another
+        writer."""
+        dialect = self._engine.dialect.name
+        attempts = _counted(EventPublicationRow.attempt_count, dialect)
+        async with self._open_session() as s:
+            result = await s.execute(
+                update(EventPublicationRow)
+                .where(
+                    EventPublicationRow.id == publication_id,
+                    EventPublicationRow.completed_at.is_(None),
+                    or_(
+                        EventPublicationRow.is_dead_lettered.is_(True),
+                        and_(
+                            attempts >= self.dead_letter_after_attempts,
+                            _unleased(datetime.now(UTC), dialect),
+                        ),
+                    ),
+                )
+                .values(
+                    attempt_count=0,
+                    last_error=None,
+                    is_dead_lettered=False,
+                    dispatch_started=False,
+                    claim_owner=None,
+                    claim_token=None,
+                    claim_until=None,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await s.commit()
+            return bool(cast(CursorResult[Any], result).rowcount)
+
     # ----- claim_strategy="lease" — atomic claim + token fencing ----------
 
     async def claim_batch(
@@ -1941,22 +1986,36 @@ class PostgresPublicationStore:
         return [claimed[row.id] for row in rows if row.id in claimed]
 
     async def claim_publication(
-        self, publication_id: UUID, *, owner: str, lease_seconds: float
+        self,
+        publication_id: UUID,
+        *,
+        owner: str,
+        lease_seconds: float,
+        take_lapsed: bool = False,
     ) -> EventPublication | None:
         """Claim one row with the same lease-conditional UPDATE as
         ``claim_batch`` and commit. Returns the claimed publication carrying
         its ``claim_token``, or None when the row is completed, dead-lettered,
-        gone, or claimed by anyone — a lapsed claim, or one whose lease reads
-        as unset, is left to ``claim_batch``, which charges it. The caller
-        delivers the row at once, so the claim marks its dispatch as started."""
+        gone, or claimed by anyone. A lapsed claim, or one whose lease reads
+        as unset, is left to ``claim_batch``, which charges the delivery it cut
+        off, unless ``take_lapsed``, as for ``outbox retry``: this takes such a
+        row over uncharged. The caller delivers the row at once, so the claim
+        marks its dispatch as started."""
         now = datetime.now(UTC)
         until = now + timedelta(seconds=lease_seconds)
         token = uuid4().hex
         async with self._open_session() as s:
+            previous_token = None
+            if take_lapsed:
+                previous_token = await s.scalar(
+                    select(EventPublicationRow.claim_token).where(
+                        EventPublicationRow.id == publication_id
+                    )
+                )
             claimed = await _try_claim_row(
                 s,
                 publication_id,
-                previous_token=None,
+                previous_token=previous_token,
                 now=now,
                 dialect=self._engine.dialect.name,
                 values={
