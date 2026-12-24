@@ -466,6 +466,19 @@ def _is_sqlite_table_locked(exc: BaseException) -> bool:
 _MYSQL_CONCURRENT_DDL_ERROR = 1684
 
 
+# "Lock wait timeout exceeded" and "Deadlock found": another transaction was in
+# the way, and the same one, rolled back and run again, can succeed.
+_MYSQL_LOCK_CONFLICTS = frozenset({1205, 1213})
+_MYSQL_LOCK_CONFLICT_ATTEMPTS = 3
+
+
+def _is_mysql_lock_conflict(exc: BaseException) -> bool:
+    from sqlalchemy.exc import DBAPIError
+
+    args: tuple[Any, ...] = getattr(exc.orig, "args", ()) if isinstance(exc, DBAPIError) else ()
+    return bool(args) and args[0] in _MYSQL_LOCK_CONFLICTS
+
+
 def _is_already_exists(exc: BaseException) -> bool:
     """True for a 'relation/table already exists' DDL error across the three
     supported dialects — the benign loser of a cross-process CREATE TABLE race.
@@ -635,7 +648,7 @@ def _supports_skip_locked(engine: Any, reported: str | None) -> bool:
 def _require_skip_locked(engine: Any, reported: str | None) -> None:
     """Reject a MySQL-family server that cannot run the locked claim.
 
-    The plain claim is not a fallback there: under InnoDB REPEATABLE READ two
+    The plain claim is not a fallback there: without the clause two
     consumers' consistent reads return the same pending rows and both claim them.
     """
     dialect = engine.dialect
@@ -1058,9 +1071,15 @@ def _create_server_engine(url: Any, pre_ping: bool, **kwargs: Any) -> Any:
     ping, called with ``reconnect=False`` as every SQLAlchemy 2 release
     accepts: SQLAlchemy before 2.0.50 calls it with no argument once PyMySQL
     1.2 is installed, which its own adapters refuse with ``TypeError``.
+
+    MySQL and MariaDB run at READ COMMITTED, as PostgreSQL does by default:
+    their own default, REPEATABLE READ, locks the gaps between rows, and the
+    inserts and deletes of ordinary publishers and consumers deadlocked there.
     """
     from sqlalchemy.ext.asyncio import create_async_engine
 
+    if _parse_url(url).get_backend_name() in _MYSQL_FAMILY_DIALECTS:
+        kwargs["isolation_level"] = "READ COMMITTED"
     engine = create_async_engine(
         url, poolclass=_checkin_safe_pool(), pool_pre_ping=pre_ping, **kwargs
     )
@@ -1834,8 +1853,8 @@ class DatabaseBroker:
         errors propagate immediately; ``CancelledError`` is never swallowed, and
         a cancelled attempt's transaction rolls back, releasing the SQLite lock,
         before it propagates.
-        On Postgres / MySQL ``_is_sqlite_locked`` never matches, so this is a
-        plain single-attempt transaction there.
+        On Postgres and MySQL one attempt is one plain transaction; MySQL gets a
+        few more after a lock conflict, see ``_retry_lock_conflicts``.
 
         ``on_commit`` runs once the transaction has committed. It also runs when
         a cancel lands after ``operation`` returned, during the commit or the
@@ -1864,18 +1883,22 @@ class DatabaseBroker:
         milliseconds, and only the wall budget ends them.
         """
         if not self._is_sqlite:
-            committing = False
-            try:
-                async with self._engine.begin() as conn:
-                    result = await operation(conn)
-                    committing = True
-            except asyncio.CancelledError:
-                if committing and on_commit is not None:
+
+            async def transaction() -> Any:
+                committing = False
+                try:
+                    async with self._engine.begin() as conn:
+                        result = await operation(conn)
+                        committing = True
+                except asyncio.CancelledError:
+                    if committing and on_commit is not None:
+                        on_commit()
+                    raise
+                if on_commit is not None:
                     on_commit()
-                raise
-            if on_commit is not None:
-                on_commit()
-            return result
+                return result
+
+            return await self._retry_lock_conflicts(transaction)
 
         from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
@@ -1936,6 +1959,23 @@ class DatabaseBroker:
                     on_commit()
                 return result
 
+    async def _retry_lock_conflicts(self, transaction: Callable[[], Awaitable[_R]]) -> _R:
+        """Run ``transaction``, again after a MySQL deadlock or lock wait timeout.
+
+        Either rolls the whole transaction back, and it is the broker's own, so
+        nothing of a caller's is lost or repeated. An injected engine at
+        REPEATABLE READ, MySQL's default, deadlocks under ordinary load.
+        """
+        for attempt in range(1, _MYSQL_LOCK_CONFLICT_ATTEMPTS):
+            try:
+                return await transaction()
+            except Exception as exc:
+                if not _is_mysql_lock_conflict(exc):
+                    raise
+                logger.debug("MySQL lock conflict (attempt %d); retrying: %s", attempt, exc)
+            await asyncio.sleep(random.uniform(0, 0.05 * attempt))
+        return await transaction()
+
     async def _write_target_locked(
         self,
         targets: list[str] | tuple[str, ...],
@@ -1985,7 +2025,9 @@ class DatabaseBroker:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _TARGET_LOCK_TIMEOUT_S
         while True:
-            blocked, value = await self._attempt_mysql_target_locked(targets, operation)
+            blocked, value = await self._retry_lock_conflicts(
+                lambda: self._attempt_mysql_target_locked(targets, operation)
+            )
             if blocked is None:
                 return value
             if loop.time() >= deadline:

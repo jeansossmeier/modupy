@@ -5499,6 +5499,46 @@ def test_is_already_exists_matches_concurrent_create_errors() -> None:
     assert not _is_already_exists(ValueError("unrelated"))
 
 
+class _LockConflictEngine:
+    """An engine whose every transaction fails with a chosen error."""
+
+    dialect = SimpleNamespace(name="mysql")
+
+    def __init__(self) -> None:
+        self.transactions = 0
+
+    def begin(self) -> _LockConflictEngine:
+        return self
+
+    async def __aenter__(self) -> _LockConflictEngine:
+        self.transactions += 1
+        return self
+
+    async def __aexit__(self, *_: Any) -> bool:
+        return False
+
+
+@pytest.mark.parametrize(("code", "transactions"), [(1213, 3), (1205, 3), (1062, 1)])
+async def test_mysql_lock_conflicts_are_retried_a_bounded_number_of_times(
+    code: int, transactions: int
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    engine = _LockConflictEngine()
+    broker = DatabaseBroker(engine=engine)
+    broker._is_sqlite = False
+    committed: list[None] = []
+
+    async def fail(_conn: Any) -> None:
+        raise OperationalError("UPDATE", {}, Exception(code, "refused"))
+
+    with pytest.raises(OperationalError, match="refused"):
+        await broker._write(fail, on_commit=lambda: committed.append(None))
+
+    assert engine.transactions == transactions
+    assert committed == []
+
+
 @pytest.mark.parametrize(
     "index",
     ["pg_namespace_nspname_index", "pg_type_typname_nsp_index", "pg_class_relname_nsp_index"],

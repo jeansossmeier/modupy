@@ -972,8 +972,19 @@ server fails at startup with a `ConfigurationError` that prints the server's
 `SELECT VERSION()` string unchanged, with both minimums. The gate trusts
 that string alone and has no override: a fork or vendor build whose string
 the check cannot read as a supported release is refused even when the server
-supports the clause. There is no unlocked fallback, because under InnoDB's
-REPEATABLE READ two consumers would claim the same rows.
+supports the clause. There is no unlocked fallback, because without the clause
+two consumers would claim the same rows.
+
+**MySQL transactions.** On MySQL and MariaDB, the engines modupy builds, from
+the broker URL and from `outbox_url`, run at READ COMMITTED. At MySQL's default,
+REPEATABLE READ, ordinary publishers and consumers deadlocked, and `publish()`
+raised `1213 Deadlock found`. READ COMMITTED needs row-based binary logging
+(`binlog_format` `ROW`, MySQL's default, or `MIXED`): with `STATEMENT`, writes
+fail with error 1665. An engine you build yourself and pass as
+`DatabaseBroker(engine=...)` keeps its level; give it
+`isolation_level="READ COMMITTED"`. On either engine, a broker transaction that
+ends in a deadlock (1213) or a lock wait timeout (1205) runs again, at most
+three times in all, before the error reaches the caller.
 
 The `database` extra keeps PyMySQL below 1.2.1, because aiomysql 0.3.2, its
 latest release, imports a PyMySQL function that 1.2.1 removed. With PyMySQL
