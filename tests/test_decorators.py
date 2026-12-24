@@ -539,6 +539,109 @@ def test_listener_rejects_unannotated_event_arg() -> None:
             pass
 
 
+@pytest.mark.parametrize(
+    ("argument", "example"),
+    [(E, "async def handler(event: E)"), ("orders", "async def handler(event: OrderCreated)")],
+    ids=["event-class", "text"],
+)
+def test_listener_given_the_event_type_says_where_it_goes(argument: Any, example: str) -> None:
+    """``@listener(E)`` registered the event class itself as a handler for its
+    first field's type, so the function below it never ran."""
+    with pytest.raises(TypeError, match="not a function") as error:
+
+        @listener(argument)
+        async def handler(evt: E) -> None:
+            pass
+
+    assert str(error.value).startswith(f"@listener got {argument!r}, not a function.")
+    assert example in str(error.value)
+    assert _runtime._pending_listeners == []
+
+
+async def _needs_db(evt: E, db: str) -> None:
+    pass
+
+
+async def _needs_keyword_db(evt: E, *, db: str) -> None:
+    pass
+
+
+def _event_comes_second(db: E, evt: E) -> None:
+    pass
+
+
+class _Handlers:
+    async def needs_db(self, evt: E, db: str) -> None:
+        pass
+
+    async def on_event(self, evt: E) -> None:
+        pass
+
+
+class _CallableNeedsDb:
+    async def __call__(self, evt: E, db: str) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("handler", "missing"),
+    [
+        (_needs_db, "db"),
+        (_needs_keyword_db, "db"),
+        (_event_comes_second, "evt"),
+        (_Handlers().needs_db, "db"),
+        (_CallableNeedsDb(), "db"),
+        (functools.partial(_needs_db), "db"),
+    ],
+    ids=["positional", "keyword-only", "event-second", "bound-method", "callable", "partial"],
+)
+def test_listener_rejects_a_required_parameter_besides_the_event(
+    handler: Callable[..., Any], missing: str
+) -> None:
+    """A listener is called with the event alone, so this one passed ``verify``
+    and then failed on every delivery."""
+    with pytest.raises(TypeError, match=f"requires {missing} besides its first parameter"):
+        listener(handler)
+    assert _runtime._pending_listeners == []
+
+
+def _with_a_session(func: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(func)
+    async def wrapper(evt: E) -> Any:
+        return await func(evt, db="session")
+
+    return wrapper
+
+
+async def test_listener_accepts_every_form_callable_with_the_event_alone() -> None:
+    got: list[Any] = []
+
+    async def defaults(evt: E, db: str = "x", *, tag: str = "y") -> None:
+        got.append("defaults")
+
+    async def open_ended(evt: E, *args: Any, **kwargs: Any) -> None:
+        got.append("open-ended")
+
+    async def wants_db(evt: E, db: str) -> None:
+        got.append(db)
+
+    class Handlers:
+        @_with_a_session
+        async def wrapped(self, evt: E, db: str) -> None: ...
+
+        async def bound(self, evt: E) -> None:
+            got.append("bound")
+
+    listener(defaults)
+    listener(open_ended)
+    listener(functools.partial(wants_db, db="partial"))
+    listener(_with_a_session(wants_db))
+    listener(Handlers().bound)
+    await publish(E())
+
+    assert sorted(got) == ["bound", "defaults", "open-ended", "partial", "session"]
+
+
 class _YieldingHandler:
     async def __call__(self, evt: E) -> AsyncIterator[None]:
         yield
@@ -569,7 +672,7 @@ def _yielding_sync(evt: E) -> Iterator[None]:
 def test_listener_rejects_a_generator_function(handler: Callable[..., Any]) -> None:
     """Calling one only builds a generator: its body never ran, publish()
     returned and the outbox marked the row delivered."""
-    with pytest.raises(TypeError, match="_[Yy]ielding.* contains a 'yield'"):
+    with pytest.raises(TypeError, match=r"_[Yy]ielding.* contains a 'yield'"):
         listener(handler)
     assert _runtime._pending_listeners == []
 

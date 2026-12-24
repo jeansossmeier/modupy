@@ -114,9 +114,9 @@ see that class for what cancellation can and cannot stop. A plain ``def``
 listener rejects a timeout: its thread cannot be stopped, so the retried
 delivery would run alongside the call still running.
 
-Errors in registration (missing annotation, a timeout on a sync listener,
-etc.) raise TypeError with a message explaining what to fix; an
-out-of-range timeout raises ValueError.
+Errors in registration (missing annotation, a required parameter besides
+the event, a timeout on a sync listener, etc.) raise TypeError with a
+message explaining what to fix; an out-of-range timeout raises ValueError.
 
 ### `publish`
 

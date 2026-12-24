@@ -153,6 +153,38 @@ def test_unresolvable_string_annotation_raises_clear_error(make_fake_app) -> Non
         importlib.import_module(f"{pkg}.broken")
 
 
+@pytest.mark.parametrize("future", ["from __future__ import annotations", ""])
+def test_an_event_imported_for_type_checking_only_is_named_as_the_cause(
+    make_fake_app, future: str
+) -> None:
+    """The event type is read at run time, when that import does not exist. The
+    old advice, to define the event at module scope, was already followed."""
+    if not future and sys.version_info < (3, 14):
+        pytest.skip("an eager annotation raises Python's own NameError before 3.14")
+    pkg = make_fake_app(
+        {
+            "shipping": f"""
+                {future}
+
+                from typing import TYPE_CHECKING
+
+                from modulith import listener
+
+                if TYPE_CHECKING:
+                    from fakeapp.orders import OrderCreated
+
+                @listener
+                async def ship(event: OrderCreated) -> None: ...
+            """,
+        }
+    )
+
+    with pytest.raises(TypeError, match="'ship' annotates its event parameter") as error:
+        importlib.import_module(f"{pkg}.shipping")
+    assert "'OrderCreated'" in str(error.value)
+    assert "outside 'if TYPE_CHECKING:'" in str(error.value)
+
+
 @pytest.mark.asyncio
 async def test_type_checking_only_annotation_on_another_parameter_is_tolerated(
     make_fake_app,
