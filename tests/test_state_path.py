@@ -374,8 +374,10 @@ def test_state_file_rejects_path_races(
             changed_kind == "file" and stat.S_ISREG(info.st_mode)
         )
         if is_selected_kind:
-            # A whole stat_result: pytest's own fstat calls read its other fields.
-            return os.stat_result((info[0], info.st_ino + 1, *info[2:10]))
+            # A whole stat result: pytest's own capture reads st_size through os.fstat too.
+            fields = list(info)
+            fields[stat.ST_INO] = info.st_ino + 1
+            return os.stat_result(fields)
         return info
 
     monkeypatch.setattr(os, "fstat", changed_fstat)
