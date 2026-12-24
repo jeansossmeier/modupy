@@ -169,7 +169,7 @@ The fingerprint is the rule, the module, the file (no line number; empty for a c
 
 - edits that shift a baselined line up or down still pass;
 - a second identical import in a file that already has one is new and fails: the count is part of the ratchet;
-- moving or renaming the file, renaming a module, or anything that changes the message makes the old entry stop matching;
+- moving or renaming the file, renaming a module, or anything that changes the message makes the old entry stop matching, except that an import which now breaks the rule for fewer of its names still matches, such as one 0.13.2 recorded with more of them;
 - a missing baseline file counts as empty, so `--mode=ratchet` reports everything, like strict mode;
 - a corrupt file exits 1 with `error: baseline file .modulith-baseline.json is not valid JSON (...)` and a hint to regenerate it. Restore it from git instead: regenerating it on a branch with new violations would bake them in.
 

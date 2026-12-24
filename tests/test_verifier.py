@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from modulith import ModuleInfo, Violation, hookimpl
+from modulith import ConfigurationError, ModuleInfo, Violation, hookimpl
 from modulith.builtin import verifier
 from modulith.builtin.verifier import (
     BaselineEntry,
@@ -25,6 +25,7 @@ from modulith.builtin.verifier import (
     write_baseline,
 )
 from modulith.extract import _validate_initializers, import_closure
+from modulith.manager import create_plugin_manager
 from modulith.types import ViolationSeverity
 
 
@@ -354,6 +355,115 @@ def test_filter_against_baseline_removes_grandfathered(tmp_path: Path) -> None:
 
     assert grandfathered not in remaining
     assert new_violation in remaining
+
+
+# What 0.13.2's `modulith verify --update-baseline` wrote for _AUTH_APP: it took
+# __version__ for a private name and a Depends() class for a shared type.
+_BASELINE_0_13_2 = """\
+[
+  {
+    "count": 1,
+    "location": "fakeapp/orders/__init__.py",
+    "message_hash": "606f45db",
+    "module": "orders",
+    "rule": "no-internal-imports"
+  },
+  {
+    "count": 1,
+    "location": "fakeapp/orders/__init__.py",
+    "message_hash": "1039e052",
+    "module": "orders",
+    "rule": "use-contracts"
+  }
+]
+"""
+_AUTH_APP = {
+    "auth": "__version__ = '1'\n_salt = 'x'\n\nclass AuthService: ...\n\nclass User: ...\n",
+    "orders": """\
+from typing import Annotated
+
+from fastapi import Depends
+
+from fakeapp.auth import AuthService, User, __version__, _salt
+
+
+def me(user: User, auth: Annotated[AuthService, Depends()]) -> str:
+    return __version__ + _salt
+""",
+}
+_BUILTINS = create_plugin_manager(load_entrypoints=False)
+_AUTH_IMPORT = "from fakeapp.auth import AuthService, User, __version__, _salt\n"
+
+
+def _beyond_0_13_2_baseline(make_fake_app, tmp_path: Path, extra: str = "") -> list[str]:
+    """What the ratchet reports of ``_AUTH_APP``, with ``extra`` after its import."""
+    orders = _AUTH_APP["orders"].replace(_AUTH_IMPORT, _AUTH_IMPORT + extra)
+    make_fake_app({**_AUTH_APP, "orders": orders})
+    path = tmp_path / "baseline.json"
+    path.write_text(_BASELINE_0_13_2, encoding="utf-8")
+    violations = verifier.collect_violations([_module("auth"), _module("orders")], _BUILTINS)
+    assert len(violations) == 2 + bool(extra)
+    return [v.message for v in filter_against_baseline(violations, load_baseline(path))]
+
+
+def test_ratchet_admits_an_import_that_breaks_a_rule_for_fewer_names_than_0_13_2_said(
+    make_fake_app, tmp_path: Path
+) -> None:
+    pytest.importorskip("fastapi")
+
+    assert _beyond_0_13_2_baseline(make_fake_app, tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("extra", "reported"),
+    [
+        pytest.param(
+            "from fakeapp.auth import _salt as again\n", "imports _salt from auth", id="same-name"
+        ),
+        pytest.param("from fakeapp.auth import _key\n", "imports _key from auth", id="new-name"),
+        pytest.param(
+            "from fakeapp.auth import Role, __all__\n\n\nrole: Role\n",
+            "imports type(s) Role from auth",
+            id="new-type",
+        ),
+    ],
+)
+def test_ratchet_reports_a_second_import_beside_a_baselined_one_that_shrank(
+    make_fake_app, tmp_path: Path, extra: str, reported: str
+) -> None:
+    pytest.importorskip("fastapi")
+
+    messages = _beyond_0_13_2_baseline(make_fake_app, tmp_path, extra)
+
+    assert len(messages) == 1
+    assert reported in messages[0]
+
+
+def test_ratchet_gives_a_baselined_entry_to_the_import_that_matches_it_exactly() -> None:
+    def imports(*names: str) -> Violation:
+        return verifier._NamesViolation(
+            rule="use-contracts",
+            message=f"orders imports type(s) {', '.join(names)} from auth.",
+            module="orders",
+            location="fakeapp/orders/__init__.py:1",
+            names=names,
+            importable=("Role", "User"),
+        )
+
+    shrunk, same = imports("User"), imports("Role", "User")
+    baseline = {verifier._entry_for(same): 1}
+
+    assert filter_against_baseline([shrunk], baseline) == []
+    assert filter_against_baseline([shrunk, same], baseline) == [shrunk]
+
+
+def test_a_baseline_that_is_not_utf_8_is_a_configuration_error(tmp_path: Path) -> None:
+    """What ``> baseline.json`` writes in Windows PowerShell 5: UTF-16."""
+    path = tmp_path / "baseline.json"
+    path.write_bytes(_BASELINE_0_13_2.encode("utf-16"))
+
+    with pytest.raises(ConfigurationError, match=r"is not valid JSON .* regenerate it with"):
+        load_baseline(path)
 
 
 # ---------------------------------------------------------------------------
@@ -1244,8 +1354,6 @@ def _disable_rules(monkeypatch, *names: str) -> None:
 
 
 def _plugin_manager(*, load_builtins: bool):
-    from modulith.manager import create_plugin_manager
-
     return create_plugin_manager(
         extra_plugins=[_TeamRulePlugin()], load_entrypoints=False, load_builtins=load_builtins
     )

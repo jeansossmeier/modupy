@@ -929,7 +929,7 @@ included, everywhere verification runs (`modulith verify`, `modulith doctor` and
 the `strict_boundaries` startup check). `parse-error` cannot be disabled.
 
 The baseline file records existing violations. The verifier:
-- Passes any violation listed in the baseline (grandfathered)
+- Passes any violation listed in the baseline (grandfathered), also when the same import now breaks the rule for fewer of its names
 - Fails any new violation
 - `modulith verify --update-baseline` regenerates the file after refactoring
 
