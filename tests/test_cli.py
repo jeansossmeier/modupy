@@ -115,7 +115,7 @@ class StubStore:
 
 
 @pytest.fixture(autouse=True)
-def _reset_outbox_state():
+def _reset_outbox_state(monkeypatch):
     """Keep outbox + runtime state isolated per test.
 
     ``make_fake_app`` resets the runtime singleton, but not the outbox
@@ -134,6 +134,7 @@ def _reset_outbox_state():
     from modulith.runtime import _runtime
 
     outbox._reset_for_testing()
+    monkeypatch.setattr("modulith.cli._check_single_process_launch", lambda *_: None)
     yield
     outbox._reset_for_testing()
     _runtime._reset_for_testing()
