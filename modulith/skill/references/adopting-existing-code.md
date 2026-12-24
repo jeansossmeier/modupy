@@ -33,11 +33,11 @@ Run it from the project root. It parses the code with `ast` and imports nothing,
 $ modulith audit
 audited <project>/myapp
 readiness score: 0/100
-2 cross-module import pattern(s), 0 shared table(s)
+1 cross-module import pattern(s), 0 shared table(s)
 wrote audit report to MIGRATION.md
 ```
 
-- Without a path it audits the application package: the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. `tests/` directories are never analysed.
+- Without a path it audits the application package: the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. A `tests/` directory inside a candidate counts with it; one directly in the audited directory is skipped.
 - `modulith audit myapp` audits exactly that directory: its subdirectories are the module candidates.
 - It writes the report itself and prints only the summary above. It never replaces a report: the second run exits 1 with `error: MIGRATION.md already exists; pass --force to overwrite it or --output to write the report elsewhere.` Use `--force` to replace it or `--output audit.md` to write elsewhere.
 - Also exit 1: `path does not exist: nosuchdir`, `not a directory: myapp/main.py (pass the directory to audit)`, and an `--output` in a missing directory (`error: could not write audit report to reports/audit.md (...). Create the directory or pass a writable --output path.`).
@@ -56,7 +56,6 @@ Audited root: `myapp`
 ## Proposed Module Structure
 
 - `models` (4 files)
-- `myapp` (2 files)
 - `services` (4 files)
 - `views` (4 files)
 
@@ -64,7 +63,6 @@ Audited root: `myapp`
 
 | From | To | Count | Sample |
 | --- | --- | --- | --- |
-| `myapp` | `views` | 3 | `main.py` |
 | `views` | `services` | 3 | `views/inventory.py` |
 
 ## Shared Tables (need ownership decisions)
@@ -77,7 +75,7 @@ Audited root: `myapp`
 How to read it:
 
 - **Proposed modules** are the top-level subdirectories of the audited directory. Here they are layers, not domains: the real modules are `orders`, `payments` and `inventory`, cutting across all three. Propose the domain split to the user; the audit is a starting point, not a verdict.
-- **The row named after the package** (`myapp`) is the files at its root, such as `main.py`. They are not a module, and `main.py` may import every module's router.
+- **Files directly in the audited directory**, such as `main.py`, belong to no module and are not counted: `main.py` may import every module's router.
 - **Cross-module imports** count import statements between candidates. Imports of the contracts package (`[tool.modulith] contracts_module`, default `contracts`) are not counted.
 - **Shared tables** are table names written as literals (`Table("orders", ...)`, `__tablename__`, `ForeignKey("orders.id")`) in more than one candidate. Each needs one owning module.
 - **Listener-shaped code** lists files with a function named `on_*`, `handle_*` or `process_*`, or decorated with a name containing `receiver`, `signal`, `listener`, `connect` or `subscribe`.
@@ -93,7 +91,7 @@ audited <project>/myapp
 readiness score: n/a (no module boundaries to score; see the warning)
 0 cross-module import pattern(s), 0 shared table(s)
 wrote audit report to MIGRATION.md
-warning: only one module candidate (`myapp`) was found, so every import stays inside it and there are no boundaries to score. Run `modulith audit <dir>` on the directory whose subdirectories are your intended modules.
+warning: no module candidate was found: files directly in the audited directory belong to no module. Run `modulith audit <dir>` on the directory whose subdirectories are your intended modules.
 ```
 
 Rerun with the directory the warning asks for, or, for a flat package, decide the modules with the user and move code first (step 2).

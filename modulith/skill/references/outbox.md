@@ -178,7 +178,7 @@ Every command runs in its own process against the database in `outbox_url`. Run 
 
 | Command | Use it to | Notes |
 |---|---|---|
-| `modulith outbox status` | see how much is waiting | counts `incomplete`, `completed`, `dead-lettered` |
+| `modulith outbox status` | see how much is waiting | counts `incomplete`, `completed`, `dead-lettered`, and `no listener`: waiting rows whose listener was renamed or removed, so nothing delivers them |
 | `modulith outbox failing` | find what is failing right now | rows that failed at least once and are not dead letters yet, with last error and next retry time |
 | `modulith outbox dead-letter` | list what gave up | `--list` is the default |
 | `modulith outbox dead-letter --retry-all` | replay every dead letter after fixing the cause | each gets a fresh attempt budget |
@@ -190,6 +190,7 @@ $ modulith outbox status
 incomplete:    1
 completed:     3
 dead-lettered: 0
+no listener:   0
 
 $ modulith outbox failing
 1 failing publication(s):

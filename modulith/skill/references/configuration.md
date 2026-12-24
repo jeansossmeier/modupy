@@ -121,6 +121,7 @@ Applied to the store modupy builds from `outbox_url`. An application that calls 
 | `claim_batch_size` | `100` | integer > 0 |
 | `completion_mode` | `"update"` | `"update"` keeps delivered rows, `"delete"` removes them, `"archive"` moves them |
 | `sqlite_wal` | `false` | `true` or `false`; SQLite only, ignored elsewhere |
+| `pool_pre_ping` | `true` | `true` or `false`: test a pooled PostgreSQL or MySQL connection before each use, so a database restart fails no call |
 
 Any other key fails: `Unknown outbox_options keys: ['retry_interval']. Valid keys: [...]. Did you mean: 'retry_interval' -> 'retry_interval_seconds'?`
 
@@ -144,7 +145,7 @@ payments = ["database:refunds.requested"]   # read only with subscription_source
 
 ## `[tool.modulith.broker_options]`
 
-Read only by the broker that `broker` selects. **Keys are not validated as names: a misspelled key is silently ignored.** Copy names from the tables below. `[tool.modulith.broker]` is accepted as another spelling, but it cannot sit beside `broker = "..."`: TOML forbids one key being both.
+Read only by the broker that `broker` selects. With `shm`, `database` or `redis-streams` selected, a misspelled key or `MODULITH_BROKER_<KEY>` variable stops startup: `Unknown broker_options keys: ['state_dirr']. ... Did you mean: 'state_dirr' -> 'state_dir' (database, shm)?` `[tool.modulith.broker]` is accepted as another spelling, but it cannot sit beside `broker = "..."`: TOML forbids one key being both.
 
 Environment overrides:
 
@@ -176,6 +177,7 @@ Environment overrides:
 | `url` (or `dsn`) | unset: a SQLite file in `state_dir`, with a WARNING; refused with `production = true` | async SQLAlchemy URL; PostgreSQL or MySQL for several hosts |
 | `schema` | unset (`MODULITH_DB_SCHEMA`) | PostgreSQL schema of the `broker_*` tables |
 | `pool_size`, `max_overflow` | SQLAlchemy's; `1` and `0` on a SQLite file | connection pool |
+| `pool_pre_ping` | `true` | test a pooled PostgreSQL or MySQL connection before each use, so a database restart fails no call |
 | `busy_timeout_ms` | `250` | SQLite wait for the write lock |
 | `no_subscriber_policy` | `"error"` | publishing to a target no group subscribes to: `"error"` raises `NoSubscribersError`, `"wait"` polls, `"store"` keeps it for later groups |
 | `no_subscriber_wait_timeout_seconds`, `no_subscriber_wait_poll_interval_ms` | `30`, `100` | for `"wait"` |
@@ -199,6 +201,7 @@ Environment overrides:
 - `topology = "processes"` with `broker` unset picks `shm`, or `database` when `broker_options.url`/`dsn` or `MODULITH_BROKER_URL` is set, and logs `topology='processes' with no broker configured — defaulting to the durable SHM broker ...`. An explicit `broker = "memory"` there is refused: `topology='processes' requires a cross-process broker, but broker='memory' was explicitly configured.`
 - `production = true` with `outbox` unset: `Cannot start in production mode with the default in-memory outbox — events would be lost on restart.` Opt in with `outbox = "memory"` if that is really meant. With `broker = "database"` under `processes` and no URL: `Cannot start in production with broker='database' and no URL ...`.
 - `outbox` other than `"memory"` needs `outbox_url` (or `MODULITH_OUTBOX_URL`): workers refuse to start without it, and `modulith outbox ...` and `migrate` find nothing. With `auto_discover = false` the single process and the CLI bind no store from it.
+- In `outbox_url` and a broker URL, percent-encode `@`, `/`, `?`, `#` and `[` in the user name and password (`%40`, `%2F`, `%3F`, `%23`, `%5B`). A URL its driver would misread is refused at startup: `MODULITH_BROKER_URL cannot be read as written: ...`.
 - `own_process`, `workers` and `worker_liveness_timeout_seconds` do nothing under `topology = "single"`, so one file can serve `uvicorn` locally and `modulith run --topology processes` in production.
 - `@listener(timeout=...)` should stay below ten times `reclaim_stale_seconds` (broker) and ten times `claim_lease_seconds` (outbox). A listener still running past that may be delivered a second time beside itself.
 - `strict_boundaries = true` honours `[tool.modulith.verify] disabled_rules`: a disabled rule no longer stops the start either.
@@ -280,7 +283,7 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | `strict_boundaries = "true"` | a string is not a boolean; startup fails | `strict_boundaries = true` |
 | `[tool.modulith.outbox]` with `retry_interval_seconds` | `outbox` is the adapter name; the table is refused | `[tool.modulith.outbox_options]` |
 | `broker = "redis-streams"` plus a `[tool.modulith.broker]` table | TOML forbids one key as both; the file does not parse | `[tool.modulith.broker_options]` |
-| Trusting a `broker_options` key because startup passed | names there are not checked; `state_dirr` is ignored | copy the key from the tables above, then read the startup log |
+| Setting a `broker_options` key that only another broker reads | startup passes and the key does nothing | copy the key from the table of the broker that `broker` names |
 | `MODULITH_OWN_PROCESS=assistant` | `own_process` has no environment variable; it is ignored | `own_process = ["assistant"]` in `pyproject.toml` |
 | `configure(outbox_url=...)` in `main.py` | the CLI and every worker never run it | `outbox_url` in `pyproject.toml`, or `MODULITH_OUTBOX_URL` |
 | Leaving `package` unset because the CLI finds `[project] name` | the running app and tests detect the package from the call stack, not from that name | `package = "myapp"` |

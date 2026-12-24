@@ -345,7 +345,7 @@ Every subcommand needs a durable outbox bound in the command's own process, whic
 
 | Command | Does | Exit 1 when |
 |---|---|---|
-| `modulith outbox status` | prints `incomplete:`, `completed:` and `dead-lettered:` counts | |
+| `modulith outbox status` | prints `incomplete:`, `completed:`, `dead-lettered:` and `no listener:` counts | |
 | `modulith outbox failing` | lists events that failed and will be retried, with attempts, last error and next retry time | the store cannot list them |
 | `modulith outbox dead-letter [--list]` | lists the events whose listeners gave up | |
 | `modulith outbox dead-letter --retry-all` | runs those listeners again, inside this command | `--list` is also given |
@@ -363,7 +363,7 @@ modulith broker dead-letter [--list] [--retry-all]
 modulith broker drop-group GROUP [--target TARGET]... [--force] [--yes]
 ```
 
-- `dead-letter` lists the deliveries the broker gave up on, or resubmits them with `--retry-all`, on the `shm`, `database` and `redis-streams` brokers. On `redis-streams`, `--retry-all` skips a target whose stream has several consumer groups and exits 1 naming it.
+- `dead-letter` lists the deliveries the broker gave up on, or resubmits them with `--retry-all`, on the `shm`, `database` and `redis-streams` brokers. On `redis-streams`, `--retry-all` skips a target whose stream has several consumer groups and exits 1 naming it; it also exits 1 when it kept some dead letters back so the stream is not trimmed: run it again once the consumers catch up.
 - `drop-group` deletes a retired module's consumer group (`modulith-<module>`) with its subscriptions and undelivered messages, on `shm` and `database` only. It asks for confirmation unless `--yes` (`-y`), refuses a group a current module or a recent consumer uses unless `--force`, and with `--target` (repeatable) removes only those targets. It is destructive: run it only when the user asked for it.
 - Exit 1: the broker's local store does not exist, the broker does not support the command, the drop was refused or declined, or nothing was removed.
 
@@ -382,7 +382,7 @@ Exit 1 whatever `--force` says when the extracted module does not import on its 
 ### `modulith k8s-manifest`
 
 ```text
-modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port PORT] [--host HOST]
+modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port PORT] [--host HOST] [--force]
 ```
 
 | Option | Default | Effect |
@@ -392,13 +392,14 @@ modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port
 | `--namespace` | none | namespace for every object |
 | `--port` | `8000` | container port every worker listens on |
 | `--host` | none | Ingress host |
+| `--force` | off | replace an existing output file |
 
-One Deployment and Service per module, plus one Ingress. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. See [deployment.md](deployment.md).
+One Deployment and Service per module, plus one Ingress. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. Exit 1 too when the output file exists and `--force` is absent. See [deployment.md](deployment.md).
 
 ### `modulith openapi`
 
 ```text
-modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION]
+modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION] [--force]
 ```
 
 | Option | Default |
@@ -406,8 +407,9 @@ modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION]
 | `--output` | `openapi.json` |
 | `--title` | the package name |
 | `--api-version` | `[project] version`, else `0.0.0` |
+| `--force` | off: an existing output file is not replaced |
 
-Merges every module's routes into one OpenAPI file. It needs FastAPI, and exits 1 when no module exposes a `router`.
+Merges every module's routes into one OpenAPI file. It needs FastAPI, and exits 1 when no module exposes a `router`, or when the output file exists and `--force` is absent.
 
 ```text
 $ modulith openapi

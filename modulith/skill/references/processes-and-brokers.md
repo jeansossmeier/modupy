@@ -155,7 +155,7 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
 
    In one process `@externalized` does nothing, so it is safe to add early. The publishing module's own listeners still run once only.
 3. **Each module consumes in its own group**, `modulith-<module>` (for example `modulith-payments`). Replicas of a module share the group, so one of them handles each event.
-4. **Events travel as JSON.** Fields may be `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, a nested dataclass, a `list`, `tuple`, `set`, `frozenset` or `dict` of those. Anything else makes `publish()` raise `TypeError: cannot JSON-serialize Customer in event payload`. A payload over `max_payload_bytes` (16 MiB) is refused with a `ConfigurationError`.
+4. **Events travel as JSON.** Fields may be `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, a nested dataclass, a `list`, `tuple`, `set`, `frozenset` or `dict` of those. Anything else makes `publish()` raise `TypeError: cannot JSON-serialize Customer in event payload`, and so does an event that nests lists and dicts more than 200 deep. A payload over `max_payload_bytes` (16 MiB) is refused with a `ConfigurationError`.
 5. **Delivery is asynchronous and at least once.** `publish()` returns once the broker has the event, before any other module handled it, so a read right after a write can find the old state. Listeners must be safe to run twice.
 6. **Without the outbox, the send happens inside `publish()`**, and a broker failure raises in your caller. With the outbox and a bound session, the send is saved with your data and made after the commit ([outbox.md](outbox.md)).
 7. **A direct call into another module runs in the caller's process.** If `payments` imports and calls `orders.is_fulfilled()`, it runs against the `payments` worker's own copy of `orders`' memory. Read shared state from the database, or react to events.
@@ -204,7 +204,7 @@ max_stream_len = 100000      # or MODULITH_STREAM_MAXLEN; default 10000
 
 Options go in `[tool.modulith.broker_options]`; most also read `MODULITH_BROKER_<KEY>`, which wins. The full key list is in [configuration.md](configuration.md). What decides correctness:
 
-- **`shm`: set `state_dir`.** The default directory is derived from the package's install path, so a redeploy to a new path opens an empty store and strands undelivered events. `modulith run` warns while the default is in use (`SHM broker state_dir is not set: ...`). modupy creates the directory with mode 0700; an existing one must already be 0700 and owned by the service user.
+- **`shm`: set `state_dir`.** The default directory is derived from the package's install path, so a redeploy to a new path opens an empty store and strands undelivered events. `modulith run` warns while the default is in use (`SHM broker state_dir is not set: ...`). modupy creates the directory with mode 0700; an existing one must already be 0700 and owned by the service user. Every directory above it must belong to that user or root and not be writable by other users (a sticky one such as `/tmp` may be), or startup fails naming the directory.
 - **`shm` and a SQLite `database` broker work on one machine only.** For several machines or Kubernetes use PostgreSQL, MySQL or Redis ([deployment.md](deployment.md)).
 - **`database`:** the broker creates its `broker_*` tables on first use, or `modulith migrate --url <broker url>` creates them ahead of time. With no `url` it falls back to a local SQLite file and warns; with `production = true` that is an error. Publishing an event that no module has subscribed to raises `NoSubscribersError: database broker target '...' has no subscribers` (`no_subscriber_policy`, default `"error"`).
 - **`redis-streams`:** every stream is trimmed to `max_stream_len` entries whether or not they were consumed. Size it well above the worst backlog, or events are lost. Events are only as durable as Redis itself: turn on AOF persistence.
@@ -240,7 +240,7 @@ resubmitted 1 dead-lettered message(s)
 
 - Run both with the service's broker configuration and environment (the same `state_dir`, URL and so on). They exit 1 when the store does not exist: `error: no shm broker store at ...`.
 - `--retry-all` puts each dead letter back in its group's queue; the **running workers** deliver it. This differs from `modulith outbox dead-letter --retry-all`, which runs the listeners inside the command.
-- On `redis-streams`, `--retry-all` resubmits a target only when its stream has one consumer group, and exits 1 naming the targets it left.
+- On `redis-streams`, `--retry-all` resubmits a target only when its stream has one consumer group, and exits 1 naming the targets it left. It also stops before the stream would be trimmed, keeps the rest dead and exits 1: run it again once the consumers catch up.
 - A hanging `async def` listener blocks its delivery slot. Bound it: `@listener(timeout=30)` cancels the call after 30 seconds and counts a failed attempt. Only `async def` listeners take a timeout.
 
 ## A retired module's consumer group

@@ -39,6 +39,8 @@ modulith run → myapp.main:app on http://0.0.0.0:8000
 
 In one process this hands over to uvicorn with `--host 0.0.0.0 --port 8000 --log-level info`; `uvicorn myapp.main:app --host 0.0.0.0` is the same thing. With `--topology processes` (or `topology = "processes"` in `pyproject.toml`) it runs the supervisor, the proxy and one worker per module.
 
+Behind nginx, an ingress or a load balancer, set `FORWARDED_ALLOW_IPS` on the `modulith run` process to the address it connects from (`FORWARDED_ALLOW_IPS=127.0.0.1` for nginx on the same host). Unset, the process topology's proxy trusts `X-Forwarded-For` and `X-Forwarded-Proto` from no address, so the modules see the ingress as the client and `http` as the scheme.
+
 `modulith dev` is for development only: it binds `127.0.0.1`, reloads on change in one process, and turns boundary violations into warnings.
 
 A container image needs your package, its dependencies and its `pyproject.toml` (modupy reads `[tool.modulith]` from the nearest one at or above the working directory):
@@ -174,7 +176,7 @@ It writes, into one YAML file:
 - each container runs `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE`, `MODULITH_APP_PACKAGE`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_CONTRACTS_MODULE` and the non-secret broker options as environment variables;
 - probes on each pod: readiness `GET /health`, liveness a TCP check. There is no supervisor, no proxy and no `/_modulith/*` in this layout.
 
-Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host).
+Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host), `--force` (replace an existing output file; without it the command exits 1).
 
 Before applying:
 
@@ -193,7 +195,7 @@ Before applying:
 
 4. Build the image as above; the pods read `[tool.modulith]` from the image's `pyproject.toml`.
 
-Regenerate and roll out after adding or removing a module. A retired module's consumer group is not reported in this layout; drop it yourself ([processes-and-brokers.md](processes-and-brokers.md)).
+Regenerate with `--force` and roll out after adding or removing a module. A retired module's consumer group is not reported in this layout; drop it yourself ([processes-and-brokers.md](processes-and-brokers.md)).
 
 ## `modulith openapi`
 
@@ -204,7 +206,7 @@ skipped (no router): payments
 ```
 
 - Merges every module's routes into one OpenAPI document, with paths under `/<module>` and each schema name prefixed with `<module>_`. Use it for API portals and client generators; under the process topology no running process serves a merged document.
-- Options: `--output` (default `openapi.json`), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`).
+- Options: `--output` (default `openapi.json`), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`), `--force` (replace an existing output file; without it the command exits 1).
 - It imports your modules and needs FastAPI installed. It exits 1 when no module has a `router`, or when two modules cannot be merged (`error: could not merge OpenAPI documents: ...`).
 - It reads each module's `router`, not `main.py`, so routes defined on the app itself are absent.
 
