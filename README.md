@@ -416,6 +416,8 @@ $ curl -sX POST localhost:8000/orders \
 ```
 
 Events now cross process boundaries, so give the order a moment: until `payments` has charged it, the fulfilment route answers 404.
+An event that its own publisher also listens to does not cross: mark it `@externalized` (`from modulith import externalized`), or no other module receives it here ([Cookbook](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#8-go-process-per-module-and-externalize-an-event)).
+The proxy forwards HTTP only, so a WebSocket route answers 403 in this setup.
 
 ```bash
 $ curl -s localhost:8000/orders/ord-1/fulfilment
@@ -482,7 +484,8 @@ declare_module(
 ```
 
 Set `strict_boundaries = true` and modupy refuses to boot on any boundary violation, warnings included.
-`verify` and `--topology processes` then fail before anything starts; in a single process, call `bootstrap()` at startup ([step 2](#2-never-lose-an-event) shows where) to fail there rather than at the first `publish()`.
+`--topology processes` then fails before anything starts; in a single process, call `bootstrap()` at startup ([step 2](#2-never-lose-an-event) shows where) to fail there rather than at the first `publish()`.
+In CI, `modulith verify --fail-on-warnings` refuses the same violations; plain `verify` exits 0 on warnings.
 Single-process `modulith dev` only warns, so a violation never stops your dev server.
 
 ### 2. Never lose an event
@@ -638,7 +641,7 @@ modulith verify --update-baseline   # accepts today's violations; commit .moduli
 modulith verify --mode=ratchet      # from now on, fails only on new violations
 ```
 
-Keep `strict_boundaries` off while you adopt: with it on, `verify` fails at boot on the very violations the baseline should record.
+Keep `strict_boundaries` off while you adopt: it ignores the baseline, so the app refuses to start on the very violations the baseline records.
 [MIGRATION_GUIDE.md](https://github.com/jeansossmeier/modupy/blob/main/MIGRATION_GUIDE.md) walks through the whole move.
 
 ## Configuration
@@ -660,7 +663,7 @@ reports = 4
 ```
 
 Every setting directly under `[tool.modulith]` except the `own_process` list can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`.
-[API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists every setting and its default, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
+[API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists the top-level settings and their defaults, [the settings reference](https://github.com/jeansossmeier/modupy/blob/main/modulith/skill/references/configuration.md) every outbox and broker option, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
 
 ## CLI
 
@@ -690,7 +693,7 @@ Commands that inspect your modules find your package through `[tool.modulith].pa
 `disabled_rules = ["use-contracts"]` under `[tool.modulith.verify]` turns off boundary rules by their rule name, whether a built-in rule or one a plugin contributes, in `verify`, `doctor` and the `strict_boundaries` startup check; `parse-error` cannot be turned off.
 Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules, `verify` included, so run them only on code you trust and where your app's dependencies are installed.
 `modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
-With `strict_boundaries = true`, `verify`, `run --topology processes` and `dev --topology=processes` fail on warnings too; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
+With `strict_boundaries = true`, `run --topology processes` and `dev --topology=processes` refuse to start on warnings too, while `verify` still needs `--fail-on-warnings` for that; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
 Exit codes: 0 for success, 1 for violations or bad input, 2 for an internal error or a CLI usage error.
 
 ## Examples
@@ -743,9 +746,9 @@ Every pull request and every push to `main` runs more than 2,600 hermetic tests 
 - [docs/DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md): Docker and Kubernetes, scaling, health probes and operations
 - [docs/API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md): the public API, generated from docstrings
 - [docs/STABILITY.md](https://github.com/jeansossmeier/modupy/blob/main/docs/STABILITY.md): what is guaranteed across 0.x releases
-- [MIGRATION_GUIDE.md](https://github.com/jeansossmeier/modupy/blob/main/MIGRATION_GUIDE.md): adopting modupy in an existing codebase
+- [MIGRATION_GUIDE.md](https://github.com/jeansossmeier/modupy/blob/main/MIGRATION_GUIDE.md): adopting modupy in an existing codebase, and upgrading from an older modupy
 - [ROADMAP.md](https://github.com/jeansossmeier/modupy/blob/main/ROADMAP.md): what comes next
-- [CHANGELOG.md](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md): what changed in each release
+- [CHANGELOG.md](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md): what changed in each release; to upgrade, start with its [Upgrade notes](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md#upgrade-notes)
 
 ## Contributing
 

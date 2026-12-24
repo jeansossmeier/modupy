@@ -111,7 +111,7 @@ class OrderShipped:
     tracking_number: str
 ```
 
-Publish it from the owning module, after the module's own state is written:
+Publish it from the owning module, after the module's own state is written. Add this to the `__init__.py` that `modulith add module` wrote, above its `router` re-export, and leave `status()` until recipe 7 replaces its route:
 
 ```python
 # myapp/shipping/__init__.py
@@ -296,7 +296,7 @@ def test_tracking_needs_a_user_and_a_shipped_order(modulith_app: ModulithTestApp
 ```
 
 - Declare paths without the module prefix (`/{order_id}`, not `/shipping/{order_id}`) and mount the router at `/<module name>`.
-- A module that already has a router, such as one `modulith add module` wrote, needs only the new route and a test.
+- A module that already has a router, such as one `modulith add module` wrote, needs only the new route and a test. If the `api.py` above replaces the generated one, delete `status()` and `tests/test_shipping.py` with it: that test requests the generated `GET /shipping`.
 - Routes call their own module's public functions; for another module's data follow recipe 8. Drop `require_user` when the route is public: the example shows where such a check has to live.
 
 ## 8. Let one module use what another owns

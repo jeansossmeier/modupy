@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+**Upgrading from 0.13.2?** The [checklist](#upgrade-notes) has every step. Most projects need these:
+
+1. Run `modulith verify`: it can report errors that 0.13.2 passed.
+2. Compare your event fields with [the shapes that changed](MIGRATION_GUIDE.md#upgrading-from-0132-json-event-serializer), and let 0.13.2 deliver the stored events this release cannot read. Then upgrade consumers before producers.
+3. Fix the `broker_options` keys and `MODULITH_BROKER_*` variables that startup now refuses.
+4. Percent-encode `@`, `/`, `?`, `#` and `[` in the user names and passwords of connection URLs.
+5. On SQLite, run `modulith migrate`.
+6. Behind nginx on the same host, set `FORWARDED_ALLOW_IPS=127.0.0.1`.
+7. Add `--force` to scripts that regenerate `k8s-manifest` or `openapi` files.
+
 ### Added
 
 - `modulith init NAME [DIR]` writes a runnable starter project into a new `./NAME`, or into `DIR` (`modulith init myapp .` for the current directory, such as a fresh repository): the quickstart example (`examples/quickstart`) under your package name, with its three modules, two events, FastAPI app and tests, `[tool.modulith] package` set so a test may publish an event itself, and no database or broker to set up, plus a `.gitignore` and the AI skill below (an existing `.gitignore` or skill install is kept). It then prints the commands that install, test and run it. `--empty` leaves out the sample modules, `--install` creates `.venv` with the dependencies (`uv sync` when uv is on `PATH`, else pip), `--ci github` adds a GitHub Actions workflow that runs `modulith verify`, pytest and ruff, and `--no-skill` skips the skill. It refuses a name that is not a lowercase package name, is already importable, such as `modulith` or `json`, or is one of its dependencies, such as `modupy`, and never overwrites: an existing `./NAME`, or a `DIR` that already holds a `pyproject.toml`, `NAME`, `tests`, the workflow or a file where one of the project's directories goes, is refused before anything is written
@@ -184,6 +194,10 @@ Before you upgrade from 0.13.2, check each of these:
 11. Fix the misspelled `broker_options` keys and `MODULITH_BROKER_*` variables that startup now names (Fixed).
 12. If you pin psycopg below 3.3.9, upgrade it or set `pool_pre_ping = false` (Changed).
 13. If you ran `modulith migrate` on 0.13.2 where your application migrates with Alembic, check that its `alembic_version` table still holds your revision (Fixed).
+14. If a listener reads a `Sequence[Item]`, `Mapping` or `TypedDict` field, expect `Item` objects and typed values where 0.13.2 delivered parsed JSON (Changed).
+15. If a `pyproject.toml` above the working directory belongs to another user or is writable by others, fix that: startup refuses it (Security).
+16. If you pin pluggy below 1.4 or pytest-asyncio below 0.23.4, raise the pin (Changed).
+17. Update alerts that match error text holding a URL (below).
 
 - Boundary verification: `modulith verify` can report errors on code 0.13.2 passed: an attribute use that reaches another module's private names (`orders._orders.clear()` after `from myapp import orders`, in a module's own tests too), is an undeclared dependency, closes a cycle or uses a type only in annotations; a type imported beside a submodule whose name differs only in case and used only in annotations; and an application import in a single-file `contracts.py` or a contracts directory without `__init__.py`.
 - Boundary verification: `use-contracts` no longer flags a few rare shapes 0.13.2 flagged, where FastAPI calls nothing for the type or refuses the route. If you relied on 0.13.2 for them, check the shapes [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md#upgrading-from-0132-shapes-use-contracts-no-longer-flags) lists by hand.

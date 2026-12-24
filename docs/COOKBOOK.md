@@ -1212,13 +1212,17 @@ point and loads in any pytest run where `modupy` is installed — the
 registration. Disable it in an unrelated suite with `pytest -p
 no:modulith`.
 
-`pip install 'modupy[test]'` brings `pytest` and `pytest-asyncio`. Two settings
-finish the setup: `pythonpath = ["."]` lets your tests import your package, and
+`pip install 'modupy[test]'` brings `pytest` and `pytest-asyncio`. Three settings
+finish the setup: `pythonpath = ["."]` lets your tests import your package,
 `asyncio_mode = "auto"` lets pytest-asyncio run the `async def` test below
-without a marker:
+without a marker, and `package` names your application. Without it, a test that
+publishes an event itself is taken for the application, and no listener runs:
 
 ```toml
 # pyproject.toml
+[tool.modulith]
+package = "myapp"
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 asyncio_mode = "auto"

@@ -227,7 +227,7 @@ from typer.testing import CliRunner
 def database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     path = tmp_path / "myapp.db"
     monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{path}")
-    result = CliRunner().invoke(cli, ["migrate"])  # creates the outbox tables
+    result = CliRunner().invoke(cli, ["migrate"])  # creates only modupy's tables: create your own here too
     assert result.exit_code == 0, result.output
     return path
 

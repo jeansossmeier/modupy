@@ -16,6 +16,18 @@ modupy adoption. Steps 4-5 are optional but recommended — they are
 where the payoff is (events, then the transactional outbox). Steps 6-7
 are optional and gated on real need.
 
+**Contents**
+
+- [Step 1 — Install and audit](#step-1--install-and-audit)
+- [Step 2 — Restructure files](#step-2--restructure-files)
+- [Step 3 — Generate baseline and add CI verification](#step-3--generate-baseline-and-add-ci-verification)
+- [Step 4 — Migrate to events](#step-4--migrate-to-events-incremental-optional-but-recommended)
+- [Step 5 — Enable the transactional outbox](#step-5--enable-the-transactional-outbox-durable-at-least-once-delivery)
+- [Step 6 — Process-per-module](#step-6-optional--process-per-module-when-one-module-needs-more-cpu)
+- [Step 7 — True microservice extraction](#step-7-optional--true-microservice-extraction)
+- [Common pitfalls](#common-pitfalls), [when modupy is the wrong choice](#when-modupy-is-the-wrong-choice), [getting help](#getting-help)
+- [Upgrading modupy](#upgrading-modupy) from [0.13.2: event serializer](#upgrading-from-0132-json-event-serializer), [0.13.2: `tests` package](#upgrading-from-0132-a-tests-package-is-no-longer-a-module), [0.13.2: `use-contracts`](#upgrading-from-0132-shapes-use-contracts-no-longer-flags), [before 0.11.0](#upgrading-to-0110-sync-bound-method-listener-ids)
+
 ---
 
 ## Step 1 — Install and audit
@@ -26,7 +38,7 @@ modulith audit                 # writes MIGRATION.md (--output to change, --forc
 ```
 
 (The `cli` extra installs the `modulith` command's dependencies; the bare
-`modulith` package is import-only. Don't shell-redirect stdout onto
+`modupy` package is import-only. Don't shell-redirect stdout onto
 `MIGRATION.md` — the command already writes the full report there and
 echoes a short summary to stdout, so a redirect onto the same file
 corrupts the report it just wrote.)
@@ -117,6 +129,14 @@ suite to verify nothing broke. **At this point modupy is doing nothing
 yet — you've just reorganized files.**
 
 ## Step 3 — Generate baseline and add CI verification
+
+If your package has another name than `[project] name`, tell modupy first:
+
+```toml
+# pyproject.toml
+[tool.modulith]
+package = "app"
+```
 
 ```bash
 modulith verify --mode=ratchet --update-baseline
@@ -439,6 +459,254 @@ outbox.configure(
 ```
 
 The session binding above is the same either way.
+
+---
+
+## Step 6 (optional) — Process-per-module (when one module needs more CPU)
+
+![modulith run starts a main process holding the proxy on port 8000 and the supervisor, plus one worker process per module, connected by the built-in SHM broker](docs/images/processes.svg)
+
+When a single module starts saturating your one process — typically
+reports/analytics modules that do heavy CPU work in Python — promote
+it to its own process:
+
+```toml
+[tool.modulith]
+topology = "processes"
+
+[tool.modulith.workers]
+default = 1
+reports = 4                     # this module gets 4 worker processes
+```
+
+```bash
+modulith run app.main:app --topology=processes
+```
+
+With no broker or URL/DSN configured, process topology selects the stdlib-only
+`shm` broker. If a URL/DSN is present, it infers `database`. An explicit
+in-memory broker is a loud `ConfigurationError`, and explicit SHM rejects
+SQLAlchemy/network URLs.
+
+The supervisor spawns workers. The reverse proxy routes requests by
+URL prefix. Cross-module events flow through the configured broker: an event
+whose consumer lives in another worker routes to the broker automatically. The
+one exception is fan-out: an event consumed *both* by a local listener *and* by
+a remote worker must be marked `@externalized` (from `modulith`), or
+`@externalized(target="scheme:destination")` to pin a destination:
+
+```python
+from modulith import event, externalized
+
+@externalized          # local listeners still run; remote workers also consume
+@event
+@dataclass(frozen=True)
+class OrderPlaced:
+    order_id: str
+```
+
+Your routes need a check too, because a worker serves one module package and
+never your `main.py`:
+
+- A module with routes re-exports its `router` from `__init__.py`, because a
+  module running in its own process serves exactly that `router` under
+  `/<module>`. A listener-only module needs none. Without the re-export the
+  worker still starts, answers 404 on every `/<module>/...` path, and logs a
+  warning.
+- Declare each route without the `/<module>` prefix: the worker adds it.
+- `main.py` does not run in a worker, so its middleware, its lifespan and
+  anything else it sets up are absent there.
+
+A worker runs only the listeners owned by its own module package. Two
+listener shapes behave differently:
+
+- A listener registered outside any module import (a plugin or hook) is
+  local in every worker. A non-externalized event it handles is then never
+  routed to the broker, so a listener for that event in another worker
+  does not receive it.
+- A listener in a plain, non-package file such as `myapp/shared.py`, or in
+  a namespace folder without `__init__.py` such as `myapp/common/`, belongs
+  to the module package whose import first loads that file in each process:
+  the innermost module package on the import stack at that moment. Each
+  worker decides this on its own, so if two modules each import the file
+  directly, both workers run the listener, once each per broker delivery.
+  If your module imports a sibling (`from myapp import orders`) whose import
+  loads the file first, your module's own later import of the file does not
+  make your worker run it. If your application package's `__init__.py` or
+  the contracts package loads the file first, no module owns it and it
+  behaves like a plugin listener: every worker runs it. To run such a
+  listener in exactly one module's worker, define it inside that module
+  package.
+
+Keep listeners inside module packages, and mark an event `@externalized`
+when modules in other workers handle it.
+
+Direct cross-module function calls you have left still run, but not where
+they did. A worker imports the module it calls, so the callee runs inside the
+caller's worker, not in the callee module's own worker, and it sees that
+process's copy of the callee's in-memory state: a cache or a setting that the
+callee's own routes change in its worker never reaches the caller. That is the
+cliff `modulith doctor` was warning about. Migrate such calls to events first.
+
+### Local SHM state and durability
+
+The default `shm` adapter is local-host only. SQLite—not the mmap ring—is
+authoritative for every publication, delivery, retry, and acknowledgement.
+Every successful publish is committed before the ring receives its advisory
+sequence hint. `synchronous=NORMAL` survives application, worker, supervisor,
+and process restart on the same disk; set `sqlite_synchronous = "FULL"` when
+the last commits must survive OS failure or power loss.
+
+Delivery is at-least-once. A crash after a listener returns but before its ack
+commits can deliver the event again, so make listeners idempotent. Every
+publication, including one every group has acked, is retained for
+`orphan_retention_seconds` (default one hour) and replayed to groups that
+subscribe before expiry, while the store has room below its publish budget.
+
+Set the paths and limits under `[tool.modulith.broker_options]`:
+
+```toml
+[tool.modulith.broker_options]
+state_dir = "/private/app-state"
+sqlite_path = "broker.db"
+hint_path = "broker.hints"
+max_payload_bytes = 16777216
+max_store_bytes = 1073741824
+```
+
+Defaults are absolute, package-namespaced paths in the platform's per-user
+state directory (`0700` directories and `0600` files on POSIX).
+`max_payload_bytes` defaults to 16 MiB (maximum 1,000,000,000 bytes) and rejects oversized
+messages before a publish transaction. `max_store_bytes` defaults to 1 GiB
+(maximum 1 TiB) and bounds what publishes add to `broker.db`: publishes are
+refused a small consumer reserve below it. Consumer writes can grow the file
+past it while they drain work the store already holds, and the `-wal` file is
+not counted. A subscribe replay stops short of the publish budget and logs a
+WARNING with the group, the target, and the counts of publications it replayed
+and skipped. Draining the replayed rows can still take the store past the
+budget, as any consumer write can (error text, dead letters, and mark-mode
+completions grow rows); publishes are then refused until prune frees pages or
+`max_store_bytes` is raised. Environment overrides are
+`MODULITH_BROKER_MAX_PAYLOAD_BYTES` and `MODULITH_BROKER_MAX_STORE_BYTES`.
+
+For cross-host delivery, explicitly configure Redis Streams
+(`modupy[redis]`) or a networked `database` URL.
+
+---
+
+## Step 7 (optional) — True microservice extraction
+
+When organizational reasons (separate team, separate deployment
+cadence, regulatory isolation) demand it, extract a module to its own
+service:
+
+1. The contracts module becomes a versioned shared library
+2. The module gets its own repo, its own deploy pipeline
+3. The remaining monolith publishes to a broker; the new service consumes
+4. Database split happens here — usually the hardest part
+
+`modulith extract <module>` scaffolds step 1-3's plumbing — it copies the
+module, its contracts and the package-level helpers they import into a
+standalone service tree with a generated wheel-buildable `pyproject.toml`,
+`Dockerfile`, `.env.example` and `README.md` — but it refuses (exit 1,
+overridable with `--force`) when the module still shares a table with
+another module, since that's exactly the coupling a process split can't
+paper over. It refuses on the same terms when the module itself still breaks
+a boundary rule, when it imports another module, or when the shared-table
+scan could not parse a file. A baselined violation counts: it would still
+break the extracted service. If a `ForeignKey("table.col")` string literal
+exists somewhere in your codebase pointing at a table another module owns,
+`modulith verify` surfaces it as a `data-ownership` warning; run `modulith
+verify --update-baseline` to grandfather existing findings the same way you
+would any other ratcheted violation (Step 3). That silences CI only:
+`modulith extract` still stops at them, so work through them before
+extracting, or pass `--force` and fix them afterwards.
+
+`modulith extract orders` runs these checks, in this order:
+
+```mermaid
+flowchart LR
+    A["modulith extract orders"] --> B{"Blockers found<br>and no --force?"}
+    B -->|"no"| C{"Output and source<br>paths safe?"}
+    C -->|"yes"| D["Build in a<br>staging directory"]
+    D --> E{"Staged module<br>imports cleanly?"}
+    E -->|"yes"| F["Move staging<br>to the output"]
+    B -->|"yes"| X["Exit 1"]
+    C -->|"no, --force<br>cannot help"| X
+    E -->|"no, --force<br>cannot help"| X
+```
+
+Extraction imports the configured application and module packages, so run it
+only against trusted source. It stages output before publishing it and rejects
+non-empty targets, output symlinks, output inside the source package, and
+any symlink in the copied source; `--force` does not bypass these path safety
+rules. Before publishing, it imports the staged module in a fresh interpreter
+and fails if that import fails or loads code from the source tree outside the
+extracted service; `--force` does not bypass that check either, so a
+module-level import of another module fails even with `--force`. A package
+beside the app, such as a sibling library in the same repository, passes that
+check when its installed distribution is listed in the source project's
+`[project].dependencies`: the extracted service installs it instead of copying it.
+
+modupy doesn't do the database split for you (that's a real data
+migration project) but the contracts module, the events, and now
+`modulith extract` give you the API boundary and the scaffolding. You're
+extracting infrastructure, not code.
+
+---
+
+## Common pitfalls
+
+**"We restructured but the verifier shows hundreds of violations."**
+That's expected for a real codebase. Don't try to fix them all in one
+PR. Generate the baseline, ratchet, fix one or two per sprint.
+
+**"The outbox is dispatching duplicates."** It's at-least-once
+delivery — listeners must be idempotent. The fix is listener-side, not
+outbox-side. Use deterministic IDs and `INSERT ... ON CONFLICT DO NOTHING`
+patterns or check-then-act with an idempotency key.
+
+**"Sync FastAPI views can't await publish()."** Use `publish_sync()`.
+It dispatches on its own background loop, so it works from a sync view or a
+script, but it raises `RuntimeError` when called on an event loop's own thread
+(use `await publish()` there).
+It blocks until dispatch completes, bounded by its `timeout` keyword
+(seconds, default 30.0) — on expiry the dispatch is cancelled and the
+call raises `TimeoutError`; pass `timeout=None` to disable the bound.
+Sync `@listener` functions are also accepted — they run in the event
+loop's executor.
+
+**"Tests are flaky after adding modupy."** Request the `modulith_app` fixture
+in the flaky tests: it gives each test a fresh modupy runtime and resets it
+afterwards. Any install of modupy registers the pytest plugin, but a fixture
+only applies to a test that asks for it. `pip install 'modupy[test]'` adds
+pytest and pytest-asyncio.
+
+**"The audit tool's proposed structure looks wrong."** It's a
+heuristic. Override it. The point is to start a conversation, not
+prescribe a structure. Your team knows your domain.
+
+---
+
+## When modupy is the wrong choice
+
+Skip modupy if:
+- You're a solo developer on a small app — you don't have enough
+  structural pain for the abstraction to pay off
+- You're already on microservices — coming back to a monolith is rare
+  and the migration cost would dwarf the benefit
+- Your team is fully sync — the outbox requires async DB integration
+- You have no events anywhere yet and aren't willing to introduce them
+  — modupy is fundamentally event-driven; without that, you're just
+  using folders and getting almost no benefit
+
+If two or more of these apply, modupy is probably architecture for
+its own sake. FastAPI plus folders plus discipline goes further than
+people give it credit for.
+
+---
+
+## Upgrading modupy
 
 ### Upgrading to 0.11.0: sync bound-method listener ids
 
@@ -764,252 +1032,6 @@ app's code. Check these by hand if you relied on 0.13.2 for them:
   function defining the route; a stdlib dataclass's or `NamedTuple`'s field
   naming a marker imported after the class; with FastAPI before 0.163, a
   `field` that only `from fastapi.params import *` would bind.
-
----
-
-## Step 6 (optional) — Process-per-module (when one module needs more CPU)
-
-![modulith run starts a main process holding the proxy on port 8000 and the supervisor, plus one worker process per module, connected by the built-in SHM broker](docs/images/processes.svg)
-
-When a single module starts saturating your one process — typically
-reports/analytics modules that do heavy CPU work in Python — promote
-it to its own process:
-
-```toml
-[tool.modulith]
-topology = "processes"
-
-[tool.modulith.workers]
-default = 1
-reports = 4                     # this module gets 4 worker processes
-```
-
-```bash
-modulith run app.main:app --topology=processes
-```
-
-With no broker or URL/DSN configured, process topology selects the stdlib-only
-`shm` broker. If a URL/DSN is present, it infers `database`. An explicit
-in-memory broker is a loud `ConfigurationError`, and explicit SHM rejects
-SQLAlchemy/network URLs.
-
-The supervisor spawns workers. The reverse proxy routes requests by
-URL prefix. Cross-module events flow through the configured broker: an event
-whose consumer lives in another worker routes to the broker automatically. The
-one exception is fan-out: an event consumed *both* by a local listener *and* by
-a remote worker must be marked `@externalized` (from `modulith`), or
-`@externalized(target="scheme:destination")` to pin a destination:
-
-```python
-from modulith import event, externalized
-
-@externalized          # local listeners still run; remote workers also consume
-@event
-@dataclass(frozen=True)
-class OrderPlaced:
-    order_id: str
-```
-
-Your routes need a check too, because a worker serves one module package and
-never your `main.py`:
-
-- A module with routes re-exports its `router` from `__init__.py`, because a
-  module running in its own process serves exactly that `router` under
-  `/<module>`. A listener-only module needs none. Without the re-export the
-  worker still starts, answers 404 on every `/<module>/...` path, and logs a
-  warning.
-- Declare each route without the `/<module>` prefix: the worker adds it.
-- `main.py` does not run in a worker, so its middleware, its lifespan and
-  anything else it sets up are absent there.
-
-A worker runs only the listeners owned by its own module package. Two
-listener shapes behave differently:
-
-- A listener registered outside any module import (a plugin or hook) is
-  local in every worker. A non-externalized event it handles is then never
-  routed to the broker, so a listener for that event in another worker
-  does not receive it.
-- A listener in a plain, non-package file such as `myapp/shared.py`, or in
-  a namespace folder without `__init__.py` such as `myapp/common/`, belongs
-  to the module package whose import first loads that file in each process:
-  the innermost module package on the import stack at that moment. Each
-  worker decides this on its own, so if two modules each import the file
-  directly, both workers run the listener, once each per broker delivery.
-  If your module imports a sibling (`from myapp import orders`) whose import
-  loads the file first, your module's own later import of the file does not
-  make your worker run it. If your application package's `__init__.py` or
-  the contracts package loads the file first, no module owns it and it
-  behaves like a plugin listener: every worker runs it. To run such a
-  listener in exactly one module's worker, define it inside that module
-  package.
-
-Keep listeners inside module packages, and mark an event `@externalized`
-when modules in other workers handle it.
-
-Direct cross-module function calls you have left still run, but not where
-they did. A worker imports the module it calls, so the callee runs inside the
-caller's worker, not in the callee module's own worker, and it sees that
-process's copy of the callee's in-memory state: a cache or a setting that the
-callee's own routes change in its worker never reaches the caller. That is the
-cliff `modulith doctor` was warning about. Migrate such calls to events first.
-
-### Local SHM state and durability
-
-The default `shm` adapter is local-host only. SQLite—not the mmap ring—is
-authoritative for every publication, delivery, retry, and acknowledgement.
-Every successful publish is committed before the ring receives its advisory
-sequence hint. `synchronous=NORMAL` survives application, worker, supervisor,
-and process restart on the same disk; set `sqlite_synchronous = "FULL"` when
-the last commits must survive OS failure or power loss.
-
-Delivery is at-least-once. A crash after a listener returns but before its ack
-commits can deliver the event again, so make listeners idempotent. Every
-publication, including one every group has acked, is retained for
-`orphan_retention_seconds` (default one hour) and replayed to groups that
-subscribe before expiry, while the store has room below its publish budget.
-
-Set the paths and limits under `[tool.modulith.broker_options]`:
-
-```toml
-[tool.modulith.broker_options]
-state_dir = "/private/app-state"
-sqlite_path = "broker.db"
-hint_path = "broker.hints"
-max_payload_bytes = 16777216
-max_store_bytes = 1073741824
-```
-
-Defaults are absolute, package-namespaced paths in the platform's per-user
-state directory (`0700` directories and `0600` files on POSIX).
-`max_payload_bytes` defaults to 16 MiB (maximum 1,000,000,000 bytes) and rejects oversized
-messages before a publish transaction. `max_store_bytes` defaults to 1 GiB
-(maximum 1 TiB) and bounds what publishes add to `broker.db`: publishes are
-refused a small consumer reserve below it. Consumer writes can grow the file
-past it while they drain work the store already holds, and the `-wal` file is
-not counted. A subscribe replay stops short of the publish budget and logs a
-WARNING with the group, the target, and the counts of publications it replayed
-and skipped. Draining the replayed rows can still take the store past the
-budget, as any consumer write can (error text, dead letters, and mark-mode
-completions grow rows); publishes are then refused until prune frees pages or
-`max_store_bytes` is raised. Environment overrides are
-`MODULITH_BROKER_MAX_PAYLOAD_BYTES` and `MODULITH_BROKER_MAX_STORE_BYTES`.
-
-For cross-host delivery, explicitly configure Redis Streams
-(`modupy[redis]`) or a networked `database` URL.
-
----
-
-## Step 7 (optional) — True microservice extraction
-
-When organizational reasons (separate team, separate deployment
-cadence, regulatory isolation) demand it, extract a module to its own
-service:
-
-1. The contracts module becomes a versioned shared library
-2. The module gets its own repo, its own deploy pipeline
-3. The remaining monolith publishes to a broker; the new service consumes
-4. Database split happens here — usually the hardest part
-
-`modulith extract <module>` scaffolds step 1-3's plumbing — it copies the
-module, its contracts and the package-level helpers they import into a
-standalone service tree with a generated wheel-buildable `pyproject.toml`,
-`Dockerfile`, `.env.example` and `README.md` — but it refuses (exit 1,
-overridable with `--force`) when the module still shares a table with
-another module, since that's exactly the coupling a process split can't
-paper over. It refuses on the same terms when the module itself still breaks
-a boundary rule, when it imports another module, or when the shared-table
-scan could not parse a file. A baselined violation counts: it would still
-break the extracted service. If a `ForeignKey("table.col")` string literal
-exists somewhere in your codebase pointing at a table another module owns,
-`modulith verify` surfaces it as a `data-ownership` warning; run `modulith
-verify --update-baseline` to grandfather existing findings the same way you
-would any other ratcheted violation (Step 3). That silences CI only:
-`modulith extract` still stops at them, so work through them before
-extracting, or pass `--force` and fix them afterwards.
-
-`modulith extract orders` runs these checks, in this order:
-
-```mermaid
-flowchart LR
-    A["modulith extract orders"] --> B{"Blockers found<br>and no --force?"}
-    B -->|"no"| C{"Output and source<br>paths safe?"}
-    C -->|"yes"| D["Build in a<br>staging directory"]
-    D --> E{"Staged module<br>imports cleanly?"}
-    E -->|"yes"| F["Move staging<br>to the output"]
-    B -->|"yes"| X["Exit 1"]
-    C -->|"no, --force<br>cannot help"| X
-    E -->|"no, --force<br>cannot help"| X
-```
-
-Extraction imports the configured application and module packages, so run it
-only against trusted source. It stages output before publishing it and rejects
-non-empty targets, output symlinks, output inside the source package, and
-any symlink in the copied source; `--force` does not bypass these path safety
-rules. Before publishing, it imports the staged module in a fresh interpreter
-and fails if that import fails or loads code from the source tree outside the
-extracted service; `--force` does not bypass that check either, so a
-module-level import of another module fails even with `--force`. A package
-beside the app, such as a sibling library in the same repository, passes that
-check when its installed distribution is listed in the source project's
-`[project].dependencies`: the extracted service installs it instead of copying it.
-
-modupy doesn't do the database split for you (that's a real data
-migration project) but the contracts module, the events, and now
-`modulith extract` give you the API boundary and the scaffolding. You're
-extracting infrastructure, not code.
-
----
-
-## Common pitfalls
-
-**"We restructured but the verifier shows hundreds of violations."**
-That's expected for a real codebase. Don't try to fix them all in one
-PR. Generate the baseline, ratchet, fix one or two per sprint.
-
-**"The outbox is dispatching duplicates."** It's at-least-once
-delivery — listeners must be idempotent. The fix is listener-side, not
-outbox-side. Use deterministic IDs and `INSERT ... ON CONFLICT DO NOTHING`
-patterns or check-then-act with an idempotency key.
-
-**"Sync FastAPI views can't await publish()."** Use `publish_sync()`.
-It dispatches on its own background loop, so it works from a sync view or a
-script, but it raises `RuntimeError` when called on an event loop's own thread
-(use `await publish()` there).
-It blocks until dispatch completes, bounded by its `timeout` keyword
-(seconds, default 30.0) — on expiry the dispatch is cancelled and the
-call raises `TimeoutError`; pass `timeout=None` to disable the bound.
-Sync `@listener` functions are also accepted — they run in the event
-loop's executor.
-
-**"Tests are flaky after adding modupy."** Request the `modulith_app` fixture
-in the flaky tests: it gives each test a fresh modupy runtime and resets it
-afterwards. Any install of modupy registers the pytest plugin, but a fixture
-only applies to a test that asks for it. `pip install 'modupy[test]'` adds
-pytest and pytest-asyncio.
-
-**"The audit tool's proposed structure looks wrong."** It's a
-heuristic. Override it. The point is to start a conversation, not
-prescribe a structure. Your team knows your domain.
-
----
-
-## When modupy is the wrong choice
-
-Skip modupy if:
-- You're a solo developer on a small app — you don't have enough
-  structural pain for the abstraction to pay off
-- You're already on microservices — coming back to a monolith is rare
-  and the migration cost would dwarf the benefit
-- Your team is fully sync — the outbox requires async DB integration
-- You have no events anywhere yet and aren't willing to introduce them
-  — modupy is fundamentally event-driven; without that, you're just
-  using folders and getting almost no benefit
-
-If two or more of these apply, modupy is probably architecture for
-its own sake. FastAPI plus folders plus discipline goes further than
-people give it credit for.
-
----
 
 ## Getting help
 

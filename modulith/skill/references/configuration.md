@@ -43,7 +43,7 @@ Rules that decide what is actually read:
   [tool.modulith.outbox] is not a valid subtable: `outbox` is the scalar adapter name (e.g. outbox = "postgres"). Put outbox tuning in [tool.modulith.outbox_options] instead.
   ```
 
-  Not checked, so a typo there is ignored without a word: the keys inside `[tool.modulith.broker_options]`, every key of `[tool.modulith.verify]` except `disabled_rules`, and a subtable name close to no known one. A `pyproject.toml` that does not parse is an error, never a silent fallback to defaults.
+  Not checked, so a typo there is ignored without a word: the keys inside `[tool.modulith.broker_options]` of a third-party broker or while no broker is in use, every key of `[tool.modulith.verify]` except `disabled_rules`, and a subtable name close to no known one. A `pyproject.toml` that does not parse is an error, never a silent fallback to defaults.
 
 `configure()` is for values computed at startup:
 
@@ -179,6 +179,7 @@ Environment overrides:
 | `pool_size`, `max_overflow` | SQLAlchemy's; `1` and `0` on a SQLite file | connection pool |
 | `pool_pre_ping` | `true` | test a pooled PostgreSQL or MySQL connection before each use, so a database restart fails no call |
 | `busy_timeout_ms` | `250` | SQLite wait for the write lock |
+| `retention_count` | unset | also keep only the newest N finished rows per target and group |
 | `no_subscriber_policy` | `"error"` | publishing to a target no group subscribes to: `"error"` raises `NoSubscribersError`, `"wait"` polls, `"store"` keeps it for later groups |
 | `no_subscriber_wait_timeout_seconds`, `no_subscriber_wait_poll_interval_ms` | `30`, `100` | for `"wait"` |
 | `orphan_replay_policy` | `"ttl_all_groups"` | for `"store"`: also `"first_groups"`, `"expected_groups"` |
@@ -283,7 +284,7 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | `strict_boundaries = "true"` | a string is not a boolean; startup fails | `strict_boundaries = true` |
 | `[tool.modulith.outbox]` with `retry_interval_seconds` | `outbox` is the adapter name; the table is refused | `[tool.modulith.outbox_options]` |
 | `broker = "redis-streams"` plus a `[tool.modulith.broker]` table | TOML forbids one key as both; the file does not parse | `[tool.modulith.broker_options]` |
-| Setting a `broker_options` key that only another broker reads | startup passes and the key does nothing | copy the key from the table of the broker that `broker` names |
+| Setting a `broker_options` key that only another broker reads | startup stops: `Unknown broker_options keys for broker='shm': ['pool_size']`; as a `MODULITH_BROKER_<KEY>` variable it is ignored without a word | copy the key from the table of the broker that `broker` names |
 | `MODULITH_OWN_PROCESS=assistant` | `own_process` has no environment variable; it is ignored | `own_process = ["assistant"]` in `pyproject.toml` |
 | `configure(outbox_url=...)` in `main.py` | the CLI and every worker never run it | `outbox_url` in `pyproject.toml`, or `MODULITH_OUTBOX_URL` |
 | Leaving `package` unset because the CLI finds `[project] name` | the running app and tests detect the package from the call stack, not from that name | `package = "myapp"` |

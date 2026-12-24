@@ -12,11 +12,29 @@ This guide covers scaling modupy from a single-process monolith to a distributed
 | Modules on several hosts or Kubernetes pods | Process-per-module with a Postgres or MySQL `database` broker, or Redis Streams | [C. Postgres Broker](#c-postgres-broker-advanced), [B. Redis Streams Broker](#b-redis-streams-broker), [Broker Comparison](#reference-broker-comparison) |
 | One module as its own service | `modulith extract` | [Migration Path](#migration-path-monolith--processes--microservices) |
 
+**I want to…**
+
+| Task | Go to |
+|---|---|
+| put nginx or a load balancer in front | [Behind nginx or a load balancer](#behind-nginx-or-a-load-balancer) |
+| pass the database URL and its password | [Durable Single-Process](#durable-single-process-outbox-pattern) (`MODULITH_OUTBOX_URL`) |
+| run it in Docker | [Docker Deployment](#docker-deployment) |
+| run one pod per module on Kubernetes | [Process-Per-Module: Generated Manifests](#process-per-module-generated-manifests) |
+| give a busy module more processes | [Horizontal Scaling](#horizontal-scaling-add-more-workers) |
+| add health probes | [Health Checks and Monitoring](#health-checks-and-monitoring) |
+| find out why an event did not arrive | [Events Not Delivered](#events-not-delivered) |
+| replay a dead letter | outbox: `modulith outbox dead-letter --retry-all`; broker: [Recovering from Broker Failure](#recovering-from-broker-failure) |
+| remove or rename a module | [Retiring a Module](#retiring-a-module) |
+| look up an error message | [Look up an error message](#look-up-an-error-message) |
+| look up a setting | [every setting and its default](../modulith/skill/references/configuration.md) |
+| upgrade modupy | [Upgrade notes](../CHANGELOG.md#upgrade-notes) |
+
 **Contents**
 
 - [Single-Process Monolith (Default)](#single-process-monolith-default)
 - [Durable Single-Process (Outbox Pattern)](#durable-single-process-outbox-pattern), with [Reference: outbox details](#reference-outbox-details) and [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock)
 - [Process-Per-Module Topology](#process-per-module-topology)
+  - [Behind nginx or a load balancer](#behind-nginx-or-a-load-balancer)
   - [Default Broker: `shm`](#default-broker-shm)
   - [A. SQLite Database Broker (Zero Infrastructure)](#a-sqlite-database-broker-zero-infrastructure)
   - [B. Redis Streams Broker](#b-redis-streams-broker)
@@ -30,7 +48,7 @@ This guide covers scaling modupy from a single-process monolith to a distributed
 - [Health Checks and Monitoring](#health-checks-and-monitoring)
 - [Operational Playbooks](#operational-playbooks)
 - [Migration Path: Monolith → Processes → Microservices](#migration-path-monolith--processes--microservices), with [What `modulith extract` copies and checks](#what-modulith-extract-copies-and-checks)
-- [Troubleshooting](#troubleshooting), with [URLs in error messages](#urls-in-error-messages)
+- [Troubleshooting](#troubleshooting): [Look up an error message](#look-up-an-error-message), [Events Not Delivered](#events-not-delivered), [Worker Crash Loop](#worker-crash-loop), [URLs in error messages](#urls-in-error-messages)
 - [Reference: Supervisor, Proxy, and Boundary Environment Variables](#reference-supervisor-proxy-and-boundary-environment-variables)
 - [Reference: Broker Comparison](#reference-broker-comparison)
 - [Next Steps](#next-steps)
@@ -85,7 +103,7 @@ middleware and this outbox wiring are absent from every worker. A login check ke
 `modulith dev` import `main.py` once, in a short-lived process before any worker
 starts, and log a startup warning naming the middleware, dependencies and
 exception handlers the app adds (not its lifespan); an import still going after
-5 seconds skips the warning. The check runs only once it is on the module's
+5 seconds skips the warning. Put the login check on the module's own
 `router`, as the README's layout rules show. Set `outbox_url` (below)
 so each worker binds the store itself. A worker whose `outbox` is not
 `"memory"` refuses to start with a `ConfigurationError` when neither
@@ -383,8 +401,8 @@ no `--url`.
 
 ```bash
 modulith outbox status              # pending events
-modulith outbox retry <event-id>    # retry a failed event
-modulith outbox purge               # remove delivered events
+modulith outbox retry <publication-id>  # retry a failed event, by the id `failing` prints
+modulith outbox purge               # remove events delivered over 30 days ago (--older-than)
 modulith outbox failing             # events still being retried: attempts, last error, next retry
 modulith outbox dead-letter         # inspect stuck events
 ```
@@ -736,19 +754,51 @@ Split modules across separate worker processes for independent scaling, deployme
 export MODULITH_ACTUATOR_TOKEN="$(openssl rand -hex 32)"
 ```
 
+### Behind nginx or a load balancer
+
+nginx on the same host, in front of `--topology processes`:
+
+```bash
+FORWARDED_ALLOW_IPS=127.0.0.1 modulith run myapp.main:app --topology processes --host 127.0.0.1
+```
+
+```nginx
+server {
+    listen 80;                             # 443 ssl in production
+    client_max_body_size 10m;              # nginx's default is 1m; modupy's own cap is 10 MiB
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;           # longer than your slowest response or quiet stream
+    }
+
+    location /_modulith/ {
+        return 404;                        # keep the health endpoints off the public port
+    }
+}
+```
+
 **Forwarding headers.** The reverse proxy overwrites `X-Forwarded-For`,
 `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-Port` from the
 connection it accepted, and strips any client-supplied `Forwarded` or
 `X-Real-IP` — a client cannot spoof its own IP, scheme, host, or port to a
 worker. Behind a TLS-terminating ingress or load balancer, this means the
 proxy itself sees the ingress as the client unless you configure trust: set
-uvicorn's `FORWARDED_ALLOW_IPS` (env var, e.g. the ingress CIDR or `*` when
-the proxy is reachable only through the ingress) **on the proxy process only**
+uvicorn's `FORWARDED_ALLOW_IPS` (env var: the ingress's address or CIDR, such
+as `10.0.0.0/8`) **on the proxy process only**
 so `request.client`/scheme reflect the real client before this overwrite runs.
 Unset, the proxy trusts these headers from no address, 127.0.0.1 included
 (uvicorn's own default trusts it), so a client reaching the proxy through an
 SSH tunnel or `kubectl port-forward` cannot spoof them either; an nginx on the
 same host that sets them needs `FORWARDED_ALLOW_IPS=127.0.0.1`.
+Do not set it to `*`: that takes the first address in `X-Forwarded-For`, which
+the client itself writes when the ingress appends to the header, as nginx's
+`$proxy_add_x_forwarded_for` does.
 Workers run with the default `FORWARDED_ALLOW_IPS` and trust forwarded headers
 only from the local proxy at 127.0.0.1.
 `X-Forwarded-Port` is the port the proxy's socket accepted the connection on,
@@ -760,6 +810,8 @@ port, not the public one the client used; build public URLs from
 on every path, the actuator included, and no worker sees the request.
 
 **Request targets.** The proxy forwards the path to the matched module's worker without decoding it, so an encoded `%2F` stays one segment. httpx percent-encodes a few characters on the way out (`"`, `<`, `>`, `` ` ``, `{`, `}`), which leaves the decoded path unchanged. The proxy answers `400` for a request-target, as the server's HTTP parser presented it, that does not start with `/` or that contains a `.` or `..` path segment, literal or percent-encoded, and contacts no worker for it. It connects to each worker's loopback port directly and ignores `HTTP_PROXY`, `ALL_PROXY` and related proxy variables in its environment.
+
+**WebSockets.** The proxy forwards HTTP only: a WebSocket handshake gets `403`. A module with WebSocket routes needs the single-process setup.
 
 **Query strings in logs.** The `modulith.proxy` logger never logs query strings, and neither do the other lines that name a request target. On the proxy and on every worker, each uvicorn access line (`INFO`) keeps the client, method, path, HTTP version and status and drops the request target from its first `?` on, so a token passed as a query parameter does not reach the logs. A WebSocket handshake line (`"WebSocket …" [accepted]`, `403` or a rejection status) loses its query string the same way. The proxy forwards through httpx, whose `HTTP Request: GET <url> "HTTP/1.1 200 OK"` line (`INFO`, one per forwarded request and per readiness probe) also loses its query string, in the process that runs the proxy. A worker the generated Kubernetes manifests or the Dockerfile from `modulith extract` start gets the same filters, because the worker app installs them itself. Without `--topology processes`, `modulith run` and `modulith dev` start plain uvicorn on your own application and leave its logs as they are. `modulith run --log-level warning` switches all of these lines off, together with every other `INFO` line.
 
@@ -1585,7 +1637,7 @@ In `--topology processes` the reverse proxy exposes three actuator routes — `/
 
 | `actuator_mode` | Behaviour |
 |---|---|
-| `auto` (default) | Open only on a loopback, non-production bind. On any other bind — including the default `0.0.0.0` — a token is required: with one the routes are token-guarded, without one they are not mounted at all and startup logs a warning. |
+| `auto` (default) | Open only on a loopback, non-production bind. On any other bind — including the default `0.0.0.0` — a token is required: with one the routes are token-guarded, without one they are not mounted at all and startup logs a warning. A proxy on the same host makes every request look local: with nginx in front of `--host 127.0.0.1`, block `/_modulith/` there or use `token`. |
 | `token` | Token always mandatory, loopback included; the supervisor refuses to start without one. |
 | `open` | No authentication. Anyone who can reach the port reads your topology and health. |
 | `disabled` | Routes are not mounted at all — the right choice when you do not use `/_modulith/*`. Health probes then have nothing to call. |
@@ -1812,17 +1864,17 @@ modupy configures no exporter. Set up an OpenTelemetry tracer provider in your a
 
 ### Adding a New Module
 
-1. Create the subpackage: `myapp/my_module/__init__.py`
+1. Run `modulith add module my_module`: it writes the package, a router and a test, and mounts the router in `main.py`. By hand, create `myapp/my_module/__init__.py`; a module with routes re-exports its `router` there
 2. Optionally add a manifest: `myapp/my_module/_manifest.py`
 3. Restart: in single-process, restart the app; in topology mode, restart `modulith run`, because it derives its workers and proxy routes once at startup, so a module added later has no worker to restart (under Kubernetes, regenerate the manifests with `modulith k8s-manifest --force`, which replaces the earlier file, and roll them out)
 
 ### Retiring a Module
 
-1. Remove listeners via `@listener` markers (existing events are no-longer-delivered)
-2. Stop publishing events to that module
-3. Run outstanding events via `modulith outbox retry` if needed
-4. Delete the subpackage
-5. Restart
+1. While the module still runs, let its events finish: `modulith outbox failing`, `modulith outbox dead-letter` and `modulith broker dead-letter` must list none of its listeners. Fix the cause, then replay with `modulith outbox retry <publication-id>` or `--retry-all`
+2. Remove the publishes that only this module listens to
+3. Delete the subpackage, its router mount in `main.py`, and its name in `[tool.modulith]` (`workers`, `own_process`)
+4. Restart
+5. Check `modulith outbox status`: rows under `no listener:` are left over from this module and are never delivered. Bring its listener back to deliver them
 6. Drop the retired module's broker consumer group (`modulith-<module>`; a
    renamed module leaves its old name's group behind the same way). Its
    consumer served the group until step 5, so for 24 hours after that the
@@ -2035,6 +2087,10 @@ crash charges only the message that caused it. A crash in the moment between
 a read and that reset still charges the batch once. A charge logs a WARNING,
 and a dead letter, by reclaim or by a failed last attempt, logs an ERROR, both
 naming the message, event type, target and group.
+Under `modulith run --topology processes` that ERROR prints as `WARNING:`
+unless your package configures logging when it is imported
+(`logging.basicConfig()` in `myapp/__init__.py`), so match alerts on
+`dead-lettered after`, not on the level.
 Messages of another module hosted in the
 same worker are not covered: a crash charges whatever that worker was running,
 so give a module whose events can kill the process `own_process`. Several event types can
@@ -2231,10 +2287,50 @@ This path is why modupy exists: **every module is a potential microservice, but 
 
 ## Troubleshooting
 
+### Look up an error message
+
+Search this page for the words you see, without names and numbers.
+
+| Message | What it means | What to do |
+|---|---|---|
+| `could not determine the application package`, `the application package '…' failed to import` | modupy took another name for your package, or runs outside the project | set `package = "myapp"` under `[tool.modulith]` and run from the project root |
+| `module discovery recorded import failure(s)` | a module raised while it was imported | fix the import the message names |
+| `boundary violations detected with strict_boundaries=True` | a violation or warning, with `strict_boundaries` on | `modulith verify --fail-on-warnings` lists them |
+| `Unknown config keys`, `Unknown broker_options keys`, `Unknown broker environment variables` | a typo, or a key only another broker reads | use the name the message suggests, or remove the key |
+| `… cannot be read as written` | a raw `@`, `/`, `?`, `#` or `[` in a connection URL | [percent-encode it](#durable-single-process-outbox-pattern) |
+| `Cannot start in production mode with the default in-memory outbox` | `production = true` without a durable outbox | [set `outbox`](#durable-single-process-outbox-pattern) |
+| `no outbox store`, `no outbox store is bound` | `outbox` is set, but this process has no store | [set `outbox_url`](#durable-single-process-outbox-pattern) |
+| `no such table: event_publications`, `the database is missing a table` | modupy's tables do not exist yet | `modulith migrate` |
+| `discarded N outbox publication(s)` | `publish()` ran after the commit, or the transaction rolled back | publish before you commit |
+| `no registered listener '…'` | an outbox row belongs to a listener that was renamed, moved or removed | bring the listener back, or see [Retiring a Module](#retiring-a-module) |
+| `database is locked` | on SQLite, a write waited too long for another one | [publish before you flush](COOKBOOK.md#3-publish-from-async-code) |
+| `is bound to a different event loop` | two event loops share one engine | [One event loop per engine](#reference-outbox-details) |
+| `cannot JSON-serialize …` | an event field has no JSON form | put plain data in events: the id, not the ORM object |
+| `did not finish within Ns` | a listener passed its `@listener(timeout=…)` | raise the timeout or split the work |
+| `database broker target '…' has no subscribers` | no module listens to the event | remove the publish, or [choose another policy](COOKBOOK.md#no-subscriber-and-orphan-replay-policies) |
+| `SHM SQLite store is full` | the default broker reached its size cap | [Sizing the Default SHM Store](#sizing-the-default-shm-store) |
+| `could not create private … directory` | the service user cannot write its state directory | [Running as a Non-Root User](#running-as-a-non-root-user) |
+| `SHM broker state_dir is not set` | undelivered events sit in a default directory | [set `state_dir`](#default-broker-shm) |
+| `404` `no worker route for '/…'` | no module has that name, or `/_modulith/*` is not mounted | check `modulith info`; for `/_modulith/*` set [a token](#actuator-access-_modulith) |
+| `404` `Not Found`, `exposes no 'router' attribute` | the module's package does not re-export its router | add `from myapp.orders.api import router as router` to its `__init__.py` |
+| `sets up what no worker runs` | `main.py` holds middleware or checks that workers skip | move the check to [the module's `router`](#durable-single-process-outbox-pattern) |
+| `502` `backend unreachable`, `crashed N times in a row` | a worker is down | [Worker Crash Loop](#worker-crash-loop) |
+| `503` `proxy connection pool exhausted` | too many open requests to one worker | [raise `MODULITH_PROXY_MAX_CONNECTIONS`](#process-per-module-topology) |
+| `413` `request body too large` | the body is above the proxy's cap (10 MiB) | [raise `MODULITH_PROXY_MAX_BODY_BYTES`](#reference-supervisor-proxy-and-boundary-environment-variables); nginx has a cap of its own, 1 MB |
+| `403` on a WebSocket | the proxy forwards HTTP only | [WebSockets](#process-per-module-topology) |
+| `broker group '…' is not derived by any module` | a removed or renamed module left its group behind | [Retiring a Module](#retiring-a-module) |
+| `port … is already in use` | another process holds the port | `--port` |
+
 ### Events Not Delivered
 
 1. Check that the listener's module was discovered: `modulith info` lists it under `modules`, and the INFO-level startup log names it in the `discovered N module(s)` line. A module without a `_manifest.py` shows `[no manifest]`, which is normal: manifests are optional. (`info` prints modules, configuration, plugins, and registered broker schemes — there is no per-listener listing. A module whose import fails stops the boot with a `ConfigurationError` that names it, and for a module that has a manifest, a declared listener that never registered is a boot failure too.)
-2. If the module has a manifest, verify that it declares the event: `_manifest.py` → check `consumes`
+2. Rule out the usual causes:
+   - The file that holds the `@listener` is not imported from the module's `__init__.py`. Add `from . import handlers`. Without a manifest that declares the listener, nothing reports this.
+   - The listener is annotated with another class. Events match by exact class, so import the same class from `contracts` on both sides.
+   - With the outbox on, the log says `discarded N outbox publication(s)`: publish before the commit.
+   - The listener fails: `modulith outbox failing`, `modulith outbox dead-letter` and `modulith broker dead-letter` print its last error.
+   - With one process per module, the publishing module also listens to the event, which keeps it in that process: mark it [`@externalized`](COOKBOOK.md#8-go-process-per-module-and-externalize-an-event). Nothing reports this either.
+   - With one process per module, the listener ran in its own process while you read in-memory state in another. Read it through that module's routes, or store it in a database.
 3. Inspect broker state:
    - Database: `SELECT * FROM broker_message WHERE status IN ('pending','claimed')` for work still in flight, and `WHERE status = 'dead'` for the dead-letter view. The column only ever holds `pending`, `claimed`, `done`, or `dead`.
    - Redis: `xinfo groups modulith.events.<target>`, where `<target>` is the event's destination, by default its module and class name (for example `myapp.contracts.events.OrderPlaced`), and `modulith.events` is the default stream prefix (`MODULITH_STREAM_PREFIX` replaces it). List the streams with `SCAN 0 MATCH 'modulith.events.*'`, repeating with the returned cursor until it is `0`.
