@@ -282,6 +282,23 @@ def test_worker_keep_alive_outlasts_the_proxy_idle_expiry_on_the_command_line() 
     assert float(command[flag + 1]) > _KEEPALIVE_EXPIRY + 5
 
 
+def test_a_worker_is_one_server_process_whatever_web_concurrency_says(monkeypatch) -> None:
+    """uvicorn's command line reads ``WEB_CONCURRENCY`` (set by several hosting
+    platforms). Two servers in one worker split a module's in-memory state, and
+    uvicorn's own restarts hide a crash loop from the supervisor's breaker."""
+    from uvicorn.main import main as uvicorn_command
+
+    from modulith.supervisor import _default_command
+
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    command = _default_command(WorkerSpec("orders", "fakeapp", 9001), 9001)
+    arguments = command[command.index("uvicorn") + 1 :]
+
+    parsed = uvicorn_command.make_context("uvicorn", arguments).params
+
+    assert parsed["workers"] == 1
+
+
 def test_rules_from_specs_carry_the_own_process_mark_to_each_prefix() -> None:
     specs = [
         WorkerSpec("agent", "app", 9001, own_process=True),

@@ -368,6 +368,10 @@ def _default_command(spec: WorkerSpec, port: int) -> list[str]:
         str(port),
         "--timeout-keep-alive",
         str(_WORKER_KEEPALIVE_SECONDS),
+        # Beats an inherited WEB_CONCURRENCY, which would make uvicorn fork
+        # several servers and restart them itself, out of the supervisor's sight.
+        "--workers",
+        "1",
     ]
 
 
