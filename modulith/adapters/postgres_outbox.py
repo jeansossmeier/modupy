@@ -385,8 +385,8 @@ def _drop_rolled_back_savepoint_pending(session: Session, previous_transaction: 
     """Forget the ids queued inside a SAVEPOINT that was rolled back.
 
     Their rows went with the rollback, so dispatching them after the outer
-    commit would only log "found no row". A
-    released SAVEPOINT never reaches this hook, so its ids stay queued.
+    commit would only log "found no row". A released SAVEPOINT never reaches
+    this hook, so its ids stay queued.
     """
     if not previous_transaction.nested:
         return
@@ -416,8 +416,8 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
     SQLAlchemy does not reset ``Session.info`` on rollback, and a Session is
     routinely reused for a second transaction. Without the pop, the next
     commit's after_commit would dispatch ids whose rows were never committed,
-    each logging the "found no row" warning that
-    is supposed to mean something has gone wrong with a *committed* row.
+    each logging the "found no row" warning that is supposed to mean something
+    has gone wrong with a *committed* row.
 
     Only the root transaction counts here. A flush runs in its own inner
     transaction, which ends before the root commits, and a SAVEPOINT end is
@@ -1720,9 +1720,9 @@ class PostgresPublicationStore:
         callback that removes it, which its loop runs one step later: on
         Python 3.12+ ``asyncio.gather()`` over finished tasks completes
         without yielding, so waiting for that callback would spin forever
-        without letting the loop run it. A task on a closed loop never finishes; it is
-        dropped with a WARNING, as ``outbox.shutdown()`` drops a stranded
-        retry task, and the retry sweep delivers its publication.
+        without letting the loop run it. A task on a closed loop never
+        finishes; it is dropped with a WARNING, as ``outbox.shutdown()`` drops
+        a stranded retry task, and the retry sweep delivers its publication.
         """
         await asyncio.sleep(0)  # deliveries a thread handed to this loop start here
         while True:
