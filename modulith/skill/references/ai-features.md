@@ -201,7 +201,7 @@ $ modulith outbox dead-letter
   3e93b869-...  myapp.contracts.events.OrderCreated  listener=myapp.assistant.write_thank_you_note  attempts=1  last_error='MODEL_API_KEY'
 ```
 
-`modulith outbox dead-letter --retry-all` gives each one a fresh retry budget and runs its listener **inside that command's process**. The command therefore needs everything the listener needs: model credentials, network access to the provider, the database URL. Run without `MODEL_API_KEY` (and `dead_letter_after_attempts = 1`), it printed `resubmitted 1 dead-lettered publication(s)`, the replay failed again with `'MODEL_API_KEY'` and went straight back to the dead letters, and the command still exited 0. Run with it, the note was written by the CLI process and `modulith outbox status` showed `dead-lettered: 0`. Check `modulith outbox status` after every replay.
+`modulith outbox dead-letter --retry-all` gives each one a fresh retry budget and runs its listener **inside that command's process**. The command therefore needs everything the listener needs: model credentials, network access to the provider, the database URL. Run without `MODEL_API_KEY` (and `dead_letter_after_attempts = 1`), it prints `failed:    1` and the event with `last_error='MODEL_API_KEY'`, the event goes straight back to the dead letters, and the command exits 1. Run with it, the CLI process writes the note, and `modulith outbox status` shows `dead-lettered: 0`.
 
 The brokers keep their own dead letters: `modulith broker dead-letter --retry-all` hands each delivery back to the consumer group whose delivery died, so it runs in that module's workers.
 
@@ -269,7 +269,7 @@ Full applications built this way: [examples/agent_desk](https://github.com/jeans
 | A bare `except:`, `except BaseException:` or `except asyncio.CancelledError:` around the model call | it swallows the cancellation, so the timeout no longer stops the listener | catch the provider's own exceptions, or `Exception`, which excludes `CancelledError` |
 | `async with session:` around the whole listener, model call included | each call pins a pool connection; requests time out | read, close, call, then open a new session to write |
 | Assuming each event calls the model once | every retry and redelivery calls it again | check for the stored result first; unique key |
-| `modulith outbox dead-letter --retry-all` from a shell without the API key | the replay runs in that shell's process and fails again, exit code 0 | export the credentials first; then check `modulith outbox status` |
+| `modulith outbox dead-letter --retry-all` from a shell without the API key | the replay runs in that shell's process and fails again, exit code 1 | export the credentials first |
 | Creating the model client in `main.py`'s lifespan | workers never run `main.py` | create it in the module |
 | `own_process = ["assistant"]` and nothing else | a blocked worker is never restarted | also set `worker_liveness_timeout_seconds` |
 | A listener timeout of 15 minutes | past 10 × the claim lease the event can be delivered twice at once | keep it well below 600 s with the defaults, or raise the lease |

@@ -235,8 +235,8 @@ def test_the_sqlite_pending_index_is_added_and_dropped_by_its_migration(tmp_path
 def test_create_all_makes_the_sqlite_pending_indexes_on_sqlite_only(tmp_path: Path) -> None:
     """``Base.metadata.create_all`` made only ``idx_pending``, which holds every
     row on SQLite, so a table it made lacked revision 0010's indexes and its
-    listings read every row, slower than 0.13.2's. The store's metadata now
-    declares them, for SQLite alone. (The query that uses the second is
+    listings read every row, slower than 0.13.2's. It now makes them too, on
+    SQLite alone. (The query that uses the second is
     tested in test_outbox_fixes.py, on tables made both ways.)"""
     from sqlalchemy import create_engine, create_mock_engine, make_url
 
@@ -283,6 +283,10 @@ def test_create_all_makes_the_sqlite_pending_indexes_on_sqlite_only(tmp_path: Pa
     )
     pending = "ix_event_publications_sqlite_pending"
     assert made[pending] == migrated_sql[pending]
+    # Not declared on the table: Alembic's autogenerate would propose them on
+    # every database.
+    declared = {index.name for table in Base.metadata.tables.values() for index in table.indexes}
+    assert declared.isdisjoint(made)
     for url in ("postgresql://", "mysql://"):
         ddl = create_all_ddl(url)
         assert any("idx_pending" in statement for statement in ddl), (url, ddl)

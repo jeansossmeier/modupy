@@ -219,8 +219,8 @@ null byte that no SQLite driver accepts in a file name, is refused naming
   by default, swapping the async driver for the sync one Alembic runs on
   (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`, `+aiomysql`
   and `+asyncmy` `+pymysql`), and prints the target with its user name,
-  password and query masked. A driver that is not installed or an
-  unparsable URL fails in one line with exit 1. The same
+  password and query masked. A driver that is not installed, with the extra
+  to install, or an unparsable URL fails in one line with exit 1. The same
   migration chain also creates the `broker_*` tables of the database broker,
   which stay unused unless you select that broker.
 
@@ -252,6 +252,19 @@ null byte that no SQLite driver accepts in a file name, is refused naming
   store maps each of its columns on every save, so against a table that lacks
   one each publish fails, and with a bound session that takes the business
   transaction down with it.
+
+  **Rolling back to 0.13.2.** 0.13.2 runs on a database this release migrated,
+  but its `modulith migrate` stops with `Can't locate revision identified by
+  '0010_outbox_sqlite_pending'`, a revision it does not have. If your rollback
+  runs `modulith migrate`, first set the stored revision back to its last one:
+
+  ```sql
+  UPDATE modulith_alembic_version SET version_num = '0009_outbox_ts_microseconds';
+  ```
+
+  With `--schema orders` the table is `orders.modulith_alembic_version`. The
+  two indexes `0010` adds on SQLite can stay. When you upgrade again,
+  `modulith migrate` finds them and stores `0010` again.
 
   Outbox tables created from the store's ORM metadata
   (`Base.metadata.create_all`) instead of the migrations can adopt them later:
@@ -408,7 +421,8 @@ modulith outbox dead-letter         # inspect stuck events
 ```
 
 `retry` delivers the row at once, ignoring its backoff, under the same claim or
-advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
+advisory lock the sweep takes. When the listener fails again it prints the
+error and exits 1. A dead-lettered row first gets a fresh attempt
 budget, also one the SQL store dead-lettered before `dead_letter_after_attempts`
 was raised past its count (the store keeps the flag, and the sweep never takes
 such a row) and one whose count is past a lowered value that no sweep has
@@ -416,9 +430,21 @@ flagged yet, and a claim left on it is released: the store releases a row's clai
 whenever a claimed delivery dead-letters it, so one still there was left by a
 delivery under another claim strategy or by another writer, and the command
 delivers the row. A row another dispatcher holds is left to its holder: the
-command prints that and exits 1, like an unknown id, and a row whose lease
-has lapsed is left to the next sweep. Run it again once the holder has
-finished or the sweep has taken the row.
+command prints that and exits 1, like an unknown id. Run it again once the
+holder has finished. A row whose lease has lapsed, because the process that
+was delivering it died, is taken over at once, and the delivery that was cut
+off is not charged as an attempt.
+
+`dead-letter --retry-all` does the same for every dead-lettered row. It prints
+how many were delivered and how many failed again, lists the failed ones with
+their errors, and exits 1 if there are any. Two runs at the same time share the
+rows, so neither delivers a row the other has taken.
+
+`purge` deletes 5,000 rows per transaction, so your application keeps
+publishing while it runs. On SQLite, where one transaction writes at a time, it
+also pauses after each batch for as long as the batch took: a million rows take
+a minute or two there. A purge that is interrupted keeps what it deleted; run it
+again for the rest.
 
 `status` also prints `no listener:` with the SQL store and `auto_discover` on:
 pending rows whose listener no module registers as it is imported, per listener
@@ -493,6 +519,24 @@ two modules is delivered per module. A `functools.partial` is named by the
 function it wraps (nested partials unwrapped), so the id is the same in every
 process; two partials of one function share an id, and publishing to them is
 refused with a `ConfigurationError`.
+
+**How many deliveries run at once.** After a commit each event loop runs at
+most two thirds as many deliveries at once as the engine's pool can open
+connections: 10 with SQLAlchemy's default pool (`pool_size=5`,
+`max_overflow=10`), 10 with a pool that sets no limit (`NullPool`,
+`max_overflow=-1`), and at least 1. The rest wait their turn, so a transaction
+that publishes thousands of events leaves connections for your requests. A
+delivery keeps its place until its listener returns. Slow listeners therefore
+hold the others up, and a listener must not wait for the delivery of an event
+it published itself. A row that waits longer than `retry_stale_seconds` is
+delivered by the next sweep, one row at a time. To run more at once, give the
+store an engine with a larger pool
+([Wiring the store yourself](#durable-single-process-outbox-pattern)); the
+engine built from `outbox_url` has the default pool.
+
+**Isolation level.** On Postgres the store's own transactions run at `READ
+COMMITTED`, also on an engine set to `SERIALIZABLE` or `REPEATABLE READ`. Your
+own sessions, and the publications they save, keep the engine's level.
 
 **One event loop per engine.** Drive one `PostgresPublicationStore`/outbox
 `AsyncEngine` from a single event loop. `await publish()` on the app loop and
@@ -610,11 +654,7 @@ from the publish time when the last attempt time reads as unset, and not at
 all when both do or the count reads as 0; and a lease expiry (`claim_until`)
 that reads as unset holds nothing, so the next sweep claims the row,
 charging a delivery that claim cut off as it does for a lapsed lease.
-`outbox retry` delivers such a row when it carries no claim token. The store
-writes a token with every lease, so the command leaves a failing row with one
-to the sweep, as it does a row whose lease lapsed: taking it over would drop
-that charge. It says the row is held and exits 1. A dead-lettered row with one
-is delivered instead, since its reopen releases the claim. The row is then delivered,
+`outbox retry` delivers such a row at once, uncharged. The row is then delivered,
 charged and dead-lettered like any other. A real time far in the future still
 holds the row until then. `outbox failing` and `outbox dead-letter` list the
 rows whose
@@ -2321,6 +2361,7 @@ Search this page for the words you see, without names and numbers.
 | `no outbox store`, `no outbox store is bound` | `outbox` is set, but this process has no store | [set `outbox_url`](#durable-single-process-outbox-pattern) |
 | `was published with no session bound` | the outbox is on, but this publish was not saved to it | bind the session around the publish, or ignore it where direct delivery is what you want |
 | `no such table: event_publications`, `the database is missing a table` | modupy's tables do not exist yet | `modulith migrate` |
+| `Can't locate revision identified by '0010_…'` | an older modupy runs `modulith migrate` on a database a newer one migrated | [Rolling back to 0.13.2](#durable-single-process-outbox-pattern) |
 | `discarded N outbox publication(s)` | `publish()` ran after the commit, or the transaction rolled back | publish before you commit |
 | `no registered listener '…'` | an outbox row belongs to a listener that was renamed, moved or removed | bring the listener back, or see [Retiring a Module](#retiring-a-module) |
 | `database is locked` | on SQLite, a write waited too long for another one | [publish before you flush](COOKBOOK.md#3-publish-from-async-code) |

@@ -1776,15 +1776,13 @@ async def test_a_mysql_lease_the_store_cannot_read_holds_nothing(
         )
 
 
-async def _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+async def _assert_a_claim_whose_lease_the_store_cannot_read_is_charged_by_the_sweep(
     engine: Any, stored: str
 ) -> None:
     """The store writes a claim token with every lease. A claim whose lease
     another writer stored unreadably holds nothing, so the next sweep claims
     the row and charges the delivery that claim cut off, as it does for a
-    lapsed lease. ``outbox retry`` leaves such a row to the sweep and answers
-    "held": its own claim would mark the delivery started afresh and drop
-    that charge."""
+    lapsed lease. ``outbox retry`` takes such a row over at once, uncharged."""
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(
         store,
@@ -1794,16 +1792,22 @@ async def _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep
         start_loop=False,
     )
     _bootstrap_with_listener(record)
-    publication = _pub(1, published_at=datetime.now(UTC) - timedelta(minutes=9))
-    await store.save(publication)
+    old = datetime.now(UTC) - timedelta(minutes=9)
+    retried, publication = _pub(2, published_at=old), _pub(1, published_at=old)
+    for pub in (retried, publication):
+        await store.save(pub)
     await _store_raw(
         engine,
         f"claim_token = 'cut-off', dispatch_started = true, claim_until = {stored}",
+        retried.id,
         publication.id,
     )
 
-    assert await outbox.force_retry(publication.id) == "held"
-    assert received == []
+    assert await outbox.force_retry(retried.id) == "retried"
+    taken_over = await store.find_by_id(retried.id)
+    assert taken_over is not None
+    assert (taken_over.attempt_count, received) == (0, [2])
+    received.clear()
     await outbox._sweep(timedelta(0))
     charged = await store.find_by_id(publication.id)
     assert charged is not None
@@ -1817,27 +1821,27 @@ async def _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep
 
 
 @pytest.mark.parametrize("stored", ["'garbage'", "'9999-01-01T00:00:00'"])
-async def test_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+async def test_a_claim_whose_lease_the_store_cannot_read_is_charged_by_the_sweep(
     engine: Any, stored: str
 ) -> None:
-    await _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(engine, stored)
+    await _assert_a_claim_whose_lease_the_store_cannot_read_is_charged_by_the_sweep(engine, stored)
 
 
 @pytest.mark.integration
-async def test_a_postgres_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+async def test_a_postgres_claim_whose_lease_the_store_cannot_read_is_charged_by_the_sweep(
     pg_engine: Any,
 ) -> None:
-    await _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+    await _assert_a_claim_whose_lease_the_store_cannot_read_is_charged_by_the_sweep(
         pg_engine, "'infinity'"
     )
 
 
 @pytest.mark.integration
-async def test_a_mysql_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+async def test_a_mysql_claim_whose_lease_the_store_cannot_read_is_charged_by_the_sweep(
     mysql_url: str,
 ) -> None:
     async with _mysql_engine(mysql_url) as mysql_engine:
-        await _assert_a_claim_whose_lease_the_store_cannot_read_is_left_to_the_sweep(
+        await _assert_a_claim_whose_lease_the_store_cannot_read_is_charged_by_the_sweep(
             mysql_engine, "'9999-00-15 00:00:00'"
         )
 
@@ -1904,8 +1908,8 @@ async def _assert_retry_reopens_by_the_stored_dead_letter_flag(engine: Any, laps
     threshold: the claim refused the flagged row, the command answered
     "held" and delivered nothing. It now reopens by the store's flag. A
     failing row past a lowered threshold, which the store has not flagged,
-    is reopened by its count, as in 0.13.2, so its count is 0 when the claim
-    left on it answers "held" and the sweep delivers it."""
+    is reopened by its count, as in 0.13.2, and the lapsed claim left on it
+    holds nothing."""
     dead = _pub(1, attempt_count=5, last_error="boom", last_attempt_at=datetime.now(UTC))
     failing = _pub(2, attempt_count=7, last_error="boom", last_attempt_at=datetime.now(UTC))
     for threshold, publication in ((5, dead), (10, failing)):
@@ -1917,10 +1921,7 @@ async def _assert_retry_reopens_by_the_stored_dead_letter_flag(engine: Any, laps
         failing.id,
     )
 
-    for threshold, publication, outcome, attempts in (
-        (10, dead, "retried", None),
-        (5, failing, "held", 0),
-    ):
+    for threshold, publication in ((10, dead), (5, failing)):
         _runtime._reset_for_testing()
         outbox._reset_for_testing()
         store = PostgresPublicationStore(engine=engine)
@@ -1932,14 +1933,11 @@ async def _assert_retry_reopens_by_the_stored_dead_letter_flag(engine: Any, laps
             dead_letter_after_attempts=threshold,
         )
         _bootstrap_with_listener(record)
-        assert await outbox.force_retry(publication.id) == outcome
+        assert await outbox.force_retry(publication.id) == "retried"
         row = await store.find_by_id(publication.id)
         assert row is not None
-        if attempts is None:
-            assert row.completed_at is not None
-        else:
-            assert (row.completed_at, row.attempt_count) == (None, attempts)
-    assert received == [1]
+        assert (row.attempt_count, row.completed_at is not None) == (0, True)
+    assert received == [1, 2]
 
 
 async def test_retry_reopens_by_the_stored_dead_letter_flag(engine: Any) -> None:
@@ -2929,6 +2927,180 @@ async def test_backoff_seconds_selects_only_rows_past_their_backoff(engine: Any)
 
 
 # ---------------------------------------------------------------------------
+# A retry reports how it went, and leaves another retry's rows alone
+# ---------------------------------------------------------------------------
+
+
+async def fails_on_13(event: FixEvent) -> None:
+    if event.value == 13:
+        raise RuntimeError("card declined")
+    received.append(event.value)
+
+
+def _retry_store(engine: Any, strategy: str, **options: Any) -> PostgresPublicationStore:
+    store = PostgresPublicationStore(engine=engine)
+    if strategy == "advisory_lock" and engine.dialect.name != "postgresql":
+        _stub_advisory_lock(store)
+    outbox.configure(
+        store, JsonEventSerializer(), claim_strategy=strategy, start_loop=False, **options
+    )
+    _bootstrap_with_listener(fails_on_13)
+    return store
+
+
+async def _assert_a_retry_reports_an_attempt_that_failed(engine: Any, strategy: str) -> None:
+    """``force_retry`` answered "retried" for every row it attempted, so a
+    caller read a listener that raised again, or one no module registers any
+    more, as delivered."""
+    store = _retry_store(engine, strategy)
+    dead = {"attempt_count": 10, "last_error": "boom", "last_attempt_at": datetime.now(UTC)}
+    failing, gone = _pub(13, fails_on_13), _pub(1, listener="myapp.gone.on_order")
+    dead_failing, dead_fine = _pub(13, fails_on_13, **dead), _pub(2, fails_on_13, **dead)
+    for publication in (failing, gone, dead_failing, dead_fine):
+        await store.save(publication)
+
+    assert await outbox._force_retry(failing.id) == ("failed", "card declined")
+    outcome, error = await outbox._force_retry(gone.id)
+    assert outcome == "failed"
+    assert error is not None and "no registered listener 'myapp.gone.on_order'" in error
+    attempts = {pub.id: (outcome, pub.last_error) for pub, outcome in await _retry_all_outcomes()}
+    assert attempts == {
+        dead_failing.id: ("failed", "card declined"),
+        dead_fine.id: ("retried", None),
+    }
+    assert received == [2]
+    stored = await store.find_by_id(dead_failing.id)
+    assert stored is not None
+    assert (stored.attempt_count, stored.last_error) == (1, "card declined")
+
+
+async def _retry_all_outcomes() -> list[tuple[EventPublication, str]]:
+    return list(await outbox._retry_dead_lettered())
+
+
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_retry_reports_an_attempt_that_failed(engine: Any, strategy: str) -> None:
+    await _assert_a_retry_reports_an_attempt_that_failed(engine, strategy)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_postgres_retry_reports_an_attempt_that_failed(
+    pg_engine: Any, strategy: str
+) -> None:
+    await _assert_a_retry_reports_an_attempt_that_failed(pg_engine, strategy)
+
+
+async def _assert_a_second_retry_all_delivers_nothing_again(
+    engine: Any, strategy: str, completion_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two ``dead-letter --retry-all`` runs at once list the same rows. The
+    second saved each row before it delivered it, which brought back the ones
+    the first had delivered and ``delete`` or ``archive`` had removed."""
+    store = _retry_store(engine, strategy, completion_mode=completion_mode)
+    for value in (1, 2, 13):
+        await store.save(_pub(value, fails_on_13, attempt_count=10, last_error="boom"))
+    seen_by_both = await outbox.list_dead_lettered()
+    assert len(seen_by_both) == 3
+    assert await outbox.retry_all_dead_lettered() == 3
+    assert sorted(received) == [1, 2]
+
+    async def listed_before_the_first_run_delivered() -> list[EventPublication]:
+        return seen_by_both
+
+    monkeypatch.setattr(outbox, "list_dead_lettered", listed_before_the_first_run_delivered)
+
+    assert await outbox.retry_all_dead_lettered() == 0
+    assert sorted(received) == [1, 2]
+    assert await store.count_open() == 1  # 13 failed once and waits for its sweep
+
+
+@pytest.mark.parametrize("completion_mode", ["update", "delete", "archive"])
+@pytest.mark.parametrize("strategy", ["none", "advisory_lock", "lease"])
+async def test_a_second_retry_all_delivers_nothing_again(
+    engine: Any, strategy: str, completion_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _assert_a_second_retry_all_delivers_nothing_again(
+        engine, strategy, completion_mode, monkeypatch
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("completion_mode", ["delete", "archive"])
+async def test_a_second_postgres_retry_all_delivers_nothing_again(
+    pg_engine: Any, completion_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _assert_a_second_retry_all_delivers_nothing_again(
+        pg_engine, "lease", completion_mode, monkeypatch
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("completion_mode", ["delete", "archive"])
+async def test_a_second_mysql_retry_all_delivers_nothing_again(
+    mysql_url: str, completion_mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_second_retry_all_delivers_nothing_again(
+            mysql_engine, "lease", completion_mode, monkeypatch
+        )
+
+
+async def test_a_retry_leaves_a_dead_row_a_live_claim_holds_past_a_lowered_threshold(
+    engine: Any,
+) -> None:
+    """A row whose count is past a lowered threshold is not flagged while a
+    peer still delivers it: the reopen would have released the peer's claim."""
+    store = _retry_store(engine, "lease", dead_letter_after_attempts=5)
+    row = _pub(1, fails_on_13, attempt_count=7, last_error="boom")
+    await PostgresPublicationStore(engine=engine).save(row)
+    [held] = await store.claim_batch(
+        owner="peer", batch_size=1, lease_seconds=60, older_than=timedelta(0)
+    )
+
+    assert await outbox.force_retry(row.id) == "held"
+
+    assert received == []
+    assert await store.complete_claim(row.id, held.claim_token or "", "update")
+
+
+async def _assert_a_retry_takes_over_a_lapsed_claim(engine: Any) -> None:
+    """``outbox retry`` left a row whose worker died to the next sweep, and
+    said another dispatcher held it, however long ago its lease had lapsed."""
+    store = _retry_store(engine, "lease")
+    lapsed, live = _pub(1, fails_on_13), _pub(2, fails_on_13)
+    for publication, lease in ((lapsed, -1.0), (live, 60.0)):
+        await store.save(publication)
+        claimed = await store.claim_publication(
+            publication.id, owner="a worker", lease_seconds=lease
+        )
+        assert claimed is not None
+
+    assert await outbox.force_retry(lapsed.id) == "retried"
+    assert await outbox.force_retry(live.id) == "held"
+
+    assert received == [1]
+    delivered = await store.find_by_id(lapsed.id)
+    assert delivered is not None
+    assert (delivered.attempt_count, delivered.completed_at is not None) == (0, True)
+
+
+async def test_a_retry_takes_over_a_lapsed_claim(engine: Any) -> None:
+    await _assert_a_retry_takes_over_a_lapsed_claim(engine)
+
+
+@pytest.mark.integration
+async def test_a_retry_takes_over_a_lapsed_postgres_claim(pg_engine: Any) -> None:
+    await _assert_a_retry_takes_over_a_lapsed_claim(pg_engine)
+
+
+@pytest.mark.integration
+async def test_a_retry_takes_over_a_lapsed_mysql_claim(mysql_url: str) -> None:
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        await _assert_a_retry_takes_over_a_lapsed_claim(mysql_engine)
+
+
+# ---------------------------------------------------------------------------
 # Purging with an age past the datetime range
 # ---------------------------------------------------------------------------
 
@@ -2956,6 +3128,86 @@ async def test_purging_with_an_age_past_the_datetime_range_does_not_raise(
 
     assert await store.purge_completed(older_than) == purged
     assert await store.count_open() == 1
+
+
+# ---------------------------------------------------------------------------
+# A purge leaves room for publishers
+# ---------------------------------------------------------------------------
+
+
+async def _insert_completed(
+    engine: Any, rows: int, row_class: Any = EventPublicationRow, **values: Any
+) -> None:
+    done = datetime.now(UTC) - timedelta(days=60)
+    defaults = {"event_type": "a.B", "payload": b"{}", "listener": "a.c", "attempt_count": 0}
+    async with engine.begin() as conn:
+        await conn.execute(
+            insert(row_class),
+            [
+                {**defaults, "id": uuid4(), "published_at": done, "completed_at": done, **values}
+                for _ in range(rows)
+            ],
+        )
+
+
+async def test_a_purge_commits_after_every_few_thousand_rows(engine: Any) -> None:
+    """The purge deleted every row in one transaction. On SQLite that held the
+    database's one write lock throughout, so publishers waited, and failed with
+    "database is locked" after 5 s."""
+    store = PostgresPublicationStore(engine=engine)
+    await _insert_completed(engine, 5501)
+    await _insert_completed(engine, 700, EventPublicationArchiveRow)
+    await _insert_completed(engine, 2, completed_at=datetime.now(UTC))
+    await store.save(_pub(1))
+    uncommitted = largest = 0
+
+    def deleted(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        nonlocal uncommitted, largest
+        if statement.startswith("DELETE"):
+            uncommitted += cursor.rowcount
+            largest = max(largest, uncommitted)
+
+    def committed(conn: Any) -> None:
+        nonlocal uncommitted
+        uncommitted = 0
+
+    sa_event.listen(engine.sync_engine, "after_cursor_execute", deleted)
+    sa_event.listen(engine.sync_engine, "commit", committed)
+
+    assert await store.purge_completed(timedelta(days=30)) == 6201
+
+    assert 0 < largest <= 5000
+    assert uncommitted == 0
+    assert await store.count_completed() == 2
+    assert await store.count_open() == 1
+
+
+@pytest.mark.integration
+async def test_a_mysql_purge_that_waits_for_a_row_does_not_block_publishers(
+    mysql_url: str,
+) -> None:
+    """The purge's DELETE scanned the whole table, and InnoDB locks what a
+    DELETE scans, gaps included. So it blocked every publish until its commit,
+    here until the locked row, the last the scan reaches, came free."""
+    async with _mysql_engine(mysql_url) as mysql_engine:
+        store = PostgresPublicationStore(engine=mysql_engine)
+        await _insert_completed(mysql_engine, 4999)
+        last = _pub(1, id=UUID(int=2**128 - 1), completed_at=datetime.now(UTC) - timedelta(days=60))
+        await store.save(last)
+        async with mysql_engine.connect() as holder:
+            await holder.execute(
+                select(EventPublicationRow.id)
+                .where(EventPublicationRow.id == last.id)
+                .with_for_update()
+            )
+            purge = asyncio.create_task(store.purge_completed(timedelta(days=30)))
+            await asyncio.sleep(1)
+            assert not purge.done()
+            for value in range(5):
+                await asyncio.wait_for(store.save(_pub(value)), timeout=5)
+            await holder.rollback()
+        assert await asyncio.wait_for(purge, timeout=30) == 5000
+        assert await store.count_open() == 5
 
 
 @pytest.mark.integration

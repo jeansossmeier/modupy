@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import json
 import logging
@@ -51,6 +52,7 @@ import os
 import platform
 import re
 import threading
+import time
 import weakref
 from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
@@ -62,6 +64,7 @@ try:
     # the ORM schema classes below need SQLAlchemy at import time. Guarded so
     # a base install fails with the actionable extra, not a bare ModuleNotFound.
     from sqlalchemy import (
+        DDL,
         Boolean,
         ColumnElement,
         CursorResult,
@@ -74,6 +77,7 @@ try:
         TypeDecorator,
         Uuid,
         and_,
+        bindparam,
         case,
         delete,
         false,
@@ -255,14 +259,6 @@ class EventPublicationRow(Base):
         # of completed rows. The predicate applies on Postgres; on other
         # dialects SQLAlchemy emits a plain index on published_at.
         Index("idx_pending", "published_at", postgresql_where=text("completed_at IS NULL")),
-        # SQLite's idx_pending holds every row, so the incomplete rows get
-        # revision 0010's partial index there, made by create_all as well.
-        Index(
-            "ix_event_publications_sqlite_pending",
-            "is_dead_lettered",
-            "published_at",
-            sqlite_where=text("completed_at IS NULL"),
-        ).ddl_if(dialect="sqlite"),
         # Not the whole picture on Postgres: the sweep's
         # ``coalesce(last_attempt_at, published_at)`` ordering is served by an
         # expression index that only migration 0005 creates, because a
@@ -321,6 +317,12 @@ _store_stack: list[PostgresPublicationStore] = []
 # Using one from another thread's loop races that loop's transport; asyncpg's
 # C protocol can crash the interpreter (SIGSEGV) instead of raising.
 _LOOP_BOUND_DRIVERS = frozenset({"asyncpg", "aiomysql", "asyncmy"})
+
+# How many ids ``purge_completed`` reads at a time, how many rows it deletes per
+# transaction, and per statement: SQLite before 3.32 takes at most 999 parameters.
+_PURGE_PAGE = 50_000
+_PURGE_BATCH = 5_000
+_PURGE_IDS = 500
 
 # record.info key: the pool handed this connection out before, so a pre-ping
 # pool pings it the next time (see PostgresPublicationStore._keep_to_own_loop).
@@ -459,10 +461,31 @@ def _missing_loop_pool_internal(pool: Any) -> str | None:
     return None
 
 
+def _delivery_limit(pool: Any) -> int:
+    """How many after-commit deliveries an event loop runs at once: two thirds
+    of the connections the engine's ``pool`` can open, so a burst of them
+    leaves the application the rest. A pool that sets no limit (``NullPool``,
+    ``max_overflow=-1``) counts as SQLAlchemy's default of 15."""
+    connections = 15
+    with contextlib.suppress(AttributeError):  # only a QueuePool has these
+        if pool._max_overflow >= 0:
+            connections = pool.size() + pool._max_overflow
+    return max(1, connections * 2 // 3)
+
+
 def _lock_engine_of(sync_engine: Engine) -> AsyncEngine:
     """An engine over a pool of the same settings as ``sync_engine``'s, for
     advisory-lock connections held across a dispatch."""
     return AsyncEngine(Engine(sync_engine.pool.recreate(), sync_engine.dialect, sync_engine.url))
+
+
+def _session_options(engine: AsyncEngine) -> dict[str, Any]:
+    """Execution options of the store's own sessions. They take rows by locks
+    and conditional UPDATEs, so on a Postgres engine set to SERIALIZABLE they
+    would only fail one another; the application's sessions keep its level."""
+    if engine.dialect.name != "postgresql":
+        return {}
+    return {"isolation_level": "READ COMMITTED"}
 
 
 class _LoopPools:
@@ -471,7 +494,7 @@ class _LoopPools:
 
     def __init__(self, engine: AsyncEngine) -> None:
         self._sync_engine = engine.sync_engine
-        copy = _OwnPoolEngine(self._sync_engine, {})
+        copy = _OwnPoolEngine(self._sync_engine, _session_options(engine))
         copy.pool = self._sync_engine.pool.recreate()
         self.engine = AsyncEngine(copy)
         self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False)
@@ -820,12 +843,21 @@ _SQLITE_UNSET_PUBLISHED = str(
     .is_(None)
     .compile(dialect=sqlite_dialect.dialect(), compile_kwargs={"literal_binds": True})
 )
-Index(
-    "ix_event_publications_sqlite_unset",
-    EventPublicationRow.is_dead_lettered,
-    EventPublicationRow.id,
-    sqlite_where=text(f"completed_at IS NULL AND {_SQLITE_UNSET_PUBLISHED}"),
-).ddl_if(dialect="sqlite")
+# SQLite's idx_pending holds every row, so ``create_all`` makes revision 0010's
+# partial indexes over the incomplete rows with the table there. They are not
+# declared on the table: Alembic's autogenerate ignores ``ddl_if`` and would
+# propose them to an application on any database.
+for _sqlite_index in (
+    "ix_event_publications_sqlite_pending ON %(table)s (is_dead_lettered, published_at)"
+    " WHERE completed_at IS NULL",
+    "ix_event_publications_sqlite_unset ON %(table)s (is_dead_lettered, id)"
+    f" WHERE completed_at IS NULL AND {_SQLITE_UNSET_PUBLISHED}",
+):
+    sa_event.listen(
+        EventPublicationRow.__table__,
+        "after_create",
+        DDL(f"CREATE INDEX {_sqlite_index}").execute_if(dialect="sqlite"),  # type: ignore[no-untyped-call]
+    )
 
 
 def _published_by(cutoff: datetime, dialect: str) -> Any:
@@ -866,7 +898,7 @@ def _due_rows(backoff_seconds: Sequence[float], now: datetime, dialect: str) -> 
     )
 
 
-def _unleased(now: datetime, dialect: str) -> Any:
+def _unleased(now: Any, dialect: str) -> Any:
     """Rows no live lease holds: never claimed, released, lapsed by ``now``,
     or holding a lease expiry the store reads as unset (``_readable``), which
     no claimer wrote."""
@@ -948,6 +980,25 @@ def _is_mysql_deadlock(exc: DBAPIError) -> bool:
     return bool(exc.orig and exc.orig.args and exc.orig.args[0] == _MYSQL_DEADLOCK_ERROR)
 
 
+@functools.cache
+def _claim_statement(dialect: str, first_claim: bool, columns: tuple[str, ...]) -> Any:
+    """The UPDATE of ``_try_claim_row``, built once: building it for each
+    delivery took about a fifth of the delivery's Python calls."""
+    token = EventPublicationRow.claim_token
+    return (
+        update(EventPublicationRow)
+        .where(
+            EventPublicationRow.id == bindparam("row_id"),
+            EventPublicationRow.completed_at.is_(None),
+            EventPublicationRow.is_dead_lettered.is_(False),
+            _unleased(bindparam("now"), dialect),
+            token.is_(None) if first_claim else token == bindparam("previous_token"),
+        )
+        .values({column: bindparam(f"new_{column}") for column in columns})
+        .execution_options(synchronize_session=False)
+    )
+
+
 async def _try_claim_row(
     s: AsyncSession,
     publication_id: UUID,
@@ -962,22 +1013,12 @@ async def _try_claim_row(
     no live lease (``_unleased``), and still carrying ``previous_token`` (None
     for a row never claimed or released since). Only a rowcount of 1 counts;
     the caller commits."""
-    token_unchanged = (
-        EventPublicationRow.claim_token.is_(None)
-        if previous_token is None
-        else EventPublicationRow.claim_token == previous_token
-    )
+    params = {"row_id": publication_id, "now": now}
+    if previous_token is not None:
+        params["previous_token"] = previous_token
+    params.update((f"new_{column}", value) for column, value in values.items())
     result = await s.execute(
-        update(EventPublicationRow)
-        .where(
-            EventPublicationRow.id == publication_id,
-            EventPublicationRow.completed_at.is_(None),
-            EventPublicationRow.is_dead_lettered.is_(False),
-            _unleased(now, dialect),
-            token_unchanged,
-        )
-        .values(**values)
-        .execution_options(synchronize_session=False)
+        _claim_statement(dialect, previous_token is None, tuple(values)), params
     )
     return cast(CursorResult[Any], result).rowcount == 1
 
@@ -1034,7 +1075,9 @@ class PostgresPublicationStore:
     ) -> None:
         global _active_store
         self._engine = engine
-        self._sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+        self._sessionmaker = async_sessionmaker(
+            engine.execution_options(**_session_options(engine)), expire_on_commit=False
+        )
         # Public (no leading underscore) and paired with an explicit-ness
         # marker: outbox.configure() duck-types both to unify this store's
         # threshold with the plugin's own (see _resolve_dead_letter_threshold
@@ -1046,6 +1089,11 @@ class PostgresPublicationStore:
             dead_letter_after_attempts if dead_letter_after_attempts is not None else 10
         )
         self._inflight: set[asyncio.Task[None]] = set()
+        self._delivery_limit = _delivery_limit(engine.sync_engine.pool)
+        # One semaphore per loop: asyncio's belong to the loop that waits on them.
+        self._delivery_slots: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
         # Cross-loop usage detector for _open_session(), the chokepoint every
         # read/write method routes through: a weakref.ref to the first loop
         # seen, mirroring db_broker.py's DatabaseBroker._used_loop_ref.
@@ -1342,8 +1390,8 @@ class PostgresPublicationStore:
 
         Inside a bound transaction: enlist the row in that session so it
         commits atomically, and queue its id for after-commit dispatch.
-        Outside a transaction (reopening a dead-lettered row, or a failure
-        re-save from a caller without ``record_attempt``): a *guarded partial
+        Outside a transaction (a re-save by a caller that knows neither
+        ``reopen`` nor ``record_attempt``): a *guarded partial
         upsert* — insert if new, otherwise update only the mutable
         attempt/error/dead-letter fields. It never reopens an
         already-completed row: a stale failed re-save (e.g. the crash sweep
@@ -1708,6 +1756,51 @@ class PostgresPublicationStore:
             )
             return bool(flag)
 
+    async def reopen(self, publication_id: UUID) -> bool:
+        """Give a dead-lettered row a fresh attempt budget, for a retry.
+
+        A single conditional UPDATE lands only while the row is stored,
+        incomplete and dead-lettered: flagged, or past a lowered
+        ``dead_letter_after_attempts`` with no live lease on it. False when it
+        is not: another retry reopened it first, or it was delivered since
+        and, under the delete and archive completion modes, removed.
+
+        It clears ``dispatch_started``, so the fresh budget is not charged for
+        an interruption from before the row died, and releases any claim on
+        it, so the retry can claim it at once: the store releases a row's
+        claim whenever a claimed delivery dead-letters it, so one still there
+        was left by a delivery under another claim strategy or by another
+        writer."""
+        dialect = self._engine.dialect.name
+        attempts = _counted(EventPublicationRow.attempt_count, dialect)
+        async with self._open_session() as s:
+            result = await s.execute(
+                update(EventPublicationRow)
+                .where(
+                    EventPublicationRow.id == publication_id,
+                    EventPublicationRow.completed_at.is_(None),
+                    or_(
+                        EventPublicationRow.is_dead_lettered.is_(True),
+                        and_(
+                            attempts >= self.dead_letter_after_attempts,
+                            _unleased(datetime.now(UTC), dialect),
+                        ),
+                    ),
+                )
+                .values(
+                    attempt_count=0,
+                    last_error=None,
+                    is_dead_lettered=False,
+                    dispatch_started=False,
+                    claim_owner=None,
+                    claim_token=None,
+                    claim_until=None,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await s.commit()
+            return bool(cast(CursorResult[Any], result).rowcount)
+
     # ----- claim_strategy="lease" — atomic claim + token fencing ----------
 
     async def claim_batch(
@@ -1917,22 +2010,36 @@ class PostgresPublicationStore:
         return [claimed[row.id] for row in rows if row.id in claimed]
 
     async def claim_publication(
-        self, publication_id: UUID, *, owner: str, lease_seconds: float
+        self,
+        publication_id: UUID,
+        *,
+        owner: str,
+        lease_seconds: float,
+        take_lapsed: bool = False,
     ) -> EventPublication | None:
         """Claim one row with the same lease-conditional UPDATE as
         ``claim_batch`` and commit. Returns the claimed publication carrying
         its ``claim_token``, or None when the row is completed, dead-lettered,
-        gone, or claimed by anyone — a lapsed claim, or one whose lease reads
-        as unset, is left to ``claim_batch``, which charges it. The caller
-        delivers the row at once, so the claim marks its dispatch as started."""
+        gone, or claimed by anyone. A lapsed claim, or one whose lease reads
+        as unset, is left to ``claim_batch``, which charges the delivery it cut
+        off, unless ``take_lapsed``, as for ``outbox retry``: this takes such a
+        row over uncharged. The caller delivers the row at once, so the claim
+        marks its dispatch as started."""
         now = datetime.now(UTC)
         until = now + timedelta(seconds=lease_seconds)
         token = uuid4().hex
         async with self._open_session() as s:
+            previous_token = None
+            if take_lapsed:
+                previous_token = await s.scalar(
+                    select(EventPublicationRow.claim_token).where(
+                        EventPublicationRow.id == publication_id
+                    )
+                )
             claimed = await _try_claim_row(
                 s,
                 publication_id,
-                previous_token=None,
+                previous_token=previous_token,
                 now=now,
                 dialect=self._engine.dialect.name,
                 values={
@@ -2184,6 +2291,11 @@ class PostgresPublicationStore:
         report a truthful-looking zero every night while the archive grows
         without bound.
 
+        The rows go by id, in batches that commit one by one: one DELETE of
+        every old row blocked publishers until its commit, on SQLite through
+        the database's write lock and on MySQL through the locks InnoDB takes
+        on all it scans. A purge that is cut off keeps what it removed.
+
         An age reaching past the datetime range purges nothing, or every
         completed row when it is negative, instead of raising.
         """
@@ -2194,20 +2306,52 @@ class PostgresPublicationStore:
                 tzinfo=UTC
             )
         purged = 0
-        async with self._open_session() as s:
-            for table in (EventPublicationRow, EventPublicationArchiveRow):
-                stmt = delete(table).where(
-                    table.completed_at.is_not(None),
-                    table.completed_at <= cutoff,
-                )
-                result = await s.execute(stmt)
-                purged += int(cast(CursorResult[Any], result).rowcount or 0)
-            await s.commit()
+        for table in (EventPublicationRow, EventPublicationArchiveRow):
+            old = select(table.id).where(
+                table.completed_at.is_not(None), table.completed_at <= cutoff
+            )
+            removed = 1
+            while removed:
+                removed = 0
+                async with self._open_session() as s:
+                    ids = list(await s.scalars(old.limit(_PURGE_PAGE)))
+                for start in range(0, len(ids), _PURGE_BATCH):
+                    batch = ids[start : start + _PURGE_BATCH]
+                    began = time.monotonic()
+                    async with self._open_session() as s:
+                        for at in range(0, len(batch), _PURGE_IDS):
+                            result = await s.execute(
+                                delete(table).where(table.id.in_(batch[at : at + _PURGE_IDS]))
+                            )
+                            removed += int(cast(CursorResult[Any], result).rowcount or 0)
+                        await s.commit()
+                    if self._engine.dialect.name == "sqlite":
+                        # Publishers poll for the write lock, so leave it free
+                        # for as long as the batch held it.
+                        await asyncio.sleep(time.monotonic() - began)
+                purged += removed
         return purged
 
     # ----- Dispatch + lifecycle -------------------------------------------
 
     async def _dispatch_after_commit(self, publication_id: UUID) -> None:
+        """Deliver a committed publication once one of the running loop's
+        delivery slots is free (see ``_delivery_limit``).
+
+        A slot is held for the whole delivery, because the listener draws on
+        the pool too, so listeners that never return can take every slot. The
+        rows that wait are committed and unclaimed, so a sweep delivers those
+        older than ``retry_stale_seconds``, and their turn here then finds them
+        completed. A listener's own commits only schedule deliveries, so it
+        gives its slot back before they need one."""
+        loop = asyncio.get_running_loop()
+        slots = self._delivery_slots.get(loop)
+        if slots is None:
+            slots = self._delivery_slots[loop] = asyncio.Semaphore(self._delivery_limit)
+        async with slots:
+            await self._dispatch_committed(publication_id)
+
+    async def _dispatch_committed(self, publication_id: UUID) -> None:
         """Load a committed publication and dispatch it to its listener.
 
         Runs with no bound session (cleared below) so any failure re-save in

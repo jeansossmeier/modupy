@@ -332,7 +332,7 @@ modulith migrate [REVISION] [--url URL] [--schema SCHEMA]
 
 | Option | Default | Effect |
 |---|---|---|
-| `REVISION` | `head` | the migration revision to reach |
+| `REVISION` | `head` | the migration revision to reach; it only upgrades, so on a database past it, it prints the revision the database is at and changes nothing |
 | `--url` | `[tool.modulith] outbox_url`, or `MODULITH_OUTBOX_URL` | the SQLAlchemy URL to migrate |
 | `--schema` | none | target schema, PostgreSQL only |
 
@@ -344,7 +344,7 @@ $ modulith migrate
 migrated sqlite:///myapp.db to head
 ```
 
-Exit 1: no URL (`error: no database URL to migrate. ...`), the drivers are missing, or the migration failed (`error: migration failed: ...`).
+Exit 1: no URL (`error: no database URL to migrate. ...`), the driver is missing (the error names the extra to install), or the migration failed (`error: migration failed: ...`).
 
 ### `modulith outbox`
 
@@ -355,8 +355,8 @@ Every subcommand needs a durable outbox bound in the command's own process, whic
 | `modulith outbox status` | prints `incomplete:`, `completed:`, `dead-lettered:` and `no listener:` counts | |
 | `modulith outbox failing` | lists events that failed and will be retried, with attempts, last error and next retry time | the store cannot list them |
 | `modulith outbox dead-letter [--list]` | lists the events whose listeners gave up | |
-| `modulith outbox dead-letter --retry-all` | runs those listeners again, inside this command | `--list` is also given |
-| `modulith outbox retry PUBLICATION_ID` | delivers one publication now, skipping its backoff | the id is not a UUID, is unknown or complete, or another process holds it |
+| `modulith outbox dead-letter --retry-all` | runs those listeners again, inside this command, and counts what was delivered and what failed again | a listener failed again (listed with its error), or `--list` is also given |
+| `modulith outbox retry PUBLICATION_ID` | delivers one publication now, skipping its backoff | the listener fails again (its error is printed), the id is not a UUID, is unknown or complete, or another process holds it |
 | `modulith outbox purge [--older-than 30d]` | deletes completed publications older than a count and a unit: `7d`, `24h`, `30m`, `90s` | the duration is malformed |
 
 `--retry-all` and `retry` run your listeners in the command's process, so run them where the app's settings and credentials are. Details: [outbox.md](outbox.md).
