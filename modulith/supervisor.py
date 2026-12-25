@@ -347,7 +347,12 @@ def _build_worker_env(spec: WorkerSpec) -> dict[str, str]:
 
 
 def _default_command(spec: WorkerSpec, port: int) -> list[str]:
-    """The production worker command: uvicorn hosting one module's app."""
+    """The production worker command: uvicorn hosting one module's app.
+
+    The worker keeps an idle connection far longer than the proxy's pools do
+    (httpx: 5 s), so the proxy never sends a request on one the worker is
+    closing. The proxy's own server adds the ``Date`` and ``Server`` headers.
+    """
     return [
         sys.executable,
         "-m",
@@ -358,6 +363,10 @@ def _default_command(spec: WorkerSpec, port: int) -> list[str]:
         _WORKER_HOST,
         "--port",
         str(port),
+        "--timeout-keep-alive",
+        "30",
+        "--no-date-header",
+        "--no-server-header",
     ]
 
 

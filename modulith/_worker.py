@@ -48,6 +48,7 @@ from uuid import uuid4
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
+    from starlette.types import Message, Receive, Scope, Send
 
 logger = logging.getLogger("modulith.worker")
 
@@ -374,9 +375,34 @@ def create_app() -> FastAPI:
             if consumer_error is not None:
                 raise consumer_error
 
+    class WorkerApp(FastAPI):
+        """Logs an exception raised after a complete response instead of raising it.
+
+        A route's unhandled exception reaches the server after Starlette's 500
+        went out, and a background task's after its route's own response.
+        uvicorn then closes the connection unannounced, while the supervisor's
+        proxy may already have given it to another client's request.
+        """
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            complete = False
+
+            async def watch(message: Message) -> None:
+                nonlocal complete
+                await send(message)
+                complete = message["type"] == "http.response.body" and not message.get("more_body")
+
+            try:
+                await super().__call__(scope, receive, watch)
+            except Exception:
+                if not complete:
+                    raise
+                # uvicorn's own line for an exception that reaches it.
+                logging.getLogger("uvicorn.error").exception("Exception in ASGI application\n")
+
     # Docs are registered below, before the module's router, and under the
     # module prefix — see the comment on that block.
-    app = FastAPI(
+    app = WorkerApp(
         title=f"modulith-{module_name}",
         lifespan=lifespan,
         openapi_url=None,
