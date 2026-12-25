@@ -170,6 +170,42 @@ def test_autogenerate_still_drops_the_applications_own_tables() -> None:
     assert [getattr(op, "table_name", None) for op in script.upgrade_ops.ops] == ["old_orders"]
 
 
+def test_modupys_metadata_beside_the_applications_keeps_the_indexes_of_its_migrations(
+    tmp_path: Path,
+) -> None:
+    """Some indexes of ``event_publications`` are in the migrations and not in the model."""
+    from alembic.autogenerate import produce_migrations
+    from alembic.migration import MigrationContext
+    from alembic.operations.ops import CreateIndexOp, DropIndexOp, ModifyTableOps
+
+    url = f"sqlite:///{tmp_path / 'app.db'}"
+    assert CliRunner().invoke(app, ["migrate", "--url", url]).exit_code == 0
+    engine = create_engine(url)
+    orders = MetaData()
+    Table("orders", orders, Column("id", Integer, primary_key=True))
+    metadata = [orders, Base.metadata, broker_schema()[0]]
+    with engine.connect() as conn:
+        conn.execute(text("DROP INDEX idx_pending"))
+        conn.execute(text("CREATE INDEX idx_pending ON event_publications (listener)"))
+        context = MigrationContext.configure(conn, opts={"target_metadata": metadata})
+        script = produce_migrations(context, cast(MetaData, metadata))
+        assert script.upgrade_ops is not None
+        application = SimpleNamespace(
+            migration_context=SimpleNamespace(version_table="alembic_version")
+        )
+        _alembic.keep_modupy_tables(application, script.upgrade_ops, {None})
+    engine.dispose()
+
+    create_orders, publications = script.upgrade_ops.ops
+    assert getattr(create_orders, "table_name", None) == "orders"
+    assert isinstance(publications, ModifyTableOps)
+    # A changed index of the model is still dropped and created again.
+    assert [(type(op), getattr(op, "index_name", None)) for op in publications.ops] == [
+        (DropIndexOp, "idx_pending"),
+        (CreateIndexOp, "idx_pending"),
+    ]
+
+
 def test_modupys_own_chain_may_drop_its_tables() -> None:
     from alembic.operations.ops import DropTableOp, UpgradeOps
 

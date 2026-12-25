@@ -49,12 +49,23 @@ def keep_modupy_tables(autogen_context: Any, upgrade_ops: Any, schemas: Any) -> 
     """Take the drops of modupy's tables, and of their indexes, out of a revision.
 
     A table the application lists in its own metadata is never proposed for
-    dropping, so whatever Alembic proposes for it stays.
+    dropping. What Alembic proposes for it stays, but for the drop of an index
+    that only ``modulith migrate`` creates and the models do not name.
     """
-    from alembic.operations.ops import DropTableOp
+    from alembic.operations.ops import CreateIndexOp, DropIndexOp, DropTableOp, ModifyTableOps
 
     if autogen_context.migration_context.version_table == VERSION_TABLE:
         return None  # modupy's own chain is where these tables do change
+    for table in [op for op in upgrade_ops.ops if isinstance(op, ModifyTableOps)]:
+        if table.table_name in TABLES:
+            replaced = {op.index_name for op in table.ops if isinstance(op, CreateIndexOp)}
+            table.ops[:] = [
+                op
+                for op in table.ops
+                if not isinstance(op, DropIndexOp) or op.index_name in replaced
+            ]
+            if table.is_empty():
+                upgrade_ops.ops.remove(table)
     kept = {
         (op.schema, op.table_name)
         for op in upgrade_ops.ops
