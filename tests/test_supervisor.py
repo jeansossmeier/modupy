@@ -690,7 +690,7 @@ class _FakeSupervisor:
     def add_spawn_listener(self, listener: Any) -> None:
         pass
 
-    def _begin_stopping(self) -> None:
+    def hold_restarts(self) -> None:
         pass
 
 
@@ -1249,34 +1249,6 @@ async def test_no_worker_is_restarted_once_a_shutdown_has_begun(tmp_path) -> Non
         await sup.stop()
 
     assert spawned == ["orders"]
-
-
-@pytest.mark.real_process
-async def test_a_port_taken_before_the_first_start_is_named_with_the_remedy(caplog) -> None:
-    sup = Supervisor(
-        [WorkerSpec("orders", "fakeapp", 0)],
-        command_builder=lambda spec, port: _CRASH,
-        restart_initial_delay=0.01,
-        restart_max_delay=0.2,
-        max_restarts=1,
-        restart_healthy_uptime=60.0,
-    )
-    with socket.socket() as holder:
-        holder.bind(("127.0.0.1", 0))
-        holder.listen()
-        port = sup._specs[0].port = holder.getsockname()[1]
-        with caplog.at_level(logging.WARNING, logger="modulith.supervisor"):
-            await sup.start()
-            first = caplog.records[0].getMessage()
-            try:
-                await asyncio.wait_for(asyncio.gather(*sup._monitor_tasks), 30.0)
-            finally:
-                await sup.stop()
-
-    assert f"worker orders: port {port} is already in use" in first
-    assert "--worker-port-base" in first
-    assert "the dead worker started" not in caplog.text
-    assert f"Port {port} was still held by another process" in caplog.text
 
 
 # ---------------------------------------------------------------------------

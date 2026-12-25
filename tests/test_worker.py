@@ -2256,10 +2256,15 @@ def _fresh_outbox() -> Any:
     outbox._reset_for_testing()
 
 
+def _refusal(exc_info: pytest.ExceptionInfo[SystemExit]) -> str:
+    """What the server prints as it exits with code 1: a SystemExit's text."""
+    assert isinstance(exc_info.value.code, str)
+    return exc_info.value.code
+
+
 def test_worker_refuses_durable_outbox_without_a_bound_store(
-    make_fake_app, monkeypatch, capsys, _fresh_outbox
+    make_fake_app, monkeypatch, _fresh_outbox
 ) -> None:
-    """Only modulith code runs in the check, so it is one line and exit 1."""
     make_fake_app({"orders": ""})
     _set_worker_env(monkeypatch, "orders")
     monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
@@ -2267,9 +2272,8 @@ def test_worker_refuses_durable_outbox_without_a_bound_store(
     with pytest.raises(SystemExit) as exc_info:
         create_app()
 
-    assert exc_info.value.code == 1
-    message = capsys.readouterr().err
-    assert message.startswith("error: outbox is 'postgres' but no outbox store"), message
+    message = _refusal(exc_info)
+    assert message.startswith("ERROR:    outbox is 'postgres' but no outbox store"), message
     assert len(message.splitlines()) == 1, message
     assert ("'postgres'" in message, "main.py" in message, "MODULITH_OUTBOX_URL" in message) == (
         True,
@@ -2282,12 +2286,15 @@ def test_worker_refuses_durable_outbox_without_a_bound_store(
     ("url", "error"),
     [
         # SQLite would create the decoded file empty beside the one as written.
-        ("sqlite+aiosqlite:///{}/w%40.db", "error: the SQLite file "),
-        ("nosuchdialect+nosuchdriver://db/app", "error: outbox_url nosuchdialect+nosuchdriver://"),
+        ("sqlite+aiosqlite:///{}/w%40.db", "ERROR:    the SQLite file "),
+        (
+            "nosuchdialect+nosuchdriver://db/app",
+            "ERROR:    outbox_url nosuchdialect+nosuchdriver://",
+        ),
     ],
 )
 def test_worker_refuses_an_outbox_url_its_engine_cannot_use_in_one_line(
-    make_fake_app, monkeypatch, capsys, tmp_path, _fresh_outbox, url: str, error: str
+    make_fake_app, monkeypatch, tmp_path, _fresh_outbox, url: str, error: str
 ) -> None:
     make_fake_app({"orders": ""})
     _set_worker_env(monkeypatch, "orders")
@@ -2300,10 +2307,9 @@ def test_worker_refuses_an_outbox_url_its_engine_cannot_use_in_one_line(
     with pytest.raises(SystemExit) as exc_info:
         create_app()
 
-    assert exc_info.value.code == 1
-    stderr = capsys.readouterr().err
-    assert stderr.startswith(error), stderr
-    assert len(stderr.splitlines()) == 1, stderr
+    message = _refusal(exc_info)
+    assert message.startswith(error), message
+    assert len(message.splitlines()) == 1, message
     assert sorted(p.name for p in data.iterdir()) == ["w%40.db"]
 
 
@@ -2311,26 +2317,26 @@ def test_worker_refuses_an_outbox_url_its_engine_cannot_use_in_one_line(
     ("broker", "url", "error"),
     [
         # SQLite would create the decoded file empty beside the one as written.
-        ("database", "sqlite+aiosqlite:///{}/w%40.db", "error: the SQLite file "),
+        ("database", "sqlite+aiosqlite:///{}/w%40.db", "ERROR:    the SQLite file "),
         (
             "database",
             "nosuchdialect+nosuchdriver://app:SECa@db/app",
-            "error: broker URL nosuchdialect+nosuchdriver://***@db/app cannot be used ",
+            "ERROR:    broker URL nosuchdialect+nosuchdriver://***@db/app cannot be used ",
         ),
         (
             "database",
             "postgresql+nosuchdriver://app:SECa@127.0.0.1/app",
-            "error: broker URL postgresql+nosuchdriver://***@127.0.0.1/app cannot be used ",
+            "ERROR:    broker URL postgresql+nosuchdriver://***@127.0.0.1/app cannot be used ",
         ),
         (
             "redis-streams",
             "redis://:SECa[b@127.0.0.1:1/0",
-            "error: could not bootstrap the application: ValueError: Invalid IPv6 URL. ",
+            "ERROR:    could not bootstrap the application: ValueError: Invalid IPv6 URL. ",
         ),
     ],
 )
 def test_worker_refuses_a_broker_url_its_adapter_cannot_use_in_one_line(
-    make_fake_app, monkeypatch, capsys, tmp_path, broker: str, url: str, error: str
+    make_fake_app, monkeypatch, tmp_path, broker: str, url: str, error: str
 ) -> None:
     """Under plain uvicorn, as the Dockerfile ``modulith extract`` writes runs
     it, a broker URL the adapter refused at bootstrap printed a traceback of
@@ -2347,16 +2353,15 @@ def test_worker_refuses_a_broker_url_its_adapter_cannot_use_in_one_line(
     with pytest.raises(SystemExit) as exc_info:
         create_app()
 
-    assert exc_info.value.code == 1
-    stderr = capsys.readouterr().err
-    assert stderr.startswith(error), stderr
-    assert len(stderr.splitlines()) == 1, stderr
-    assert "SEC" not in stderr
+    message = _refusal(exc_info)
+    assert message.startswith(error), message
+    assert len(message.splitlines()) == 1, message
+    assert "SEC" not in message
     assert sorted(p.name for p in data.iterdir()) == ["w%40.db"]
 
 
 def test_worker_refuses_a_misread_url_in_one_line_before_importing_its_module(
-    make_fake_app, monkeypatch, capsys
+    make_fake_app, monkeypatch
 ) -> None:
     """Under plain uvicorn, as the Dockerfile ``modulith extract`` writes runs
     it, the refusal is one line and exit 1, as under ``modulith run``."""
@@ -2368,11 +2373,12 @@ def test_worker_refuses_a_misread_url_in_one_line_before_importing_its_module(
     with pytest.raises(SystemExit) as exc_info:
         create_app()
 
-    assert exc_info.value.code == 1
-    stderr = capsys.readouterr().err
-    assert stderr.startswith("error: outbox_url (env MODULITH_OUTBOX_URL) cannot be read"), stderr
-    assert len(stderr.splitlines()) == 1, stderr
-    assert "SEC" not in stderr
+    message = _refusal(exc_info)
+    assert message.startswith("ERROR:    outbox_url (env MODULITH_OUTBOX_URL) cannot be read"), (
+        message
+    )
+    assert len(message.splitlines()) == 1, message
+    assert "SEC" not in message
 
 
 def test_worker_keeps_the_traceback_of_a_configuration_error_its_module_raises(

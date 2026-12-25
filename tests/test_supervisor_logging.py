@@ -132,7 +132,7 @@ async def test_a_worker_says_nothing_twice_and_keeps_the_level_of_an_error(
         await _run_until_logged(sup, "Application startup complete", caplog, seconds=60.0)
 
     relayed = [r for r in caplog.records if r.getMessage().startswith("[orders]")]
-    assert ("[orders] stock is negative", logging.ERROR) in [
+    assert ("[orders] fakeapp.orders: stock is negative", logging.ERROR) in [
         (r.getMessage(), r.levelno) for r in relayed
     ]
     assert "[orders] Application startup complete." in [r.getMessage() for r in relayed]

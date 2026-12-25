@@ -1602,8 +1602,9 @@ async def run_supervised(
 
     def _handle_shutdown_signal(sig: signal.Signals) -> None:
         nonlocal shutdown_signalled
-        sup.hold_restarts()
         if sig not in unseen:
+            if serve is not None:  # its handler does not call note_signal
+                sup.hold_restarts()
             return
         unseen.remove(sig)
         handler = signal.getsignal(sig)
