@@ -1874,6 +1874,7 @@ The `shm` and `database` defaults retry five times within about a second, which 
 ```bash
 modulith broker dead-letter               # list them, with attempts and last error (--list is the default)
 modulith broker dead-letter --retry-all   # resubmit every one, with attempts reset
+modulith broker dead-letter --json        # the list for a script: {"dead_letters": [...]}
 ```
 
 A delivery is dead-lettered after `max_delivery_attempts` failed dispatches or

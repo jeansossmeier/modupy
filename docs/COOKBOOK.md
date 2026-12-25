@@ -1336,6 +1336,16 @@ dependencies exits 1 with a module import failure. Its last line says how much i
 read, such as `✓ no boundary violations (4 modules, 12 files)`; a package with no
 modules at all is an error, so a wrong `package` setting cannot pass.
 
+`--json` prints one document a script can read instead. This step of a GitHub
+workflow marks each violation on the line that causes it, and still fails:
+
+```yaml
+- run: |
+    set -o pipefail
+    modulith verify --json |
+      jq -r '.violations[] | "::\(.severity) file=\(.file),line=\(.line)::\(.message)"'
+```
+
 `modulith doctor` complements this with operational + architectural health
 checks: whether `modulith run` can start with the configuration, whether the
 broker and the outbox database answer, outbox and boundary health, and

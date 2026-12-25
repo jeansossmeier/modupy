@@ -672,15 +672,15 @@ Every single-value setting under `[tool.modulith]` can also come from an environ
 | `modulith skill install` | copies the modupy skill for AI coding assistants into `.claude/skills` and `.agents/skills` | starting a project, and after each upgrade |
 | `modulith dev myapp.main:app` | runs with auto-reload, also with `--topology processes`, and prints boundary warnings at startup | local development |
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
-| `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module | CI, and AI agents |
-| `modulith info` | shows the detected package, modules and settings | finding your way |
+| `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module; `--json` for scripts | CI, and AI agents |
+| `modulith info` | shows the detected package, modules and settings; `--json` for scripts | finding your way |
 | `modulith docs` | writes Mermaid diagrams of your modules to `docs/modulith` | onboarding |
 | `modulith doctor` | says whether `modulith run` can start with this configuration, whether the broker and the outbox database answer, and how healthy the boundaries and events are; `--json` for scripts | before a deploy, in reviews and incidents |
 | `modulith migrate` | creates the outbox and database-broker tables | deploying |
 | `modulith outbox status` | counts incomplete, completed and dead-lettered events | operations |
 | `modulith outbox failing` | lists events that are failing but not yet dead-lettered, with their last error and next retry time | incidents |
 | `modulith outbox dead-letter` | lists dead-lettered events, or replays them with `--retry-all` | incidents |
-| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group) | incidents |
+| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group); `--json` for scripts | incidents |
 | `modulith broker drop-group <group>` | removes a retired module's consumer group | operations |
 | `modulith extract <module>` | turns one module into a standalone service | splitting a service off |
 | `modulith k8s-manifest` | writes Kubernetes manifests, one Deployment per module | deploying |

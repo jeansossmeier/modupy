@@ -35,6 +35,7 @@ from .config import (
     ConfigurationError,
     _merge_sources,
     _validate,
+    broker_name_advice,
     load_configuration,
 )
 from .discovery import detect_application_package, find_module_spec
@@ -1811,10 +1812,11 @@ class Runtime:
             logger.warning(
                 "topology=%r but no broker adapter is registered for the "
                 "configured scheme %r (registered: %s) — cross-process "
-                "publishes will fail until one is registered",
+                "publishes will fail until one is registered. %s",
                 cfg.topology,
                 cfg.broker,
                 registry.schemes() or "none",
+                broker_name_advice(cfg.broker),
             )
         if cfg.outbox_url and cfg.outbox == "memory" and not cfg.is_explicit("outbox"):
             logger.warning(

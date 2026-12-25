@@ -69,6 +69,8 @@ Settings, their environment variables and their precedence are in [configuration
 | 1 | a violation, an invalid value for an option, a configuration error, or nothing to act on | read the message; it names the key, file or module |
 | 2 | a usage error (missing argument, unknown option), or an internal error with a traceback | fix the command line; a traceback is a bug to report, not a boundary violation |
 
+With `--json` (`verify`, `doctor`, `info`, `broker dead-letter`), stdout holds one JSON document, or nothing when the command could not run. Notes and warnings go to stderr, and the exit code is the same.
+
 `modulith dev` and single-process `modulith run` replace themselves with uvicorn, so after a successful start their exit code is uvicorn's.
 
 ## Commands
@@ -164,10 +166,10 @@ Exit 1, with nothing written anywhere: a `modupy` path that is not this skill is
 ### `modulith info`
 
 ```text
-modulith info
+modulith info [--json]
 ```
 
-No options. Prints the package, each module with `[manifest]` or `[no manifest]`, the resolved `outbox`, `broker`, `topology`, `observability` and `production`, the loaded plugins and the registered broker schemes.
+Prints the package, each module with `[manifest]` or `[no manifest]`, the resolved `outbox`, `broker`, `topology`, `observability` and `production`, the loaded plugins and the registered broker schemes. `--json` prints `{"package", "modules": [{"name", "package", "manifest"}], "configuration": {...}, "plugins": [...], "brokers": [...]}`.
 
 ```text
 $ modulith info
@@ -193,7 +195,7 @@ A module you expected and do not see is not a package directly under the applica
 ### `modulith verify`
 
 ```text
-modulith verify [--mode strict|ratchet] [--baseline PATH] [--update-baseline] [--fail-on-warnings]
+modulith verify [--mode strict|ratchet] [--baseline PATH] [--update-baseline] [--fail-on-warnings] [--json]
 ```
 
 | Option | Default | Effect |
@@ -202,6 +204,7 @@ modulith verify [--mode strict|ratchet] [--baseline PATH] [--update-baseline] [-
 | `--baseline` | `.modulith-baseline.json`, here or beside `pyproject.toml` | the baseline file `ratchet` reads and `--update-baseline` writes |
 | `--update-baseline` | off | records every current violation as accepted and exits 0, whatever was found |
 | `--fail-on-warnings` | off | also exit 1 when only `[WARNING]` violations are reported |
+| `--json` | off | prints `{"status": "ok\|warn\|error", "modules", "files", "not_checked": [...], "errors", "warnings", "baselined", "violations": [{"rule", "severity", "module", "message", "file", "line"}]}` with the same exit code |
 
 ```text
 $ modulith verify
@@ -376,11 +379,11 @@ Every subcommand needs a durable outbox bound in the command's own process, whic
 Both subcommands act on the configured broker as the process topology uses it.
 
 ```text
-modulith broker dead-letter [--list] [--retry-all]
+modulith broker dead-letter [--list] [--retry-all] [--json]
 modulith broker drop-group GROUP [--target TARGET]... [--force] [--yes]
 ```
 
-- `dead-letter` lists the deliveries the broker gave up on, or resubmits them with `--retry-all`, on the `shm`, `database` and `redis-streams` brokers. On `redis-streams`, `--retry-all` skips a target whose stream has several consumer groups and exits 1 naming it.
+- `dead-letter` lists the deliveries the broker gave up on, or resubmits them with `--retry-all`, on the `shm`, `database` and `redis-streams` brokers. On `redis-streams`, `--retry-all` skips a target whose stream has several consumer groups and exits 1 naming it. `--json` prints `{"dead_letters": [{"id", "event_type", "target", "consumer_group", "attempts", "last_error", "created_at"}]}`, or `{"resubmitted": N}` with `--retry-all`.
 - `drop-group` deletes a retired module's consumer group (`modulith-<module>`) with its subscriptions and undelivered messages, on `shm` and `database` only. It asks for confirmation unless `--yes` (`-y`), refuses a group a current module or a recent consumer uses unless `--force`, and with `--target` (repeatable) removes only those targets. It is destructive: run it only when the user asked for it.
 - Exit 1: the broker's local store does not exist, the broker cannot be reached, the broker does not support the command, the drop was refused or declined, or nothing was removed.
 

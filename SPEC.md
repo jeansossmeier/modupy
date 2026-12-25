@@ -1215,7 +1215,7 @@ modulith add module NAME
 modulith skill install [--user] [--dir=PATH]
 modulith dev APP_MODULE [--topology=single|processes] [--isolate=MODULE] [--reload/--no-reload] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT]
 modulith run APP_MODULE [--topology=single|processes] [--workers=JSON] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT]
-modulith verify [--mode=strict|ratchet] [--baseline=PATH] [--update-baseline] [--fail-on-warnings]
+modulith verify [--mode=strict|ratchet] [--baseline=PATH] [--update-baseline] [--fail-on-warnings] [--json]
 modulith docs [--output-dir=DIR]
 modulith audit [PATH] [--output=FILE] [--force]
 modulith extract MODULE [--output=DIR] [--force]
@@ -1228,9 +1228,9 @@ modulith outbox retry <id>
 modulith outbox purge --older-than=DURATION
 modulith outbox dead-letter [--list|--retry-all]
 modulith outbox failing
-modulith broker dead-letter [--list|--retry-all]
+modulith broker dead-letter [--list|--retry-all] [--json]
 modulith broker drop-group GROUP [--target=TARGET] [--force] [--yes]
-modulith info  # show detected config, modules, plugins
+modulith info [--json]  # show detected config, modules, plugins
 ```
 
 `init` takes a required positional `NAME`, a lowercase package name, and writes the quickstart project (`examples/quickstart`, file for file, under that name) into a new `./NAME`, or into the optional `DIR` (`.` for the current directory, such as a fresh repository), then prints the commands that install, test and run it. `--empty` writes its `pyproject.toml` with an app that mounts no router, an empty `contracts/events.py` and one test instead. A `.gitignore` is written unless `DIR` holds one, and the skill is installed as `skill install` does into the project root, unless `--no-skill` or `DIR` holds an earlier install of it, which is kept. `--install` then creates `.venv` with the project's dependencies, through `uv sync --extra test` when `uv` is on `PATH`, else `python -m venv` and pip, and exits 1 when that fails, keeping the files and printing the commands still to run. `--ci=github` adds `.github/workflows/ci.yml`, which runs `modulith verify`, pytest and ruff through uv. It imports no application code, refuses `tests`, a name that is already importable (`modulith`, `json`) and the name of one of the starter's dependencies (`modupy`), and never overwrites: before writing anything it refuses an existing `./NAME`, a `DIR` that already holds a `pyproject.toml`, `NAME`, `tests` or, with `--ci`, the workflow, a file where one of the project's directories goes, and a `modupy` in a skills directory that is not the skill.
@@ -1265,6 +1265,8 @@ Uniform across every command:
 - **2** — unexpected internal errors (a modupy bug; traceback printed to stderr) **and CLI usage errors** (a missing required argument, an unknown option): the CLI is built on click, whose convention exits 2 for usage errors — modupy follows it rather than fighting the framework.
 
 `modulith verify` exits 0 when no ERROR-severity violations are reported (strict) or none are new relative to the baseline (ratchet), and 1 when the package holds no module to check; `--fail-on-warnings` opts in to failing on WARNING-severity findings too. `modulith doctor` exits 1 only when a check reports an error, so both drop into CI as a single line.
+
+With `--json`, stdout holds exactly one JSON document, or nothing when the command could not run; notes, warnings and what the application prints while it is imported go to stderr, and the exit code is the same as without it. `--help` of each command shows the document's keys. A later version may add keys.
 
 ### `modulith dev` semantics
 

@@ -50,7 +50,7 @@ from collections import defaultdict
 from collections.abc import Coroutine
 from contextlib import suppress
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import UTC, timedelta
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
@@ -76,6 +76,7 @@ from .config import (
     ConfigurationError,
     _find_pyproject,
     _mute_broker_default_announcements,
+    broker_name_advice,
     load_configuration,
 )
 from .discovery import _detect_from_pyproject_name
@@ -682,6 +683,21 @@ def _from_cwd(rt: Runtime, text: str) -> str:
     return re.sub(r"\w+(?:/[\w.-]+)+", shown, text)
 
 
+def _violation_record(rt: Runtime, violation: Violation) -> dict[str, Any]:
+    """*violation* as ``verify --json`` prints it."""
+    location = _from_cwd(rt, violation.location or "")
+    file, _, line = location.rpartition(":")
+    has_line = bool(file) and line.isdigit()
+    return {
+        "rule": violation.rule,
+        "severity": violation.severity.value,
+        "module": violation.module,
+        "message": _from_cwd(rt, violation.message),
+        "file": (file if has_line else location) or None,
+        "line": int(line) if has_line else None,
+    }
+
+
 def _print_violations(rt: Runtime, violations: list[Violation], coverage: str) -> None:
     """Print violations grouped by module, mirroring Spring Modulith's report."""
     if not violations:
@@ -704,18 +720,29 @@ def _print_violations(rt: Runtime, violations: list[Violation], coverage: str) -
     typer.echo(f"\n{errors} error(s), {warnings} warning(s) {coverage}")
 
 
-def _coverage(rt: Runtime) -> str:
-    """What the boundary check read: ``(4 modules, 12 files)``, and what it did not."""
+def _coverage(rt: Runtime) -> dict[str, Any]:
+    """What the boundary check read, and what it did not."""
     scans = [scan_module(module) for module in rt.modules]
-    files = sum(len(scan.files) for scan in scans)
     left_out = [name for scan in scans for name in scan.skipped]
     left_out += [file.location for scan in scans for file in scan.unreadable]
-    modules = "1 module" if len(scans) == 1 else f"{len(scans)} modules"
-    text = f"{modules}, 1 file" if files == 1 else f"{modules}, {files} files"
+    return {
+        "modules": len(scans),
+        "files": sum(len(scan.files) for scan in scans),
+        "not_checked": [_from_cwd(rt, name) for name in left_out],
+    }
+
+
+def _coverage_text(coverage: dict[str, Any], baselined: int | None) -> str:
+    """``(4 modules, 12 files)``, and what was not read or is in the baseline."""
+    modules, files, left_out = coverage.values()
+    text = "1 module" if modules == 1 else f"{modules} modules"
+    text += ", 1 file" if files == 1 else f", {files} files"
     if left_out:
         more = f" and {len(left_out) - 5} more" if len(left_out) > 5 else ""
         text += f"; not checked: {', '.join(left_out[:5])}{more}"
-    return f"({_from_cwd(rt, text)})"
+    return (
+        f"({text})" if baselined is None else f"beyond the baseline ({text}; {baselined} baselined)"
+    )
 
 
 def _exit_without_modules(rt: Runtime) -> NoReturn:
@@ -747,7 +774,9 @@ def _baseline_path(baseline: Path | None) -> Path:
     return pyproject.parent / default
 
 
-def _write_baseline_or_exit(baseline: Path, violations: list[Violation]) -> None:
+def _write_baseline_or_exit(
+    baseline: Path, violations: list[Violation], *, to_stderr: bool
+) -> None:
     """Record the current violation set as the accepted ratchet baseline.
 
     A --baseline path in a nonexistent directory (or otherwise unwritable)
@@ -763,7 +792,9 @@ def _write_baseline_or_exit(baseline: Path, violations: list[Violation]) -> None
             err=True,
         )
         raise typer.Exit(code=1) from None
-    typer.echo(f"baseline updated: {len(violations)} violation(s) recorded in {baseline}")
+    typer.echo(
+        f"baseline updated: {len(violations)} violation(s) recorded in {baseline}", err=to_stderr
+    )
 
 
 def _collect_violations(rt: Runtime) -> list[Violation]:
@@ -1813,6 +1844,13 @@ def verify(
         "--fail-on-warnings",
         help="Also exit 1 when WARNING-severity violations are reported.",
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"status": "ok|warn|error", "modules", "files", "not_checked", "errors", '
+        '"warnings", "baselined", "violations": [{"rule", "severity", "module", "message", '
+        '"file", "line"}]}.',
+    ),
 ) -> None:
     """Run boundary verification.
 
@@ -1854,24 +1892,35 @@ def verify(
                         err=True,
                     )
 
+    baselined: int | None = None
     if update_baseline:
-        _write_baseline_or_exit(baseline, violations)
-        return
+        _write_baseline_or_exit(baseline, violations, to_stderr=as_json)
+        if not as_json:
+            return
+        violations, baselined = [], len(violations)
+    elif mode == "ratchet":
+        violations, baselined = _against_baseline(baseline, violations)
 
-    if mode == "ratchet":
-        violations, coverage = _against_baseline(baseline, violations, coverage)
-    _print_violations(rt, violations, coverage)
-
-    if any(v.severity is ViolationSeverity.ERROR for v in violations):
+    errors = sum(v.severity is ViolationSeverity.ERROR for v in violations)
+    if as_json:
+        _echo_json(
+            {
+                "status": "error" if errors else "warn" if violations else "ok",
+                **coverage,
+                "errors": errors,
+                "warnings": len(violations) - errors,
+                "baselined": baselined or 0,
+                "violations": [_violation_record(rt, v) for v in violations],
+            }
+        )
+    else:
+        _print_violations(rt, violations, _coverage_text(coverage, baselined))
+    if errors or (fail_on_warnings and violations):
         raise typer.Exit(code=1)
-    if fail_on_warnings and violations:
-        raise typer.Exit(code=1)
 
 
-def _against_baseline(
-    baseline: Path, violations: list[Violation], coverage: str
-) -> tuple[list[Violation], str]:
-    """The violations *baseline* does not cover, and *coverage* with what it does."""
+def _against_baseline(baseline: Path, violations: list[Violation]) -> tuple[list[Violation], int]:
+    """The violations *baseline* does not cover, and how many it does."""
     try:
         recorded = verifier.load_baseline(baseline)
     except ConfigurationError as exc:
@@ -1906,7 +1955,7 @@ def _against_baseline(
             "cannot come back unnoticed",
             err=True,
         )
-    return result.new, f"beyond the baseline {coverage[:-1]}; {result.grandfathered} baselined)"
+    return result.new, result.grandfathered
 
 
 # ---------------------------------------------------------------------------
@@ -2747,12 +2796,34 @@ def _dead_letter_broker(rt: Runtime, scheme: str) -> Any | None:
     return None
 
 
+def _dead_letter_record(entry: Any) -> dict[str, Any]:
+    # SQLite and MySQL hand back a UTC time without its offset.
+    created_at = entry.created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    return {
+        "id": entry.id,
+        "event_type": entry.event_type,
+        "target": entry.target,
+        "consumer_group": entry.consumer_group,
+        "attempts": entry.attempts,
+        "last_error": entry.last_error,
+        "created_at": created_at.isoformat(),
+    }
+
+
 @broker_app.command("dead-letter")
 def broker_dead_letter(
     retry_all: bool = typer.Option(
         False, "--retry-all", help="Resubmit every dead-lettered message."
     ),
     list_dead: bool = typer.Option(False, "--list", help="List dead-lettered messages (default)."),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"dead_letters": [{"id", "event_type", "target", "consumer_group", '
+        '"attempts", "last_error", "created_at"}]}, or {"resubmitted": N} with --retry-all.',
+    ),
 ) -> None:
     """List dead-lettered broker deliveries for inspection, or resubmit them all.
 
@@ -2808,6 +2879,13 @@ def broker_dead_letter(
             after = page[-1].cursor
 
     outcome = _run_broker_command(broker, cfg.broker, run())
+    if as_json:
+        _echo_json(
+            {"resubmitted": outcome}
+            if isinstance(outcome, int)
+            else {"dead_letters": [_dead_letter_record(entry) for entry in outcome]}
+        )
+        return
     if isinstance(outcome, int):
         typer.echo(f"resubmitted {outcome} dead-lettered message(s)")
         return
@@ -2975,7 +3053,15 @@ def outbox_failing() -> None:
 
 
 @app.command()
-def info() -> None:
+def info(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"package", "modules": [{"name", "package", "manifest"}], "configuration": '
+        '{"outbox", "broker", "topology", "observability", "production"}, "plugins": [...], '
+        '"brokers": [...]}.',
+    ),
+) -> None:
     """Print detected configuration, modules, and active plugins.
 
     Useful for debugging "why isn't my plugin loading" / "what package
@@ -2984,38 +3070,53 @@ def info() -> None:
     rt = _bootstrap_or_exit(list_modules=True)
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
-    modules = rt.modules
-    pm = rt.plugin_manager
+    modules = [
+        {"name": m.name, "package": m.package, "manifest": get_manifest(m.package) is not None}
+        for m in sorted(rt.modules, key=lambda m: m.name)
+    ]
+    settings = ("outbox", "broker", "topology", "observability", "production")
+    configuration = {name: getattr(cfg, name) for name in settings}
+    plugins = sorted(name for name, _ in rt.plugin_manager.list_name_plugin())
     registry = rt.broker_registry
+    schemes = registry.schemes() if registry is not None else []
+    if as_json:
+        _echo_json(
+            {
+                "package": cfg.package,
+                "modules": modules,
+                "configuration": configuration,
+                "plugins": plugins,
+                "brokers": schemes,
+            }
+        )
+        return
 
     typer.echo("modulith")
     typer.echo(f"  package: {cfg.package}")
     typer.echo("")
 
     typer.echo(f"  modules ({len(modules)}):")
-    if modules:
-        for module in sorted(modules, key=lambda m: m.name):
-            manifest = "manifest" if get_manifest(module.package) else "no manifest"
-            typer.echo(f"    - {module.name}  ({module.package})  [{manifest}]")
-    else:
+    for module in modules:
+        manifest = "manifest" if module["manifest"] else "no manifest"
+        typer.echo(f"    - {module['name']}  ({module['package']})  [{manifest}]")
+    if not modules:
         typer.echo("    (none discovered)")
     typer.echo("")
 
+    if cfg.broker not in ("memory", *schemes):
+        configuration["broker"] += (
+            f"  (no adapter is registered for it: {broker_name_advice(cfg.broker)})"
+        )
     typer.echo("  configuration:")
-    typer.echo(f"    outbox:        {cfg.outbox}")
-    typer.echo(f"    broker:        {cfg.broker}")
-    typer.echo(f"    topology:      {cfg.topology}")
-    typer.echo(f"    observability: {cfg.observability}")
-    typer.echo(f"    production:    {cfg.production}")
+    for name, value in configuration.items():
+        typer.echo(f"    {name + ':':<14} {value}")
     typer.echo("")
 
-    plugins = sorted(name for name, _ in pm.list_name_plugin())
     typer.echo(f"  plugins ({len(plugins)}):")
     for name in plugins:
         typer.echo(f"    - {name}")
     typer.echo("")
 
-    schemes = registry.schemes() if registry is not None else []
     typer.echo(f"  brokers: {', '.join(schemes) if schemes else '(none registered)'}")
 
 
