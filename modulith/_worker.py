@@ -276,6 +276,9 @@ def create_app() -> FastAPI:
     from .protocols import HealthAwareConsumer
     from .runtime import _runtime
 
+    # First, so what the package configures counts here too, and what the worker
+    # sets below wins over it.
+    importlib.import_module(app_package)
     # auto_discover=False: bootstrap must NOT walk and import sibling modules —
     # selective import is the whole point of an isolated worker.
     configure(package=app_package, auto_discover=False, topology="processes")

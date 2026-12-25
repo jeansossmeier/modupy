@@ -346,9 +346,9 @@ from modulith import event, listener, publish, configure
 
 **`@event`** — marks a class as a domain event. Sets `__modulith_event__ = True`. Beyond that, an event is a regular class (typically a frozen dataclass).
 
-**`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)).
+**`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)). A handler no publish could run is refused with a `TypeError` where it is decorated: an event class passed to the decorator, a method decorated in its class body, a `yield`, a second required parameter, or an annotation that names no single event class (`Any`, `object`, a union, a name imported only under `if TYPE_CHECKING:`).
 
-**`publish(event)`** — async. Dispatches to all registered listeners.
+**`publish(event)`** — async. Dispatches to all registered listeners. A class or `None` in place of an event instance raises `TypeError`.
 
 **`configure(**kwargs)`** — overrides defaults before bootstrap. Most users never call it.
 
@@ -359,7 +359,7 @@ broker so workers in other processes can consume it, even when it also has local
 listeners (fan-out). The publishing module's own listeners run once, in the
 publishing process: the broker copy names that module in a `publisher_module`
 header, and consumers skip its listeners.
-`@externalized(target="scheme:destination")` overrides the destination per event. Single-process applications never need it — the four
+`@externalized(target="scheme:destination")` overrides the destination per event; a subclass inherits it unless it names its own. Single-process applications never need it — the four
 names above are the complete single-process API. See [§9.2](#92-the-worker-pattern).
 
 ### 5.2 Sync vs Async
@@ -385,7 +385,7 @@ there.
 
 `publish_sync()` detects context:
 - **No event loop running on the calling thread** (a plain script, or a sync FastAPI view in Starlette's threadpool while the app's loop runs on another thread) → dispatches on modupy's own persistent daemon-thread loop and blocks until done. It never runs on the app's loop, so an async resource tied to the app's loop, such as an `AsyncEngine` the app also uses, raises "attached to a different loop"; recipe 4 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the caveat
-- **Called from inside a sync listener** → dispatches on a fresh short-lived thread with its own loop, so a nested publish does not compete for the executor that is running its caller
+- **Called from inside a dispatch** (a sync listener, or sync code an async listener runs with `asyncio.to_thread`) → dispatches on a fresh thread with its own loop, so a nested publish does not compete for the executor that is running its caller. The thread ends when the last task the listeners started there does
 
 Sync listeners are accepted:
 ```python
@@ -394,6 +394,8 @@ def reserve_stock(event: OrderCreated) -> None:  # sync def, not async def
     ...
 ```
 Sync listeners run in the event loop's executor; async listeners run directly.
+
+Whatever a listener raises is that listener's failure and nothing else's. `SystemExit` (a `sys.exit()`, or a command-line parser that rejects its arguments) becomes a `RuntimeError` naming the listener, because asyncio would let it end the event loop, and with it the server, the worker or the thread behind `publish_sync()`. A sync listener's `StopIteration`, which a future cannot carry on Python 3.11, becomes one too.
 
 The transactional outbox does not pick up a session on its own: a publish is recorded in it only inside a session bound with `bind_session()`, and dispatch happens after commit via SQLAlchemy's `after_commit` event. [§7.2](#72-sqlalchemy-integration) lists every step to turn the outbox on.
 
@@ -434,7 +436,7 @@ declare_module(
 )
 ```
 
-The framework reads manifests at startup. If a declared listener wasn't registered (because the module failed to import, was renamed, etc.), startup fails with a clear error and file:line.
+The framework reads manifests at startup. If a declared listener wasn't registered (because it lost its `@listener`), startup fails with a clear error and file:line. A field that takes names reads a lone string or an event class as that one name, with a WARNING.
 
 The manifest also drives:
 - The documentation generator (canvas content)
@@ -476,11 +478,11 @@ Conventions enforced by the verifier:
 
 ### 6.1 Lazy Bootstrap
 
-The runtime does no work on `import modulith`. The first `publish()`, or an explicit `bootstrap()`, triggers bootstrap, which runs once. `@listener` registration only queues the listener until then, and `configure()` must run before bootstrap: afterwards it raises `ConfigurationError`.
+The runtime does no work on `import modulith`. The first `publish()`, or an explicit `bootstrap()`, triggers bootstrap, which runs once. `@listener` registration only queues the listener until then, and `configure()` must run before bootstrap resolves the configuration: afterwards it raises `ConfigurationError`. The application package is imported just before that, so a `configure()` call at the top of its `__init__.py` counts in every process; what the process configured itself wins over it. With `auto_discover` off the package is not imported.
 
 Bootstrap sequence (in `Runtime._bootstrap()`):
-1. Load configuration (pyproject + env + overrides)
-2. Auto-detect application package if not configured
+1. Find the application package (configured, or auto-detected) and import it when `auto_discover` is on
+2. Load configuration (pyproject + env + overrides)
 3. Create plugin manager, load built-ins and entry points, skipping plugins disabled with `configure(disable_plugins=[...])`
 4. Create event bus (in-memory by default), kept local until bootstrap succeeds
 5. Create the broker and consumer registries and run the `modulith_register_brokers` and `modulith_register_consumers` hooks
@@ -496,7 +498,7 @@ Bootstrap sequence (in `Runtime._bootstrap()`):
 
 A module-level `_runtime: Runtime` instance lives in `modulith/runtime.py`. Decorators and `publish()` reach through it. Double-checked locking guards bootstrap against concurrent first-uses. After bootstrap, the bootstrapped flag is read without locking.
 
-**Critical correctness rule:** `register_listener()` gates on whether the event bus has been **published**, not on whether bootstrap is **complete**. During discovery, modules are imported, which fires their `@listener` decorators. The bus is built locally and published only at the commit point, so listeners registered until then queue and are flushed into it in registration order. Registration runs under the runtime lock: a registration racing the flush either arrives before it or waits until bootstrap finishes and registers directly, so no listener lands in a queue that was already flushed. A failed bootstrap leaves the runtime as it was before the attempt, so it can be retried. The queue keeps every listener except those of a module whose import failed, which the retry registers again when it re-imports the module.
+**Critical correctness rule:** `register_listener()` gates on whether the event bus has been **published**, not on whether bootstrap is **complete**. During discovery, modules are imported, which fires their `@listener` decorators. The bus is built locally and published only at the commit point, so listeners registered until then queue and are flushed into it in registration order. Registration and the commit point, which drains the queue one last time, run under one small lock, so no listener lands in a queue that was already flushed. That lock is never held while application code or a hook runs, and a bootstrap holds a separate one: another thread importing a module can always register its listeners, even while the bootstrap waits for that import. The one call that cannot be served, a `publish()` or `bootstrap()` made by a module whose import another thread's bootstrap is waiting for, raises `ConfigurationError` naming the module. A failed bootstrap leaves the runtime as it was before the attempt, so it can be retried. The queue keeps every listener except those of a module whose import failed, which the retry registers again when it re-imports the module.
 
 ### 6.3 Configuration Resolution
 
@@ -527,13 +529,17 @@ The `explicit_keys: frozenset[str]` field tracks which values were set vs defaul
 
 ### 6.4 Auto-Discovery
 
-In `modulith/discovery.py`. Two strategies:
+In `modulith/discovery.py`. Used only when no source names the package. The first of these that answers wins:
 
-1. **Call-stack walking** (`_detect_from_caller_stack`): use `sys._getframe()` to walk back from the modupy bootstrap call. Skip frames inside the `modulith` package, the stdlib and `__main__`, but not site-packages: an installed application lives there. Return the top-level package of the first frame left. A third-party library that bootstraps modupy for the application can therefore be detected as the application, so installed deployments set the package explicitly.
+1. **The nearest caller** (`_detect_from_caller_stack`): use `sys._getframe()` to walk back from the modupy bootstrap call, skipping frames inside the `modulith` package, the stdlib and `__main__`. The first frame left names the application, by its top-level package, when it is in a package of the project: not a single file, not a test file (`test_*.py`, `*_test.py`, `conftest.py`, or anything under a top-level `tests` or `*_tests`), and not installed in site-packages. A framework that runs the publish itself, such as starlette for a background task, is therefore never taken for the application.
 
-2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.)
+2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported.
 
-If both fail, raise `ConfigurationError` with all three escape hatches in the message.
+3. **The code already seen**: the module that registered the first queued listener, then the one defining the event being published, with the same conditions as the caller.
+
+4. **What is left**: a single-file application, an installed one, a test file, and last the `[project].name` for which no package was found, so the import error names it.
+
+If nothing is found at all, raise `ConfigurationError` with all three escape hatches in the message. A detected package in which no listener was found is logged at WARNING under `topology = "single"`, because every event would then reach nobody.
 
 ### 6.5 The Friendly Banner
 
@@ -915,7 +921,8 @@ suite asserts that the ORM metadata and the migrations at `head` are
 identical against a real Postgres. Do not recreate the tables by hand. Apply
 the migrations with `modulith migrate`, which reads only configuration, so it
 runs before any table exists. Without `--url` it migrates `outbox_url` (or
-`MODULITH_OUTBOX_URL`), swapping the async driver for the sync one Alembic
+`MODULITH_OUTBOX_URL`, or the one the application package sets with
+`configure()`), swapping the async driver for the sync one Alembic
 connects with; `--schema` selects a Postgres schema:
 
 ```bash

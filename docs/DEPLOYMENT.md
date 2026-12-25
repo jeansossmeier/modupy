@@ -147,7 +147,8 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
   process.
 - The outbox table must already exist; the URL must name the database holding
   your business tables. `modulith migrate` creates it. It migrates `outbox_url`
-  by default, swapping the async driver for the sync one Alembic runs on
+  by default, also when the package's `__init__.py` sets it with `configure()`,
+  swapping the async driver for the sync one Alembic runs on
   (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`, `+aiomysql`
   `+pymysql`), and prints the target with the password masked. The same
   migration chain also creates the `broker_*` tables of the database broker,

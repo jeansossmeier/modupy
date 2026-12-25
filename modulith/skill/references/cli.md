@@ -55,7 +55,7 @@ Settings, their environment variables and their precedence are in [configuration
 
 | Import your modules (run them where the app's dependencies are installed, on code you trust) | Do not |
 |---|---|
-| `info`, `verify`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only) |
+| `info`, `verify`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only, and imports the package just when `outbox_url` is set nowhere else) |
 
 - A module that fails to import stops every command in the left column with exit 1 and the exception. Fix the import before anything else.
 - With `strict_boundaries = true`, a boundary violation (warnings included) stops `info`, `openapi`, `k8s-manifest`, the `outbox` and `broker` commands, and `run` / `dev` under the process topology, with exit 1 and `error: boundary violations detected with strict_boundaries=True:`. `verify`, `docs`, `doctor` and `extract` still run and report the violations themselves. Single-process `dev` only warns.
@@ -264,7 +264,7 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker |
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology |
 
-Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
+Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.
 Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
 
 ### `modulith run`
@@ -326,7 +326,7 @@ modulith migrate [REVISION] [--url URL] [--schema SCHEMA]
 | Option | Default | Effect |
 |---|---|---|
 | `REVISION` | `head` | the migration revision to reach |
-| `--url` | `[tool.modulith] outbox_url`, or `MODULITH_OUTBOX_URL` | the SQLAlchemy URL to migrate |
+| `--url` | `MODULITH_OUTBOX_URL`, else `[tool.modulith] outbox_url`, else the one `configure()` sets in the package's `__init__.py` | the SQLAlchemy URL to migrate |
 | `--schema` | none | target schema, PostgreSQL only |
 
 Creates the outbox tables and the `broker_` tables of the database broker. It creates none of your own tables.

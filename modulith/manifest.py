@@ -24,8 +24,8 @@ What the framework does with this — split across two surfaces by cost:
 
   Bootstrap manifest verification (`verify_manifest`, runs every startup
   when ``verify_manifests`` is on — cheap, in-process, no AST):
-    1. Validates that every name in `listeners` actually got registered.
-       Catches "module silently failed to import" — the worst kind of bug.
+    1. Validates that every function in `listeners` actually got registered.
+       Catches one that lost its @listener.
     2. Validates that every type in `publishes` is defined in the package
        namespace. Catches dead code and renamed events.
 
@@ -58,7 +58,7 @@ import importlib
 import inspect
 import logging
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -97,6 +97,34 @@ def _normalize_broker_targets(targets: object) -> tuple[str, ...]:
             )
         normalized.append(f"{scheme}:{destination}")
     return tuple(normalized)
+
+
+def _names(package: str, field_name: str, value: Any) -> tuple[str, ...]:
+    """The names listed in one ``declare_module()`` field, warning when it is no list of names.
+
+    A string iterates letter by letter and a class equals no name, so either
+    would switch off the check that reads the field, or print letters in the
+    docs, without a word.
+    """
+    from .config import ConfigurationError
+
+    try:
+        items = (value,) if isinstance(value, str | type) else tuple(value)
+    except TypeError:
+        raise ConfigurationError(
+            f"[{package}] {field_name} must be a list of names, got {value!r}"
+        ) from None
+    names = tuple(i if isinstance(i, str) else getattr(i, "__name__", str(i)) for i in items)
+    if isinstance(value, str) or names != items:
+        logger.warning(
+            "[%s] declare_module() takes %s as a list of names, got %r: write %s=%r",
+            package,
+            field_name,
+            value,
+            field_name,
+            list(names),
+        )
+    return names
 
 
 @dataclass(frozen=True)
@@ -171,6 +199,17 @@ def declare_module(
 
     ``declared_dependencies=None`` leaves dependency enforcement off. An
     explicit empty sequence means "this module depends on nothing".
+
+    Example::
+
+        # shop/orders/_manifest.py
+        from modulith import declare_module
+
+        declare_module(
+            publishes=["OrderCreated"],
+            owns_tables=["orders"],
+            declared_dependencies=["payments"],
+        )
     """
     from .config import ConfigurationError
 
@@ -197,16 +236,24 @@ def declare_module(
             "Each module must declare exactly once."
         )
 
+    given: Any = listeners
+    if isinstance(given, str) or not isinstance(given, Iterable):
+        raise ConfigurationError(
+            f"[{package}] listeners must be a list of the listener functions themselves, "
+            f"such as listeners=[handlers.on_order], got {given!r}"
+        )
     manifest_kwargs: dict[str, Any] = {
         "package": package,
-        "publishes": tuple(publishes),
-        "consumes": tuple(consumes),
-        "listeners": tuple(listeners),
-        "owns_tables": tuple(owns_tables),
+        "publishes": _names(package, "publishes", publishes),
+        "consumes": _names(package, "consumes", consumes),
+        "listeners": tuple(given),
+        "owns_tables": _names(package, "owns_tables", owns_tables),
         "broker_targets": _normalize_broker_targets(broker_targets),
     }
     if declared_dependencies is not None:
-        manifest_kwargs["declared_dependencies"] = tuple(declared_dependencies)
+        manifest_kwargs["declared_dependencies"] = _names(
+            package, "declared_dependencies", declared_dependencies
+        )
 
     _manifests[package] = Manifest(**manifest_kwargs)
 
@@ -269,15 +316,21 @@ def verify_manifest(manifest: Manifest, registered_listeners: set[Callable[..., 
         if original is not None:
             effective_listeners.add(original)
 
+    func: Any
     for func in manifest.listeners:
-        if func not in effective_listeners:
+        if not callable(func):
+            errors.append(
+                f"listener {func!r} declared in {manifest.package} is a "
+                f"{type(func).__name__}, not a function: listeners takes the functions "
+                "themselves, such as listeners=[handlers.on_order]"
+            )
+        elif func not in effective_listeners:
             qualname = getattr(func, "__qualname__", repr(func))
             location = _listener_location(func)
             where = f" ({location})" if location else ""
             errors.append(
                 f"listener {qualname}{where} declared in {manifest.package} "
-                "but not registered against the event bus "
-                "— module may have failed to import"
+                "but not registered against the event bus: is it decorated with @listener?"
             )
 
     try:

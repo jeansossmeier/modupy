@@ -25,8 +25,9 @@ import pluggy
 # A subclass only so the instance has a docstring of its own: pluggy's marker
 # defines __slots__, so ``hookimpl.__doc__`` cannot be assigned, and
 # inspect.getdoc (what scripts/gen_api_reference.py renders) would fall back to
-# pluggy's class docstring. pluggy declares the class @final, which only the
-# type checker enforces; the subclass adds no behavior.
+# pluggy's class docstring. Editors show the string under ``hookimpl`` instead.
+# pluggy declares the class @final, which only the type checker enforces; the
+# subclass adds no behavior.
 class _HookimplMarker(pluggy.HookimplMarker):  # type: ignore[misc]
     """Mark a function as a modulith hook implementation.
 
@@ -46,3 +47,13 @@ class _HookimplMarker(pluggy.HookimplMarker):  # type: ignore[misc]
 # PluginValidationError at startup, rather than a plugin that silently
 # never fires.
 hookimpl = _HookimplMarker("modulith")
+"""Mark a function as a modulith hook implementation.
+
+Use it as ``@hookimpl``, or with pluggy's options as ``@hookimpl(tryfirst=True)``.
+Name the function after the hook it implements (see ``modulith.hooks``) and give it
+only arguments that hook declares::
+
+    @hookimpl
+    def modulith_before_event_published(event):
+        audit_log.info("publishing %r", event)
+"""

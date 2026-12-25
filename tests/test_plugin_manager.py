@@ -12,6 +12,7 @@ Run with: pytest tests/
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 
 import pytest
 
@@ -69,6 +70,40 @@ def test_builtin_outbox_plugin_loaded_by_default() -> None:
     from modulith.builtin import outbox
 
     assert outbox in plugins
+
+
+@pytest.mark.parametrize(
+    ("name", "suggestion"),
+    [
+        ("observability", "modulith.builtin.observability"),
+        ("modulith.builtin.observabilty", "modulith.builtin.observability"),
+        ("acme-metrics", None),
+    ],
+)
+def test_disabling_a_plugin_that_does_not_exist_warns(
+    name: str, suggestion: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    pm = create_plugin_manager(disable=[name, "modulith.builtin.docs"])
+
+    assert pm.has_plugin("modulith.builtin.observability")
+    assert not pm.has_plugin("modulith.builtin.docs")
+    (record,) = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert repr(name) in record.getMessage()
+    if suggestion is not None:
+        assert f"did you mean {suggestion!r}?" in record.getMessage()
+
+
+def test_disabling_an_installed_entry_point_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    installed = importlib.metadata.EntryPoint("acme-metrics", "acme.metrics", "modulith")
+    monkeypatch.setattr(
+        importlib.metadata, "entry_points", lambda **_: importlib.metadata.EntryPoints([installed])
+    )
+
+    create_plugin_manager(disable=["acme-metrics"])
+
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
 def test_plugin_manager_handles_missing_entry_points() -> None:

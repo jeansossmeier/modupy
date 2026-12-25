@@ -85,7 +85,10 @@ Bootstrap assembles the whole system in one shot:
 bootstrap the runtime queues the listener and flushes it when the bus is
 created; after bootstrap it registers directly. In a single process the
 listener is wired correctly either way — the decorator never has to care
-whether bootstrap has happened yet.
+whether bootstrap has happened yet. The outbox bound from `outbox_url` delivers
+to it as well. After a restart, though, a publication saved for it fails its
+attempts until the listener's file is imported again, so import that file with
+its module.
 
 A process-per-module worker is stricter. It builds its broker consumer once at
 startup, and that subscription list and the serializer's allowed event types
@@ -94,10 +97,14 @@ runs locally but is **local-only**: it receives only events published in its
 own process, never broker deliveries, and the worker logs a WARNING naming it.
 Register such a listener while its module is imported.
 
-`configure()`, by contrast, is only legal **before** bootstrap. Once the
-runtime is bootstrapped its configuration is frozen (the `Configuration`
-dataclass is `frozen=True`) and `configure()` raises `ConfigurationError` —
-mutating config after start would create inconsistent state.
+`configure()`, by contrast, is only legal **before** the configuration is
+resolved. Bootstrap imports the application package first and resolves the
+configuration after it, so a `configure()` call at the top of the package's
+`__init__.py` counts in every process that starts modupy: the app, a CLI
+command, a worker. What the process configured itself before wins over it. The
+modules are imported later; a call in one of them, or after bootstrap, raises
+`ConfigurationError`, because the `Configuration` is frozen (`frozen=True`) and
+mutating it after start would create inconsistent state.
 
 ---
 
@@ -194,7 +201,8 @@ different from "explicitly chose memory").
 the `modulith_discover_modules` hook (`firstresult=True`: the first plugin to
 return a non-`None` list wins). The built-in implementation:
 
-- detects the application package from the call stack / config,
+- takes the application package the runtime resolved from the configuration, or
+  detected (SPEC §6.4),
 - walks its immediate subpackages, treating each **non-underscore-prefixed**
   subpackage as a module (`_internal/` and friends are private),
 - imports each module package so its `@listener`s register, and imports the
@@ -307,7 +315,7 @@ flowchart TD
     A["await publish(event)"] --> R["Runtime.publish()"]
     S["publish_sync(event)"] --> Q{"loop running<br>on this thread?"}
     Q -->|yes| E["RuntimeError:<br>use await publish()"]
-    Q -->|no| N{"called from a<br>sync listener?"}
+    Q -->|no| N{"called from inside<br>a dispatch?"}
     N -->|no| D["block on the persistent<br>daemon-thread loop"]
     N -->|yes| F["block on a fresh<br>short-lived loop"]
     D --> R
@@ -358,8 +366,9 @@ before you flush, as `place_order` in the
 - **Async, inside a bound session** → durable outbox path.
 - **Sync code** → `publish_sync()` detects its context (SPEC §5.2): it refuses
   to run on a thread that already has a running loop (use `await publish`), runs
-  nested sync-listener publishes on a fresh short-lived loop to avoid exhausting
-  the shared executor, and otherwise dispatches on a persistent daemon-thread
+  a publish made from inside a dispatch (by a sync listener, or by sync code an
+  async one runs with `asyncio.to_thread`) on a fresh short-lived loop to avoid
+  exhausting the shared executor, and otherwise dispatches on a persistent daemon-thread
   loop and blocks. A budget timeout (default 30s) protects against listener
   deadlocks and raises `PublishSyncTimeout` — a subclass of `TimeoutError` that
   is deliberately distinct from a `TimeoutError` raised *by* a listener, so the
@@ -1067,8 +1076,8 @@ surfaces by cost (`modulith/manifest.py` module docstring):
 
 - **Bootstrap manifest verification** (`verify_manifest`, every startup when
   `verify_manifests` is on — cheap, in-process, no AST): every declared
-  `listeners` name actually registered (catches "module silently failed to
-  import" — the worst kind of bug, since it drops events silently), and every
+  function in `listeners` actually registered (catches one that lost its
+  `@listener`, which drops events silently), and every
   declared `publishes` name is defined in the package namespace (catches dead
   code and renamed events). A failure aborts boot with a `file:line`.
 - **The AST boundary verifier** (`modulith/builtin/verifier.py`, run via
@@ -1115,7 +1124,8 @@ split-readiness) with 80%/95% thresholds.
   `modulith run` discovers the names in a short-lived subprocess
   (`modulith._inspect`), so the supervisor itself imports no application
   module. The subprocess bootstraps the application, runs the boundary checks,
-  reports which modules serve HTTP and warns about the middleware,
+  reports which modules serve HTTP and what the package set with `configure()`,
+  and warns about the middleware,
   dependencies and exception handlers the named app adds, which no worker runs.
   It imports that app for the warning, skips the warning when the import takes
   over 5 seconds, and exits without waiting for threads the import started.

@@ -36,10 +36,10 @@ pythonpath = ["."]       # the directory that holds myapp/; without it: ModuleNo
 asyncio_mode = "auto"    # without it an `async def` test fails: "async def functions are not natively supported."
 
 [tool.modulith]
-package = "myapp"        # needed as soon as a test publishes an event itself; see below
+package = "myapp"        # so your app, your tests and the CLI all use the same package
 ```
 
-**Set `package`.** Without it, the running app finds the application package from the call stack, and a publish whose nearest caller is a test (`await publish(...)` in a test body, or `scenario.publish(...)`) makes the test module the package: the log says `detected application package 'test_orders'` and `no modules discovered under 'test_orders'`, only the listeners of modules the test imported register, and the teardown cleans up the wrong package, so state leaks between tests. `scenario.call(create_order, ...)` happens to work without it, because the publish's caller is then `myapp.orders`. Setting `package` removes the difference ([configuration.md](configuration.md#how-the-application-package-is-found)).
+**Set `package`.** Without it, modupy uses `[project] name` when a package of that name can be imported, and otherwise guesses from the calling code. A test that publishes an event it defines itself, in a project whose package has another name, then becomes the package: the log says `no @listener was found in 'test_orders', the application package modupy detected`, only the listeners of modules the test imported register, and the teardown cleans up the wrong package, so state leaks between tests. Setting `package` rules that out ([configuration.md](configuration.md#how-the-application-package-is-found)).
 
 ## The fixtures and what they reset
 
@@ -320,7 +320,7 @@ Inside the block, the other modules of the package are unloaded, each name in `m
 | Looks right | Why it is wrong | Do this |
 |---|---|---|
 | `from myapp.orders import create_order` at the top of the test file | registers listeners before the fixture's reset; they never run | import inside the test function |
-| `await publish(OrderCreated(...))` or `scenario.publish(...)` with `package` unset | the test module becomes the application package | `package = "myapp"` under `[tool.modulith]` |
+| Leaving `package` unset when the import package is not `[project] name` | a test that publishes can become the application package | `package = "myapp"` under `[tool.modulith]` |
 | A fixture that imports `myapp` and does not request `modulith_app` | it can run before the reset and register listeners that are then dropped | `def my_fixture(modulith_app, ...)` |
 | `pytest_plugins = ["modulith.testing"]` in `conftest.py` | the plugin is already registered; pytest refuses to start | nothing; it loads by itself |
 | `assert modulith_app.published_events == [OrderCreated(...), PaymentReceived(...)]` | nested events are recorded first in memory, last with the outbox | `published_events_of_type(...)` or `in` |

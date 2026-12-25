@@ -224,7 +224,9 @@ A listener that raises on a broker delivery is retried by the broker, independen
 What the supervisor's output shows:
 
 ```text
-WARNING:  [inventory] listener reserve failed for OrderCreated: warehouse offline
+WARNING:  [inventory] listener myapp.inventory.reserve failed for OrderCreated: RuntimeError: warehouse offline
+WARNING:  [inventory] Traceback (most recent call last):
+          ... the file and line that raised
 WARNING:  [inventory] dispatch failed for cold:1:1 (attempt 1) -- warehouse offline
 WARNING:  [inventory] delivery cold:1:5 of myapp.contracts.events.OrderCreated on myapp.contracts.events.OrderCreated for group modulith-inventory dead-lettered after 5 attempt(s): warehouse offline
 ```

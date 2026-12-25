@@ -209,6 +209,61 @@ class TestDeclareModule:
                 broker_targets=broker_targets,
             )
 
+    @pytest.mark.parametrize(
+        "field", ["publishes", "consumes", "owns_tables", "declared_dependencies"]
+    )
+    def test_a_string_is_read_as_a_list_of_that_name_with_a_warning(
+        self, field: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """``("orders")`` lacks its comma; letter by letter it would match nothing."""
+        _run_declare_in_fake_module("shop.orders._manifest", **{field: "orders"})
+
+        assert getattr(manifest_module.all_manifests()["shop.orders"], field) == ("orders",)
+        (record,) = caplog.records
+        assert record.levelname == "WARNING"
+        assert "[shop.orders]" in record.getMessage()
+        assert f"write {field}=['orders']" in record.getMessage()
+
+    def test_an_event_class_is_read_as_its_name_with_a_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class OrderCreated: ...
+
+        _run_declare_in_fake_module(
+            "shop.orders._manifest", publishes=[OrderCreated], consumes=["Paid", OrderCreated]
+        )
+
+        manifest = manifest_module.all_manifests()["shop.orders"]
+        assert manifest.publishes == ("OrderCreated",)
+        assert manifest.consumes == ("Paid", "OrderCreated")
+        assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
+        assert "write consumes=['Paid', 'OrderCreated']" in caplog.text
+
+    def test_a_list_or_a_tuple_of_names_warns_about_nothing(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _run_declare_in_fake_module(
+            "shop.orders._manifest", publishes=["OrderCreated"], owns_tables=("orders",)
+        )
+
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("field", ["publishes", "owns_tables", "listeners"])
+    def test_a_value_that_is_no_list_names_the_field_and_the_package(self, field: str) -> None:
+        with pytest.raises(ConfigurationError) as excinfo:
+            _run_declare_in_fake_module("shop.orders._manifest", **{field: 3})
+
+        message = str(excinfo.value)
+        assert "[shop.orders]" in message
+        assert f"{field} must be a list" in message
+        assert "3" in message
+
+    def test_listeners_given_one_function_says_how_to_write_it(self) -> None:
+        async def on_order() -> None: ...
+
+        with pytest.raises(ConfigurationError, match="listeners must be a list of the listener"):
+            _run_declare_in_fake_module("shop.orders._manifest", listeners=on_order)
+
     def test_manifest_is_frozen_dataclass(self):
         """Manifest instances must be immutable (frozen=True)."""
         _run_declare_in_fake_module("fakeapp.catalog._manifest")
@@ -266,6 +321,26 @@ class TestVerifyManifest:
         errors = verify_manifest(m, registered_listeners=set())
         assert len(errors) == 1
         assert "missing_listener" in errors[0]
+
+    def test_unregistered_listener_error_asks_for_the_decorator(self) -> None:
+        """The manifest holds the function, so the module that defines it did import."""
+
+        async def on_order() -> None: ...
+
+        manifest = Manifest(package="sys", listeners=(on_order,))
+
+        (error,) = verify_manifest(manifest, set())
+
+        assert "is it decorated with @listener?" in error
+        assert "import" not in error
+
+    def test_a_listener_given_by_name_asks_for_the_function(self) -> None:
+        manifest = Manifest(package="sys", listeners=("on_order",))  # type: ignore[arg-type]
+
+        (error,) = verify_manifest(manifest, set())
+
+        assert "'on_order'" in error
+        assert "listeners takes the functions themselves" in error
 
     def test_unregistered_listener_error_mentions_package(self):
         """Error string includes the module package name."""

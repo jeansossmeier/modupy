@@ -100,6 +100,8 @@ async def write_thank_you_note(event: OrderCreated) -> None:
     await notes.save(event.order_id, note)  # llm and notes: your model client and your storage
 ```
 
+Restart `modulith dev` after adding a module: modupy looks for modules once, at the first event, and a new directory does not trigger the reload.
+
 ![In one process the customer waits for the LLM call; with the outbox or a worker process the request returns at once, and the call runs and retries in the background](https://github.com/jeansossmeier/modupy/raw/main/docs/images/ai-listener.svg)
 
 The listener does not change in any of these setups:

@@ -60,7 +60,8 @@ async def reserve_stock(evt: OrderPlaced) -> None:
 ```
 
 The event type is inferred from the annotation, so `@listener` needs no
-arguments. Listeners may be `async def` (preferred) or plain `def` (recipe 4).
+arguments. modupy calls a listener with the event and nothing else, so any other
+parameter needs a default. Listeners may be `async def` (preferred) or plain `def` (recipe 4).
 Multiple listeners can subscribe to the same event; they run concurrently and
 one failing does not block the others. Once they have all finished, `publish()`
 re-raises the first failure, in registration order, to the publisher. That
@@ -295,7 +296,7 @@ a bound session.
 
 ## 5. Declare a manifest and let bootstrap verify it
 
-**Goal:** turn silent drift (a module that failed to import, a renamed event)
+**Goal:** turn silent drift (a listener that lost its decorator, a renamed event)
 into a loud startup failure.
 
 Add a `_manifest.py` at module scope declaring the module's contract. modupy
@@ -317,7 +318,7 @@ bus, and every `publishes` name is defined in the package namespace, so a
 module's `__init__.py` must import each event it publishes. A mismatch aborts
 boot, naming the file (and the line, for a listener), instead of silently
 dropping events. Declaring `listeners` is the highest-value check — it catches a
-module that failed to import:
+function that is no longer registered:
 
 ```python
 # myapp/inventory/_manifest.py
@@ -1230,7 +1231,7 @@ The imports sit inside the tests because each test gets a fresh copy of your
 modules. A module-scope import of a module with `@listener` functions registers
 them before the fixture resets the runtime, so the test runs without them; if
 its manifest declares them, boot fails with "not registered against the event
-bus — module may have failed to import", although the import succeeded.
+bus: is it decorated with @listener?", although it is.
 
 `.within()` is the terminal step: it fires the trigger, then polls the captured
 events for a match, raising `AssertionError` on a miss (never a bare

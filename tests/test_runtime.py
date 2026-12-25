@@ -291,6 +291,75 @@ async def test_bootstrap_retry_does_not_duplicate_the_failed_modules_listeners(
     assert sorted(contracts.received) == [("billing", "o-1"), ("orders", "o-1")]
 
 
+async def test_bootstrap_retry_registers_a_bound_method_listener_once(
+    make_fake_app, monkeypatch
+) -> None:
+    """``listener(Service().method)`` in a module whose import fails: the method's
+    own ``__module__`` is the file defining the class, which stays imported, so the
+    queued listener is told apart by the module that registered it."""
+    make_fake_app(
+        {
+            "contracts": _RETRY_APP["contracts"],
+            "orders": """
+                import os
+                from modulith import listener
+                from fakeapp.orders.service import Service
+
+                listener(Service().on_created)
+                if os.environ.get("ORDERS_IMPORT_FAILS") == "1":
+                    raise RuntimeError("orders import fails after its listener registered")
+            """,
+        },
+        extra_files={
+            "orders/service.py": """
+                from fakeapp.contracts import OrderCreated, received
+
+                class Service:
+                    async def on_created(self, evt: OrderCreated) -> None:
+                        received.append(evt.order_id)
+            """
+        },
+    )
+    configure(package="fakeapp")
+    monkeypatch.setenv("ORDERS_IMPORT_FAILS", "1")
+    with pytest.raises(ConfigurationError, match=r"fakeapp\.orders"):
+        _runtime.ensure_bootstrapped()
+
+    monkeypatch.delenv("ORDERS_IMPORT_FAILS")
+    import fakeapp.contracts as contracts
+
+    from modulith import publish
+
+    await publish(contracts.OrderCreated(order_id="o-1"))
+    assert contracts.received == ["o-1"]
+
+
+def test_failed_package_import_forgets_what_the_package_configured(
+    make_fake_app, tmp_path, monkeypatch
+) -> None:
+    """Python forgets a package whose ``__init__`` raised, so the retry runs its
+    ``configure()`` again: the values of the failed run must not stay behind, where
+    they would count as this process's own and win over the new ones."""
+    make_fake_app({"orders": ""})
+    (tmp_path / "fakeapp" / "__init__.py").write_text(
+        "import os\n"
+        "from modulith import configure\n"
+        "configure(contracts_module=os.environ['CONTRACTS'])\n"
+        "if os.environ['CONTRACTS'] == 'first':\n"
+        "    raise RuntimeError('not ready')\n"
+    )
+    configure(package="fakeapp")
+    monkeypatch.setenv("CONTRACTS", "first")
+    with pytest.raises(ConfigurationError, match="RuntimeError: not ready"):
+        _runtime.ensure_bootstrapped()
+
+    monkeypatch.setenv("CONTRACTS", "second")
+    _runtime.ensure_bootstrapped()
+
+    assert _runtime.config is not None
+    assert _runtime.config.contracts_module == "second"
+
+
 def test_failed_bootstrap_forgets_the_listeners_of_a_module_that_left_sys_modules(
     make_fake_app, monkeypatch
 ) -> None:

@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace import Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import Sampler
@@ -498,6 +498,28 @@ async def test_raising_span_processor_does_not_fail_publish_after_delivery(
     provider = TracerProvider()
     provider.add_span_processor(_RaisingProcessor())
     monkeypatch.setattr(observability, "_tracer", provider.get_tracer("test"))
+    monkeypatch.setattr(observability, "_OTEL_AVAILABLE", True)
+    calls: list[int] = []
+
+    with caplog.at_level(logging.WARNING, logger="modulith.observability"):
+        await _publish_with_listener(calls)
+
+    assert calls == [7]
+    # Logged for the listener's span and for the publish's, by modulith or by an
+    # SDK that contains the failure itself.
+    reports = [r for r in caplog.records if r.exc_info and "processor down" in str(r.exc_info[1])]
+    assert len(reports) == 2
+    assert observability._publish_span.get() is None
+
+
+async def test_span_that_fails_to_end_does_not_fail_publish_after_delivery(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def end(self: Any, end_time: int | None = None) -> None:
+        raise RuntimeError("span down")
+
+    monkeypatch.setattr(Span, "end", end)
+    monkeypatch.setattr(observability, "_tracer", TracerProvider().get_tracer("test"))
     monkeypatch.setattr(observability, "_OTEL_AVAILABLE", True)
     calls: list[int] = []
 

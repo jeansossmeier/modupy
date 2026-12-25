@@ -127,8 +127,13 @@ def _add_project_root_to_syspath() -> None:
         sys.path.insert(0, root)
 
 
-def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
+def _bootstrap_or_exit(*, inspection: bool = False, list_modules: bool = False) -> Runtime:
     """Bootstrap the runtime, converting config errors into a clean exit.
+
+    ``list_modules=True`` is for the commands that report on the modules; the
+    inspecting ones below imply it. ``auto_discover = false`` keeps the
+    application from importing them at startup, and says nothing about a command
+    that is asked to look at them.
 
     ``inspection=True`` is for the commands that report boundary findings
     themselves (``verify``, ``docs``, ``doctor``, ``extract``): under
@@ -151,11 +156,11 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
     """
     if not _runtime._bootstrapped:
         try:
-            resolved = load_configuration(**_runtime._config_overrides)
+            settings = _runtime.explicit_settings()
         except ConfigurationError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(code=1) from None
-        if resolved.package is None:
+        if settings.get("package") is None:
             pkg = _detect_from_pyproject_name()
             if pkg is None:
                 typer.echo(
@@ -166,6 +171,8 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
                 )
                 raise typer.Exit(code=1)
             _runtime.configure(package=pkg)
+        if inspection or list_modules:
+            _runtime.configure(auto_discover=True)
     token = _inspection_bootstrap.set(inspection)
     try:
         return _ensure_bootstrapped_or_exit()
@@ -197,6 +204,29 @@ def _package_from_app_module(app_module: str) -> str:
     return module_path.split(".", 1)[0]
 
 
+def _configured_topology(app_module: str) -> str:
+    """The configured topology, exiting 1 when the configuration cannot start the app.
+
+    Under the process topology ``_inspect_application`` checks the complete
+    configuration, in the child that imports the application.
+    """
+    try:
+        settings = _runtime.explicit_settings()
+        topology = settings.get("topology", "single")
+        if topology == "single":
+            try:
+                load_configuration()
+            except ConfigurationError:
+                # The application package may configure what is missing.
+                package = settings.get("package") or _package_from_app_module(app_module)
+                _runtime.import_application_package(package)
+                load_configuration(**_runtime._config_overrides)
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    return str(topology)
+
+
 def _configure_process_runtime(app_module: str) -> str:
     """Apply process-topology CLI intent before bootstrapping; return the package.
 
@@ -206,31 +236,30 @@ def _configure_process_runtime(app_module: str) -> str:
     reads ``app_module`` again, so silence here would launch a different app's
     workers on a typo'd argument.
     """
+    _runtime.configure(topology="processes")
     try:
-        resolved = load_configuration(topology="processes")
+        configured = _runtime.explicit_settings().get("package")
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
     implied = _package_from_app_module(app_module)
-    overrides: dict[str, Any] = {"topology": "processes"}
-    if resolved.package is None:
+    if configured is None:
         if not implied:
             typer.echo(
                 f"invalid app module {app_module!r}: expected 'package.module:app'",
                 err=True,
             )
             raise typer.Exit(code=1)
-        overrides["package"] = implied
-    elif implied and implied != resolved.package:
+        _runtime.configure(package=implied)
+    elif implied and implied != configured:
         typer.echo(
             f"warning: app module {app_module!r} implies package {implied!r}, but the "
-            f"configured package is {resolved.package!r} — the process topology runs "
+            f"configured package is {configured!r} — the process topology runs "
             "the configured package's modules and ignores the app-module argument",
             err=True,
         )
-    _runtime.configure(**overrides)
-    return resolved.package or implied
+    return configured or implied
 
 
 def _inspect_application(
@@ -245,7 +274,8 @@ def _inspect_application(
     is relayed line by line as it arrives, so a slow import shows its progress
     and a failure keeps its message. It gets this process's ``sys.path``,
     which is how it finds the package the CLI made importable. A failed
-    bootstrap exits with the child's code.
+    bootstrap exits with the child's code. The ``configure()`` values the
+    application package set in the child are applied to this process's runtime.
     """
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
     with tempfile.TemporaryDirectory() as scratch:
@@ -280,7 +310,15 @@ def _inspect_application(
                     err=True,
                 )
             raise typer.Exit(code=code if code > 0 else 1)
+        if not out.is_file():
+            typer.echo(
+                f"error: inspecting package {package!r} ended without a report: something it "
+                "imports ends the process, for example with os._exit(0)",
+                err=True,
+            )
+            raise typer.Exit(code=1)
         report = json.loads(out.read_text(encoding="utf-8"))
+    _runtime.configure(**report["configured"])
     return report["modules"], report["consumers"]
 
 
@@ -493,6 +531,8 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
     added_package = False
     try:
         added_package = _configure_dev_package(app_module)
+        if not _runtime._bootstrapped:
+            _runtime.configure(auto_discover=True)
         _runtime.ensure_bootstrapped()
         modules = _runtime.modules
         violations = _collect_violations(_runtime)
@@ -500,6 +540,7 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
         if added_package:
             # Leave the (un-bootstrapped) runtime as we found it.
             _runtime._config_overrides.pop("package", None)
+        _runtime._config_overrides.pop("auto_discover", None)
         typer.echo(f"modulith: boundary check skipped ({exc})", err=True)
         return
     names = ", ".join(sorted(m.name for m in modules)) or "(none discovered)"
@@ -515,8 +556,7 @@ def _configure_dev_package(app_module: str) -> bool:
     """
     if _runtime._bootstrapped:
         return False
-    resolved = load_configuration(**_runtime._config_overrides)
-    if resolved.package is not None:
+    if _runtime.explicit_settings().get("package") is not None:
         return False
     pkg = _package_from_app_module(app_module)
     if not pkg:
@@ -1251,11 +1291,7 @@ def dev(
     unexpected internal errors.
     """
     if topology is None:
-        try:
-            topology = load_configuration().topology
-        except ConfigurationError as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(code=1) from None
+        topology = _configured_topology(app_module)
     _validate_topology(topology)
     _validate_app_module(app_module)
     level = _configure_cli_logging(log_level)
@@ -1337,11 +1373,7 @@ def run(
     errors, 2 on unexpected internal errors.
     """
     if topology is None:
-        try:
-            topology = load_configuration().topology
-        except ConfigurationError as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(code=1) from None
+        topology = _configured_topology(app_module)
     _validate_topology(topology)
     _validate_app_module(app_module)
     level = _configure_cli_logging(log_level)
@@ -1835,7 +1867,7 @@ def openapi(
         )
         raise typer.Exit(code=1) from None
 
-    rt = _bootstrap_or_exit()
+    rt = _bootstrap_or_exit(list_modules=True)
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
 
@@ -1911,12 +1943,14 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
     checked here: its command reports a missing schema without creating one.
     """
     try:
+        package = _runtime.explicit_settings().get("package") or _detect_from_pyproject_name()
+        if package is not None:
+            _runtime.import_application_package(package)
         resolved = load_configuration(**_runtime._config_overrides)
     except ConfigurationError:
         return  # _bootstrap_or_exit reports it
     if resolved.broker not in ("shm", "database"):
         return
-    package = resolved.package or _detect_from_pyproject_name()
     options = dict(resolved.broker_options or {})
     try:
         if resolved.broker == "shm":
@@ -2422,7 +2456,7 @@ def info() -> None:
     Useful for debugging "why isn't my plugin loading" / "what package
     did modulith detect" questions.
     """
-    rt = _bootstrap_or_exit()
+    rt = _bootstrap_or_exit(list_modules=True)
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
     modules = rt.modules
@@ -2477,6 +2511,17 @@ def _migration_url(url: str) -> str:
     return f"{scheme}{separator}{rest}"
 
 
+def _configured_outbox_url() -> str | None:
+    """``outbox_url``, importing the application package only when nothing else sets it."""
+    settings = _runtime.explicit_settings()
+    if settings.get("outbox_url") is None:
+        package = settings.get("package") or _detect_from_pyproject_name()
+        if package is not None:
+            _runtime.import_application_package(package)
+        settings = _runtime.explicit_settings()
+    return settings.get("outbox_url")
+
+
 def _masked_url(url: str) -> str:
     from urllib.parse import parse_qsl, urlparse
 
@@ -2517,9 +2562,10 @@ def migrate(
 
     Reads configuration only and never bootstraps the application, so it runs
     before any table exists and under `strict_boundaries`. Without `--url`
-    it migrates `\[tool.modulith] outbox_url` (env `MODULITH_OUTBOX_URL`),
-    swapping its async driver for the sync one the migrations use. The chain
-    creates the outbox tables and the `broker_` tables of the database broker.
+    it migrates `\[tool.modulith] outbox_url` (env `MODULITH_OUTBOX_URL`), or
+    else the one the application package sets with `configure()`, swapping its
+    async driver for the sync one the migrations use. The chain creates the
+    outbox tables and the `broker_` tables of the database broker.
     """
     try:
         from alembic import command
@@ -2535,7 +2581,7 @@ def migrate(
         raise typer.Exit(code=1) from None
 
     try:
-        target = _migration_url(url or load_configuration().outbox_url or "")
+        target = _migration_url(url or _configured_outbox_url() or "")
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None

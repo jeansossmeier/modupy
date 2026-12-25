@@ -92,7 +92,7 @@ A module that is found but fails to import stops every command with:
 
 ```text
 error: module discovery recorded import failure(s):
-  - module 'myapp.orders' failed to import: ModuleNotFoundError("No module named 'stripe'")
+  - module 'myapp.orders' failed to import: ModuleNotFoundError: No module named 'stripe'
 ```
 
 Fix the import named there; the full traceback is printed above the message.
