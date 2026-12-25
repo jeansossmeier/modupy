@@ -1400,10 +1400,11 @@ async def test_unlock_failure_after_a_failed_delivery_claims_no_delivery(
     warnings = _outbox_messages(caplog, logging.WARNING)
     assert pub.attempt_count == 1
     assert pub.completed_at is None
-    assert len(warnings) == 1
-    assert "releasing its advisory lock failed" in warnings[0]
-    assert str(pub.id) in warnings[0]
-    assert "delivered" not in warnings[0]
+    [failure, release] = warnings
+    assert "attempt 1 of 10" in failure
+    assert "releasing its advisory lock failed" in release
+    assert str(pub.id) in release
+    assert "delivered" not in release
 
 
 @pytest.mark.asyncio

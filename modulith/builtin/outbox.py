@@ -1966,16 +1966,23 @@ async def shutdown() -> None:
     finish the disposal within ``_shutdown_grace_seconds``, the engine is left
     open and a warning says so.
 
+    Everything in flight, a sweep's delivery and the after-commit ones, shares
+    one ``_shutdown_grace_seconds`` to finish and is then cancelled. Its rows
+    are released uncharged.
+
     See ``_stop_retry_loop`` for how the loop is stopped.
     """
     global _shut_down
     with _retry_task_lock:
         _shut_down = True
+    deadline = time.monotonic() + _shutdown_grace_seconds
     task_loop = await _stop_retry_loop()
-    await _dispose_owned_resources(task_loop)
+    await _dispose_owned_resources(task_loop, max(0.0, deadline - time.monotonic()))
 
 
-async def _dispose_owned_resources(task_loop: asyncio.AbstractEventLoop | None) -> None:
+async def _dispose_owned_resources(
+    task_loop: asyncio.AbstractEventLoop | None, drain_timeout: float
+) -> None:
     """Dispose and forget the store and engine built from ``outbox_url``.
 
     ``task_loop`` is the loop the retry task ran on, if there was one.
@@ -1987,7 +1994,7 @@ async def _dispose_owned_resources(task_loop: asyncio.AbstractEventLoop | None) 
     store, engine = owned
 
     async def dispose() -> None:
-        await store.dispose()
+        await store.dispose(timeout=drain_timeout)
         await engine.dispose()
 
     if task_loop is None or task_loop is asyncio.get_running_loop():
@@ -1998,7 +2005,9 @@ async def _dispose_owned_resources(task_loop: asyncio.AbstractEventLoop | None) 
     if task_loop.is_running():
         future = asyncio.run_coroutine_threadsafe(dispose(), task_loop)
         try:
-            await asyncio.wait_for(asyncio.wrap_future(future), _shutdown_grace_seconds)
+            await asyncio.wait_for(
+                asyncio.wrap_future(future), drain_timeout + _shutdown_grace_seconds
+            )
             return
         except TimeoutError:
             pass

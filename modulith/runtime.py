@@ -1644,7 +1644,7 @@ class Runtime:
         tasks are drained when the store exposes ``wait_for_dispatch()``
         (duck-typed; the Postgres adapter does) — so a listener already
         mid-flight finishes instead of being abandoned to a future crash
-        sweep — and brokers close last, after any fan-out those listeners
+        sweep, unless it outlasts the outbox's shutdown grace — and brokers close last, after any fan-out those listeners
         route.
 
         TERMINAL, not reversible: the bootstrapped flag stays set and the
@@ -1671,7 +1671,13 @@ class Runtime:
             store = outbox._store
             waiter = getattr(store, "wait_for_dispatch", None) if store is not None else None
             if waiter is not None:
-                await waiter()
+                try:
+                    await asyncio.wait_for(waiter(), outbox._shutdown_grace_seconds)
+                except TimeoutError:
+                    logger.warning(
+                        "after-commit deliveries did not finish before the outbox had to stop "
+                        "and were cancelled. Their events stay saved and are delivered again"
+                    )
             self._owned_outbox = None
         except BaseException as exc:
             local_error = exc

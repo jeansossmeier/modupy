@@ -139,7 +139,7 @@ Why each lifespan line is there:
 
 - `bootstrap()` is otherwise lazy and first runs at the first `publish()`. Until then no store is bound and `outbox.start()` does nothing, so rows a crashed process left behind would wait for the next order. The publish that finally starts the loop logs a WARNING that starts `the outbox retry loop starts only now`.
 - `outbox.start()` must run inside the server's event loop, which is why it sits in the lifespan and not at module scope.
-- `outbox.shutdown()` is final for the process: do not start a second lifespan in the same process.
+- `outbox.shutdown()` gives deliveries in flight 10 seconds, then cancels them; their rows are delivered again after the restart. It is final for the process: do not start a second lifespan in the same process.
 
 ## What "published inside a transaction" means
 

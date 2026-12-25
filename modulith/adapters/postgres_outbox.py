@@ -1701,8 +1701,12 @@ class PostgresPublicationStore:
             awaitables.extend(_poll_until_done(task) for task in foreign_loop)
             await asyncio.gather(*awaitables)
 
-    async def dispose(self) -> None:
+    async def dispose(self, *, timeout: float = 10.0) -> None:
         """Drain in-flight dispatches and deactivate this store.
+
+        A delivery still running after ``timeout`` seconds is cancelled, so a
+        listener that never returns cannot hold up the process's exit. Its row
+        is released uncharged and delivered again by the next sweep.
 
         Removes this store from the live-store stack — wherever it sits, so
         disposal in any order is safe (nested construct/dispose restores the
@@ -1718,7 +1722,18 @@ class PostgresPublicationStore:
         configured store's retry sweep delivers them), but nothing is
         dispatched or logged at that commit.
         """
-        await self.wait_for_dispatch()
+        drain = asyncio.ensure_future(self.wait_for_dispatch())
+        finished, _ = await asyncio.wait([drain], timeout=timeout)
+        stuck = [task for task in self._inflight if not task.done()]
+        if stuck and not finished:
+            logger.warning(
+                "%d after-commit delivery(ies) did not finish before the outbox had to stop; "
+                "cancelling them. Their events stay saved and are delivered again",
+                len(stuck),
+            )
+            for task in stuck:
+                _cancel_task_threadsafe(task)
+        await drain
         self._disposed = True
         if self._lock_engine is not None:
             await self._lock_engine.dispose()

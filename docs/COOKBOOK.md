@@ -616,7 +616,8 @@ reached, leased until the lease expires. Rows it had already delivered,
 failed or released are not leased. A graceful stop (`outbox.shutdown()`)
 lets the delivery in flight finish and releases the rest of the claimed
 batch at once, uncharged. Only a stop that outlasts the 10 s shutdown
-grace period cancels the sweep: the row being delivered is then released
+grace period cancels the sweep, and a delivery right after a commit the same
+way: the row being delivered is then released
 at once, and only the rows not yet reached stay leased until the lease
 expires.
 

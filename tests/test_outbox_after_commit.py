@@ -247,3 +247,79 @@ async def test_a_commit_inside_an_open_outer_transaction_says_what_it_waits_for(
     [message] = [r.getMessage() for r in caplog.records if "found no row" in r.getMessage()]
     assert "has not committed yet" in message
     assert _errors(caplog) == []
+
+
+def _hang(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Make the listener wait for something that never comes; returns the event
+    that says it started."""
+    started = asyncio.Event()
+
+    async def hang(event: ItemImported) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(outbox, "_resolve_listener", lambda publication, event: hang)
+    monkeypatch.setattr(outbox, "_shutdown_grace_seconds", 0.5)
+    return started
+
+
+async def _held_rows(engine: AsyncEngine) -> list[tuple[int, str | None]]:
+    async with engine.connect() as conn:
+        columns = select(EventPublicationRow.attempt_count, EventPublicationRow.claim_token)
+        return [(attempts, token) for attempts, token in await conn.execute(columns)]
+
+
+@pytest.mark.parametrize("owner", ["modulith", "application"])
+async def test_shutdown_cancels_a_delivery_that_hangs_and_leaves_its_row_uncharged(
+    database_url: str,
+    engines: Callable[..., AsyncEngine],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    owner: str,
+) -> None:
+    engine = engines(database_url)
+    if owner == "application":
+        _configure(engine, start_loop=False)
+    else:
+        _runtime.configure(
+            package="aftercommit", auto_discover=False, outbox="postgres", outbox_url=database_url
+        )
+        _runtime.ensure_bootstrapped()
+        assert _runtime.event_bus is not None
+        _runtime.event_bus.register(ItemImported, index_item)
+        _runtime.bind_configured_outbox()
+        await asyncio.sleep(0)
+        await _until(lambda: not outbox._sweeping)  # the row is the commit's to deliver
+    started = _hang(monkeypatch)
+    async with transaction(async_sessionmaker(engine)):
+        await publish(ItemImported(1))
+    await started.wait()
+
+    async with asyncio.timeout(20):
+        await _runtime.shutdown()
+    [(attempts, token)] = await _held_rows(engine)
+    assert (attempts, token) == (0, None)
+    [message] = [r.getMessage() for r in caplog.records if "did not finish" in r.getMessage()]
+    assert "delivered again" in message
+
+
+async def test_disposing_a_store_waits_for_a_slow_delivery_and_not_for_a_hung_one(
+    database_url: str, engines: Callable[..., AsyncEngine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = engines(database_url)
+    store = _configure(engine, start_loop=False)
+    async with transaction(async_sessionmaker(engine)):
+        await publish(ItemImported(1))
+    await store.dispose()
+    assert delivered == Counter([1])
+
+    outbox._reset_for_testing()
+    _runtime._reset_for_testing()
+    store = _configure(engine, start_loop=False)
+    started = _hang(monkeypatch)
+    async with transaction(async_sessionmaker(engine)):
+        await publish(ItemImported(2))
+    await started.wait()
+    async with asyncio.timeout(20):
+        await store.dispose(timeout=0.2)
+    assert (0, None) in await _held_rows(engine)

@@ -188,10 +188,14 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 - In a single-process app, call `outbox.shutdown()` in the lifespan's
   teardown. It stops the retry loop, then drains in-flight after-commit
   deliveries and closes the connection pool of the engine modulith created
-  from `outbox_url`. The runtime's own shutdown does the same in
+  from `outbox_url`. A delivery still running 10 s after the call is
+  cancelled, with a WARNING; its row is released uncharged and delivered
+  again. Give the platform's stop timeout a few seconds more than that. The
+  runtime's own shutdown does the same in
   process-topology workers. `outbox.shutdown()` never disposes a store you
   bound with `outbox.configure()`, or its engine: dispose those yourself, in
-  the teardown order of the lifespan below. An after-commit delivery still
+  the teardown order of the lifespan below. `store.dispose(timeout=10.0)` puts
+  the same limit on its deliveries. An after-commit delivery still
   running when the process exits without it is cancelled and delivered again
   later: under `"lease"` once its lease expires, under `"advisory_lock"` by a
   later sweep once its lock is released, at the latest when the dead
