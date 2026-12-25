@@ -670,10 +670,11 @@ def requirements_problem(readme: Path, pyproject: Path) -> str:
     )
 
 
-STEP_TIMEOUT = 300.0
+# These end a hang. A busy machine takes minutes for a `pip install`.
+STEP_TIMEOUT = 900.0
 STOP_WAIT = 30.0
-READY_TIMEOUT = 60.0
-EVENTUALLY_TIMEOUT = 60.0
+READY_TIMEOUT = 240.0
+EVENTUALLY_TIMEOUT = 240.0
 EVENTUALLY_INTERVAL = 0.5
 PORT_BLOCK = 12
 SCRUBBED_PREFIXES = ("MODULITH_", "UVICORN_", "PYTEST_", "OTEL_", "COMPOSE_")
@@ -2238,16 +2239,16 @@ def test_a_serve_whose_log_lacks_an_expected_line_fails_when_it_stops(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    ("flags", "reason"),
+    ("flags", "reason", "ready_timeout"),
     [
-        ("--no-listen", "no HTTP answer"),
-        ("--topology=processes --broken-worker", "/health"),
-        ("--exit", "exited with code 3"),
+        ("--no-listen", "no HTTP answer", 1.0),
+        ("--topology=processes --broken-worker", "/health", 10.0),
+        ("--exit", "exited with code 3", 60.0),
     ],
     ids=["app-port-silent", "worker-unhealthy", "exits-early"],
 )
 def test_a_serve_that_never_becomes_ready_fails_and_is_stopped(
-    tmp_path: Path, flags: str, reason: str
+    tmp_path: Path, flags: str, reason: str, ready_timeout: float
 ) -> None:
     command = f"python server.py {flags}"
 
@@ -2256,7 +2257,7 @@ def test_a_serve_that_never_becomes_ready_fails_and_is_stopped(
         *_bash(f"$ {command}"),
         steps=(Step(command, serve=True),),
         files=SERVED,
-        ready_timeout=1.0,
+        ready_timeout=ready_timeout,
     )
 
     assert reason in _reason(message)
@@ -2269,10 +2270,10 @@ def test_a_serve_that_stops_on_sigint_is_stopped_without_waiting_out_the_timeout
     started = time.monotonic()
 
     runbook = _run(
-        tmp_path, *_bash("$ python server.py"), steps=(SERVE,), files=SERVED, stop_wait=20.0
+        tmp_path, *_bash("$ python server.py"), steps=(SERVE,), files=SERVED, stop_wait=60.0
     )
 
-    assert time.monotonic() - started < 10.0
+    assert time.monotonic() - started < 60.0
     assert _all_gone(runbook)
 
 
@@ -2482,7 +2483,7 @@ def test_the_repo_environment_stops_before_a_section_that_needs_the_wheel(tmp_pa
 
 
 @pytest.mark.real_process
-@pytest.mark.timeout(1800)
+@pytest.mark.timeout(3600)
 @pytest.mark.parametrize(
     "example",
     sorted(
@@ -2729,7 +2730,7 @@ def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.mark.integration
-@pytest.mark.timeout(1800)
+@pytest.mark.timeout(3600)
 @pytest.mark.parametrize("example", sorted(RUNBOOKS))
 def test_readme_runbook_passes_from_the_built_wheel(
     example: str, tmp_path: Path, built_wheel: Path

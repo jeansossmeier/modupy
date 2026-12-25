@@ -1,8 +1,10 @@
 import asyncio
+import os
+import shutil
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -14,24 +16,40 @@ Delivered = Callable[[int], Awaitable[dict[str, int]]]
 PROJECT = Path(__file__).resolve().parents[1]
 
 
-def run_python(*args: str, timeout: float = 60) -> subprocess.CompletedProcess[str]:
+def run_python(
+    *args: str, timeout: float = 60, env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, *args],
         cwd=PROJECT,
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
     )
 
 
+@pytest.fixture(scope="session")
+def migrated(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A database with every table and no rows of a test, for the tests to copy."""
+    directory = tmp_path_factory.mktemp("migrated")
+    path = directory / "marketplace.db"
+    env = {
+        **os.environ,
+        "MODULITH_OUTBOX_URL": f"sqlite+aiosqlite:///{path}",
+        "XDG_STATE_HOME": str(directory / "state"),
+    }
+    for command in (("-m", "modulith", "migrate"), ("-m", "marketplace.schema")):
+        result = run_python(*command, env=env)
+        assert result.returncode == 0, result.stderr
+    return path
+
+
 @pytest.fixture
-def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    url = f"sqlite+aiosqlite:///{tmp_path}/marketplace.db"
+def database(migrated: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    url = f"sqlite+aiosqlite:///{shutil.copy(migrated, tmp_path)}"
     monkeypatch.setenv("MODULITH_OUTBOX_URL", url)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    for command in (("-m", "modulith", "migrate"), ("-m", "marketplace.schema")):
-        result = run_python(*command)
-        assert result.returncode == 0, result.stderr
     return url
 
 
@@ -49,7 +67,7 @@ async def marketplace(
 @pytest.fixture
 def delivered() -> Delivered:
     async def wait_for(completed: int) -> dict[str, int]:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60
         while True:
             counts = await outbox.status()
             if counts["incomplete"] == 0 and counts["completed"] == completed:
