@@ -651,7 +651,7 @@ def _render_pyproject(
     return "\n".join(lines) + "\n"
 
 
-def _render_dockerfile(*, module: str, package: str, requires_python: str | None) -> str:
+def _render_dockerfile(*, module: str, package: str, requires_python: str | None = None) -> str:
     root_package = package.split(".", 1)[0]
     return (
         f"FROM python:{_image_python(requires_python)}-slim\n"
