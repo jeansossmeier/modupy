@@ -93,7 +93,7 @@ from .config import (
 )
 from .discovery import _detect_from_pyproject_name
 from .manifest import get_manifest
-from .runtime import Runtime, _inspection_bootstrap, _runtime
+from .runtime import Runtime, _create_outbox_engine, _inspection_bootstrap, _runtime
 from .types import EventPublication, Violation, ViolationSeverity
 
 if TYPE_CHECKING:
@@ -3179,14 +3179,17 @@ def migrate(
     it migrates `\[tool.modulith] outbox_url` (env `MODULITH_OUTBOX_URL`), or
     else the one the application package sets with `configure()`, swapping its
     async driver for the sync one the migrations use. The chain creates the
-    outbox tables and the `broker_` tables of the database broker.
+    outbox tables and the `broker_` tables of the database broker. It only
+    upgrades: a database already past `REVISION` is left as it is, exit code 1.
     """
     from ._alembic import application_findings
 
     try:
         from alembic import command
         from alembic.config import Config
+        from alembic.script import ScriptDirectory
         from alembic.util import CommandError
+        from sqlalchemy import create_engine
         from sqlalchemy.exc import SQLAlchemyError
     except ImportError:
         typer.echo(
@@ -3197,27 +3200,44 @@ def migrate(
         raise typer.Exit(code=1) from None
 
     try:
-        target = _migration_url(url or _configured_outbox_url() or "")
+        given = url or _configured_outbox_url()
+        if not given:
+            typer.echo(
+                "error: no database URL to migrate. Pass --url <sqlalchemy url>, or set "
+                "[tool.modulith] outbox_url (env MODULITH_OUTBOX_URL).",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        target = _migration_url(given)
+        _create_outbox_engine(
+            given, {}, setting="--url" if url else None, create=lambda _: create_engine(target)
+        )
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
-    if not target:
-        typer.echo(
-            "error: no database URL to migrate. Pass --url <sqlalchemy url>, or set "
-            "[tool.modulith] outbox_url (env MODULITH_OUTBOX_URL).",
-            err=True,
-        )
-        raise typer.Exit(code=1)
 
     x_args = [f"url={target}"] + ([f"schema={schema}"] if schema else [])
     ini = Path(__file__).parent / "adapters" / "alembic.ini"
     config = Config(str(ini), cmd_opts=argparse.Namespace(x=x_args))
+    database = _masked_url(target)
+    scripts = ScriptDirectory.from_config(config)
     try:
         command.upgrade(config, revision)
-    except (CommandError, SQLAlchemyError, ConfigurationError) as exc:
-        typer.echo(f"error: migration failed: {exc}", err=True)
+        reached = config.attributes["revision"]
+        # An id may be given in part; "+1" and "head-1" name no revision of their own.
+        relative = re.search(r"[+-]\d+$", revision) is not None
+        wanted = reached if relative else getattr(scripts.get_revision(revision), "revision", None)
+    except (CommandError, SQLAlchemyError, ConfigurationError, OSError) as exc:
+        typer.echo(f"error: migration failed on {database}: {one_line_error(exc)}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(f"migrated {_masked_url(target)} to {revision}")
+    if reached != wanted:
+        typer.echo(
+            f"error: {database} is at {reached}, which is newer than {revision}: "
+            "`modulith migrate` only upgrades. Nothing was changed",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    typer.echo(f"migrated {database} to {'head' if revision == 'head' else reached or revision}")
     pyproject = _find_pyproject()
     for finding in application_findings(pyproject.parent if pyproject else Path.cwd()):
         typer.echo(f"warning: {finding}", err=True)

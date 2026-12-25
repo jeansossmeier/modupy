@@ -90,14 +90,23 @@ _ASYNC_DRIVERS = {
 }
 
 
-def _create_outbox_engine(url: str, pool: dict[str, Any]) -> Any:
+def _create_outbox_engine(
+    url: str,
+    pool: dict[str, Any],
+    *,
+    setting: str | None = None,
+    create: Callable[..., Any] | None = None,
+) -> Any:
     """``create_async_engine(url)``, every misconfiguration as one that names
     the setting and the fix.
+
+    ``setting`` is where ``url`` was given when not in the configuration, and
+    ``create`` another function to build the engine with.
 
     The driver's own error is dropped, and only the URL's scheme is repeated:
     some of those errors quote the part of the URL that holds the password.
     """
-    setting = (
+    setting = setting or (
         "MODULITH_OUTBOX_URL"
         if os.environ.get("MODULITH_OUTBOX_URL") == url
         else "[tool.modulith].outbox_url"
@@ -117,7 +126,7 @@ def _create_outbox_engine(url: str, pool: dict[str, Any]) -> Any:
             f"the outbox needs SQLAlchemy with asyncio support, which is not installed. Run: {install}"
         ) from None
     try:
-        return create_async_engine(url, **pool)
+        return (create or create_async_engine)(url, **pool)
     except ModuleNotFoundError as exc:
         raise ConfigurationError(
             f"{setting} uses {scheme}://, whose driver {exc.name!r} is not installed. {fix}"

@@ -440,6 +440,7 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
     if cfg is None or cfg.outbox == "memory":
         return HealthCheck("outbox health", "ok", "in-memory bus, no durable outbox")
 
+    from ._outbox_cli import outbox_failure
     from .builtin import outbox
 
     if outbox._store is None:
@@ -462,6 +463,11 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
             "error",
             f"outbox status query timed out after {_OUTBOX_HEALTH_TIMEOUT}s",
         )
+    except Exception as exc:
+        failure = outbox_failure(outbox._store, exc)
+        if failure is None:
+            raise
+        return HealthCheck("outbox health", "error", failure)
     dead = counts["dead_lettered"]
     incomplete = counts["incomplete"]
     summary = f"{incomplete} incomplete, {counts['completed']} completed, {dead} dead-lettered"

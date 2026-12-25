@@ -292,7 +292,8 @@ modulith migrate
 ```
 
 Pass `--url <sqlalchemy url>` to migrate another database, and a revision
-(`modulith migrate <revision>`) to stop short of `head`. The chain creates the
+(`modulith migrate <revision>`) to stop short of `head`; it only upgrades, so a
+database already past that revision is left as it is, with exit 1. The chain creates the
 outbox tables and also the `broker_*` tables of the database broker. The chain
 records its revision in its own `modulith_alembic_version` table, so it can
 share a database with your application's Alembic history in `alembic_version`.

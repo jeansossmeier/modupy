@@ -332,7 +332,7 @@ modulith migrate [REVISION] [--url URL] [--schema SCHEMA]
 
 | Option | Default | Effect |
 |---|---|---|
-| `REVISION` | `head` | the migration revision to reach |
+| `REVISION` | `head` | the migration revision to reach; the start of its id is enough (`0005`) |
 | `--url` | `MODULITH_OUTBOX_URL`, else `[tool.modulith] outbox_url`, else the one `configure()` sets in the package's `__init__.py` | the SQLAlchemy URL to migrate |
 | `--schema` | none | target schema, PostgreSQL only |
 
@@ -344,7 +344,12 @@ $ modulith migrate
 migrated sqlite:///myapp.db to head
 ```
 
-Exit 1: no URL (`error: no database URL to migrate. ...`), the drivers are missing, or the migration failed (`error: migration failed: ...`).
+Exit 1, each with one `error:` line that never shows the password:
+
+- no URL: `error: no database URL to migrate. ...`;
+- a URL that cannot be read or whose driver is not installed: the line starts with where it came from, `--url`, `MODULITH_OUTBOX_URL` or `[tool.modulith].outbox_url`;
+- the database refused: `error: migration failed on <url>: ...`;
+- `REVISION` is older than the database: `error: ... is at <revision>, which is newer than 0005: ...`. Nothing was changed. The command only upgrades.
 
 A `warning:` about the app's own Alembic means its `--autogenerate` or one of its revisions drops modupy's tables, and every undelivered event with them. Apply the fix the warning names before running `alembic upgrade`; see [outbox.md](outbox.md).
 

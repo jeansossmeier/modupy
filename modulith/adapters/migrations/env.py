@@ -150,6 +150,8 @@ def run_migrations_online() -> None:
                 connection.execute(text(f"SET search_path TO {quoted_schema}, public"))
             move_legacy_revision(context.get_context(), schema)
             context.run_migrations()
+            # `modulith migrate` reports where the database is, not where it was told to go.
+            config.attributes["revision"] = context.get_context().get_current_revision()
 
 
 if context.is_offline_mode():

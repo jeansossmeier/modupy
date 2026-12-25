@@ -314,6 +314,8 @@ The `outbox health` line, from the same counts as `outbox status`:
 | `outbox configured as 'postgres' but no store is wired` | warn | `outbox_url` is missing |
 | any of these, with a line that says Alembic or a revision drops modupy's tables | warn | the app's own migrations would destroy undelivered events; apply the fix the line names |
 | `outbox status query timed out after 10.0s` | error | the database did not answer |
+| `cannot use the outbox database <url>: ...` | error | the database is down, or refused the login |
+| `the outbox tables in <url> are missing or from an older version. ...` | error | run `modulith migrate` against that database |
 
 Run `modulith doctor` after any change to outbox settings. All nine checks are in [deployment.md](deployment.md).
 
