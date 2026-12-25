@@ -1316,9 +1316,14 @@ def _run_process_topology(
             f"modulith dev: a change to a Python file under {sources.root} restarts the workers"
         )
     while True:
-        layout = ", ".join(f"{s.module_name}:{s.port}" for s in specs)
+        layout = ", ".join(
+            f"{s.module_name}:{s.port}"
+            + (f"-{s.port + s.worker_count - 1}" if s.worker_count > 1 else "")
+            for s in specs
+        )
         typer.echo(
-            f"modulith → process topology: {len(specs)} worker(s) [{layout}], "
+            f"modulith → process topology: {sum(max(1, s.worker_count) for s in specs)} "
+            f"worker(s) [{layout}], "
             f"reverse proxy on http://{host}:{port}"
         )
         try:

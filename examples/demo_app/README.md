@@ -226,9 +226,9 @@ overall: ok
 Nothing in `shop/` changes. The `inventory = 2` line in `pyproject.toml` gives
 that module two workers, so it takes ports 9001 and 9002. `--host 127.0.0.1`
 keeps every port on loopback, which is also what lets the operational
-endpoints answer without a token. Startup logs several warnings about the
-default broker; they are for production deployments and do not affect this
-walkthrough. Four processes now write the one `shop.db`; SQLite serializes
+endpoints answer without a token. Startup logs a warning that names the
+default broker; naming one is for production deployments and does not affect
+this walkthrough. Four processes now write the one `shop.db`; SQLite serializes
 them, so a write waits for the one ahead of it, but for five seconds at most
 (the `sqlite3` driver's default timeout). Under a load far heavier than this
 walkthrough's, a write that waits longer fails with "database is locked";
@@ -240,7 +240,7 @@ export MODULITH_OUTBOX=postgres MODULITH_OUTBOX_URL=sqlite+aiosqlite:///shop.db
 
 ```bash
 $ modulith run shop.main:app --topology processes --host 127.0.0.1
-modulith → process topology: 3 worker(s) [inventory:9001, notifications:9003, orders:9004], reverse proxy on http://127.0.0.1:8000
+modulith → process topology: 4 worker(s) [inventory:9001-9002, notifications:9003, orders:9004], reverse proxy on http://127.0.0.1:8000
 ```
 
 ```bash
@@ -339,7 +339,7 @@ export MODULITH_OUTBOX=postgres MODULITH_OUTBOX_URL=sqlite+aiosqlite:///shop.db 
 
 ```bash
 $ modulith run shop.main:app --topology processes --host 127.0.0.1
-modulith → process topology: 3 worker(s) [inventory:9001, notifications:9003, orders:9004], reverse proxy on http://127.0.0.1:8000
+modulith → process topology: 4 worker(s) [inventory:9001-9002, notifications:9003, orders:9004], reverse proxy on http://127.0.0.1:8000
 ```
 
 ```bash

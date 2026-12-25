@@ -841,6 +841,8 @@ def test_run_processes_topology_runs_supervisor(make_fake_app, monkeypatch):
     by_name = {s.module_name: s for s in captured["specs"]}
     assert set(by_name) == {"orders", "inventory"}
     assert by_name["orders"].worker_count == 2
+    # The banner names every process, the second worker of a module too.
+    assert "process topology: 3 worker(s) [inventory:9001, orders:9002-9003]" in result.output
 
 
 def test_run_processes_topology_uses_pyproject_worker_counts(make_fake_app, monkeypatch, tmp_path):
