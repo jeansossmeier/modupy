@@ -142,6 +142,24 @@ def _importing_module_names() -> tuple[str, ...]:
     return tuple(names)
 
 
+def _waits_for_import_in(waiting: int | None, importing: int) -> bool:
+    """Whether thread ``waiting`` is blocked on a module that thread ``importing`` is importing.
+
+    Follows the chain through other threads: each blocked one sits in the
+    ``acquire`` of an importlib module lock, and the lock names its owner.
+    """
+    frames = sys._current_frames()
+    for _ in frames:
+        frame = frames.get(waiting) if waiting is not None else None
+        lock = frame.f_locals.get("self") if frame is not None else None
+        if type(lock).__name__ != "_ModuleLock":
+            return False
+        waiting = getattr(lock, "owner", None)
+        if waiting == importing:
+            return True
+    return False
+
+
 def _set_journal_mode_wal(dbapi_connection: Any, _record: Any) -> None:
     """``connect`` listener that runs ``PRAGMA journal_mode=WAL``.
 
@@ -168,12 +186,17 @@ class Runtime:
     def __init__(self) -> None:
         # Bootstrap state.
         self._bootstrapped = False
-        # Lock around the bootstrap path so concurrent first-uses don't
-        # race. After bootstrap, the flag is read without locking.
-        # REENTRANT: bootstrap imports application code (discovery) and runs
-        # plugin hooks while holding it; a module-level @listener decorator or
-        # a plugin calling back into the runtime on the same thread re-enters
-        # it, which a plain Lock would turn into a self-deadlock.
+        # Held for a whole bootstrap, so concurrent first uses run one. After
+        # bootstrap, the flag is read without locking.
+        # Bootstrap imports application code while holding it, and another
+        # thread may be importing the same module, which makes bootstrap wait
+        # for that import. So nothing a module does on import may wait for this
+        # lock, except the publish()/bootstrap() call ensure_bootstrapped()
+        # refuses.
+        self._bootstrap_lock = threading.Lock()
+        # Guards the listener queue, the installed bus and the overrides. Held
+        # only for a few statements of the runtime's own, never across an
+        # import or a hook, so configure() and @listener can always take it.
         self._lock = threading.RLock()
         # The thread currently running _bootstrap(), or None. Lets re-entrant
         # calls (configure()/ensure_bootstrapped()/publish_sync() reached from
@@ -281,11 +304,9 @@ class Runtime:
     def configure(self, **overrides: Any) -> None:
         """Set configuration overrides. Must be called before bootstrap.
 
-        Holds the bootstrap lock while checking the flag and recording the
-        override, mirroring ensure_bootstrapped's double-checked locking. Read
-        the flag without the lock and a configure() racing a concurrent
-        first-publish could pass the guard *after* _bootstrap already consumed
-        _config_overrides — silently dropping the override instead of raising.
+        Checks and records under the lock ``_bootstrap`` reads the overrides
+        under, so a call racing a concurrent first publish either counts or
+        raises; it is never dropped.
 
         Beyond Configuration fields, one runtime-level kwarg is accepted:
         ``disable_plugins`` — a list/tuple of plugin names to skip at
@@ -294,12 +315,9 @@ class Runtime:
         ``create_plugin_manager(disable=...)``.
         """
         with self._lock:
-            if self._bootstrapping_thread == threading.get_ident():
-                # Re-entered from code running *inside* bootstrap (a module
-                # imported by discovery, or a plugin hook). The configuration
-                # was already resolved in step 1, so the override would be
-                # silently dropped — fail loudly instead. (The reentrant lock
-                # lets us get here rather than deadlocking forever.)
+            if self._bootstrapping_thread is not None:
+                # The configuration was already resolved in step 1, so the
+                # override would be silently dropped — fail loudly instead.
                 raise ConfigurationError(
                     "configure() called while modulith is bootstrapping (from "
                     "module import code or a plugin hook). Configuration is "
@@ -340,18 +358,11 @@ class Runtime:
         consumer is already built, that listener is local-only: it is never
         subscribed or allow-listed, so a WARNING says so.
 
-        The check-then-act runs under the runtime lock, so a registration
-        racing _bootstrap()'s flush can never land in a pending list that
-        has already been consumed (which would silently lose the listener
-        forever): another thread's registration either arrives before the
-        flush, or blocks until bootstrap finishes and registers directly.
-        The lock is reentrant, so module-level @listener decorators firing
-        during the discovery import phase (on the bootstrap thread itself)
-        enter without deadlocking. A registration made on the bootstrap
-        thread *after* the flush — from a ``modulith_verify_module`` or
-        ``modulith_after_module_load`` hookimpl — cannot be covered by the
-        lock at all; _bootstrap()'s commit point drains that tail before
-        clearing the queue.
+        The check-then-act runs under ``_lock``, and so does the commit point
+        of ``_bootstrap``, which moves what is still queued onto the bus it
+        installs. A registration made at any moment of a bootstrap, on its own
+        thread or another, therefore lands in the queue the commit point
+        drains or on the live bus, never in a queue already consumed.
         """
         # Validate here — not only inside the bus — so a sync handler is
         # rejected at the registration call site instead of surfacing as a
@@ -1165,31 +1176,45 @@ class Runtime:
         # Fast path: already bootstrapped, no lock needed.
         if self._bootstrapped:
             return
-        # Slow path: take the lock and re-check (double-checked locking).
-        with self._lock:
+        thread = threading.get_ident()
+        if self._bootstrapping_thread == thread:
+            raise ConfigurationError(
+                "modulith bootstrap re-entered from within bootstrap "
+                "itself (publish()/ensure_bootstrapped() called from "
+                "module import code or a plugin hook). Defer runtime use "
+                "until after startup."
+            )
+        # Slow path: take the lock and re-check (double-checked locking). A
+        # caller inside a module import must not wait for a bootstrap that
+        # itself waits for that import, so it looks for that while it waits.
+        importing = _importing_module_names()
+        while not self._bootstrap_lock.acquire(timeout=0.1 if importing else -1):
+            if _waits_for_import_in(self._bootstrapping_thread, thread):
+                raise ConfigurationError(
+                    f"publish() or bootstrap() was called while {importing[0]!r} was being "
+                    "imported, and modulith, starting in another thread, is waiting for "
+                    "that import. Import time is for registering listeners; publish after "
+                    "startup."
+                )
+        try:
             # mypy's flow analysis can't see that another thread may have
             # set _bootstrapped between the fast-path check and acquiring
             # the lock, so it flags the inner return as unreachable. The
             # branch is the entire reason DCL exists — keep it.
             if self._bootstrapped:
                 return  # type: ignore[unreachable]
-            if self._bootstrapping_thread == threading.get_ident():
-                raise ConfigurationError(
-                    "modulith bootstrap re-entered from within bootstrap "
-                    "itself (publish()/ensure_bootstrapped() called from "
-                    "module import code or a plugin hook). Defer runtime use "
-                    "until after startup."
-                )
-            self._bootstrapping_thread = threading.get_ident()
+            self._bootstrapping_thread = thread
             try:
                 self._bootstrap()
             finally:
                 self._bootstrapping_thread = None
+        finally:
+            self._bootstrap_lock.release()
 
     # ----- Bootstrap --------------------------------------------------------
 
     def _bootstrap(self) -> None:
-        """One-time initialization. Runs under the lock.
+        """One-time initialization. Runs under ``_bootstrap_lock``.
 
         ATOMIC: every piece of state is built in local variables and
         installed on ``self`` only after all steps succeed. An exception at
@@ -1207,7 +1232,10 @@ class Runtime:
         step fails, preserving the clean-retry guarantee.
         """
         # 1. Resolve configuration from all sources.
-        config = load_configuration(**self._config_overrides)
+        with self._lock:
+            overrides = dict(self._config_overrides)
+            disabled_plugins = list(self._disabled_plugins)
+        config = load_configuration(**overrides)
 
         # 2. Detect application package if it wasn't configured.
         if config.package is None:
@@ -1221,7 +1249,6 @@ class Runtime:
         # ``observability`` False also skips the tracing plugin; True demands
         # OpenTelemetry be importable, None auto-detects (a silent no-op when
         # it is absent).
-        disabled_plugins = list(self._disabled_plugins)
         if config.observability is False:
             disabled_plugins.append("modulith.builtin.observability")
         elif config.observability is True:
@@ -1256,7 +1283,8 @@ class Runtime:
         # leaves the runtime pristine for a clean retry.
         broker_registry = BrokerRegistry()
         consumer_registry = ConsumerRegistry()
-        self._config = config
+        with self._lock:
+            self._config = config
         try:
             plugin_manager.hook.modulith_register_brokers(registry=broker_registry)
             # Consumer factories register right after brokers: a consumer
@@ -1280,14 +1308,11 @@ class Runtime:
             # AND those the discovery imports just queued, in registration order —
             # into the local bus. The queue is NOT cleared until the very end:
             # a failure below must leave it intact for the next attempt.
-            for event_type, handler in list(self._pending_listeners):
-                event_bus.register(event_type, handler)
-            flushed = len(self._pending_listeners)
+            flushed = self._flush_pending_listeners(event_bus, 0)
 
             # 6.5. Verify manifests against observed reality. Iterates the LOCAL
-            # bus (unpublished, and register_listener blocks on the runtime lock
-            # for the duration of bootstrap), so no concurrent registration can
-            # mutate the handler dict mid-iteration.
+            # bus: until the commit point every registration queues instead, so
+            # none can mutate the handler dict mid-iteration.
             if config.verify_manifests:
                 from . import manifest as _manifest_module
 
@@ -1352,17 +1377,13 @@ class Runtime:
             for module in modules:
                 plugin_manager.hook.modulith_after_module_load(module=module)
 
-            # 6.7. Drain whatever queued AFTER the step-6 flush. A hookimpl for
+            # 6.7. Drain whatever queued AFTER the step-6 flush: a hookimpl for
             # modulith_verify_module (6.55) or modulith_after_module_load (6.6)
-            # runs on this very thread, and the lock is reentrant, so a plugin
-            # registering a listener from one of them takes register_listener's
-            # pending branch (self._event_bus is still None up here) and the
-            # clear() at the commit point would destroy it with no error, no
-            # warning, no log. Only the tail is drained: the bus appends without
+            # may register a listener, whose event type the outbox bound below
+            # must admit. Only the tail is drained: the bus appends without
             # dedupe, so re-flushing the whole list would double-register step
             # 6's listeners.
-            for event_type, handler in self._pending_listeners[flushed:]:
-                event_bus.register(event_type, handler)
+            flushed = self._flush_pending_listeners(event_bus, flushed)
 
             # 6.8. Bind the configured outbox store, the last step that can
             # fail (a missing driver, an invalid outbox_options setting), so a
@@ -1379,31 +1400,46 @@ class Runtime:
             # is live and must still be closed — otherwise a LATER step
             # failing (discovery, manifests, modulith_after_module_load)
             # would leak it for the process lifetime.
-            self._config = None
-            self._drop_listeners_of_unloaded_modules()
+            with self._lock:
+                self._config = None
+                self._drop_listeners_of_unloaded_modules()
             self._close_provisional_brokers(broker_registry)
             raise
 
         # 7. Commit point — install all state on self. Nothing above mutated
         # the runtime, so an exception in steps 1-6.8 left it pristine.
-        self._config = config
-        for handler, importing in self._unresolved_listener_modules.items():
-            owner = self._owning_module_package(importing)
-            if owner is not None:
-                self._listener_owners[handler] = owner
-        self._unresolved_listener_modules.clear()
-        self._plugin_manager = plugin_manager
-        self._event_bus = event_bus
-        self._broker_registry = broker_registry
-        self._consumer_registry = consumer_registry
-        self._modules = modules
-        self._pending_listeners.clear()
+        # Under the lock, with one last drain, so another thread's registration
+        # lands on this bus whether it comes before or after.
+        with self._lock:
+            self._flush_pending_listeners(event_bus, flushed)
+            for handler, importing in self._unresolved_listener_modules.items():
+                owner = self._owning_module_package(importing)
+                if owner is not None:
+                    self._listener_owners[handler] = owner
+            self._unresolved_listener_modules.clear()
+            self._plugin_manager = plugin_manager
+            self._event_bus = event_bus
+            self._broker_registry = broker_registry
+            self._consumer_registry = consumer_registry
+            self._modules = modules
+            self._pending_listeners.clear()
 
         # 7.5. Friendly startup banner so users see what's active.
         self._log_banner()
 
         # 8. Mark complete. Future calls take the fast path.
         self._bootstrapped = True
+
+    def _flush_pending_listeners(self, event_bus: InMemoryEventBus, flushed: int) -> int:
+        """Register the listeners queued after the first ``flushed`` on ``event_bus``.
+
+        Returns the new count. The queue itself is kept: a bootstrap that fails
+        later needs it whole for the retry.
+        """
+        with self._lock:
+            for event_type, handler in self._pending_listeners[flushed:]:
+                event_bus.register(event_type, handler)
+            return len(self._pending_listeners)
 
     def _drop_listeners_of_unloaded_modules(self) -> None:
         """Forget queued listeners whose defining module has left ``sys.modules``.
@@ -1585,7 +1621,14 @@ class Runtime:
         is used; inside a running loop the retry task is cancelled in place
         and broker close() is skipped (close_all() logs-and-swallows, so a
         loop-bound client can't fail the reset either way).
+
+        Waits for a bootstrap still running in another thread, which would
+        otherwise install its state on the runtime this resets.
         """
+        with self._bootstrap_lock:
+            self._reset()
+
+    def _reset(self) -> None:
         self._teardown_test_resources()
         self._bootstrapped = False
         self._config_overrides = {}
