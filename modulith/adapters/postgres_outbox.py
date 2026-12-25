@@ -533,6 +533,7 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
         last_error=row.last_error,
         last_attempt_at=_aware(row.last_attempt_at),
         trace_context=None if row.trace_context is None else json.loads(row.trace_context),
+        is_dead_lettered=row.is_dead_lettered,
     )
 
 
@@ -557,6 +558,14 @@ def _is_missing_schema(exc: BaseException) -> bool:
     codes = (getattr(exc.orig, "sqlstate", None), *exc.orig.args[:1])
     return any(code in _MISSING_SCHEMA_CODES for code in codes) or str(exc.orig).startswith(
         ("no such table", "no such column")
+    )
+
+
+def _missing_schema_advice(bind: Any) -> str:
+    return (
+        f"the outbox tables in {_database_name(bind)} are missing or "
+        "from an older version. Run `modulith migrate` against that database (with "
+        "`--schema` if yours live in one); saved events are delivered once it has run"
     )
 
 
@@ -760,16 +769,15 @@ class PostgresPublicationStore:
                 f"got {type(session).__name__}"
             )
 
+    @property
+    def store_location(self) -> str:
+        """The database, and the schema, this store uses, without user or password."""
+        return _database_name(self._engine.sync_engine)
+
     def missing_schema_advice(self, exc: BaseException) -> str | None:
         """What to do about ``exc`` when it says that the outbox tables, or a
         column a later version added, do not exist; None for any other error."""
-        if not _is_missing_schema(exc):
-            return None
-        return (
-            f"the outbox tables in {_database_name(self._engine.sync_engine)} are missing or "
-            "from an older version. Run `modulith migrate` against that database (with "
-            "`--schema` if yours live in one); saved events are delivered once it has run"
-        )
+        return _missing_schema_advice(self._engine.sync_engine) if _is_missing_schema(exc) else None
 
     async def save(self, publication: EventPublication) -> None:
         """Persist a publication.
@@ -1569,6 +1577,16 @@ class PostgresPublicationStore:
             await s.commit()
         return purged
 
+    async def count_purgeable(self, older_than: timedelta) -> int:
+        """How many rows ``purge_completed`` would remove."""
+        cutoff = datetime.now(UTC) - older_than
+        count = 0
+        async with self._open_session() as s:
+            for table in (EventPublicationRow, EventPublicationArchiveRow):
+                stmt = select(func.count()).select_from(table).where(table.completed_at <= cutoff)
+                count += int((await s.execute(stmt)).scalar_one())
+        return count
+
     # ----- Dispatch + lifecycle -------------------------------------------
 
     def _deliveries_at_once(self) -> int:
@@ -1580,7 +1598,7 @@ class PostgresPublicationStore:
 
     def _note_database(self, session: Session, pending: list[UUID]) -> None:
         name = _database_name(session.get_bind(mapper=EventPublicationRow))
-        if name != _database_name(self._engine.sync_engine) and name not in self._same_database:
+        if name != self.store_location and name not in self._same_database:
             self._written_to.update(dict.fromkeys(pending, name))
 
     def _report_missing_row(self, publication_id: UUID, written_to: str | None) -> None:
@@ -1598,7 +1616,7 @@ class PostgresPublicationStore:
                 "names are one database, the row was deleted before its delivery.)",
                 publication_id,
                 written_to,
-                _database_name(self._engine.sync_engine),
+                self.store_location,
             )
         elif outbox._completion_mode in ("delete", "archive"):
             # Completing the row removes it under these modes, so a sweep
