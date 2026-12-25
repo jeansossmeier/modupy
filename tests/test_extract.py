@@ -279,7 +279,6 @@ def test_extract_env_example_configures_the_runtime_outbox_with_one_url():
     assert "MODULITH_DB_URL" not in text  # neither the service nor `modulith migrate` needs it
 
 
-<<<<<<< HEAD
 @pytest.mark.parametrize("explicit", [False, True])
 def test_a_service_extracted_from_an_in_memory_app_starts_with_the_files_written_for_it(
     explicit: bool, tmp_path: Path, monkeypatch, make_fake_app
@@ -363,16 +362,9 @@ def test_the_service_runs_on_the_python_the_source_project_requires(
     assert dockerfile.startswith(f"FROM python:{image or running}-slim\n")
 
 
-def test_extract_readme_lists_the_outbox_variables_and_scopes_the_db_url():
-    table = _readme_section(_extracted_readme(), "Environment variables")
-||||||| 4145127
-def test_extract_readme_lists_the_outbox_variables_and_scopes_the_db_url():
-    table = _readme_section(_extracted_readme(), "Environment variables")
-=======
 def test_extract_readme_lists_the_outbox_variables():
     readme = _extracted_readme()
     table = _readme_section(readme, "Environment variables")
->>>>>>> 26ac8f8
 
     assert "| `MODULITH_OUTBOX` |" in table
     assert "| `MODULITH_OUTBOX_URL` |" in table
