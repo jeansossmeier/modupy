@@ -435,10 +435,11 @@ def test_configure_in_the_package_reaches_the_supervisor_and_the_workers(run_app
                 from modulith.runtime import _runtime
 
                 package = cli._configure_process_runtime("shop.main:app")
-                names, _ = cli._inspect_application(
+                names, _, configured = cli._inspect_application(
                     package, app_module="shop.main:app", log_level="error",
                     verify_warn=False, isolate=None,
                 )
+                _runtime.configure(**configured)
                 _runtime.configure(auto_discover=False)
                 _runtime.ensure_bootstrapped()
                 config = _runtime.config
