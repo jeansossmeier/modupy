@@ -1778,8 +1778,10 @@ consumer group, so `--retry-all` hands it back only to that group; a group that
 already completed the same message does not receive it again. `--list` and
 `--retry-all` are mutually exclusive. The command runs against the broker store
 the service is configured with, and exits 1 with `no database broker tables` (or
-`no shm broker store`) if that store has none. On the shm broker the resubmitted
-delivery is claimed from the SQLite store, so a running consumer receives it on
+`no shm broker store`) if that store has none. A local store (`shm`, or
+`database` without a URL) is private to the user the service runs as; as another
+user the command exits 1 with `cannot read the shm broker store`. On the shm
+broker the resubmitted delivery is claimed from the SQLite store, so a running consumer receives it on
 its next poll. A broker without dead-letter support, such as a custom one, exits
 1 saying so. For the outbox, use `modulith outbox dead-letter`.
 

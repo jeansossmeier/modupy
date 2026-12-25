@@ -4047,6 +4047,39 @@ def test_broker_commands_do_not_create_the_embedded_database_file(
     assert f"error: no database broker store at {db_file}; {outcome}." in result.stderr
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a directory the user cannot enter"
+)
+@pytest.mark.parametrize("broker", ["shm", "database"])
+@pytest.mark.parametrize(
+    ("args", "outcome"),
+    [
+        (["drop-group", "modulith-retired", "--yes"], "nothing was removed"),
+        (["dead-letter"], "nothing was listed or resubmitted"),
+    ],
+    ids=["drop-group", "dead-letter"],
+)
+def test_broker_commands_report_a_state_directory_they_may_not_enter(
+    make_fake_app, monkeypatch, tmp_path, broker, args, outcome
+):
+    """The service runs as its own user, whose state directory is private."""
+    make_fake_app({"orders": ""})
+    _embedded_database_project(monkeypatch, tmp_path)
+    monkeypatch.setenv("MODULITH_BROKER", broker)
+    state_dir = tmp_path / "service-state"
+    monkeypatch.setenv("MODULITH_BROKER_STATE_DIR", str(state_dir))
+    state_dir.mkdir(mode=0o000)
+    try:
+        result = runner.invoke(app, ["broker", *args])
+    finally:
+        state_dir.chmod(0o700)
+
+    assert result.exit_code == 1, result.output
+    assert result.stderr.startswith(f"error: cannot read the {broker} broker store at {state_dir}")
+    assert f"Permission denied; {outcome}. Run this as the user" in result.stderr
+    assert len(result.stderr.splitlines()) == 1
+
+
 @pytest.mark.parametrize(
     ("args", "expected"),
     [

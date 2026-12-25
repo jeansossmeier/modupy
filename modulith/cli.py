@@ -36,6 +36,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1930,7 +1931,8 @@ app.add_typer(broker_app, name="broker")
 
 
 def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> None:
-    """Exit 1 when the SQLite file a broker command would act on does not exist.
+    """Exit 1 when the SQLite file a broker command would act on is missing or
+    in a directory this user may not enter.
 
     Bootstrapping the shm broker, or the database broker without a URL,
     creates its state directory and SQLite file, so the check has to run
@@ -1954,8 +1956,20 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
             hint = "url or MODULITH_BROKER_URL, or state_dir or MODULITH_BROKER_STATE_DIR"
     except ConfigurationError:
         return
-    if path is None or path.is_file():
+    if path is None:
         return
+    try:
+        if stat.S_ISREG(path.stat().st_mode):
+            return
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError as exc:
+        typer.echo(
+            f"error: cannot read the {resolved.broker} broker store at {path}: "
+            f"{exc.strerror}; {outcome}. Run this as the user the service runs as.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
     typer.echo(
         f"error: no {resolved.broker} broker store at {path}; {outcome}. Run this with "
         f"the service's broker configuration ({hint}).",

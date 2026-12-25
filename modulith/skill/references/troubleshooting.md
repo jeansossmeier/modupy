@@ -293,6 +293,7 @@ WARNING:  broker group 'modulith-inventory' is not derived by any module of this
 
 - `error: 'modulith-inventory' belongs to a module of the current deployment or a consumer served it in the last 24 h. ...`: the module still exists, or it ran within the last day. For a module you just retired, add `--force` once nothing runs it any more.
 - `error: no shm broker store at ...; nothing was removed.`: the command ran with a different `state_dir` or user than the service.
+- `error: cannot read the shm broker store at ...: Permission denied; ...`: the store belongs to the user the service runs as. Run the command as that user, for example `sudo -u <service user> modulith broker dead-letter`.
 - The startup warning appears only under the process topology (`modulith run` or `modulith dev`), and only 24 hours after the group was last served. Do not wait for it: drop the group as part of retiring the module.
 - If the module is only switched off for a while, do nothing: it receives its backlog when it returns.
 - Details and `--target` in [processes-and-brokers.md](processes-and-brokers.md).
