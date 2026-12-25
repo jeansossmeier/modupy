@@ -17,7 +17,7 @@ import json
 import warnings
 from collections.abc import MutableMapping
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin
 
 import httpx
 import pytest
@@ -365,14 +365,16 @@ def test_actuator_token_guards_metadata_endpoints(proxy_app) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_proxy_rewrites_host_to_upstream_authority(proxy_app) -> None:
-    # The proxy must NOT forward the client's external Host to a loopback
-    # worker — httpx should set it to the upstream authority instead.
+def test_a_worker_gets_the_host_the_client_sent_and_never_a_forwarded_one(proxy_app) -> None:
+    """The Host a single-process app would see; ``X-Forwarded-Host`` is any
+    caller's to write, so it never replaces it."""
     with TestClient(proxy_app) as client:
-        resp = client.get("/orders/host", headers={"host": "api.example.com"})
+        resp = client.get(
+            "/orders/host",
+            headers={"host": "api.example.com", "x-forwarded-host": "evil.example.com"},
+        )
     assert resp.status_code == 200
-    assert resp.json()["host"] == "orders-worker"
-    assert resp.json()["host"] != "api.example.com"
+    assert resp.json()["host"] == "api.example.com"
 
 
 async def test_proxy_overwrites_spoofed_forwarded_headers() -> None:
@@ -576,11 +578,10 @@ async def test_x_forwarded_port_under_uvicorn_is_the_port_the_proxy_listens_on()
 
 
 def test_proxy_makes_a_backend_redirect_client_followable(proxy_app) -> None:
-    # Because the client's Host is dropped, the worker builds absolute URLs
-    # against its own loopback authority — Starlette's trailing-slash redirect
-    # being the common one. Forwarded verbatim, that Location is unfollowable
-    # by the client and discloses the internal worker. The proxy forwards the
-    # full path, so stripping the backend authority is the correct rewrite.
+    # The worker builds absolute URLs from the scheme and Host the proxy saw,
+    # Starlette's trailing-slash redirect being the common one. Behind a front
+    # that ends TLS or rewrites Host those are not the client's; a relative
+    # Location resolves against the address the client did ask for.
     with TestClient(proxy_app) as client:
         resp = client.get("/orders/items", follow_redirects=False)
 
@@ -596,6 +597,154 @@ def test_proxy_leaves_an_external_redirect_alone(proxy_app) -> None:
 
     assert resp.status_code == 302
     assert resp.headers["location"] == "https://auth.example.com/login"
+
+
+@pytest.mark.parametrize(
+    ("location", "received"),
+    [
+        ("https://shop.example.com/orders/items/", "/orders/items/"),
+        ("https://shop.example.com", "/"),
+        # A worker that was sent an empty Host names its own private address.
+        ("http://orders-worker/orders/items/", "/orders/items/"),
+        # The same host over the other scheme, or on another port, is elsewhere.
+        ("http://shop.example.com/orders/", "http://shop.example.com/orders/"),
+        ("https://shop.example.com:8443/x", "https://shop.example.com:8443/x"),
+        ("https://shop.example.com.evil.example/", "https://shop.example.com.evil.example/"),
+        # Alone, each of these paths would send a browser to evil.example.
+        ("https://shop.example.com//evil.example/", "https://shop.example.com//evil.example/"),
+        ("https://shop.example.com/\\evil.example/", "https://shop.example.com/\\evil.example/"),
+    ],
+)
+async def test_a_redirect_keeps_its_target_whether_or_not_it_is_made_relative(
+    location: str, received: str
+) -> None:
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                307, headers={"location": location}, stream=httpx.ByteStream(b"")
+            )
+        )
+    )
+    proxy = create_proxy_app([RoutingRule("/orders", "http://orders-worker")], client=client)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy), base_url="https://shop.example.com"
+    ) as front:
+        response = await front.get("/orders/items")
+    assert response.headers["location"] == received
+
+
+def _url_building_app() -> FastAPI:
+    """A module that hands out absolute URLs: links, a redirect, a slash redirect."""
+    app = FastAPI()
+
+    @app.get("/orders/items/")
+    async def items(request: Request) -> dict[str, str]:
+        return {
+            "url": str(request.url),
+            "base_url": str(request.base_url),
+            "url_for": str(request.url_for("items")),
+            "scheme": request.url.scheme,
+            "client": request.client.host if request.client else "",
+        }
+
+    @app.get("/orders/go")
+    async def go(request: Request) -> RedirectResponse:
+        return RedirectResponse(request.url_for("items"))
+
+    return app
+
+
+async def _raw_exchange(port: int, request: str) -> tuple[list[str], str]:
+    """Send ``request`` as written; return the response's header lines and body."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(request.encode("latin-1"))
+    answer = (await asyncio.wait_for(reader.read(), 15)).decode("latin-1")
+    writer.close()
+    head, _, body = answer.partition("\r\n\r\n")
+    return head.split("\r\n"), body
+
+
+@pytest.mark.real_process
+@pytest.mark.parametrize(
+    "sent",
+    [
+        pytest.param("HTTP/1.1\r\nHost: shop.example.com\r\n", id="plain"),
+        pytest.param("HTTP/1.1\r\nHost: shop.example.com:8443\r\n", id="port"),
+        pytest.param(
+            "HTTP/1.1\r\nHost: shop.example.com\r\nX-Forwarded-Proto: https\r\n"
+            "X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Host: evil.example\r\n",
+            id="behind-a-trusted-tls-front",
+        ),
+        pytest.param("HTTP/1.0\r\n", id="no-host-header"),
+    ],
+)
+async def test_a_module_builds_the_same_urls_behind_the_proxy_as_alone(sent: str) -> None:
+    """The module served directly and through the proxy, over real sockets, from
+    a peer both servers trust for ``X-Forwarded-Proto`` and ``-For``."""
+    module = _url_building_app()
+    alone, worker, public = _free_port(), _free_port(), _free_port()
+    proxy = create_proxy_app([RoutingRule("/orders", f"http://127.0.0.1:{worker}")])
+    servers = [
+        await _serve(module, alone, "h11"),
+        await _serve(module, worker, "h11"),
+        await _serve(proxy, public, "h11"),
+    ]
+
+    async def answers(port: int) -> tuple[dict[str, str], list[str]]:
+        request = sent + "Connection: close\r\n\r\n"
+        _, body = await _raw_exchange(port, f"GET /orders/items/ {request}")
+        targets = []
+        for path in ("/orders/items", "/orders/go"):
+            head, _ = await _raw_exchange(port, f"GET {path} {request}")
+            location = next(line for line in head if line.lower().startswith("location: "))
+            asked = f"{json.loads(body)['base_url'].rstrip('/')}{path}"
+            targets.append(urljoin(asked, location.split(" ", 1)[1]))
+        return json.loads(body.replace(str(port), "PORT")), [
+            target.replace(str(port), "PORT") for target in targets
+        ]
+
+    try:
+        single, proxied = await answers(alone), await answers(public)
+    finally:
+        for server, _ in servers:
+            server.should_exit = True
+        await asyncio.gather(*(task for _, task in servers))
+
+    assert proxied == single
+    assert single[1] == [single[0]["url_for"]] * 2
+
+
+@pytest.mark.real_process
+async def test_the_proxy_adds_no_request_header_the_client_did_not_send() -> None:
+    """An ``Accept-Encoding`` of the proxy's own would hand a compressed body to
+    a client that never asked for one."""
+    seen: list[dict[str, str]] = []
+    worker_port, proxy_port = _free_port(), _free_port()
+    proxy = create_proxy_app([RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")])
+    servers = [
+        await _serve(_header_echo_app(seen), worker_port, "h11"),
+        await _serve(proxy, proxy_port, "h11"),
+    ]
+    try:
+        await _raw_exchange(
+            proxy_port, "GET /orders/x HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n"
+        )
+        await _raw_exchange(
+            proxy_port,
+            "GET /orders/x HTTP/1.1\r\nHost: h\r\nAccept-Encoding: br\r\n"
+            "User-Agent: till/1\r\nConnection: close\r\n\r\n",
+        )
+    finally:
+        for server, _ in servers:
+            server.should_exit = True
+        await asyncio.gather(*(task for _, task in servers))
+
+    forwarding = {"x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port"}
+    assert [set(headers) - forwarding for headers in seen] == [
+        {"host"},
+        {"host", "accept-encoding", "user-agent"},
+    ]
+    assert (seen[1]["accept-encoding"], seen[1]["user-agent"]) == ("br", "till/1")
 
 
 class _FailingClient:
@@ -635,6 +784,23 @@ def test_proxy_maps_all_transport_errors_to_502(exc: Exception) -> None:
         resp = client.get("/orders/ping")
     assert resp.status_code == 502
     assert resp.json()["detail"] == "backend unreachable"
+
+
+@pytest.mark.parametrize(
+    "exc", [httpx.ConnectError(""), httpx.ConnectTimeout(""), httpx.ReadError("")]
+)
+def test_the_unreachable_line_says_what_failed_when_the_error_has_no_text(
+    caplog, exc: Exception
+) -> None:
+    app = create_proxy_app(
+        [RoutingRule("/orders", "http://orders-worker")],
+        client=_FailingClient(exc),
+        connect_retry_attempts=1,
+    )
+    with TestClient(app) as client:
+        client.get("/orders/ping")
+    [line] = [r.getMessage() for r in caplog.records if "unreachable" in r.getMessage()]
+    assert type(exc).__name__ in line
 
 
 class _BuildRequestFailingClient:
@@ -690,6 +856,57 @@ def test_proxy_rejects_body_over_limit() -> None:
         resp = client.post("/orders/echo", content=b"too-large")
 
     assert resp.status_code == 413
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["content-length", "chunked"])
+def test_a_refused_upload_logs_the_limit_and_the_variable_that_raises_it(
+    caplog, declared: bool
+) -> None:
+    app = create_proxy_app(
+        [RoutingRule("/orders", "http://orders-worker")],
+        client=httpx.AsyncClient(transport=httpx.ASGITransport(app=_upstream_app())),
+        max_request_body_bytes=4,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/orders/echo?token=secret", content=b"too-large" if declared else iter([b"too-large"])
+        )
+
+    assert resp.status_code == 413
+    [line] = [r.getMessage() for r in caplog.records if r.name == "modulith.proxy"]
+    assert "POST /orders/echo " in line
+    assert "4 bytes" in line
+    assert "MODULITH_PROXY_MAX_BODY_BYTES" in line
+    assert "secret" not in line
+
+
+@pytest.mark.real_process
+async def test_a_client_that_leaves_mid_upload_reaches_no_worker_and_logs_no_error(caplog) -> None:
+    seen: list[dict[str, str]] = []
+    worker_port, proxy_port = _free_port(), _free_port()
+    proxy = create_proxy_app([RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")])
+    servers = [
+        await _serve(_header_echo_app(seen), worker_port, "h11"),
+        await _serve(proxy, proxy_port, "h11"),
+    ]
+    uploads: list[asyncio.Task[Any]] = []
+    try:
+        _, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+        writer.write(b"POST /orders/x HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\nhalf")
+        await writer.drain()
+        server = servers[1][0]
+        await _wait_for(lambda: bool(server.server_state.tasks), 10.0)
+        uploads = list(server.server_state.tasks)
+        writer.close()
+        await _wait_for(lambda: all(task.done() for task in uploads), 10.0)
+    finally:
+        for server, _ in servers:
+            server.should_exit = True
+        await asyncio.gather(*(task for _, task in servers))
+
+    assert uploads and all(task.done() for task in uploads)
+    assert seen == []
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == []
 
 
 def test_proxy_succeeds_with_slow_upstream() -> None:
@@ -791,12 +1008,12 @@ def _two_replica_rule() -> RoutingRule:
     return rule
 
 
-def test_proxy_relativizes_a_redirect_against_the_replica_that_served_it() -> None:
+def test_proxy_relativizes_a_redirect_from_the_replica_that_served_it() -> None:
     def replica(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "orders-b"
         return httpx.Response(
             307,
-            headers={"location": f"{_SECOND_REPLICA}/orders/items/"},
+            headers={"location": f"http://{request.headers['host']}/orders/items/"},
             stream=httpx.ByteStream(b""),
         )
 
@@ -1381,6 +1598,68 @@ async def test_a_client_that_gives_up_frees_its_upstream_connection() -> None:
 
 
 @pytest.mark.real_process
+async def test_a_burst_leaves_few_idle_connections_behind() -> None:
+    """Every idle connection costs each later request CPU time in the proxy, so a
+    burst must not leave one behind per request it carried."""
+    burst, arrived, still_open, most_open = 60, 0, 0, 0
+    all_arrived = asyncio.Event()
+
+    async def worker(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal arrived, still_open, most_open
+        still_open += 1
+        most_open = max(most_open, still_open)
+        try:
+            while True:
+                await reader.readuntil(b"\r\n\r\n")
+                arrived += 1
+                if arrived == burst:
+                    all_arrived.set()
+                await all_arrived.wait()
+                writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                await writer.drain()
+        except (OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            still_open -= 1
+            writer.close()
+
+    server = await asyncio.start_server(worker, "127.0.0.1", 0, backlog=256)
+    rule = RoutingRule("/orders", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+    proxy_app = create_proxy_app([rule])
+    async with proxy_app.router.lifespan_context(proxy_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy", timeout=30
+        ) as c:
+            responses = await asyncio.gather(*(c.get(f"/orders/{n}") for n in range(burst)))
+            assert [r.text for r in responses] == ["ok"] * burst
+            assert most_open == burst
+            await _wait_for(lambda: still_open <= 20, 3.0)
+            assert (await c.get("/orders/next")).text == "ok"
+            assert arrived == burst + 1
+            assert 0 < still_open <= 20
+    await _close_workers(server)
+
+
+async def test_a_busy_proxy_does_not_time_out_its_own_connect(monkeypatch) -> None:
+    """A loopback port accepts or refuses at once, so a connect that takes seconds
+    says the proxy is busy, not that the worker is gone."""
+    sent: list[dict[str, float | None]] = []
+
+    async def answer(transport, request):
+        sent.append(request.extensions["timeout"])
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+    proxy_app = create_proxy_app([RoutingRule("/orders", "http://127.0.0.1:9")])
+    async with proxy_app.router.lifespan_context(proxy_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy"
+        ) as c:
+            assert (await c.get("/orders/x")).status_code == 200
+
+    assert [(t["connect"], t["read"], t["pool"]) for t in sent] == [(30.0, None, 5.0)]
+
+
 async def test_proxy_ignores_environment_proxy_settings(monkeypatch) -> None:
     """With HTTP_PROXY set and NO_PROXY=localhost (which does not cover
     127.0.0.1), forwarded requests and readiness probes still go straight to

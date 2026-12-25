@@ -572,15 +572,31 @@ only from the local proxy at 127.0.0.1.
 never the one a `Host` header names (the scheme's default, 80 or 443, when the
 proxy listens on a Unix socket), and `X-Forwarded-Host` is the `Host` header as
 received. Behind an ingress, `X-Forwarded-Port` is therefore the proxy's own
-port, not the public one the client used; build public URLs from
-`X-Forwarded-Proto` and `X-Forwarded-Host`. A `Host` header whose port is not a number from 0 to 65535 gets `400`
+port, not the public one the client used. A `Host` header whose port is not a number from 0 to 65535 gets `400`
 on every path, the actuator included, and no worker sees the request.
+
+**Public URLs.** A worker receives the `Host` header the proxy received, so
+`request.url`, `request.base_url` and `request.url_for(...)` give the public
+address, as they do in one process. A client's own `X-Forwarded-Host` never
+changes them. Two settings outside modupy matter:
+
+- The ingress must pass the client's `Host` on, as it must for the application
+  in one process. nginx sends its upstream's name unless you set
+  `proxy_set_header Host $host;`.
+- `Host` is whatever the client sent. If a module puts it into a link that
+  leaves the request, such as a password-reset e-mail, let only your own host
+  names through the ingress. `TrustedHostMiddleware` in `main.py` does not run
+  in a worker.
+
+A redirect to the address the client used, including FastAPI's own
+trailing-slash redirect, reaches the client as a path (`Location: /orders/`). Any
+other redirect target is passed on unchanged.
 
 **Request targets.** The proxy forwards the path to the matched module's worker without decoding it, so an encoded `%2F` stays one segment. httpx percent-encodes a few characters on the way out (`"`, `<`, `>`, `` ` ``, `{`, `}`), which leaves the decoded path unchanged. The proxy answers `400` for a request-target, as the server's HTTP parser presented it, that does not start with `/` or that contains a `.` or `..` path segment, literal or percent-encoded, and contacts no worker for it. It connects to each worker's loopback port directly and ignores `HTTP_PROXY`, `ALL_PROXY` and related proxy variables in its environment.
 
 **Query strings in logs.** The `modulith.proxy` logger never logs query strings, and neither do the other lines that name a request target. On the proxy and on every worker, each uvicorn access line (`INFO`) keeps the client, method, path, HTTP version and status and drops the request target from its first `?` on, so a token passed as a query parameter does not reach the logs. A WebSocket handshake line (`"WebSocket …" [accepted]`, `403` or a rejection status) loses its query string the same way. The proxy forwards through httpx, whose `HTTP Request: GET <url> "HTTP/1.1 200 OK"` line (`INFO`, one per forwarded request and per readiness probe) also loses its query string, in the process that runs the proxy. A worker the generated Kubernetes manifests or the Dockerfile from `modulith extract` start gets the same filters, because the worker app installs them itself. Without `--topology processes`, `modulith run` and `modulith dev` start plain uvicorn on your own application and leave its logs as they are. `modulith run --log-level warning` switches all of these lines off, together with every other `INFO` line.
 
-**Connection pool.** The proxy holds one upstream connection per in-flight request until the response has finished streaming, so long-polls, server-sent events and slow downloads each occupy one for their whole duration. Each worker replica has a pool of its own, bounded by `MODULITH_PROXY_MAX_CONNECTIONS` (default `1000`), so a worker that stops answering fills only its own pool and requests to the other workers still go through. A client that disconnects before the response starts frees its connection at once, without waiting for the worker. A request that finds every connection to its worker busy for 5 seconds gets `503` `{"detail": "proxy connection pool exhausted"}`; the worker is not marked down, and `/_modulith/health` and identity probes use a separate pool, so a full request pool cannot fail readiness. That probe pool holds 100 connections, or one per worker replica when the deployment runs more than 100, so a readiness poll never queues behind it; polls that overlap share one probe per worker, so a stalled worker holds one probe connection however often the orchestrator polls. The warning it logs names the pool that ran out, `request` or `health-probe`. Raise the bound for many concurrent long-lived requests to one worker, keeping the proxy's open-file limit (`ulimit -n`) above it times the number of worker replicas.
+**Connection pool.** The proxy holds one upstream connection per in-flight request until the response has finished streaming, so long-polls, server-sent events and slow downloads each occupy one for their whole duration. Each worker replica has a pool of its own, bounded by `MODULITH_PROXY_MAX_CONNECTIONS` (default `1000`), so a worker that stops answering fills only its own pool and requests to the other workers still go through. A client that disconnects before the response starts frees its connection at once, without waiting for the worker. A request that finds every connection to its worker busy for 5 seconds gets `503` `{"detail": "proxy connection pool exhausted"}`; the worker is not marked down, and `/_modulith/health` and identity probes use a separate pool, so a full request pool cannot fail readiness. That probe pool holds 100 connections, or one per worker replica when the deployment runs more than 100, so a readiness poll never queues behind it; polls that overlap share one probe per worker, so a stalled worker holds one probe connection however often the orchestrator polls. The warning it logs names the pool that ran out, `request` or `health-probe`. Raise the bound for many concurrent long-lived requests to one worker, keeping the proxy's open-file limit (`ulimit -n`) above it times the number of worker replicas. The proxy keeps up to 20 idle connections per worker replica for reuse and closes the rest as their responses end. `modulith run` starts each worker with a 30-second keep-alive, longer than the 5 seconds the proxy keeps an idle connection, so a worker does not close a connection the proxy is about to reuse.
 
 ### Default Broker: `shm`
 
@@ -644,6 +660,23 @@ the `dispatch_started` column.
 - A reverse proxy (`modulith/proxy.py`) routes HTTP requests to the correct worker.
 - Events published by one module are persisted to the broker database and fanned out to subscribed workers.
 - Listeners in other modules run in their own processes and are invoked via async message dispatch.
+
+**What answers differently over HTTP.** A worker serves its module's `router`
+under `/<module>` and nothing else; `main.py` never runs there. `modulith run`
+and `modulith dev` import `main.py` once at startup, in a short-lived process,
+and print one warning for each kind of difference they find:
+
+| Startup warning | What it means | What to do |
+|---|---|---|
+| `sets up what no worker runs` | middleware, `dependencies=`, exception handlers and `configure()` options of `main.py` have no effect in a worker | put checks on the module's `router`, middleware in a proxy in front of modupy, options in `[tool.modulith]` or `MODULITH_*` variables |
+| `does not serve these routes, but workers do` | a module's `router` that `main.py` leaves out, or API docs it turns off, become public | take the routes off that `router` or guard them there; block the docs URLs in the ingress |
+| `serves URLs that answer 404 under the process topology` | routes on the app itself, mounts, and a router mounted under another prefix | mount each router at `/<module>`; move the app's own routes onto a module's `router` |
+| `WebSocket routes answer 403` | the proxy forwards HTTP only | use server-sent events, or `--topology single` |
+| `check of myapp.main:app skipped` | the app could not be read: its import failed or took over 5 seconds, or it is not a FastAPI or Starlette app | check by hand what the warning lists; nothing was verified |
+
+The warnings never stop the start. The app may be a factory, may be wrapped in
+ASGI middleware that keeps the app it wraps as `.app`, and may mount other
+FastAPI apps; all three are looked through.
 
 **Characteristics:**
 - No Redis or other external infrastructure needed
@@ -1281,6 +1314,12 @@ Or in `pyproject.toml`:
 [tool.modulith.workers]
 inventory = 4  # more workers for high-traffic module
 ```
+
+More workers add capacity for the work done in the modules. Every request still
+passes through the proxy, which is one Python process and spends a few
+milliseconds of CPU on each, more than a small handler does. When that process
+keeps one core busy, more workers change nothing: run several deployments behind
+a load balancer, with a database or Redis broker they share.
 
 The workers of one module share a consumer group (`modulith-<module>`), so each event reaches one of them, and every other module that consumes it gets its own copy. Here `notifications` also listens to `OrderPlaced`:
 
@@ -2093,7 +2132,7 @@ sync-driver URL the raw Alembic command reads, and `modulith migrate` reads
 | `MODULITH_ACTUATOR_MODE` | `auto` | `auto` \| `token` \| `open` \| `disabled` — see [Actuator Access](#actuator-access-_modulith). |
 | `MODULITH_ACTUATOR_TOKEN` | unset | Bearer token for `/_modulith/*`. Required to mount the actuator under `auto` on a non-loopback bind or in production. |
 | `MODULITH_PRODUCTION` | unset (false) | `1`/`true`/`yes`, case-insensitive. Treats the deployment as production: the actuator's `auto` mode requires a token even on loopback, and the boundary gate below is never disarmed. |
-| `MODULITH_PROXY_MAX_BODY_BYTES` | `10485760` (10 MiB) | Per-request body cap for the reverse proxy in `--topology processes`. The proxy buffers each request body in memory, which is why the cap exists; raise it for large uploads. Must be a positive integer — anything else fails startup with a `ConfigurationError`, rather than silently reverting to the default. |
+| `MODULITH_PROXY_MAX_BODY_BYTES` | `10485760` (10 MiB) | Per-request body cap for the reverse proxy in `--topology processes`. The proxy buffers each request body in memory, which is why the cap exists; raise it for large uploads. A larger body gets `413`, and the proxy logs a warning that names the limit and this variable. Must be a positive integer — anything else fails startup with a `ConfigurationError`, rather than silently reverting to the default. |
 | `MODULITH_PROXY_MAX_CONNECTIONS` | `1000` | Most upstream connections the reverse proxy in `--topology processes` holds open at once to each worker replica. Each in-flight request, including a long-poll or streaming response, uses one until it finishes or its client disconnects; a request that finds none free to its worker for 5 seconds gets `503`. Must be a positive integer — anything else fails startup with a `ConfigurationError`. See [Connection pool](#process-per-module-topology). |
 | `MODULITH_WORKER_LIVENESS_TIMEOUT_SECONDS` | unset (off) | `[tool.modulith] worker_liveness_timeout_seconds`. Seconds a worker under `modulith run` may leave its `/health` unanswered, once its port accepts connections, before the supervisor kills it and restarts it as after a crash. Any HTTP answer, a 503 included, counts. Must be a finite number greater than 0. See [Liveness Probe](#liveness-probe-is-the-proxy-running). |
 | `MODULITH_DEV_WARN_ONLY` | unset | Set to `1` by single-process `modulith dev` only. Under `strict_boundaries = true`, boundary violations then log a warning instead of aborting the boot, keeping interactive development usable. Process topology and `modulith run` ignore the marker. It is an environment variable rather than an in-process flag because it has to survive uvicorn's `--reload` fork. Do not set it in a deployment. |

@@ -500,7 +500,9 @@ never your `main.py`:
   warning.
 - Declare each route without the `/<module>` prefix: the worker adds it.
 - `main.py` does not run in a worker, so its middleware, its lifespan and
-  anything else it sets up are absent there.
+  anything else it sets up are absent there. `modulith run` prints a warning at
+  startup for each difference it finds, including routes that become public and
+  URLs that stop answering; read them before you send traffic.
 
 A worker runs only the listeners owned by its own module package. Two
 listener shapes behave differently:

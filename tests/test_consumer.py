@@ -291,8 +291,17 @@ async def test_broker_consumer_health_reports_startup_failure() -> None:
     assert health.detail == "group setup failed"
 
 
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        pytest.param(RuntimeError("broker unavailable"), "broker unavailable", id="with-text"),
+        pytest.param(TimeoutError(), "TimeoutError()", id="without-text"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_broker_consumer_health_degrades_and_recovers_with_broker() -> None:
+async def test_broker_consumer_health_degrades_and_recovers_with_broker(
+    error: Exception, detail: str
+) -> None:
     class FlakyReadBroker(FakeConsumerBroker):
         def __init__(self) -> None:
             super().__init__()
@@ -301,7 +310,7 @@ async def test_broker_consumer_health_degrades_and_recovers_with_broker() -> Non
         async def read(self, *args: Any, **kwargs: Any) -> Any:
             self.read_calls += 1
             if self.read_calls == 1:
-                raise RuntimeError("broker unavailable")
+                raise error
             return await super().read(*args, **kwargs)
 
     broker = FlakyReadBroker()
@@ -311,7 +320,7 @@ async def test_broker_consumer_health_degrades_and_recovers_with_broker() -> Non
         await _until(lambda: consumer.health().status == "degraded")
         degraded = consumer.health()
         assert degraded.ready is False
-        assert degraded.detail == "broker unavailable"
+        assert degraded.detail == detail
 
         await _until(lambda: broker.read_calls >= 2 and consumer.health().ready)
         assert consumer.health() == ConsumerHealth(ready=True, status="ready")

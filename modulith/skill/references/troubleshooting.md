@@ -170,7 +170,7 @@ Read the body first; it says who answered.
 **`{"detail":"no worker route for '/docs'"}` comes from the proxy:** no module owns that path.
 
 - The path does not start with `/<module>`. Under the process topology every route lives under its module's name. `/docs`, `/openapi.json` and `/` do not exist; use `/orders/docs`.
-- The route is defined on `app` in `main.py`, or `main.py` mounts the module under another prefix such as `/api/orders`. No worker runs `main.py`. Move the route onto a module's `router`, and mount modules at `/<module>`.
+- The route is defined on `app` in `main.py`, or `main.py` mounts the module under another prefix such as `/api/orders`. No worker runs `main.py`. Startup listed them: `serves URLs that answer 404 under the process topology`. Move the route onto a module's `router`, and mount modules at `/<module>`.
 - The path is `/health`. The proxy never forwards it.
 - The module was left out with `--isolate`, or it was added after `modulith run` started. Restart the command.
 - The path is `/_modulith/...`: see [The health endpoints answer 404](#the-health-endpoints-answer-404).
@@ -200,7 +200,7 @@ WARNING:  worker orders exited with code 1; restarting in 2.0s
 | `port 8000 is already in use; choose another --port` or `proxy port ... is also assigned to worker` | pick another `--port`, or move the workers with `--worker-port-base` |
 | nothing, and the worker simply hangs | set `worker_liveness_timeout_seconds` so the supervisor restarts a worker that stops answering |
 
-Other proxy answers: `503 {"detail":"no worker of this deployment serves /orders"}` (another program holds that worker's port), `503 {"detail":"proxy connection pool exhausted"}` (more than `MODULITH_PROXY_MAX_CONNECTIONS` requests in flight to one worker), `413 {"detail":"request body too large"}` (over `MODULITH_PROXY_MAX_BODY_BYTES`, 10 MiB by default).
+Other proxy answers: `503 {"detail":"no worker of this deployment serves /orders"}` (another program holds that worker's port), `503 {"detail":"proxy connection pool exhausted"}` (more than `MODULITH_PROXY_MAX_CONNECTIONS` requests in flight to one worker), `413 {"detail":"request body too large"}` (over `MODULITH_PROXY_MAX_BODY_BYTES`, 10 MiB by default; the log says `refused POST /orders/upload with 413`). A WebSocket that is refused with 403: the proxy forwards HTTP only.
 
 ## A login check stopped guarding routes
 
@@ -212,6 +212,7 @@ Other proxy answers: `503 {"detail":"no worker of this deployment serves /orders
     dependencies added to the routes of orders: require_user
   ```
 
+  `check of myapp.main:app skipped (...)` instead means the check could not read `main.py`; look at it by hand. `does not serve these routes, but workers do` names a router `main.py` never mounted, which is public here.
 - **Cause:** the check is in `main.py`: a `dependencies=[...]` on `FastAPI(...)` or `include_router(...)`, or a middleware. No worker runs `main.py`.
 - **Fix:** put it on the module's own router, which every shape serves: `router = APIRouter(dependencies=[Depends(require_user)])`. Keep `require_user` in a file both can import, such as `myapp/auth.py`. Then repeat the `curl` and expect 401. Full example in [processes-and-brokers.md](processes-and-brokers.md).
 

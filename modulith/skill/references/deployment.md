@@ -60,7 +60,7 @@ Before each release, in this order:
 1. `modulith verify` and the tests pass.
 2. `modulith doctor` exits 0, run with the production environment variables set.
 3. `modulith migrate` has run against the production database, if the outbox or the database broker is on. Run it again after every modupy upgrade.
-4. Under the process topology: `state_dir` is set for the `shm` broker, `MODULITH_ACTUATOR_TOKEN` is set if anything probes `/_modulith/*`, and the startup output has no `sets up what no worker runs` warning.
+4. Under the process topology: `state_dir` is set for the `shm` broker, `MODULITH_ACTUATOR_TOKEN` is set if anything probes `/_modulith/*`, and the startup output has no warning about the app: `sets up what no worker runs`, `makes them public`, `answer 404`, `answer 403` or `check of ... skipped`.
 
 ## The production flag
 
