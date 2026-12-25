@@ -1723,7 +1723,7 @@ class Runtime:
                 "and wire the session and lifespan as modupy's README section "
                 '"Never lose an event" shows'
             )
-        logger.info("ready")
+        logger.info("bootstrapped")
 
     def missing_broker_adapter(self) -> str | None:
         """Why the configured cross-process broker cannot work, or None when it can."""

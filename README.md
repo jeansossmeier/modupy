@@ -308,7 +308,7 @@ INFO:modulith:detected application package 'myapp'
 INFO:modulith:discovered 4 module(s): contracts, inventory, orders, payments
 INFO:modulith:outbox=memory, broker=memory, topology=single
 INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:ready
+INFO:modulith:bootstrapped
 ```
 
 modupy starts lazily, so its log lines appear on the first `publish()`: the order below.

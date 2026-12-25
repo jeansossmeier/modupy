@@ -90,7 +90,8 @@ def test_runtime_logs_friendly_banner(fake_app: str, caplog) -> None:
     assert "orders" in full_log
     assert "inventory" in full_log
     assert "outbox=memory" in full_log
-    assert "ready" in full_log
+    # Logged before the server answers, so it does not say "ready".
+    assert messages[-1] == "bootstrapped"
 
 
 def test_configure_after_bootstrap_raises(fake_app: str) -> None:

@@ -786,7 +786,7 @@ modulith: detected application package 'myapp'
 modulith: discovered 3 module(s): orders, inventory, reports
 modulith: outbox=memory, broker=memory, topology=single
 modulith: outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-modulith: ready
+modulith: bootstrapped
 ```
 
 (The contracts subpackage, when present, is discovered and listed as a module too. [§7.2](#72-sqlalchemy-integration) details each step the outbox line names.)
