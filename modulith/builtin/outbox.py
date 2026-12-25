@@ -1623,10 +1623,32 @@ def _report_unready_runtime(count: int) -> None:
     )
 
 
+def _hosted_listener_ids(*, runtime_ready: bool) -> frozenset[str] | None:
+    """The listeners whose rows this process asks the store for: its own in a
+    process-per-module worker, and None, for every row, in one that hosts every
+    module or is not bootstrapped yet."""
+    from .. import runtime as _rt
+
+    if not runtime_ready or _rt._runtime._hosted_module is None:
+        return None
+    return _local_listener_ids()
+
+
+async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[EventPublication]:
+    """``find_incomplete`` for this process's rows. A page of a store that does
+    not take ``listeners`` may hold only a sibling worker's, which the sweep skips."""
+    assert _store is not None
+    return await _store.find_incomplete(
+        older_than,
+        **_optional_kwargs(
+            _store.find_incomplete, listeners=_hosted_listener_ids(runtime_ready=runtime_ready)
+        ),
+    )
+
+
 async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> bool:
     """Unclaimed find_incomplete path (claim_strategy=none or no capability)."""
-    assert _store is not None
-    pending = await _store.find_incomplete(older_than)
+    pending = await _find_pending(older_than, runtime_ready=runtime_ready)
     if pending and not runtime_ready:
         _report_unready_runtime(len(pending))
         return False
@@ -1685,14 +1707,13 @@ def _declared_parameters(func: Callable[..., Any]) -> frozenset[str]:
     return frozenset(p.name for p in parameters if p.kind in named)
 
 
-def _optional_claim_batch_kwargs(**candidates: Any) -> dict[str, Any]:
-    """The ``claim_batch`` keywords beyond the protocol's required four that
-    the active store names as parameters (see ``ClaimingStore.claim_batch``).
-    A store's signature is read once per function, a ``**kwargs`` store
-    receives none of them, and a candidate of ``None`` is never passed."""
-    assert _store is not None
-    claim_batch = _store.claim_batch  # type: ignore[attr-defined]
-    declared = _declared_parameters(getattr(claim_batch, "__func__", claim_batch))
+def _optional_kwargs(method: Callable[..., Any], **candidates: Any) -> dict[str, Any]:
+    """The keywords beyond the protocol's required ones that a store's
+    ``claim_batch`` or ``find_incomplete`` names as parameters (see
+    ``ClaimingStore`` and ``PublicationStore``). A signature is read once per
+    function, a ``**kwargs`` store receives none of them, and a candidate of
+    ``None`` is never passed."""
+    declared = _declared_parameters(getattr(method, "__func__", method))
     return {
         name: value for name, value in candidates.items() if name in declared and value is not None
     }
@@ -1705,19 +1726,16 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
     assert _store is not None
     with _inflight_lock:
         delivering = frozenset(_inflight_ids)
-    from .. import runtime as _rt
-
-    # A process-per-module worker claims only the rows its listeners deliver;
-    # one hosting every module (or not yet bootstrapped) claims them all.
-    hosted = runtime_ready and _rt._runtime._hosted_module is not None
-    claimed = await _store.claim_batch(  # type: ignore[attr-defined]
+    claim_batch = _store.claim_batch  # type: ignore[attr-defined]
+    claimed = await claim_batch(
         owner=_claim_owner,
         batch_size=_claim_batch_size,
         lease_seconds=_claim_lease_seconds,
         older_than=older_than,
-        **_optional_claim_batch_kwargs(
+        **_optional_kwargs(
+            claim_batch,
             exclude_ids=delivering,
-            listeners=_local_listener_ids() if hosted else None,
+            listeners=_hosted_listener_ids(runtime_ready=runtime_ready),
         ),
     )
     if claimed and not runtime_ready:
@@ -1782,8 +1800,7 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> bool
     A row another dispatcher holds the lock of is left to it. Each such row is
     logged at DEBUG as it is skipped, and a sweep that skipped any ends with
     one INFO line counting them."""
-    assert _store is not None
-    pending = await _store.find_incomplete(older_than)
+    pending = await _find_pending(older_than, runtime_ready=runtime_ready)
     if pending and not runtime_ready:
         _report_unready_runtime(len(pending))
         return False

@@ -57,6 +57,7 @@ try:
     # a base install fails with the actionable extra, not a bare ModuleNotFound.
     from sqlalchemy import (
         Boolean,
+        ColumnElement,
         CursorResult,
         DateTime,
         Index,
@@ -543,7 +544,15 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
         last_error=row.last_error,
         last_attempt_at=_aware(row.last_attempt_at),
         trace_context=None if row.trace_context is None else json.loads(row.trace_context),
-        is_dead_lettered=row.is_dead_lettered,
+        is_dead_lettered=isinstance(row, EventPublicationRow) and row.is_dead_lettered,
+    )
+
+
+def _taken_by_worker_of(listeners: Collection[str]) -> ColumnElement[bool]:
+    """The rows for ``listeners``, and the broker-route rows any worker may send."""
+    return or_(
+        EventPublicationRow.listener.in_(listeners),
+        EventPublicationRow.listener.startswith(BROKER_ROUTE_LISTENER_PREFIX, autoescape=True),
     )
 
 
@@ -840,7 +849,9 @@ class PostgresPublicationStore:
                 row.completed_at = datetime.now(UTC)
                 await s.commit()
 
-    async def find_incomplete(self, older_than: timedelta) -> list[EventPublication]:
+    async def find_incomplete(
+        self, older_than: timedelta, *, listeners: Collection[str] | None = None
+    ) -> list[EventPublication]:
         """Return up to 100 *retryable* incomplete publications, least-recently-
         attempted first (never-attempted rows sort by ``published_at``).
 
@@ -870,6 +881,9 @@ class PostgresPublicationStore:
         unfenced path (``claim_strategy="none"``), which is why delivery is
         at-least-once and listeners must be idempotent (see the outbox
         plugin's correctness properties).
+
+        ``listeners`` keeps the rows of a process-per-module worker's own
+        listeners, as in ``claim_batch``.
         """
         cutoff = datetime.now(UTC) - older_than
         async with self._open_session() as s:
@@ -888,6 +902,8 @@ class PostgresPublicationStore:
                 )
                 .limit(100)
             )
+            if listeners is not None:
+                stmt = stmt.where(_taken_by_worker_of(listeners))
             if self._supports_skip_locked:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = (await s.execute(stmt)).scalars().all()
@@ -1163,14 +1179,7 @@ class PostgresPublicationStore:
         if exclude_ids:
             stmt = stmt.where(EventPublicationRow.id.not_in(exclude_ids))
         if listeners is not None:
-            stmt = stmt.where(
-                or_(
-                    EventPublicationRow.listener.in_(listeners),
-                    EventPublicationRow.listener.startswith(
-                        BROKER_ROUTE_LISTENER_PREFIX, autoescape=True
-                    ),
-                )
-            )
+            stmt = stmt.where(_taken_by_worker_of(listeners))
         if not self._supports_skip_locked:
             return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
         stmt = stmt.with_for_update(skip_locked=True)

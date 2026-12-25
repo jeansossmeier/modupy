@@ -103,6 +103,12 @@ class PublicationStore(Protocol):
         ``older_than`` is measured from ``published_at``. Used by the
         retry loop to find work without thrashing on freshly-published
         events that simply haven't been dispatched yet.
+
+        A store that returns a limited page should also name a ``listeners``
+        keyword (a collection of listener ids): a process-per-module worker
+        then passes the listeners it hosts, and only their rows, plus those
+        whose listener id starts with ``__modulith.broker_route__:``, may
+        fill the page. A sibling worker's backlog would hide them otherwise.
         """
         ...
 
