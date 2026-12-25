@@ -46,8 +46,10 @@ from .builtin.verifier import (
 )
 from .types import ModuleInfo
 
-# Directories that are no module candidate, by their name, directly under the
-# audited root; ``source_files`` recognizes test suites and virtualenvs anywhere.
+# Directories that are no module candidate, by their name, directly under a root
+# that is not a package (a project root). Inside a package these are ordinary
+# subpackage names, as for ``modulith verify``; ``source_files`` recognizes a
+# virtualenv and a pytest suite there by what they hold.
 #
 # The contents of ``tests``/``test`` are real source, they are just not module
 # candidates. Left in, a ``tests/`` directory becomes a proposed module and
@@ -55,12 +57,7 @@ from .types import ModuleInfo
 # cross-module import that would become a boundary violation — pure noise that
 # also drags the readiness score down, because reaching across module
 # boundaries is precisely what test code is allowed to do.
-_TEST_DIRS = frozenset({"tests", "test"})
-
-# Build output and a virtualenv under these names, skipped only under a root
-# that is not a package (a project root): inside a package they are ordinary
-# subpackage names, as for ``modulith verify``.
-_PROJECT_SKIP_DIRS = _TEST_DIRS | {"venv", "build", "dist"}
+_PROJECT_SKIP_DIRS = frozenset({"tests", "test", "venv", "build", "dist"})
 
 # Function-name prefixes that suggest an event-handler shape.
 _LISTENER_PREFIXES = ("on_", "handle_", "process_")
@@ -172,7 +169,7 @@ def _is_package(directory: Path) -> bool:
 
 def _source_files(root: Path) -> SourceListing:
     """The files of the application at *root*, those that only surround it left out."""
-    return source_files(root, top_skip=_TEST_DIRS if _is_package(root) else _PROJECT_SKIP_DIRS)
+    return source_files(root, top_skip=() if _is_package(root) else _PROJECT_SKIP_DIRS)
 
 
 def find_audit_root(path: Path) -> Path:
@@ -376,10 +373,11 @@ def _find_cross_module_imports(
     """The imports that cross proposed module boundaries, by source and target.
 
     Files directly under the root are left out: they are no module. So is a use
-    of a module that an import of the file names already. The conventional contracts module is the sanctioned shared dependency that
-    survives a process split — importing it is the prescribed pattern, so it
-    must not count as coupling (mirrors the verifier's rule-4 exemption and the
-    doctor readiness metric).
+    of a module that an import of the file names already. The conventional
+    contracts module is the sanctioned shared dependency that survives a process
+    split — importing it is the prescribed pattern, so it must not count as
+    coupling (mirrors the verifier's rule-4 exemption and the doctor readiness
+    metric).
     """
     crossing: dict[tuple[str, str], list[ImportRecord]] = defaultdict(list)
     root_is_package = _is_package(root)

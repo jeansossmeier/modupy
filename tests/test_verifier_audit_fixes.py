@@ -1876,7 +1876,7 @@ def test_a_file_many_modules_follow_is_parsed_once_per_run(
         },
     )
     parsed: list[Path] = []
-    real_parse = _fastapi._parse_source
+    real_parse = verifier._parse_source
 
     def counting(path: Path) -> object:
         parsed.append(path)
@@ -2876,7 +2876,7 @@ def test_a_name_read_through_a_package_parses_only_the_files_it_leads_to(
         f"from .m{n} import Model{n}\n" for n in range(30)
     )
     parsed: list[Path] = []
-    real_parse = _fastapi._parse_source
+    real_parse = verifier._parse_source
 
     def counting(path: Path) -> object:
         parsed.append(path)

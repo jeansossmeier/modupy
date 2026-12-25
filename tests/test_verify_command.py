@@ -482,7 +482,7 @@ def test_a_strict_start_only_warns_about_what_earlier_versions_did_not_see(
             {
                 "payments/service.py": "from typing import TYPE_CHECKING\n"
                 "from fakeapp.orders import OrderStatus\n"
-                "if TYPE_CHECKING and OrderStatus:\n    print(OrderStatus)\n"
+                "if TYPE_CHECKING and True:\n    print(OrderStatus)\n"
             },
             "use-contracts",
         ),
@@ -513,6 +513,7 @@ def test_what_0_13_2_accepted_is_reported_but_starts_and_ratchets(
 ) -> None:
     if "shared.py" in files:
         monkeypatch.setenv("MODULITH_CONTRACTS_MODULE", "shared")
+        files = {"orders/__init__.py": "def get_order(order_id): ...\n", **files}
     (tmp_path / ".modulith-baseline.json").write_text("[]\n")  # written by 0.13.2
 
     checked = project(files)
