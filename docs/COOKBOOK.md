@@ -40,7 +40,11 @@ module importing the other.
 
 An event is a plain class marked with `@event` — a frozen dataclass is the
 recommended shape because its value semantics (equality, hashing) make it safe
-to share and give the outbox reliable round-trip fidelity. A listener is a
+to share and give the outbox reliable round-trip fidelity. Its fields may hold
+`str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`,
+enums, other dataclasses, and lists, tuples, sets or dicts of these (annotated
+as such, or as `Sequence`, `Mapping` and the like): the outbox and the brokers
+store an event as JSON and read each field back by its annotation. A listener is a
 function whose first parameter is annotated with the event type it consumes.
 
 ```python

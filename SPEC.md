@@ -232,8 +232,33 @@ rejects any other `event_type` with `ValueError` before resolving the
 class. The cross-process worker applies this automatically, allowlisting
 exactly the event types its listeners consume.
 
-Fields decode by their annotations:
+Fields decode by their annotations, and `serialize` checks that they do: it
+reads its own bytes back before it returns them, which runs the event's
+`__init__` and `__post_init__` once more.
 
+- An event that cannot be read back raises `TypeError` in the publisher. The
+  message names the event class, the path to the value, its type and what to
+  use instead: `cannot JSON-serialize OrderCreated.lines[0].price: a timedelta
+  has no JSON form. Publish str, int, ...`.
+- An event that reads back as something else is published, and one WARNING per
+  process and field on the `modulith.serializers` logger names it. That
+  happens to a `datetime` or a `tuple` under `Any` or in a bare `dict`, to a
+  field whose type is imported only under `TYPE_CHECKING`, to a value that does
+  not fit its annotation (`1.5` in an `int` field), and to a field that
+  `__post_init__` computes again.
+
+What an event may hold:
+
+- `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`,
+  enums, `Literal`s, dataclasses, `NamedTuple`s, `TypedDict`s, and `list`,
+  `tuple`, `set`, `frozenset` or `dict` of these. Dict keys may be any of the
+  scalars or an enum. A `datetime` in a named time zone arrives with that
+  zone's UTC offset, and the keys of a mapping arrive sorted, numbers by value.
+- An abstract container annotation decodes as the builtin one: `Sequence`,
+  `MutableSequence`, `Iterable` and `Collection` as a `list`, `Set` and
+  `MutableSet` as a `set`, `Mapping` and `MutableMapping` as a `dict`. An
+  `OrderedDict` stays one; a `defaultdict` arrives as a `dict`. Contents that do
+  not fit such an annotation arrive as plain JSON, with the WARNING above.
 - A `NewType` and a non-generic `type` alias (a `TypeAliasType`, including
   chains of them) decode as the type they name.
 - A parameterized generic alias such as `Pair[datetime]` is not unwrapped, and
@@ -247,7 +272,7 @@ Fields decode by their annotations:
   `Decimal` or `UUID` is a string, a nested dataclass a `dict`). This holds
   wherever the hint appears, for example as a `list` element, a `dict` value
   or an `Optional` member. Annotate the field with a non-generic dataclass to
-  receive an instance.
+  receive an instance; `serialize` logs the WARNING above.
 - A dataclass field declared `field(init=False)` is stored, and decode sets it
   on the instance after `__init__` ran, coerced by its annotation (assigned
   with `object.__setattr__`, so a frozen dataclass works too). An `InitVar`
@@ -276,6 +301,12 @@ Fields decode by their annotations:
   with no dataclass member, or more than one, it raises `ValueError`. A tagged
   value in a union never reaches the listener as the raw tagged dict: its
   reconstruction errors propagate.
+- A tag for a parameterized member holds its `repr`, which Python 3.14 spells
+  differently (`Decimal | None` for `Optional[Decimal]`). Each version reads
+  the other's spelling, so stored events survive a Python upgrade.
+- An event that cannot be decoded raises `TypeError` or `ValueError` naming the
+  event type and the path to the field. Payloads stored by 0.11 and later stay
+  readable.
 
 **`Broker`** — external message broker (producer side):
 ```
