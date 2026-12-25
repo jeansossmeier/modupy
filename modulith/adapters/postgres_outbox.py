@@ -46,8 +46,9 @@ import asyncio
 import json
 import logging
 import weakref
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -557,6 +558,22 @@ def _taken_by_worker_of(listeners: Collection[str]) -> ColumnElement[bool]:
     )
 
 
+def _backoff_is_over(retry_cutoffs: Mapping[int, datetime]) -> ColumnElement[bool]:
+    """The rows due by ``retry_cutoffs`` (see ``PublicationStore.find_incomplete``)."""
+    attempts = EventPublicationRow.attempt_count
+    last_attempt = func.coalesce(
+        EventPublicationRow.last_attempt_at, EventPublicationRow.published_at
+    )
+    counts = sorted(retry_cutoffs)
+    return or_(
+        *(
+            and_(attempts >= count, attempts < higher, last_attempt <= retry_cutoffs[count])
+            for count, higher in pairwise(counts)
+        ),
+        and_(attempts >= counts[-1], last_attempt <= retry_cutoffs[counts[-1]]),
+    )
+
+
 # Without a queue pool to ask; the same as SQLAlchemy's default pool_size.
 _DELIVERIES_AT_ONCE = 5
 
@@ -851,7 +868,11 @@ class PostgresPublicationStore:
                 await s.commit()
 
     async def find_incomplete(
-        self, older_than: timedelta, *, listeners: Collection[str] | None = None
+        self,
+        older_than: timedelta,
+        *,
+        listeners: Collection[str] | None = None,
+        retry_cutoffs: Mapping[int, datetime] | None = None,
     ) -> list[EventPublication]:
         """Return up to 100 *retryable* incomplete publications, least-recently-
         attempted first (never-attempted rows sort by ``published_at``).
@@ -884,7 +905,9 @@ class PostgresPublicationStore:
         plugin's correctness properties).
 
         ``listeners`` keeps the rows of a process-per-module worker's own
-        listeners, as in ``claim_batch``.
+        listeners, as in ``claim_batch``. ``retry_cutoffs`` keeps the rows
+        whose backoff is over (see ``PublicationStore.find_incomplete``): a
+        page of rows that wait would hide the due ones behind them.
         """
         cutoff = datetime.now(UTC) - older_than
         async with self._open_session() as s:
@@ -905,6 +928,8 @@ class PostgresPublicationStore:
             )
             if listeners is not None:
                 stmt = stmt.where(_taken_by_worker_of(listeners))
+            if retry_cutoffs:
+                stmt = stmt.where(_backoff_is_over(retry_cutoffs))
             if self._supports_skip_locked:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = (await s.execute(stmt)).scalars().all()
@@ -1162,6 +1187,7 @@ class PostgresPublicationStore:
         older_than: timedelta,
         exclude_ids: Collection[UUID] = (),
         listeners: Collection[str] | None = None,
+        retry_cutoffs: Mapping[int, datetime] | None = None,
     ) -> list[EventPublication]:
         """Atomically claim up to ``batch_size`` claimable rows and COMMIT
         before returning — the caller (the outbox retry loop) dispatches only
@@ -1198,6 +1224,9 @@ class PostgresPublicationStore:
         only rows for those, and broker-route rows (any worker may send them),
         are claimed, so a sibling worker's rows are left alone and never
         occupy a batch slot. ``None`` claims every row.
+
+        ``retry_cutoffs`` leaves the rows still in their backoff unclaimed, as
+        in ``find_incomplete``.
         """
         now = datetime.now(UTC)
         cutoff = now - older_than
@@ -1225,6 +1254,8 @@ class PostgresPublicationStore:
             stmt = stmt.where(EventPublicationRow.id.not_in(exclude_ids))
         if listeners is not None:
             stmt = stmt.where(_taken_by_worker_of(listeners))
+        if retry_cutoffs:
+            stmt = stmt.where(_backoff_is_over(retry_cutoffs))
         if not self._supports_skip_locked:
             return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
         stmt = stmt.with_for_update(skip_locked=True)

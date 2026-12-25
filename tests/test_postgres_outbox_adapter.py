@@ -2578,13 +2578,25 @@ async def test_a_failing_rearm_costs_one_row_not_the_batch(
     assert await _claimable_ids(store) == set()
 
 
+class _StoreWithoutRetryCutoffs(PostgresPublicationStore):
+    """A claiming store that names none of the sweep's optional keywords."""
+
+    async def claim_batch(  # type: ignore[override]
+        self, *, owner: str, batch_size: int, lease_seconds: float, older_than: timedelta
+    ) -> list[EventPublication]:
+        return await super().claim_batch(
+            owner=owner, batch_size=batch_size, lease_seconds=lease_seconds, older_than=older_than
+        )
+
+
 async def test_a_failing_early_release_costs_one_row_not_the_batch(
     engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Rows still in backoff are released at once. A release that raises is
-    logged with the row's id and leaves that row to its lease; the later rows
-    of the batch are still released, and a ready row behind them delivered."""
-    store = PostgresPublicationStore(engine=engine)
+    """Rows a store hands over while they are still in backoff are released at
+    once. A release that raises is logged with the row's id and leaves that row
+    to its lease; the later rows of the batch are still released, and a ready
+    row behind them delivered."""
+    store = _StoreWithoutRetryCutoffs(engine=engine)
     outbox.configure(
         store,
         JsonEventSerializer(),

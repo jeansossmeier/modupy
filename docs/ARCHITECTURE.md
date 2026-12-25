@@ -540,7 +540,8 @@ A background retry loop drives redelivery:
   (recover everything a crash left behind); steady-state it runs every
   `retry_interval_seconds` (30) and takes only rows at least
   `retry_stale_seconds` (30) old, so it doesn't thrash on freshly-published
-  events.
+  events. Rows still waiting for their backoff are left out of the query, so
+  however many there are, they never take the place of a row that is due.
 - A full batch means that more rows are probably waiting, so the loop does not
   wait for the interval then: it sweeps again at once, until a batch comes back
   short or a whole batch moves nothing on. A row counts as moved on when it was

@@ -10,7 +10,7 @@ import logging
 from collections import Counter
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -100,9 +100,14 @@ def _bootstrap() -> None:
 
 
 async def _leave_behind(
-    engine: AsyncEngine, count: int, attempts: int = 0, listener: str = "send_mail"
+    engine: AsyncEngine,
+    count: int,
+    attempts: int = 0,
+    listener: str = "send_mail",
+    last_attempt: timedelta | None = None,
 ) -> None:
-    """Rows a crashed process committed a moment ago and never delivered."""
+    """Rows a crashed process committed a moment ago and never delivered, or,
+    with ``last_attempt``, an hour ago and last tried that long ago."""
     now = datetime.now(UTC)
     rows = [
         {
@@ -110,8 +115,9 @@ async def _leave_behind(
             "event_type": f"{__name__}.MailQueued",
             "payload": f'{{"mail_id": {mail_id}}}'.encode(),
             "listener": f"{__name__}.{listener}",
-            "published_at": now,
+            "published_at": now - timedelta(hours=1 if last_attempt else 0),
             "attempt_count": attempts,
+            "last_attempt_at": now - last_attempt if last_attempt else None,
             "is_dead_lettered": False,
             "dispatch_started": False,
         }
@@ -230,6 +236,61 @@ async def test_a_worker_gets_its_rows_past_the_backlog_of_a_stopped_sibling(
     assert sent == Counter(range(3))
     billing = EventPublicationRow.listener.endswith("send_invoice")
     assert await _count(empty_database, billing, EventPublicationRow.attempt_count == 0) == 120
+
+
+@pytest.mark.parametrize(
+    ("empty_database", "strategy"),
+    [
+        ("sqlite", "lease"),
+        ("sqlite", "none"),
+        pytest.param("postgres", "lease", marks=pytest.mark.integration),
+        pytest.param("postgres", "advisory_lock", marks=pytest.mark.integration),
+        pytest.param("postgres", "none", marks=pytest.mark.integration),
+        pytest.param("mysql", "lease", marks=pytest.mark.integration),
+        pytest.param("mysql", "none", marks=pytest.mark.integration),
+    ],
+    indirect=["empty_database"],
+)
+async def test_due_rows_are_delivered_past_a_backlog_that_waits_for_its_backoff(
+    empty_database: AsyncEngine, strategy: str
+) -> None:
+    await _create_tables(empty_database)
+    waiting = EventPublicationRow.attempt_count >= 9
+    # 256 s after the ninth attempt, and the capped wait of a tenth.
+    await _leave_behind(empty_database, 60, attempts=9, last_attempt=timedelta(seconds=200))
+    await _leave_behind(empty_database, 60, attempts=10, last_attempt=timedelta(seconds=250))
+    await _leave_behind(empty_database, 2)
+    await _leave_behind(empty_database, 3, attempts=2, last_attempt=timedelta(seconds=5))
+    _configure(
+        empty_database,
+        claim_strategy=strategy,
+        dead_letter_after_attempts=20,
+        max_retry_backoff_seconds=260,
+        retry_interval_seconds=3600,
+    )
+    _bootstrap()
+    outbox.start()
+    await _idle()
+    assert sent == Counter([0, 1, 0, 1, 2])
+    assert await _count(empty_database, waiting, EventPublicationRow.completed_at.is_(None)) == 120
+
+
+async def test_a_backoff_limit_longer_than_any_date_does_not_stop_the_sweep(
+    empty_database: AsyncEngine,
+) -> None:
+    await _create_tables(empty_database)
+    await _leave_behind(empty_database, 1, attempts=2000, last_attempt=timedelta(minutes=59))
+    await _leave_behind(empty_database, 2, attempts=3, last_attempt=timedelta(minutes=59))
+    _configure(
+        empty_database,
+        dead_letter_after_attempts=3000,
+        max_retry_backoff_seconds=float("inf"),
+        retry_interval_seconds=3600,
+    )
+    _bootstrap()
+    outbox.start()
+    await _idle()
+    assert sent == Counter([0, 1])
 
 
 def _messages(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:

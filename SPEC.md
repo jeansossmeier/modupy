@@ -689,7 +689,7 @@ How a sweep finds its records depends on `claim_strategy`:
 
 A store without the matching capability falls back to the `find_incomplete` path.
 
-Under every strategy a process-per-module worker asks the store only for the records of its own listeners, through the `listeners` keyword of `claim_batch` and `find_incomplete`, so that the backlog of a stopped sibling cannot fill its batches. A store whose method does not name that keyword is not passed it, and may return a page of records the worker has to skip.
+Under every strategy a process-per-module worker asks the store only for the records of its own listeners, through the `listeners` keyword of `claim_batch` and `find_incomplete`, so that the backlog of a stopped sibling cannot fill its batches. In the same way every sweep passes `retry_cutoffs`, the latest last attempt that is due again for each attempt count, so that records waiting for their backoff cannot fill a batch while others are due. A store whose method does not name one of these keywords is not passed it, and may return a page of records the sweep has to skip.
 
 A record belongs to the process that registers its listener, under the record's own listener id or the one `renamed_listeners` maps it to. A record whose listener nobody registers is charged and dead-lettered like a failure when one process hosts every module. A process-per-module worker cannot tell it from a sibling's, so it never charges it: it leaves the record incomplete, and logs one WARNING per listener when such records have waited `max_retry_backoff_seconds` plus ten retry intervals with no process claiming any.
 
