@@ -20,6 +20,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal, TypeVar
 
 from ._source import (
@@ -45,12 +46,15 @@ def called_names(file: SourceFile, reader: SourceReader) -> set[str] | None:
     """The names *file* uses at runtime, counting what FastAPI calls for its
     annotations; None when its code nests too deeply to tell."""
     run = reader.followed = reader.followed or _Run(reader)
-    collector = _NameUsageCollector(file.package, run)
-    try:
-        collector.visit(_parse_source(file.path))
-    except (OSError, SyntaxError, RecursionError):
-        return None
-    return collector.runtime_names
+    if file.path not in run.called:
+        collector = _NameUsageCollector(file.package, run)
+        try:
+            collector.visit(run.tree(file.path))
+        except (OSError, SyntaxError, RecursionError):
+            run.called[file.path] = None
+        else:
+            run.called[file.path] = collector.runtime_names
+    return run.called[file.path]
 
 
 _FASTAPI_MODULES = ("fastapi", "fastapi.params", "fastapi.param_functions")
@@ -120,19 +124,20 @@ _T = TypeVar("_T")
 class _Run:
     """What one verify run reads of the app's files for rule 4: each file a
     name is followed into, by module (see ``_Names``), shared by every module
-    the run checks; how many
+    the run checks; the answer for each file checked (``called``); how many
     files the read under way is inside, whether one went past
     ``_FOLLOW_LIMIT``, and how many the file of the last ``(names, binder,
     name)`` answer was reached inside (``reached``, see ``at``); the imports
     a model base is followed through (see ``_Names._holds_model``), each
     with the read it started in; and, for the answers the files keep (see
-    ``recall``),
-    the reads under way, numbered as they start (``frame`` is the innermost),
-    the first of them the read at hand met an answer of (``low``), whether it
-    met the cut (``met_cut``) and the deepest it went (``high``)."""
+    ``recall``), the reads under way, numbered as they start (``frame`` is the
+    innermost), the first of them the read at hand met an answer of (``low``),
+    whether it met the cut (``met_cut``) and the deepest it went (``high``)."""
 
     reader: SourceReader
     files: dict[str, _Names | None] = field(default_factory=dict)
+    called: dict[Path, set[str] | None] = field(default_factory=dict)
+    trees: dict[Path, ast.Module] = field(default_factory=dict)
     depth: int = 0
     cut: bool = False
     reached: int = 0
@@ -142,6 +147,12 @@ class _Run:
     low: int = sys.maxsize
     met_cut: bool = False
     high: int = 0
+
+    def tree(self, path: Path) -> ast.Module:
+        """The file at *path*, parsed once whether it is checked, followed into or both."""
+        if path not in self.trees:
+            self.trees[path] = _parse_source(path)
+        return self.trees[path]
 
     def recall(self, memo: Mapping[_K, tuple[_T, int, int]], key: _K) -> tuple[bool, _T | None]:
         """Whether *memo* holds an answer to *key* the read at hand takes, and
@@ -626,7 +637,7 @@ class _Names(ast.NodeVisitor):
             if (path := self.run.reader.source_path(module)) is not None:
                 package = module if path.name == "__init__.py" else module.rpartition(".")[0]
                 try:
-                    files[module] = _Names(_parse_source(path), package, self.run, module)
+                    files[module] = _Names(self.run.tree(path), package, self.run, module)
                 except (OSError, SyntaxError, RecursionError):
                     pass  # an unreadable file: nothing is followed into it
         return files[module]

@@ -1144,11 +1144,7 @@ class _Scanner:
             self._maybe_called(parameter.annotation, default)
         around = self._with_type_parameters(node, scope)
         body = _Scope(around, f"{scope.nested(node.name)}.<locals>", body=node.body)
-        for each in (*parameters[:first_default], args.vararg, args.kwarg):
-            if each is not None:
-                self._maybe_called(each.annotation)
-                parameters.append(each)
-        self._maybe_called(node.returns)
+        parameters += [each for each in (args.vararg, args.kwarg) if each is not None]
         for parameter in parameters:
             body.others.add(parameter.arg)
         evaluated = [*node.decorator_list, *defaults]
@@ -1386,16 +1382,10 @@ class _Scanner:
 
     # -- annotations --------------------------------------------------------
 
-    def _maybe_called(self, annotation: ast.expr | None, default: ast.expr | None = None) -> None:
-        """Note the names of an annotation that has metadata, or a default FastAPI may read."""
-        if annotation is None:
-            return
-        computed = default is not None and not isinstance(default, ast.Constant)
-        if isinstance(annotation, ast.Name) and not computed:
-            return
-        names = _names_in(annotation)
-        if computed or any(name.rpartition(".")[2] == "Annotated" for name in names):
-            self.file.maybe_called |= names
+    def _maybe_called(self, annotation: ast.expr | None, default: ast.expr | None) -> None:
+        """Note the names of an annotation beside a default FastAPI may read."""
+        if annotation is not None and not isinstance(default, ast.Constant | None):
+            self.file.maybe_called |= _names_in(annotation)
 
     def _subscript(
         self, node: ast.Subscript, scope: _Scope, live: bool, place: int
@@ -1407,6 +1397,7 @@ class _Scanner:
             return None
         items = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
         if name[-1] == "Annotated":
+            self.file.maybe_called |= _names_in(node.slice)
             annotated, *metadata = items or [node.slice]
             return [
                 (annotated, scope, live, _TYPE),
