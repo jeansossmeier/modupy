@@ -659,6 +659,33 @@ def test_skill_invocations_name_real_commands_and_options() -> None:
     assert not problems, "\n".join(problems)
 
 
+def test_skill_shows_what_init_and_add_module_print(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each transcript is the whole output of its command, so an assistant that
+    compares the two sees no difference."""
+    monkeypatch.setenv("PATH", "")  # no uv
+    shown = {
+        command: [
+            block.body.removeprefix(f"$ {command}\n")
+            for doc in _documents()
+            for block in _blocks(doc)
+            if block.body.startswith(f"$ {command}\n")
+        ]
+        for command in ("modulith init myapp", "modulith add module shipping")
+    }
+    assert [len(transcripts) for transcripts in shown.values()] == [2, 2]
+    monkeypatch.chdir(tmp_path)
+
+    for command, transcripts in shown.items():
+        result = runner.invoke(app, command.split()[1:])
+
+        assert result.exit_code == 0, result.output
+        for transcript in transcripts:
+            assert transcript == result.stdout.rstrip("\n")
+        monkeypatch.chdir(tmp_path / "myapp")
+
+
 def test_skill_toml_blocks_show_only_real_settings() -> None:
     """Keys are held to what ``modulith/config.py`` accepts.
 

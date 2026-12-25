@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import shutil
@@ -737,9 +738,44 @@ def test_init_ci_github_writes_a_workflow_that_checks_the_project(
         "uvx ruff check bakery tests",
         "uvx ruff format --check bakery tests",
     ]
-    # `uv sync` installs what the starter's pyproject names.
+    # `uv sync` installs the `dev` group unasked, and an extra only by name.
     pyproject = tomllib.loads((tmp_path / "bakery" / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "httpx2" in pyproject["dependency-groups"]["dev"]
+    assert pyproject["dependency-groups"]["dev"] == ["pytest", "httpx2"]
+
+
+@pytest.mark.parametrize("git", ["directory", "file"])
+def test_init_ci_in_a_directory_of_a_repository_writes_the_workflow_github_runs(
+    git: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the top of the repository, with its steps in the project. `.git` is a
+    file in a worktree and in a submodule."""
+    if git == "directory":
+        (tmp_path / ".git").mkdir()
+    else:
+        (tmp_path / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    (tmp_path / "back end").mkdir()
+    monkeypatch.chdir(tmp_path / "back end")
+
+    result = runner.invoke(app, ["init", "bakery", "--ci", "github", "--no-skill"])
+
+    assert result.exit_code == 0, result.output
+    project = tmp_path / "back end" / "bakery"
+    assert not (project / ".github").exists()
+    workflow = Path("..", ".github", "workflows", "bakery.yml")
+    assert f"created {workflow}, at the top of the repository" in result.stdout
+    loaded: dict[Any, Any] = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    assert loaded["name"] == "bakery"
+    job = loaded["jobs"]["check"]
+    assert job["defaults"] == {"run": {"working-directory": "back end/bakery"}}
+    assert "uv run modulith verify" in [step.get("run") for step in job["steps"]]
+
+    shutil.rmtree(project)
+    again = runner.invoke(app, ["init", "bakery", "--ci", "github", "--no-skill"])
+
+    assert again.exit_code == 1
+    assert f"error: {workflow} already exists; init never overwrites it" in again.stderr
+    assert "To keep it, leave out `--ci`" in again.stderr
+    assert not project.exists()
 
 
 def test_init_ci_refuses_an_existing_workflow_and_an_unknown_provider(
@@ -806,7 +842,7 @@ def test_init_install_runs_uv_sync_and_points_the_next_steps_at_uv_run(
 
     assert result.exit_code == 0, result.output
     assert record.read_text(encoding="utf-8") == f"{tmp_path / 'bakery'} sync\n"
-    assert "next:\n  cd bakery\n  uv run pytest\n  uv run modulith dev bakery.main:app\n" in (
+    assert "next:\n  cd bakery\n  uv run pytest\n  uv run modulith dev bakery.main:app  #" in (
         result.stdout
     )
     assert "pip install" not in result.stdout
@@ -828,8 +864,13 @@ def test_init_install_failure_exits_1_and_keeps_the_project(
     assert (tmp_path / "bakery" / "bakery" / "main.py").is_file()
 
 
+@pytest.mark.parametrize(
+    ("directory", "cd"),
+    [([], "  cd bakery\n"), (["."], ""), (["proj"], "  cd proj\n"), (["a/b"], "  cd a/b\n")],
+    ids=["default", "dot", "relative", "nested"],
+)
 def test_init_install_without_uv_makes_a_venv_and_pip_installs_the_dependencies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    directory: list[str], cd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[tuple[list[str], Path]] = []
 
@@ -840,20 +881,20 @@ def test_init_install_without_uv_makes_a_venv_and_pip_installs_the_dependencies(
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.chdir(tmp_path)
 
-    result = runner.invoke(app, ["init", "bakery", "--install", "--no-skill"])
+    result = runner.invoke(app, ["init", "bakery", *directory, "--install", "--no-skill"])
 
     assert result.exit_code == 0, result.output
     scripts = "Scripts" if os.name == "nt" else "bin"
-    root = tmp_path / "bakery"
-    assert calls == [
-        ([sys.executable, "-m", "venv", ".venv"], root),
-        (
-            [str(root / ".venv" / scripts / "python"), "-m", "pip", "install", *REQUIREMENTS],
-            root,
-        ),
+    root = tmp_path / (directory[0] if directory else "bakery")
+    # Absolute, since the command runs in the project and not where `init` was called.
+    python = str(root / ".venv" / scripts / "python")
+    assert [command for command, _ in calls] == [
+        [sys.executable, "-m", "venv", ".venv"],
+        [python, "-m", "pip", "install", *REQUIREMENTS],
     ]
+    assert [cwd.resolve() for _, cwd in calls] == [root.resolve()] * 2
     activate = r".venv\Scripts\activate" if os.name == "nt" else "source .venv/bin/activate"
-    assert f"next:\n  cd bakery\n  {activate}\n  pytest\n" in result.stdout
+    assert f"next:\n{cd}  {activate}\n  pytest\n" in result.stdout
 
 
 def test_the_starter_passes_its_own_tests(tmp_path: Path) -> None:
@@ -890,6 +931,53 @@ def test_the_starter_passes_its_own_tests(tmp_path: Path) -> None:
     assert "6 passed" in tests.stdout, tests.stdout
 
 
+def test_init_install_interrupted_prints_the_commands_left_to_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setenv("PATH", "")  # no uv
+    monkeypatch.setattr(subprocess, "run", interrupted)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["init", "bakery", "--install", "--no-skill"])
+
+    assert result.exit_code == 130
+    left = result.stderr.partition("so install its dependencies yourself:\n")[2].splitlines()
+    assert left[0] == "  cd bakery"
+    assert left[1].endswith("-m venv .venv")
+    assert left[2].endswith("-m pip install 'modupy[fastapi,cli]' pytest httpx2")
+
+
+@pytest.mark.parametrize(
+    ("uv", "pip", "steps"),
+    [
+        (False, True, "  pip install 'modupy[fastapi,cli]' pytest httpx2\n  pytest\n"),
+        (True, True, "  pip install 'modupy[fastapi,cli]' pytest httpx2\n  pytest\n"),
+        (True, False, "  uv sync\n  uv run pytest\n  uv run modulith dev bakery.main:app"),
+    ],
+    ids=["pip", "pip-and-uv", "uv"],
+)
+def test_init_names_an_installer_that_is_there(
+    uv: bool, pip: bool, steps: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under `uvx`, and in an environment uv made, there is no pip."""
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: "/bin/uv" if uv else None)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args: (object() if pip else None) if name == "pip" else find_spec(name),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["init", "bakery", "--no-skill"])
+
+    assert result.exit_code == 0, result.output
+    assert f"next:\n  cd bakery\n{steps}" in result.stdout
+
+
 def _in_a_process_that_cannot_write_more_than(
     size: int, *argv: str, cwd: Path
 ) -> subprocess.CompletedProcess[str]:
@@ -908,6 +996,20 @@ def _in_a_process_that_cannot_write_more_than(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs a limit on the size of a file")
+def test_init_that_cannot_write_a_file_names_it_and_leaves_nothing(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    full = _in_a_process_that_cannot_write_more_than(
+        700, "init", "bakery", "apps/bakery", "--ci", "github", cwd=tmp_path
+    )
+
+    assert full.returncode == 1
+    assert re.search(r"error: cannot write \S*\.py: File too large; no part", full.stderr), (
+        full.stderr
+    )
+    assert [path.name for path in tmp_path.rglob("*")] == [".git"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a limit on the size of a file")
 def test_add_module_that_cannot_change_main_py_leaves_the_project_as_it_was(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -923,6 +1025,88 @@ def test_add_module_that_cannot_change_main_py_leaves_the_project_as_it_was(
     assert "bakery/main.py: File too large; the project is as it was" in full.stderr
     assert _files(tmp_path) == before
     assert not (tmp_path / "bakery" / "billing").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a limit on the size of a file")
+def test_init_keeps_the_project_when_only_the_skill_cannot_be_written(tmp_path: Path) -> None:
+    full = _in_a_process_that_cannot_write_more_than(3500, "init", "bakery", cwd=tmp_path)
+
+    assert full.returncode == 1
+    assert "File too large; the project is written, without this skill" in full.stderr
+    assert "modulith skill install  #" in full.stdout
+    assert not (tmp_path / "bakery" / ".claude").exists()
+    assert "5 passed" in _run("pytest", "-q", cwd=tmp_path / "bakery").stdout
+
+
+@pytest.mark.parametrize("command", [["bakery"], ["bakery", "bakery"]], ids=["name", "directory"])
+def test_init_uses_an_empty_directory_of_the_projects_name(
+    command: list[str], tmp_path: Path
+) -> None:
+    """`python -m` puts the working directory on sys.path, where ./bakery then
+    imports as a namespace package; it is still not a module to protect."""
+    (tmp_path / "bakery").mkdir()
+
+    created = _run("modulith", "init", *command, "--empty", "--no-skill", cwd=tmp_path)
+
+    assert created.returncode == 0, created.stderr
+    assert (tmp_path / "bakery" / "bakery" / "main.py").is_file()
+
+
+def test_init_shows_how_to_start_in_a_directory_that_holds_other_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bakery").mkdir()
+    (tmp_path / "bakery" / "README.md").write_text("mine", encoding="utf-8")
+
+    refused = runner.invoke(app, ["init", "bakery"])
+
+    assert refused.exit_code == 1
+    assert "bakery already exists; init never overwrites it. To start the project in it: " in (
+        refused.stderr
+    )
+    command = refused.stderr.split("`")[1]
+    assert command == "modulith init bakery bakery"
+    assert runner.invoke(app, command.split()[1:]).exit_code == 0
+    assert (tmp_path / "bakery" / "README.md").read_text(encoding="utf-8") == "mine"
+
+
+@pytest.mark.parametrize("held", ["__init__.py", "pyproject.toml", "tests"])
+def test_init_never_suggests_starting_inside_existing_code(
+    held: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bakery").mkdir()
+    (tmp_path / "bakery" / held).write_text("", encoding="utf-8")
+
+    result = runner.invoke(app, ["init", "bakery"])
+
+    assert result.exit_code == 1
+    assert "To start a new project in another directory: `modulith init bakery DIRECTORY`" in (
+        result.stderr
+    )
+    assert ("go on in it: `cd bakery`" in result.stderr) == (held == "pyproject.toml")
+
+
+@pytest.mark.parametrize(
+    ("name", "hint"),
+    [
+        ("my-app", "such as 'my_app'\n"),
+        ("MyApp", "such as 'myapp'\n"),
+        (".", "such as 'myapp'; the directory comes after the name: `modulith init myapp .`\n"),
+        ("apps/shop", "the directory comes after the name: `modulith init shop apps/shop`\n"),
+        ("shop/", "the directory comes after the name: `modulith init shop shop/`\n"),
+    ],
+)
+def test_init_suggests_a_name_that_works(
+    name: str, hint: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["init", name])
+
+    assert result.exit_code == 1
+    assert result.stderr.endswith(hint)
 
 
 @pytest.mark.parametrize("cwd_importable", [False, True], ids=["console-script", "python-m"])
@@ -949,6 +1133,7 @@ def test_init_dot_starts_the_project_in_the_current_directory(
 ) -> None:
     """A fresh repository keeps what it holds and becomes the project root."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "")  # no uv
     (tmp_path / ".git").mkdir()
     (tmp_path / "README.md").write_text("mine", encoding="utf-8")
 
@@ -1005,13 +1190,13 @@ def test_init_keeps_an_earlier_install_of_the_skill(
     assert f"installed the modupy skill in {Path('.agents/skills/modupy')}\n" in result.stdout
 
 
-@pytest.mark.parametrize("taken", ["pyproject.toml", "bakery", "tests"])
+@pytest.mark.parametrize("taken", ["pyproject.toml", "bakery", "bakery.py", "tests"])
 def test_init_into_a_directory_refuses_one_that_holds_the_project_paths(
     taken: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "README.md").write_text("mine", encoding="utf-8")
-    if taken == "pyproject.toml":
+    if taken.endswith((".toml", ".py")):
         (tmp_path / taken).write_text("[project]\n", encoding="utf-8")
     else:
         (tmp_path / taken).mkdir()

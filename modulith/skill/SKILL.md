@@ -57,7 +57,7 @@ Always:
 
 ## Start a new project
 
-`modulith init NAME [DIR]` writes the quickstart: modules `orders`, `payments` and `inventory`, events `OrderCreated` and `PaymentReceived`, a FastAPI app and 5 tests, with no database or broker to set up. `--empty` leaves the sample out: an app with no modules and 1 test. The project root gets `pyproject.toml`, the package `NAME/`, `tests/`, a `.gitignore` and this skill in `.claude/skills/modupy` and `.agents/skills/modupy` (an existing `.gitignore` or skill install is kept), so the skill travels with the project. It never overwrites: it exits 1 with `error: <path> already exists; init never overwrites it` when `./NAME` exists, or when `DIR` already holds a `pyproject.toml`, a `NAME` or a `tests`. Something is already there: go back to step 2 of the loop, and never delete it to make room.
+`modulith init NAME [DIR]` writes the quickstart: modules `orders`, `payments` and `inventory`, events `OrderCreated` and `PaymentReceived`, a FastAPI app and 5 tests, with no database or broker to set up. `--empty` leaves the sample out: an app with no modules and 1 test. The project root gets `pyproject.toml`, the package `NAME/`, `tests/`, a `.gitignore` and this skill in `.claude/skills/modupy` and `.agents/skills/modupy` (an existing `.gitignore` or skill install is kept), so the skill travels with the project. It never overwrites: it exits 1 with `error: <path> already exists; init never overwrites it. ...` when `./NAME` exists and is not empty, or when `DIR` already holds a `pyproject.toml`, a `NAME` or a `tests`. Something is already there: go back to step 2 of the loop, and never delete it to make room.
 
 1. Pick `NAME`, the import package: it matches `[a-z][a-z0-9_]*`, is not `tests`, and is not already importable (`json`, an installed package).
 2. Create the project where the user wants it, with `--empty` when the user's domain is not orders and payments.
@@ -66,7 +66,7 @@ Always:
 
    Every later command runs in the project root, the directory with the new `pyproject.toml`. Add `--ci github` when the user wants CI.
 3. Keep `package = "NAME"` under `[tool.modulith]`, which `init` writes: rename it with the package, never delete it.
-4. Install the dependencies: `--install` on the `init` line creates `.venv` (with uv, run every later command as `uv run ...`), or install into the environment that runs `modulith`: `pip install 'modupy[fastapi,cli]' pytest httpx2`.
+4. Install the dependencies: `--install` on the `init` line creates `.venv` (with uv, run every later command as `uv run ...`), or run the install command under `next:` in `init`'s output: `pip install 'modupy[fastapi,cli]' pytest httpx2`, or `uv sync`. With uv and no modupy installed yet, `uvx --from 'modupy[cli]' modulith init NAME --install` does steps 2 and 4.
 5. Add each module with `modulith add module NAME`: it writes the module with a router, its test, and the mount in `main.py`. Then add each event, listener and route with [recipes.md](references/recipes.md), each with its test.
 6. Pass the done-gate. The untouched starter gives `5 passed` and `✓ no boundary violations (4 modules, 6 files)`; the `--empty` one gives `1 passed`, and each `add module` adds one test.
 

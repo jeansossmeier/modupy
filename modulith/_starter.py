@@ -13,6 +13,7 @@ import ast
 import importlib.util
 import io
 import itertools
+import json
 import keyword
 import os
 import re
@@ -340,8 +341,6 @@ jobs:
       - run: uvx ruff format --check myapp tests
 """
 
-GITHUB_CI_PATH = ".github/workflows/ci.yml"
-
 # `modulith add module`: keys and contents are templates of $package and $module.
 _MODULE_FILES: dict[str, str] = {
     "$module/__init__.py": '''\
@@ -478,6 +477,41 @@ def requirements() -> list[str]:
     return [*pyproject["project"]["dependencies"], *pyproject["dependency-groups"]["dev"]]
 
 
+def _github_workflow(name: str, root: Path) -> tuple[Path, str]:
+    """Where the project's GitHub Actions workflow goes, and its text.
+
+    GitHub reads workflows only from the top of a repository. A project in a
+    directory of an existing repository gets one there, named after it, whose
+    steps run in the project.
+    """
+    project = root.resolve()
+    top = next((path for path in (project, *project.parents) if (path / ".git").exists()), project)
+    workflow = _GITHUB_CI.replace(_PACKAGE, name)
+    if top == project:
+        return root / ".github" / "workflows" / "ci.yml", workflow
+    # A JSON string is a YAML string, whatever characters the path holds.
+    directory = json.dumps(project.relative_to(top).as_posix())
+    workflow = workflow.replace("name: CI\n", f"name: {name}\n", 1).replace(
+        "    steps:\n",
+        f"    defaults:\n      run:\n        working-directory: {directory}\n    steps:\n",
+        1,
+    )
+    return top / ".github" / "workflows" / f"{name}.yml", workflow
+
+
+def _hides_a_module(name: str) -> bool:
+    """Whether a package ``name`` in the project would hide an importable module."""
+    spec = importlib.util.find_spec(name)
+    if spec is None:
+        return False
+    # Under `python -m modulith` the working directory is on sys.path, so a plain
+    # directory in it, such as the project's own, imports as a namespace package.
+    return spec.origin is not None or any(
+        Path(location).parent.resolve() != Path.cwd().resolve()
+        for location in spec.submodule_search_locations or ()
+    )
+
+
 def write_starter(
     name: str,
     root: Path,
@@ -485,46 +519,47 @@ def write_starter(
     existing_ok: bool = False,
     empty: bool = False,
     github_ci: bool = False,
-) -> list[str]:
+) -> list[Path]:
     """Write the starter project for package ``name`` into the directory ``root``.
 
     ``empty`` writes the skeleton without the sample modules, and
-    ``github_ci`` adds a GitHub Actions workflow. A ``.gitignore`` is written
-    unless ``root`` already has one. Returns the paths written, relative to
-    ``root``. Raises ``ValueError`` for a name that cannot be the package and
-    ``FileExistsError`` naming the path in the way: ``root`` itself, or with
-    ``existing_ok`` (a fresh repository or an empty workspace) a
-    ``pyproject.toml``, ``NAME``, ``tests`` or the workflow already in it, or a
-    file where a directory has to be. Nothing is overwritten, and nothing is
-    written when it raises.
+    ``github_ci`` adds a GitHub Actions workflow, at the top of the repository
+    when ``root`` is a directory in one. A ``.gitignore`` is written unless
+    ``root`` already has one. Returns the files written. Raises ``ValueError``
+    for a name that cannot be the package, ``FileExistsError`` naming the path
+    in the way, and ``OSError`` naming a file that cannot be written. In the way
+    is ``root`` itself, unless it is an empty directory, or with
+    ``existing_ok`` (a fresh repository or a workspace) a ``pyproject.toml``,
+    ``NAME``, ``NAME.py``, ``tests`` or the workflow already in it, or a file
+    where a directory has to be. Nothing is overwritten, and nothing is left
+    behind when it raises.
     """
     _check_identifier(name, "package", "myapp")
-    files = dict(_EMPTY_FILES if empty else _FILES)
-    if github_ci:
-        files[GITHUB_CI_PATH] = _GITHUB_CI
-    if not (root / ".gitignore").exists() and not (root / ".gitignore").is_symlink():
-        files = {".gitignore": _GITIGNORE, **files}
-    targets = {
-        template.replace(_PACKAGE, name): content.replace(_PACKAGE, name)
-        for template, content in files.items()
+    files = {
+        root / template.replace(_PACKAGE, name): content.replace(_PACKAGE, name)
+        for template, content in (_EMPTY_FILES if empty else _FILES).items()
     }
-    # Checked before importability: under `python -m modulith` the cwd is on
-    # sys.path, so an existing ./NAME would otherwise be reported as importable.
-    if existing_ok and root.is_dir():
-        _refuse_existing(*(root / rel for rel in ("pyproject.toml", name, "tests", *targets)))
+    if github_ci:
+        workflow, content = _github_workflow(name, root)
+        files[workflow] = content
+    if not (root / ".gitignore").exists() and not (root / ".gitignore").is_symlink():
+        files = {root / ".gitignore": _GITIGNORE, **files}
+    # Checked before importability, whose message would hide what is in the way.
+    if root.is_dir() and (existing_ok or not any(root.iterdir())):
+        project = (root / rel for rel in ("pyproject.toml", name, f"{name}.py", "tests"))
+        _refuse_existing(*project, *files)
     else:
-        _refuse_existing(root)
+        _refuse_existing(root, *files)
     if name == "tests":
         raise ValueError("'tests' is the project's test directory; pick another package name")
-    if importlib.util.find_spec(name) is not None:
+    if _hides_a_module(name):
         raise ValueError(f"{name!r} is already an importable module, which the project would hide")
     if name in {re.split(r"[^\w.-]", requirement)[0] for requirement in requirements()}:
         raise ValueError(f"{name!r} is a dependency of the project, so it cannot be its name")
-    root.mkdir(parents=True, exist_ok=existing_ok)
-    for rel, content in targets.items():
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text(content, encoding="utf-8")
-    return list(targets)
+    with all_or_nothing() as create:
+        for path, content in files.items():
+            create(path, content.encode())
+    return list(files)
 
 
 def _import_line(source: str, names: str, *, indent: str = "", comment: str = "") -> str:
