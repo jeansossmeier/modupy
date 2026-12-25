@@ -36,6 +36,7 @@ import shlex
 import unicodedata
 from urllib.parse import urlsplit
 
+from ._uvicorn import CONTAINER_ENV
 from .config import Configuration, ConfigurationError, _configured_broker_url, _env_str
 from .supervisor import _REDIS_BROKER_ENV_ALIASES, WorkerSpec
 
@@ -369,7 +370,7 @@ def _env_lines(cfg: Configuration, spec: WorkerSpec, broker_secret_name: str) ->
         "MODULITH_BROKER": f"              value: {_yaml_str(cfg.broker)}",
         "MODULITH_CONTRACTS_MODULE": (f"              value: {_yaml_str(cfg.contracts_module)}"),
     }
-    for name, value in _settings_env(cfg).items():
+    for name, value in (_settings_env(cfg) | CONTAINER_ENV).items():
         entries[name] = f"              value: {_yaml_str(value)}"
 
     secret_ref = (

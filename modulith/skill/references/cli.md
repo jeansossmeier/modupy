@@ -269,7 +269,7 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology; a single process ignores it with a warning |
 
 `dev` and `run` work from any directory inside the project: the nearest `pyproject.toml` going up names the root the app is imported from. From the directory above it they exit 1 with `... is a project directory, not the package ...`; `cd` into the project.
-Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.
+Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Ctrl-C and a reload end requests that are still open, such as an event stream, after 3 seconds. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.
 Process topology: a changed `.py` file prints `myapp/orders/api.py changed; restarting the workers`. Code that does not import prints its error and `not started; waiting for the next change`: fix the file and it starts again. Files other than `.py`, such as `pyproject.toml`, need a restart of the command.
 Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
 
@@ -287,7 +287,7 @@ Same options as `dev`, without `--isolate` and `--reload`, and with two differen
 | `--host` | `0.0.0.0` | bind address |
 | `--workers` | none | a JSON object such as `'{"orders": 4}'`; process topology only, a single process ignores it with a warning. It replaces the whole `[tool.modulith.workers]` table. Each key is a discovered module or `default`, each value a positive integer |
 
-`run` prints no boundary warnings. Single process prints `modulith run → myapp.main:app on http://0.0.0.0:8000` and becomes uvicorn.
+`run` prints no boundary warnings. Single process prints `modulith run → myapp.main:app on http://0.0.0.0:8000` and becomes uvicorn; Ctrl-C and SIGTERM give open requests 30 seconds to finish (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` sets another number). Behind a load balancer that keeps idle connections longer than 75 seconds, set `UVICORN_TIMEOUT_KEEP_ALIVE` above its number, or some requests get a 502.
 Under the process topology, `run` and `dev` print one line and then serve until SIGINT (Ctrl-C) or SIGTERM, after which they finish the requests in flight and exit 0. A second Ctrl-C ends everything at once:
 
 ```text

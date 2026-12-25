@@ -892,6 +892,7 @@ hook whose scheme or destination is empty.
 - Spawns one subprocess per module via `asyncio.create_subprocess_exec`
 - Each is a uvicorn invocation pointing at `modulith._worker:create_app`
 - Stdout/stderr stream back with module-name prefixes
+- The proxy keeps an idle client connection open for 75 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), longer than a load balancer does
 - SIGTERM and Ctrl-C stop the proxy first and the workers after it, and a second Ctrl-C kills them; crashed workers restart with exponential backoff
   (crash detection is process exit — there is no periodic health-check polling)
 - Topology changes (worker count, module isolation) without app code changes
@@ -1452,6 +1453,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `audit.py` | ✅ | Codebase analysis (Phase 2) |
 | `doctor.py` | ✅ | Health diagnostics (Phase 2) |
 | `cli.py` | ✅ | Typer-based CLI (Phase 1) |
+| `_uvicorn.py` | ✅ | The timeouts of the uvicorn servers `modulith run`, `modulith dev`, the generated manifests and extracted images start |
 | `_worker.py` | ✅ | Per-module FastAPI app generator (Phase 3) |
 | `_consumer.py` | ✅ | BrokerConsumer: per-worker stream subscription + dispatch (Phase 3) |
 | `supervisor.py` | ✅ | Process orchestration (Phase 3) |

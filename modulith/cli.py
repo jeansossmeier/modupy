@@ -67,6 +67,7 @@ except ImportError:
 
 from ._error_text import masked_url as _masked_url
 from ._error_text import store_failure
+from ._uvicorn import KEEP_ALIVE_S, timeout_options
 from .builtin import outbox, verifier
 from .builtin._source import scan_module, shared_scan, source_files
 from .config import (
@@ -1681,6 +1682,8 @@ def dev(
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
     _echo_dev_verify_warnings(app_module)
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
+    # An open stream would otherwise hold up Ctrl-C, and every reload, until its client leaves.
+    argv += timeout_options(graceful_shutdown=3)
     reload_dirs = _export_project_root()
     if reload:
         argv += ["--reload", *reload_dirs]
@@ -1770,6 +1773,7 @@ def run(
         _warn_process_only_option("--worker-port-base")
     _export_project_root()
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
+    argv += timeout_options(keep_alive=KEEP_ALIVE_S, graceful_shutdown=30)
     typer.echo(f"modulith run → {app_module} on http://{host}:{port}")
     _exec_uvicorn(argv)
 

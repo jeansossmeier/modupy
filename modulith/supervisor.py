@@ -57,6 +57,7 @@ from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Any
 
+from ._uvicorn import KEEP_ALIVE_S
 from ._worker import (
     LIVENESS_PROBE_TARGET,
     LogTargetQueryFilter,
@@ -1152,11 +1153,13 @@ async def _serve_uvicorn(
     """
     import uvicorn
 
+    keep_alive = os.environ.get("UVICORN_TIMEOUT_KEEP_ALIVE", "")
     config = uvicorn.Config(
         app,
         host=host,
         port=port,
         log_level=logging.getLogger().getEffectiveLevel(),
+        timeout_keep_alive=int(keep_alive) if keep_alive.isdecimal() else KEEP_ALIVE_S,
         timeout_graceful_shutdown=_SHUTDOWN_TIMEOUT,
     )
     install_access_log_filter()

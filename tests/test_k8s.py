@@ -185,6 +185,8 @@ def test_render_manifests_leaves_settings_nobody_set_to_the_pod() -> None:
         "MODULITH_TOPOLOGY",
         "MODULITH_BROKER",
         "MODULITH_CONTRACTS_MODULE",
+        "UVICORN_TIMEOUT_KEEP_ALIVE",
+        "UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN",
     }
 
 
