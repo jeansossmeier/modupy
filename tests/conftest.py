@@ -108,7 +108,18 @@ def _fresh_broker_announcements() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def _private_state_home(
+def _fresh_runtime() -> Iterator[None]:
+    """Leave no runtime and no outbox store behind for the next test to get."""
+    yield
+    from modulith.runtime import _runtime
+
+    _runtime._reset_for_testing()
+    if (sql_outbox := sys.modules.get("modulith.adapters.postgres_outbox")) is not None:
+        sql_outbox._reset_for_testing()
+
+
+@pytest.fixture(autouse=True)
+def _private_home(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Keep the broker state a test or its workers create out of the real home.
@@ -116,12 +127,13 @@ def _private_state_home(
     The default state directory is named after the package's path, so every
     test's fresh ``tmp_path`` app would otherwise leave a new directory under
     ``~/.local/state/modulith`` for good. macOS resolves the state home from
-    HOME alone (``modulith.adapters._state_path._default_state_home``), which
-    cannot be redirected here without breaking git in tests.
+    HOME alone (``modulith.adapters._state_path._default_state_home``).
     """
-    state_home = str(tmp_path_factory.mktemp("state-home"))
-    monkeypatch.setenv("XDG_STATE_HOME", state_home)
-    monkeypatch.setenv("LOCALAPPDATA", state_home)
+    home = str(tmp_path_factory.mktemp("home"))
+    git_config = os.environ.get("GIT_CONFIG_GLOBAL") or os.path.expanduser("~/.gitconfig")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", git_config)
+    for name in ("HOME", "XDG_STATE_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, home)
 
 
 def _free_port() -> int:
