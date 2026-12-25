@@ -42,6 +42,7 @@ import importlib
 import json
 import logging
 import os
+import signal
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import ModuleType
@@ -206,9 +207,10 @@ def _start_parent_watchdog() -> None:
     whose event loop is blocked never acts on it, and other platforms send
     nothing; the orphan would keep its port, so the next supervisor's worker
     could not bind it. A daemon thread watches ``os.getppid()`` instead: once
-    it no longer names the supervisor, the thread waits
-    ``_ORPHAN_GRACE_SECONDS`` for the worker to exit on its own, then ends the
-    process with ``os._exit``. It works wherever an orphan is reparented
+    it no longer names the supervisor, the thread sends this process the
+    SIGTERM itself, waits ``_ORPHAN_GRACE_SECONDS`` for the worker to exit on
+    its own, then ends the process with ``os._exit``. It works wherever an
+    orphan is reparented
     (Linux, macOS), not on Windows. It starts only in the supervisor's own
     child, the process ``MODULITH_SUPERVISOR_PID`` names as parent, so a worker
     that a Kubernetes manifest, a Dockerfile or a test starts never watches
@@ -224,6 +226,7 @@ def _start_parent_watchdog() -> None:
     def watch() -> None:
         while os.getppid() == int(supervisor_pid):
             time.sleep(_PARENT_POLL_SECONDS)
+        os.kill(os.getpid(), signal.SIGTERM)
         time.sleep(_ORPHAN_GRACE_SECONDS)
         logger.error(
             "worker %s outlived its supervisor (pid %s) by %gs; exiting",

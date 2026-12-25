@@ -682,6 +682,41 @@ async def test_run_supervised_starts_serves_then_stops() -> None:
     assert served.title == "modulith-proxy"
 
 
+@pytest.mark.real_process
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGTERM")
+@pytest.mark.parametrize("signalled", [False, True])
+async def test_run_supervised_restart_ends_the_server_unless_a_signal_already_did(
+    signalled: bool,
+) -> None:
+    import httpx
+
+    sup = _FakeSupervisor()
+    held: list[str] = []
+    sup.hold_restarts = lambda: held.append("held")  # type: ignore[attr-defined]
+    port = _free_port()
+    restart = asyncio.Event()
+    serving = asyncio.create_task(
+        run_supervised([], "127.0.0.1", port, supervisor=sup, restart=restart)
+    )
+    async with httpx.AsyncClient() as client:
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                await client.get(f"http://127.0.0.1:{port}/_modulith/live")
+                break
+            except httpx.TransportError:
+                assert time.monotonic() < deadline, "the proxy never became reachable"
+                await asyncio.sleep(0.05)
+    restart.set()
+    if signalled:
+        os.kill(os.getpid(), signal.SIGTERM)
+    await asyncio.wait_for(serving, 30.0)
+
+    assert sup.events == ["start", "stop"]
+    assert restart.is_set() is not signalled
+    assert held == ["held"] * signalled
+
+
 async def test_run_supervised_stops_even_when_serve_raises() -> None:
     sup = _FakeSupervisor()
 
@@ -1052,6 +1087,64 @@ async def test_crashed_worker_is_restarted_with_backoff() -> None:
         assert len(calls) >= 2  # initial spawn + at least one restart
     finally:
         await sup.stop()
+
+
+@pytest.mark.real_process
+async def test_no_worker_is_restarted_once_a_shutdown_has_begun(tmp_path) -> None:
+    """The workers can leave before the supervisor stops them: systemd signals
+    every process of the service at once."""
+    spawned: list[str] = []
+    leave = tmp_path / "leave"
+
+    def builder(spec: WorkerSpec, port: int) -> list[str]:
+        spawned.append(spec.module_name)
+        script = (
+            "import os, sys, time\nwhile not os.path.exists(sys.argv[1]):\n    time.sleep(0.05)\n"
+        )
+        return [sys.executable, "-c", script, str(leave)]
+
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", _free_port())],
+        command_builder=builder,
+        restart_initial_delay=0.01,
+    )
+    await sup.start()
+    try:
+        sup.hold_restarts()
+        leave.touch()
+        await asyncio.wait_for(asyncio.gather(*sup._monitor_tasks), 30.0)
+    finally:
+        await sup.stop()
+
+    assert spawned == ["orders"]
+
+
+@pytest.mark.real_process
+async def test_a_port_taken_before_the_first_start_is_named_with_the_remedy(caplog) -> None:
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", 0)],
+        command_builder=lambda spec, port: _CRASH,
+        restart_initial_delay=0.01,
+        restart_max_delay=0.2,
+        max_restarts=1,
+        restart_healthy_uptime=60.0,
+    )
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = sup._specs[0].port = holder.getsockname()[1]
+        with caplog.at_level(logging.WARNING, logger="modulith.supervisor"):
+            await sup.start()
+            first = caplog.records[0].getMessage()
+            try:
+                await asyncio.wait_for(asyncio.gather(*sup._monitor_tasks), 30.0)
+            finally:
+                await sup.stop()
+
+    assert f"worker orders: port {port} is already in use" in first
+    assert "--worker-port-base" in first
+    assert "the dead worker started" not in caplog.text
+    assert f"Port {port} was still held by another process" in caplog.text
 
 
 # ---------------------------------------------------------------------------

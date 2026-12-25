@@ -837,7 +837,7 @@ hook whose scheme or destination is empty.
 - Spawns one subprocess per module via `asyncio.create_subprocess_exec`
 - Each is a uvicorn invocation pointing at `modulith._worker:create_app`
 - Stdout/stderr stream back with module-name prefixes
-- SIGTERM cascades; crashed workers restart with exponential backoff
+- SIGTERM and Ctrl-C stop the proxy first and the workers after it, and a second Ctrl-C kills them; crashed workers restart with exponential backoff
   (crash detection is process exit — there is no periodic health-check polling)
 - Topology changes (worker count, module isolation) without app code changes
 

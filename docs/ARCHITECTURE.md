@@ -1167,7 +1167,9 @@ split-readiness) with 80%/95% thresholds.
   The supervisor spawns one uvicorn subprocess per worker spec, forwards each
   worker's logs, and monitors them. Crash recovery restarts a dead worker with
   **exponential backoff (1 s doubling to 16 s)** plus a crash-loop breaker that
-  gives up after six consecutive crashes. On shutdown: POSIX `SIGTERM`s all
+  gives up after six consecutive crashes. On POSIX each worker leads a process
+  group of its own, so a terminal's Ctrl-C reaches the supervisor only and the
+  workers outlive the proxy's drain. On shutdown: POSIX `SIGTERM`s all
   workers, waits, then `SIGKILL`s stragglers; Windows has no signal delivery on
   `subprocess.Popen` — `terminate()`/`kill()` both call `TerminateProcess`, an
   immediate, unmaskable hard kill with no graceful pass, so the SIGKILL step
@@ -1175,10 +1177,10 @@ split-readiness) with 80%/95% thresholds.
   workers die with a SIGKILL'd/crashed supervisor) is Linux-only; on any other
   platform a hard-killed supervisor can orphan workers holding their
   statically-assigned ports, and the supervisor logs a warning once at startup
-  when that protection is unavailable. A worker whose supervisor has been gone
-  for 30 s exits on its own wherever orphans are reparented (not Windows),
-  which also covers a Linux worker whose blocked event loop cannot act on the
-  parent-death signal. With `worker_liveness_timeout_seconds` set, the
+  when that protection is unavailable. Wherever orphans are reparented (Linux
+  and macOS, not Windows) a worker whose supervisor is gone sends itself
+  `SIGTERM`, and exits without a shutdown if it still runs 30 s later, which
+  covers one whose blocked event loop cannot act on a signal. With `worker_liveness_timeout_seconds` set, the
   supervisor polls each worker's `/health` and kills a worker that stops
   answering, which the crash recovery then restarts.
 - **The reverse proxy** (`modulith/proxy.py`): a FastAPI ASGI app that routes
