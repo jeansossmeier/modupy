@@ -21,6 +21,7 @@ import math
 import os
 import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -844,7 +845,7 @@ _OUTBOX_OPTION_KEYS = frozenset(
 
 def validate_renamed_listeners(value: Any) -> None:
     """Refuse a ``renamed_listeners`` that is not a table of listener ids."""
-    if not isinstance(value, dict) or not all(
+    if not isinstance(value, Mapping) or not all(
         isinstance(name, str) and name for pair in value.items() for name in pair
     ):
         raise ConfigurationError(
