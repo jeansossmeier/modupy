@@ -1078,7 +1078,29 @@ async def _complete(publication: EventPublication) -> None:
     publication.completed_at = datetime.now(UTC)
 
 
-async def _record_failure(publication: EventPublication, exc: Exception) -> None:
+def _error_text(exc: BaseException) -> str:
+    """``Type: message`` as every text column can store it.
+
+    An error can quote raw provider bytes or a cut emoji. PostgreSQL refuses a
+    NUL byte and no driver encodes a lone surrogate, and an attempt that cannot
+    be written is an attempt the row never spends.
+    """
+    try:
+        message = str(exc)
+    except Exception as broken:
+        message = f"<its __str__ raised {type(broken).__name__}>"
+    text = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    return text.replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode()[:500]
+
+
+def _being_cancelled() -> bool:
+    """Whether someone asked this task to stop. A ``CancelledError`` seen while
+    nobody did escaped from what the task awaited: a closed client, say."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
+async def _record_failure(publication: EventPublication, exc: BaseException) -> None:
     """Persist one failed delivery attempt without hiding the publication.
 
     Lease mode: fence the failure write with ``fail_claim`` when a claim
@@ -1088,10 +1110,18 @@ async def _record_failure(publication: EventPublication, exc: Exception) -> None
     """
     assert _store is not None
     publication.attempt_count += 1
-    publication.last_error = str(exc)[:500]
+    publication.last_error = _error_text(exc)
     publication.last_attempt_at = datetime.now(UTC)
 
-    if not await _persist_failure(publication):
+    try:
+        recorded = await _persist_failure(publication)
+    except Exception:
+        if publication.last_error.isascii():
+            raise
+        # The database's character set may be narrower than UTF-8.
+        publication.last_error = ascii(publication.last_error)[1:-1][:500]
+        recorded = await _persist_failure(publication)
+    if not recorded:
         # Revert optimistic bump — the failure was not persisted.
         publication.attempt_count -= 1
         logger.warning(
@@ -1122,10 +1152,14 @@ async def _persist_failure(publication: EventPublication) -> bool:
 
 def _log_dead_lettered(publication: EventPublication) -> None:
     logger.error(
-        "publication %s dead-lettered after %d attempt(s): %s",
+        "publication %s dead-lettered after %d attempt(s): %s (event %s, listener %s). "
+        "Fix the cause, then run `modulith outbox retry %s`.",
         publication.id,
         publication.attempt_count,
         publication.last_error,
+        publication.event_type,
+        publication.listener,
+        publication.id,
     )
 
 
@@ -1223,15 +1257,27 @@ async def _dispatch_publication(publication: EventPublication) -> None:
             await _record_failure(publication, err)
             return
 
-        if pm is not None:
-            pm.hook.modulith_on_listener_dispatch(
-                event=event, listener_name=publication.listener, publication=publication
-            )
-
         in_listener = _rt._in_listener.set(True)
         try:
+            if pm is not None:
+                pm.hook.modulith_on_listener_dispatch(
+                    event=event, listener_name=publication.listener, publication=publication
+                )
             await handler(event)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
+                raise
+            # The traceback once: a retry fails the same way, up to ten times.
+            logger.warning(
+                "listener %s failed on %s (publication %s, attempt %d of %d): %s",
+                publication.listener,
+                publication.event_type,
+                publication.id,
+                publication.attempt_count + 1,
+                _dead_letter_after_attempts,
+                _error_text(exc),
+                exc_info=exc if publication.attempt_count == 0 else None,
+            )
             await _record_failure(publication, exc)
             if pm is not None:
                 pm.hook.modulith_on_listener_error(
@@ -1325,8 +1371,17 @@ async def _dispatch_broker_route(publication: EventPublication) -> None:
         publication.last_attempt_at = datetime.now(UTC)
         await _persist_failure(publication)
         return
-    except Exception as exc:
-        logger.warning("broker route %s failed for publication %s: %s", target, publication.id, exc)
+    except (Exception, asyncio.CancelledError) as exc:
+        if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
+            raise
+        logger.warning(
+            "broker route %s failed for publication %s (attempt %d of %d): %s",
+            target,
+            publication.id,
+            publication.attempt_count + 1,
+            _dead_letter_after_attempts,
+            _error_text(exc),
+        )
         await _record_failure(publication, exc)
         return
     try:
@@ -1796,13 +1851,10 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
     try:
         await _dispatch_publication(publication)
     except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        if _being_cancelled():
             # A stop cancelled the listener mid-delivery. Release the row so a
             # peer takes it at once, and so its next claim does not count the
             # stop as an interrupted delivery (PostgresPublicationStore.claim_batch).
-            # A listener that raised CancelledError itself keeps its claim, so
-            # it is charged like any other interrupted delivery.
             stop.set()
             renew_task.cancel()
             store_any: Any = _store
@@ -1828,8 +1880,7 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
             # _polling_consumer.PollingConsumer._cancel's idiom — otherwise
             # shutdown()'s cancellation is silently discarded here and its
             # poll loop spins forever.
-            current = asyncio.current_task()
-            if current is not None and current.cancelling() > 0:
+            if _being_cancelled():
                 raise
 
 
@@ -1840,12 +1891,13 @@ async def _guarded_sweep(older_than: timedelta) -> None:
     one sweep it hit — without this containment it would kill the retry-loop
     task outright, permanently stalling retries for EVERY pending
     publication until the next transactional publish happened to restart it.
-    ``asyncio.CancelledError`` (a BaseException) still propagates for clean
-    shutdown.
+    A cancellation of the loop itself still propagates for clean shutdown.
     """
     try:
         await _sweep(older_than)
-    except Exception:
+    except (Exception, asyncio.CancelledError):
+        if _being_cancelled():
+            raise
         logger.exception("outbox sweep failed — retrying on the next interval")
 
 

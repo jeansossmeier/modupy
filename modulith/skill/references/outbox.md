@@ -172,8 +172,9 @@ More rules that follow from this:
 
 - After the commit, each listener's row is delivered at once, in a background task. The publishing request does not wait for it.
 - A listener that raises costs its row one attempt. The row is due again 1 s after the first failure, then 2 s, 4 s and so on, doubling up to `max_retry_backoff_seconds` (300), and the next sweep picks it up. The sweep runs every `retry_interval_seconds` (30).
-- After `dead_letter_after_attempts` (10) failed attempts the row becomes a **dead letter**: it is kept, never retried again on its own, and one ERROR is logged: `publication <id> dead-lettered after 10 attempt(s): <last error>`.
-- A failing listener logs nothing before that. Look with `modulith outbox failing`.
+- After `dead_letter_after_attempts` (10) failed attempts the row becomes a **dead letter**: it is kept, never retried again on its own, and one ERROR is logged: `publication <id> dead-lettered after 10 attempt(s): <last error> (event ..., listener ...)`, with the command that retries it.
+- Each failed attempt before that logs one WARNING: `listener <id> failed on <event> (publication <id>, attempt 1 of 10): <error type>: <message>`, with the traceback on the first attempt. `modulith outbox failing` lists the rows.
+- A listener that raises `asyncio.CancelledError` (a client library closed under it, say) has failed like any other.
 - A process that dies mid-delivery holds its row until its claim lease ends (`claim_lease_seconds`, 60); the next sweep then delivers it again.
 - Each row is one (event, listener) pair, so one failing listener never blocks or repeats the others.
 
@@ -198,11 +199,11 @@ dead-lettered: 0
 
 $ modulith outbox failing
 1 failing publication(s):
-  e0dfa129-c145-4d62-b14b-7334612e192f  myapp.contracts.events.OrderCreated  listener=myapp.payments.charge  attempts=1  last_error=card declined  next_retry_at=2026-11-14T02:56:33+00:00
+  e0dfa129-c145-4d62-b14b-7334612e192f  myapp.contracts.events.OrderCreated  listener=myapp.payments.charge  attempts=1  last_error=CardError: card declined  next_retry_at=2026-11-14T02:56:33+00:00
 
 $ modulith outbox dead-letter
 1 dead-lettered publication(s):
-  e0dfa129-c145-4d62-b14b-7334612e192f  myapp.contracts.events.OrderCreated  listener=myapp.payments.charge  attempts=2  last_error=card declined
+  e0dfa129-c145-4d62-b14b-7334612e192f  myapp.contracts.events.OrderCreated  listener=myapp.payments.charge  attempts=2  last_error=CardError: card declined
 
 $ modulith outbox dead-letter --retry-all
 resubmitted 1 dead-lettered publication(s)

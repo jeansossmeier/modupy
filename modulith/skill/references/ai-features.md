@@ -193,7 +193,7 @@ Dead letters of the outbox:
 ```text
 $ modulith outbox dead-letter
 1 dead-lettered publication(s):
-  3e93b869-...  myapp.contracts.events.OrderCreated  listener=myapp.assistant.write_thank_you_note  attempts=1  last_error='MODEL_API_KEY'
+  3e93b869-...  myapp.contracts.events.OrderCreated  listener=myapp.assistant.write_thank_you_note  attempts=1  last_error=KeyError: 'MODEL_API_KEY'
 ```
 
 `modulith outbox dead-letter --retry-all` gives each one a fresh retry budget and runs its listener **inside that command's process**. The command therefore needs everything the listener needs: model credentials, network access to the provider, the database URL. Run without `MODEL_API_KEY` (and `dead_letter_after_attempts = 1`), it printed `resubmitted 1 dead-lettered publication(s)`, the replay failed again with `'MODEL_API_KEY'` and went straight back to the dead letters, and the command still exited 0. Run with it, the note was written by the CLI process and `modulith outbox status` showed `dead-lettered: 0`. Check `modulith outbox status` after every replay.

@@ -568,8 +568,14 @@ A background retry loop drives redelivery:
   `modulith outbox status` and the doctor command) instead of retrying forever.
   Rows already over a lowered `dead_letter_after_attempts` are dead-lettered at
   the next sweep.
+- Each failed attempt logs a WARNING naming the listener, the event, the
+  attempt and the error, with the traceback on the first one. `last_error` keeps
+  the error's type and message, with characters a text column cannot store
+  written as escapes, so any failure can be recorded and counts.
 - The retry loop is exception-shielded end to end: an ack/observe/error-hook
-  failure is logged, never allowed to kill the loop.
+  failure is logged, never allowed to kill the loop. A listener that raises
+  `asyncio.CancelledError` while nothing is stopping the outbox has failed like
+  any other.
 
 **Postgres session settings for `"advisory_lock"`.** Shortening the wait after a
 host loss or a partition takes server keepalive settings, and running behind

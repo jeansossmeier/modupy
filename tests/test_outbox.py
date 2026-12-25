@@ -1902,7 +1902,7 @@ async def test_dispatch_with_missing_plugin_manager_preserves_success_and_failur
     assert received == [4]
     assert successful.completed_at is not None
     assert failed.attempt_count == 1
-    assert failed.last_error == "dispatch failed"
+    assert failed.last_error == "ValueError: dispatch failed"
 
 
 @pytest.mark.asyncio
@@ -1987,7 +1987,7 @@ async def test_broker_completion_failure_records_retryable_state() -> None:
 
     assert sent == [("events", publication.payload)]
     assert publication.attempt_count == 1
-    assert publication.last_error == "completion database unavailable"
+    assert publication.last_error == "ConnectionError: completion database unavailable"
     assert publication.completed_at is None
 
 
