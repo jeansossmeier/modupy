@@ -7138,7 +7138,11 @@ async def test_a_claim_cut_off_gives_the_next_one_longer(monkeypatch: Any) -> No
     engine: Any = _BlockedEngine("postgresql")
     engine.url = make_url("postgresql+asyncpg://db.internal/shop")
     broker = DatabaseBroker(engine=engine)
-    broker._schema_ready = True
+
+    async def unanswered_statement(_op: Any, **_kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(broker, "_write", unanswered_statement)
 
     async def limit_of_a_claim() -> str:
         claim = broker.claim_batch(

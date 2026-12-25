@@ -1101,6 +1101,7 @@ async def test_runtime_registration_honors_shm_options_and_environment(
                 "sqlite_path": "registered.db",
                 "hint_path": "registered.hints",
                 "shm_capacity": 4,
+                "shm_slot_size": "128",
                 "completion_mode": "mark",
                 "sqlite_synchronous": "FULL",
                 "max_payload_bytes": 4,

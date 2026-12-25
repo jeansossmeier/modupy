@@ -1225,7 +1225,7 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
     """
     # A missing extra surfaces here, when an app selects the broker, because the
     # adapter is a BUILTIN plugin with lazy imports (module docstring).
-    url = _parse_url(url)
+    configured, url = url, _parse_url(url)
     from sqlalchemy.ext.asyncio import create_async_engine
     from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
@@ -1299,7 +1299,7 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
 
     # Refused: an unknown dialect, a driver that is not installed or not async,
     # or a query value the driver or SQLite cannot use.
-    engine = _use_url(url, build)
+    engine = _use_url(configured, build)
     if sqlite:
         assert busy_timeout_ms is not None
         synchronous = _option_or_default(
