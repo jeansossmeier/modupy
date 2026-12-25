@@ -214,12 +214,19 @@ async def test_restarting_a_worker_consumer_does_not_accumulate_identities(
     broker = _broker(redis_url, redis_key_prefix)
     group = "modulith-mod"
     received: list[int] = []
+
+    async def acknowledged() -> bool:
+        pending = await redis_client.xpending(_stream(redis_key_prefix), group)
+        return pending["pending"] == 0
+
     try:
         for run in range(3):
             consumer = _consumer(broker, group=group, name=f"mod:{run}", sink=received)
             await consumer.start()
             await _publish(broker, run)
             await _until(lambda run=run: run in received)
+            # A stop waits one second for an ack under way, then leaves the entry to the next run.
+            await _until_async(acknowledged)
             await consumer.stop()
 
         assert received == [0, 1, 2]
