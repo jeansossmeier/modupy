@@ -162,6 +162,15 @@ def test_a_broker_nothing_answers_to_is_marked_in_info(project: Callable[..., No
     assert "Did you mean 'redis-streams'?" in line
 
 
+def test_info_says_what_an_unset_setting_means(project: Callable[..., None]) -> None:
+    project({"orders": ""})
+
+    lines = runner.invoke(app, ["info"]).stdout.splitlines()
+
+    assert "    observability: auto" in lines
+    assert "  brokers: (none needed: events stay in this process)" in lines
+
+
 @pytest.fixture
 def dead_delivery(project: Callable[..., None], tmp_path: Path) -> str:
     """The id of a delivery the database broker gave up on."""

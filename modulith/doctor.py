@@ -1091,11 +1091,13 @@ def _check_single_host_broker(rt: Runtime) -> HealthCheck:
     cfg = rt.config
     if cfg is None or cfg.topology != "processes":
         return HealthCheck("single-host broker", "ok", "single-process topology", applies=False)
+    registry = rt.broker_registry
+    if registry is None or cfg.broker not in registry.schemes():
+        return HealthCheck("single-host broker", "ok", "no such broker", applies=False)
 
     local = cfg.broker == "shm"
-    if not local and cfg.broker == "database":
-        registry = rt.broker_registry
-        broker = registry.get("database") if registry is not None else None
+    if cfg.broker == "database":
+        broker = registry.get("database")
         local = bool(getattr(broker, "_is_sqlite", False))
 
     if not local:

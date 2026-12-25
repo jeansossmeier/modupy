@@ -1221,7 +1221,11 @@ def unused_settings(cfg: Configuration) -> UnusedSettings:
 
     verify = table.get("verify")
     for key in sorted(set(verify if isinstance(verify, dict) else ()) - {"disabled_rules"}):
-        hint = _did_you_mean(key, {"disabled_rules"}) or " The only key there is 'disabled_rules'."
+        hint = (
+            _home_of(key)
+            or _did_you_mean(key, {"disabled_rules"})
+            or " The only key there is 'disabled_rules'."
+        )
         notes.append(f"[tool.modulith.verify] {key} in {pyproject} is ignored.{hint}")
 
     written = table.get("broker_options", table.get("broker"))
@@ -1286,7 +1290,11 @@ def _unread_broker_option(broker: str, key: str, *, variable: bool = False) -> s
         names = [f"MODULITH_BROKER_{name.upper()}" for name in known]
         hint = _did_you_mean(f"MODULITH_BROKER_{key.upper()}", names, cutoff=_VARIABLE_CUTOFF)
         return hint and f"the {broker!r} broker has no such option.{hint}"
-    hint = _did_you_mean(key, known) or f" Its options are {', '.join(sorted(known))}."
+    hint = (
+        _home_of(key)
+        or _did_you_mean(key, known)
+        or f" Its options are {', '.join(sorted(known))}."
+    )
     return f"the {broker!r} broker has no such option.{hint}"
 
 
@@ -1306,14 +1314,29 @@ def _did_you_mean(name: str, known: Iterable[str], *, cutoff: float = 0.6) -> st
     return f" Did you mean {lowered[close[0]]!r}?" if close else ""
 
 
+def _home_of(key: str, subject: str = "It") -> str:
+    """ " It belongs in [table]." for a key that a table of pyproject.toml reads, or ""."""
+    settings = {f.name for f in fields(Configuration)} - {"explicit_keys", *_DICT_FIELDS}
+    homes: dict[str, Collection[str]] = {
+        "[tool.modulith]: write it above the first [tool.modulith.<name>] line": settings,
+        "[tool.modulith.broker_options]": frozenset().union(*_BROKER_OPTION_KEYS.values()),
+        "[tool.modulith.outbox_options]": _OUTBOX_OPTION_KEYS,
+        "[tool.modulith.verify]": {"disabled_rules"},
+    }
+    places = [place for place, keys in homes.items() if key in keys]
+    return f" {subject} belongs in {' or '.join(places)}." if places else ""
+
+
 def _unknown_keys_message(label: str, unknown: set[str], known: set[str] | frozenset[str]) -> str:
     suggestions = []
+    homes = ""
     for key in sorted(unknown):
-        close = difflib.get_close_matches(key, sorted(known), n=1)
-        if close:
+        if home := _home_of(key, repr(key)):
+            homes += home
+        elif close := difflib.get_close_matches(key, sorted(known), n=1):
             suggestions.append(f"{key!r} -> {close[0]!r}")
     guidance = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
-    return f"Unknown {label}: {sorted(unknown)}. Valid keys: {sorted(known)}.{guidance}"
+    return f"Unknown {label}: {sorted(unknown)}.{guidance}{homes} Valid keys: {sorted(known)}."
 
 
 def _validate(data: dict[str, Any], origins: Mapping[str, str]) -> None:

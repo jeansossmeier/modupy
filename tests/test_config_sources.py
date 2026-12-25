@@ -256,6 +256,46 @@ def test_a_key_of_the_verify_table_that_nothing_reads_is_reported(tmp_path: Path
 
 
 @pytest.mark.parametrize(
+    ("table", "note"),
+    [
+        (
+            "[tool.modulith.verify]\nstrict_boundaries = true\n",
+            "It belongs in [tool.modulith]: write it above the first [tool.modulith.<name>] line.",
+        ),
+        (
+            '[tool.modulith.broker_options]\ntopology = "processes"\n',
+            "It belongs in [tool.modulith]: write it above the first [tool.modulith.<name>] line.",
+        ),
+        (
+            "[tool.modulith.broker_options]\npool_size = 5\n[tool.modulith.verify]\n"
+            "retry_backoff_cap_seconds = 9\n",
+            "It belongs in [tool.modulith.broker_options].",
+        ),
+    ],
+)
+def test_a_key_in_the_wrong_table_is_told_where_it_belongs(
+    tmp_path: Path, table: str, note: str
+) -> None:
+    _pyproject(tmp_path, f'[tool.modulith]\nbroker = "database"\n{table}')
+
+    (ignored,) = unused_settings(load_configuration()).ignored
+
+    assert ignored.endswith(note)
+
+
+def test_an_unknown_key_is_answered_before_the_long_list(tmp_path: Path) -> None:
+    _pyproject(tmp_path, '[tool.modulith]\nbrokr = "shm"\nstate_dir = "/srv/x"\n')
+
+    with pytest.raises(ConfigurationError) as caught:
+        load_configuration()
+
+    assert str(caught.value).startswith(
+        "Unknown config keys: ['brokr', 'state_dir']. Did you mean: 'brokr' -> 'broker'? "
+        "'state_dir' belongs in [tool.modulith.broker_options]. Valid keys: ['actuator_mode', "
+    )
+
+
+@pytest.mark.parametrize(
     ("variable", "note"),
     [
         ("MODULITH_TOPOLGY", "{near} 'MODULITH_TOPOLOGY'?"),

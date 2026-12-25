@@ -37,14 +37,14 @@ Rules that decide what is actually read:
 - **Typos fail.** An unknown key, a wrong type or a value outside its range raises at startup, in every command that loads configuration:
 
   ```text
-  Unknown config keys: ['topolgy']. Valid keys: [...]. Did you mean: 'topolgy' -> 'topology'? (set by /srv/myapp/pyproject.toml)
+  Unknown config keys: ['topolgy']. Did you mean: 'topolgy' -> 'topology'? Valid keys: [...]. (set by /srv/myapp/pyproject.toml)
   invalid topology 'proceses' (set by MODULITH_TOPOLOGY); expected one of: single, processes. Did you mean 'processes'?
   strict_boundaries must be bool, got str: 'true' (set by /srv/myapp/pyproject.toml)
   Unknown config subtable [tool.modulith.worker] — did you mean [tool.modulith.workers]? ...
   [tool.modulith.outbox] is not a valid subtable: `outbox` is the scalar adapter name (e.g. outbox = "postgres"). Put outbox tuning in [tool.modulith.outbox_options] instead.
   ```
 
-  Some typos only warn, because an app with one still starts, on the default: a key of `[tool.modulith.broker_options]`, a key of `[tool.modulith.verify]`, and a `MODULITH_*` variable. The WARNING, which `modulith doctor` repeats, says what to write: `broker_options.state_dirr in /srv/myapp/pyproject.toml is ignored: the 'shm' broker has no such option. Did you mean 'state_dir'?` Treat it as an error. Nothing warns about a subtable or variable that resembles no known one, which a plugin may own; `modulith doctor` lists them under `configuration`. A `pyproject.toml` that does not parse is an error, never a silent fallback to defaults.
+  Some typos only warn, because an app with one still starts, on the default: a key of `[tool.modulith.broker_options]`, a key of `[tool.modulith.verify]`, and a `MODULITH_*` variable. The WARNING, which `modulith doctor` repeats, says what to write: `broker_options.state_dirr in /srv/myapp/pyproject.toml is ignored: the 'shm' broker has no such option. Did you mean 'state_dir'?` A key of `[tool.modulith]` written below `[tool.modulith.verify]` or `[tool.modulith.broker_options]` belongs to that table in TOML; the WARNING says so. Treat each one as an error. Nothing warns about a subtable or variable that resembles no known one, which a plugin may own; `modulith doctor` lists them under `configuration`. A `pyproject.toml` that does not parse is an error, never a silent fallback to defaults.
 
 `configure()` is for values computed at startup:
 
@@ -128,7 +128,7 @@ Applied to the store modupy builds from `outbox_url`. An application that calls 
 | `max_overflow` | `10` | integer of 0 or more: connections it may add under load |
 | `sqlite_wal` | `false` | `true` or `false`; SQLite only, ignored elsewhere |
 
-Any other key fails: `Unknown outbox_options keys: ['retry_interval']. Valid keys: [...]. Did you mean: 'retry_interval' -> 'retry_interval_seconds'?`
+Any other key fails: `Unknown outbox_options keys: ['retry_interval']. Did you mean: 'retry_interval' -> 'retry_interval_seconds'? Valid keys: [...].`
 
 ## `[tool.modulith.workers]`, `verify`, `subscriptions`
 

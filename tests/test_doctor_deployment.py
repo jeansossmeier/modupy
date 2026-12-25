@@ -682,6 +682,15 @@ def test_doctor_says_each_problem_once_and_where(
     assert "    and 3 more: `modulith verify` lists them all" in lines
 
 
+def test_a_broker_nothing_provides_is_not_judged_further(project: Callable[..., None]) -> None:
+    project('topology = "processes"\nbroker = "kafka"\n')
+
+    report = run_doctor()
+
+    assert _check(report, "broker connection").status == "error"
+    assert not _check(report, "single-host broker").applies
+
+
 def test_the_report_of_a_configured_runtime_needs_no_pyproject(
     make_fake_app: Callable[..., str],
 ) -> None:

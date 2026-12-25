@@ -616,13 +616,18 @@ def _configure_cli_logging(log_level: str) -> str:
 
 
 def _validate_app_module(app_module: str) -> None:
-    """Reject empty app-module arguments with a clean CLI error."""
-    if not app_module.strip():
-        typer.echo(
-            f"invalid app module {app_module!r}: expected 'package.module:app'",
-            err=True,
-        )
-        raise typer.Exit(code=1)
+    """Reject an app module uvicorn cannot import, before its reloader waits on it forever."""
+    module, _, attribute = app_module.strip().partition(":")
+    if module and attribute:
+        return
+    example = ""
+    if module:
+        example = f", such as {module if '.' in module else f'{module}.main'}:app"
+    typer.echo(
+        f"invalid app module {app_module!r}: expected 'package.module:app'{example}",
+        err=True,
+    )
+    raise typer.Exit(code=1)
 
 
 _DURATION_RE = re.compile(r"^(\d+)([dhms])$")
@@ -2560,8 +2565,9 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
         )
         raise typer.Exit(code=1) from None
     typer.echo(
-        f"error: no {resolved.broker} broker store at {path}; {outcome}. Run this with "
-        f"the service's broker configuration ({hint}).",
+        f"error: no {resolved.broker} broker store at {path}; {outcome}. The first start with "
+        "--topology processes makes it. If the service runs elsewhere, run this with its "
+        f"broker configuration ({hint}).",
         err=True,
     )
     raise typer.Exit(code=1)
@@ -3133,6 +3139,8 @@ def info(
         configuration["broker"] += (
             f"  (no adapter is registered for it: {broker_name_advice(cfg.broker)})"
         )
+    if cfg.observability is None:
+        configuration["observability"] = "auto"
     typer.echo("  configuration:")
     for name, value in configuration.items():
         typer.echo(f"    {name + ':':<14} {value}")
@@ -3143,7 +3151,10 @@ def info(
         typer.echo(f"    - {name}")
     typer.echo("")
 
-    typer.echo(f"  brokers: {', '.join(schemes) if schemes else '(none registered)'}")
+    none = "(none registered)"
+    if cfg.broker == "memory":
+        none = "(none needed: events stay in this process)"
+    typer.echo(f"  brokers: {', '.join(schemes) or none}")
 
 
 # ---------------------------------------------------------------------------

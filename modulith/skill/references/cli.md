@@ -186,7 +186,7 @@ modulith
     outbox:        memory
     broker:        memory
     topology:      single
-    observability: None
+    observability: auto
     production:    False
 ```
 

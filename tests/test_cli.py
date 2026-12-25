@@ -2952,6 +2952,22 @@ def test_info_without_any_package_config_errors_cleanly(make_fake_app, monkeypat
     assert "typer" not in result.stdout
 
 
+@pytest.mark.parametrize("command", ["dev", "run"])
+@pytest.mark.parametrize(
+    ("app_module", "example"),
+    [("fakeapp", "fakeapp.main:app"), ("fakeapp.server", "fakeapp.server:app")],
+)
+def test_an_app_module_without_its_attribute_is_refused_before_the_server_starts(
+    monkeypatch, command, app_module, example
+) -> None:
+    monkeypatch.setattr(os, "execvp", lambda file, args: pytest.fail("the server started"))
+
+    result = runner.invoke(app, [command, app_module])
+
+    assert result.exit_code == 1
+    assert f"such as {example}" in result.stderr
+
+
 def test_dev_echoes_boundary_warnings_at_startup(make_fake_app, monkeypatch) -> None:
     """`modulith dev` runs the verifier at startup and echoes violations
     as non-fatal warnings — the dev server still starts."""
@@ -4531,6 +4547,7 @@ def test_broker_commands_do_not_create_the_embedded_database_file(
     assert result.exit_code == 1, result.output
     assert not state_home.exists()
     assert f"error: no database broker store at {db_file}; {outcome}." in result.stderr
+    assert "The first start with --topology processes makes it." in result.stderr
 
 
 @pytest.mark.skipif(
