@@ -66,15 +66,13 @@ Production hardening over the bare example (examples/redis_streams_broker.py):
     alone — it is blind to consumer-group PEL state, so an undersized
     ``max_stream_len`` lets a publish burst push out entries that are still
     pending (delivered but never ACK'd) or not yet delivered at all. Both
-    are PERMANENTLY LOST (at-least-once is violated for them), but only a
-    trimmed pending entry is reported: the consumer finds it via
-    XAUTOCLAIM's deleted-ids element (Redis 7) or, for Redis 6.2's id-less nil
-    row, via the pending list and XRANGE (``purge_trimmed_pending``), and logs
-    it at ERROR. An entry trimmed
-    before a group read it is not in that group's PEL, so the consumer
-    cannot see the loss and logs nothing. Size ``max_stream_len`` well above
-    the worst-case backlog: publish rate x (consumer downtime + processing
-    latency + reclaim_min_idle_ms).
+    are PERMANENTLY LOST (at-least-once is violated for them) and logged at
+    ERROR: a trimmed pending entry by id, when the consumer claims it, and
+    entries trimmed before a group read them by their number, when it reads
+    past them (``read``). Redis 6.2 keeps no count of the entries a group
+    read, so there the second kind is not reported. Size ``max_stream_len``
+    well above the worst-case backlog: publish rate x (consumer downtime +
+    processing latency + reclaim_min_idle_ms).
   - Pending-entry recovery via XAUTOCLAIM, run at startup and periodically
     from the consumer poll loop (reclaims messages a crashed or stalled
     worker never ACK'd) — subject to the retention caveat above. The
@@ -90,9 +88,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import sys
+import time
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -138,6 +139,53 @@ _MAX_CONNECTIONS = 100
 _CONNECTION_WAIT_S = 20
 # Most of one consumer's pending entries examined per purge_trimmed_pending call.
 _PURGE_SCAN_LIMIT = 1000
+# Least time between two reports of entries trimmed from one stream unread.
+_UNREAD_LOSS_LOG_INTERVAL_S = 10.0
+
+# Counts from the first entry the stream still holds, so what was trimmed before
+# the group existed is not a loss. Only a group that has read nothing is
+# touched: SETID on one a peer already reads would rewind it.
+_COUNT_READS_SCRIPT = """
+for _, reply in ipairs(redis.call('XINFO', 'GROUPS', KEYS[1])) do
+    local group = {}
+    for i = 1, #reply, 2 do group[reply[i]] = reply[i + 1] end
+    if group['name'] == ARGV[1] and group['last-delivered-id'] == '0-0' then
+        local stream = {}
+        reply = redis.call('XINFO', 'STREAM', KEYS[1])
+        for i = 1, #reply, 2 do stream[reply[i]] = reply[i + 1] end
+        if stream['entries-added'] then
+            redis.call('XGROUP', 'SETID', KEYS[1], ARGV[1], '0', 'ENTRIESREAD',
+                       stream['entries-added'] - stream['length'])
+        end
+    end
+end
+return 0
+"""
+
+# Returns how many entries were trimmed before the group read them. Redis 7
+# counts the entries ever added to a stream and those a group read, so entries
+# gone from the front beyond the group's count are lost to it. That needs a lag
+# as long as the whole stream, which spares the busy case XINFO STREAM's copy of
+# two entries. The count is then corrected, so each loss is returned once.
+_UNREAD_LOSS_SCRIPT = """
+for _, reply in ipairs(redis.pcall('XINFO', 'GROUPS', KEYS[1])) do
+    local group = {}
+    for i = 1, #reply, 2 do group[reply[i]] = reply[i + 1] end
+    if group['name'] == ARGV[1] then
+        local lag = group['entries-read'] and group['lag'] or 0
+        if lag == 0 or lag < redis.call('XLEN', KEYS[1]) then return 0 end
+        local stream = {}
+        reply = redis.call('XINFO', 'STREAM', KEYS[1])
+        for i = 1, #reply, 2 do stream[reply[i]] = reply[i + 1] end
+        local gone = stream['entries-added'] - stream['length']
+        if gone <= group['entries-read'] then return 0 end
+        redis.call('XGROUP', 'SETID', KEYS[1], ARGV[1], group['last-delivered-id'],
+                   'ENTRIESREAD', gone)
+        return gone - group['entries-read']
+    end
+end
+return 0
+"""
 
 
 def _env(name: str) -> str | None:
@@ -310,6 +358,9 @@ class RedisStreamsBroker:
             )
         # Set when no setting named a URL, for the error of a failed connection.
         self._url_is_default = False
+        # (stream, group) -> entries trimmed unread and not yet logged / last log.
+        self._unread_lost: Counter[tuple[str, str]] = Counter()
+        self._unread_lost_logged_at: dict[tuple[str, str], float] = {}
         self._stream_prefix = stream_prefix
         self._consumer_group = consumer_group or _DEFAULT_GROUP
         self._max_stream_len = _positive_int(
@@ -397,6 +448,17 @@ class RedisStreamsBroker:
             if "BUSYGROUP" not in str(exc):
                 raise
             logger.debug("consumer group %r already exists on %s", group_name, stream)
+            return
+        try:
+            await self._client.eval(_COUNT_READS_SCRIPT, 1, stream, group_name)
+        except Exception as exc:
+            logger.warning(
+                "could not start counting the entries group %r reads from %s; entries trimmed "
+                "before its first read will not be reported: %s",
+                group_name,
+                stream,
+                exc,
+            )
 
     async def read(
         self,
@@ -416,9 +478,19 @@ class RedisStreamsBroker:
         leaves the entries it never reached uncharged: the reclaim that hands
         one over is its first delivery. A crash between the two calls, or a
         reset that fails (logged), leaves them charged one delivery each.
+
+        Entries trimmed from the stream before the group could read them are
+        looked for first (Redis 7) and logged at ERROR.
         """
         stream = self._stream_name(target)
         group_name = group or self._consumer_group
+        try:
+            lost = await self._client.eval(_UNREAD_LOSS_SCRIPT, 1, stream, group_name)
+            self._unread_lost[(stream, group_name)] += int(lost)
+        except Exception as exc:
+            # A broker that is down fails the read below as well, which reports it.
+            logger.debug("could not look for entries trimmed unread on %s: %s", stream, exc)
+        self._log_unread_lost(stream, group_name)
         messages = await self._read_client.xreadgroup(
             group_name, consumer, {stream: ">"}, count=count, block=block_ms
         )
@@ -453,6 +525,25 @@ class RedisStreamsBroker:
                     exc_info=True,
                 )
         return messages
+
+    def _log_unread_lost(self, stream: str, group: str) -> None:
+        """Report entries trimmed unread, summed up while they keep being lost."""
+        key = (stream, group)
+        now = time.monotonic()
+        due_at = self._unread_lost_logged_at.get(key, -math.inf) + _UNREAD_LOSS_LOG_INTERVAL_S
+        if self._unread_lost[key] <= 0 or now < due_at:
+            return
+        self._unread_lost_logged_at[key] = now
+        logger.error(
+            "at least %d event(s) on %s were trimmed from the stream before group %r read them "
+            "and are permanently lost (more than max_stream_len=%d were published while its "
+            "workers were down or behind; raise max_stream_len or MODULITH_STREAM_MAXLEN above "
+            "the longest backlog, or run more workers)",
+            self._unread_lost.pop(key),
+            stream,
+            group,
+            self._max_stream_len,
+        )
 
     async def ack(self, target: str, message_id: str, group: str | None = None) -> None:
         """XACK a successfully-processed message so it stops being redelivered."""

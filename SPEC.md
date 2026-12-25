@@ -959,13 +959,14 @@ Retention caveat: `max_stream_len` / `MODULITH_STREAM_MAXLEN` is enforced via
 `XADD MAXLEN ~`, which trims by stream length alone and is blind to
 consumer-group pending state — an undersized cap lets a publish burst silently
 trim entries that were delivered but never ACK'd (permanently losing them
-despite the XAUTOCLAIM recovery path) or never delivered at all. Only a trimmed
-pending entry is reported: the consumer logs it at ERROR level (via
+despite the XAUTOCLAIM recovery path) or never delivered at all. Both losses are
+logged at ERROR level. The consumer reports a trimmed pending entry by its id (via
 XAUTOCLAIM's deleted-ids element on Redis 7; on Redis 6.2, which answers with a
 nil row and no id, it finds the entry through the pending list, confirms with
 XRANGE that it is gone, and acknowledges it before logging). An entry trimmed
-before a consumer group read it is not in that group's pending list, so its
-loss is not reported.
+before a consumer group read it is not in that group's pending list; the broker
+reports how many there were when the group next reads. That needs Redis 7, which
+counts the entries a group has read: on Redis 6.2 this loss is not reported.
 Size `max_stream_len` well above the worst-case backlog (publish rate ×
 consumer downtime/latency). The dead-letter stream is likewise bounded
 (`dlq_max_stream_len`, default 10× `max_stream_len`) and best-effort, not a

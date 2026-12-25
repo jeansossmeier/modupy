@@ -30,7 +30,12 @@ import pytest
 
 from modulith import ConfigurationError, event, externalized
 from modulith._consumer import BrokerConsumer, consumer_targets
-from modulith.adapters.redis_broker import RedisStreamsBroker, modulith_register_brokers
+from modulith.adapters.redis_broker import (
+    _COUNT_READS_SCRIPT,
+    _UNREAD_LOSS_SCRIPT,
+    RedisStreamsBroker,
+    modulith_register_brokers,
+)
 from modulith.brokers import BrokerRegistry
 from modulith.event_bus import InMemoryEventBus
 from modulith.serializers import JsonEventSerializer
@@ -144,7 +149,7 @@ class FakeRedis:
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> int:
         self.eval_calls.append((script, numkeys, keys_and_args))
-        return 1
+        return 0 if script == _UNREAD_LOSS_SCRIPT else 1
 
     async def aclose(self) -> None:
         self.closed = True
@@ -814,6 +819,8 @@ class StatefulFakeRedis:
         """
         if "XAUTOCLAIM" in script:
             return await self._claim_one(*keys_and_args)
+        if script in (_COUNT_READS_SCRIPT, _UNREAD_LOSS_SCRIPT):
+            return 0  # the fake keeps no count of the entries a group read
         assert "XCLAIM" in script and "XPENDING" in script, "fake only models renew_claim"
         args = [a.decode() if isinstance(a, bytes) else str(a) for a in keys_and_args]
         if "for i" in script:
@@ -2193,6 +2200,65 @@ async def test_integration_a_large_max_stream_len_still_dead_letters(
         assert [f[b"data"] for _id, f in dead] == [b'{"n": 1}']
         pending = await redis_client.xpending(f"{redis_key_prefix}.{stream}", "itest")
         assert pending["pending"] == 0
+    finally:
+        await broker.close()
+
+
+@event
+@dataclass(frozen=True)
+class Backlogged:
+    n: int
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("group_existed", [True, False])
+async def test_integration_events_trimmed_before_the_module_read_them_are_reported(
+    redis_url, redis_key_prefix, caplog, group_existed: bool
+) -> None:
+    """1000 events for a stream capped near 100 while the module is down. What a
+    module's first start finds already gone was never meant for it."""
+    broker = RedisStreamsBroker(url=redis_url, stream_prefix=redis_key_prefix, max_stream_len=100)
+    target = f"{__name__}.Backlogged"
+    serializer = JsonEventSerializer(allowed_event_types=[Backlogged])
+    received: list[int] = []
+
+    async def handler(evt: Backlogged) -> None:
+        received.append(evt.n)
+
+    bus = InMemoryEventBus()
+    bus.register(Backlogged, handler)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=serializer,
+        consumer_name="c1",
+        group="g",
+        targets=[target],
+        poll_block_ms=50,
+    )
+    try:
+        if group_existed:
+            await broker.ensure_group(target, "g")
+        for n in range(1000):
+            await broker.publish(
+                target, serializer.serialize(Backlogged(n)), {"event_type": target}
+            )
+        with caplog.at_level("ERROR"):
+            await consumer.start()
+            async with asyncio.timeout(20):
+                while 999 not in received:
+                    await asyncio.sleep(0.02)
+            await consumer.stop()
+
+        errors = [r.getMessage() for r in caplog.records]
+        if not group_existed:
+            assert errors == []
+            return
+        [error] = errors
+        lost = re.match(r"at least (\d+) event\(s\) on \S+ were trimmed from the stream", error)
+        assert lost is not None, error
+        assert int(lost[1]) + len(received) == 1000
+        assert "permanently lost" in error and "max_stream_len=100" in error
     finally:
         await broker.close()
 
