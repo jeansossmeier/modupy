@@ -13,22 +13,95 @@ modupy helps you build a Python backend as a **modular monolith**: one codebase,
 On day one it is a plain FastAPI app.
 As your company grows, the same code runs one process per module, scales the busy parts, keeps events safe in your database, and splits a module off into its own service.
 Your events, listeners and module structure stay the same at every step.
-The outbox needs a few lines of session wiring, and splitting what modules share, such as tables, in-memory state and direct calls into another module, is your job.
+The outbox needs a `transaction()` around each write, and splitting what modules share, such as tables, in-memory state and direct calls into another module, is your job.
 
-**Building an AI product?** Your LangGraph, CrewAI or LangChain code is Python, so it can live in the same codebase as the rest of your backend, as modules beside your business code, with no second service just for the AI.
-When an AI feature misbehaves, `modulith run --topology processes` gives its module a process of its own without changing its code, as long as it follows the [layout below](#lay-out-your-project), and the rest of the app keeps answering: [measured here](#keep-a-misbehaving-ai-feature-from-taking-the-api-down).
+**Building an AI product?** Your LangGraph, CrewAI or LangChain code lives in the same codebase, as modules beside your business code, with no second service just for the AI.
+When a model hangs or crashes, its module can run in a process of its own, and the rest of the app keeps answering: [measured here](#keep-a-misbehaving-ai-feature-from-taking-the-api-down).
 modupy is not an AI framework; it is the backend your AI framework runs in.
 
-```bash
-pip install 'modupy[fastapi,cli]'
-```
-
-modupy installs the `modulith` package, so you `import modulith`, run the `modulith` command and configure `[tool.modulith]`.
-`pip install modulith` installs an unrelated project.
-
-[Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
+[See it work](#see-it-work) · [Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
 
 > Pre-1.0 alpha: breaking changes can land in 0.x releases. See [Status](#status).
+
+## See it work
+
+Start a project and run it. Without uv, `pip install 'modupy[cli]'` and `modulith init myapp` do the same, and `init` prints the commands that follow:
+
+```bash
+uvx --from 'modupy[cli]' modulith init myapp --install
+cd myapp
+uv run modulith dev myapp.main:app
+```
+
+That is a FastAPI app with three modules, their tests, and a [skill](#keep-ai-coding-assistants-inside-the-lines) that teaches your AI assistant modupy.
+Place an order at `http://127.0.0.1:8000/docs`, and the terminal shows where it went:
+
+```text
+event:    OrderCreated from orders → inventory.reserve <1 ms, payments.charge 1 ms
+event:      PaymentReceived from payments → orders.on_payment <1 ms
+```
+
+`orders` imports neither `payments` nor `inventory`. `modulith events` maps who is connected to whom, without running anything:
+
+```bash
+$ modulith events
+OrderCreated  myapp/contracts/events.py:8
+  from  orders     create_order  myapp/orders/__init__.py:12
+  to    inventory  reserve       myapp/inventory/__init__.py:12
+  to    payments   charge        myapp/payments/__init__.py:7
+
+PaymentReceived  myapp/contracts/events.py:14
+  from  payments   charge        myapp/payments/__init__.py:8
+  to    orders     on_payment    myapp/orders/__init__.py:21
+
+2 events, all connected
+```
+
+Say someone, or an AI assistant, fixes a bug in `payments` with `from myapp.orders import _orders`. `modulith verify` exits 1, so CI stops it:
+
+```bash
+$ modulith verify
+
+payments:
+  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API. orders exposes create_order, is_fulfilled, router. If that is not enough, add a public function to myapp/orders/__init__.py.  (myapp/payments/__init__.py:1)
+
+1 error(s), 0 warning(s) (4 modules, 6 files)
+```
+
+When events must survive a crash, publish them [inside your database transaction](#2-never-lose-an-event):
+
+```python
+async def create_order(customer_id: str) -> str:
+    order_id = str(uuid4())
+    async with transaction(sessionmaker) as session:
+        session.add(Order(id=order_id, customer_id=customer_id))
+        await publish(OrderCreated(order_id=order_id))
+    return order_id  # the order and its event were committed together
+```
+
+A listener that fails is retried, and `modulith outbox log` tells what happened to one order:
+
+```bash
+$ modulith outbox log 3fc57bc8-3263-4258-9495-e2b208fb8006
+2026-12-25T19:05:53+00:00  11s ago  OrderCreated  myapp.payments.charge    delivered in 0.146s
+2026-12-25T19:05:53+00:00  11s ago  OrderCreated  myapp.inventory.reserve  delivered in 7.784s after 1 failed attempt(s)
+2 publication(s): 2 delivered
+```
+
+Before a deploy, `modulith doctor` says what would go wrong, and what to type:
+
+```bash
+$ modulith doctor
+modulith doctor — myapp (topology single, broker memory, outbox postgres)
+
+✗ outbox health — the outbox database sqlite+aiosqlite:///myapp.db does not exist yet
+    → modulith migrate
+
+✓ modules — 4 found: contracts, inventory, orders, payments
+✓ boundary health — 0 violation(s)
+...
+overall: error (1 error)
+```
 
 ## Why modupy
 
@@ -56,7 +129,7 @@ That matters most for AI features, where nobody knows in advance which one will 
 |---|---|---|
 | ships its first version | nothing: `uvicorn myapp.main:app` | one process, zero infrastructure |
 | adds engineers and teams | [`modulith verify`](#1-keep-modules-independent) in CI | boundaries nobody breaks by accident |
-| can't afford to lose data | [`outbox = "postgres"`](#2-never-lose-an-event), your database URL and a session around each write | events saved with your data, retried, and kept as dead letters if they keep failing |
+| can't afford to lose data | [`outbox = "postgres"`](#2-never-lose-an-event), your database URL and a `transaction()` around each write | events saved with your data, retried, and kept as dead letters if they keep failing |
 | sees one feature get busy | [`--topology processes`](#3-give-busy-modules-their-own-processes) plus a worker count | one process per module, and more of them for the busy one |
 | outgrows one server | [`broker = "redis-streams"`](#4-spread-across-machines) | events that travel between machines |
 | gives a team its own service | [`modulith extract <module>`](#5-split-off-a-service) | a standalone service built from one module |
@@ -106,7 +179,7 @@ Restart `modulith dev` after adding a module: modupy looks for modules once, at 
 
 The listener does not change in any of these setups:
 
-- **With the outbox on** and the order published inside its database session ([step 2](#2-never-lose-an-event)), the note is written after the order commits, in the background, so placing an order stays fast. A failed model call is retried with backoff, up to 10 attempts by default, then kept as a dead letter. `modulith outbox dead-letter --retry-all` replays it by running the listener inside that command, so run it where your model credentials are.
+- **With the outbox on** and the order published inside `transaction()` ([step 2](#2-never-lose-an-event)), the note is written after the order commits, in the background, so placing an order stays fast. A failed model call is retried with backoff, up to 10 attempts by default, then kept as a dead letter. `modulith outbox dead-letter --retry-all` replays it by running the listener inside that command, so run it where your model credentials are.
 - **In its own processes** ([step 3](#3-give-busy-modules-their-own-processes)), a slow model cannot hold up your API, and `assistant = 4` under `[tool.modulith.workers]` gives the assistant four of them. There the broker retries a failed call instead, 5 times by default, and keeps its dead letters itself.
 - **As its own service** ([step 5](#5-split-off-a-service)), `modulith extract assistant` gives it its own deploys, scaling and model API keys, or hands it to another team, while the rest of the app keeps publishing the same events.
 
@@ -116,20 +189,8 @@ With the outbox or a broker, events are delivered at least once, so make listene
 ### Keep AI coding assistants inside the lines
 
 Coding assistants write code fast, and they import whatever makes it work.
-Say one fixes a bug in `payments` by adding `from myapp.orders import _orders`:
-
-```bash
-$ modulith verify
-
-payments:
-  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API. orders exposes create_order, is_fulfilled, router. If that is not enough, add a public function to myapp/orders/__init__.py.  (myapp/payments/__init__.py:1)
-
-1 error(s), 0 warning(s) (4 modules, 6 files)
-```
-
-It exits with code 1, so CI fails.
-Add it to your agent's instructions (`AGENTS.md`, `CLAUDE.md`) and the agent can catch the mistake before you see it.
-Small modules with a public API also keep the context an assistant needs small. `modulith events` tells it, and you, who publishes each event and who listens, and `modulith docs` draws Mermaid diagrams of how your modules connect.
+Tell yours to run `modulith verify` after each change (in `AGENTS.md` or `CLAUDE.md`), and it catches the private import [shown above](#see-it-work) before you see it.
+Small modules with a public API also keep the context it needs small, and `modulith events` tells it who publishes an event and who listens before it changes one.
 
 An assistant that has never seen modupy guesses at its API.
 modupy ships an [Agent Skill](https://agentskills.io) that teaches it: modules and contracts, the outbox, processes and brokers, deployment, testing, configuration and the CLI, with recipes, troubleshooting and a guide to adopting modupy in existing code.
@@ -323,13 +384,6 @@ $ curl -sX POST localhost:8000/orders \
 
 The order fanned out through events: `payments` charged it and published `PaymentReceived`, which marked it fulfilled, while `inventory` reserved the stock.
 
-Start it with `modulith dev myapp.main:app` instead of `uvicorn`, and the terminal says so, one line per event, with what failed and how long each listener took:
-
-```text
-event:    OrderCreated from orders → inventory.reserve 2 ms, payments.charge 14 ms
-event:      PaymentReceived from payments → orders.on_payment 1 ms
-```
-
 ```bash
 $ curl -s localhost:8000/orders/ord-1/fulfilment
 {"order_id":"ord-1","fulfilled":true}
@@ -351,10 +405,9 @@ The core alone, `pip install modupy`, has one dependency: `pluggy`.
 
 ### Lay out your project
 
-`modulith init myapp` writes the example above and its tests into a new `myapp` directory, ready to run, with a `.gitignore` and the AI skill, and `modulith init myapp .` writes them into the current directory, such as a fresh repository.
-With uv there is nothing to install first: `uvx --from 'modupy[cli]' modulith init myapp --install` writes the project and its `.venv`, and `uv run` starts everything in it, as in `uv run modulith dev myapp.main:app`.
-`--empty` leaves out the sample modules, `--install` creates `.venv` with the dependencies (`uv sync` when uv is installed, else pip), `--ci github` adds a GitHub Actions workflow that runs `modulith verify`, pytest and ruff, at the top of the repository also when the project is a directory in it, and `--no-skill` skips the skill.
-`modulith add module billing` then adds a module: its package with a router, a test, and the router's mount in `main.py`, where your own routes stay as they are.
+`modulith init myapp` writes the example above and its tests into a new `myapp` directory, and `modulith init myapp .` into the current one, such as a fresh repository.
+`--install` creates `.venv` with the dependencies, `--empty` leaves out the sample modules, and `--ci github` adds a workflow that runs `modulith verify`, pytest and ruff.
+`modulith add module billing` then adds a module with a router and a test, and mounts the router in `main.py`.
 To lay a project out yourself:
 
 ```text
@@ -382,7 +435,7 @@ Four rules keep this working:
 - Every module is a package with an `__init__.py`, and its `@listener` functions must be imported from there (for example `from . import handlers`) so they register. `modulith verify` fails on a file with listeners that nothing imports, and prints the import to add.
 - Names that start with `_` are private to their module.
 - A module with routes re-exports its `router` from `__init__.py`, because a module running in its own process serves exactly that `router` under `/<module>`. A listener-only module like `payments` needs none.
-- A check every route of a module needs, such as a login check or a rate limit, goes on that module's own `router`: `APIRouter(dependencies=[Depends(require_user)])`. A module in its own process serves its routes without `main.py`'s middleware, exception handlers and `dependencies`, including the ones `main.py` passes to `include_router`. Under the process topology, `modulith run` and `modulith dev` name each of these in a startup warning, but only moving the check onto the router makes it run. A module's `router` is public there even when `main.py` leaves it out, and the same startup check names such routes, the URLs that stop answering and WebSocket routes, which the proxy does not forward. App-wide middleware such as CORS goes in a proxy in front of modupy.
+- A check every route of a module needs, such as a login check or a rate limit, goes on that module's own `router`: `APIRouter(dependencies=[Depends(require_user)])`. A module in its own process never runs `main.py`, so no middleware, exception handler or `dependencies=` set up there protects it. `modulith run` and `modulith dev` name each of these [in a startup warning](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology), but only moving the check onto the router makes it run.
 
 The CLI finds your package through `pyproject.toml`, and one pytest setting lets your tests import it:
 
@@ -398,8 +451,11 @@ pythonpath = ["."]
 ### Run it
 
 ```bash
-uvicorn myapp.main:app --reload
+modulith dev myapp.main:app
 ```
+
+It restarts on every change and prints one line per published event.
+It is a layer over `uvicorn myapp.main:app --reload`, which runs the same app without those lines.
 
 Check the boundaries:
 
@@ -502,32 +558,58 @@ Single-process `modulith dev` only warns, so a violation never stops your dev se
 
 ### 2. Never lose an event
 
-The outbox writes each event you publish inside a database session into the same transaction as your data.
+The outbox writes each event you publish inside a `transaction()` block into the same database transaction as your data.
 If the transaction rolls back, the event is gone too; if the process crashes after the commit, the event is still there and is delivered after the app restarts.
-A `publish()` outside a session is delivered directly and saves nothing, so the `transaction()` block below is required; modupy logs one WARNING per event type published without it.
-With `auto_discover = false` the store is not bound at bootstrap: call `outbox.configure()` yourself, or a publish inside a session is also delivered directly, with one logged WARNING per process.
 
 ![One commit saves the order and one event_publications row per listener; after the commit each listener runs in the background, and a failing one is retried, then dead-lettered](https://github.com/jeansossmeier/modupy/raw/main/docs/images/outbox.svg)
 
 ```bash
-pip install 'modupy[postgres]'   # for MySQL or SQLite, use 'modupy[database]'
+pip install 'modupy[database]'   # MySQL and SQLite; for Postgres, 'modupy[postgres]'
 ```
 
 ```toml
 [tool.modulith]
-outbox = "postgres"                              # the SQL outbox: Postgres, MySQL or SQLite
-outbox_url = "postgresql+asyncpg://app@db/app"   # your business database, or MODULITH_OUTBOX_URL
+package = "myapp"
+outbox = "postgres"                           # the SQL outbox: Postgres, MySQL or SQLite
+outbox_url = "sqlite+aiosqlite:///myapp.db"   # the database your app writes to, such as
+                                              # "postgresql+asyncpg://app@db/app"; or MODULITH_OUTBOX_URL
 ```
 
 ```bash
 modulith migrate   # creates the outbox tables in that database
 ```
 
-If your app has its own Alembic migrations, `--autogenerate` leaves these
-tables alone. Before Alembic 1.18, add `import modulith` to your `env.py` first,
-or it drops them together with every undelivered event.
+If your app has its own Alembic migrations, `--autogenerate` leaves these tables alone.
+Before Alembic 1.18, add `import modulith` to your `env.py` first, or it drops them together with every undelivered event.
 
-Publish inside your transaction:
+Your tables stay yours. A module that has none yet starts with a model and a sessionmaker:
+
+```python
+# myapp/orders/_storage.py, a new file
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+engine = create_async_engine("sqlite+aiosqlite:///myapp.db")  # the database of outbox_url
+sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Order(Base):
+    __tablename__ = "orders_order"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    customer_id: Mapped[str]
+
+
+async def create_tables() -> None:  # until you have migrations of your own
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+```
+
+Publish inside your transaction. In `orders`, this replaces the in-memory `_orders` and `create_order`; the rest of the file stays:
 
 ```python
 # in myapp/orders/__init__.py
@@ -537,19 +619,22 @@ from modulith import publish
 from modulith.builtin.outbox import transaction
 
 from myapp.contracts.events import OrderCreated
+from myapp.orders._storage import Order, sessionmaker
+from myapp.orders._storage import create_tables as create_tables  # for main.py
 
 
 async def create_order(customer_id: str) -> str:
     order_id = str(uuid4())
-    async with transaction(sessionmaker) as session:  # your SQLAlchemy async sessionmaker
-        session.add(Order(id=order_id, customer_id=customer_id))  # your model
+    async with transaction(sessionmaker) as session:
+        session.add(Order(id=order_id, customer_id=customer_id))
         await publish(OrderCreated(order_id=order_id))
     return order_id  # the order and its event were committed together
 ```
 
 With a sync sessionmaker, write `with transaction(sessionmaker) as session:` and call `publish_sync()`.
+A `publish()` outside such a block saves nothing: it is delivered directly, and modupy logs one WARNING per event type.
 
-And start the outbox with your app:
+And start the outbox with your app, keeping its `include_router()` lines:
 
 ```python
 # in myapp/main.py
@@ -559,9 +644,12 @@ from fastapi import FastAPI
 from modulith import bootstrap
 from modulith.builtin import outbox
 
+from myapp.orders import create_tables
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await create_tables()
     bootstrap()
     outbox.start()  # also retries what a crash left behind, once the dead process's lease ends
     yield
@@ -571,11 +659,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 ```
 
+Listeners now run after the commit, in the background, so a test waits for the event instead of reading the result at once ([Cookbook](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#9-test-an-event-flow-with-the-pytest-plugin)).
+Delivery is at least once, so make listeners safe to run twice.
+
 Watch delivery, and fix it when a listener keeps failing:
 
 ```bash
 modulith outbox status                    # incomplete, completed and dead-lettered counts
-modulith outbox log ord-1                 # what happened to one order, listener by listener
+modulith outbox log <order id>            # what happened to one order, listener by listener
 modulith outbox dead-letter --retry-all   # replay the events whose listeners gave up
 ```
 
@@ -636,10 +727,13 @@ The rest of the app keeps publishing the same events through the broker, and the
 ### 6. Run it in production
 
 ```bash
+modulith doctor                             # can it start, do the broker and the outbox answer; exits 1 if not
+modulith events --update-schemas            # records every event's fields: commit the file, and verify guards them
 modulith k8s-manifest --image myapp:1.0.0   # a Deployment and a Service per module, plus one Ingress
 modulith openapi --output openapi.json      # one OpenAPI spec covering every module
-modulith doctor                             # what is wrong with the setup, and how to fix it
 ```
+
+Events that wait in the outbox or a broker outlive a deploy, so once you commit `.modulith-schemas.json`, `modulith verify` fails on a change to an event that those could not survive, and says how to make it safely.
 
 `k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines).
 Install `modupy[otel]` and configure an OpenTelemetry tracer provider, and every publish and every listener call gets a span.
@@ -682,37 +776,37 @@ Every single-value setting under `[tool.modulith]` can also come from an environ
 
 | Command | What it does | When you use it |
 |---|---|---|
-| `modulith init myapp` | writes the quickstart project, with its tests, a `.gitignore` and the AI skill, into a new `myapp` directory, or with `.` into the current one; `--empty` without the sample modules, `--install` with a ready `.venv`, `--ci github` with a CI workflow | starting a project |
-| `modulith add module billing` | adds a module with a router and its test, and mounts the router in `main.py` | growing a project |
-| `modulith skill install` | copies the modupy skill for AI coding assistants into `.claude/skills` and `.agents/skills` | starting a project, and after each upgrade |
-| `modulith dev myapp.main:app` | runs with auto-reload, also with `--topology processes`, prints boundary warnings at startup, and one line per published event: which listeners ran, how long they took, what failed (`--no-events` turns that off) | local development |
+| `modulith init myapp` | writes the quickstart project into a new directory | starting a project |
+| `modulith add module billing` | adds a module with a router and a test, and mounts it in `main.py` | growing a project |
+| `modulith skill install` | gives AI coding assistants the modupy skill | once, and after each upgrade |
+| `modulith dev myapp.main:app` | runs with auto-reload and prints one line per event | local development |
+| `modulith events` | shows who publishes each event, who listens, and what is not connected; name an event or a module to see only that | finding your way, before changing an event |
+| `modulith events --update-schemas` | records the fields of every event, so `verify` can guard them | once you use the outbox or a broker |
+| `modulith info` | shows the detected package, modules and settings | finding your way |
+| `modulith verify` | checks module boundaries, listeners nothing imports and recorded events | CI, and AI agents |
+| `modulith doctor` | says whether the app can start, the broker and the outbox answer, and how healthy both are | before a deploy, in incidents |
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
-| `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module; `--json` for scripts | CI, and AI agents |
-| `modulith info` | shows the detected package, modules and settings; `--json` for scripts | finding your way |
-| `modulith events` | shows who publishes each event, who listens to it, and what is not connected; name an event or a module to see only that, or add `--json` | finding your way, and before you change an event |
-| `modulith events --update-schemas` | records every event's fields in `.modulith-schemas.json`; commit it, and `verify` fails on a change that events already stored cannot survive | once you use the outbox or a broker |
-| `modulith docs` | writes Mermaid diagrams and a page per module to `docs/modulith`, drawn from the events and imports in the code | onboarding |
-| `modulith doctor` | says whether `modulith run` can start with this configuration, whether the broker and the outbox database answer, and how healthy the boundaries and events are; `--json` for scripts | before a deploy, in reviews and incidents |
-| `modulith migrate` | creates the outbox and database-broker tables | deploying |
+| `modulith migrate` | creates or updates the outbox and database-broker tables | deploying, and after each upgrade |
+| `modulith outbox log [text]` | shows what happened to recent events, or to those of one order, event or listener | support and incidents |
 | `modulith outbox status` | counts incomplete, completed and dead-lettered events | operations |
-| `modulith outbox log [text]` | shows what happened to recent events, or to those about one order id, event or listener: delivered, pending, failing or dead-lettered, with the last error | support and incidents |
-| `modulith outbox failing` | lists events that are failing but not yet dead-lettered, with their last error and next retry time | incidents |
-| `modulith outbox dead-letter` | lists dead-lettered events, or replays them with `--retry-all` and says how each went; `--event` and `--listener` narrow both | incidents |
-| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group); `--json` for scripts | incidents |
+| `modulith outbox failing` | lists events still being retried, with their last error | incidents |
+| `modulith outbox dead-letter` | lists the events whose listeners gave up; `--retry-all` replays them, `--event` and `--listener` narrow it | incidents |
+| `modulith outbox retry <id>` | retries one publication now | incidents |
+| `modulith outbox purge --older-than 30d` | deletes old completed rows | maintenance |
+| `modulith broker dead-letter` | the same for deliveries a broker gave up on | incidents |
 | `modulith broker drop-group <group>` | removes a retired module's consumer group | operations |
+| `modulith docs` | draws your modules and events as Mermaid diagrams in `docs/modulith` | onboarding |
 | `modulith extract <module>` | turns one module into a standalone service | splitting a service off |
 | `modulith k8s-manifest` | writes Kubernetes manifests, one Deployment per module | deploying |
 | `modulith openapi` | merges every module's API into one OpenAPI file | API portals and clients |
-| `modulith audit` | assesses an existing codebase and writes `MIGRATION.md`; an existing file is replaced only with `--force`, and `--output -` prints the report | adopting modupy |
+| `modulith audit` | proposes modules for an existing codebase | adopting modupy |
 
-Commands that inspect your modules find your package through `[tool.modulith].package`, else `[project].name`.
-`disabled_rules = ["use-contracts"]` under `[tool.modulith.verify]` turns off boundary rules by their rule name, whether a built-in rule or one a plugin contributes, in `verify`, `doctor` and the `strict_boundaries` startup check; `parse-error` cannot be turned off.
-`# modulith: ignore[<rule>]` at the end of a line turns one rule off for that line, in the same three places.
-Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules, `verify` included, so run them only on code you trust and where your app's dependencies are installed.
-`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
-With `strict_boundaries = true`, `run --topology processes`, `dev --topology=processes` and `info` fail on warnings too; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
-`verify` exits 0 on warnings either way: add `--fail-on-warnings` in CI.
-Exit codes: 0 for success, 1 for violations or bad input, 2 for an internal error or a CLI usage error.
+`modulith <command> --help` lists every option.
+
+- **For scripts**, `verify`, `doctor`, `info`, `events` and the lists of `outbox` and `broker` take `--json`: one JSON document on stdout, notes on stderr.
+- **Exit codes** are 0 for success, 1 for violations or bad input, and 2 for an internal error or a mistyped option. Warnings pass; `verify --fail-on-warnings` fails on them too.
+- **Commands import your modules**, except `init`, `add module`, `skill install`, `audit` and `migrate`, so run them on code you trust, where your app's dependencies are installed.
+- **To turn a rule off**, end the line with `# modulith: ignore[<rule>]`, or list it in `disabled_rules` under `[tool.modulith.verify]` for the whole project.
 
 ## Examples
 
@@ -753,7 +847,7 @@ modupy is inspired by [Spring Modulith](https://spring.io/projects/spring-moduli
 
 modupy is a **pre-1.0 alpha**: breaking changes may land in 0.x minor releases, and each one is listed in [CHANGELOG.md](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md).
 The core, the transactional outbox, the tooling and the process-per-module runtime are code-complete and pass `pytest`, `mypy --strict` and `ruff`; more adapters follow after 1.0, as users ask for them ([ROADMAP.md](https://github.com/jeansossmeier/modupy/blob/main/ROADMAP.md)).
-Every pull request and every push to `main` runs more than 2,600 hermetic tests on Python 3.11, 3.12, 3.13 and 3.14 (Linux, with the SHM broker also on macOS and Windows), plus more than 140 integration tests against real Postgres, MySQL and Redis containers, which include every example README run from the built wheel.
+Every pull request and every push to `main` runs more than 5,000 hermetic tests on Python 3.11, 3.12, 3.13 and 3.14 (Linux, with the SHM broker also on macOS and Windows), plus more than 300 integration tests against real Postgres, MySQL and Redis containers, which include every example README run from the built wheel.
 [STABILITY.md](https://github.com/jeansossmeier/modupy/blob/main/docs/STABILITY.md) states what stays stable across 0.x releases.
 
 ## Documentation

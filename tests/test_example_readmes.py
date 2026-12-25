@@ -262,7 +262,7 @@ RUNBOOKS: dict[str, tuple[Section, ...]] = {
                 Step(CURL_POST),
                 Step("curl -s localhost:8000/orders/ord-1/fulfilment"),
                 Step("curl -s localhost:8000/inventory/ord-1"),
-                Step("uvicorn myapp.main:app --reload", serve=True),
+                Step("modulith dev myapp.main:app", serve=True),
             ),
         ),
         Section(
@@ -1473,7 +1473,7 @@ def test_quickstart_runbook_flags_serves_and_eventual_reads() -> None:
 
     assert [s.command for s in steps if s.serve] == [
         "uvicorn myapp.main:app",
-        "uvicorn myapp.main:app --reload",
+        "modulith dev myapp.main:app",
         "modulith run myapp.main:app --topology=processes",
     ]
     processes = next(s for s in RUNBOOKS["quickstart"] if s.name.startswith("Run the same code"))
