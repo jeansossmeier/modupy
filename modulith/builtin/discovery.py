@@ -20,6 +20,7 @@ import pkgutil
 from types import ModuleType
 
 from modulith import ConfigurationError, ModuleInfo, hookimpl
+from modulith.config import _find_pyproject
 
 logger = logging.getLogger("modulith.discovery")
 
@@ -53,6 +54,17 @@ def import_application_package(app_package: str) -> ModuleType:
     try:
         return importlib.import_module(app_package)
     except (Exception, SystemExit) as exc:
+        named = all(part.isidentifier() for part in app_package.split("."))
+        if not named or (
+            isinstance(exc, ModuleNotFoundError) and f"{app_package}.".startswith(f"{exc.name}.")
+        ):
+            # The package is not there, so the traceback would show no line of it.
+            reason = _reason(exc) if named else "that is not the name of a Python package"
+            raise ConfigurationError(
+                f"the application package {app_package!r} failed to import ({reason}). Set "
+                "[tool.modulith].package or MODULITH_PACKAGE to the name your code is imported "
+                f"by.{_packages_here()}"
+            ) from exc
         # Deliberately broad: a NameError inside the app's __init__ must fail
         # exactly like a missing package (ImportError) — but LOUDLY.
         # Returning [] here would make `modulith verify`
@@ -65,6 +77,20 @@ def import_application_package(app_package: str) -> ModuleType:
             "verified until it imports — fix the error above (full traceback "
             "logged) or correct [tool.modulith].package / MODULITH_PACKAGE."
         ) from exc
+
+
+def _packages_here() -> str:
+    """The packages beside the project's pyproject.toml, for someone who named another."""
+    pyproject = _find_pyproject()
+    if pyproject is None:
+        return ""
+    found = sorted(
+        path.parent.name
+        for pattern in ("*/__init__.py", "src/*/__init__.py")
+        for path in pyproject.parent.glob(pattern)
+        if path.parent.name not in {"tests", "test"}
+    )
+    return f" Packages in {pyproject.parent}: {', '.join(found)}." if found else ""
 
 
 @hookimpl

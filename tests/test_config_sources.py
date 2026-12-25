@@ -258,9 +258,9 @@ def test_a_key_of_the_verify_table_that_nothing_reads_is_reported(tmp_path: Path
 @pytest.mark.parametrize(
     ("variable", "note"),
     [
-        ("MODULITH_TOPOLGY", "Did you mean 'MODULITH_TOPOLOGY'?"),
-        ("MODULITH_STRICT_BOUNDARY", "Did you mean 'MODULITH_STRICT_BOUNDARIES'?"),
-        ("MODULITH_BROKR", "Did you mean 'MODULITH_BROKER'?"),
+        ("MODULITH_TOPOLGY", "{near} 'MODULITH_TOPOLOGY'?"),
+        ("MODULITH_STRICT_BOUNDARY", "{near} 'MODULITH_STRICT_BOUNDARIES'?"),
+        ("MODULITH_BROKR", "{near} 'MODULITH_BROKER'?"),
         (
             "MODULITH_OWN_PROCESS",
             "set own_process under [tool.modulith] in pyproject.toml; no variable is read for it.",
@@ -287,6 +287,7 @@ def test_a_variable_that_changes_nothing_is_reported(
     with caplog.at_level(logging.WARNING, logger="modulith.config"):
         load_configuration()
 
+    note = note.format(near="modupy reads no such variable. Did you mean")
     assert [r.getMessage() for r in caplog.records] == [f"{variable} is ignored: {note}"]
 
 

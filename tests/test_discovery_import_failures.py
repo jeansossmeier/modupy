@@ -15,6 +15,10 @@ Covers three failure modes of modulith/builtin/discovery.py:
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -232,3 +236,28 @@ def test_commands_see_the_modules_with_auto_discover_off(
 
     assert expected in result.output, result.output
     assert result.exit_code == exit_code, result.output
+
+
+@pytest.mark.parametrize("wrong", ["shopp", "shop.api", "my-shop", "./shop", ""])
+def test_a_wrong_package_name_is_one_line_that_lists_the_packages_there_are(
+    tmp_path: Path, wrong: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(f'[tool.modulith]\npackage = "{wrong}"\n')
+    for package in ("shop", "tests"):
+        (tmp_path / package).mkdir()
+        (tmp_path / package / "__init__.py").write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MODULITH_")}
+
+    result = subprocess.run(
+        [sys.executable, "-m", "modulith", "info"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 1
+    (line,) = result.stderr.splitlines()
+    assert line.startswith(f"error: the application package {wrong!r} failed to import (")
+    assert line.endswith(f"Packages in {tmp_path}: shop.")

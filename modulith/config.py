@@ -1243,7 +1243,8 @@ def unused_settings(cfg: Configuration) -> UnusedSettings:
             if not reason and key in _BROKER_OPTION_KEYS.get(cfg.broker, ()):
                 continue
         else:
-            reason = _did_you_mean(variable, known, cutoff=_VARIABLE_CUTOFF).strip()
+            hint = _did_you_mean(variable, known, cutoff=_VARIABLE_CUTOFF)
+            reason = hint and f"modupy reads no such variable.{hint}"
         if reason:
             notes.append(f"{variable} is ignored: {reason}")
         elif cfg.broker in _BROKER_OPTION_KEYS or not variable.startswith("MODULITH_BROKER_"):
