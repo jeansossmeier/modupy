@@ -29,8 +29,15 @@ from uuid import uuid4
 import modulith
 
 from .brokers import BrokerRegistry, ConsumerRegistry, _split_broker_target
-from .config import Configuration, ConfigurationError, load_configuration
-from .discovery import detect_application_package
+from .config import (
+    Configuration,
+    ConfigurationError,
+    _read_env_vars,
+    _read_pyproject,
+    _validate,
+    load_configuration,
+)
+from .discovery import detect_application_package, find_module_spec
 from .event_bus import InMemoryEventBus, _require_async_handler
 from .manager import create_plugin_manager
 from .types import EventPublication, EventPublishReceipt, ModuleInfo
@@ -209,6 +216,9 @@ class Runtime:
 
         # Caller-supplied overrides via configure(). Applied during boot.
         self._config_overrides: dict[str, Any] = {}
+        # Whether the current bootstrap has resolved the configuration, after
+        # which a configure() call comes too late.
+        self._configuration_read = False
 
         # Populated during _bootstrap().
         self._config: Configuration | None = None
@@ -307,9 +317,11 @@ class Runtime:
     def configure(self, **overrides: Any) -> None:
         """Set configuration overrides. Must be called before bootstrap.
 
-        Checks and records under the lock ``_bootstrap`` reads the overrides
-        under, so a call racing a concurrent first publish either counts or
-        raises; it is never dropped.
+        A bootstrap imports the application package before it reads the
+        overrides, so a call at the top of that package's ``__init__.py`` counts
+        in every process, whichever one starts first. The check and the record
+        share the lock the overrides are read under, so a call racing a
+        concurrent first publish either counts or raises; it is never dropped.
 
         Beyond Configuration fields, one runtime-level kwarg is accepted:
         ``disable_plugins`` — a list/tuple of plugin names to skip at
@@ -318,15 +330,15 @@ class Runtime:
         ``create_plugin_manager(disable=...)``.
         """
         with self._lock:
-            if self._bootstrapping_thread is not None:
-                # The configuration was already resolved in step 1, so the
-                # override would be silently dropped — fail loudly instead.
+            if self._configuration_read:
+                # The override would be silently dropped — fail loudly instead.
                 raise ConfigurationError(
                     "configure() called while modulith is bootstrapping (from "
                     "module import code or a plugin hook). Configuration is "
-                    "already resolved at this point — call configure() at "
-                    "application startup, before the first @listener "
-                    "registration or publish() call."
+                    "already resolved at this point — call configure() at the top "
+                    "of the application package's __init__.py, or at application "
+                    "startup before the first @listener registration or publish() "
+                    "call."
                 )
             if self._bootstrapped:
                 raise ConfigurationError(
@@ -1213,10 +1225,52 @@ class Runtime:
                 self._bootstrap()
             finally:
                 self._bootstrapping_thread = None
+                self._configuration_read = False
         finally:
             self._bootstrap_lock.release()
 
     # ----- Bootstrap --------------------------------------------------------
+
+    def explicit_settings(self) -> dict[str, Any]:
+        """The settings made so far in pyproject.toml, the environment and ``configure()``.
+
+        Raises ConfigurationError for a wrong key or value, but not for a missing
+        outbox in production: the application package may still configure one.
+        """
+        with self._lock:
+            overrides = dict(self._config_overrides)
+        settings = {**_read_pyproject(), **_read_env_vars(), **overrides}
+        _validate({**settings, "production": False})
+        return settings
+
+    def import_application_package(self, package: str) -> None:
+        """Import ``package``, so a ``configure()`` call in its ``__init__.py`` counts.
+
+        What this process configured before wins over what the package configures.
+        Does nothing with ``auto_discover`` off, and leaves a package that cannot be
+        found for discovery to report.
+        """
+        if not self.explicit_settings().get("auto_discover", True):
+            return
+        if find_module_spec(package) is None:
+            return
+        from .builtin.discovery import import_application_package
+
+        with self._lock:
+            overrides, disabled_plugins = dict(self._config_overrides), self._disabled_plugins
+        try:
+            import_application_package(package)
+        except BaseException:
+            # Python forgot the package, so a retry imports it, and configures, again.
+            with self._lock:
+                self._config_overrides = overrides
+                self._disabled_plugins = disabled_plugins
+                self._drop_listeners_of_unloaded_modules()
+            raise
+        with self._lock:
+            self._config_overrides.update(overrides)
+            if disabled_plugins:
+                self._disabled_plugins = disabled_plugins
 
     def _bootstrap(self) -> None:
         """One-time initialization. Runs under ``_bootstrap_lock``.
@@ -1236,16 +1290,22 @@ class Runtime:
         ``_runtime.config`` — and it is rolled back to None if any later
         step fails, preserving the clean-retry guarantee.
         """
-        # 1. Resolve configuration from all sources.
+        # 1. Find the application package, detecting it if it wasn't configured,
+        # and import it: its __init__ may call configure().
+        package = self.explicit_settings().get("package")
+        detected = package is None
+        if package is None:
+            package = self._detect_application_package()
+        self.import_application_package(package)
+
+        # 2. Resolve configuration from all sources.
         with self._lock:
+            self._configuration_read = True
             overrides = dict(self._config_overrides)
             disabled_plugins = list(self._disabled_plugins)
         config = load_configuration(**overrides)
-
-        # 2. Detect application package if it wasn't configured.
-        detected = config.package is None
-        if detected:
-            config = replace(config, package=self._detect_application_package())
+        if config.package is None:
+            config = replace(config, package=package)
 
         # 3. Create the plugin manager (loads built-ins + entry points, plus
         # any programmatically-injected extras such as the test spy), skipping

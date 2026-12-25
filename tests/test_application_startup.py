@@ -21,25 +21,26 @@ RunApp = Callable[..., str]
 
 @pytest.fixture
 def run_app(tmp_path: Path) -> RunApp:
-    """Write ``files`` into a project directory and return the output of ``main.py``."""
+    """Write ``files`` into a project directory and return the output of ``python main.py``,
+    or of ``python`` with the arguments given."""
 
-    def _run(files: dict[str, str], *, main: str = "main.py") -> str:
+    def _run(files: dict[str, str], *args: str, exit_code: int = 0, **extra_env: str) -> str:
         for name, source in files.items():
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(dedent(source), encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.startswith("MODULITH_")}
         child = subprocess.run(
-            [sys.executable, main],
+            [sys.executable, *(args or ("main.py",))],
             cwd=tmp_path,
-            env={**env, "PYTHONPATH": str(tmp_path)},
+            env={**env, "PYTHONPATH": str(tmp_path), "COLUMNS": "200", **extra_env},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             timeout=60,
         )
-        assert child.returncode == 0, child.stdout
+        assert child.returncode == exit_code, child.stdout
         return child.stdout
 
     return _run
@@ -367,3 +368,155 @@ def test_a_guessed_package_without_any_listener_is_a_warning(run_app: RunApp) ->
     (warning,) = output.splitlines()
     assert warning.startswith("WARNING no @listener was found in 'app'"), warning
     assert '[tool.modulith] package = "' in warning, warning
+
+
+# ---------------------------------------------------------------------------
+# configure() at the top of the application package's __init__.py
+# ---------------------------------------------------------------------------
+
+_CONFIGURED = {
+    **_SERVED,
+    "shop/__init__.py": """
+        import os
+
+        from modulith import configure
+
+        configure(
+            production=os.environ.get("DEPLOY_ENV") == "prod",
+            outbox="memory",
+            workers={"payments": 2},
+            broker_options={"state_dir": os.environ.get("STATE_DIR", "state")},
+        )
+    """,
+    "pyproject.toml": '[project]\nname = "shop"\n',
+}
+
+
+@pytest.mark.parametrize("package", ["", 'package = "shop"'])
+def test_configure_in_the_package_counts_when_modulith_starts_first(
+    run_app: RunApp, package: str
+) -> None:
+    """The start file publishes without importing the package. What it configures
+    itself wins over the package's own values."""
+    output = run_app(
+        {
+            **_CONFIGURED,
+            "pyproject.toml": f'[project]\nname = "shop"\n[tool.modulith]\n{package}\n',
+            "main.py": """
+                from modulith import bootstrap, configure
+                from modulith.runtime import _runtime
+
+                configure(broker_options={"state_dir": "mine"})
+                bootstrap()
+                config = _runtime.config
+                print(config.package, config.production, config.workers, config.broker_options)
+            """,
+        },
+        DEPLOY_ENV="prod",
+    )
+    assert output.strip() == "shop True {'payments': 2} {'state_dir': 'mine'}", output
+
+
+@pytest.mark.parametrize("command", ["verify", "info", "doctor", "docs"])
+def test_configure_in_the_package_reaches_the_commands(run_app: RunApp, command: str) -> None:
+    output = run_app(_CONFIGURED, "-m", "modulith", command, DEPLOY_ENV="prod")
+    if command == "info":
+        assert "production:    True" in output, output
+
+
+def test_configure_in_the_package_reaches_the_supervisor_and_the_workers(run_app: RunApp) -> None:
+    """The supervisor imports no application code, so the inspecting child reports
+    what the package configured; a worker imports the package before it starts."""
+    output = run_app(
+        {
+            **_CONFIGURED,
+            "main.py": """
+                from modulith import cli
+                from modulith.runtime import _runtime
+
+                package = cli._configure_process_runtime("shop.main:app")
+                names, _ = cli._inspect_application(
+                    package, app_module="shop.main:app", log_level="error",
+                    verify_warn=False, isolate=None,
+                )
+                _runtime.configure(auto_discover=False)
+                _runtime.ensure_bootstrapped()
+                config = _runtime.config
+                print("supervisor", names, config.production, config.workers, config.topology)
+                import sys
+                assert "shop" not in sys.modules
+            """,
+            "worker.py": """
+                from modulith._worker import create_app
+                from modulith.runtime import _runtime
+
+                create_app()
+                config = _runtime.config
+                print("worker", config.production, config.workers, config.topology)
+            """,
+        },
+        DEPLOY_ENV="prod",
+    )
+    assert "supervisor ['payments'] True {'payments': 2} processes" in output, output
+    output = run_app(
+        {},
+        "worker.py",
+        DEPLOY_ENV="prod",
+        MODULITH_MODULE="payments",
+        MODULITH_APP_PACKAGE="shop",
+    )
+    assert "worker True {'payments': 2} processes" in output, output
+
+
+def test_production_with_an_outbox_the_package_configures(run_app: RunApp) -> None:
+    """`run` refuses production without an outbox, but only once the package had its say."""
+    files = {
+        **_CONFIGURED,
+        "main.py": """
+            import modulith.cli as cli
+
+            cli._exec_uvicorn = print
+            cli.app(["run", "shop.main:app"])
+        """,
+    }
+    output = run_app(files, MODULITH_PRODUCTION="true", DEPLOY_ENV="prod")
+    assert "modulith run → shop.main:app" in output, output
+
+    output = run_app({**files, "shop/__init__.py": ""}, MODULITH_PRODUCTION="true", exit_code=1)
+    assert "error: Cannot start in production mode" in output, output
+
+
+def test_migrate_uses_the_outbox_url_the_package_configures(
+    run_app: RunApp, tmp_path: Path
+) -> None:
+    output = run_app(
+        {
+            **_CONFIGURED,
+            "shop/__init__.py": """
+                import os
+                from modulith import configure
+
+                configure(outbox="postgres", outbox_url=os.environ["DATABASE_URL"])
+            """,
+        },
+        "-m",
+        "modulith",
+        "migrate",
+        DATABASE_URL=f"sqlite+aiosqlite:///{(tmp_path / 'app.db').as_posix()}",
+    )
+    assert "migrated sqlite:///" in output, output
+    assert (tmp_path / "app.db").is_file()
+
+
+def test_configure_in_a_module_says_where_to_put_it(run_app: RunApp) -> None:
+    output = run_app(
+        {
+            **_CONFIGURED,
+            "shop/payments/__init__.py": "from modulith import configure\nconfigure()\n",
+        },
+        "-m",
+        "modulith",
+        "verify",
+        exit_code=1,
+    )
+    assert "at the top of the application package's __init__.py" in output, output

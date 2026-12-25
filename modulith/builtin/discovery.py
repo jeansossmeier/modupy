@@ -17,6 +17,7 @@ import importlib
 import importlib.util
 import logging
 import pkgutil
+from types import ModuleType
 
 from modulith import ConfigurationError, ModuleInfo, hookimpl
 
@@ -34,6 +35,25 @@ logger = logging.getLogger("modulith.discovery")
 # the hookimpl below turns any recorded failure into a loud, aggregated
 # ConfigurationError there.
 _import_failures: dict[str, str] = {}
+
+
+def import_application_package(app_package: str) -> ModuleType:
+    """Import the application package, or raise a ConfigurationError saying why it failed."""
+    try:
+        return importlib.import_module(app_package)
+    except Exception as exc:
+        # Deliberately broad: a NameError inside the app's __init__ must fail
+        # exactly like a missing package (ImportError) — but LOUDLY.
+        # Returning [] here would make `modulith verify`
+        # print "✓ no boundary violations" and exit 0 on an unimportable
+        # application package.
+        logger.exception("could not import application package %r: %s", app_package, exc)
+        raise ConfigurationError(
+            f"the application package {app_package!r} failed to import "
+            f"({type(exc).__name__}: {exc}). Nothing can be discovered or "
+            "verified until it imports — fix the error above (full traceback "
+            "logged) or correct [tool.modulith].package / MODULITH_PACKAGE."
+        ) from exc
 
 
 @hookimpl
@@ -62,21 +82,7 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
     # fixed and re-discovered since.
     _import_failures.clear()
 
-    try:
-        root = importlib.import_module(app_package)
-    except Exception as exc:
-        # Deliberately broad: a NameError inside the app's __init__ must fail
-        # exactly like a missing package (ImportError) — but LOUDLY.
-        # Returning [] here would make `modulith verify`
-        # print "✓ no boundary violations" and exit 0 on an unimportable
-        # application package.
-        logger.exception("could not import application package %r: %s", app_package, exc)
-        raise ConfigurationError(
-            f"the application package {app_package!r} failed to import "
-            f"({type(exc).__name__}: {exc}). Nothing can be discovered or "
-            "verified until it imports — fix the error above (full traceback "
-            "logged) or correct [tool.modulith].package / MODULITH_PACKAGE."
-        ) from exc
+    root = import_application_package(app_package)
 
     # Single-file modules (no __path__) have no subpackages to discover.
     if not hasattr(root, "__path__"):

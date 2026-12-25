@@ -476,11 +476,11 @@ Conventions enforced by the verifier:
 
 ### 6.1 Lazy Bootstrap
 
-The runtime does no work on `import modulith`. The first `publish()`, or an explicit `bootstrap()`, triggers bootstrap, which runs once. `@listener` registration only queues the listener until then, and `configure()` must run before bootstrap: afterwards it raises `ConfigurationError`.
+The runtime does no work on `import modulith`. The first `publish()`, or an explicit `bootstrap()`, triggers bootstrap, which runs once. `@listener` registration only queues the listener until then, and `configure()` must run before bootstrap resolves the configuration: afterwards it raises `ConfigurationError`. The application package is imported just before that, so a `configure()` call at the top of its `__init__.py` counts in every process; what the process configured itself wins over it. With `auto_discover` off the package is not imported.
 
 Bootstrap sequence (in `Runtime._bootstrap()`):
-1. Load configuration (pyproject + env + overrides)
-2. Auto-detect application package if not configured
+1. Find the application package (configured, or auto-detected) and import it when `auto_discover` is on
+2. Load configuration (pyproject + env + overrides)
 3. Create plugin manager, load built-ins and entry points, skipping plugins disabled with `configure(disable_plugins=[...])`
 4. Create event bus (in-memory by default), kept local until bootstrap succeeds
 5. Create the broker and consumer registries and run the `modulith_register_brokers` and `modulith_register_consumers` hooks

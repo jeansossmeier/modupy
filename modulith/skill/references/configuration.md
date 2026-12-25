@@ -57,7 +57,9 @@ configure(production=os.environ.get("DEPLOY_ENV") == "prod")
 ```
 
 - It accepts every `[tool.modulith]` key, the tables as dicts, plus `disable_plugins=[...]`.
-- It affects only the process that calls it. A call in `main.py` never reaches the `modulith` commands or the workers, which do not run `main.py`; put shared settings in `pyproject.toml`.
+- At the top of the package's `__init__.py` it counts in every process: modupy imports the package before it reads the settings, in your app, in the supervisor and workers of the process topology, in the commands that load your modules, and in `modulith migrate` when nothing else sets `outbox_url`. What a process sets itself, with its own earlier `configure()` or a command's flag, wins over the package's value.
+- Anywhere else it affects only the process that calls it. A call in `main.py` never reaches the `modulith` commands or the workers, which do not run `main.py`. A call in a module such as `myapp/orders/__init__.py` can come too late, and then raises `configure() called while modulith is bootstrapping`.
+- Three settings are needed before the package is imported, so keep them in `pyproject.toml` or the environment: `package`, `topology` for `modulith run` and `dev`, and `contracts_module` for `audit` and `add module`. With `auto_discover = false`, modupy does not import the package at startup either; your own code has to.
 - After bootstrap (the first `publish()` or `bootstrap()`) it raises `configure() cannot be called after modulith has bootstrapped. Call it at application startup, before any @listener registration or publish() call.`
 
 ## How the application package is found
@@ -282,7 +284,7 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | `broker = "redis-streams"` plus a `[tool.modulith.broker]` table | TOML forbids one key as both; the file does not parse | `[tool.modulith.broker_options]` |
 | Trusting a `broker_options` key because startup passed | names there are not checked; `state_dirr` is ignored | copy the key from the tables above, then read the startup log |
 | `MODULITH_OWN_PROCESS=assistant` | `own_process` has no environment variable; it is ignored | `own_process = ["assistant"]` in `pyproject.toml` |
-| `configure(outbox_url=...)` in `main.py` | the CLI and every worker never run it | `outbox_url` in `pyproject.toml`, or `MODULITH_OUTBOX_URL` |
+| `configure(outbox_url=...)` in `main.py` | the CLI and every worker never run it | `outbox_url` in `pyproject.toml`, `MODULITH_OUTBOX_URL`, or the same call at the top of `myapp/__init__.py` |
 | Leaving `package` unset when the import package is not `[project] name` | the CLI looks for a package that does not exist, and the running app has to guess | `package = "myapp"` |
 | Putting the database password in `outbox_url` or `broker_options.url` in the file | it is committed with the code | `MODULITH_OUTBOX_URL`, `MODULITH_BROKER_URL`, `REDIS_URL` at run time |
 | `outbox_url = "postgresql://..."` | the store needs an async driver | `postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///` |

@@ -55,7 +55,7 @@ Settings, their environment variables and their precedence are in [configuration
 
 | Import your modules (run them where the app's dependencies are installed, on code you trust) | Do not |
 |---|---|
-| `info`, `verify`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only) |
+| `info`, `verify`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only, and imports the package just when `outbox_url` is set nowhere else) |
 
 - A module that fails to import stops every command in the left column with exit 1 and the exception. Fix the import before anything else.
 - With `strict_boundaries = true`, a boundary violation (warnings included) stops `info`, `openapi`, `k8s-manifest`, the `outbox` and `broker` commands, and `run` / `dev` under the process topology, with exit 1 and `error: boundary violations detected with strict_boundaries=True:`. `verify`, `docs`, `doctor` and `extract` still run and report the violations themselves. Single-process `dev` only warns.
@@ -326,7 +326,7 @@ modulith migrate [REVISION] [--url URL] [--schema SCHEMA]
 | Option | Default | Effect |
 |---|---|---|
 | `REVISION` | `head` | the migration revision to reach |
-| `--url` | `[tool.modulith] outbox_url`, or `MODULITH_OUTBOX_URL` | the SQLAlchemy URL to migrate |
+| `--url` | `MODULITH_OUTBOX_URL`, else `[tool.modulith] outbox_url`, else the one `configure()` sets in the package's `__init__.py` | the SQLAlchemy URL to migrate |
 | `--schema` | none | target schema, PostgreSQL only |
 
 Creates the outbox tables and the `broker_` tables of the database broker. It creates none of your own tables.

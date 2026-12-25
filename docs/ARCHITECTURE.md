@@ -94,10 +94,14 @@ runs locally but is **local-only**: it receives only events published in its
 own process, never broker deliveries, and the worker logs a WARNING naming it.
 Register such a listener while its module is imported.
 
-`configure()`, by contrast, is only legal **before** bootstrap. Once the
-runtime is bootstrapped its configuration is frozen (the `Configuration`
-dataclass is `frozen=True`) and `configure()` raises `ConfigurationError` —
-mutating config after start would create inconsistent state.
+`configure()`, by contrast, is only legal **before** the configuration is
+resolved. Bootstrap imports the application package first and resolves the
+configuration after it, so a `configure()` call at the top of the package's
+`__init__.py` counts in every process that starts modupy: the app, a CLI
+command, a worker. What the process configured itself before wins over it. The
+modules are imported later; a call in one of them, or after bootstrap, raises
+`ConfigurationError`, because the `Configuration` is frozen (`frozen=True`) and
+mutating it after start would create inconsistent state.
 
 ---
 
@@ -1116,7 +1120,8 @@ split-readiness) with 80%/95% thresholds.
   `modulith run` discovers the names in a short-lived subprocess
   (`modulith._inspect`), so the supervisor itself imports no application
   module. The subprocess bootstraps the application, runs the boundary checks,
-  reports which modules serve HTTP and warns about the middleware,
+  reports which modules serve HTTP and what the package set with `configure()`,
+  and warns about the middleware,
   dependencies and exception handlers the named app adds, which no worker runs.
   It imports that app for the warning, skips the warning when the import takes
   over 5 seconds, and exits without waiting for threads the import started.

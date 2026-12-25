@@ -122,8 +122,9 @@ def find_module_spec(name: str) -> ModuleSpec | None:
     """The spec of an importable module, or None when it cannot be found."""
     try:
         return importlib.util.find_spec(name)
-    except (ImportError, AttributeError, ValueError):
-        # A parent that does not import, or a module without a spec of its own.
+    except Exception:
+        # A dotted name imports its parents, which can raise anything, and a
+        # module made by hand has no spec of its own.
         return None
 
 

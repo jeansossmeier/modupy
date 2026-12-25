@@ -19,8 +19,10 @@ The child does everything that needs the modules imported:
 * the warning about what the app the command names sets up that no worker
   runs.
 
-It then writes ``{"modules": [sorted names], "consumers": {...}}``, as JSON, to
-the file its last argument names, before it imports the app. A bootstrap failure
+It then writes ``{"modules": [sorted names], "consumers": {...}, "configured":
+{...}}``, as JSON, to the file its last argument names, before it imports the app.
+``configured`` holds the ``configure()`` values this process ended up with, the
+application package's own included, which the supervisor needs and cannot see. A bootstrap failure
 exits with the CLI's own message and code. The arguments are the package, the
 log level, ``1`` to echo boundary warnings, the ``--isolate`` module (empty for
 none), the app the command names and the output file.
@@ -181,8 +183,12 @@ def main(argv: list[str]) -> int:
     names = discover_module_names(package, cfg.contracts_module)
     _log_http_surface(package, [name for name in names if name == isolate or not isolate])
     # Before the app import below, so listeners it registers count for none.
-    report = {"modules": names, "consumers": _event_consumers(rt, names)}
-    Path(out).write_text(json.dumps(report), encoding="utf-8")
+    report = {
+        "modules": names,
+        "consumers": _event_consumers(rt, names),
+        "configured": {**rt._config_overrides, "disable_plugins": rt._disabled_plugins},
+    }
+    Path(out).write_text(json.dumps(report, default=str), encoding="utf-8")
     watchdog = threading.Timer(_APP_CHECK_SECONDS, _skip_slow_check, (app_module,))
     watchdog.daemon = True
     watchdog.start()
