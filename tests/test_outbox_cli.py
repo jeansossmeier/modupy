@@ -433,7 +433,7 @@ def test_log_follows_one_order_through_every_listener(shop: Shop) -> None:
 def test_log_says_how_an_event_was_delivered_or_sent(shop: Shop) -> None:
     now = datetime.now(UTC)
     shop.seed("o-1", attempt_count=2, completed_at=now, published_at=now)
-    route = BROKER_ROUTE_LISTENER_PREFIX + "redis::orders.placed"
+    route = BROKER_ROUTE_LISTENER_PREFIX + "redis-streams:orders.placed"
     shop.seed("o-2", completed_at=now, published_at=now)
     shop.with_store(
         lambda store: store.save(
@@ -451,7 +451,9 @@ def test_log_says_how_an_event_was_delivered_or_sent(shop: Shop) -> None:
     result = shop.outbox("log")
 
     assert "delivered in 0.000s after 2 failed attempt(s)" in result.stdout
-    assert result.stdout.splitlines()[2].endswith("broker redis::orders.placed  sent in 0.000s")
+    assert result.stdout.splitlines()[2].endswith(
+        "broker redis-streams:orders.placed  sent in 0.000s"
+    )
     assert result.stdout.splitlines()[-1] == "3 publication(s): 3 delivered"
 
 
