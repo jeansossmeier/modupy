@@ -924,11 +924,14 @@ cost of a query per timestamp.
 
 *Retention.* Terminal rows (`done`/`dead`) accumulate, so the consumer runs a
 background prune. By default it deletes terminal rows, `done` and
-dead-lettered, older than 3 days: `retention_age_seconds` defaults to 259200
-and is measured from `created_at`. `prune_interval_seconds` (default 300) sets
+dead-lettered, 3 days after they became terminal: `retention_age_seconds`
+defaults to 259200 and is measured from the row's last claim or renewal
+(`claimed_at`, or `available_at` where the write that ended the row cleared
+it), so a dead letter is kept that long however old its event was.
+`prune_interval_seconds` (default 300) sets
 how often it runs, and `prune_interval_seconds = 0` disables pruning. Raise
 `retention_age_seconds` to keep terminal rows longer. `retention_count`
-(newest-N per `(target, consumer_group)`) adds a count cap on top of the age
+(the last N per `(target, consumer_group)`) adds a count cap on top of the age
 cutoff, which stays in force when only the count is set. Pending/claimed rows
 are never touched, so prune can't drop undelivered work. A permanently-defunct
 consumer group's pending rows are, by that same rule, never pruned — remove the

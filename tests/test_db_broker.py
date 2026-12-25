@@ -6471,3 +6471,51 @@ async def test_drop_group_with_targets_removes_only_those_targets(engine: Any) -
     assert await broker.stale_targets("modulith-billing", []) == {"t.Stale": 2}
     await broker.publish("t.Stale", b"x", {"event_type": "t.Stale"})
     assert await broker.stale_targets("modulith-orders", []) == {"t.Live": 1}
+
+
+# ---------------------------------------------------------------------------
+# Terminal rows age from the moment they became terminal
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("outcome", ["done", "failed", "poison", "crashed"])
+async def test_prune_ages_a_row_from_when_it_finished_not_from_its_publish(
+    engine: Any, outcome: str
+) -> None:
+    """A row that waited longer than the retention for its consumer would
+    otherwise be deleted before anyone could see its dead letter."""
+    broker = DatabaseBroker(engine=engine, completion_mode="mark")
+    await broker._ensure_schema()
+    await _insert(engine, id="late", target="A", group="g", status="pending", age_seconds=1000)
+    claim: dict[str, Any] = {"batch_size": 1, "consumer_name": "c1"}
+    [row] = await broker.claim_batch("g", **claim)
+    if outcome == "done":
+        await broker.ack(row["id"], consumer_name="c1")
+    elif outcome == "failed":
+        await broker.fail(row["id"], "boom", consumer_name="c1", max_attempts=1)
+    elif outcome == "poison":
+        await broker.dead_letter(row["id"], "boom", consumer_name="c1")
+    else:
+        await broker.renew_claims([row["id"]], consumer_name="c1", start_dispatch=True)
+        await asyncio.sleep(0.01)
+        assert await broker.claim_batch("g", **claim, reclaim_stale_seconds=0, max_attempts=1) == []
+
+    assert await broker.prune(retention_age_seconds=100) == 0
+    await asyncio.sleep(0.05)
+    assert await broker.prune(retention_age_seconds=0.001) == 1
+
+
+async def test_prune_by_count_keeps_the_rows_that_finished_last(engine: Any) -> None:
+    broker = DatabaseBroker(engine=engine, completion_mode="mark")
+    await broker._ensure_schema()
+    for row_id, age in (("old", 1000), ("newer", 500)):
+        await _insert(engine, id=row_id, target="A", group="g", status="pending", age_seconds=age)
+    rows = await broker.claim_batch("g", batch_size=2, consumer_name="c1")
+    assert [row["id"] for row in rows] == ["old", "newer"]
+    await broker.fail("newer", "boom", consumer_name="c1", max_attempts=1)
+    await asyncio.sleep(0.01)
+    await broker.fail("old", "boom", consumer_name="c1", max_attempts=1)
+
+    assert await broker.prune(retention_count=1) == 1
+
+    assert [entry.id for entry in await broker.list_dead_letters()] == ["old"]

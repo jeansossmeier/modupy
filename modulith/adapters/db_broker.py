@@ -98,7 +98,7 @@ lock, as a deferred transaction's first write does).
 Retention: terminal rows ('done' left by ``completion_mode='mark'``, and
 'dead' letters) accumulate unless pruned. ``DatabaseBroker.prune()`` deletes
 them by age (``retention_age_seconds``) and/or by count (``retention_count``,
-newest-N per ``(target, consumer_group)``); pending/claimed rows are never
+the last N per ``(target, consumer_group)``); pending/claimed rows are never
 touched, so prune can never drop an undelivered message. ``DatabaseConsumer``
 runs it on a background interval when either retention knob is configured.
 The same prune path always removes expired retained sources and their replay
@@ -2368,10 +2368,10 @@ class DatabaseBroker:
     ) -> int:
         """Delete terminal ('done'/'dead') rows by age and/or by count.
 
-        - ``retention_age_seconds``: delete terminal rows whose ``created_at``
-          is older than ``now - retention_age_seconds``.
-        - ``retention_count``: keep only the newest ``retention_count`` terminal
-          rows per ``(target, consumer_group)``; delete the rest.
+        - ``retention_age_seconds``: delete rows that became terminal more than
+          ``retention_age_seconds`` ago.
+        - ``retention_count``: keep only the ``retention_count`` rows per
+          ``(target, consumer_group)`` that became terminal last; delete the rest.
 
         Both terminal-row settings are optional. Expired retained sources are
         always pruned, including when neither setting is supplied. When both
@@ -2380,19 +2380,17 @@ class DatabaseBroker:
         rows are undelivered work and are never touched. Returns the total
         number of terminal rows and retained sources deleted.
 
-        Note: the age prune measures from ``created_at`` (publish time), not
-        from when the row became terminal. A message that only dead-lettered
-        after exhausting its retries is aged from when it was first published,
-        so a slow-to-die message can be eligible for age-prune shortly after it
-        turns terminal. This is intentional (``created_at`` is the stable,
-        indexed column) and harmless — terminal rows are, by definition, no
-        longer deliverable.
+        No column records when a row became terminal, but every write that ends
+        a delivery leaves the time behind: ``claimed_at`` holds the finished
+        dispatch's last claim or renewal, and a write that clears it stamps
+        ``available_at`` instead.
         """
         await self._ensure_schema()
         from sqlalchemy import delete, func, select
 
         _, _, message = broker_schema()
         terminal = message.c.status.in_(_TERMINAL_STATUSES)
+        finished_at = func.coalesce(message.c.claimed_at, message.c.available_at)
 
         async def op(conn: Any) -> int:
             now = await self._now(conn)
@@ -2400,7 +2398,12 @@ class DatabaseBroker:
             if retention_age_seconds is not None:
                 cutoff = now - timedelta(seconds=retention_age_seconds)
                 result = await conn.execute(
-                    delete(message).where(terminal, message.c.created_at < cutoff)
+                    delete(message).where(
+                        terminal,
+                        # Implied by the next condition, and indexed.
+                        message.c.created_at < cutoff,
+                        finished_at < cutoff,
+                    )
                 )
                 deleted_local += _rowcount(result)
             if retention_count is not None:
@@ -2415,7 +2418,7 @@ class DatabaseBroker:
                     func.row_number()
                     .over(
                         partition_by=(message.c.target, message.c.consumer_group),
-                        order_by=message.c.created_at.desc(),
+                        order_by=finished_at.desc(),
                     )
                     .label("rn")
                 )
