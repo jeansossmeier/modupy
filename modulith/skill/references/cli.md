@@ -36,6 +36,7 @@ pip install 'modupy[fastapi,cli]'   # cli: the command; fastapi: FastAPI and uvi
 
 - `modulith ...` and `python -m modulith ...` are the same program. Use the second when the script is not on `PATH`, for example with a virtualenv that is not activated: `.venv/bin/python -m modulith verify`.
 - `modulith --version` prints `modulith <version>`. `modulith --help` and `modulith <command> --help` print the options below.
+- Where the output is not UTF-8 (`LC_ALL=C`, a Windows code page), the marks `✓ ⚠ ✗ →` print as `[ok] [!] [x] ->`.
 - The distribution is `modupy`. `pip install modulith` installs an unrelated project.
 
 ## How the CLI finds the project and the package

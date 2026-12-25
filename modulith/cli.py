@@ -68,6 +68,7 @@ except ImportError:
 
 from ._error_text import masked_url as _masked_url
 from ._error_text import store_failure
+from ._terminal import make_printable
 from .builtin import outbox, verifier
 from .builtin._source import scan_module, shared_scan, source_files
 from .config import (
@@ -439,7 +440,11 @@ def _inspect_application(
     which is how it finds the package the CLI made importable. A failed
     bootstrap exits with the child's code.
     """
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry),
+        "PYTHONIOENCODING": "utf-8",
+    }
     with tempfile.TemporaryDirectory() as scratch:
         out = Path(scratch) / "modules.json"
         command = [
@@ -454,7 +459,12 @@ def _inspect_application(
             str(out),
         ]
         child = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env
+            command,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
         )
         try:
             assert child.stderr is not None  # stderr=PIPE
@@ -1173,7 +1183,8 @@ def _run_process_topology(
     # one of its options from a UVICORN_-prefixed environment variable, so this
     # is how --log-level reaches them: filtered at the source in the worker
     # rather than in the supervisor after the bytes have already crossed a pipe.
-    worker_env: dict[str, str] = {"UVICORN_LOG_LEVEL": log_level}
+    # The supervisor reads a worker's output as UTF-8.
+    worker_env: dict[str, str] = {"UVICORN_LOG_LEVEL": log_level, "PYTHONIOENCODING": "utf-8"}
     if cfg.is_explicit("broker"):
         worker_env["MODULITH_BROKER"] = cfg.broker
     # Workers bind their outbox store from these; a value already in the
@@ -3107,6 +3118,8 @@ def main() -> None:
     option exits 2 per click's convention, which the CLI deliberately
     follows.
     """
+    for stream in (sys.stdout, sys.stderr):
+        make_printable(stream)
     try:
         _add_project_root_to_syspath()
         app()
