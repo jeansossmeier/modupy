@@ -130,6 +130,41 @@ def test_outbox_tests_leave_no_connection_open(suite) -> None:
     result.assert_outcomes(passed=5)
 
 
+def test_a_store_that_a_test_configures_is_gone_for_the_next(suite) -> None:
+    """It would take the events of the next test's sessions for its own."""
+    result = suite(
+        """
+        import pytest
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from modulith.adapters import postgres_outbox
+        from modulith.builtin import outbox
+        from modulith.serializers import JsonEventSerializer
+
+
+        def configure(directory):
+            store = postgres_outbox.PostgresPublicationStore(
+                create_async_engine(f"sqlite+aiosqlite:///{directory / 'shop.db'}")
+            )
+            outbox.configure(store, JsonEventSerializer(), start_loop=False)
+            return store
+
+
+        @pytest.fixture(scope="module", autouse=True)
+        def lasting(tmp_path_factory):
+            return configure(tmp_path_factory.mktemp("lasting"))
+
+
+        @pytest.mark.parametrize("run", [1, 2])
+        def test_own_store(modulith_app, tmp_path, lasting, run):
+            assert postgres_outbox._active_store is lasting
+            configure(tmp_path)
+        """
+    )
+
+    result.assert_outcomes(passed=2)
+
+
 def test_a_test_that_ends_during_a_delivery_logs_no_error(suite) -> None:
     result = suite(
         """

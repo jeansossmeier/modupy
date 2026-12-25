@@ -36,6 +36,14 @@ _MODULE_SET_UP = ("setup_module", "setUpModule", "setup_function")
 _CLASS_SET_UP = ("setup_class", "setUpClass", "setup_method")
 
 
+_STORES = "modulith.adapters.postgres_outbox"
+
+
+def _live_stores() -> list[Any]:
+    """The SQL stores nobody has disposed of; the last one gets the events of a commit."""
+    return list(getattr(sys.modules.get(_STORES), "_store_stack", ()))
+
+
 @contextmanager
 def application_for(
     request: pytest.FixtureRequest,
@@ -60,10 +68,13 @@ def application_for(
         if call.is_current and not call.is_setting and application.is_for_this_test(call.module)
     )
     before = set(sys.modules)
+    stores = _live_stores()
     try:
         yield
     finally:
         application.packages.add(_application_package())
+        if _live_stores() != stores:
+            sys.modules[_STORES]._reset_for_testing(keep=stores)
         calls = list(dict.fromkeys([*calls, *_runtime._reset_for_testing()]))
         application.unload_since(before)
         _load_back(aside)
