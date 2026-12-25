@@ -391,9 +391,9 @@ modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port
 | `--image` | `<package>:latest` | container image |
 | `--namespace` | none | namespace for every object |
 | `--port` | `8000` | container port every worker listens on |
-| `--host` | none | Ingress host |
+| `--host` | none | Ingress host: a DNS name such as `shop.example.com`, without a scheme, port or path |
 
-One Deployment and Service per module, plus one Ingress. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. See [deployment.md](deployment.md).
+One Deployment and Service per module, plus one Ingress. A `note:` on stderr names the settings that have no environment variable, which the image's `pyproject.toml` must hold. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. See [deployment.md](deployment.md).
 
 ### `modulith openapi`
 

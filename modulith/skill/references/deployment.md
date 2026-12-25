@@ -171,10 +171,10 @@ It writes, into one YAML file:
 
 - one **Deployment** and one **Service** per module (`myapp-orders`, `myapp-payments`, ...), with `replicas` from `[tool.modulith.workers]`. `own_process` is ignored: every module gets its own Deployment;
 - one **Ingress** (`myapp-ingress`) routing `/<module>` to each Service;
-- each container runs `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE`, `MODULITH_APP_PACKAGE`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_CONTRACTS_MODULE` and the non-secret broker options as environment variables;
+- each container runs `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE`, `MODULITH_APP_PACKAGE`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_CONTRACTS_MODULE`, the non-secret broker options and, when you set them, `MODULITH_OUTBOX` and the other settings a pod reads as environment variables. Settings from the environment you run the command in count as well as those in `pyproject.toml`;
 - probes on each pod: readiness `GET /health`, liveness a TCP check. There is no supervisor, no proxy and no `/_modulith/*` in this layout.
 
-Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host).
+Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host, a DNS name without a scheme, port or path).
 
 Before applying:
 
@@ -191,7 +191,7 @@ Before applying:
    kubectl create secret generic myapp-env --from-literal=MODULITH_OUTBOX_URL=<async SQLAlchemy URL> --namespace shop
    ```
 
-4. Build the image as above; the pods read `[tool.modulith]` from the image's `pyproject.toml`.
+4. Build the image as above, with your `pyproject.toml` in it: the pods read `[tool.modulith]` from there. The settings that have no environment variable, such as `outbox_options`, come from nowhere else; the command names the ones you use on stderr and in the manifest's first comment.
 
 Regenerate and roll out after adding or removing a module. A retired module's consumer group is not reported in this layout; drop it yourself ([processes-and-brokers.md](processes-and-brokers.md)).
 

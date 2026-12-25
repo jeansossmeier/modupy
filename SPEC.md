@@ -1177,7 +1177,9 @@ source. Extraction writes a wheel-buildable project through a staging
 directory and rejects output symlinks, output inside the source package,
 non-empty targets, and any symlink in the copied source. Kubernetes
 names are RFC-1123 labels with stable hashes for long inputs, ports must be
-1–65535, only supported broker environment contracts are emitted, and the
+1–65535, only supported broker environment contracts are emitted, the outbox and
+the other settings a pod reads from its environment are passed when they are set,
+settings without an environment variable are named for the image to carry, and the
 contracts module is passed explicitly. OpenAPI generation requires the
 `fastapi` extra and rejects incompatible collisions or duplicate operation IDs
 instead of silently discarding definitions.

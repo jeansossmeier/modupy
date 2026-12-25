@@ -1124,7 +1124,9 @@ flowchart TD
 
 Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image`
 (default `<package>:latest`), `--namespace`, `--port` (default `8000`, valid
-range 1–65535), and `--host` (Ingress host). Deployment and Service object
+range 1–65535), and `--host` (Ingress host: a lower-case DNS name such as
+`shop.example.com` or `*.example.com`, without a scheme, port or path; anything
+else exits 1, since Kubernetes would refuse it). Deployment and Service object
 names are normalized to RFC-1123 labels (`myapp-order-items`); long names
 keep a readable prefix plus a stable hash, and invalid or colliding names
 fail generation. The Ingress path is **not** normalized — it is the raw
@@ -1137,10 +1139,17 @@ Each Deployment's `replicas` comes from that module's
 `[tool.modulith.workers]` count. Containers run
 `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0
 --port <port>`. The manifest sets module, package, topology, broker, and
-`MODULITH_CONTRACTS_MODULE` explicitly. It emits only database broker options
+`MODULITH_CONTRACTS_MODULE` explicitly, and `MODULITH_OUTBOX`,
+`MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_PRODUCTION`, `MODULITH_OBSERVABILITY`,
+`MODULITH_VERIFY_MANIFESTS` and `MODULITH_STRICT_BOUNDARIES` when you set them,
+in `pyproject.toml` or in the environment you run the generator in. It emits
+only database broker options
 with a supported `MODULITH_BROKER_*` contract and Redis options with their
-established `MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` names.
-Unknown or credential-like options are omitted.
+established `MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` names, from
+either place too. A setting with no environment variable (`outbox_options`,
+`subscriptions`, any other broker option) cannot be carried: the command names it
+on stderr and in the manifest's first comment, without its value, and the image
+must hold the `pyproject.toml` that sets it.
 The broker URL is never embedded: `MODULITH_BROKER_URL` (and `REDIS_URL` for
 Redis) reads key `url` from the generated `<package>-broker` Secret reference:
 

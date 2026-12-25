@@ -1719,19 +1719,18 @@ def k8s_manifest(
 
     from .supervisor import derive_specs_from_config
 
-    specs = derive_specs_from_config(
-        {
-            "package": cfg.package,
-            "workers": dict(cfg.workers),
-            "contracts_module": cfg.contracts_module,
-        }
-    )
-    if not specs:
-        typer.echo("no modules discovered", err=True)
-        raise typer.Exit(code=1)
-
-    resolved_image = image or f"{k8s.k8s_name(cfg.package or '')}:latest"
     try:
+        specs = derive_specs_from_config(
+            {
+                "package": cfg.package,
+                "workers": dict(cfg.workers),
+                "contracts_module": cfg.contracts_module,
+            }
+        )
+        if not specs:
+            typer.echo("no modules discovered", err=True)
+            raise typer.Exit(code=1)
+        resolved_image = image or f"{k8s.k8s_name(cfg.package or '')}:latest"
         manifest = k8s.render_manifests(
             cfg, specs, image=resolved_image, port=port, namespace=namespace, host=host
         )
@@ -1739,6 +1738,12 @@ def k8s_manifest(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
+    if left := k8s.settings_left_to_the_image(cfg):
+        typer.echo(
+            "note: these settings have no environment variable, so the manifest leaves them to "
+            f"the pyproject.toml in the image: {', '.join(left)}",
+            err=True,
+        )
     if str(output) == "-":
         typer.echo(manifest, nl=False)
         return

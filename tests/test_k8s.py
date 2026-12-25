@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 
 from modulith.cli import app
 from modulith.config import Configuration, ConfigurationError
-from modulith.k8s import k8s_name, render_manifests
+from modulith.k8s import k8s_name, render_manifests, settings_left_to_the_image
 from modulith.supervisor import WorkerSpec
 
 runner = CliRunner()
@@ -147,6 +147,104 @@ def test_render_manifests_env_has_module_identity_vars() -> None:
     assert env_by_name["MODULITH_CONTRACTS_MODULE"]["value"] == "fakeapp.contracts"
 
 
+def _container_env(text: str) -> dict[str, object]:
+    """The first Deployment's plain environment values, by variable."""
+    container = _docs_by_kind(text)["Deployment"][0]["spec"]["template"]["spec"]["containers"][0]
+    return {entry["name"]: entry["value"] for entry in container["env"] if "value" in entry}
+
+
+def test_render_manifests_carries_every_setting_that_changes_what_a_pod_does() -> None:
+    cfg = _cfg(
+        outbox="postgres",
+        outbox_url="postgresql+asyncpg://shop:hunter2@db/shop",
+        subscription_source="live",
+        production=True,
+        observability=False,
+        verify_manifests=False,
+        strict_boundaries=True,
+    )
+
+    text = render_manifests(cfg, _two_module_specs(), image="shop:dev")
+    env = _container_env(text)
+
+    assert env["MODULITH_OUTBOX"] == "postgres"
+    assert env["MODULITH_SUBSCRIPTION_SOURCE"] == "live"
+    assert env["MODULITH_PRODUCTION"] == "true"
+    assert env["MODULITH_OBSERVABILITY"] == "false"
+    assert env["MODULITH_VERIFY_MANIFESTS"] == "false"
+    assert env["MODULITH_STRICT_BOUNDARIES"] == "true"
+    assert "hunter2" not in text
+
+
+def test_render_manifests_leaves_settings_nobody_set_to_the_pod() -> None:
+    env = _container_env(render_manifests(_cfg(), _two_module_specs(), image="shop:dev"))
+
+    assert set(env) == {
+        "MODULITH_MODULE",
+        "MODULITH_APP_PACKAGE",
+        "MODULITH_TOPOLOGY",
+        "MODULITH_BROKER",
+        "MODULITH_CONTRACTS_MODULE",
+    }
+
+
+@pytest.mark.parametrize(
+    ("broker", "variables", "expected"),
+    [
+        ("database", {"MODULITH_BROKER_SCHEMA": "tenant"}, {"MODULITH_BROKER_SCHEMA": "tenant"}),
+        ("database", {"MODULITH_DB_SCHEMA": "tenant"}, {"MODULITH_BROKER_SCHEMA": "tenant"}),
+        (
+            "redis-streams",
+            {"MODULITH_STREAM_PREFIX": "shop:", "MODULITH_BROKER_MAX_STREAM_LEN": "500"},
+            {"MODULITH_STREAM_PREFIX": "shop:", "MODULITH_STREAM_MAXLEN": "500"},
+        ),
+    ],
+)
+def test_render_manifests_carries_broker_options_set_in_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    broker: str,
+    variables: dict[str, str],
+    expected: dict[str, str],
+) -> None:
+    """The environment wins over the configuration file here as it does in the broker."""
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    cfg = _cfg(broker=broker, broker_options={"schema": "file", "stream_prefix": "file"})
+
+    env = _container_env(render_manifests(cfg, _two_module_specs(), image="shop:dev"))
+
+    assert env.items() >= expected.items()
+
+
+def test_render_manifests_names_the_settings_only_the_image_can_carry() -> None:
+    cfg = _cfg(
+        broker_options={"connect_args": {"password": "hunter2"}, "schema": "shop"},
+        outbox="postgres",
+        outbox_options={"publisher_id": "secret-id"},
+        subscription_source="config",
+        subscriptions={"orders": ["fakeapp.inventory.StockReserved"]},
+    )
+
+    text = render_manifests(cfg, _two_module_specs(), image="shop:dev")
+
+    header = text.split("\n---\n", 1)[0]
+    named = ["broker_options.connect_args", "outbox_options.publisher_id", "subscriptions"]
+    assert settings_left_to_the_image(cfg) == named
+    assert all(f"#   {name}\n" in header + "\n" for name in named)
+    assert "The image must hold the pyproject.toml that sets them" in header
+    assert "hunter2" not in text
+    assert "secret-id" not in text
+
+
+def test_render_manifests_keeps_an_option_name_with_a_line_break_inside_the_comment() -> None:
+    cfg = _cfg(broker_options={"custom\nkind: Secret": 1})
+
+    text = render_manifests(cfg, _two_module_specs(), image="shop:dev")
+
+    assert "\nkind: Secret" not in text
+    assert set(_docs_by_kind(text)) == {"Deployment", "Service", "Ingress"}
+
+
 def test_render_manifests_readiness_and_liveness_probes() -> None:
     text = render_manifests(_cfg(), _two_module_specs(), image="shop:dev")
 
@@ -264,6 +362,32 @@ def test_render_manifests_rejects_invalid_namespace(namespace: str) -> None:
             image="shop:dev",
             namespace=namespace,
         )
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "https://shop.example.com",
+        "shop.example.com/api",
+        "shop.example.com:8080",
+        "Shop.example.com",
+        "shop_front.example.com",
+        "10.0.0.7",
+        "",
+        "shop..example.com",
+        ".".join(["a" * 60] * 5),
+    ],
+)
+def test_render_manifests_rejects_a_host_kubernetes_would_refuse(host: str) -> None:
+    with pytest.raises(ConfigurationError, match="must be a lower-case DNS name such as"):
+        render_manifests(_cfg(), _two_module_specs(), image="shop:dev", host=host)
+
+
+@pytest.mark.parametrize("host", ["shop.example.com", "*.example.com", "localhost"])
+def test_render_manifests_accepts_a_dns_name_as_host(host: str) -> None:
+    text = render_manifests(_cfg(), _two_module_specs(), image="shop:dev", host=host)
+
+    assert _docs_by_kind(text)["Ingress"][0]["spec"]["rules"][0]["host"] == host
 
 
 def test_render_manifests_underscore_module_name_becomes_hyphenated_resource() -> None:
@@ -490,6 +614,62 @@ def test_k8s_manifest_cli_stdout_output_starts_with_comment_and_has_ingress(
     assert result.exit_code == 0, result.output
     assert result.output.startswith("# ")
     assert "kind: Ingress" in result.output
+
+
+def test_k8s_manifest_cli_carries_an_outbox_configured_in_the_environment(
+    make_fake_app, monkeypatch, tmp_path
+):
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text('[tool.modulith]\npackage = "fakeapp"\n')
+    monkeypatch.setenv("MODULITH_BROKER", "database")
+    monkeypatch.setenv("MODULITH_BROKER_URL", "postgresql+asyncpg://shop:hunter2@db/broker")
+    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", "postgresql+asyncpg://shop:hunter3@db/shop")
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert _container_env(result.stdout)["MODULITH_OUTBOX"] == "postgres"
+    assert "hunter" not in result.output
+
+
+def test_k8s_manifest_cli_says_which_settings_the_image_must_hold(
+    make_fake_app, monkeypatch, tmp_path
+):
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "redis-streams"\n'
+        "[tool.modulith.broker_options]\nbatch_size = 10\n"
+    )
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert "the pyproject.toml in the image: broker_options.batch_size" in result.stderr
+    assert "note:" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("pyproject", "arguments", "message"),
+    [
+        ("[tool.modulith.workers]\nordres = 2\n", [], "ordres"),
+        ("", ["--host", "https://shop.example.com"], "host 'https://shop.example.com' must be"),
+    ],
+    ids=["worker-count-for-no-module", "host-with-a-scheme"],
+)
+def test_k8s_manifest_cli_reports_a_mistake_without_a_traceback(
+    make_fake_app, monkeypatch, tmp_path, pyproject, arguments, message
+):
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n{pyproject}'
+    )
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-", *arguments])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert message in result.stderr
 
 
 def test_generated_header_names_the_outbox_url_as_a_required_env_secret_key() -> None:
