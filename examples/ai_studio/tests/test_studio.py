@@ -6,17 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, TypeVar
 
-# These imports stay at module scope on purpose: modulith_app drops every module
-# first imported during a test, and SQLAlchemy cannot be re-imported once its
-# compiled extensions are dropped. LangGraph and LangChain load compiled
-# extensions too.
-import aiosqlite  # noqa: F401
-import alembic.command  # noqa: F401
-import langchain_core.language_models.chat_models  # noqa: F401
-import langgraph.graph  # noqa: F401
 import pytest
-import sqlalchemy.ext.asyncio
-import sqlalchemy.orm  # noqa: F401
 from fastapi.testclient import TestClient
 from modulith.testing import ModulithTestApp
 from pytest import MonkeyPatch

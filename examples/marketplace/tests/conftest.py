@@ -5,16 +5,11 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
-import aiosqlite  # noqa: F401
 import pytest
-import sqlalchemy.dialects.sqlite.aiosqlite
-import sqlalchemy.ext.asyncio  # noqa: F401
 from modulith.builtin import outbox
 from modulith.runtime import _runtime
 from modulith.testing import ModulithTestApp
 
-# modulith_app drops every module first imported during a test, so the libraries
-# the marketplace uses are imported here, at collection time.
 Delivered = Callable[[int], Awaitable[dict[str, int]]]
 PROJECT = Path(__file__).resolve().parents[1]
 
