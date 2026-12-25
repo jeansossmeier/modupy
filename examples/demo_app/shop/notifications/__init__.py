@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from modulith import listener
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 
 from shop.contracts.events import StockReserved
 from shop.database import sessionmaker
@@ -11,15 +11,10 @@ router = APIRouter()
 
 @listener
 async def notify_customer(event: StockReserved) -> None:
-    async with sessionmaker() as session:
-        token = bind_session(session)
-        try:
-            if await session.get(Notification, event.order_id) is not None:
-                return
-            session.add(Notification(order_id=event.order_id))
-            await session.commit()
-        finally:
-            unbind_session(token)
+    async with transaction(sessionmaker) as session:
+        if await session.get(Notification, event.order_id) is not None:
+            return
+        session.add(Notification(order_id=event.order_id))
 
 
 @router.get("/{order_id}")

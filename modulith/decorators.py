@@ -606,9 +606,9 @@ async def publish(event: Any) -> None:
     store is configured and a session is bound.
 
     With a configured outbox store (bound from ``outbox_url``, or passed to
-    ``modulith.builtin.outbox.configure()``) and a session bound with
-    ``modulith.builtin.outbox.bind_session()``, publish() writes one
-    publication row per listener in this process into that session. The
+    ``modulith.builtin.outbox.configure()``) and a bound session, publish()
+    writes one publication row per listener in this process into that session.
+    ``modulith.builtin.outbox.transaction()`` opens, binds and commits one. The
     business transaction commits the rows, and the listeners run
     asynchronously after the commit.
 

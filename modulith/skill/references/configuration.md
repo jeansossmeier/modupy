@@ -122,6 +122,9 @@ Applied to the store modupy builds from `outbox_url`. An application that calls 
 | `claim_lease_seconds` | `60` | number > 0, at most `86400`; renewed while the listener runs, for at most ten leases |
 | `claim_batch_size` | `100` | integer > 0 |
 | `completion_mode` | `"update"` | `"update"` keeps delivered rows, `"delete"` removes them, `"archive"` moves them |
+| `renamed_listeners` | none | table, `"myapp.old.listener" = "myapp.new.listener"`, both in quotes: events saved for the old name go to the new one |
+| `pool_size` | `5` | integer > 0: connections the outbox engine keeps open, per process |
+| `max_overflow` | `10` | integer of 0 or more: connections it may add under load |
 | `sqlite_wal` | `false` | `true` or `false`; SQLite only, ignored elsewhere |
 
 Any other key fails: `Unknown outbox_options keys: ['retry_interval']. Valid keys: [...]. Did you mean: 'retry_interval' -> 'retry_interval_seconds'?`
@@ -287,7 +290,7 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | `configure(outbox_url=...)` in `main.py` | the CLI and every worker never run it | `outbox_url` in `pyproject.toml`, `MODULITH_OUTBOX_URL`, or the same call at the top of `myapp/__init__.py` |
 | Leaving `package` unset when the import package is not `[project] name` | the CLI looks for a package that does not exist, and the running app has to guess | `package = "myapp"` |
 | Putting the database password in `outbox_url` or `broker_options.url` in the file | it is committed with the code | `MODULITH_OUTBOX_URL`, `MODULITH_BROKER_URL`, `REDIS_URL` at run time |
-| `outbox_url = "postgresql://..."` | the store needs an async driver | `postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///` |
+| `outbox_url = "postgresql://..."` | the store needs an async driver, and which one this picks depends on the SQLAlchemy version | `postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///` |
 | `production = true` with `outbox` unset | refused by design | `outbox = "postgres"`, or `outbox = "memory"` on purpose |
 | `topology = "processes"` with `broker = "memory"` | refused | leave `broker` unset for `shm`, or name a real broker |
 | Running `modulith doctor` from a subdirectory with its own `pyproject.toml` | that file is the one read | run from the project root |

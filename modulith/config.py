@@ -21,6 +21,7 @@ import math
 import os
 import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -834,19 +835,32 @@ _POSITIVE_SECONDS_KEYS = (
     "retry_stale_seconds",
     "max_retry_backoff_seconds",
 )
-_POSITIVE_INTEGER_KEYS = ("claim_batch_size", "dead_letter_after_attempts")
+_POSITIVE_INTEGER_KEYS = ("claim_batch_size", "dead_letter_after_attempts", "pool_size")
 _OUTBOX_OPTION_KEYS = frozenset(
-    {"claim_strategy", "completion_mode", "sqlite_wal"}
+    {"claim_strategy", "completion_mode", "max_overflow", "renamed_listeners", "sqlite_wal"}
     | set(_POSITIVE_SECONDS_KEYS)
     | set(_POSITIVE_INTEGER_KEYS)
 )
 
 
+def validate_renamed_listeners(value: Any) -> None:
+    """Refuse a ``renamed_listeners`` that is not a table of listener ids."""
+    if not isinstance(value, Mapping) or not all(
+        isinstance(name, str) and name for pair in value.items() for name in pair
+    ):
+        raise ConfigurationError(
+            "renamed_listeners must be a table with one line per renamed listener, "
+            '"shop.old.listener" = "shop.new.listener", and quotes around both names: TOML reads '
+            f"the dots of an unquoted one as nested tables. Got {value!r}"
+        )
+
+
 def _validate_outbox_options(options: dict[str, Any]) -> None:
     """Validate the keys of [tool.modulith.outbox_options] that
     ``Runtime.bind_configured_outbox`` forwards to ``outbox.configure()``
-    (claim, retry, dead-letter and completion settings), plus the
-    ``sqlite_wal`` flag it applies to a SQLite engine, when present.
+    (claim, retry, dead-letter, completion and renaming settings), plus the ones it
+    applies to the engine it builds, when present: ``pool_size``,
+    ``max_overflow`` and, for SQLite, the ``sqlite_wal`` flag.
     ``sqlite_wal`` is not checked against ``outbox_url``: any other database
     ignores it, so one pyproject can serve a SQLite development setup and a
     Postgres deployment. Any other key is rejected with a "did you mean" hint:
@@ -893,6 +907,14 @@ def _validate_outbox_options(options: dict[str, Any]) -> None:
                 raise ConfigurationError(
                     f"outbox_options.{key} must be a positive integer, got {value!r}"
                 )
+    if "max_overflow" in options:
+        overflow = options["max_overflow"]
+        if isinstance(overflow, bool) or not isinstance(overflow, int) or overflow < 0:
+            raise ConfigurationError(
+                f"outbox_options.max_overflow must be an integer of 0 or more, got {overflow!r}"
+            )
+    if "renamed_listeners" in options:
+        validate_renamed_listeners(options["renamed_listeners"])
     if "sqlite_wal" in options and type(options["sqlite_wal"]) is not bool:
         raise ConfigurationError(
             f"outbox_options.sqlite_wal must be true or false, got {options['sqlite_wal']!r}"

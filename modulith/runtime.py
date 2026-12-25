@@ -16,6 +16,7 @@ import importlib.machinery
 import logging
 import os
 import pkgutil
+import re
 import sys
 import threading
 from collections.abc import Callable, Collection
@@ -77,6 +78,73 @@ def _is_regular_package(module: Any) -> bool:
 _PUBLISHER_MODULE_HEADER = "publisher_module"
 
 
+# The driver the outbox uses for each database a URL can name, and the extra
+# that installs it.
+_ASYNC_DRIVERS = {
+    "postgresql": ("postgresql+asyncpg", "postgres"),
+    "postgres": ("postgresql+asyncpg", "postgres"),
+    "mysql": ("mysql+aiomysql", "database"),
+    "mariadb": ("mariadb+aiomysql", "database"),
+    "sqlite": ("sqlite+aiosqlite", "database"),
+}
+
+
+def _create_outbox_engine(url: str, pool: dict[str, Any]) -> Any:
+    """``create_async_engine(url)``, every misconfiguration as one that names
+    the setting and the fix.
+
+    The driver's own error is dropped, and only the URL's scheme is repeated:
+    some of those errors quote the part of the URL that holds the password.
+    """
+    setting = (
+        "MODULITH_OUTBOX_URL"
+        if os.environ.get("MODULITH_OUTBOX_URL") == url
+        else "[tool.modulith].outbox_url"
+    )
+    match = re.match(r"([A-Za-z0-9_]+)(\+[A-Za-z0-9_]+)?://", url)
+    scheme = match.group().removesuffix("://") if match else ""
+    advised, extra = _ASYNC_DRIVERS.get(
+        match.group(1) if match else "", _ASYNC_DRIVERS["postgresql"]
+    )
+    install = f"pip install 'modupy[{extra}]'"
+    fix = f"Run: {install}" if scheme == advised else f"Use {advised}:// ({install})"
+    try:
+        from sqlalchemy.exc import ArgumentError, InvalidRequestError, NoSuchModuleError
+        from sqlalchemy.ext.asyncio import create_async_engine
+    except ImportError:
+        raise ConfigurationError(
+            f"the outbox needs SQLAlchemy with asyncio support, which is not installed. Run: {install}"
+        ) from None
+    try:
+        return create_async_engine(url, **pool)
+    except ModuleNotFoundError as exc:
+        raise ConfigurationError(
+            f"{setting} uses {scheme}://, whose driver {exc.name!r} is not installed. {fix}"
+        ) from None
+    except InvalidRequestError:
+        raise ConfigurationError(
+            f"{setting} uses {scheme}://, a synchronous driver, and the outbox needs an "
+            f"async one. {fix}"
+        ) from None
+    except NoSuchModuleError:
+        raise ConfigurationError(
+            f"{setting} uses {scheme}://, which SQLAlchemy does not know. {fix}"
+        ) from None
+    except (ArgumentError, ValueError):
+        raise ConfigurationError(
+            f"{setting} is not a valid database URL. Write it as "
+            "postgresql+asyncpg://user:password@host:5432/database, and percent-encode "
+            "special characters in the password (@ is %40)"
+        ) from None
+    except TypeError:
+        if not pool:
+            raise
+        raise ConfigurationError(
+            f"outbox_options {', '.join(pool)} do not apply to the {scheme}:// database "
+            f"{setting} names: its connections are not pooled. Remove them"
+        ) from None
+
+
 class _ModuleListeners:
     """The listeners one co-hosted module owns, read the way consumers read a bus.
 
@@ -100,6 +168,10 @@ class _ModuleListeners:
 # While true, a bootstrap under ``strict_boundaries`` does not abort on
 # boundary violations, because the command reports them under its own contract.
 _inspection_bootstrap: ContextVar[bool] = ContextVar("modulith_inspection_bootstrap", default=False)
+
+# True while a listener runs: its own publishes are follow-ups of a delivery,
+# not a route that forgot to bind its session (``_warn_once_if_not_saved``).
+_in_listener: ContextVar[bool] = ContextVar("_modulith_in_listener", default=False)
 
 # Strong references for fire-and-forget background tasks (currently just the
 # best-effort provisional-broker close below). asyncio only holds a weak
@@ -279,6 +351,7 @@ class Runtime:
         # That store's serializer, whose allow-list each new local listener extends.
         self._outbox_serializer: JsonEventSerializer | None = None
         self._warned_missing_outbox_store = False
+        self._warned_unsaved: set[type] = set()
         self._warned_unroutable: set[str] = set()
 
         # Plugins injected programmatically (not via entry points), registered
@@ -545,8 +618,8 @@ class Runtime:
         ``configure()`` that raises leaves no store or engine behind. The
         serializer admits only the event types of this process's local
         listeners on ``bus`` (default: the installed bus), the only rows it
-        may deserialize. The claim, retry,
-        dead-letter and completion settings of ``outbox_options`` are applied
+        may deserialize. The claim, retry, dead-letter, completion and
+        renaming settings of ``outbox_options`` are applied
         by the same ``configure()`` call that
         binds the store, so no after-commit dispatch runs without them. That
         call also starts the retry loop when an event loop is running
@@ -557,16 +630,20 @@ class Runtime:
         here. Any other database ignores it, so one pyproject can serve a
         SQLite development setup and a Postgres deployment; unset, the
         database's journal mode is never touched.
+        ``outbox_options.pool_size`` and ``max_overflow`` size that engine's pool.
         ``outbox.shutdown()`` disposes the store and its engine: process-topology
         workers reach it through ``Runtime.shutdown``, a single-process app
         calls it directly.
+
+        Raises ``ConfigurationError`` when the URL, its driver or SQLAlchemy
+        itself is unusable.
         """
         from .builtin import outbox
 
         cfg = self._config
         if cfg is None or cfg.outbox == "memory" or not cfg.outbox_url:
             return
-        tuning = {
+        tuning: dict[str, Any] = {
             key: cfg.outbox_options[key]
             for key in (
                 "claim_strategy",
@@ -577,29 +654,34 @@ class Runtime:
                 "retry_stale_seconds",
                 "max_retry_backoff_seconds",
                 "completion_mode",
+                "renamed_listeners",
             )
             if key in cfg.outbox_options
         }
+        pool: dict[str, Any] = {
+            key: cfg.outbox_options[key]
+            for key in ("pool_size", "max_overflow")
+            if key in cfg.outbox_options
+        }
         if outbox._store is not None:
-            if tuning:
+            if tuning or pool:
                 logger.warning(
                     "outbox_options %s are ignored: an outbox store bound with "
                     "outbox.configure() before bootstrap keeps its own settings. "
                     "Every process on one outbox table must use the same "
                     "claim_strategy: lease and advisory_lock sweepers cannot see "
                     "each other's claims.",
-                    ", ".join(sorted(tuning)),
+                    ", ".join(sorted({**tuning, **pool})),
                 )
             return
+        engine = _create_outbox_engine(cfg.outbox_url, pool)
         from sqlalchemy import event
-        from sqlalchemy.ext.asyncio import create_async_engine
 
         from .adapters.postgres_outbox import PostgresPublicationStore
         from .serializers import JsonEventSerializer
 
         if bus is None:
             bus = self._event_bus
-        engine = create_async_engine(cfg.outbox_url)
         if cfg.outbox_options.get("sqlite_wal") and engine.dialect.name == "sqlite":
             event.listen(engine.sync_engine, "connect", _set_journal_mode_wal)
         store = PostgresPublicationStore(engine)
@@ -649,7 +731,13 @@ class Runtime:
         happens after commit with retry/dead-letter handling.
         """
         _require_event_instance(event)
-        self.ensure_bootstrapped(type(event))
+        from .builtin import outbox
+
+        if not self._bootstrapped:
+            never_started = outbox._retry_task is None
+            self.ensure_bootstrapped(type(event))
+            if never_started:
+                outbox._warn_once_of_a_late_start()
         assert self._plugin_manager is not None  # for type-checker
         pm = self._plugin_manager
 
@@ -666,8 +754,6 @@ class Runtime:
             # to remote consumers *before* the business transaction commits
             # — a rollback could not un-send it, the exact inconsistency the
             # outbox exists to prevent.
-            from .builtin import outbox
-
             assert self._event_bus is not None
             handlers = self.local_listeners(self._event_bus.listeners_for(type(event)))
             try:
@@ -700,36 +786,72 @@ class Runtime:
             pm.hook.modulith_after_event_published(event=event, publication=receipt)
             return
 
-        self._warn_once_if_outbox_store_missing()
+        self._warn_once_if_not_saved(event)
         await self._dispatch_with_hooks(event)
 
-    def _warn_once_if_outbox_store_missing(self) -> None:
-        """Warn once per process that a bound session's publish skipped the outbox.
+    def _warn_once_if_not_saved(self, event: Any) -> None:
+        """Warn when a publish that takes the direct path was probably meant
+        for the outbox: once per process while no store is bound, and once per
+        event type while one is.
 
-        With a non-memory ``outbox`` and a session bound but no store bound
-        (``auto_discover = false`` skips the ``outbox_url`` binding), the event
-        is dispatched in memory right away: not durable, and before the
-        business commit. Bootstrap cannot refuse this, because an application
-        may still call ``outbox.configure()`` after it.
+        A listener's own unbound publish stays quiet: the delivery that runs
+        the listener is what gets retried.
         """
         from .builtin import outbox
 
-        cfg = self._config
+        if outbox._store is None:
+            if outbox._has_open_bind():
+                self._warn_once_if_outbox_store_missing()
+            return
+        assert self._event_bus is not None and self._config is not None
+        event_type = type(event)
+        abandoned_bind = outbox._has_open_bind()
         if (
-            self._warned_missing_outbox_store
-            or cfg is None
-            or cfg.outbox == "memory"
-            or outbox._store is not None
-            or outbox._bound_session() is None
+            event_type in self._warned_unsaved
+            or (_in_listener.get() and not abandoned_bind)
+            or (self._config.topology == "single" and not self._event_bus.listeners_for(event_type))
         ):
             return
+        self._warned_unsaved.add(event_type)
+        logger.warning(
+            "%s.%s was not saved in the outbox: it was published %s. It is delivered "
+            "directly, without retries, and is lost if this process stops first. To save "
+            "it with your data, publish inside `async with transaction(session_maker) as "
+            "session:` (from modulith.builtin.outbox import transaction). If you want "
+            "direct delivery here, ignore this message; it is logged once per event type.",
+            event_type.__module__,
+            event_type.__qualname__,
+            "after the bound session was gone, because unbind_session() was never called"
+            if abandoned_bind
+            else "with no session bound",
+        )
+
+    def _warn_once_if_outbox_store_missing(self) -> None:
+        """Warn once per process that a non-memory ``outbox`` has no store.
+
+        Events are then dispatched in memory right away: not durable, and
+        before the business commit. Bootstrap cannot say so, because an
+        application may still call ``outbox.configure()`` after it; the callers
+        are ``outbox.start()`` and the first publish with a session bound.
+        """
+        cfg = self._config
+        if self._warned_missing_outbox_store or cfg is None or cfg.outbox == "memory":
+            return
         self._warned_missing_outbox_store = True
+        if cfg.outbox_url:
+            fix = "set auto_discover = true so outbox_url binds a store at bootstrap"
+        else:
+            fix = (
+                "set [tool.modulith].outbox_url (or MODULITH_OUTBOX_URL) to your business "
+                "database's async SQLAlchemy URL"
+            )
         logger.warning(
             "outbox is %r but no outbox store is bound, so a publish with a "
             "transaction session bound is dispatched in memory: not durable, and "
-            "before the transaction commits. Call outbox.configure(), or set "
-            "auto_discover = true so outbox_url binds a store at bootstrap.",
+            "before the transaction commits. To save events, %s, or call "
+            "outbox.configure() with a store of your own before outbox.start().",
             cfg.outbox,
+            fix,
         )
 
     def _outbox_owns_dispatch(self) -> bool:
@@ -996,6 +1118,7 @@ class Runtime:
                 trace_context=trace_context,
             )
             pm.hook.modulith_on_listener_dispatch(event=event, listener_name=name, publication=pub)
+            _in_listener.set(True)  # gather() runs this in a task of its own
             try:
                 await invoke_listener(handler, event)
             except BaseException as exc:
@@ -1638,7 +1761,14 @@ class Runtime:
                 cfg.broker,
                 registry.schemes() or "none",
             )
-        if cfg.outbox == "memory" and not cfg.production:
+        if cfg.outbox_url and cfg.outbox == "memory" and not cfg.is_explicit("outbox"):
+            logger.warning(
+                "outbox_url is set but outbox is not, so the URL is unused: events are "
+                "delivered in memory and none are saved. Set [tool.modulith].outbox = "
+                "'postgres' (or MODULITH_OUTBOX=postgres) to turn the outbox on, or "
+                "outbox = 'memory' to keep it off without this warning."
+            )
+        elif cfg.outbox == "memory" and not cfg.production:
             logger.info(
                 "outbox disabled — for durable delivery, set [tool.modulith].outbox = "
                 "'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, "
@@ -1665,7 +1795,7 @@ class Runtime:
         tasks are drained when the store exposes ``wait_for_dispatch()``
         (duck-typed; the Postgres adapter does) — so a listener already
         mid-flight finishes instead of being abandoned to a future crash
-        sweep — and brokers close last, after any fan-out those listeners
+        sweep, unless it outlasts the outbox's shutdown grace — and brokers close last, after any fan-out those listeners
         route.
 
         TERMINAL, not reversible: the bootstrapped flag stays set and the
@@ -1692,7 +1822,13 @@ class Runtime:
             store = outbox._store
             waiter = getattr(store, "wait_for_dispatch", None) if store is not None else None
             if waiter is not None:
-                await waiter()
+                try:
+                    await asyncio.wait_for(waiter(), outbox._shutdown_grace_seconds)
+                except TimeoutError:
+                    logger.warning(
+                        "after-commit deliveries did not finish before the outbox had to stop "
+                        "and were cancelled. Their events stay saved and are delivered again"
+                    )
             self._owned_outbox = self._outbox_serializer = None
         except BaseException as exc:
             local_error = exc
@@ -1760,6 +1896,7 @@ class Runtime:
         self._remote_event_types = None
         self._consumer_built = False
         self._warned_missing_outbox_store = False
+        self._warned_unsaved = set()
         self._warned_unroutable = set()
         if self._owned_outbox is not None:
             from .adapters import postgres_outbox

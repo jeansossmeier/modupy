@@ -258,8 +258,7 @@ turn the outbox on:
 2. Set `outbox = "postgres"` and `outbox_url` (or `MODULITH_OUTBOX_URL`) under
    `[tool.modulith]`.
 3. Run `modulith migrate`.
-4. Publish inside a session bound with `bind_session`/`unbind_session` from
-   `modulith.builtin.outbox`.
+4. Publish inside a `transaction()` block from `modulith.builtin.outbox`.
 5. Call `outbox.start()` and `await outbox.shutdown()` in the app's lifespan,
    after `modulith.bootstrap()`.
 
@@ -300,33 +299,30 @@ columns from `DATETIME` to `DATETIME(6)`; before it, those servers stored the
 outbox timestamps in whole seconds and rounded a fraction up or down.
 Postgres and SQLite need no change.
 
-Bind your SQLAlchemy session to modupy around each transaction. The service
-function binds, publishes, commits and unbinds before the route returns:
+Run each transaction in a `transaction()` block, given your SQLAlchemy
+sessionmaker. The end of the block commits, before the route returns, and an
+exception rolls back the data and its events:
 
 ```python
 # app/orders/service.py
 from modulith import publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 
 from app.contracts.events import OrderCreated  # your event types
 
 
 async def place_order(order_id: str) -> None:
-    async with async_session_maker() as session:
-        token = bind_session(session)
-        try:
-            session.add(Order(id=order_id))
-            await publish(OrderCreated(order_id=order_id))
-            await session.commit()
-        finally:
-            # bind_session returned this token; reset it when the transaction ends.
-            unbind_session(token)
+    async with transaction(async_session_maker) as session:
+        session.add(Order(id=order_id))
+        await publish(OrderCreated(order_id=order_id))
 ```
 
-Commit inside the function, not in the teardown of a `yield` dependency:
-FastAPI runs that teardown after the response is sent, so a commit that fails
-there still answers 200. Wrap the same four steps in a `transaction()` helper
-if many routes need them.
+Put the block in the function, not in a `yield` dependency: FastAPI runs that
+teardown after the response is sent, so a commit that fails there still answers
+200. Sync SQLAlchemy works the same way, with `with transaction(session_maker)`
+and `publish_sync()`. Code that already owns its commit can bind its session
+itself with `bind_session`/`unbind_session`; see recipe 6 in
+[docs/COOKBOOK.md](docs/COOKBOOK.md).
 
 Call `modulith.bootstrap()` and then `outbox.start()` in your ASGI lifespan's
 startup half, and `await outbox.shutdown()` in its shutdown half: module-scope
@@ -352,17 +348,20 @@ have durable, at-least-once delivery.
 ### More outbox options
 
 The tuning knobs live in `[tool.modulith.outbox_options]`, and the runtime
-validates and forwards eight keys to `outbox.configure()` when it binds the
+validates these keys and forwards them to `outbox.configure()` when it binds the
 store from `outbox_url`: `claim_strategy`, `claim_lease_seconds`,
 `claim_batch_size`, `dead_letter_after_attempts`, `retry_interval_seconds`,
-`retry_stale_seconds`, `max_retry_backoff_seconds` and `completion_mode`
+`retry_stale_seconds`, `max_retry_backoff_seconds`, `completion_mode`
 (`"update"` keeps history visible; `"delete"` and `"archive"` are the
-alternatives). `sqlite_wal = true` switches a SQLite `outbox_url` database to
+alternatives) and `renamed_listeners`, which delivers the events saved for a
+listener you have since
+[renamed or moved](docs/DEPLOYMENT.md#renaming-or-moving-a-listener). `pool_size` and `max_overflow` size the connection pool of the
+engine it builds. `sqlite_wal = true` switches a SQLite `outbox_url` database to
 WAL journal mode, so readers no longer block a commit. It is off by default, is
 ignored for other databases, persists in the database file, and cannot be used
-on network filesystems. Any other key in the table is accepted and ignored. An
+on network filesystems. Any other key in the table is rejected at startup. An
 application that binds its own store, as the manual wiring below does, passes
-these settings to `outbox.configure()` as keyword arguments.
+the settings of the first list to `outbox.configure()` as keyword arguments.
 
 The raw Alembic command remains the alternative to `modulith migrate`. modupy
 ships its alembic config *inside* the installed package (your project needs no

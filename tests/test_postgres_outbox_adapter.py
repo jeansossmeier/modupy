@@ -2211,13 +2211,13 @@ async def test_a_cancelled_delivery_whose_release_fails_still_stops(
     assert held == []
 
 
-async def test_a_listener_raising_cancelled_error_is_charged_like_an_interrupted_delivery(
+async def test_a_listener_raising_cancelled_error_is_charged_like_any_failure(
     engine: Any,
 ) -> None:
     """A listener can raise CancelledError while nothing is stopping the
     outbox, for instance by awaiting a task another component cancelled. Only
-    a stop releases the claim, so this row is charged when its lease lapses
-    and a listener that always does this dead-letters."""
+    a stop leaves the row uncharged, so a listener that always does this
+    dead-letters."""
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
 
@@ -2228,15 +2228,12 @@ async def test_a_listener_raising_cancelled_error_is_charged_like_an_interrupted
     pub = _pub(1, cancelled_from_inside)
     await store.save(pub)
 
-    sweep = asyncio.create_task(outbox._sweep(timedelta(0)))
-    with pytest.raises(asyncio.CancelledError):
-        await sweep
-    await _expire_claims(engine)
+    await outbox._sweep(timedelta(0))
 
     [again] = await store.claim_batch(
         owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
     )
-    assert again.attempt_count == 1
+    assert (again.attempt_count, again.last_error) == (1, "CancelledError")
 
 
 async def test_a_sweep_skipping_a_row_this_process_is_delivering_charges_nothing(
@@ -2269,7 +2266,7 @@ async def test_a_sweep_skipping_a_row_this_process_is_delivering_charges_nothing
     [again] = await store.claim_batch(
         owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
     )
-    assert (again.attempt_count, again.last_error) == (1, "boom")
+    assert (again.attempt_count, again.last_error) == (1, "RuntimeError: boom")
 
 
 async def test_a_sweep_leaves_a_delivery_that_outlived_its_lease_alone(engine: Any) -> None:

@@ -267,16 +267,15 @@ Three sharp edges (the first two from `wrap_sync_listener`'s contract):
   threads**, each with a copy of the caller's context. Share only thread-safe
   resources; give each listener its own session/lock.
 - `publish_sync()` runs on its own persistent daemon-thread loop.
-  - **Outbox:** if the outbox is also driven with `await publish()` on the
-    app's own loop, the same `AsyncEngine` is shared across two loops. On
-    Postgres and MySQL the first query one loop runs on a pooled connection the
-    other loop opened raises `RuntimeError: ... attached to a different loop`;
-    no pool exhaustion is needed. On SQLite, connections work from any loop,
-    but once every pooled connection is checked out, a loop that waits for one
-    after another loop already has raises `RuntimeError: <Queue> is bound to a
-    different event loop`. The outbox store, unlike the database broker, does
-    not hand calls to its engine's loop, and a larger pool only delays the
-    SQLite failure. Keep publishes for one outbox engine on one loop.
+  - **Outbox:** a publish inside `with transaction(sessionmaker):` (recipe 6)
+    is saved through your own sync session. Right after the commit it is
+    delivered on the event loop the retry loop runs on, so start that one on
+    the server's loop: call `outbox.start()` in the lifespan. Without the call
+    the first such publish starts it: on the server's loop from a `def` route,
+    on the daemon-thread loop from a thread of your own. In the second case, if
+    async routes use the outbox too, its engine serves two loops, which fails
+    on Postgres and MySQL
+    ([One event loop per engine](DEPLOYMENT.md#reference-outbox-details)).
   - **Database broker:** the broker submits the call to the loop that first
     used it, which in a worker is the app loop, and runs it there. That loop
     must stay running and unblocked, or the `publish_sync()` call waits for it
@@ -417,59 +416,84 @@ MODULITH_DB_URL='postgresql+psycopg://user:pass@localhost/mydb' \
   upgrade head
 ```
 
-The store is only half of the wiring. Bind a SQLAlchemy session around each
-business transaction so the `publish()` calls inside it are captured by the
-outbox. The service function binds, publishes, commits and unbinds before the
-route returns:
+The store is only half of the wiring. Run each business transaction in a
+`transaction()` block, so the `publish()` calls inside it are captured by the
+outbox. Give it your sessionmaker; the end of the block commits, and an
+exception rolls back:
 
 ```python
 # myapp/orders/__init__.py
 from modulith import publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 from myapp.contracts.events import OrderPlaced
 from myapp.db import async_session_maker, Order   # your engine, sessionmaker and model
 
 async def place_order(order_id: str, customer_id: str, total: float) -> None:
-    async with async_session_maker() as session:
-        token = bind_session(session)
-        try:
-            session.add(Order(id=order_id, customer_id=customer_id, total=total))
-            await publish(OrderPlaced(order_id=order_id, customer_id=customer_id, total=total))
-            await session.commit()   # the order row and the event commit together
-        finally:
-            unbind_session(token)
+    async with transaction(async_session_maker) as session:
+        session.add(Order(id=order_id, customer_id=customer_id, total=total))
+        await publish(OrderPlaced(order_id=order_id, customer_id=customer_id, total=total))
+    # the order row and the event are committed together, before the route returns
 ```
 
-Put the commit in the service function, or in a `transaction()` helper you own
-that wraps this bind-publish-commit-unbind sequence. Do not put it in a `yield`
-dependency's teardown: FastAPI runs that teardown after the response is sent,
-so a commit that fails there still answers 200.
+`transaction()` also takes a session that is already open, such as the one a
+FastAPI dependency yields: `async with transaction(session):`. It then commits
+or rolls back that session and leaves closing it to its owner. With a sync
+sessionmaker or session, write `with transaction(...)` and call
+`publish_sync()`; delivery follows the commit there too, on the loop that
+`outbox.start()` ran on.
 
-Now a `publish()` inside a bound transaction is persisted atomically with your
+Put the block in the route or in the service function. Do not put it in a
+`yield` dependency: FastAPI runs that teardown after the response is sent, so a
+commit that fails there still answers 200.
+
+Now a `publish()` inside the block is persisted atomically with your
 data: a rollback discards the event (no ghosts), and a commit stores it, to be
 retried until it is delivered or set aside as a dead letter. Because delivery is
 at-least-once, **listeners must be idempotent**.
 
+**When something else owns the commit.** `transaction()` is built on
+`bind_session` and `unbind_session`, which you can call yourself when the commit
+belongs to other code, such as a unit of work you already have:
+
+```python
+from modulith.builtin.outbox import bind_session, unbind_session
+
+token = bind_session(session)
+try:
+    ...                      # publish(), then whatever commits the session
+finally:
+    unbind_session(token)
+```
+
 A publish joins whatever transaction the bound session has open, and only a
 later `commit()` delivers it. A transaction that ends uncommitted (a rollback,
 or the session closing) discards its publications, and the adapter logs a
-WARNING naming their event types. A publish made after `unbind_session` is not
-transactional: it dispatches directly, with no outbox row, exactly like a
-publish outside any bound scope.
+WARNING naming their event types. The same goes for a session that was closed
+before the publish: its WARNING comes when the session object is dropped. A
+publish made after `unbind_session` is not transactional: it dispatches
+directly, with no outbox row, exactly like a publish outside any bound scope.
+While a store is bound, the first such publish of each event type logs a
+WARNING, unless a listener made it.
+
+Call `bind_session` where the publishing code runs. FastAPI runs a `def`
+dependency with `yield` in another context than the route, so `bind_session`
+raises `ConfigurationError` there: declare that dependency `async def` (a sync
+session works in it too), or use `with transaction(session):` in the route.
 
 A task started with `asyncio.create_task` inside the bound scope inherits the
-binding only until `unbind_session`. Its publishes before then join the
-session's open transaction, under the same rule: they are delivered only if a
-later commit covers them. Its publishes after then are not transactional. For
-a durable publish from such a task, open and bind a session in the task itself.
+binding only until `unbind_session` or the end of the `transaction()` block. Its
+publishes before then join the session's open transaction, under the same rule:
+they are delivered only if a later commit covers them. Its publishes after then
+are not transactional. For a durable publish from such a task, open a
+`transaction()` in the task itself.
 Inspect the queue with `modulith outbox status`; a persistently-failing
 publication is dead-lettered after 10 attempts. `modulith outbox failing` lists
 the ones still being retried, with their attempts, last error and next retry
 time (it needs a store with `find_failing`, which the built-in SQL store has).
 
-`bind_session` and `unbind_session` live in `modulith.builtin.outbox`. The
-older `modulith.adapters.postgres_outbox` import path still works, as aliases
-of the same functions.
+`transaction`, `bind_session` and `unbind_session` live in
+`modulith.builtin.outbox`. The older `modulith.adapters.postgres_outbox` import
+path still works for the last two, as aliases of the same functions.
 
 Bootstrap runs lazily, at the first `publish()`, and every sweep skips its rows
 until the runtime is bootstrapped. Call `modulith.bootstrap()` and then
@@ -598,7 +622,8 @@ reached, leased until the lease expires. Rows it had already delivered,
 failed or released are not leased. A graceful stop (`outbox.shutdown()`)
 lets the delivery in flight finish and releases the rest of the claimed
 batch at once, uncharged. Only a stop that outlasts the 10 s shutdown
-grace period cancels the sweep: the row being delivered is then released
+grace period cancels the sweep, and a delivery right after a commit the same
+way: the row being delivered is then released
 at once, and only the rows not yet reached stay leased until the lease
 expires.
 
@@ -685,6 +710,12 @@ async_engine = create_async_engine(db_url).execution_options(
 store = PostgresPublicationStore(engine=async_engine)
 ```
 
+One process has one outbox table: the store's. Give every module in the process
+a session that finds that same table, so with several modules sharing a process
+only one schema can hold the outbox. An event saved in another schema is not
+delivered, and an ERROR names both places. Under process-per-module, each worker
+can have its own.
+
 Run the migration against the same schema with `modulith migrate --schema
 <name>`, or with Alembic's `-x schema=<name>` or `MODULITH_DB_SCHEMA`:
 
@@ -744,8 +775,8 @@ completion_mode = "archive"
 ```
 
 The same table carries the other outbox tuning, and only when the runtime binds
-the store from `outbox_url`. It validates these eight keys and forwards them as
-the matching `outbox.configure()` keyword arguments:
+the store from `outbox_url`. It validates these keys and forwards them as the
+matching `outbox.configure()` keyword arguments:
 
 | Key | Value |
 |---|---|
@@ -757,9 +788,13 @@ the matching `outbox.configure()` keyword arguments:
 | `retry_stale_seconds` | positive finite number |
 | `max_retry_backoff_seconds` | positive finite number |
 | `completion_mode` | `"update"`, `"delete"` or `"archive"` |
+| `renamed_listeners` | table of old listener id to new one, for [a renamed listener](DEPLOYMENT.md#renaming-or-moving-a-listener) |
 
-`sqlite_wal` is the one key that is not a `configure()` setting: it applies to
-the engine the runtime builds from a SQLite `outbox_url`. `true` runs
+Three more keys are not `configure()` settings: they apply to the engine the
+runtime builds from `outbox_url`. `pool_size` (positive integer) and
+`max_overflow` (integer of 0 or more) size its connection pool, 5 and 10 unless
+set; [Database connections per process](DEPLOYMENT.md#database-connections-per-process)
+helps to choose them. `sqlite_wal` is for a SQLite `outbox_url`: `true` runs
 `PRAGMA journal_mode=WAL` on every connection; it is off by default, and modupy
 never changes a database file's journal mode unless asked. WAL persists in the
 database file, adds `-wal` and `-shm` files and cannot be used on network
@@ -782,10 +817,9 @@ def enable_wal(dbapi_connection, _record):
     cursor.close()
 ```
 
-A key outside these eight and `sqlite_wal` is rejected with a
-`ConfigurationError` that suggests the closest valid key. A store you
-bind yourself with `outbox.configure()` takes the eight settings as keyword
-arguments instead.
+Any other key is rejected with a `ConfigurationError` that suggests the closest
+valid one. A store you bind yourself with `outbox.configure()` takes the
+settings of the table as keyword arguments instead.
 
 ---
 

@@ -3,7 +3,7 @@
 import os
 
 from modulith import listener, publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 from sqlalchemy import String
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -41,24 +41,19 @@ async def triage(event: TicketOpened) -> None:
     if not HOLD_SESSION:
         # No session stays open across the model calls, which can take seconds.
         state = await graph.ainvoke({"subject": event.subject, "body": event.body})
-    async with sessionmaker() as session:
-        token = bind_session(session)
-        try:
-            session.add(
-                Triage(
-                    ticket_id=event.ticket_id,
-                    category=state["category"],
-                    priority=state["priority"],
-                )
+    async with transaction(sessionmaker) as session:
+        session.add(
+            Triage(
+                ticket_id=event.ticket_id,
+                category=state["category"],
+                priority=state["priority"],
             )
-            await publish(
-                TicketTriaged(
-                    ticket_id=event.ticket_id,
-                    category=state["category"],
-                    priority=state["priority"],
-                    reply=state["reply"],
-                )
+        )
+        await publish(
+            TicketTriaged(
+                ticket_id=event.ticket_id,
+                category=state["category"],
+                priority=state["priority"],
+                reply=state["reply"],
             )
-            await session.commit()
-        finally:
-            unbind_session(token)
+        )

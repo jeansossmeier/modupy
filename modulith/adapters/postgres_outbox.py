@@ -69,6 +69,7 @@ try:
         delete,
         false,
         func,
+        inspect,
         or_,
         select,
         text,
@@ -81,8 +82,8 @@ try:
     from sqlalchemy.exc import DBAPIError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-    from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
-    from sqlalchemy.pool import SingletonThreadPool, StaticPool
+    from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, object_session
+    from sqlalchemy.pool import QueuePool, SingletonThreadPool, StaticPool
 except ImportError as exc:  # pragma: no cover — exercised in a subprocess test
     raise ImportError(
         "modulith.adapters.postgres_outbox requires SQLAlchemy (async). "
@@ -228,20 +229,94 @@ _hook_installed = False
 _store_stack: list[PostgresPublicationStore] = []
 
 
+# ``session.info`` keys. ``_modulith_pending`` lists the queued ids in publish
+# order; the others are dicts keyed by those ids.
+_UNFLUSHED_ROWS = "_modulith_unflushed_rows"
+_DROPPED_SESSION_GUARD = "_modulith_dropped_session_guard"
+
+
+def _enqueue(session: Session, row: EventPublicationRow) -> None:
+    """Queue a row added to ``session`` for dispatch after its commit."""
+    info = session.info
+    if "_modulith_pending" not in info:
+        pending = info["_modulith_pending"] = []
+        types = info["_modulith_pending_types"] = {}
+        # A closed session accepts add() and opens a transaction that nothing
+        # ends when the session is dropped, so no session event reports the loss.
+        info[_DROPPED_SESSION_GUARD] = weakref.finalize(
+            session, _warn_dropped_with_session, pending, types
+        )
+    info["_modulith_pending"].append(row.id)
+    info["_modulith_pending_types"][row.id] = row.event_type
+    info.setdefault(_UNFLUSHED_ROWS, {})[row.id] = row
+
+
+def _take_pending(session: Session) -> tuple[list[UUID], dict[UUID, str]]:
+    """Empty the session's queue, returning its ids and their event types."""
+    info = session.info
+    guard = info.pop(_DROPPED_SESSION_GUARD, None)
+    if guard is not None:
+        guard.detach()
+    info.pop(_UNFLUSHED_ROWS, None)
+    return info.pop("_modulith_pending", []), info.pop("_modulith_pending_types", {})
+
+
+def _type_names(pending: list[UUID], types: dict[UUID, str]) -> str:
+    return ", ".join(sorted({types.get(pid, "<unknown>") for pid in pending}))
+
+
+def _warn_dropped_with_session(pending: list[UUID], types: dict[UUID, str]) -> None:
+    if pending:
+        logger.warning(
+            "lost %d outbox publication(s) of %s: the bound session was dropped without "
+            "a commit after they were published. They were published after the session "
+            "closed, or nothing committed it. Publish inside `async with "
+            "transaction(session_maker) as session:` (modulith.builtin.outbox), which "
+            "commits and unbinds for you.",
+            len(pending),
+            _type_names(pending, types),
+        )
+
+
+def _forget_flushed_rows(session: Session, flush_context: Any) -> None:
+    """Keep only the rows no flush has written yet, so that a long
+    transaction does not hold every payload it published in memory."""
+    rows = session.info.get(_UNFLUSHED_ROWS)
+    if rows:
+        for publication_id in [pid for pid, row in rows.items() if not _is_transient(row)]:
+            del rows[publication_id]
+
+
+def _readd_expunged_rows(session: Session) -> None:
+    """Put back rows the application expunged before a flush wrote them.
+
+    ``session.expunge_all()``, which bulk code calls to free memory, also
+    evicts the publication rows, and the business rows would then commit
+    without their events.
+    """
+    for row in session.info.get(_UNFLUSHED_ROWS, {}).values():
+        if _is_transient(row):
+            session.add(row)
+
+
+def _is_transient(row: EventPublicationRow) -> bool:
+    return bool(inspect(row).transient)
+
+
 def _schedule_after_commit_dispatch(session: Session) -> None:
     """Sync after-commit callback: schedule dispatch of queued publications.
 
-    Runs inside ``await session.commit()`` (so a loop is running) and pops the
-    pending ids queued by ``save``. Each is dispatched as a scheduled task —
-    fire-and-forget; the retry loop is the safety net if a task is lost.
+    Pops the pending ids queued by ``save``. Each is dispatched as a scheduled
+    task, a few at a time — fire-and-forget; the retry loop is the safety net
+    if a task is lost. The tasks run on the committing loop, or, for a sync
+    session committing in a thread without one, on the retry loop's.
 
     SQLAlchemy also fires after_commit when a SAVEPOINT is released. Nothing
     is committed then, so the queue is left for the enclosing commit.
     """
     if session.in_nested_transaction():
         return
-    pending = session.info.pop("_modulith_pending", [])
-    session.info.pop("_modulith_pending_types", None)
+    pending, _ = _take_pending(session)
     if not pending:
         return
     store = _active_store
@@ -259,19 +334,34 @@ def _schedule_after_commit_dispatch(session: Session) -> None:
             len(pending),
         )
         return
-    try:
+    store._note_database(session, pending)
+    # One commit can publish thousands of events; without a limit their
+    # deliveries would queue for the pool until every one timed out.
+    slots = asyncio.Semaphore(store._deliveries_at_once())
+
+    async def deliver(publication_id: UUID) -> None:
+        async with slots:
+            await store._dispatch_after_commit(publication_id)
+
+    def start() -> None:
         loop = asyncio.get_running_loop()
+        for publication_id in pending:
+            task = loop.create_task(deliver(publication_id))
+            store._inflight.add(task)
+            task.add_done_callback(store._inflight.discard)
+
+    try:
+        asyncio.get_running_loop()
     except RuntimeError:
-        logger.warning(
-            "after_commit fired without a running loop; %d publication(s) "
-            "will be delivered by the retry loop instead",
-            len(pending),
-        )
-        return
-    for publication_id in pending:
-        task = loop.create_task(store._dispatch_after_commit(publication_id))
-        store._inflight.add(task)
-        task.add_done_callback(store._inflight.discard)
+        if not outbox._run_on_retry_loop(start):
+            logger.warning(
+                "after_commit fired without a running loop and no retry loop is running; "
+                "%d publication(s) stay saved until one is. Call outbox.start() in the "
+                "server's lifespan",
+                len(pending),
+            )
+    else:
+        start()
 
 
 _SAVEPOINT_MARKS = "_modulith_savepoint_marks"
@@ -295,8 +385,8 @@ def _drop_rolled_back_savepoint_pending(session: Session, previous_transaction: 
     """Forget the ids queued inside a SAVEPOINT that was rolled back.
 
     Their rows went with the rollback, so dispatching them after the outer
-    commit would only log "found no row (deleted before delivery?)". A
-    released SAVEPOINT never reaches this hook, so its ids stay queued.
+    commit would only log "found no row". A released SAVEPOINT never reaches
+    this hook, so its ids stay queued.
     """
     if not previous_transaction.nested:
         return
@@ -305,8 +395,10 @@ def _drop_rolled_back_savepoint_pending(session: Session, previous_transaction: 
     if mark is None or not pending:
         return
     types = session.info.get("_modulith_pending_types", {})
+    unflushed = session.info.get(_UNFLUSHED_ROWS, {})
     for publication_id in pending[mark:]:
         types.pop(publication_id, None)
+        unflushed.pop(publication_id, None)
     del pending[mark:]
 
 
@@ -324,8 +416,8 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
     SQLAlchemy does not reset ``Session.info`` on rollback, and a Session is
     routinely reused for a second transaction. Without the pop, the next
     commit's after_commit would dispatch ids whose rows were never committed,
-    each logging the "found no row … deleted before delivery?" warning that
-    is supposed to mean something has gone wrong with a *committed* row.
+    each logging the "found no row" warning that is supposed to mean something
+    has gone wrong with a *committed* row.
 
     Only the root transaction counts here. A flush runs in its own inner
     transaction, which ends before the root commits, and a SAVEPOINT end is
@@ -336,8 +428,7 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
     if transaction.parent is not None:
         return
     session.info.pop(_SAVEPOINT_MARKS, None)
-    pending = session.info.pop("_modulith_pending", None)
-    types = session.info.pop("_modulith_pending_types", {})
+    pending, types = _take_pending(session)
     if not pending:
         return
     logger.warning(
@@ -346,11 +437,13 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
         "its last commit). Publish before the final commit, or commit after "
         "the work that publishes (see the bind_session docs).",
         len(pending),
-        ", ".join(sorted({types.get(pid, "<unknown>") for pid in pending})),
+        _type_names(pending, types),
     )
 
 
 _SESSION_HOOKS: tuple[tuple[str, Any], ...] = (
+    ("after_flush_postexec", _forget_flushed_rows),
+    ("before_commit", _readd_expunged_rows),
     ("after_commit", _schedule_after_commit_dispatch),
     ("after_transaction_create", _mark_savepoint_start),
     ("after_soft_rollback", _drop_rolled_back_savepoint_pending),
@@ -366,6 +459,16 @@ def _remove_session_hooks() -> None:
 # ---------------------------------------------------------------------------
 # Conversion helpers
 # ---------------------------------------------------------------------------
+
+
+def _database_name(bind: Any) -> str:
+    """The database, and the schema, an engine or connection finds the outbox
+    tables in. Leaves out the user, the password and the driver."""
+    url = bind.engine.url
+    host = f"{url.host or ''}{f':{url.port}' if url.port else ''}"
+    schema = bind.get_execution_options().get("schema_translate_map", {}).get(None)
+    name = f"{url.get_backend_name()}://{host}/{url.database or ''}"
+    return f"{name} (schema {schema})" if schema else name
 
 
 async def _discard_connection(conn: Any) -> None:
@@ -433,11 +536,28 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
     )
 
 
+# Without a queue pool to ask; the same as SQLAlchemy's default pool_size.
+_DELIVERIES_AT_ONCE = 5
+
 _INTERRUPTED_DELIVERY = "delivery interrupted: its claim lapsed before the listener finished"
 
 # One try plus two retries of the claim transaction after a MySQL deadlock.
 _CLAIM_DEADLOCK_ATTEMPTS = 3
 _MYSQL_DEADLOCK_ERROR = 1213
+
+
+# undefined_table, undefined_column; ER_NO_SUCH_TABLE, ER_BAD_FIELD_ERROR
+_MISSING_SCHEMA_CODES = ("42P01", "42703", 1146, 1054)
+
+
+def _is_missing_schema(exc: BaseException) -> bool:
+    """Whether a query failed for want of a table or column."""
+    if not isinstance(exc, DBAPIError) or exc.orig is None:
+        return False
+    codes = (getattr(exc.orig, "sqlstate", None), *exc.orig.args[:1])
+    return any(code in _MISSING_SCHEMA_CODES for code in codes) or str(exc.orig).startswith(
+        ("no such table", "no such column")
+    )
 
 
 def _is_mysql_deadlock(exc: DBAPIError) -> bool:
@@ -544,6 +664,11 @@ class PostgresPublicationStore:
             dead_letter_after_attempts if dead_letter_after_attempts is not None else 10
         )
         self._inflight: set[asyncio.Task[None]] = set()
+        # Where a queued row was written, when the session names that database
+        # differently than this store's engine does (see _report_missing_row).
+        self._written_to: dict[UUID, str] = {}
+        self._same_database: set[str] = set()
+        self._reported_databases: set[str] = set()
         # Cross-loop usage detector for _open_session(), the chokepoint every
         # read/write method routes through: a weakref.ref to the first loop
         # seen, mirroring db_broker.py's DatabaseBroker._used_loop_ref.
@@ -615,8 +740,9 @@ class PostgresPublicationStore:
                 "loop opened raises 'attached to a different loop'; on SQLite, "
                 "a loop that has to wait for a free connection after another "
                 "loop did raises 'Queue is bound to a different event loop'. "
-                "Keep every publish and dispatch for one store on one loop "
-                "(await publish() rather than publish_sync())."
+                "Call outbox.start() in the server's lifespan, before anything "
+                "publishes: sweeps and the deliveries of publish_sync() then run "
+                "on the server's loop."
             )
             self._cross_loop_warned = True
 
@@ -625,6 +751,25 @@ class PostgresPublicationStore:
         through — see ``_check_cross_loop_usage``."""
         self._check_cross_loop_usage()
         return self._sessionmaker()
+
+    def check_session(self, session: Any) -> None:
+        """Raise ``TypeError`` unless ``save`` can enlist a row in ``session``."""
+        if not (hasattr(session, "add") and hasattr(session, "info")):
+            raise TypeError(
+                "bind_session() takes a SQLAlchemy Session or AsyncSession, "
+                f"got {type(session).__name__}"
+            )
+
+    def missing_schema_advice(self, exc: BaseException) -> str | None:
+        """What to do about ``exc`` when it says that the outbox tables, or a
+        column a later version added, do not exist; None for any other error."""
+        if not _is_missing_schema(exc):
+            return None
+        return (
+            f"the outbox tables in {_database_name(self._engine.sync_engine)} are missing or "
+            "from an older version. Run `modulith migrate` against that database (with "
+            "`--schema` if yours live in one); saved events are delivered once it has run"
+        )
 
     async def save(self, publication: EventPublication) -> None:
         """Persist a publication.
@@ -644,16 +789,13 @@ class PostgresPublicationStore:
         dead = publication.attempt_count >= self.dead_letter_after_attempts
 
         if session is not None:
-            session.add(_pub_to_row(publication, dead=dead))
-            # ``.info`` lives on the sync Session; an AsyncSession exposes it
-            # via ``.sync_session``, while a plain (sync) Session — legitimate
-            # on the documented no-running-loop degraded path — IS the sync
-            # session already. bind_session() accepts either.
-            sync_session = getattr(session, "sync_session", session)
-            sync_session.info.setdefault("_modulith_pending", []).append(publication.id)
-            sync_session.info.setdefault("_modulith_pending_types", {})[publication.id] = (
-                publication.event_type
-            )
+            row = _pub_to_row(publication, dead=dead)
+            session.add(row)
+            # The sync Session that owns the row, whichever of an AsyncSession,
+            # a scoped session or a sync Session was bound.
+            owner = object_session(row)
+            assert owner is not None  # add() just attached the row
+            _enqueue(owner, row)
             return
 
         async with self._open_session() as s:
@@ -895,6 +1037,28 @@ class PostgresPublicationStore:
             )
             rows = (await s.execute(stmt)).scalars().all()
             return [_row_to_pub(r) for r in rows]
+
+    async def find_untaken_listeners(self, idle: timedelta) -> list[tuple[str, int]]:
+        """Listener ids with undelivered rows that nobody has tried or claimed
+        for ``idle``, and how many such rows each has.
+
+        A listener with a row claimed since then is left out: a process is
+        working through its rows, however long the others have waited.
+        """
+        row = EventPublicationRow
+        cutoff = datetime.now(UTC) - idle
+        stmt = (
+            select(row.listener, func.count())
+            .where(
+                row.completed_at.is_(None),
+                row.is_dead_lettered.is_(False),
+                func.coalesce(row.last_attempt_at, row.published_at) <= cutoff,
+            )
+            .group_by(row.listener)
+            .having(func.coalesce(func.max(row.claim_until), cutoff) <= cutoff)
+        )
+        async with self._open_session() as s:
+            return [(listener, count) for listener, count in await s.execute(stmt)]
 
     async def find_by_id(self, publication_id: UUID) -> EventPublication | None:
         """Direct point lookup by id, used by ``force_retry``.
@@ -1407,6 +1571,53 @@ class PostgresPublicationStore:
 
     # ----- Dispatch + lifecycle -------------------------------------------
 
+    def _deliveries_at_once(self) -> int:
+        """How many events of one commit are delivered at a time: as many as
+        the pool keeps connections for, which leaves its overflow to others."""
+        pool = self._engine.sync_engine.pool
+        size = pool.size() if isinstance(pool, QueuePool) else 0
+        return size or _DELIVERIES_AT_ONCE
+
+    def _note_database(self, session: Session, pending: list[UUID]) -> None:
+        name = _database_name(session.get_bind(mapper=EventPublicationRow))
+        if name != _database_name(self._engine.sync_engine) and name not in self._same_database:
+            self._written_to.update(dict.fromkeys(pending, name))
+
+    def _report_missing_row(self, publication_id: UUID, written_to: str | None) -> None:
+        """Say why a committed row cannot be found where this store looks."""
+        if written_to is not None and written_to not in self._same_database:
+            if written_to in self._reported_databases:
+                logger.debug("publication %s was saved in %s too", publication_id, written_to)
+                return
+            self._reported_databases.add(written_to)
+            logger.error(
+                "publication %s was saved in %s, but the outbox reads %s: events saved there "
+                "are not delivered. Point outbox_url, or the engine of the store you pass to "
+                "outbox.configure(), at the database your sessions write to; one process has "
+                "one outbox table. The saved events are delivered once it does. (If the two "
+                "names are one database, the row was deleted before its delivery.)",
+                publication_id,
+                written_to,
+                _database_name(self._engine.sync_engine),
+            )
+        elif outbox._completion_mode in ("delete", "archive"):
+            # Completing the row removes it under these modes, so a sweep
+            # that delivered it first is the ordinary way to find it gone.
+            # An operator delete or purge lands here at DEBUG too: delete
+            # and archive modes accept that trade-off, as a missing id
+            # cannot be told apart from a delivered one.
+            logger.debug(
+                "after-commit dispatch: publication %s already completed and removed",
+                publication_id,
+            )
+        else:
+            logger.warning(
+                "after-commit dispatch found no row for publication %s: it was deleted, or its "
+                "session is bound to a connection whose own transaction has not committed yet "
+                "(the sweep delivers it after that commit)",
+                publication_id,
+            )
+
     async def _dispatch_after_commit(self, publication_id: UUID) -> None:
         """Load a committed publication and dispatch it to its listener.
 
@@ -1440,13 +1651,19 @@ class PostgresPublicationStore:
         the sweep, which delivers one row at a time.
         """
         token = _current_session.set(None)
+        written_to = self._written_to.pop(publication_id, None)
         try:
             async with self._open_session() as s:
                 row = await s.get(EventPublicationRow, publication_id)
                 pub = _row_to_pub(row) if row is not None else None
-            if pub is not None and pub.completed_at is not None:
+            if pub is None:
+                self._report_missing_row(publication_id, written_to)
+                return
+            if written_to is not None:
+                self._same_database.add(written_to)
+            if pub.completed_at is not None:
                 logger.debug("after-commit dispatch: publication %s already completed", pub.id)
-            elif pub is not None and outbox._claim_strategy == "lease":
+            elif outbox._claim_strategy == "lease":
                 if not outbox._backoff_elapsed(pub):
                     logger.debug(
                         "after-commit dispatch: publication %s is still in its retry "
@@ -1465,29 +1682,10 @@ class PostgresPublicationStore:
                     )
                 else:
                     await outbox._dispatch_with_lease_renewal(claimed)
-            elif pub is not None and outbox._claim_strategy == "advisory_lock":
+            elif outbox._claim_strategy == "advisory_lock":
                 await outbox._dispatch_under_advisory_lock(pub)
-            elif pub is not None:
-                await outbox._dispatch_publication(pub)
-            elif outbox._completion_mode in ("delete", "archive"):
-                # Completing the row removes it under these modes, so a sweep
-                # that delivered it first is the ordinary way to find it gone.
-                # An operator delete or purge lands here at DEBUG too: delete
-                # and archive modes accept that trade-off, as a missing id
-                # cannot be told apart from a delivered one.
-                logger.debug(
-                    "after-commit dispatch: publication %s already completed and removed",
-                    publication_id,
-                )
             else:
-                # The row was committed (we were queued from after_commit) yet is
-                # gone now — deleted out from under us, or never actually
-                # committed. Surface it rather than silently no-op'ing.
-                logger.warning(
-                    "after-commit dispatch found no row for publication %s "
-                    "(deleted before delivery?) — skipping",
-                    publication_id,
-                )
+                await outbox._dispatch_publication(pub)
         except LockConnectionTimeout:
             logger.warning(
                 "after-commit dispatch of publication %s got no advisory-lock "
@@ -1495,8 +1693,12 @@ class PostgresPublicationStore:
                 "the outbox sweep will deliver it",
                 publication_id,
             )
-        except Exception:
-            logger.exception("after-commit dispatch failed for %s", publication_id)
+        except Exception as exc:
+            if written_to is not None and _is_missing_schema(exc):
+                # The session found the tables and this store does not.
+                self._report_missing_row(publication_id, written_to)
+            else:
+                logger.exception("after-commit dispatch failed for %s", publication_id)
         finally:
             _current_session.reset(token)
 
@@ -1518,10 +1720,11 @@ class PostgresPublicationStore:
         callback that removes it, which its loop runs one step later: on
         Python 3.12+ ``asyncio.gather()`` over finished tasks completes
         without yielding, so waiting for that callback would spin forever
-        without letting the loop run it. A task on a closed loop never finishes; it is
-        dropped with a WARNING, as ``outbox.shutdown()`` drops a stranded
-        retry task, and the retry sweep delivers its publication.
+        without letting the loop run it. A task on a closed loop never
+        finishes; it is dropped with a WARNING, as ``outbox.shutdown()`` drops
+        a stranded retry task, and the retry sweep delivers its publication.
         """
+        await asyncio.sleep(0)  # deliveries a thread handed to this loop start here
         while True:
             try:
                 running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
@@ -1549,8 +1752,12 @@ class PostgresPublicationStore:
             awaitables.extend(_poll_until_done(task) for task in foreign_loop)
             await asyncio.gather(*awaitables)
 
-    async def dispose(self) -> None:
+    async def dispose(self, *, timeout: float = 10.0) -> None:
         """Drain in-flight dispatches and deactivate this store.
+
+        A delivery still running after ``timeout`` seconds is cancelled, so a
+        listener that never returns cannot hold up the process's exit. Its row
+        is released uncharged and delivered again by the next sweep.
 
         Removes this store from the live-store stack — wherever it sits, so
         disposal in any order is safe (nested construct/dispose restores the
@@ -1566,7 +1773,18 @@ class PostgresPublicationStore:
         configured store's retry sweep delivers them), but nothing is
         dispatched or logged at that commit.
         """
-        await self.wait_for_dispatch()
+        drain = asyncio.ensure_future(self.wait_for_dispatch())
+        finished, _ = await asyncio.wait([drain], timeout=timeout)
+        stuck = [task for task in self._inflight if not task.done()]
+        if stuck and not finished:
+            logger.warning(
+                "%d after-commit delivery(ies) did not finish before the outbox had to stop; "
+                "cancelling them. Their events stay saved and are delivered again",
+                len(stuck),
+            )
+            for task in stuck:
+                _cancel_task_threadsafe(task)
+        await drain
         self._disposed = True
         if self._lock_engine is not None:
             await self._lock_engine.dispose()

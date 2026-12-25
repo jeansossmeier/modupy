@@ -350,7 +350,8 @@ Import it inside the module with `from myapp.shipping._tracking import new_track
 1. Move the package and its tests: `mv myapp/notifications myapp/alerts` (`git mv` in a git repository).
 2. Update every import: `grep -rn --include='*.py' "myapp.notifications\|import notifications" myapp tests`.
 3. Update the places that name a module as a string: the `prefix="/notifications"` mount in `main.py`, `[tool.modulith.workers]` keys, `own_process`, and other manifests' `declared_dependencies`. Do not hand-edit `.modulith-baseline.json`: its entries hash messages that name the module, so mid-adoption regenerate it as rule 2 of [When the ratchet fails](adopting-existing-code.md#when-the-ratchet-fails) says.
-4. Run `ruff check --fix myapp tests` (import order changes with the name), `modulith info`, `modulith verify`, `pytest`.
+4. With the outbox on, map each of its listeners' old path to the new one under `[tool.modulith.outbox_options.renamed_listeners]` (`"myapp.notifications.notify" = "myapp.alerts.notify"`), so that events saved before the deploy still arrive.
+5. Run `ruff check --fix myapp tests` (import order changes with the name), `modulith info`, `modulith verify`, `pytest`.
 
 **Remove:**
 
@@ -363,7 +364,7 @@ What the checks do not catch:
 
 - `modulith verify` and `modulith doctor` pass with a stale name in `workers` or `own_process`. It fails only when the process topology starts: `error: workers names 'notifications', which is not a module of package 'myapp'; discovered modules: alerts, inventory, orders, payments, shipping`. A stale import in `tests/` shows up in `pytest` as `ModuleNotFoundError`, not in `verify`.
 - The module's name is its URL prefix. A rename changes `/notifications/...` to `/alerts/...` for clients.
-- With the outbox or a broker in use, stored events refer to listeners by their Python path. Let pending events drain before renaming or removing a module that listens: [outbox.md](outbox.md), [processes-and-brokers.md](processes-and-brokers.md).
+- With a broker in use, queued events belong to the consumer group of the module's old name. Let them drain before renaming or removing a module that listens: [processes-and-brokers.md](processes-and-brokers.md). With the outbox, let the rows of a listener you remove drain too: [outbox.md](outbox.md).
 
 ## Mistakes that look right
 

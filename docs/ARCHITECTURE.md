@@ -144,8 +144,8 @@ silently guess:
   a table. Silently skipping it would revert every setting (including
   `production = true`) to defaults with no warning.
 
-**`[tool.modulith.outbox_options]`.** Config load validates these eight keys
-whenever they are present. When the store is bound from `outbox_url` (a
+**`[tool.modulith.outbox_options]`.** Config load validates these keys whenever
+they are present. When the store is bound from `outbox_url` (a
 durable outbox and no store bound yet), `Runtime.bind_configured_outbox`
 forwards them to `outbox.configure()` in the same call that binds the store.
 Bootstrap makes that call only while `auto_discover` is on (the default);
@@ -163,9 +163,13 @@ check:
 | `retry_stale_seconds` | `30` | finite number > 0 |
 | `max_retry_backoff_seconds` | `300` | finite number > 0 |
 | `completion_mode` | `"update"` | `"update"`, `"delete"`, `"archive"` (§7.3) |
+| `renamed_listeners` | none | table of old listener id to new listener id (§7.2) |
 
-A ninth key, `sqlite_wal`, is validated too but is not a `configure()`
-setting: `bind_configured_outbox` applies it to the engine it builds, running
+Three more keys are validated too but are not `configure()` settings:
+`bind_configured_outbox` applies them to the engine it builds. `pool_size`
+(integer > 0) and `max_overflow` (integer of 0 or more) are SQLAlchemy's
+settings of the same names and default to its 5 and 10; DEPLOYMENT.md does the
+arithmetic for a whole deployment. `sqlite_wal` runs
 `PRAGMA journal_mode=WAL` on every new connection. It accepts `true` or `false`
 (off by default, so a database file's journal mode is never changed unless
 asked). It applies to SQLite only and is ignored for other databases, so one
@@ -177,7 +181,14 @@ the valid keys and suggests the closest one, so a misspelled or obsolete key
 fails at startup instead of being dropped silently. An application that calls
 `outbox.configure()` before bootstrap keeps its own store and settings:
 `outbox_url` and these keys are then not applied, and bootstrap logs a WARNING
-naming the tuning keys it ignored.
+naming the keys it ignored.
+
+A URL the engine cannot be built from is a `ConfigurationError` that names the
+setting and the fix (the URL to use, or the extra to install) and repeats the
+URL's scheme only, never its password. Two incomplete setups log a WARNING
+instead, because the application may still complete them: `outbox_url` without
+`outbox` at bootstrap, and a durable `outbox` without a store at
+`outbox.start()` or the first publish with a session bound.
 
 Two cross-field safety checks run in `_validate()`:
 
@@ -264,8 +275,9 @@ serializers are "one wins" drivers: exactly one is active per app, wired
 
 Either way a server calls `outbox.start()` from its ASGI startup, after
 `modulith.bootstrap()`, because `configure()` at import time runs before the
-event loop exists and the retry loop and crash sweep need it; it binds a
-session around the transaction that publishes with `outbox.bind_session()` and
+event loop exists and the retry loop and crash sweep need it; it publishes
+inside `outbox.transaction()`, which binds the session with
+`outbox.bind_session()`, commits, and ends the bind with
 `outbox.unbind_session()`; and it calls `outbox.shutdown()` on the way out.
 All of those, and `PostgresPublicationStore`, are the documented wiring surface
 in [STABILITY.md](STABILITY.md), even though the module holding the store is
@@ -380,7 +392,9 @@ before you flush, as `place_order` in the
     bootstrap raises from the call. Sync code has no running loop to start the
     durable outbox's retry loop on: with an outbox bound from `outbox_url`, the
     retry loop and its crash sweep start at the first publish made inside a
-    bound session, as after `modulith.bootstrap()` from sync code.
+    bound session, as after `modulith.bootstrap()` from sync code. They start on
+    the server's loop when that publish comes from a `def` route, whose thread
+    can reach it, and on the daemon-thread loop otherwise.
   - **Outbox:** an outbox `AsyncEngine` also driven by `await publish()` on the
     app loop is shared across both loops. On Postgres and MySQL the first query
     one loop runs on a connection the other loop opened raises `RuntimeError:
@@ -452,7 +466,11 @@ sequenceDiagram
   events).
 - Dispatch happens **after commit**. The Postgres adapter registers a single
   SQLAlchemy `after_commit` listener that schedules delivery of the rows queued
-  during that transaction. Broker routing is **commit-gated** for the same
+  during that transaction, `pool_size` of them at a time. The deliveries run on
+  the committing event loop; a sync session that commits in a thread without one
+  hands them to the retry loop's. The listener also notes a session whose
+  database or schema is named differently from the store's: when a row is then
+  not found where the store reads, one ERROR names both places. Broker routing is **commit-gated** for the same
   reason: inside a transaction `publish()` must not touch the broker, because a
   rollback can't un-send a message.
 
@@ -491,6 +509,13 @@ A background retry loop drives redelivery:
   `retry_interval_seconds` (30) and takes only rows at least
   `retry_stale_seconds` (30) old, so it doesn't thrash on freshly-published
   events.
+- A full batch means that more rows are probably waiting, so the loop does not
+  wait for the interval then: it sweeps again at once, until a batch comes back
+  short or a whole batch moves nothing on. A row counts as moved on when it was
+  delivered, dead-lettered or tried for the first time, so a table full of rows
+  that only fail is still retried at the interval's pace. One sweep delivers
+  its rows one after the other, so a backlog uses at most a few connections of
+  the pool while live events are delivered beside it.
 - Start-up recovery is immediate: no grace period holds fresh rows back, so a
   new publication can wait behind a crashed process's backlog. Under the
   default `"lease"` strategy, `claim_batch` takes up to `claim_batch_size`
@@ -518,6 +543,16 @@ A background retry loop drives redelivery:
   cancels a sweep releases the row being delivered at once, and leaves only
   the unreached rows leased. Rows the sweep had already delivered, failed or
   released are not leased.
+- A row belongs to the process that registers its listener, under the id the
+  row carries or the one `renamed_listeners` replaces it with. What happens to
+  a row nobody registers depends on what the process can know. A single process
+  has every listener, so it charges the row and dead-letters it, and the
+  message lists the event's listeners and the setting to write. A
+  process-per-module worker cannot see what its siblings register: it leaves
+  the row untouched, and logs one WARNING per listener once the row has waited
+  for `max_retry_backoff_seconds` plus ten intervals (600 s) and no process
+  has claimed any row of that listener meanwhile. The row is delivered once
+  the setting names its new listener.
 - A delivery cut off mid-listener counts as a failed attempt. The claim
   marks a row's dispatch as started (`dispatch_started`, migration `0007`)
   just before its listener runs, and the next claim of a lapsed row with
@@ -566,8 +601,14 @@ A background retry loop drives redelivery:
   `modulith outbox status` and the doctor command) instead of retrying forever.
   Rows already over a lowered `dead_letter_after_attempts` are dead-lettered at
   the next sweep.
+- Each failed attempt logs a WARNING naming the listener, the event, the
+  attempt and the error, with the traceback on the first one. `last_error` keeps
+  the error's type and message, with characters a text column cannot store
+  written as escapes, so any failure can be recorded and counts.
 - The retry loop is exception-shielded end to end: an ack/observe/error-hook
-  failure is logged, never allowed to kill the loop.
+  failure is logged, never allowed to kill the loop. A listener that raises
+  `asyncio.CancelledError` while nothing is stopping the outbox has failed like
+  any other.
 
 **Postgres session settings for `"advisory_lock"`.** Shortening the wait after a
 host loss or a partition takes server keepalive settings, and running behind
@@ -606,9 +647,10 @@ bound-session path enlists a row naming those columns in the caller's own
 session, and the caller's business `commit()` — not just the sweep — fails
 outright on the missing column. The sweep's own claim query fails the same
 way and is exception-shielded (a transient store error must cost one sweep,
-not the whole retry loop), so a process that only reads the outbox degrades
-to "nothing is ever delivered" plus a repeating `outbox sweep failed`
-traceback; but any publish inside a bound transaction aborts that write.
+not the whole retry loop), so a process that only reads the outbox delivers
+nothing and logs one ERROR, `outbox sweep failed: the outbox tables in ... are
+missing or from an older version`, with the `modulith migrate` command to run;
+but any publish inside a bound transaction aborts that write.
 
 Timestamps are normalized to UTC-aware on write because SQLite (used by the
 fast test suite against the same code path) loses tz. The default suite runs

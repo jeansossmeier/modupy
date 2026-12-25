@@ -434,7 +434,7 @@ Sync listeners run in the event loop's executor; async listeners run directly.
 
 Whatever a listener raises is that listener's failure and nothing else's. `SystemExit` (a `sys.exit()`, or a command-line parser that rejects its arguments) becomes a `RuntimeError` naming the listener, because asyncio would let it end the event loop, and with it the server, the worker or the thread behind `publish_sync()`. A sync listener's `StopIteration`, which a future cannot carry on Python 3.11, becomes one too.
 
-The transactional outbox does not pick up a session on its own: a publish is recorded in it only inside a session bound with `bind_session()`, and dispatch happens after commit via SQLAlchemy's `after_commit` event. [§7.2](#72-sqlalchemy-integration) lists every step to turn the outbox on.
+The transactional outbox does not pick up a session on its own: a publish is recorded in it only inside a `transaction()` block, or a session bound with `bind_session()`, and dispatch happens after commit via SQLAlchemy's `after_commit` event, for sync sessions as for async ones. [§7.2](#72-sqlalchemy-integration) lists every step to turn the outbox on.
 
 ### 5.3 The Contracts Module Pattern
 
@@ -619,7 +619,7 @@ With an outbox: publish writes to a database table in the same transaction as th
 1. Install the extra for the store, `modupy[postgres]` (`modupy[database]` for MySQL or SQLite), and `modupy[cli]` for the `modulith` command.
 2. Set `outbox = "postgres"` and `outbox_url` (or `MODULITH_OUTBOX_URL`) under `[tool.modulith]`.
 3. Run `modulith migrate` to create the tables.
-4. Publish inside a session bound with `bind_session`/`unbind_session`, both from `modulith.builtin.outbox`. A `publish()` outside a bound session is delivered directly and saves nothing.
+4. Publish inside `async with transaction(session_maker) as session:`, from `modulith.builtin.outbox` (`with` for a sync sessionmaker). It opens the session, binds it with `bind_session()`, commits at the end of the block and unbinds it. A `publish()` outside a bound session is delivered directly and saves nothing; outside a listener, the first one of each event type logs a WARNING.
 5. In the app's lifespan, call `bootstrap()` and `outbox.start()` on startup and `await outbox.shutdown()` on exit.
 
 [README.md](README.md#2-never-lose-an-event), "2. Never lose an event", shows each step in code, and recipe 6 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the options.
@@ -636,11 +636,11 @@ def _after_commit(session: Session) -> None:
 ```
 
 When `publish()` is called:
-- If a session is bound with `bind_session()`, the event is serialized and added as a record in the same session, queued in `session.info["_modulith_pending"]`.
+- If a session is bound (by `transaction()` or `bind_session()`), the event is serialized and added as a record in the same session, queued in `session.info["_modulith_pending"]`.
 - After commit, the queued records are dispatched.
-- If commit fails (rollback), the session pops the pending list and nothing is dispatched.
+- If commit fails (rollback), the session pops the pending list and nothing is dispatched. A session that is dropped with publications nobody committed logs a WARNING naming their event types.
 
-When `publish()` is called outside a transaction context, the bus dispatches directly without persistence (the outbox doesn't apply). On this direct path, an event that routes to a cross-process broker is sent inline (awaited), and a broker publish failure **propagates to the caller** — fail-loud by design: with no outbox row persisted, a swallowed send would lose the event for every remote consumer with zero trace. Callers that need `publish()` decoupled from broker availability use the transactional outbox path (bind a session + durable store), where the send happens after commit with retry/dead-letter handling.
+When `publish()` is called outside a transaction context, the bus dispatches directly without persistence (the outbox doesn't apply). On this direct path, an event that routes to a cross-process broker is sent inline (awaited), and a broker publish failure **propagates to the caller** — fail-loud by design: with no outbox row persisted, a swallowed send would lose the event for every remote consumer with zero trace. Callers that need `publish()` decoupled from broker availability use the transactional outbox path (`transaction()` + durable store), where the send happens after commit with retry/dead-letter handling.
 
 ### 7.3 Completion Modes
 
@@ -652,7 +652,7 @@ Three modes, selected with `completion_mode`, either as the argument to `outbox.
 
 In pyproject.toml, `[tool.modulith.outbox_options]` is the home for outbox tuning. It is `outbox_options` and not `outbox` because `outbox = "postgres"` already uses that key as a scalar, and TOML forbids one key being both a scalar and a table. A legacy `[tool.modulith.outbox]` subtable is rejected with a `ConfigurationError` pointing at the correct spelling, and so is a pyproject.toml that fails to parse.
 
-When the runtime binds the store from `outbox_url`, it validates these keys and passes them to `outbox.configure()`:
+When the runtime binds the store from `outbox_url`, it validates these keys and applies them to the outbox and its engine:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -664,9 +664,11 @@ When the runtime binds the store from `outbox_url`, it validates these keys and 
 | `retry_interval_seconds` | 30 | pause between sweeps |
 | `retry_stale_seconds` | 30 | minimum age of a record before the retry loop picks it up |
 | `max_retry_backoff_seconds` | 300 | cap on the backoff between attempts at one record |
+| `renamed_listeners` | none | table of old listener id to new listener id: records saved for a listener that was since renamed or moved go to the new one ([§7.4](#74-the-retry-loop)) |
+| `pool_size`, `max_overflow` | SQLAlchemy's 5 and 10 | connections the engine built from `outbox_url` keeps open, and may add under load |
 | `sqlite_wal` | unset | `true` puts a SQLite `outbox_url` database in WAL journal mode; any other database ignores it |
 
-Any other key in the table is accepted and ignored. An application that binds its own store passes the same settings to `outbox.configure(...)` as keyword arguments.
+Any other key in the table is rejected with a `ConfigurationError` that suggests the closest valid one. An application that binds its own store passes the same settings, except the last three, to `outbox.configure(...)` as keyword arguments.
 
 ### 7.4 The Retry Loop
 
@@ -674,6 +676,7 @@ A background task started by the outbox plugin sweeps for incomplete publication
 
 - On startup: one sweep with `older_than=timedelta(0)` over the records a previous process left incomplete. A record the dead process still holds, under a lease or an advisory lock, waits: the first sweep that runs after the lease expires or the lock's session ends retries it. Recovery is immediate, with no grace period for fresh records: under `lease`, a record published just before the sweep claims its batch is delivered behind the older records of that batch, because its own after-commit delivery finds it claimed and leaves it to the sweep. The cost is delay, not loss
 - During normal operation: a sweep every `retry_interval_seconds` (30 by default) over records at least `retry_stale_seconds` (30 by default) old, to avoid thrashing fresh events
+- After a sweep that found a full batch and delivered, dead-lettered or first tried at least one of its records: another sweep at once, so that a backlog drains at the speed of its listeners instead of one batch per interval
 
 How a sweep finds its records depends on `claim_strategy`:
 
@@ -683,7 +686,9 @@ How a sweep finds its records depends on `claim_strategy`:
 
 A store without the matching capability falls back to the `find_incomplete` path.
 
-Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` and `modulith outbox failing`, and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
+A record belongs to the process that registers its listener, under the record's own listener id or the one `renamed_listeners` maps it to. A record whose listener nobody registers is charged and dead-lettered like a failure when one process hosts every module. A process-per-module worker cannot tell it from a sibling's, so it never charges it: it leaves the record incomplete, and logs one WARNING per listener when such records have waited `max_retry_backoff_seconds` plus ten retry intervals with no process claiming any.
+
+Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
 
 ### 7.5 Maintenance Operations
 

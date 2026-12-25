@@ -77,16 +77,19 @@ loop skips such records; ``status`` counts them separately.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import logging
 import math
+import sys
 import threading
 import time
-from collections.abc import Callable
+import weakref
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextvars import Context, ContextVar, Token
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar, overload
 from uuid import UUID, uuid4
 
 from modulith import EventPublication, PublicationStore, hookimpl
@@ -100,7 +103,11 @@ from modulith._claims import (
 )
 from modulith.adapters._shm_types import ShmStoreFullError
 from modulith.brokers import _split_broker_target
-from modulith.config import MAX_CLAIM_LEASE_SECONDS, ConfigurationError
+from modulith.config import (
+    MAX_CLAIM_LEASE_SECONDS,
+    ConfigurationError,
+    validate_renamed_listeners,
+)
 from modulith.event_bus import invoke_listener
 from modulith.serializers import JsonEventSerializer, _event_type_name
 
@@ -130,18 +137,35 @@ class _SessionBinding:
     """Mutable holder ``bind_session`` puts in ``_current_session``.
 
     A task created inside the bound scope copies the context and so shares
-    this very object. ``unbind_session`` clears ``session``, which ends the
+    this very object. ``unbind_session`` calls ``end``, which ends the
     binding for those tasks too: their later publishes take the unbound path
     instead of enlisting in a session nobody will commit again.
+
+    The session is held weakly for the same reason: once its owner has dropped
+    it nobody can commit it, so a binding that ``unbind_session`` never ended
+    must not keep it alive to swallow the context's later publishes.
     """
 
-    __slots__ = ("previous", "session")
+    __slots__ = ("_session", "ended", "previous")
 
     def __init__(self, session: Any, previous: Any | None) -> None:
-        self.session: Any | None = session
+        self._session: Callable[[], Any | None]
+        try:
+            self._session = weakref.ref(session)
+        except TypeError:  # a session type without weak references
+            self._session = lambda: session
+        self.ended = False
         # The value ``_current_session`` held before this bind: ``unbind_session``
         # follows these links to find the holder a token's bind created.
         self.previous = previous
+
+    @property
+    def session(self) -> Any | None:
+        return None if self.ended else self._session()
+
+    def end(self) -> None:
+        self.ended = True
+        self._session = lambda: None
 
 
 def _bound_session() -> Any | None:
@@ -153,8 +177,53 @@ def _bound_session() -> Any | None:
     return value
 
 
+def _has_open_bind() -> bool:
+    """True after a ``bind_session`` that ``unbind_session`` has not ended,
+    also once the session it bound is gone."""
+    value = _current_session.get()
+    return not value.ended if isinstance(value, _SessionBinding) else value is not None
+
+
+def _refuse_a_bind_the_route_cannot_see() -> None:
+    """Raise when ``bind_session`` runs in the setup of a ``def`` dependency
+    with ``yield``.
+
+    FastAPI sends that setup, the route and the teardown to a worker thread
+    one by one, each in its own copy of the request's context, so the route
+    would publish unbound. The setup shows as a generator context manager that
+    a thread pool entered, where a ``with`` statement would have.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        return  # an event loop's thread, not a pool's
+    frame = sys._getframe(2)
+    while (caller := frame.f_back) is not None:
+        if (
+            frame.f_code.co_name == "__enter__"
+            and frame.f_globals.get("__name__") == "contextlib"
+            and caller.f_globals.get("__name__", "").partition(".")[0] in ("anyio", "concurrent")
+        ):
+            raise ConfigurationError(
+                "bind_session() was called in a `def` dependency with `yield`. FastAPI runs "
+                "that dependency in another context than the route, so the route's events "
+                "would skip the outbox: they would be delivered before the commit, even when "
+                "the transaction rolls back. Declare the dependency with `async def` (its "
+                "body can stay as it is, also for a sync Session), or leave the bind out of "
+                "it and write `with transaction(session):` in the route "
+                "(from modulith.builtin.outbox import transaction)."
+            )
+        frame = caller
+
+
 def bind_session(session: Any) -> Any:
     """Bind a SQLAlchemy session to the current context.
+
+    ``transaction`` does this for you, together with the commit and the
+    unbind, and cannot be wired wrongly: prefer it. Use ``bind_session`` where
+    something else owns the commit.
 
     Call at the start of a transaction so publish() finds the session via
     ``_current_session``. Returns the contextvar token; pass it to
@@ -183,7 +252,16 @@ def bind_session(session: Any) -> Any:
     the binding until ``unbind_session``: its publishes before then enlist in
     this session under the same rule, and its publishes after then take the
     unbound path (direct dispatch, no outbox row).
+
+    Raises ``TypeError`` for an object the bound store cannot save through,
+    such as a connection or a sessionmaker, and ``ConfigurationError`` in the
+    setup of a ``def`` dependency with ``yield``, whose context the route
+    never sees. An ``async def`` dependency works, for a sync session too.
     """
+    check = getattr(_store, "check_session", None)
+    if check is not None:
+        check(session)
+    _refuse_a_bind_the_route_cannot_see()
     return _current_session.set(_SessionBinding(session, _current_session.get()))
 
 
@@ -204,14 +282,125 @@ def unbind_session(token: Any) -> None:
     are discarded, with a WARNING, if it closes or rolls back instead.
     """
     newest = _current_session.get()
-    _current_session.reset(token)
+    try:
+        _current_session.reset(token)
+    except ValueError:
+        raise ValueError(
+            "unbind_session() ran in another context than the bind_session() that returned "
+            "this token, so publishes between the two may not have seen the session and "
+            "skipped the outbox. Bind and unbind in the same function, or use "
+            "`transaction(session)` around the work that publishes."
+        ) from None
     before = None if token.old_value is Token.MISSING else token.old_value
     binding = newest
     while isinstance(binding, _SessionBinding):
         if binding.previous is before:
-            binding.session = None
+            binding.end()
             return
         binding = binding.previous
+
+
+_S = TypeVar("_S")
+
+
+class transaction(Generic[_S]):
+    """Save the rows a block writes and the events it publishes in one commit.
+
+    Give it your SQLAlchemy sessionmaker; the block gets a new session::
+
+        async def place_order(order_id: str) -> None:
+            async with transaction(async_session_maker) as session:
+                session.add(Order(id=order_id))
+                await publish(OrderPlaced(order_id=order_id))
+
+    The block's end commits, and only then are the events delivered. An
+    exception rolls everything back, events included, and propagates. The
+    session is bound for exactly as long as it is open, so no publish can miss
+    it or outlive it.
+
+    With a sync sessionmaker, write ``with`` and call ``publish_sync()``::
+
+        with transaction(session_maker) as session:
+            session.add(Order(id=order_id))
+            publish_sync(OrderPlaced(order_id=order_id))
+
+    An open session, such as the one a FastAPI dependency yields, works in
+    place of the sessionmaker: ``transaction`` commits it or rolls it back and
+    leaves closing it to its owner.
+
+    Put the block in the route or in a function it calls, not in a ``yield``
+    dependency: FastAPI runs a dependency's teardown after the response is
+    sent, so a commit that failed there would still have answered 200. Each
+    ``with`` needs its own ``transaction(...)`` call.
+    """
+
+    @overload
+    def __init__(self, sessions: Callable[[], _S]) -> None: ...
+    @overload
+    def __init__(self, sessions: _S) -> None: ...
+    def __init__(self, sessions: Any) -> None:
+        self._sessions = sessions
+        self._block: Any = None
+
+    async def __aenter__(self) -> _S:
+        self._block = _async_transaction(self._open("async with"))
+        session: _S = await self._block.__aenter__()
+        return session
+
+    async def __aexit__(self, *exc_info: Any) -> bool | None:
+        suppressed: bool | None = await self._block.__aexit__(*exc_info)
+        return suppressed
+
+    def __enter__(self) -> _S:
+        self._block = _sync_transaction(self._open("with"))
+        session: _S = self._block.__enter__()
+        return session
+
+    def __exit__(self, *exc_info: Any) -> bool | None:
+        suppressed: bool | None = self._block.__exit__(*exc_info)
+        return suppressed
+
+    def _open(self, statement: str) -> Any:
+        """The session wrapped so that leaving the wrapper closes it only when
+        it was opened here."""
+        if self._block is not None:
+            raise RuntimeError("write transaction(...) in each `with`: one call runs one block")
+        borrowed = hasattr(self._sessions, "commit")
+        session = self._sessions if borrowed else self._sessions()
+        needed = "async with" if inspect.iscoroutinefunction(session.commit) else "with"
+        if statement != needed:
+            raise TypeError(
+                f"use `{needed} transaction(...)` for a {type(session).__name__}, not `{statement}`"
+            )
+        return contextlib.nullcontext(session) if borrowed else session
+
+
+@contextlib.asynccontextmanager
+async def _async_transaction(opened: Any) -> AsyncIterator[Any]:
+    async with opened as session:
+        token = bind_session(session)
+        try:
+            yield session
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+        finally:
+            unbind_session(token)
+
+
+@contextlib.contextmanager
+def _sync_transaction(opened: Any) -> Iterator[Any]:
+    with opened as session:
+        token = bind_session(session)
+        try:
+            yield session
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
+        finally:
+            unbind_session(token)
 
 
 # Module-level state. Bound during configure().
@@ -249,6 +438,23 @@ _MAX_LEASE_RENEWAL_FACTOR = 10.0
 _STORE_FULL_WARNING_INTERVAL_S = 60.0
 _store_full_warned_at = -math.inf
 _store_full_suppressed = 0
+
+_warned_late_start = False
+
+# Sweeps that found rows and no bootstrapped runtime to deliver them.
+_unready_sweeps = 0
+
+# Set once a sweep failed for want of the outbox tables; a sweep that works
+# clears it.
+_missing_schema_reported = False
+
+# Old listener id -> the id its waiting rows go to now.
+_renamed_listeners: dict[str, str] = {}
+
+# The ``time.monotonic()`` of the last look for rows no worker takes, and the
+# listeners it has reported.
+_untaken_checked_at = 0.0
+_untaken_reported: set[str] = set()
 
 # Guards check-then-set access to ``_retry_task``. The module slot is
 # process-global while event loops are not: the main loop and sync.py's
@@ -347,8 +553,8 @@ def _listener_id(handler: Any) -> str:
     return f"{owner}:{base}" if owner else base
 
 
-def _foreign_to_this_worker(publication: EventPublication) -> bool:
-    """True for a listener row a sibling process-topology worker owns.
+def _foreign_to_this_worker(listener_id: str | None) -> bool:
+    """True for the rows of a listener a sibling process-topology worker owns.
 
     Workers share one outbox table, but each dispatches only its own module's
     listeners. A sweep that claimed a sibling's row must hand it back
@@ -358,7 +564,7 @@ def _foreign_to_this_worker(publication: EventPublication) -> bool:
     """
     from .. import runtime as _rt
 
-    listener_id = publication.listener or ""
+    listener_id = listener_id or ""
     if _rt._runtime._hosted_module is None or listener_id.startswith(_BROKER_ROUTE_LISTENER_PREFIX):
         return False
     return listener_id not in _local_listener_ids()
@@ -366,16 +572,33 @@ def _foreign_to_this_worker(publication: EventPublication) -> bool:
 
 def _local_listener_ids() -> frozenset[str]:
     """The ids of the listeners this process runs: those registered on the
-    bus that the hosted module owns (every one when no module is hosted)."""
+    bus that the hosted module owns (every one when no module is hosted), and
+    the old ids of those that were renamed."""
     from .. import runtime as _rt
 
     rt = _rt._runtime
     bus = rt.event_bus
     assert bus is not None  # sweeps dispatch nothing until bootstrap installs the bus
-    return frozenset(
+    registered = {
         _listener_id(handler)
         for event_type in bus.registered_event_types()
         for handler in rt.local_listeners(bus.listeners_for(event_type))
+    }
+    renamed = {old for old, new in _renamed_listeners.items() if new in registered}
+    return frozenset(registered | renamed)
+
+
+def _renaming_advice(listener_id: str, new_id: str = "<its new id>") -> str:
+    """How to hand the rows of a listener nobody registers to another one."""
+    tried = _renamed_listeners.get(listener_id)
+    if tried is not None:
+        return (
+            f"renamed_listeners sends {listener_id!r} to {tried!r}, which this process does not "
+            "register either: check that name under [tool.modulith.outbox_options]"
+        )
+    return (
+        f'If it was renamed or moved, set renamed_listeners = {{ "{listener_id}" = "{new_id}" }} '
+        "under [tool.modulith.outbox_options] and restart"
     )
 
 
@@ -459,6 +682,7 @@ def configure(
     claim_strategy: str = DEFAULT_CLAIM_STRATEGY,
     claim_lease_seconds: float = DEFAULT_CLAIM_LEASE_SECONDS,
     claim_batch_size: int = DEFAULT_CLAIM_BATCH_SIZE,
+    renamed_listeners: Mapping[str, str] | None = None,
 ) -> None:
     """Wire up the outbox at startup.
 
@@ -482,6 +706,11 @@ def configure(
     ``supports_advisory_lock``, without ``find_by_id``, or whose own
     ``check_advisory_lock_config()`` rejects its engine.
 
+    ``renamed_listeners`` maps the old id of a listener (its
+    ``module.function`` path) to its current one, so that events saved before a
+    deploy renamed or moved it are still delivered. A listener registered under
+    an old id keeps its own events.
+
     ``start_loop=False`` binds state without starting the loop — used by
     tests that drive ``_dispatch_publication`` directly, and by callers that
     start the loop later on their own running loop.
@@ -495,7 +724,7 @@ def configure(
     global _dead_letter_after_attempts, _retry_interval_seconds
     global _max_retry_backoff_seconds, _retry_stale_seconds, _retry_loop_enabled
     global _claim_strategy, _claim_lease_seconds, _claim_batch_size, _claim_owner
-    global _shut_down
+    global _shut_down, _renamed_listeners
 
     if completion_mode not in ("update", "delete", "archive"):
         raise ValueError(
@@ -524,6 +753,8 @@ def configure(
         or claim_batch_size < 1
     ):
         raise ValueError(f"claim_batch_size must be a positive integer, got {claim_batch_size!r}")
+    if renamed_listeners is not None:
+        validate_renamed_listeners(renamed_listeners)
     if claim_strategy == "advisory_lock" and not getattr(store, "supports_advisory_lock", False):
         raise ConfigurationError(
             "claim_strategy='advisory_lock' requires a store with "
@@ -564,6 +795,7 @@ def configure(
     _claim_strategy = claim_strategy
     _claim_lease_seconds = float(claim_lease_seconds)
     _claim_batch_size = claim_batch_size
+    _renamed_listeners = dict(renamed_listeners or {})
     # Unique per configure() so two processes / reconfigs don't share an owner id.
     _claim_owner = uuid4().hex
 
@@ -574,7 +806,8 @@ def configure(
 def start() -> None:
     """Start the retry loop and its one-shot crash sweep on the running loop.
 
-    Idempotent, and a no-op when no store is bound or no loop is running.
+    Idempotent, and a no-op when no loop is running. Without a store it logs a
+    WARNING when ``outbox`` names one, and otherwise does nothing.
     ``configure()`` at module import time runs before the server's event loop
     exists, so a server calls this from its ASGI startup, after
     ``modulith.bootstrap()``: every sweep skips its rows until the runtime is
@@ -582,8 +815,54 @@ def start() -> None:
     undelivered still wait for the first publish. CLI processes never call
     it, so they never sweep or dispatch.
     """
-    if _store is not None:
-        _ensure_retry_loop()
+    from .. import runtime as _rt
+
+    if _store is None:
+        _rt._runtime._warn_once_if_outbox_store_missing()
+        return
+    _ensure_retry_loop()
+
+
+def _ensure_retry_loop_for_publish() -> None:
+    """Start the retry loop at a transactional publish when startup did not."""
+    if not _retry_loop_enabled:
+        return
+    never_started = _retry_task is None
+    _ensure_retry_loop()
+    if never_started:
+        _warn_once_of_a_late_start()
+
+
+def _start_on_the_servers_loop() -> None:
+    """Start the retry loop on the event loop a ``def`` route's server runs on.
+
+    ``publish_sync()`` runs the publish, and so would start the retry loop, on
+    a loop of its own. The deliveries that follow would run there, while the
+    server's async routes use the same async engines on the server's loop, and
+    an async engine works on one loop only.
+    """
+    if not _retry_loop_enabled or _retry_loop_alive():
+        return
+    try:
+        from anyio import from_thread
+
+        from_thread.run_sync(_ensure_retry_loop_for_publish)
+    except (ImportError, RuntimeError):
+        pass  # not a server's worker thread: there is no other loop
+
+
+def _warn_once_of_a_late_start() -> None:
+    """Say that a publish, not the application's startup, started the retry loop."""
+    global _warned_late_start
+    if _retry_task is None or _warned_late_start:
+        return
+    _warned_late_start = True
+    logger.warning(
+        "the outbox retry loop starts only now, at the first publish: events a crashed "
+        "process left undelivered had to wait for it. In a server, call "
+        "modulith.bootstrap() and then outbox.start() in the lifespan. A script that "
+        "only publishes can ignore this."
+    )
 
 
 def _ensure_retry_loop() -> None:
@@ -614,16 +893,17 @@ def _ensure_retry_loop() -> None:
     with _retry_task_lock:
         if _shut_down:
             return
-        if (
-            _retry_task is not None
-            and not _retry_task.done()
-            and not _retry_task.get_loop().is_closed()
-        ):
+        if _retry_loop_alive():
             return
         _stop_requested.clear()
         # Empty context: a task copies its creator's ContextVars, and this
         # call site is inside a publish (its bound session, its publish span).
         _retry_task = loop.create_task(_retry_loop(), context=Context())
+
+
+def _retry_loop_alive() -> bool:
+    task = _retry_task
+    return task is not None and not task.done() and not task.get_loop().is_closed()
 
 
 def _on_task_loop(task: asyncio.Task[Any], callback: Callable[[], object]) -> bool:
@@ -642,6 +922,18 @@ def _on_task_loop(task: asyncio.Task[Any], callback: Callable[[], object]) -> bo
     except RuntimeError:
         return False
     return True
+
+
+def _run_on_retry_loop(callback: Callable[[], object]) -> bool:
+    """Run ``callback`` on the event loop of the retry loop, from any thread.
+    Returns False when no retry loop is running."""
+    task = _retry_task
+    return (
+        task is not None
+        and not task.done()
+        and task.get_loop().is_running()
+        and _on_task_loop(task, callback)
+    )
 
 
 def _request_stop(task: asyncio.Task[Any]) -> None:
@@ -720,8 +1012,7 @@ async def persist(event: Any) -> list[EventPublication]:
     from .. import runtime as _rt
 
     assert _store is not None  # owns-dispatch guarantees this
-    if _retry_loop_enabled:
-        _ensure_retry_loop()
+    _ensure_retry_loop_for_publish()
     bus = _rt._runtime.event_bus
     if bus is None:
         return []
@@ -781,8 +1072,7 @@ async def _persist_broker_payload(event: Any, target: str, payload: bytes) -> Ev
     from .. import runtime as _rt
 
     assert _store is not None  # owns-dispatch guarantees this
-    if _retry_loop_enabled:
-        _ensure_retry_loop()
+    _ensure_retry_loop_for_publish()
     fqcn = f"{type(event).__module__}.{type(event).__qualname__}"
     carrier = _publish_trace_context()
     publisher = _rt._runtime.publisher_modules()
@@ -810,19 +1100,30 @@ async def _persist_broker_payload(event: Any, target: str, payload: bytes) -> Ev
 
 
 def _resolve_listener(publication: EventPublication, event: Any) -> Any:
-    """Find the registered handler whose qualname matches the publication.
+    """Find the registered handler whose id matches the publication's, or the
+    id ``renamed_listeners`` replaces it with.
 
-    Only reached for a publication whose event type is registered, which
-    cannot be true without a bound bus — so the bus is never None here.
+    Raises ``LookupError`` when there is none. Only reached for a publication
+    whose event type is registered, which cannot be true without a bound bus —
+    so the bus is never None here.
     """
     from .. import runtime as _rt
 
     bus = _rt._runtime.event_bus
-    assert bus is not None
-    for handler in _rt._runtime.local_listeners(bus.listeners_for(type(event))):
-        if _listener_id(handler) == publication.listener:
-            return handler
-    return None
+    assert bus is not None and publication.listener is not None
+    handlers = {
+        _listener_id(handler): handler
+        for handler in _rt._runtime.local_listeners(bus.listeners_for(type(event)))
+    }
+    saved_as = publication.listener
+    for listener_id in (saved_as, _renamed_listeners.get(saved_as)):
+        if listener_id in handlers:
+            return handlers[listener_id]
+    advice = _renaming_advice(saved_as, *(handlers if len(handlers) == 1 else ()))
+    raise LookupError(
+        f"no registered listener {saved_as!r} for publication {publication.id}. {advice}. "
+        f"{type(event).__name__} goes to {', '.join(handlers)}"
+    )
 
 
 async def _complete(publication: EventPublication) -> None:
@@ -865,7 +1166,29 @@ async def _complete(publication: EventPublication) -> None:
     publication.completed_at = datetime.now(UTC)
 
 
-async def _record_failure(publication: EventPublication, exc: Exception) -> None:
+def _error_text(exc: BaseException) -> str:
+    """``Type: message`` as every text column can store it.
+
+    An error can quote raw provider bytes or a cut emoji. PostgreSQL refuses a
+    NUL byte and no driver encodes a lone surrogate, and an attempt that cannot
+    be written is an attempt the row never spends.
+    """
+    try:
+        message = str(exc)
+    except Exception as broken:
+        message = f"<its __str__ raised {type(broken).__name__}>"
+    text = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    return text.replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode()[:500]
+
+
+def _being_cancelled() -> bool:
+    """Whether someone asked this task to stop. A ``CancelledError`` seen while
+    nobody did escaped from what the task awaited: a closed client, say."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
+async def _record_failure(publication: EventPublication, exc: BaseException) -> None:
     """Persist one failed delivery attempt without hiding the publication.
 
     Lease mode: fence the failure write with ``fail_claim`` when a claim
@@ -875,10 +1198,18 @@ async def _record_failure(publication: EventPublication, exc: Exception) -> None
     """
     assert _store is not None
     publication.attempt_count += 1
-    publication.last_error = str(exc)[:500]
+    publication.last_error = _error_text(exc)
     publication.last_attempt_at = datetime.now(UTC)
 
-    if not await _persist_failure(publication):
+    try:
+        recorded = await _persist_failure(publication)
+    except Exception:
+        if publication.last_error.isascii():
+            raise
+        # The database's character set may be narrower than UTF-8.
+        publication.last_error = ascii(publication.last_error)[1:-1][:500]
+        recorded = await _persist_failure(publication)
+    if not recorded:
         # Revert optimistic bump — the failure was not persisted.
         publication.attempt_count -= 1
         logger.warning(
@@ -909,15 +1240,20 @@ async def _persist_failure(publication: EventPublication) -> bool:
 
 def _log_dead_lettered(publication: EventPublication) -> None:
     logger.error(
-        "publication %s dead-lettered after %d attempt(s): %s",
+        "publication %s dead-lettered after %d attempt(s): %s (event %s, listener %s). "
+        "Fix the cause, then run `modulith outbox retry %s`.",
         publication.id,
         publication.attempt_count,
         publication.last_error,
+        publication.event_type,
+        publication.listener,
+        publication.id,
     )
 
 
-async def _dead_letter_swept(publication: EventPublication) -> None:
-    """Record a swept row already at or over the threshold as dead-lettered.
+async def _dead_letter_swept(publication: EventPublication) -> bool:
+    """Record a swept row already at or over the threshold as dead-lettered;
+    False when this process had already done so or lost the row's claim.
 
     Lowering ``dead_letter_after_attempts`` leaves rows over the new value
     stored as live, and a sweep that merely skipped them would see them again
@@ -931,10 +1267,12 @@ async def _dead_letter_swept(publication: EventPublication) -> None:
     if key in _swept_dead_letters:
         if publication.claim_token:
             await _renew_swept_claim(publication, 0.0)
-        return
-    if await _persist_failure(publication):
-        _swept_dead_letters.add(key)
-        _log_dead_lettered(publication)
+        return False
+    if not await _persist_failure(publication):
+        return False
+    _swept_dead_letters.add(key)
+    _log_dead_lettered(publication)
+    return True
 
 
 async def _dispatch_publication(publication: EventPublication) -> None:
@@ -999,25 +1337,35 @@ async def _dispatch_publication(publication: EventPublication) -> None:
             await _record_failure(publication, exc)
             return
 
-        handler = _resolve_listener(publication, event)
-        pm = _rt._runtime.plugin_manager
-
-        if handler is None:
-            err = LookupError(
-                f"no registered listener {publication.listener!r} for publication {publication.id}"
-            )
+        try:
+            handler = _resolve_listener(publication, event)
+        except LookupError as err:
             logger.warning("%s", err)
             await _record_failure(publication, err)
             return
+        pm = _rt._runtime.plugin_manager
 
-        if pm is not None:
-            pm.hook.modulith_on_listener_dispatch(
-                event=event, listener_name=publication.listener, publication=publication
-            )
-
+        in_listener = _rt._in_listener.set(True)
         try:
+            if pm is not None:
+                pm.hook.modulith_on_listener_dispatch(
+                    event=event, listener_name=publication.listener, publication=publication
+                )
             await invoke_listener(handler, event)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
+                raise
+            # The traceback once: a retry fails the same way, up to ten times.
+            logger.warning(
+                "listener %s failed on %s (publication %s, attempt %d of %d): %s",
+                publication.listener,
+                publication.event_type,
+                publication.id,
+                publication.attempt_count + 1,
+                _dead_letter_after_attempts,
+                _error_text(exc),
+                exc_info=exc if publication.attempt_count == 0 else None,
+            )
             await _record_failure(publication, exc)
             if pm is not None:
                 pm.hook.modulith_on_listener_error(
@@ -1033,6 +1381,8 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                     exception=exc,
                 )
             return
+        finally:
+            _rt._in_listener.reset(in_listener)
 
         try:
             await _complete(publication)
@@ -1109,8 +1459,17 @@ async def _dispatch_broker_route(publication: EventPublication) -> None:
         publication.last_attempt_at = datetime.now(UTC)
         await _persist_failure(publication)
         return
-    except Exception as exc:
-        logger.warning("broker route %s failed for publication %s: %s", target, publication.id, exc)
+    except (Exception, asyncio.CancelledError) as exc:
+        if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
+            raise
+        logger.warning(
+            "broker route %s failed for publication %s (attempt %d of %d): %s",
+            target,
+            publication.id,
+            publication.attempt_count + 1,
+            _dead_letter_after_attempts,
+            _error_text(exc),
+        )
         await _record_failure(publication, exc)
         return
     try:
@@ -1215,8 +1574,11 @@ def next_retry_at(publication: EventPublication) -> datetime | None:
     return anchor + timedelta(seconds=backoff)
 
 
-async def _sweep(older_than: timedelta) -> None:
+async def _sweep(older_than: timedelta) -> bool:
     """One pass: dispatch every eligible incomplete publication.
+
+    Returns True when the store handed over a full batch and this pass moved
+    some of it out of the way (``_moved_on``): more rows are probably due.
 
     Pre-dispatch guard: when the runtime isn't bootstrapped (startup
     ordering, or a bootstrap that is currently failing), dispatch cannot
@@ -1237,35 +1599,64 @@ async def _sweep(older_than: timedelta) -> None:
 
     assert _store is not None
 
+    runtime_ready = _rt._runtime.event_bus is not None
     if _claim_strategy == "lease" and hasattr(_store, "claim_batch"):
-        await _sweep_lease(older_than, runtime_ready=_rt._runtime.event_bus is not None)
-        return
+        return await _sweep_lease(older_than, runtime_ready=runtime_ready)
     if _claim_strategy == "advisory_lock" and hasattr(_store, "try_lock_publication"):
-        await _sweep_advisory(older_than, runtime_ready=_rt._runtime.event_bus is not None)
-        return
-    await _sweep_unclaimed(older_than, runtime_ready=_rt._runtime.event_bus is not None)
+        return await _sweep_advisory(older_than, runtime_ready=runtime_ready)
+    return await _sweep_unclaimed(older_than, runtime_ready=runtime_ready)
 
 
-async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> None:
+# The most rows a ``find_incomplete`` page of the SQL store holds.
+_PAGE_SIZE = 100
+
+
+def _moved_on(publication: EventPublication, attempts_before: int) -> bool:
+    """Whether a delivery took the row out of the way of those behind it:
+    completed, or tried for the first time and now waiting for its backoff.
+
+    Later failures do not count, so a batch of rows that only ever fail is
+    retried at the interval's pace.
+    """
+    return publication.completed_at is not None or (
+        attempts_before == 0 and publication.attempt_count > 0
+    )
+
+
+def _report_unready_runtime(count: int) -> None:
+    """Log rows that wait for ``bootstrap()``: at INFO the first time, when it
+    may be about to run, and as one WARNING once an interval has passed."""
+    global _unready_sweeps
+    _unready_sweeps += 1
+    logger.log(
+        logging.WARNING if _unready_sweeps == 2 else logging.INFO,
+        "outbox sweep: %d saved event(s) wait for modulith to start, and no attempt is spent "
+        "on them meanwhile. Call modulith.bootstrap() before outbox.start() in the server's "
+        "lifespan; otherwise they wait for the first publish",
+        count,
+    )
+
+
+async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> bool:
     """Unclaimed find_incomplete path (claim_strategy=none or no capability)."""
     assert _store is not None
     pending = await _store.find_incomplete(older_than)
     if pending and not runtime_ready:
-        logger.info(
-            "outbox sweep: runtime is not bootstrapped — skipping %d pending "
-            "publication(s) this cycle without burning retry attempts",
-            len(pending),
-        )
-        return
+        _report_unready_runtime(len(pending))
+        return False
+    progressed = False
     for pub in pending:
         if _stop_requested.is_set():
-            return
+            return False
         if pub.attempt_count >= _dead_letter_after_attempts:
-            await _dead_letter_swept(pub)
+            progressed |= await _dead_letter_swept(pub)
             continue
-        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub):
+        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub.listener):
             continue
+        attempts = pub.attempt_count
         await _dispatch_publication(pub)
+        progressed |= _moved_on(pub, attempts)
+    return progressed and len(pending) >= _PAGE_SIZE
 
 
 async def _renew_swept_claim(publication: EventPublication, lease_seconds: float) -> bool:
@@ -1321,7 +1712,7 @@ def _optional_claim_batch_kwargs(**candidates: Any) -> dict[str, Any]:
     }
 
 
-async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> None:
+async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
     """Lease mode: claim a batch, re-arm each row's lease before its turn,
     renew during dispatch, fence complete/fail. A stop request releases the
     rows not yet dispatched."""
@@ -1344,25 +1735,22 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> None:
         ),
     )
     if claimed and not runtime_ready:
-        logger.info(
-            "outbox sweep: runtime is not bootstrapped — releasing %d claimed "
-            "publication(s) this cycle without burning retry attempts",
-            len(claimed),
-        )
+        _report_unready_runtime(len(claimed))
         # Release immediately so another process can reclaim once ready.
         await _release_claims(claimed)
-        return
+        return False
+    progressed = False
     for index, pub in enumerate(claimed):
         if _stop_requested.is_set():
             # Rows another task here is delivering keep their claim, as below.
             with _inflight_lock:
                 undelivered = [p for p in claimed[index:] if p.id not in _inflight_ids]
             await _release_claims(undelivered)
-            return
+            return False
         if pub.attempt_count >= _dead_letter_after_attempts:
-            await _dead_letter_swept(pub)
+            progressed |= await _dead_letter_swept(pub)
             continue
-        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub):
+        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub.listener):
             # Release early: holding a full lease on a not-yet-due row, or on
             # a row only a sibling worker can deliver, would block every other
             # sweeper from picking it up sooner.
@@ -1388,13 +1776,16 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> None:
         # row now, so delivering it here would be a second delivery under a
         # dead lease.
         if not pub.claim_token or await _renew_swept_claim(pub, _claim_lease_seconds):
+            attempts = pub.attempt_count
             await _dispatch_with_lease_renewal(pub)
+            progressed |= _moved_on(pub, attempts)
+    return progressed and len(claimed) >= _claim_batch_size
 
 
 _LockConnectionTimeout = LockConnectionTimeout  # keeps the name importable from this module
 
 
-async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> None:
+async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> bool:
     """Advisory-lock mode: hold a PG advisory lock through each dispatch.
 
     When the lock pool has no free connection within its timeout, the
@@ -1408,24 +1799,23 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> None
     assert _store is not None
     pending = await _store.find_incomplete(older_than)
     if pending and not runtime_ready:
-        logger.info(
-            "outbox sweep: runtime is not bootstrapped — skipping %d pending "
-            "publication(s) this cycle without burning retry attempts",
-            len(pending),
-        )
-        return
+        _report_unready_runtime(len(pending))
+        return False
+    progressed = False
     skipped = 0
     for pub in pending:
         if _stop_requested.is_set():
             break
         if pub.attempt_count >= _dead_letter_after_attempts:
-            await _dead_letter_swept(pub)
+            progressed |= await _dead_letter_swept(pub)
             continue
-        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub):
+        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub.listener):
             continue
+        attempts = pub.attempt_count
         try:
             if not await _dispatch_under_advisory_lock(pub):
                 skipped += 1
+            progressed |= _moved_on(pub, attempts)
         except _LockConnectionTimeout:
             logger.warning(
                 "outbox sweep: no advisory-lock connection for publication %s "
@@ -1436,6 +1826,7 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> None
             break
     if skipped:
         logger.info("outbox sweep: skipped %d row(s) locked by another dispatcher", skipped)
+    return progressed and len(pending) >= _PAGE_SIZE
 
 
 async def _dispatch_under_advisory_lock(
@@ -1478,6 +1869,9 @@ async def _dispatch_under_advisory_lock(
         ):
             await _dispatch_publication(current)
             delivered = current.completed_at is not None
+            # The caller judges the delivery by the row it passed in.
+            publication.completed_at = current.completed_at
+            publication.attempt_count = current.attempt_count
     finally:
         try:
             await store_any.unlock_publication(handle, publication.id)
@@ -1580,13 +1974,10 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
     try:
         await _dispatch_publication(publication)
     except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if current is not None and current.cancelling() > 0:
+        if _being_cancelled():
             # A stop cancelled the listener mid-delivery. Release the row so a
             # peer takes it at once, and so its next claim does not count the
             # stop as an interrupted delivery (PostgresPublicationStore.claim_batch).
-            # A listener that raised CancelledError itself keeps its claim, so
-            # it is charged like any other interrupted delivery.
             stop.set()
             renew_task.cancel()
             store_any: Any = _store
@@ -1612,25 +2003,74 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
             # _polling_consumer.PollingConsumer._cancel's idiom — otherwise
             # shutdown()'s cancellation is silently discarded here and its
             # poll loop spins forever.
-            current = asyncio.current_task()
-            if current is not None and current.cancelling() > 0:
+            if _being_cancelled():
                 raise
 
 
-async def _guarded_sweep(older_than: timedelta) -> None:
+async def _report_untaken_rows() -> None:
+    """Warn, once per listener, about rows that no worker takes.
+
+    A process-per-module worker leaves a row whose listener it does not
+    register to the sibling that does. When none does, because the listener
+    was renamed or removed while the row waited, each worker would leave it to
+    the others for ever. A worker cannot see what its siblings register, so it
+    looks for listeners with rows that nobody has touched for longer than any
+    retry waits, and leaves the rows as they are: they are delivered once the
+    setting names the listener that replaced theirs.
+    """
+    global _untaken_checked_at
+    from .. import runtime as _rt
+
+    find = getattr(_store, "find_untaken_listeners", None)
+    idle = _max_retry_backoff_seconds + 10 * _retry_interval_seconds
+    if (
+        find is None
+        or _rt._runtime._hosted_module is None
+        or time.monotonic() - _untaken_checked_at < idle
+    ):
+        return
+    _untaken_checked_at = time.monotonic()
+    for listener_id, count in await find(timedelta(seconds=idle)):
+        if listener_id in _untaken_reported or not _foreign_to_this_worker(listener_id):
+            continue
+        _untaken_reported.add(listener_id)
+        logger.warning(
+            "%d saved event(s) for listener %s have waited more than %.0f seconds for a process "
+            "that takes them. %s. If the listener still exists, check the worker of its module",
+            count,
+            listener_id,
+            idle,
+            _renaming_advice(listener_id),
+        )
+
+
+async def _guarded_sweep(older_than: timedelta) -> bool:
     """Run one sweep, containing failures so the retry loop survives them.
+    Returns what ``_sweep`` does, and False for one that failed.
 
     A transient store error (connection blip, failover) must only cost the
     one sweep it hit — without this containment it would kill the retry-loop
     task outright, permanently stalling retries for EVERY pending
     publication until the next transactional publish happened to restart it.
-    ``asyncio.CancelledError`` (a BaseException) still propagates for clean
-    shutdown.
+    A cancellation of the loop itself still propagates for clean shutdown.
     """
+    global _missing_schema_reported
     try:
-        await _sweep(older_than)
-    except Exception:
-        logger.exception("outbox sweep failed — retrying on the next interval")
+        more = await _sweep(older_than)
+        await _report_untaken_rows()
+    except (Exception, asyncio.CancelledError) as exc:
+        if _being_cancelled():
+            raise
+        advise = getattr(_store, "missing_schema_advice", None)
+        advice = advise(exc) if advise is not None else None
+        if advice is None:
+            logger.exception("outbox sweep failed — retrying on the next interval")
+        elif not _missing_schema_reported:
+            _missing_schema_reported = True
+            logger.error("outbox sweep failed: %s", advice)
+        return False
+    _missing_schema_reported = False
+    return more
 
 
 async def _retry_loop() -> None:
@@ -1642,7 +2082,10 @@ async def _retry_loop() -> None:
     the first sweep that runs after the lease expires or the lock's session
     ends retries it. Then polls on the configured
     interval with a staleness threshold so freshly-published-but-not-yet-
-    committed-dispatched events aren't thrashed. Returns after the sweep in
+    committed-dispatched events aren't thrashed. A sweep that found a full
+    batch and got through some of it is followed by another at once, so
+    ``claim_batch_size`` per interval does not cap the rate at which a backlog
+    drains. Returns after the sweep in
     progress once ``shutdown()`` requests a stop; ``shutdown()`` cancels it
     while it sleeps between sweeps.
     """
@@ -1652,18 +2095,27 @@ async def _retry_loop() -> None:
     # retry-dispatched listener would enlist in that stale, already-closed
     # session and never be committed. Every dispatch this loop drives runs
     # session-less (a listener's own transactional work rebinds explicitly).
+    global _untaken_checked_at
     task = asyncio.current_task()
     assert task is not None
     older_than = timedelta(0)  # crash recovery
+    started = _untaken_checked_at = time.monotonic()
     try:
         while True:
             _sweeping.add(task)
             try:
-                await _guarded_sweep(older_than)
+                more = await _guarded_sweep(older_than)
             finally:
                 _sweeping.discard(task)
             if _stop_requested.is_set():
                 return
+            if more:
+                # Rows older than this loop are what a dead process left: due
+                # now, however recent.
+                elapsed = time.monotonic() - started
+                older_than = timedelta(seconds=min(elapsed, _retry_stale_seconds))
+                await asyncio.sleep(0)
+                continue
             older_than = timedelta(seconds=_retry_stale_seconds)
             await asyncio.sleep(_retry_interval_seconds)
     except asyncio.CancelledError:
@@ -1686,16 +2138,23 @@ async def shutdown() -> None:
     finish the disposal within ``_shutdown_grace_seconds``, the engine is left
     open and a warning says so.
 
+    Everything in flight, a sweep's delivery and the after-commit ones, shares
+    one ``_shutdown_grace_seconds`` to finish and is then cancelled. Its rows
+    are released uncharged.
+
     See ``_stop_retry_loop`` for how the loop is stopped.
     """
     global _shut_down
     with _retry_task_lock:
         _shut_down = True
+    deadline = time.monotonic() + _shutdown_grace_seconds
     task_loop = await _stop_retry_loop()
-    await _dispose_owned_resources(task_loop)
+    await _dispose_owned_resources(task_loop, max(0.0, deadline - time.monotonic()))
 
 
-async def _dispose_owned_resources(task_loop: asyncio.AbstractEventLoop | None) -> None:
+async def _dispose_owned_resources(
+    task_loop: asyncio.AbstractEventLoop | None, drain_timeout: float
+) -> None:
     """Dispose and forget the store and engine built from ``outbox_url``.
 
     ``task_loop`` is the loop the retry task ran on, if there was one.
@@ -1707,7 +2166,7 @@ async def _dispose_owned_resources(task_loop: asyncio.AbstractEventLoop | None) 
     store, engine = owned
 
     async def dispose() -> None:
-        await store.dispose()
+        await store.dispose(timeout=drain_timeout)
         await engine.dispose()
 
     if task_loop is None or task_loop is asyncio.get_running_loop():
@@ -1718,7 +2177,9 @@ async def _dispose_owned_resources(task_loop: asyncio.AbstractEventLoop | None) 
     if task_loop.is_running():
         future = asyncio.run_coroutine_threadsafe(dispose(), task_loop)
         try:
-            await asyncio.wait_for(asyncio.wrap_future(future), _shutdown_grace_seconds)
+            await asyncio.wait_for(
+                asyncio.wrap_future(future), drain_timeout + _shutdown_grace_seconds
+            )
             return
         except TimeoutError:
             pass
@@ -2031,6 +2492,7 @@ def _reset_for_testing() -> None:
     global _max_retry_backoff_seconds, _retry_stale_seconds, _retry_loop_enabled
     global _claim_strategy, _claim_lease_seconds, _claim_batch_size, _claim_owner
     global _owned_resources, _shut_down, _store_full_warned_at, _store_full_suppressed
+    global _warned_late_start, _unready_sweeps, _missing_schema_reported, _renamed_listeners
     _cancel_retry_task()
     _stop_requested.clear()
     _shut_down = False
@@ -2049,6 +2511,11 @@ def _reset_for_testing() -> None:
     _claim_owner = ""
     _store_full_warned_at = -math.inf
     _store_full_suppressed = 0
+    _warned_late_start = False
+    _unready_sweeps = 0
+    _missing_schema_reported = False
+    _renamed_listeners = {}
+    _untaken_reported.clear()
     with _inflight_lock:
         _inflight_ids.clear()
     _swept_dead_letters.clear()
@@ -2070,5 +2537,6 @@ __all__ = [
     "shutdown",
     "start",
     "status",
+    "transaction",
     "unbind_session",
 ]

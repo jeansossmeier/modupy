@@ -15,7 +15,7 @@ This guide covers scaling modupy from a single-process monolith to a distributed
 **Contents**
 
 - [Single-Process Monolith (Default)](#single-process-monolith-default)
-- [Durable Single-Process (Outbox Pattern)](#durable-single-process-outbox-pattern), with [Reference: outbox details](#reference-outbox-details) and [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock)
+- [Durable Single-Process (Outbox Pattern)](#durable-single-process-outbox-pattern), with [Renaming or moving a listener](#renaming-or-moving-a-listener), [Reference: outbox details](#reference-outbox-details) and [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock)
 - [Process-Per-Module Topology](#process-per-module-topology)
   - [Default Broker: `shm`](#default-broker-shm)
   - [A. SQLite Database Broker (Zero Infrastructure)](#a-sqlite-database-broker-zero-infrastructure)
@@ -65,15 +65,17 @@ Add persistence without splitting processes: publish events atomically with your
 Three steps make it durable. Set `outbox_url` so modupy binds the store in
 every process, the `modulith outbox` CLI included (see **Binding the store from
 configuration** and **Outbox operations**). Create the outbox tables with
-`modulith migrate`. Then wrap each business transaction in a bound session, as
-`bind_session` below shows. `myapp/main.py` needs only a lifespan that starts
+`modulith migrate`. Then run each business transaction in a `transaction()`
+block, as shown below. `myapp/main.py` needs only a lifespan that starts
 and stops the retry loop. Module-scope code runs before the server's event loop
 exists, so a module-scope `outbox.configure()` cannot start the retry loop:
 call `modulith.bootstrap()` and then `outbox.start()` in the lifespan's
 startup half. Every sweep skips its rows until the runtime is bootstrapped,
-and bootstrap otherwise first runs at the first `publish()`, so without both
+and the second one to do so logs a WARNING (`saved event(s) wait for modulith
+to start`). Bootstrap otherwise first runs at the first `publish()`, so without both
 calls rows a crashed process left undelivered can wait until this process's
-first transactional publish. A bare module-scope `outbox.configure()` with no
+first transactional publish, which then logs one WARNING that starts
+`the outbox retry loop starts only now`. A bare module-scope `outbox.configure()` with no
 matching `outbox.shutdown()` leaves the retry loop and the DB engine's
 connection pool running until the process is killed instead of draining
 gracefully. The outbox table must live in the same database as your business
@@ -114,9 +116,13 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 - The settings in `[tool.modulith.outbox_options]` apply to that store:
   `claim_strategy`, `claim_lease_seconds`, `claim_batch_size`,
   `dead_letter_after_attempts`, `retry_interval_seconds`,
-  `retry_stale_seconds`, `max_retry_backoff_seconds` and `completion_mode`
-  (`update`, `delete` or `archive`). For `claim_strategy = "advisory_lock"`, see
+  `retry_stale_seconds`, `max_retry_backoff_seconds`, `completion_mode`
+  (`update`, `delete` or `archive`) and `renamed_listeners` (see
+  [Renaming or moving a listener](#renaming-or-moving-a-listener)). For `claim_strategy = "advisory_lock"`, see
   [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock).
+- `pool_size` and `max_overflow` in the same table size that engine's
+  connection pool; see
+  [Database connections per process](#database-connections-per-process).
 - `sqlite_wal = true` in the same table switches a SQLite `outbox_url` to WAL
   journal mode on every connection of that engine. It is off by default:
   modupy never changes a database file's journal mode unless asked. In the
@@ -178,16 +184,21 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 - In a single-process app, call `modulith.bootstrap()` and then
   `outbox.start()` in the lifespan's startup half. Bootstrap binds the store,
   and it is lazy: without the explicit call it first runs at the first
-  `publish()`. `outbox.start()` is a no-op while no store is bound, so a
+  `publish()`. `outbox.start()` starts nothing while no store is bound, so a
   lifespan that calls only `start()` runs no crash sweep and no retry loop
-  until something publishes.
+  until something publishes. After bootstrap it logs a WARNING when `outbox`
+  names a store and none is bound, and says which setting is missing.
 - In a single-process app, call `outbox.shutdown()` in the lifespan's
   teardown. It stops the retry loop, then drains in-flight after-commit
   deliveries and closes the connection pool of the engine modulith created
-  from `outbox_url`. The runtime's own shutdown does the same in
+  from `outbox_url`. A delivery still running 10 s after the call is
+  cancelled, with a WARNING; its row is released uncharged and delivered
+  again. Give the platform's stop timeout a few seconds more than that. The
+  runtime's own shutdown does the same in
   process-topology workers. `outbox.shutdown()` never disposes a store you
   bound with `outbox.configure()`, or its engine: dispose those yourself, in
-  the teardown order of the lifespan below. An after-commit delivery still
+  the teardown order of the lifespan below. `store.dispose(timeout=10.0)` puts
+  the same limit on its deliveries. An after-commit delivery still
   running when the process exits without it is cancelled and delivered again
   later: under `"lease"` once its lease expires, under `"advisory_lock"` by a
   later sweep once its lock is released, at the latest when the dead
@@ -278,34 +289,30 @@ no `--url`.
 **Listeners and durability:**
 - The outbox persists only the **first hop** of events (e.g., `orders` → `inventory`).
 - If `inventory` publishes a downstream event (e.g., `StockReserved` → `notifications`), that hop is **not durable by default**—it rides the in-memory bus.
-- A listener takes exactly one argument — the event. No session is injected, and `publish()` takes no `session=` keyword. For a durable cascade, the listener opens its own session and binds it, so `publish()` finds it and enlists the outbox row in that transaction:
+- A listener takes exactly one argument — the event. No session is injected, and `publish()` takes no `session=` keyword. For a durable cascade, the listener opens its own `transaction()`, so `publish()` finds the session and enlists the outbox row in that transaction:
   ```python
-  from modulith.builtin.outbox import bind_session, unbind_session
+  from modulith.builtin.outbox import transaction
 
   @listener
   async def on_order_placed(event: OrderPlaced) -> None:
-      async with async_session_maker() as session:
-          token = bind_session(session)
-          try:
-              await session.execute(insert(Reservation).values(...))
-              # Bound session ⇒ publish() persists StockReserved into this
-              # transaction instead of dispatching it in-memory.
-              await publish(StockReserved(...))
-              await session.commit()
-          finally:
-              unbind_session(token)
+      async with transaction(async_session_maker) as session:
+          await session.execute(insert(Reservation).values(...))
+          # Inside the block, publish() persists StockReserved into this
+          # transaction instead of dispatching it in-memory.
+          await publish(StockReserved(...))
   ```
-  A route handler follows the same pattern: it calls a service function (or a
-  `transaction()` helper you own) that binds, publishes, commits and unbinds
-  before the route returns. Do not commit in a `yield` dependency's teardown:
-  FastAPI runs it after the response is sent, so a commit that fails there
-  still answers 200. `examples/demo_app` does this in
+  A route handler follows the same pattern: it calls a service function whose
+  `transaction()` block commits before the route returns. Do not commit in a
+  `yield` dependency's teardown: FastAPI runs it after the response is sent, so
+  a commit that fails there still answers 200. `examples/demo_app` does this in
   `shop/orders/__init__.py::place_order` (called by the route in
   `shop/orders/api.py`) and in the `reserve_stock` listener of
-  `shop/inventory/__init__.py`, which binds its own session for the durable
+  `shop/inventory/__init__.py`, which opens its own transaction for the durable
   cascade.
-  `bind_session` and `unbind_session` live in `modulith.builtin.outbox`; the
-  `modulith.adapters.postgres_outbox` import path still works as aliases.
+  `transaction` is built on `bind_session` and `unbind_session`, which live
+  beside it in `modulith.builtin.outbox` for code whose commit happens
+  elsewhere; the `modulith.adapters.postgres_outbox` import path of those two
+  still works as aliases.
 
 **Outbox operations:**
 
@@ -343,6 +350,34 @@ app that wires the outbox only inside a FastAPI lifespan gets "no outbox store"
 from the CLI even while the server is up, and the message names the remedy;
 inspect that outbox through the running app, or set `outbox_url`.
 
+### Renaming or moving a listener
+
+An outbox row names its listener by its Python path. After a deploy that
+renames a listener, or moves it to another module, the rows saved before it
+still carry the old path, and so do the ones that old processes save during a
+rolling deploy. Ship the new name together with a line that maps the old one to
+it, both in quotes:
+
+```toml
+[tool.modulith.outbox_options.renamed_listeners]
+"myapp.payments.charge" = "myapp.payments.charge_card"
+```
+
+Remove the line once no row carries the old name any more. If you deployed
+without it, nothing is lost:
+
+- **One process:** the rows fail with `no registered listener
+  'myapp.payments.charge'` and become dead letters after ten attempts. Add the
+  line, deploy, and run `modulith outbox dead-letter --retry-all`.
+- **`topology = "processes"`:** a worker cannot tell such a row from one that a
+  sibling owns, so none touches it. After ten minutes each worker logs one
+  WARNING, `N saved event(s) for listener myapp.payments.charge have waited
+  ...`. Add the line and deploy: the rows are delivered at the next start.
+
+If you removed a listener on purpose, its rows stay in `event_publications`, as
+dead letters or, with several processes, as incomplete rows, until you delete
+them.
+
 ### Reference: outbox details
 
 **Stored listener ids.** Each outbox row names its listener. A plain function
@@ -356,12 +391,18 @@ process; two partials of one function share an id, and publishing to them is
 refused with a `ConfigurationError`.
 
 **One event loop per engine.** Drive one `PostgresPublicationStore`/outbox
-`AsyncEngine` from a single event loop. `await publish()` on the app loop and
-`publish_sync()` (which runs on a daemon-thread loop — see below) share the
-same engine across two loops. asyncpg and aiomysql connections only work on
-the loop that opened them, so on Postgres and MySQL the first query a loop
-runs on a pooled connection the other loop opened raises `RuntimeError: ...
-attached to a different loop`, even when the pool has idle connections; an
+`AsyncEngine` from a single event loop. The sweeps use it on the loop that
+`outbox.start()` ran on, and a delivery uses it on the loop of the commit, or on
+the sweeps' loop when the commit was made in a thread without one (a `def`
+route with a sync session). Call `outbox.start()` in the server's lifespan and
+all of them share the server's loop. Without the call, the first publish starts
+the retry loop: on the server's loop when it comes from a route, `def` or
+`async def`, and on `publish_sync()`'s daemon-thread loop when it comes from a
+thread of your own. In the last case, async routes then use the same engine from
+a second loop. asyncpg and aiomysql connections only work on the loop that
+opened them, so on Postgres and MySQL the first query a loop runs on a pooled
+connection the other loop opened raises `RuntimeError: ... attached to a
+different loop`, even when the pool has idle connections; an
 asyncpg connection is then also unusable from its own loop (`InterfaceError:
 cannot perform operation: another operation is in progress`). On SQLite,
 connections work from any loop, but the pool's wait queue belongs to the first
@@ -369,9 +410,8 @@ loop that ever waited for a free connection. Another loop that later has to
 wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
 waiting happens only once every pooled and overflow connection is checked
 out, so the SQLite failure depends on load. modupy logs one warning the
-first time a second loop uses the engine. Keep every publish for one outbox
-engine on one loop; a larger pool only delays the SQLite failure and does not
-help on Postgres or MySQL. Unlike the outbox store,
+first time a second loop uses the engine. A larger pool only delays the SQLite
+failure and does not help on Postgres or MySQL. Unlike the outbox store,
 the database broker hands a call from another loop to the loop that owns its
 engine; see [A. SQLite Database Broker](#a-sqlite-database-broker-zero-infrastructure).
 This also applies to the store bound from `outbox_url`.
@@ -1220,6 +1260,44 @@ flowchart LR
     end
 ```
 
+### Database connections per process
+
+Each process opens its own connections, so the total grows with every worker
+and replica. One process can hold at most:
+
+| Pool | At most, by default | Set it with |
+|---|---|---|
+| Outbox (`outbox_url`) | 15 | `pool_size` and `max_overflow` in `[tool.modulith.outbox_options]` |
+| Outbox under `claim_strategy = "advisory_lock"` | 15 more, for the locks | the same two keys |
+| `database` broker | 15 | `pool_size` and `max_overflow` in `[tool.modulith.broker_options]` |
+| Your application's own engine | 15 | `create_async_engine(..., pool_size=..., max_overflow=...)` |
+
+15 is SQLAlchemy's default: 5 connections kept open (`pool_size`) plus 10 more
+under load (`max_overflow`). Multiply by the number of processes and compare
+with the database's limit, which is 100 on a default PostgreSQL. Eight workers
+with an outbox, the `database` broker and an engine of their own can ask for
+8 × 45 = 360 connections, and the server then refuses some with
+`TooManyConnectionsError: sorry, too many clients already`. Events are kept and
+retried, but they arrive late. Smaller pools fit:
+
+```toml
+[tool.modulith.outbox_options]
+pool_size = 2
+max_overflow = 2
+
+[tool.modulith.broker_options]
+pool_size = 2
+max_overflow = 2
+```
+
+With the same numbers on the application's engine that is 8 × 12 = 96.
+
+The outbox's `pool_size` is also how many events of one commit are delivered at
+a time (5 by default, also with an engine of your own that has no queue pool).
+A small one slows a burst down and loses nothing. Raise it when one commit
+publishes many events whose listeners mostly wait, on an HTTP call say. The alternatives are a higher `max_connections` or
+PgBouncer in front of the database.
+
 ### Vertical Scaling (Increase Worker Resources)
 
 Adjust worker memory and CPU in Kubernetes/Docker:
@@ -1852,7 +1930,7 @@ Windows it keeps running until it is killed.
    - All modules in one process
 
 2. **Add durability** — `MODULITH_OUTBOX=postgres` plus `MODULITH_OUTBOX_URL` (or `[tool.modulith].outbox_url`)
-   - `MODULITH_OUTBOX=postgres` alone persists nothing: the store binds only from `outbox_url` (or an explicit `outbox.configure()`), and only a session bound around each transaction (`bind_session`) lets `publish()` enlist the outbox row
+   - Each variable alone persists nothing: the store binds only from `outbox_url` (or an explicit `outbox.configure()`), and only a `transaction()` around each write lets `publish()` save its event with it. A WARNING names the missing one
    - Run `modulith migrate` to create the outbox tables, and add `bootstrap()`, `outbox.start()` and `outbox.shutdown()` to the lifespan
    - Same single-process deployment
    - Events now persist; listeners are at-least-once
