@@ -32,6 +32,7 @@ from uuid import UUID, uuid4
 
 import click
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from modulith import EventPublication, Violation, hookimpl
@@ -2433,6 +2434,185 @@ def test_processes_topology_warns_on_app_module_package_mismatch(
     assert result.exit_code == 0, result.output
     assert "totallydifferent" in result.stderr
     assert "fakeapp" in result.stderr
+
+
+@pytest.fixture
+def supervised(monkeypatch) -> dict[str, Any]:
+    """Run the process topology without starting it; holds the specs it derived."""
+    captured: dict[str, Any] = {}
+
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        captured["specs"] = specs
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    return captured
+
+
+def test_processes_topology_accepts_an_app_module_inside_a_dotted_package(
+    supervised, monkeypatch, tmp_path
+) -> None:
+    shop = tmp_path / "company" / "shop"
+    (shop / "orders").mkdir(parents=True)
+    for package in (shop, shop / "orders"):
+        (package / "__init__.py").write_text("")
+    (shop / "main.py").write_text("")
+    (tmp_path / "pyproject.toml").write_text('[tool.modulith]\npackage = "company.shop"\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    argv = ["run", "company.shop.main:app", "--topology", "processes"]
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, result.output
+    assert [s.module_name for s in supervised["specs"]] == ["orders"]
+    assert "warning" not in result.stderr
+
+
+def test_processes_topology_names_an_app_module_that_does_not_exist(
+    make_fake_app, supervised, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+
+    result = runner.invoke(app, ["run", "fakeapp.mian:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert supervised["specs"]
+    assert "there is no module 'fakeapp.mian'" in result.stderr
+    assert "typo" in result.stderr
+
+
+def _write_starter(root: Path) -> None:
+    """The layout ``modulith init shop`` writes: a project directory holding its package."""
+    (root / "shop" / "orders").mkdir(parents=True)
+    for package in (root / "shop", root / "shop" / "orders"):
+        (package / "__init__.py").write_text("")
+    (root / "shop" / "main.py").write_text("")
+    (root / "pyproject.toml").write_text('[project]\nname = "shop"\n')
+
+
+@pytest.mark.parametrize("topology", ["single", "processes"])
+@pytest.mark.parametrize("command", ["dev", "run"])
+def test_started_above_the_project_directory_exits_1_and_names_it(
+    supervised, monkeypatch, tmp_path, command, topology
+) -> None:
+    _write_starter(tmp_path / "shop")
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, [command, "shop.main:app", "--topology", topology])
+
+    assert result.exit_code == 1, result.output
+    assert "no pyproject.toml here or above" in result.stderr
+    assert f"{tmp_path / 'shop'} is a project directory" in result.stderr
+    assert not supervised
+
+
+def test_a_package_without_init_py_or_a_pyproject_above_it_still_starts(
+    supervised, monkeypatch, tmp_path
+) -> None:
+    (tmp_path / "flat" / "orders").mkdir(parents=True)
+    (tmp_path / "flat" / "orders" / "__init__.py").write_text("")
+    (tmp_path / "flat" / "main.py").write_text("")
+    (tmp_path / "flat" / "pyproject.toml").write_text("")
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["run", "flat.main:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert [s.module_name for s in supervised["specs"]] == ["orders"]
+
+
+@pytest.mark.parametrize("command", ["verify", "info", "docs", "doctor", "k8s-manifest"])
+def test_a_command_started_outside_any_project_says_so(monkeypatch, tmp_path, command) -> None:
+    monkeypatch.delenv("MODULITH_PACKAGE", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, [command])
+
+    assert result.exit_code == 1, result.output
+    assert "no pyproject.toml here or above" in result.stderr
+    assert "your project's directory" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["dev", "run"])
+def test_the_app_is_importable_from_a_directory_inside_the_project(tmp_path, command) -> None:
+    """uvicorn is a new interpreter, so it needs the project root handed over."""
+    _write_starter(tmp_path)
+    (tmp_path / "shop" / "main.py").write_text(
+        "import os\nprint('imported from', os.getcwd(), flush=True)\nos._exit(7)\n"
+    )
+    argv = [command, "shop.main:app", *(["--no-reload"] if command == "dev" else [])]
+
+    done = subprocess.run(
+        [sys.executable, "-m", "modulith", *argv],
+        cwd=tmp_path / "shop",
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "MODULITH_AUTO_DISCOVER": "false"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert f"imported from {tmp_path / 'shop'}" in done.stdout, done.stderr
+    assert done.returncode == 7
+
+
+def test_dev_inside_the_project_watches_the_whole_project(monkeypatch, tmp_path) -> None:
+    _write_starter(tmp_path)
+    captured: list[list[str]] = []
+    monkeypatch.setattr(os, "execvp", lambda file, args: captured.append(args))
+    monkeypatch.setenv("PYTHONPATH", "elsewhere")
+
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["dev", "shop.main:app"]).exit_code == 0
+    assert os.environ["PYTHONPATH"] == "elsewhere"
+    monkeypatch.chdir(tmp_path / "shop" / "orders")
+    assert runner.invoke(app, ["dev", "shop.main:app"]).exit_code == 0
+
+    at_root, inside = captured
+    assert "--reload-dir" not in at_root
+    assert inside[-2:] == ["--reload-dir", str(tmp_path)]
+    assert os.environ["PYTHONPATH"] == f"{tmp_path}{os.pathsep}elsewhere"
+
+
+@pytest.mark.parametrize(
+    "argv,named",
+    [
+        (["run", "myapp.main:app", "--workers", "4"], "--workers"),
+        (["run", "myapp.main:app", "--workers", '{"nope": 3'], "--workers"),
+        (["run", "myapp.main:app", "--worker-port-base", "9100"], "--worker-port-base"),
+        (["dev", "myapp.main:app", "--worker-port-base", "9100"], "--worker-port-base"),
+    ],
+)
+def test_an_option_the_single_topology_ignores_is_reported(monkeypatch, argv, named) -> None:
+    started: list[str] = []
+    monkeypatch.setattr(os, "execvp", lambda file, args: started.append(file))
+
+    result = runner.invoke(app, argv)
+
+    assert (result.exit_code, started) == (0, ["uvicorn"]), result.output
+    assert f"warning: {named} applies to --topology processes only and is ignored" in result.stderr
+    if named == "--workers":
+        assert "uvicorn myapp.main:app --workers 4" in result.stderr
+
+
+def test_dev_isolate_contradicts_an_explicit_single_topology(supervised) -> None:
+    argv = ["dev", "myapp.main:app", "--topology", "single", "--isolate", "orders"]
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 1, result.output
+    assert "--isolate" in result.stderr
+    assert "--topology processes" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["dev", "run", "extract", "k8s-manifest", "openapi"])
+def test_every_parameter_of_a_command_is_described(command) -> None:
+    group: Any = typer.main.get_command(app)
+    parameters = group.commands[command].params
+    assert parameters
+    assert [p.name for p in parameters if not getattr(p, "help", None)] == []
 
 
 def test_verify_uses_pyproject_project_name_not_cli_frame(

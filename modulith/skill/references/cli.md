@@ -279,10 +279,10 @@ Same options as `dev`, without `--isolate` and `--reload`, and with two differen
 | Option | Default | Effect |
 |---|---|---|
 | `--host` | `0.0.0.0` | bind address |
-| `--workers` | none | a JSON object such as `'{"orders": 4}'`; process topology only. It replaces the whole `[tool.modulith.workers]` table. Each key is a discovered module or `default`, each value a positive integer |
+| `--workers` | none | a JSON object such as `'{"orders": 4}'`; process topology only, a single process ignores it with a warning. It replaces the whole `[tool.modulith.workers]` table. Each key is a discovered module or `default`, each value a positive integer |
 
 `run` prints no boundary warnings. Single process prints `modulith run → myapp.main:app on http://0.0.0.0:8000` and becomes uvicorn.
-Under the process topology, `run` and `dev` print one line and then serve until SIGINT or SIGTERM, after which they exit 0:
+Under the process topology, `run` and `dev` print one line and then serve until SIGINT (Ctrl-C) or SIGTERM, after which they finish the requests in flight and exit 0. A second Ctrl-C ends everything at once:
 
 ```text
 $ modulith run myapp.main:app --topology processes --host 127.0.0.1
@@ -290,6 +290,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 ```
 
 - Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. Wait for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
+- `warning: there is no module 'myapp.mian'`: the app argument names a module that does not exist. The workers start without the app, so this is only a likely typo.
 - Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 

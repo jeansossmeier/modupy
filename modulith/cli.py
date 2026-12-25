@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -44,6 +45,7 @@ import traceback
 from collections import defaultdict
 from collections.abc import Coroutine
 from datetime import timedelta
+from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 from uuid import UUID
@@ -158,12 +160,14 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
         if resolved.package is None:
             pkg = _detect_from_pyproject_name()
             if pkg is None:
-                typer.echo(
-                    "error: could not determine the application package. Set "
-                    "[tool.modulith].package or [project].name in pyproject.toml, "
-                    "or the MODULITH_PACKAGE environment variable.",
-                    err=True,
+                where = (
+                    "There is no pyproject.toml here or above: run this in your project's "
+                    "directory, or set the MODULITH_PACKAGE environment variable."
+                    if _find_pyproject() is None
+                    else "Set [tool.modulith].package or [project].name in pyproject.toml, "
+                    "or the MODULITH_PACKAGE environment variable."
                 )
+                typer.echo(f"error: could not determine the application package. {where}", err=True)
                 raise typer.Exit(code=1)
             _runtime.configure(package=pkg)
     token = _inspection_bootstrap.set(inspection)
@@ -197,6 +201,54 @@ def _package_from_app_module(app_module: str) -> str:
     return module_path.split(".", 1)[0]
 
 
+def _find_module(dotted: str) -> ModuleSpec | None:
+    """The spec of ``dotted`` as a worker started here would resolve it.
+
+    ``importlib.util.find_spec`` would import every parent package, and this
+    process imports no application module (see ``modulith._inspect``).
+    """
+    top, *rest = dotted.split(".")
+    try:
+        # "" is the working directory, which `python -m` puts first and a
+        # console script leaves out. The second lookup covers an editable
+        # install, whose finder is not the path finder.
+        spec = PathFinder.find_spec(top, ["", *sys.path]) or importlib.util.find_spec(top)
+    except ValueError:  # already imported, without a spec
+        return None
+    for part in rest:
+        if spec is None or spec.submodule_search_locations is None:
+            return None
+        # The bare name: a dotted one needs its parent in sys.modules.
+        spec = PathFinder.find_spec(part, spec.submodule_search_locations)
+    return spec
+
+
+def _exit_if_above_the_project(app_module: str) -> None:
+    """Exit 1 when the command was started in the directory above the project.
+
+    A project directory that shares its package's name (``modulith init shop``
+    writes ``shop/shop``) imports from there as a namespace package whose only
+    module is the real package, so the process topology would serve a
+    deployment that answers 404 to everything.
+    """
+    module_path = app_module.partition(":")[0]
+    top = _package_from_app_module(app_module)
+    if not top or _find_pyproject() is not None or _find_module(module_path) is not None:
+        return
+    spec = _find_module(top)
+    if spec is None or spec.origin is not None:
+        return  # not found at all, or a package with an __init__.py
+    for location in spec.submodule_search_locations or ():
+        if Path(location, "pyproject.toml").is_file():
+            typer.echo(
+                f"error: there is no module {module_path!r}, and no pyproject.toml here or "
+                f"above: {location} is a project directory, not the package {top!r}. Run this "
+                "command in that directory",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+
 def _configure_process_runtime(app_module: str) -> str:
     """Apply process-topology CLI intent before bootstrapping; return the package.
 
@@ -212,6 +264,7 @@ def _configure_process_runtime(app_module: str) -> str:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
+    module_path = app_module.partition(":")[0]
     implied = _package_from_app_module(app_module)
     overrides: dict[str, Any] = {"topology": "processes"}
     if resolved.package is None:
@@ -222,11 +275,18 @@ def _configure_process_runtime(app_module: str) -> str:
             )
             raise typer.Exit(code=1)
         overrides["package"] = implied
-    elif implied and implied != resolved.package:
+    elif implied and not f"{module_path}.".startswith(f"{resolved.package}."):
         typer.echo(
             f"warning: app module {app_module!r} implies package {implied!r}, but the "
             f"configured package is {resolved.package!r} — the process topology runs "
             "the configured package's modules and ignores the app-module argument",
+            err=True,
+        )
+        module_path = ""
+    if module_path and _find_module(module_path) is None:
+        typer.echo(
+            f"warning: there is no module {module_path!r}: the workers start without the app "
+            f"{app_module!r}, but check the name for a typo",
             err=True,
         )
     _runtime.configure(**overrides)
@@ -305,6 +365,25 @@ def _prefer_sibling_uvicorn() -> None:
     # Scripts\uvicorn.exe is found by the same bare name as the POSIX script.
     if bindir and shutil.which("uvicorn", path=bindir):
         os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", os.defpath)
+
+
+def _export_project_root() -> list[str]:
+    """Make the project importable for uvicorn too, and watched by its reloader.
+
+    uvicorn is a new interpreter: it imports from the working directory, not
+    from this process's ``sys.path``, so an app started from a directory inside
+    the project would not be found. ``PYTHONPATH`` keeps the working directory
+    first, which ``--app-dir`` would replace. Returns the extra ``--reload``
+    arguments, empty when the working directory is the project's root.
+    """
+    pyproject = _find_pyproject()
+    if pyproject is None or pyproject.parent == Path.cwd():
+        return []
+    root = str(pyproject.parent)
+    inherited = os.environ.get("PYTHONPATH", "")
+    if root not in inherited.split(os.pathsep):
+        os.environ["PYTHONPATH"] = f"{root}{os.pathsep}{inherited}" if inherited else root
+    return ["--reload-dir", root]
 
 
 def _exec_uvicorn(argv: list[str]) -> None:
@@ -392,6 +471,15 @@ def _validate_app_module(app_module: str) -> None:
 
 _DURATION_RE = re.compile(r"^(\d+)([dhms])$")
 _DURATION_UNIT = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
+
+
+def _warn_process_only_option(option: str, instead: str = "") -> None:
+    """Say that a given option has no effect under the single topology."""
+    typer.echo(
+        f"warning: {option} applies to --topology processes only and is ignored: the single "
+        f"topology runs the whole app in one process{instead}",
+        err=True,
+    )
 
 
 def _parse_duration(text: str) -> timedelta:
@@ -1206,7 +1294,7 @@ def skill_install(
 
 @app.command()
 def dev(
-    app_module: str = typer.Argument(..., help="ASGI app, e.g. 'myapp:app'"),
+    app_module: str = typer.Argument(..., help="ASGI app, e.g. 'myapp.main:app'"),
     topology: str | None = typer.Option(
         None, help=r"single | processes (default: \[tool.modulith] topology, else single)"
     ),
@@ -1216,8 +1304,8 @@ def dev(
         "must name a discovered module",
     ),
     reload: bool = typer.Option(True, help="Reload on file changes"),
-    host: str = typer.Option("127.0.0.1"),
-    port: int = typer.Option(8000),
+    host: str = typer.Option("127.0.0.1", help="Address to listen on"),
+    port: int = typer.Option(8000, help="Port to listen on"),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
@@ -1250,6 +1338,13 @@ def dev(
     the command), 1 on invalid arguments or configuration errors, 2 on
     unexpected internal errors.
     """
+    if topology == "single" and isolate is not None:
+        typer.echo(
+            "error: --isolate starts one module's worker, which needs --topology processes; "
+            "drop --topology single or --isolate",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     if topology is None:
         try:
             topology = load_configuration().topology
@@ -1258,6 +1353,7 @@ def dev(
             raise typer.Exit(code=1) from None
     _validate_topology(topology)
     _validate_app_module(app_module)
+    _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
     if topology == "processes" or isolate is not None:
         os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
@@ -1273,12 +1369,15 @@ def dev(
         )
         return
 
+    if worker_port_base is not None:
+        _warn_process_only_option("--worker-port-base")
     # Keep the marker across uvicorn's reload child for single-process dev.
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
     _echo_dev_verify_warnings(app_module)
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
+    reload_dirs = _export_project_root()
     if reload:
-        argv.append("--reload")
+        argv += ["--reload", *reload_dirs]
     typer.echo(
         f"modulith dev → {app_module} on http://{host}:{port} (reload={'on' if reload else 'off'})"
     )
@@ -1292,7 +1391,7 @@ def dev(
 
 @app.command()
 def run(
-    app_module: str = typer.Argument(...),
+    app_module: str = typer.Argument(..., help="ASGI app, e.g. 'myapp.main:app'"),
     topology: str | None = typer.Option(
         None, help=r"single | processes (default: \[tool.modulith] topology, else single)"
     ),
@@ -1305,8 +1404,8 @@ def run(
         help=r'JSON: {"reports": 4} (replaces the pyproject \[tool.modulith.workers] table entirely); '
         "each key must name a discovered module, or be `default`",
     ),
-    host: str = typer.Option("0.0.0.0"),
-    port: int = typer.Option(8000),
+    host: str = typer.Option("0.0.0.0", help="Address to listen on (0.0.0.0: every interface)"),
+    port: int = typer.Option(8000, help="Port to listen on"),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
@@ -1344,6 +1443,7 @@ def run(
             raise typer.Exit(code=1) from None
     _validate_topology(topology)
     _validate_app_module(app_module)
+    _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
     os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
     if topology == "processes":
@@ -1359,6 +1459,14 @@ def run(
         )
         return
 
+    if workers is not None:
+        _warn_process_only_option(
+            "--workers",
+            f". For several copies of it, start `uvicorn {app_module} --workers 4` yourself",
+        )
+    if worker_port_base is not None:
+        _warn_process_only_option("--worker-port-base")
+    _export_project_root()
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
     typer.echo(f"modulith run → {app_module} on http://{host}:{port}")
     _exec_uvicorn(argv)
