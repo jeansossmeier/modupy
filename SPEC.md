@@ -975,8 +975,8 @@ durable audit log — size it to the forensic retention window you need.
 
 A worker runs up to `dispatch_concurrency` (default 10) listeners at once, with
 the claim-renewal, stuck-listener and stop rules of the database and SHM
-consumers.
-
+consumers. On no broker do events have an order
+([Architecture §6](docs/ARCHITECTURE.md#event-order)).
 
 ### 10.2a Durable Local SHM Broker
 

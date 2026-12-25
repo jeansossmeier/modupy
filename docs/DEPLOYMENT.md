@@ -707,6 +707,8 @@ A worker logs what the cap cost at `ERROR`: a trimmed pending entry by its id, a
 
 **Redis persistence:** the events live in Redis streams, so they are only as durable as the Redis behind them. Redis ships with the append-only file off (`appendonly no`) and takes periodic snapshots, which can lose the latest writes in a crash. For events to survive a crash or restart, set `appendonly yes`, choose an `appendfsync` policy, and keep Redis's data directory on a persistent volume, or use a managed Redis with AOF enabled. `everysec` (Redis's default policy) can lose about the last second of writes in a crash, `always` syncs every write at a large cost in speed, and `no` leaves flushing to the operating system. The Docker command above does none of this, so it suits a first try only. See [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/).
 
+**Redis must not evict the streams.** Do not point `REDIS_URL` at a cache with an `allkeys-*` `maxmemory-policy`: when its memory fills, Redis deletes whole streams with every event and consumer group in them, and nothing logs it. Use `noeviction`, where a publish into a full Redis fails instead, or a `volatile-*` policy, which only evicts keys that have an expiry (the streams have none).
+
 **Tuning:**
 
 The Redis adapter reads these environment variables:
@@ -1527,6 +1529,12 @@ modupy configures no exporter. Set up an OpenTelemetry tracer provider in your a
 2. Optionally add a manifest: `myapp/my_module/_manifest.py`
 3. Restart: in single-process, restart the app; in topology mode, restart `modulith run`, because it derives its workers and proxy routes once at startup, so a module added later has no worker to restart (under Kubernetes, regenerate the manifests with `modulith k8s-manifest` and roll them out)
 
+With one process per module, the broker decides whether the new module's listeners also run for events published before its first start:
+
+- **`database`**: no. They get what is published once the module's worker has subscribed (`no_subscriber_policy = "store"` can keep older ones).
+- **`shm`**: yes, for the last hour (`orphan_retention_seconds`).
+- **`redis-streams`**: yes, for everything still in the stream, up to about `max_stream_len` events (10,000) per event type, however old. A new `notifications` module could mail every customer again. To start with new events only, create the module's group at the end of each stream it consumes before its first start: `redis-cli XGROUP CREATE <stream_prefix>.<target> modulith-<module> '$' MKSTREAM`, for example `XGROUP CREATE modulith.events.myapp.contracts.events.OrderPlaced modulith-notifications '$' MKSTREAM`.
+
 ### Retiring a Module
 
 1. Remove listeners via `@listener` markers (existing events are no-longer-delivered)
@@ -1785,6 +1793,7 @@ target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
 
 **Consuming (every broker):**
+- Events arrive in no fixed order, and listeners overlap: see [Event order](ARCHITECTURE.md#event-order)
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
 - A message that a stopped or crashed consumer left claimed or pending is delivered again once it has sat idle for `reclaim_stale_seconds` (database and SHM) or `reclaim_min_idle_ms` plus the failure backoff (Redis). Consumers reclaim it themselves: the supervisor takes no part, and nothing rebalances
 - A consumer that stops gracefully hands back the messages it claimed but never started delivering, uncharged, so a peer takes them on its next poll. If a listener is still running when the stop's 1 s grace ends, the stop cancels it (except a plain `def` listener; see [Graceful Shutdown](#graceful-shutdown)) and still hands back the messages queued behind it. It hands back the message whose listener the stop cancelled at once as well, without charging a delivery attempt, so restarts of a healthy worker never dead-letter it. That holds while the listener has run for less than `reclaim_stale_seconds * 10` (`reclaim_min_idle_ms * 10` on Redis; 600 s by default), the point where `/health` reports it stuck. A listener past that keeps its message claimed, and the reclaim charges the message one attempt, so a listener that hangs on every delivery still ends dead-lettered after `max_delivery_attempts`

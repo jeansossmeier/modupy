@@ -263,7 +263,7 @@ Wrong fixes. Each makes the report green and leaves the coupling in place:
 | The need | Do this | Notes |
 |---|---|---|
 | Others should react to something `orders` did | `orders` publishes an event from contracts | First choice. The publisher imports no other module and works unchanged in every topology. |
-| `orders` needs data that `shipping` owns, and may lag by one event | Put the data on the event `shipping` already publishes; `orders` stores its own copy in a listener | Works when the modules run in separate processes or services. |
+| `orders` needs data that `shipping` owns, and may lag | Put the data on the event `shipping` already publishes; `orders` stores its own copy in a listener | Works when the modules run in separate processes or services. Events are not ordered, so the copy may not be there yet when a later event arrives. If a listener needs it to act, put the data on the event that triggers it, or raise when the copy is missing so the outbox or the broker delivers again ([recipe 8](recipes.md)). |
 | `orders` needs an answer from `shipping` during a request | Call a public function: `from myapp.shipping import tracking_for` | Passes `verify`. `orders` now depends on `shipping`: see the costs below. |
 | Both need the same type | Move the type to contracts | |
 

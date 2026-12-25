@@ -352,6 +352,26 @@ fails with `database is locked`, and `publish()` re-raises the failure. Publish
 before you flush, as `place_order` in the
 [demo app](../examples/demo_app/shop/orders/__init__.py) does.
 
+### Event order
+
+Events have no order, in any topology and on any broker:
+
+- The listeners of one event run concurrently, and so do those of different
+  events. A listener that publishes a second event starts that event's
+  listeners before the first event's other listeners have finished.
+- A worker runs up to `dispatch_concurrency` deliveries at once, and replicas
+  of a module share its deliveries.
+- A failed delivery runs again after later ones.
+
+So a listener for `PaymentReceived` can run while the same module's listener
+for `OrderCreated` is still writing its copy of that order. If a listener needs
+data from an earlier event, put the data on the event that triggers it.
+Otherwise raise while the data is missing, so that the outbox or the broker
+delivers the event again; the in-memory path has no second delivery.
+`dispatch_concurrency = 1` with one worker makes a module start one broker
+delivery at a time, which keeps listeners from overlapping but still reorders
+retries.
+
 ### The four contexts, one API
 
 - **Async, no transaction** → in-memory concurrent dispatch.
