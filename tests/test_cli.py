@@ -2597,6 +2597,88 @@ def test_an_option_the_single_topology_ignores_is_reported(monkeypatch, argv, na
         assert "uvicorn myapp.main:app --workers 4" in result.stderr
 
 
+def test_dev_processes_topology_starts_again_when_a_source_file_changes(
+    make_fake_app, monkeypatch, tmp_path
+) -> None:
+    from modulith import cli
+
+    make_fake_app({"orders": ""})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    billing = tmp_path / "fakeapp" / "billing" / "__init__.py"
+    rounds: list[list[str]] = []
+
+    async def fake_run_supervised(specs, host, port, *, restart, **kwargs):
+        rounds.append([s.module_name for s in specs])
+        if len(rounds) == 1:
+            billing.parent.mkdir()
+            billing.write_text("def (")
+            await asyncio.wait_for(restart.wait(), 60.0)
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+    monkeypatch.setattr(cli, "_RELOAD_POLL_SECONDS", 0.05)
+    # Runs only while a version that does not start waits for the next edit.
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: billing.write_text(""))
+
+    result = runner.invoke(app, ["dev", "fakeapp:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert rounds == [["orders"], ["billing", "orders"]]
+    assert f"a change to a Python file under {tmp_path} restarts the workers" in result.stdout
+    changed = os.path.join("fakeapp", "billing", "__init__.py")
+    assert result.stdout.count(f"modulith dev: {changed} changed; restarting the workers") == 2
+    assert "not started; waiting for the next change" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "argv", [["dev", "fakeapp:app", "--no-reload"], ["run", "fakeapp:app"]], ids=["dev", "run"]
+)
+def test_processes_topology_without_reload_asks_for_no_restart(
+    make_fake_app, monkeypatch, argv
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    asked: list[object] = []
+
+    async def fake_run_supervised(specs, host, port, *, restart, **kwargs):
+        asked.append(restart)
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+
+    result = runner.invoke(app, [*argv, "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert asked == [None]
+    assert "restarts the workers" not in result.output
+
+
+def test_reload_watches_the_projects_own_python_files(monkeypatch, tmp_path) -> None:
+    from modulith.cli import _SourceFiles
+
+    (tmp_path / "pyproject.toml").write_text("")
+    for directory in ("shop/orders", ".venv/lib", "env/lib", "node_modules/x"):
+        (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / "env" / "pyvenv.cfg").write_text("")
+    module = tmp_path / "shop" / "orders" / "__init__.py"
+    module.write_text("")
+    monkeypatch.chdir(tmp_path / "shop")
+    sources = _SourceFiles()
+
+    for ignored in (".venv/lib/a.py", "env/lib/a.py", "node_modules/x/a.py", "shop/notes.txt"):
+        (tmp_path / ignored).write_text("")
+    assert not sources.changed()
+
+    (tmp_path / "shop" / "added.py").write_text("")
+    assert sources.changed()
+    assert sources.last_change == f"{os.path.join('shop', 'added.py')} changed"
+    sources.accept()
+    assert not sources.changed()
+    module.unlink()
+    assert sources.changed()
+
+
 def test_dev_isolate_contradicts_an_explicit_single_topology(supervised) -> None:
     argv = ["dev", "myapp.main:app", "--topology", "single", "--isolate", "orders"]
 

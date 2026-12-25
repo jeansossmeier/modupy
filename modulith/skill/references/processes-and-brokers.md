@@ -42,7 +42,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 ```
 
 - `topology = "processes"` under `[tool.modulith]` (or `MODULITH_TOPOLOGY=processes`) makes it the default, so the flag can be dropped.
-- `modulith dev myapp.main:app --topology processes` does the same on `127.0.0.1` and prints boundary violations as warnings; with `strict_boundaries` on, it refuses to start, as `run` does. `--reload` has no effect under the process topology: restart the command after a code change.
+- `modulith dev myapp.main:app --topology processes` does the same on `127.0.0.1` and prints boundary violations as warnings; with `strict_boundaries` on, it refuses to start, as `run` does. It restarts every worker when a `.py` file of the project changes, unless you pass `--no-reload`.
 - `modulith dev myapp.main:app --isolate orders` starts only the `orders` worker; every other module's routes answer 404.
 - Other flags: `--host`, `--port` (8000), `--worker-port-base` (9001), `--workers '{"payments": 2}'` (`run` only), `--log-level`. See [cli.md](cli.md).
 - The app argument is still required. Workers do not serve that app; it names the package and is checked for setup the workers will not run.
@@ -305,6 +305,6 @@ The proxy serves three endpoints on the public port:
 | Probing `/health` on port 8000 | the proxy answers 404 for it | `/_modulith/live` and `/_modulith/health` |
 | Running `shm`, or `database` on SQLite, across machines or pods | each host has its own file; events never arrive | PostgreSQL, MySQL or Redis |
 | Expecting `modulith broker dead-letter --retry-all` to run the listeners | it only re-queues; the workers must be running | start the workers, then check `modulith broker dead-letter` again |
-| Editing code under `modulith dev --topology processes` and waiting for a reload | there is none in this topology | restart the command |
+| Editing `pyproject.toml` or a template under `modulith dev --topology processes` and waiting for a reload | only a changed `.py` file restarts the workers | restart the command |
 
 Further reading: [Process-Per-Module Topology](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology) and [ARCHITECTURE.md sections 8 and 10](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md#8-cross-process-delivery).

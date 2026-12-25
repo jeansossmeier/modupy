@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import functools
 import importlib
 import importlib.util
 import json
@@ -40,6 +42,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import traceback
 from collections import defaultdict
@@ -47,7 +50,7 @@ from collections.abc import Coroutine
 from datetime import timedelta
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
-from typing import Any, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 from uuid import UUID
 
 # typer is an optional dependency — only loaded when the CLI is invoked.
@@ -66,6 +69,9 @@ from .discovery import _detect_from_pyproject_name
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
 from .types import Violation, ViolationSeverity
+
+if TYPE_CHECKING:
+    from .supervisor import WorkerSpec
 
 app = typer.Typer(
     name="modulith",
@@ -826,6 +832,55 @@ async def _warn_about_retired_groups(rt: Runtime, scheme: str, derived: set[str]
         )
 
 
+# How often `dev` looks for a changed source file under the process topology.
+_RELOAD_POLL_SECONDS = 1.0
+
+
+class _SourceFiles:
+    """The project's Python files as they were last accepted, to notice an edit.
+
+    The project is the directory of the nearest pyproject.toml, else the working
+    directory. Hidden directories, ``node_modules`` and virtual environments are
+    left out.
+    """
+
+    def __init__(self) -> None:
+        pyproject = _find_pyproject()
+        self.root = pyproject.parent if pyproject is not None else Path.cwd()
+        self._accepted = self._latest = self._modified()
+        self.last_change = ""
+
+    def _modified(self) -> dict[str, int]:
+        found: dict[str, int] = {}
+        for directory, subdirectories, files in os.walk(self.root):
+            subdirectories[:] = [
+                name
+                for name in subdirectories
+                if not name.startswith(".")
+                and name not in ("__pycache__", "node_modules")
+                and not os.path.exists(os.path.join(directory, name, "pyvenv.cfg"))
+            ]
+            for name in files:
+                if name.endswith(".py"):
+                    path = os.path.join(directory, name)
+                    with contextlib.suppress(OSError):  # deleted since it was listed
+                        found[path] = os.stat(path).st_mtime_ns
+        return found
+
+    def changed(self) -> bool:
+        """Whether a file was edited, added or removed since the last ``accept``."""
+        self._latest = self._modified()
+        difference = self._accepted.items() ^ self._latest.items()
+        if difference:
+            path = os.path.relpath(min(difference)[0], self.root)
+            self.last_change = f"{path} changed"
+        return bool(difference)
+
+    def accept(self) -> None:
+        """Take the files as they are now for the version that is about to start."""
+        self._accepted = self._modified()
+
+
 def _run_process_topology(
     *,
     app_module: str,
@@ -837,6 +892,7 @@ def _run_process_topology(
     verify_warn: bool = False,
     warn_default_state_dir: bool = False,
     worker_port_base: int | None = None,
+    reload: bool = False,
 ) -> None:
     """Spin up the process topology: the workers + the supervisor and proxy.
 
@@ -847,7 +903,8 @@ def _run_process_topology(
     proxy on ``(host, port)``. This process itself imports no application
     module. Blocks until a shutdown signal arrives. With ``verify_warn``
     (``modulith dev``), the subprocess echoes boundary violations as non-fatal
-    warnings.
+    warnings. With ``reload``, a change to a Python file of the project stops
+    everything and starts again from the inspection.
 
     ``log_level`` is both this process's root log level (already installed by
     the caller) and the level forwarded to every worker subprocess, so one
@@ -870,15 +927,18 @@ def _run_process_topology(
     modulith_logger = logging.getLogger("modulith")
     previous_level = modulith_logger.level
     modulith_logger.setLevel(logging.ERROR)
+    sources = _SourceFiles() if reload else None
     try:
         package = _configure_process_runtime(app_module)
-        names, consumers = _inspect_application(
+        inspect = functools.partial(
+            _inspect_application,
             package,
             app_module=app_module,
             log_level=log_level,
             verify_warn=verify_warn,
             isolate=isolate,
         )
+        names, consumers = inspect()
         # This process resolves configuration and brokers only: discovery
         # would import every module into the process that outlives them all.
         _runtime.configure(auto_discover=False)
@@ -987,46 +1047,84 @@ def _run_process_topology(
             err=True,
         )
 
-    try:
-        specs = derive_specs_from_config(config)
-    except ConfigurationError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1) from None
-    if not specs:
-        typer.echo("no modules discovered to run", err=True)
-        raise typer.Exit(code=1)
+    def specs_or_exit() -> list[WorkerSpec]:
+        try:
+            specs = derive_specs_from_config(config)
+        except ConfigurationError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=1) from None
+        if not specs:
+            typer.echo("no modules discovered to run", err=True)
+            raise typer.Exit(code=1)
+        return specs
 
-    layout = ", ".join(f"{s.module_name}:{s.port}" for s in specs)
-    typer.echo(
-        f"modulith → process topology: {len(specs)} worker(s) [{layout}], "
-        f"reverse proxy on http://{host}:{port}"
-    )
+    specs = specs_or_exit()
     from ._worker import consumer_group
 
     # Every discovered module counts, including ones --isolate leaves out of
     # this run (see _derived_consumer_groups).
-    derived = {consumer_group(name) for name in names}
+    derived: set[str] | None = {consumer_group(name) for name in names}
 
-    async def supervise() -> None:
-        await _warn_about_retired_groups(rt, cfg.broker, derived)
-        await run_supervised(
-            specs,
-            host,
-            port,
-            actuator_mode=cfg.actuator_mode,
-            production=cfg.production,
-            liveness_timeout=cfg.worker_liveness_timeout_seconds,
+    async def supervise() -> bool:
+        """Serve until a shutdown signal, or until a source file changes: then True."""
+        if derived is not None:
+            await _warn_about_retired_groups(rt, cfg.broker, derived)
+        changed = asyncio.Event() if sources is not None else None
+
+        async def watch(sources: _SourceFiles, changed: asyncio.Event) -> None:
+            while not await asyncio.to_thread(sources.changed):
+                await asyncio.sleep(_RELOAD_POLL_SECONDS)
+            changed.set()
+
+        watching = asyncio.create_task(watch(sources, changed)) if sources and changed else None
+        try:
+            await run_supervised(
+                specs,
+                host,
+                port,
+                actuator_mode=cfg.actuator_mode,
+                production=cfg.production,
+                liveness_timeout=cfg.worker_liveness_timeout_seconds,
+                restart=changed,
+            )
+        finally:
+            if watching is not None:
+                watching.cancel()
+        return changed is not None and changed.is_set()
+
+    if sources is not None:
+        typer.echo(
+            f"modulith dev: a change to a Python file under {sources.root} restarts the workers"
         )
-
-    try:
-        asyncio.run(supervise())
-    except ConfigurationError as exc:
-        # Configuration resolved inside run_supervised (actuator mode, proxy
-        # tunables) is user error like any other: the documented contract is a
-        # one-line message and exit 1, never the exit-2 traceback reserved for
-        # internal bugs.
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1) from None
+    while True:
+        layout = ", ".join(f"{s.module_name}:{s.port}" for s in specs)
+        typer.echo(
+            f"modulith → process topology: {len(specs)} worker(s) [{layout}], "
+            f"reverse proxy on http://{host}:{port}"
+        )
+        try:
+            if not asyncio.run(supervise()):
+                return
+        except ConfigurationError as exc:
+            # Configuration resolved inside run_supervised (actuator mode, proxy
+            # tunables) is user error like any other: the documented contract is a
+            # one-line message and exit 1, never the exit-2 traceback reserved for
+            # internal bugs.
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=1) from None
+        assert sources is not None  # nothing else asks for another round
+        derived = None  # the retired groups were reported on the first
+        while True:
+            typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
+            sources.accept()
+            try:
+                config["modules"], config["consumers"] = inspect()
+                specs = specs_or_exit()
+                break
+            except typer.Exit:
+                typer.echo("modulith dev: not started; waiting for the next change", err=True)
+                while not sources.changed():
+                    time.sleep(_RELOAD_POLL_SECONDS)
 
 
 # ---------------------------------------------------------------------------
@@ -1326,9 +1424,11 @@ def dev(
     running uvicorn directly. The process-per-module path (`--topology
     processes`) runs the supervisor + reverse proxy: one worker subprocess
     per module behind a routing proxy on `(host, port)`. `--isolate
-    MODULE` also selects this path but restricts it to MODULE only — every
+    MODULE` also selects this path (so it contradicts an explicit
+    `--topology single`) but restricts it to MODULE only — every
     other discovered module is not started, and its routes 404 through the
-    proxy. (`--reload` does not apply to the process topology.)
+    proxy. There, `--reload` restarts every worker and the proxy when a Python
+    file of the project changes.
 
     `--log-level` sets this process's root log level and is passed on to
     uvicorn (and, under the process topology, to every worker subprocess), so
@@ -1366,6 +1466,7 @@ def dev(
             log_level=level,
             verify_warn=True,
             worker_port_base=worker_port_base,
+            reload=reload,
         )
         return
 

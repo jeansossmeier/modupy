@@ -668,7 +668,7 @@ Every setting directly under `[tool.modulith]` can also come from an environment
 | `modulith init myapp` | writes the quickstart project, with its tests, a `.gitignore` and the AI skill, into a new `myapp` directory, or with `.` into the current one; `--empty` without the sample modules, `--install` with a ready `.venv`, `--ci github` with a CI workflow | starting a project |
 | `modulith add module billing` | adds a module with a router and its test, and mounts the router in `main.py` | growing a project |
 | `modulith skill install` | copies the modupy skill for AI coding assistants into `.claude/skills` and `.agents/skills` | starting a project, and after each upgrade |
-| `modulith dev myapp.main:app` | runs with auto-reload and prints boundary warnings at startup | local development |
+| `modulith dev myapp.main:app` | runs with auto-reload, also with `--topology processes`, and prints boundary warnings at startup | local development |
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
 | `modulith verify` | checks module boundaries and exits 1 on a violation | CI, and AI agents |
 | `modulith info` | shows the detected package, modules and settings | finding your way |

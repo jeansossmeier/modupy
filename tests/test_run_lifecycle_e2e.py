@@ -197,3 +197,27 @@ def test_a_second_ctrl_c_ends_everything_at_once(
     assert shop.process.wait(25.0) == 0
     request.join()
     _until(lambda: not any(map(_alive, left)), timeout=5.0)
+
+
+def test_dev_serves_an_edited_module_and_survives_a_broken_one(
+    start: Callable[[str], _Command], tmp_path: Path
+) -> None:
+    shop = start("dev")
+    first = shop.workers()
+    inventory = tmp_path / "shop" / "inventory" / "__init__.py"
+    source = inventory.read_text()
+
+    inventory.write_text(source.replace("9.90", "12.50"))
+    _until(lambda: shop.get("/inventory/price") == "12.50")
+    assert "shop/inventory/__init__.py changed; restarting the workers" in shop.log.read_text()
+    assert not any(map(_alive, first))
+
+    inventory.write_text("def (")
+    _until(lambda: "waiting for the next change" in shop.log.read_text())
+    assert "SyntaxError" in shop.log.read_text() or "invalid syntax" in shop.log.read_text()
+    inventory.write_text(source.replace("9.90", "15.00"))
+    _until(lambda: shop.get("/inventory/price") == "15.00")
+
+    shop.ctrl_c()
+    assert shop.process.wait(60.0) == 0
+    assert not any(map(_alive, shop.workers()))

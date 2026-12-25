@@ -257,14 +257,16 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 |---|---|---|
 | `APP_MODULE` | required | the ASGI app as `package.module:attribute`, for example `myapp.main:app` |
 | `--topology` | `[tool.modulith] topology`, else `single` | `processes` starts one worker per module behind a proxy |
-| `--isolate` | none | process topology with only this module started; the other modules' routes answer 404 |
-| `--reload/--no-reload` | `--reload` | uvicorn's reload; single process only |
+| `--isolate` | none | process topology with only this module started; the other modules' routes answer 404. Exit 1 with an explicit `--topology single` |
+| `--reload/--no-reload` | `--reload` | restart when a Python file of the project changes; under the process topology every worker restarts |
 | `--host` | `127.0.0.1` | bind address |
 | `--port` | `8000` | public port |
 | `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker |
-| `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology |
+| `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology; a single process ignores it with a warning |
 
+`dev` and `run` work from any directory inside the project: the nearest `pyproject.toml` going up names the root the app is imported from. From the directory above it they exit 1 with `... is a project directory, not the package ...`; `cd` into the project.
 Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
+Process topology: a changed `.py` file prints `myapp/orders/api.py changed; restarting the workers`. Code that does not import prints its error and `not started; waiting for the next change`: fix the file and it starts again. Files other than `.py`, such as `pyproject.toml`, need a restart of the command.
 Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
 
 ### `modulith run`
