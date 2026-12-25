@@ -37,10 +37,10 @@ readiness score: 0/100
 wrote audit report to MIGRATION.md
 ```
 
-- Without a path it audits the application package: the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. `tests/` directories are never analysed.
+- Without a path it audits the application package: the one `[tool.modulith] package` names, else the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. `tests/` directories are never analysed.
 - `modulith audit myapp` audits exactly that directory: its subdirectories are the module candidates.
-- It writes the report itself and prints only the summary above. It never replaces a report: the second run exits 1 with `error: MIGRATION.md already exists; pass --force to overwrite it or --output to write the report elsewhere.` Use `--force` to replace it or `--output audit.md` to write elsewhere.
-- Also exit 1: `path does not exist: nosuchdir`, `not a directory: myapp/main.py (pass the directory to audit)`, and an `--output` in a missing directory (`error: could not write audit report to reports/audit.md (...). Create the directory or pass a writable --output path.`).
+- It writes the report itself and prints only the summary above. It never replaces a report: the second run exits 1 with `error: MIGRATION.md already exists; pass --force to overwrite it or --output to write the report elsewhere.` Use `--force` to replace it, `--output audit.md` to write elsewhere or `--output -` to print it.
+- Also exit 1: `error: no Python packages under ...` (nothing is written), `path does not exist: nosuchdir`, `not a directory: myapp/main.py (pass the directory to audit)`, and an `--output` in a missing directory (`error: could not write audit report to reports/audit.md (...). Create the directory or pass a writable --output path.`).
 
 What `MIGRATION.md` holds, for a layered app with `views/`, `services/` and `models/`:
 
@@ -56,16 +56,16 @@ Audited root: `myapp`
 ## Proposed Module Structure
 
 - `models` (4 files)
-- `myapp` (2 files)
 - `services` (4 files)
 - `views` (4 files)
 
-## Cross-Module Imports (would become violations)
+Application root, not a module: `__init__.py`, `main.py`
 
-| From | To | Count | Sample |
-| --- | --- | --- | --- |
-| `myapp` | `views` | 3 | `main.py` |
-| `views` | `services` | 3 | `views/inventory.py` |
+## Cross-Module Imports
+...
+| From | To | Count | Flagged by `verify` | Sample |
+| --- | --- | --- | --- | --- |
+| `views` | `services` | 3 | 0 | `views/inventory.py` |
 
 ## Shared Tables (need ownership decisions)
 ...
@@ -77,15 +77,15 @@ Audited root: `myapp`
 How to read it:
 
 - **Proposed modules** are the top-level subdirectories of the audited directory. Here they are layers, not domains: the real modules are `orders`, `payments` and `inventory`, cutting across all three. Propose the domain split to the user; the audit is a starting point, not a verdict.
-- **The row named after the package** (`myapp`) is the files at its root, such as `main.py`. They are not a module, and `main.py` may import every module's router.
-- **Cross-module imports** count import statements between candidates. Imports of the contracts package (`[tool.modulith] contracts_module`, default `contracts`) are not counted.
+- **Application root** lists the files at the root of the package, such as `main.py`. They are not a module, and `main.py` may import every module's router: their imports are not counted.
+- **Cross-module imports** count import statements between candidates. **Flagged by `verify`** is how many of them import a private name, or a type that lives outside contracts; the others use a public function, which `verify` allows and which still ties the two modules together. Imports of the contracts package (`[tool.modulith] contracts_module`, default `contracts`) are not counted.
 - **Shared tables** are table names written as literals (`Table("orders", ...)`, `__tablename__`, `ForeignKey("orders.id")`) in more than one candidate. Each needs one owning module.
 - **Listener-shaped code** lists files with a function named `on_*`, `handle_*` or `process_*`, or decorated with a name containing `receiver`, `signal`, `listener`, `connect` or `subscribe`.
 - **Readiness score** = listener-shaped files ÷ (cross-module imports + listener-shaped files) × 100, and 100 when there are neither. Shared tables are not in it. Cross-module imports with no listener-shaped files score 0. It gates nothing; use it to compare runs.
 - **Recommended Next Steps** are the same in every report and start with the baseline. On code that is not yet in module packages, do step 2 first.
 - The report has relative paths and no timestamp, so it can be committed and diffed.
 
-The score is `n/a` on the console (`not applicable` in the report) when there are fewer than two module candidates: a flat package with every file directly in it, a package with one subpackage, `modulith audit .` above `src/`, or no Python files at all. It is also withheld when no import crosses candidates but some imports name packages below the audited directory that are not candidates. Except for an empty tree, the console prints the reason as a `warning:` line:
+The score is `n/a` on the console (`not applicable` in the report) when there are fewer than two module candidates: a flat package with every file directly in it, a package with one subpackage, or `modulith audit .` above `src/`. It is also withheld when no import crosses candidates but some imports name packages below the audited directory that are not candidates. The console prints the reason as a `warning:` line:
 
 ```text
 $ modulith audit

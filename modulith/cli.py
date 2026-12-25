@@ -1803,10 +1803,10 @@ def audit(
 
     Non-destructive — only reads files (parsed via `ast`, never imported).
     Produces a Markdown report with the proposed module structure, the
-    cross-module imports that would become violations, shared tables that
-    need ownership decisions, and a 0-100 readiness score. Exits 1 without
-    writing when the --output file (default MIGRATION.md) already exists,
-    unless --force is passed.
+    cross-module imports and how many of them `modulith verify` flags, shared
+    tables that need ownership decisions, and a 0-100 readiness score. Exits 1
+    without writing when the --output file (default MIGRATION.md) already
+    exists, unless --force is passed, or when PATH holds no Python packages.
     """
     from .audit import audit_codebase, find_audit_root, render_report, single_module_warning
 
@@ -1818,7 +1818,8 @@ def audit(
         raise typer.Exit(code=1)
     # is_file, not exists: a directory is not overwritable and a device such as
     # /dev/null (a way to discard the report) holds nothing to lose.
-    if output.is_file() and not force:
+    to_stdout = str(output) == "-"
+    if output.is_file() and not force and not to_stdout:
         _exit_output_exists(output)
 
     try:
@@ -1827,15 +1828,26 @@ def audit(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    root = find_audit_root(Path(".")) if path is None else path
+    configured = _project_package_dir(cfg.package) if cfg.package is not None else None
+    root = path or configured or find_audit_root(Path("."))
     result = audit_codebase(root, contracts_module=cfg.contracts_module)
+    if not result.has_candidates:
+        typer.echo(
+            f"error: no Python packages under {result.audited_root}. Pass the directory whose "
+            "subdirectories are your modules: `modulith audit <dir>`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     report = render_report(result)
     # Exclusive create closes the window between the is_file check above and
     # the write; an existing non-file (a device) still opens for writing.
     mode = "w" if force or (output.exists() and not output.is_file()) else "x"
     try:
-        with output.open(mode, encoding="utf-8") as report_file:
-            report_file.write(report)
+        if to_stdout:
+            typer.echo(report, nl=False)
+        else:
+            with output.open(mode, encoding="utf-8") as report_file:
+                report_file.write(report)
     except FileExistsError:
         _exit_output_exists(output)
     except OSError as exc:
@@ -1849,19 +1861,23 @@ def audit(
             err=True,
         )
         raise typer.Exit(code=1) from None
-    typer.echo(f"audited {result.audited_root}")
+    typer.echo(f"audited {result.audited_root}", err=to_stdout)
     warning = single_module_warning(result)
     if warning is not None:
         typer.echo(f"warning: {warning}", err=True)
     if result.score_applicable:
-        typer.echo(f"readiness score: {result.readiness_score}/100")
+        typer.echo(f"readiness score: {result.readiness_score}/100", err=to_stdout)
     else:
-        typer.echo("readiness score: n/a (no module boundaries to score; see the warning)")
+        typer.echo(
+            "readiness score: n/a (no module boundaries to score; see the warning)", err=to_stdout
+        )
     typer.echo(
         f"{len(result.cross_module_imports)} cross-module import pattern(s), "
-        f"{len(result.shared_tables)} shared table(s)"
+        f"{len(result.shared_tables)} shared table(s)",
+        err=to_stdout,
     )
-    typer.echo(f"wrote audit report to {output}")
+    if not to_stdout:
+        typer.echo(f"wrote audit report to {output}")
 
 
 # ---------------------------------------------------------------------------

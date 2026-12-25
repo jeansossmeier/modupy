@@ -34,9 +34,10 @@ instead.)
 Markdown report. It never replaces a file that already exists: when
 `MIGRATION.md` (or the `--output` file) is there, it exits with code 1
 naming the file and leaves it unchanged, and `--force` replaces it. Run
-from the project root without a path, it audits your
-application package: `src/` holding one package, otherwise the one top-level
-package (`app/`), and that package's subpackages are the module candidates.
+without a path, it audits your application package: the one
+`[tool.modulith] package` names, else `src/` holding one package, else the
+one top-level package (`app/`). That package's subpackages are the module
+candidates.
 Loose-script directories without an `__init__.py` (`tools/`, `bin/`) beside
 the package don't count, and tests, docs, scripts, examples, migrations,
 virtualenvs, hidden, build and unreadable directories are ignored when it
@@ -46,7 +47,11 @@ subdirectories become the module candidates, and a file path is rejected
 with exit code 1. The report names files relative to the audited directory,
 so it can be committed and diffed. The report holds:
 - A proposed module structure based on your folder layout
-- A list of cross-module imports that would become violations
+- A list of cross-module imports, and how many of them `modulith verify`
+  flags: private names, and types that live outside `contracts`. An import
+  of another module's public function is allowed; it is still a tie to cut
+  before the two can run apart. Files at the root of the package, such as
+  `main.py`, belong to no module and count for nothing
 - A list of database tables that multiple parts of the code touch (these
   are your future ownership decisions)
 - A "modupy-readiness score" (0-100) based on how much of your

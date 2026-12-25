@@ -311,15 +311,15 @@ Writes Mermaid diagrams and one page per module to `--output-dir` (default `docs
 modulith audit [PATH] [--output PATH] [--force]
 ```
 
-Reads an existing codebase without importing it and writes a report: proposed modules, the cross-module imports that would be violations, shared tables, and a readiness score from 0 to 100.
+Reads an existing codebase without importing it and writes a report: proposed modules, the cross-module imports and how many of them `verify` flags, shared tables, and a readiness score from 0 to 100.
 
 | Option | Default | Effect |
 |---|---|---|
-| `PATH` | the application package under the current directory | the directory whose subdirectories are the module candidates |
-| `--output` | `MIGRATION.md` | the report file |
+| `PATH` | `[tool.modulith] package`, else the application package under the current directory | the directory whose subdirectories are the module candidates |
+| `--output` | `MIGRATION.md` | the report file; `-` prints the report, with the summary on stderr |
 | `--force` | off | replace an existing report |
 
-Exit 1: the report exists and `--force` is absent, or `PATH` is missing or not a directory. See [adopting-existing-code.md](adopting-existing-code.md).
+Exit 1: the report exists and `--force` is absent, `PATH` is missing or not a directory, or it holds no Python package. See [adopting-existing-code.md](adopting-existing-code.md).
 
 ### `modulith migrate`
 
