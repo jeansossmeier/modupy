@@ -1985,7 +1985,7 @@ async def _assert_shutdown_closes_each_connection_on_its_own_loop(url: str) -> N
         await on_daemon(save())  # a daemon-loop connection idle in the pool
         assert len(set(opened_on.values())) == 2
         outbox._owned_resources = (store, engine)
-        await outbox._dispose_owned_resources(None)
+        await outbox._dispose_owned_resources(None, 10.0)
         await on_daemon(asyncio.sleep(0.2))  # runs the closes sent to the daemon loop
 
         assert closed_elsewhere == []
@@ -4004,7 +4004,6 @@ async def test_a_cancelled_delivery_whose_release_fails_still_stops(
     assert held == []
 
 
-<<<<<<< HEAD
 async def test_a_cancelled_error_nothing_aimed_at_the_sweep_leaves_the_row_to_its_lease(
     engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -4034,27 +4033,12 @@ async def test_a_cancelled_error_nothing_aimed_at_the_sweep_leaves_the_row_to_it
 
 
 async def test_a_listener_raising_cancelled_error_is_charged_like_a_listener_failure(
-||||||| 4145127
-async def test_a_listener_raising_cancelled_error_is_charged_like_an_interrupted_delivery(
-=======
-async def test_a_listener_raising_cancelled_error_is_charged_like_any_failure(
->>>>>>> 26ac8f8
     engine: Any,
 ) -> None:
     """A listener can raise CancelledError while nothing is stopping the
-<<<<<<< HEAD
     outbox, for instance by awaiting a task another component cancelled. The
     sweep records it as a failed attempt and releases the claim, so a listener
     that always does this dead-letters, and the sweep itself carries on."""
-||||||| 4145127
-    outbox, for instance by awaiting a task another component cancelled. Only
-    a stop releases the claim, so this row is charged when its lease lapses
-    and a listener that always does this dead-letters."""
-=======
-    outbox, for instance by awaiting a task another component cancelled. Only
-    a stop leaves the row uncharged, so a listener that always does this
-    dead-letters."""
->>>>>>> 26ac8f8
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
 
@@ -5060,7 +5044,7 @@ async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
     leaves the rest their turn: none waits for a wake-up that never comes."""
     eng = await _pooled_engine(tmp_path, poolclass=AsyncAdaptedQueuePool, pool_size=1)
     store = PostgresPublicationStore(engine=eng)
-    store._delivery_limit = 1
+    store._deliveries_at_once = 1
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -5072,8 +5056,7 @@ async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
 
     _bootstrap_with_listener(first_blocks)
     try:
-        for value in range(5):
-            await _publish_committed(eng, value)
+        await _publish_committed(eng, *range(5))
         tasks = sorted(store._inflight, key=lambda task: int(task.get_name().rpartition("-")[2]))
         await asyncio.wait_for(started.wait(), timeout=10)
         for task in tasks[:3]:  # the one delivering and the two next in line
@@ -5090,7 +5073,7 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
     """A semaphore belongs to the loop that waits on it, so deliveries that
     fill one loop's slots neither break nor hold up another loop's."""
     store = PostgresPublicationStore(engine=engine)
-    store._delivery_limit = 1
+    store._deliveries_at_once = 1
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
     release = asyncio.Event()
 
@@ -5119,7 +5102,12 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
 @pytest.mark.parametrize(
     ("pool", "limit"),
     [
-        pytest.param({"poolclass": AsyncAdaptedQueuePool}, 10, id="default-queue-pool"),
+        pytest.param({"poolclass": AsyncAdaptedQueuePool}, 5, id="default-queue-pool"),
+        pytest.param(
+            {"poolclass": AsyncAdaptedQueuePool, "pool_size": 4, "max_overflow": 0},
+            3,
+            id="no-overflow",
+        ),
         pytest.param(
             {"poolclass": AsyncAdaptedQueuePool, "pool_size": 40, "max_overflow": 20},
             40,
@@ -5130,18 +5118,19 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
         ),
         pytest.param(
             {"poolclass": AsyncAdaptedQueuePool, "pool_size": 5, "max_overflow": -1},
-            10,
+            5,
             id="no-overflow-limit",
         ),
-        pytest.param({"poolclass": NullPool}, 10, id="null-pool"),
-        pytest.param({"poolclass": StaticPool}, 10, id="static-pool"),
+        pytest.param({"poolclass": NullPool}, 5, id="null-pool"),
+        pytest.param({"poolclass": StaticPool}, 5, id="static-pool"),
     ],
 )
 async def test_the_pool_decides_how_many_deliveries_run_at_once(
     tmp_path: Path, pool: dict[str, Any], limit: int
 ) -> None:
-    """Two thirds of the connections the pool can open; a pool that sets no
-    limit counts as SQLAlchemy's default of 15. Every event is delivered."""
+    """As many as the pool keeps connections for, less one where it cannot
+    open more for the application; a pool that keeps no set number counts as
+    SQLAlchemy's default of 5. Every event is delivered."""
     eng = await _pooled_engine(tmp_path, **pool)
     store = PostgresPublicationStore(engine=eng)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
@@ -5163,7 +5152,7 @@ async def test_the_pool_decides_how_many_deliveries_run_at_once(
         await store.dispose()
         await eng.dispose()
 
-    assert store._delivery_limit == limit
+    assert store._deliveries_at_once == limit
     assert sorted(received) == list(range(45))
     assert peak <= limit
 
