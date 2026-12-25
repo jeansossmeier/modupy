@@ -480,3 +480,78 @@ def test_a_listener_of_another_test_file_stays_out(project) -> None:
     )
 
     result.assert_outcomes(passed=3)
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["inline", "isolated"])
+def test_pytest_started_above_the_project_reads_the_projects_settings(
+    pytester: pytest.Pytester, isolated: bool
+) -> None:
+    """An editor or a CI job starts pytest at the root of a monorepo."""
+    mark = "@pytest.mark.modulith_isolated" if isolated else ""
+    for name in ("billing", "shop"):
+        project = pytester.mkdir(name)
+        (project / "pyproject.toml").write_text(
+            f"""[tool.modulith]\npackage = "{name}_app"\n"""
+            """[tool.pytest.ini_options]\npythonpath = ["."]\n"""
+        )
+        (project / f"{name}_app" / "orders").mkdir(parents=True)
+        (project / f"{name}_app" / "__init__.py").touch()
+        (project / f"{name}_app" / "orders" / "__init__.py").touch()
+        (project / f"test_{name}.py").write_text(
+            dedent(f"""
+            import sys
+            from pathlib import Path
+
+            import pytest
+
+            import modulith
+            from modulith.runtime import _runtime
+
+            sys.path.insert(0, str(Path(__file__).parent))
+            if "{name}" == "billing":  # one application per process, outside the fixture
+                modulith.bootstrap()
+                assert _runtime.config.package == "billing_app"
+
+
+            {mark}
+            def test_package(modulith_app):
+                modulith.bootstrap()
+                assert _runtime.config.package == "{name}_app"
+
+
+            def test_in_a_project_it_makes_itself(modulith_app, tmp_path, monkeypatch):
+                (tmp_path / "pyproject.toml").write_text('[tool.modulith]\\npackage = "json"\\n')
+                monkeypatch.chdir(tmp_path)
+                modulith.bootstrap()
+                assert _runtime.config.package == "json"
+            """)
+        )
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "billing", "shop")
+
+    result.assert_outcomes(passed=4)
+
+
+@pytest.mark.parametrize(
+    "beside_the_tests", ["", "[tool.pytest.ini_options]\n"], ids=["no-file", "without-settings"]
+)
+def test_pytest_started_in_the_project_reads_its_settings_there(
+    pytester: pytest.Pytester, beside_the_tests: str
+) -> None:
+    pytester.makepyprojecttoml('[tool.modulith]\npackage = "json"\n')
+    tests = pytester.mkdir("tests")
+    if beside_the_tests:
+        (tests / "pyproject.toml").write_text(beside_the_tests)
+    (tests / "test_package.py").write_text(
+        dedent("""
+        import modulith
+        from modulith.runtime import _runtime
+
+
+        def test_package(modulith_app):
+            modulith.bootstrap()
+            assert _runtime.config.package == "json"
+        """)
+    )
+
+    pytester.runpytest_subprocess("-p", "no:cacheprovider", "tests").assert_outcomes(passed=1)

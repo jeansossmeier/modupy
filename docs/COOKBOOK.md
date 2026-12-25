@@ -1225,17 +1225,22 @@ point and loads in any pytest run where `modupy` is installed — the
 registration. Disable it in an unrelated suite with `pytest -p
 no:modulith`.
 
-`pip install 'modupy[test]'` brings `pytest` and `pytest-asyncio`. Two settings
-finish the setup: `pythonpath = ["."]` lets your tests import your package, and
+`pip install 'modupy[test]'` brings `pytest` and `pytest-asyncio`. Three settings
+finish the setup: `pythonpath = ["."]` lets your tests import your package,
 `asyncio_mode = "auto"` lets pytest-asyncio run the `async def` test below
-without a marker:
+without a marker, and `asyncio_default_fixture_loop_scope` silences the warning it
+prints when that is unset:
 
 ```toml
 # pyproject.toml
 [tool.pytest.ini_options]
 pythonpath = ["."]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 ```
+
+You can start pytest above the project too, as an editor does in a monorepo: the
+tests read `[tool.modulith]` from the `pyproject.toml` of the project they are in.
 
 Capture and assert directly with the `modulith_app` fixture:
 
@@ -1289,9 +1294,13 @@ events published:
 One `scenario` runs as many steps as you need, each ending in `.within()` and
 none taking over the trigger or the filter of the one before. A step without a
 trigger, `scenario.expect_event(ReceiptSent).within(2)`, looks at what the last
-trigger published. A test that leaves out `.within()` fails. For tests that need full process isolation (import-time state,
-module reloading), mark them `@pytest.mark.modulith_isolated` to run in a
-subprocess.
+trigger published. A test that leaves out `.within()` fails.
+
+For tests that need full process isolation (import-time state, module
+reloading), mark them `@pytest.mark.modulith_isolated` to run in a subprocess,
+with the same pytest options as the rest. To stop at a `breakpoint()` in one, run
+pytest with `-s`. pytest-cov does not measure these tests, so code that only they
+reach counts as not covered.
 
 ---
 

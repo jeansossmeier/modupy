@@ -34,12 +34,15 @@ Install `pip install 'modupy[test]' httpx2` (`modupy[test]` is pytest and pytest
 testpaths = ["tests"]
 pythonpath = ["."]       # the directory that holds myapp/; without it: ModuleNotFoundError: No module named 'myapp'
 asyncio_mode = "auto"    # without it an `async def` test fails: "async def functions are not natively supported."
+asyncio_default_fixture_loop_scope = "function"  # without it pytest-asyncio prints a deprecation warning on every run
 
 [tool.modulith]
 package = "myapp"        # so your app, your tests and the CLI all use the same package
 ```
 
 **Set `package`.** Without it, modupy uses `[project] name` when a package of that name can be imported, and otherwise guesses from the calling code. A test that publishes an event it defines itself, in a project whose package has another name, then becomes the package: the log says `no @listener was found in 'test_orders', the application package modupy detected`, only the listeners of modules the test imported register, and the teardown cleans up the wrong package, so state leaks between tests. Setting `package` rules that out ([configuration.md](configuration.md#how-the-application-package-is-found)).
+
+From the root of a monorepo, `pytest services/shop` works too: the tests read `[tool.modulith]` from the nearest `pyproject.toml` at or above their own file. When that one has no `[tool.modulith]` and the one where you started pytest has, they read the latter.
 
 ## The fixtures and what they reset
 
@@ -238,10 +241,12 @@ from typer.testing import CliRunner
 
 
 @pytest.fixture
-def database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def database(
+    modulith_app: ModulithTestApp, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Path:
     path = tmp_path / "myapp.db"
     monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{path}")
-    result = CliRunner().invoke(cli, ["migrate"])  # creates the outbox tables
+    result = CliRunner().invoke(cli, ["migrate"])  # creates the outbox tables, not your own
     assert result.exit_code == 0, result.output
     return path
 
@@ -275,6 +280,17 @@ def test_payment_logic_without_the_outbox(scenario: Scenario) -> None:
 
     assert is_fulfilled("ord-1")
 ```
+
+- **Tables of your own**: `migrate` does not create them, so the test fails with `sqlite3.OperationalError: no such table: payments_payment`. Create them in the fixture, after `migrate`, with your migrations or like this:
+
+  ```python
+  from myapp.database import Base  # imported inside the fixture, for this test's fresh copy
+  from myapp.payments import models  # noqa: F401  (each file that defines tables)
+
+  engine = create_engine(f"sqlite:///{path}")  # from sqlalchemy import create_engine
+  Base.metadata.create_all(engine)
+  engine.dispose()
+  ```
 
 - The app's own engine must read the same variable at import (`os.environ.get("MODULITH_OUTBOX_URL", ...)`); the per-test re-import picks up the `monkeypatch` value.
 - `scenario.call(create_order, "alice")...within(seconds=5)` also works with the `database` fixture; give it a few seconds.
@@ -326,7 +342,9 @@ Inside the block, the other modules of the package are unloaded, each name in `m
 
 ## Markers and the ini option
 
-- `@pytest.mark.modulith_isolated`: runs the test in a fresh `python -m pytest` subprocess (it sees `MODULITH_ISOLATED_SUBPROCESS=1`), for import-time state that a re-import cannot reset.
+- `@pytest.mark.modulith_isolated`: runs the test in a fresh `python -m pytest` subprocess (it sees `MODULITH_ISOLATED_SUBPROCESS=1`), for import-time state that a re-import cannot reset. It gets the options of the whole run, from `addopts`, `PYTEST_ADDOPTS` and the command line.
+- **Debugging an isolated test**: run pytest with `-s` for a `breakpoint()`, or with `--pdb`. The subprocess then uses your terminal, without a time limit. Without `-s`, a `breakpoint()` fails the test at once.
+- **Coverage of an isolated test**: none. Code that only isolated tests reach counts as not covered.
 - `modulith_isolated_timeout` (ini option, seconds, default `300`): the subprocess limit. Past it: `AssertionError: isolated subprocess for <test id> timed out after 1.0s (tune via the modulith_isolated_timeout ini option)`.
 - `@pytest.mark.modulith_no_outbox`: no outbox store is bound in this test, so events dispatch in memory and the outbox tables are not needed.
 

@@ -43,16 +43,19 @@ import inspect
 import json
 import math
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tomllib
 import typing
 import unittest.mock
 
 import pytest
 
+from . import config as _config
 from . import manifest, markers
 from ._error_text import error_text as _error_text
 from .types import EventPublishReceipt as _EventPublishReceipt
@@ -205,10 +208,38 @@ _TEST_FILES = pytest.StashKey["set[str]"]()
 _FIXTURE_IMPORTS = pytest.StashKey["dict[Any, set[str]]"]()
 
 
+@functools.cache
+def _project_to_search(tests: Path, started_in: Path) -> tuple[Path, Path] | None:
+    """The value of ``_config._test_project`` for tests in this directory."""
+
+    def configures_modulith(pyproject: Path) -> bool:
+        try:
+            return "modulith" in tomllib.loads(pyproject.read_text("utf-8")).get("tool", {})
+        except (OSError, ValueError):  # reported by whoever reads the settings
+            return True
+
+    theirs = _config._find_pyproject([tests, *tests.parents])
+    here = _config._find_pyproject([started_in, *started_in.parents])
+    if theirs in (here, None):
+        return None
+    if here is not None and configures_modulith(here) and not configures_modulith(theirs):
+        return None
+    return started_in, tests
+
+
+def _read_settings_of(node: pytest.Collector | pytest.Item) -> None:
+    """Read modulith's settings from the project the tests are in, as pytest does."""
+    directory = node.path if node.path.is_dir() else node.path.parent
+    _config._test_project = _project_to_search(directory, node.config.invocation_params.dir)
+
+
 @pytest.hookimpl(tryfirst=True)
-def pytest_pycollect_makemodule(module_path: Path, parent: pytest.Collector) -> None:
-    """Record the file as one of tests."""
-    parent.config.stash.setdefault(_TEST_FILES, set()).add(str(module_path))
+def pytest_make_collect_report(collector: pytest.Collector) -> None:
+    """Prepare for the import of a test file, which can bootstrap the application."""
+    _read_settings_of(collector)
+    # Before pytest 8 a package is a Module too, the application's own included.
+    if isinstance(collector, pytest.Module) and not isinstance(collector, pytest.Package):
+        collector.config.stash.setdefault(_TEST_FILES, set()).add(str(collector.path))
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -730,6 +761,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Apply per-test marker behavior before the test body runs."""
+    _read_settings_of(item)
     if item.get_closest_marker("modulith_no_outbox") is None:
         return
 
@@ -769,24 +801,6 @@ _RESULT_FILE_ENV = "MODULITH_ISOLATED_RESULT_FILE"
 # The writer runs while the test's own monkeypatches are still active, so it
 # must not look ``open`` up in ``builtins`` at write time.
 _open = open
-# Must match the ``pytest11`` entry-point name in pyproject.toml.
-_ENTRY_POINT_NAME = "modulith"
-
-
-def _child_plugin_args(config: pytest.Config) -> list[str]:
-    """``-p`` options that load this plugin in the isolated child exactly once.
-
-    The child clears ini ``addopts``, so a plugin loaded there (typical with
-    plugin autoload disabled) would be missing. Loading it under the name the
-    parent used is a no-op when the child registers it anyway. Under any other
-    name than the entry point, the parent did not autoload the entry point, so
-    the child blocks it too: pluggy refuses one module under two names.
-    """
-    name = config.pluginmanager.get_name(sys.modules[__name__]) or _ENTRY_POINT_NAME
-    args = ["-p", name]
-    if name != _ENTRY_POINT_NAME:
-        args += ["-p", f"no:{_ENTRY_POINT_NAME}"]
-    return args
 
 
 class _IsolatedResultWriter:
@@ -813,9 +827,9 @@ class _IsolatedResultWriter:
 
 # Options never forwarded to the isolated child. The child runs with the
 # cacheprovider plugin disabled (``-p no:cacheprovider``), so cache-backed
-# options would be rejected there as unrecognized, and stepwise depends on
-# the cache. ``--basetemp`` is per-run private: pytest WIPES that directory
-# at startup, so sharing the parent's would destroy its live tmp artifacts.
+# options would be rejected there as unrecognized, as would a ``cache_dir`` ini
+# value under ``--strict-config``, and stepwise depends on the cache.
+# ``--looponfail`` never ends.
 _CHILD_UNSAFE_FLAGS = {
     "--cache-clear",
     "--cache-show",
@@ -823,47 +837,59 @@ _CHILD_UNSAFE_FLAGS = {
     "--ff",
     "--lf",
     "--last-failed",
+    "--looponfail",
     "--new-first",
     "--nf",
     "--stepwise",
     "--stepwise-reset",
     "--stepwise-skip",
+    "--strict-config",
     "--sw",
     "--sw-reset",
     "--sw-skip",
+    "-f",
 }
-# Unsafe options that take a value (possibly as a separate argv token). The
-# child runs from the rootdir, so a relative junit path would leave a stray
-# report there; its outcomes reach the parent's report through the result file.
+# Unsafe options that take a value (possibly as a separate argv token): places
+# the parent run writes to. pytest wipes ``--basetemp`` at startup, and the
+# child's outcome reaches the parent's report through the result file.
 _CHILD_UNSAFE_VALUE_OPTS = {
+    "--alluredir",
     "--basetemp",
     "--lfnf",
     "--last-failed-no-failures",
     "--junitxml",
     "--junit-xml",
+    "--log-file",
+    "--report-log",
 }
 
 
 def _forwarded_parent_args(config: pytest.Config) -> list[str]:
-    """The parent invocation's CLI args, minus positional test targets and
+    """The options the parent was started with, minus positional test targets and
     options that are meaningless or destructive in the isolated child.
 
-    The child re-runs a single nodeid, so everything else about the parent
-    invocation — custom ``pytest_addoption`` flags, ``-m``/``-k`` filters,
-    verbosity — must carry over; dropping them would silently revert isolated
-    tests to option defaults. ``--cov*`` options are forwarded verbatim too
-    but neutralized by the trailing ``--no-cov`` the caller appends: they
-    cannot be filtered out here because ``--cov`` takes an optional value
-    (``--cov myapp`` is two tokens), so dropping the flag alone would leave a
-    stray positional in the child. Positional targets are
+    The child re-runs a single test, so everything else about the parent
+    invocation — custom ``pytest_addoption`` flags, plugins, ``-m``/``-k``
+    filters, verbosity — must carry over from where pytest reads options, in its
+    order: ini ``addopts``, ``PYTEST_ADDOPTS``, the command line. The child reads
+    neither of the first two itself, which would undo the filter. ``--cov*`` and
+    pytest-xdist's options are forwarded verbatim too but neutralized by what the
+    caller appends: ``--cov`` cannot be filtered out here because it takes an
+    optional value (``--cov myapp`` is two tokens), so dropping the flag alone
+    would leave a stray positional in the child. Positional targets are
     identified by membership in ``config.option.file_or_dir`` (an option
     *value* that string-equals a positional target would be dropped too —
     a heuristic, but pytest itself offers no cleaner split).
     """
     positionals = set(config.option.file_or_dir or [])
+    given = [
+        *config.getini("addopts"),
+        *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
+        *map(os.fspath, config.invocation_params.args),
+    ]
     forwarded: list[str] = []
     skip_next = False
-    for arg in config.invocation_params.args:
+    for arg in given:
         if skip_next:
             skip_next = False
             continue
@@ -901,6 +927,7 @@ def _run_to_files(
     for a pipe's EOF, which a descendant that outlives the child and holds the
     pipe never delivers, so a finished child would still stall until the
     timeout. A timeout raises ``TimeoutExpired`` carrying what was written.
+    Input is empty: nobody would see what a debugger asks.
     """
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
 
@@ -910,13 +937,45 @@ def _run_to_files(
 
         try:
             completed = subprocess.run(
-                argv, env=env, cwd=cwd, stdout=out, stderr=err, check=False, timeout=timeout
+                argv,
+                env=env,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                check=False,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
             raise subprocess.TimeoutExpired(
                 exc.cmd, exc.timeout, output=read(out), stderr=read(err)
             ) from None
         return completed.returncode, read(out), read(err)
+
+
+def _shows_output(config: pytest.Config) -> bool:
+    """Whether a test's output belongs on the terminal: ``-s``, ``--pdb``, ``--trace``."""
+    if config.getoption("capture", "no") == "no":
+        return True
+    return any(config.getoption(name, False) for name in ("usepdb", "trace"))
+
+
+def _run_on_terminal(
+    argv: list[str], *, env: dict[str, str], cwd: str, timeout: float, capture: Any
+) -> int:
+    """Run *argv* on pytest's own input and output; return its exit code.
+
+    Without the timeout when somebody sits there: a debugger waits for them, and
+    they can press Ctrl-C. ``capture`` is pytest's capture manager, if any.
+    """
+    if capture is not None:
+        capture.suspend(in_=True)
+    try:
+        limit = None if os.isatty(0) else timeout
+        return subprocess.run(argv, env=env, cwd=cwd, check=False, timeout=limit).returncode
+    finally:
+        if capture is not None:
+            capture.resume()
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -935,12 +994,11 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     every other case hands control straight back to pytest's default
     protocol, so unmarked tests are completely unaffected.
 
-    The child inherits the parent invocation's CLI arguments (see
-    ``_forwarded_parent_args``) and loads this plugin under the parent's name
-    (see ``_child_plugin_args``), runs from pytest's rootdir so the nodeid
-    resolves regardless of the parent's cwd, and is killed after
-    ``modulith_isolated_timeout`` seconds (ini option, default 300) so one
-    hung test can't block the suite forever. The launch itself happens
+    The child inherits the parent's options (see ``_forwarded_parent_args``),
+    runs from pytest's rootdir, and is killed after ``modulith_isolated_timeout``
+    seconds (ini option, default 300) so one hung test can't block the suite
+    forever; it has the terminal when one debugs it there (see
+    ``_run_on_terminal``). The launch itself happens
     inside the reported call, so any failure — fork/exec error, timeout,
     nonzero exit — fails only this test item, never the whole session.
     """
@@ -954,15 +1012,20 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     ihook = item.ihook
     ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
 
+    config = item.config
     env = dict(os.environ)
     env[_ISOLATION_GUARD] = "1"
+    env.pop("PYTEST_ADDOPTS", None)
     argv = [
         sys.executable,
         "-m",
         "pytest",
-        *_forwarded_parent_args(item.config),
-        item.nodeid,
-        *_child_plugin_args(item.config),
+        *_forwarded_parent_args(config),
+        # The child has another working directory than a relative path given here.
+        f"--rootdir={config.rootpath}",
+        *(["-c", str(config.inipath)] if config.inipath is not None else []),
+        # Not the nodeid itself, whose path says nothing for a file outside the rootdir.
+        "::".join([str(item.path), *item.nodeid.split("::")[1:]]),
         "-p",
         "no:cacheprovider",
         "-o",
@@ -973,12 +1036,14 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # always trip and fail the isolated test for reasons unrelated to it.
     # Only pass --no-cov when pytest-cov actually armed itself for this run:
     # the option does not exist otherwise and pytest would exit the child 4.
-    if item.config.pluginmanager.hasplugin("_cov"):
+    if config.pluginmanager.hasplugin("_cov"):
         argv.append("--no-cov")
+    if hasattr(config.option, "numprocesses"):  # pytest-xdist
+        argv.append("-n0")
 
     def _outcome() -> dict[str, Any] | None:
         """Run the child; return its skip/xfail/xpass record, or None for a pass."""
-        raw_timeout = item.config.getini("modulith_isolated_timeout")
+        raw_timeout = config.getini("modulith_isolated_timeout")
         try:
             timeout = float(raw_timeout)
         except (TypeError, ValueError):
@@ -989,16 +1054,19 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
         fd, result_path = tempfile.mkstemp(prefix="modulith-isolated-", suffix=".jsonl")
         os.close(fd)
         env[_RESULT_FILE_ENV] = result_path
+        run: dict[str, Any] = {"env": env, "cwd": str(config.rootpath), "timeout": timeout}
+        shows_output = _shows_output(config)
         try:
             try:
-                returncode, stdout, stderr = _run_to_files(
-                    argv,
-                    env=env,
-                    # Nodeids are rootdir-relative; the parent's incidental cwd
-                    # need not be (and often isn't) the rootdir.
-                    cwd=str(item.config.rootpath),
-                    timeout=timeout,
-                )
+                if shows_output:
+                    capture = config.pluginmanager.getplugin("capturemanager")
+                    returncode, stdout, stderr = (
+                        _run_on_terminal(argv, **run, capture=capture),
+                        "",
+                        "",
+                    )
+                else:
+                    returncode, stdout, stderr = _run_to_files(argv, **run)
             except subprocess.TimeoutExpired as exc:
                 raise AssertionError(
                     f"isolated subprocess for {item.nodeid} timed out after "
@@ -1007,17 +1075,20 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
                     f"--- stdout ---\n{_stream_text(exc.stdout)}\n"
                     f"--- stderr ---\n{_stream_text(exc.stderr)}"
                 ) from exc
-            if returncode != 0:
-                raise AssertionError(
-                    f"isolated subprocess for {item.nodeid} exited "
-                    f"{returncode}\n"
-                    f"--- stdout ---\n{stdout}\n"
-                    f"--- stderr ---\n{stderr}"
-                )
             with open(result_path, encoding="utf-8") as fh:
                 records = [json.loads(line) for line in fh if line.strip()]
         finally:
             os.unlink(result_path)
+        if shows_output:
+            # The terminal has the rest. A report file, such as junitxml, has only this.
+            stdout = "\n".join(r["longrepr"] for r in records if r["outcome"] == "failed")
+        if returncode != 0:
+            raise AssertionError(
+                f"isolated subprocess for {item.nodeid} exited "
+                f"{returncode}\n"
+                f"--- stdout ---\n{stdout}\n"
+                f"--- stderr ---\n{stderr}"
+            )
         # The child retries on its own under pytest-rerunfailures and logs each
         # superseded attempt as a "rerun" report; only the last attempt decides.
         records = [r for r in records if r["outcome"] != "rerun"]

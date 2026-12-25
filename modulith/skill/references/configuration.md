@@ -31,7 +31,7 @@ Highest priority first:
 
 Rules that decide what is actually read:
 
-- **One file.** The nearest `pyproject.toml` at or above the current working directory, and only that one, even when it has no `[tool.modulith]`. A `pyproject.toml` in a subdirectory you `cd` into hides the project's. Run the app, the CLI and the tests from the project root.
+- **One file.** The nearest `pyproject.toml` at or above the current working directory, and only that one, even when it has no `[tool.modulith]`. A `pyproject.toml` in a subdirectory you `cd` into hides the project's. Run the app and the CLI from the project root. Tests read the nearest one at or above their own file, wherever you start pytest ([testing.md](testing.md#setup)).
 - **Every process reads it again.** The app, each `modulith` command and each worker of the process topology resolve configuration on their own. `modulith run --topology processes` also hands its workers `MODULITH_BROKER`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and every `broker_options` key as `MODULITH_BROKER_<KEY>`; a value already in the environment wins.
 - **Environment variables.** An empty or whitespace-only value counts as unset. Booleans accept `1`, `true`, `yes` and `0`, `false`, `no` in any case; anything else stops the start: `MODULITH_PRODUCTION='ture' is not a valid boolean. Use one of 1/true/yes for true or 0/false/no for false, or unset the variable.` Only the scalar keys have one; the tables, and `own_process`, do not.
 - **Typos fail.** An unknown key, a wrong type or a value outside its range raises at startup, in every command that loads configuration:

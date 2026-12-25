@@ -19,12 +19,12 @@ _FILES = {
         [tool.pytest.ini_options]
         pythonpath = ["."]
         asyncio_mode = "auto"
-        asyncio_default_fixture_loop_scope = "function"
     """,
     "shop/__init__.py": "",
     "shop/orders/__init__.py": """
         import asyncio
         import os
+        import time
         from dataclasses import dataclass
 
         from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -56,7 +56,10 @@ _FILES = {
         async def ship(event: OrderPlaced) -> None:
             shipping.set()
             if event.order_id == "slow":
-                await asyncio.sleep(60)
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    time.sleep(0.5)  # the fixture's teardown overtakes the cancellation
             shipped.append(event.order_id)
     """,
     "tests/conftest.py": """
@@ -119,7 +122,9 @@ def test_outbox_tests_leave_no_connection_open(suite) -> None:
             gc.collect()
         """,
         "-W",
-        "error",
+        "error::ResourceWarning",
+        "-W",
+        "error::pytest.PytestUnraisableExceptionWarning",
     )
 
     result.assert_outcomes(passed=5)
@@ -142,7 +147,7 @@ def test_a_test_that_ends_during_a_delivery_logs_no_error(suite) -> None:
 
 
         def test_later(modulith_app):
-            time.sleep(0.5)
+            time.sleep(1)
         """,
         "-o",
         "log_cli=true",

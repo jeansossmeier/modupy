@@ -32,7 +32,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, NamedTuple
 
-from .config import ConfigurationError
+from .config import ConfigurationError, _directories_to_search
 
 # Resolved at module load so detection doesn't pay the cost on every call.
 # Used to identify and skip frames inside the modulith package itself.
@@ -158,9 +158,8 @@ def _detect_from_caller_stack() -> _Code | None:
 
 def _detect_from_pyproject_name() -> str | None:
     """Read [project].name from pyproject.toml. Returns None if absent."""
-    current = Path.cwd()
-    for parent in (current, *current.parents):
-        candidate = parent / "pyproject.toml"
+    for directory in _directories_to_search():
+        candidate = directory / "pyproject.toml"
         if not candidate.is_file():
             continue
         try:
