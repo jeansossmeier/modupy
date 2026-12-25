@@ -303,7 +303,8 @@ async def test_a_claim_cancelled_at_its_commit_still_logs_the_row_it_dead_letter
     assert rows == [("dead", 3, None)]
     assert [r.getMessage() for r in caplog.records if "dead-lettered" in r.getMessage()] == [
         f"delivery {row['id']} of x.Y on orders.placed for group modulith-billing "
-        f"dead-lettered after 3 attempt(s): {RECLAIMED_MID_DISPATCH}"
+        f"dead-lettered after 3 attempt(s): {RECLAIMED_MID_DISPATCH}. Fix the cause, "
+        "then run `modulith broker dead-letter --retry-all`."
     ]
 
 
@@ -414,7 +415,8 @@ def test_a_broker_url_no_engine_can_be_built_for_names_its_setting_without_the_p
     url: str,
 ) -> None:
     with pytest.raises(
-        ConfigurationError, match=r"^broker URL .+ cannot be used \(.*MODULITH_BROKER_URL"
+        ConfigurationError,
+        match=r"^the database broker url .+ MODULITH_BROKER_URL\) (.+ cannot be used: |is not a )",
     ) as caught:
         DatabaseBroker(url)
     assert "s3cret" not in str(caught.value)
@@ -456,7 +458,9 @@ def _every_text_raised(exc: BaseException) -> str:
 def test_a_broker_url_error_keeps_every_query_value_out_of_the_error_and_its_chain(
     url: str, named: str | None
 ) -> None:
-    with pytest.raises(ConfigurationError, match=r"^broker URL .+ cannot be used \(") as caught:
+    with pytest.raises(
+        ConfigurationError, match=r"^the database broker url .+ cannot be used: "
+    ) as caught:
         DatabaseBroker(url)
 
     assert "s3cret" not in _every_text_raised(caught.value).lower()
@@ -478,7 +482,7 @@ def test_a_broker_url_error_shows_the_cause_a_url_has_without_its_query(url: str
 
     cause = caught.value.__cause__
     assert cause is not None
-    assert f"({type(cause).__name__}: {cause})" in str(caught.value)
+    assert f"cannot be used: {str(cause).rstrip('.')}. Use " in str(caught.value)
     assert "query parameter" not in str(caught.value)
 
 
@@ -602,7 +606,8 @@ async def test_a_failed_last_attempt_logs_its_dead_letter_only_and_always_when_i
     if row_after[0] == "dead":
         assert logged == [
             f"delivery {row['id']} of {_PLACED} on orders.placed for group modulith-billing "
-            "dead-lettered after 1 attempt(s): listener failed"
+            "dead-lettered after 1 attempt(s): RuntimeError: listener failed. Fix the cause, "
+            "then run `modulith broker dead-letter --retry-all`."
         ]
     else:
         assert logged == []

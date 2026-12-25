@@ -719,7 +719,8 @@ async def test_a_last_attempt_failure_cancelled_during_its_write_still_logs_its_
     assert _delivery_state(broker) == [("dead", 1)]
     assert errors == [
         f"delivery {row['id']} of {EVENT_TYPE} on {TARGET} for group {GROUP} "
-        "dead-lettered after 1 attempt(s): listener failed"
+        "dead-lettered after 1 attempt(s): RuntimeError: listener failed. Fix the cause, "
+        "then run `modulith broker dead-letter --retry-all`."
     ]
 
 

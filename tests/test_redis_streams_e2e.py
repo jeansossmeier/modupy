@@ -301,7 +301,7 @@ async def test_a_claim_a_read_only_redis_refuses_backs_off_and_logs_one_tracebac
         return [
             (r.levelno, r.getMessage())
             for r in caplog.records
-            if r.getMessage().startswith(f"reclaim for {_TARGET} succeeded after")
+            if r.getMessage().startswith("the broker answers again after")
         ]
 
     try:
@@ -336,7 +336,7 @@ async def test_a_claim_a_read_only_redis_refuses_backs_off_and_logs_one_tracebac
     # The third failure in a row backs off 0.2 s; at a steady 0.05 s the backoff never grew.
     assert claimed_at[3] - claimed_at[2] >= 0.15, claimed_at
     assert received == [1]
-    assert [level for level, _message in recovered()] == [logging.INFO]
+    assert [level for level, _message in recovered()] == [logging.WARNING]
 
 
 async def test_running_consumer_receives_events_over_resp3(

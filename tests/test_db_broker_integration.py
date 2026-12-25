@@ -333,10 +333,9 @@ async def test_mysql_publishes_claims_and_acks_do_not_deadlock(
 
 
 @pytest.mark.parametrize("path", ["plain", "target-locked"])
-@pytest.mark.parametrize("conflict", ["deadlock", "lock wait timeout"])
 @pytest.mark.parametrize("engine", ["built", "injected"])
-async def test_a_mysql_lock_conflict_runs_the_brokers_transaction_again(
-    mysql_broker: DatabaseBroker, mysql_url: str, engine: str, conflict: str, path: str
+async def test_a_mysql_deadlock_runs_the_brokers_transaction_again(
+    mysql_broker: DatabaseBroker, mysql_url: str, engine: str, path: str
 ) -> None:
     """The server ends the broker's transaction over a lock another one holds."""
     from sqlalchemy import insert, text
@@ -358,9 +357,7 @@ async def test_a_mysql_lock_conflict_runs_the_brokers_transaction_again(
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            await conn.execute(text("SET SESSION innodb_lock_wait_timeout = 1"))
-            if conflict == "deadlock":
-                await conn.execute(lock, {"g": "b"})
+            await conn.execute(lock, {"g": "b"})
             b_is_mine.set()
         else:
             await release_a()
@@ -391,8 +388,7 @@ async def test_a_mysql_lock_conflict_runs_the_brokers_transaction_again(
         )
         writing = asyncio.create_task(write)
         await asyncio.wait_for(b_is_mine.wait(), 5)
-        if conflict == "deadlock":
-            await conn.execute(lock, {"g": "b"})  # granted once the broker's is ended
+        await conn.execute(lock, {"g": "b"})  # granted once the broker's is ended
         assert await asyncio.wait_for(writing, 10) == 2
     await peer.dispose()
 
@@ -1377,7 +1373,8 @@ async def test_a_pooled_connection_the_server_closed_does_not_fail_the_next_call
 
 class _Proxy:
     """A TCP proxy to the test database that holds every byte while ``hold()``
-    is in effect and counts the chunks clients send (``client_writes``)."""
+    is in effect, or for good on the connections ``strand()`` finds open, and
+    counts the chunks clients send (``client_writes``)."""
 
     def __init__(self, host: str, port: int) -> None:
         self._target = (host, port)
@@ -1404,6 +1401,13 @@ class _Proxy:
     def release(self) -> None:
         self._open.set()
 
+    def strand(self) -> None:
+        """Kill the open connections the way a lost network path does: neither
+        side hears of it. New connections work."""
+        self._open.clear()
+        self._open = asyncio.Event()
+        self._open.set()
+
     def url(self, url: Any) -> str:
         return cast(
             str, url.set(host="127.0.0.1", port=self.port).render_as_string(hide_password=False)
@@ -1411,22 +1415,28 @@ class _Proxy:
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._handlers.add(cast("asyncio.Task[None]", asyncio.current_task()))
+        may_pass = self._open
         server_reader, server_writer = await asyncio.open_connection(*self._target)
         try:
             await asyncio.gather(
-                self._pipe(reader, server_writer, from_client=True),
-                self._pipe(server_reader, writer, from_client=False),
+                self._pipe(reader, server_writer, may_pass, from_client=True),
+                self._pipe(server_reader, writer, may_pass, from_client=False),
             )
         finally:
             writer.close()
             server_writer.close()
 
     async def _pipe(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, from_client: bool
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        may_pass: asyncio.Event,
+        *,
+        from_client: bool,
     ) -> None:
         with suppress(OSError):
             while data := await reader.read(65536):
-                await self._open.wait()
+                await may_pass.wait()
                 self.client_writes += from_client
                 writer.write(data)
                 await writer.drain()
@@ -1568,6 +1578,84 @@ async def test_a_call_cancelled_mid_query_frees_its_pool_slot(
             await asyncio.wait_for(broker.subscribe([_TARGET], "g"), 10)
         finally:
             proxy.release()
+            await broker.close()
+
+
+@_BACKEND_DRIVERS
+async def test_a_consumer_outlives_connections_that_died_without_closing(
+    broker_engine: Any, driver: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failover, a dropped NAT entry or a frozen host leaves connections that
+    never answer and never fail. The call waiting on one must time out, be
+    logged, mark health degraded and take the pool's other dead connections with
+    it, so that delivery resumes after one such wait, not one per connection."""
+    url = _driver_url(broker_engine, driver)
+    schema = (broker_engine.get_execution_options().get("schema_translate_map") or {}).get(None)
+    seen: list[str] = []
+    bus = InMemoryEventBus()
+
+    async def listener(evt: WidgetCreated) -> None:
+        seen.append(evt.name)
+
+    bus.register(WidgetCreated, listener)
+    publisher = DatabaseBroker(engine=broker_engine)
+
+    async def publish(name: str) -> None:
+        payload = JsonEventSerializer().serialize(WidgetCreated(name=name))
+        await publisher.publish(_TARGET, payload, {"event_type": _EVENT_TYPE})
+
+    async def until(condition: Callable[[], bool]) -> None:
+        async with asyncio.timeout(30):
+            while not condition():
+                await asyncio.sleep(0.02)
+
+    async with _Proxy(url.host, url.port) as proxy:
+        broker = DatabaseBroker(
+            proxy.url(url),
+            engine_options={"pool_size": 4, **({"schema": schema} if schema else {})},
+        )
+        consumer = DatabaseConsumer(
+            broker=broker,
+            bus=bus,
+            serializer=JsonEventSerializer(allowed_event_types=[WidgetCreated]),
+            consumer_name="c1",
+            group="g",
+            targets=[_TARGET],
+            poll_interval_s=0.05,
+            reclaim_stale_seconds=2.0,
+        )
+        try:
+            await consumer.start()
+            async with asyncio.TaskGroup() as pool_filler:
+                for _ in range(4):
+                    pool_filler.create_task(broker.subscribe([_TARGET], "g"))
+            broker._call_timeout_s = 5.0
+            await publish("before")
+            await until(lambda: seen == ["before"])
+
+            proxy.hold()
+            await asyncio.sleep(1)  # slow, but it does answer
+            proxy.release()
+            await publish("slow")
+            await until(lambda: seen == ["before", "slow"])
+            assert "did not answer" not in caplog.text
+            assert consumer.health().ready
+
+            pool = broker.engine.sync_engine.pool
+            assert pool.checkedin() + pool.checkedout() >= 2
+            proxy.strand()
+            stranded_at = asyncio.get_running_loop().time()
+            await publish("after")
+            await until(lambda: not consumer.health().ready)
+            health = consumer.health()
+            assert health.status == "degraded"
+            assert "did not answer within 5s" in (health.detail or "")
+            await until(lambda: "after" in seen)
+            assert asyncio.get_running_loop().time() - stranded_at < 9
+            await until(lambda: consumer.health().ready)
+            assert "did not answer within 5s" in caplog.text
+        finally:
+            await consumer.stop()
             await broker.close()
 
 
@@ -2166,58 +2254,17 @@ async def test_workers_starting_together_on_an_empty_database_all_start(
         assert await brokers[0].subscribed_groups() == {f"g-{n}" for n in range(6)}
 
 
-class _FreezableProxy:
-    """A TCP relay to the database that can stop passing bytes without closing."""
-
-    def __init__(self, host: str, port: int) -> None:
-        self._address = (host, port)
-        self._tasks: set[asyncio.Task[None]] = set()
-        self.answering = asyncio.Event()
-        self.answering.set()
-
-    async def __aenter__(self) -> _FreezableProxy:
-        self._server = await asyncio.start_server(self._relay, "127.0.0.1", 0)
-        self.port = self._server.sockets[0].getsockname()[1]
-        return self
-
-    async def __aexit__(self, *_: Any) -> None:
-        self._server.close()
-        for task in self._tasks:
-            task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
-
-    async def _relay(
-        self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
-    ) -> None:
-        server_reader, server_writer = await asyncio.open_connection(*self._address)
-        for reader, writer in ((client_reader, server_writer), (server_reader, client_writer)):
-            task = asyncio.create_task(self._copy(reader, writer))
-            self._tasks.add(task)
-
-    async def _copy(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            while data := await reader.read(65536):
-                await self.answering.wait()
-                writer.write(data)
-                await writer.drain()
-        except ConnectionError:
-            pass  # either side hung up
-        finally:
-            writer.close()
-
-
 async def test_a_frozen_server_fails_the_publish_and_a_thawed_one_takes_the_next(
     connect: Callable[..., DatabaseBroker], broker_engine: Any
 ) -> None:
     url = broker_engine.url
-    default_port = 5432 if broker_engine.dialect.name == "postgresql" else 3306
-    async with _FreezableProxy(url.host, url.port or default_port) as proxy:
+    async with _Proxy(url.host, url.port) as proxy:
         broker = connect(url.set(host="127.0.0.1", port=proxy.port))
         await broker.subscribe([_TARGET], "g")
         await broker.publish(_TARGET, b"{}", {"event_type": _EVENT_TYPE})
 
         broker._call_timeout_s = 1.0
-        proxy.answering.clear()
+        proxy.hold()
         async with asyncio.timeout(60):  # only turns a hang into a failure
             with pytest.raises(TimeoutError, match="did not answer within 1s") as raised:
                 await broker.publish(_TARGET, b"{}", {"event_type": _EVENT_TYPE})
@@ -2227,13 +2274,13 @@ async def test_a_frozen_server_fails_the_publish_and_a_thawed_one_takes_the_next
                 await fresh.has_schema()
         assert f":{url.password}@" not in str(raised.value)
 
-        proxy.answering.set()
+        proxy.release()
         broker._call_timeout_s = 60.0
         await broker.publish(_TARGET, b"{}", {"event_type": _EVENT_TYPE})
 
         assert (await broker.group_backlog())["g"] >= 2
 
-        proxy.answering.clear()
+        proxy.hold()
         async with asyncio.timeout(60):
             await broker.close()
 

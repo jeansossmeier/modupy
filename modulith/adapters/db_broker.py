@@ -178,6 +178,7 @@ from ..config import (
     DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     MAX_PAYLOAD_BYTES,
     _expected_groups_target,
+    _redact_broker_url,
     _redact_urls,
     _refuse_misread_url,
     _sqlalchemy_url,
@@ -1172,12 +1173,10 @@ def _create_server_engine(url: Any, pre_ping: bool, **kwargs: Any) -> Any:
     """
     from sqlalchemy.ext.asyncio import create_async_engine
 
+    if not _is_sqlite_url(url):
+        kwargs["isolation_level"] = "READ COMMITTED"
     engine = create_async_engine(
-        url,
-        poolclass=_checkin_safe_pool(),
-        pool_pre_ping=pre_ping,
-        isolation_level="READ COMMITTED",
-        **kwargs,
+        url, poolclass=_checkin_safe_pool(), pool_pre_ping=pre_ping, **kwargs
     )
     dialect: Any = engine.dialect
     if dialect.name in _MYSQL_FAMILY_DIALECTS:
@@ -1228,7 +1227,7 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
     # adapter is a BUILTIN plugin with lazy imports (module docstring).
     url = _parse_url(url)
     from sqlalchemy.ext.asyncio import create_async_engine
-    from sqlalchemy.pool import AsyncAdaptedQueuePool
+    from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 
     sqlite = _is_sqlite_url(url)
     busy_timeout_ms: int | None = None
@@ -1266,9 +1265,8 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
                 _broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow"
             )
             kwargs["max_overflow"] = 0 if max_overflow is None else max_overflow
-            if candidate.get_driver_name() == "aiosqlite":
-                # Its default on current SQLAlchemy; older 2.0 releases use
-                # NullPool, which refuses the two sizes above.
+            if candidate.get_dialect().get_pool_class(candidate) is NullPool:
+                # The default of older 2.0 releases, which refuses the two sizes above.
                 kwargs["poolclass"] = AsyncAdaptedQueuePool
         elif not sqlite:
             pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
@@ -1323,6 +1321,8 @@ def _raise_unusable_url(url: Any, exc: Exception, attempt: Callable[[Any], objec
     error names a parameter only when the query has no other. A URL SQLAlchemy
     cannot parse is not repeated: it may show its password anywhere.
     """
+    from sqlalchemy.engine import URL
+
     try:
         parsed = _sqlalchemy_url(url)
     except Exception:
@@ -1356,8 +1356,9 @@ def _raise_unusable_url(url: Any, exc: Exception, attempt: Callable[[Any], objec
             advice = f" Use {scheme}:// instead (driver: pip install 'modupy[database]')."
         elif isinstance(cause, ImportError):
             advice = " Install its driver: pip install 'modupy[database]'"
+    configured = url.render_as_string(hide_password=True) if isinstance(url, URL) else url
     raise ConfigurationError(
-        f"{_URL_SETTING} {masked_url(url)} cannot be used: {detail}.{advice}"
+        f"{_URL_SETTING} {_redact_broker_url(configured)} cannot be used: {detail}.{advice}"
     ) from cause
 
 
