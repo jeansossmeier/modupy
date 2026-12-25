@@ -111,7 +111,7 @@ async def create_order(customer_id: str) -> str:
 - An exception inside the block rolls back the order and the event, and propagates.
 - Do not commit inside the block; its end commits.
 - For a session that is already open, such as one a FastAPI dependency yields: `async with transaction(session):`. It commits that session and leaves it open.
-- For sync SQLAlchemy: `with transaction(sessionmaker) as session:` and `publish_sync(...)`. Delivery still follows the commit, on the event loop where the lifespan called `outbox.start()`.
+- For sync SQLAlchemy (a sync `sessionmaker`, `def` routes): `with transaction(sessionmaker) as session:` and `publish_sync(...)`. Only `outbox_url` needs an async driver (`postgresql+asyncpg://`), beside the sync one of the app's engine. Delivery still follows the commit, on the event loop where the lifespan called `outbox.start()`.
 
 ```python
 # myapp/main.py

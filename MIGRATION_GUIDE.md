@@ -6,10 +6,12 @@
 
 This guide assumes you have a FastAPI app of moderate size (50k-200k
 lines), structured as folders without enforced boundaries, with at
-least some database access via SQLAlchemy. Django projects and sync-only
-codebases that won't go async are outside the audience modupy is built
-for (SPEC.md, "Who This Is Not For"); [When modupy is the wrong
-choice](#when-modupy-is-the-wrong-choice) lists the other reasons to skip it.
+least some database access via SQLAlchemy. Synchronous SQLAlchemy sessions and
+`def` routes are fine: `publish_sync()` publishes from them, and the outbox
+saves the event in the sync session's own transaction. Django projects are
+outside the audience modupy is built for (SPEC.md, "Who This Is Not For");
+[When modupy is the wrong choice](#when-modupy-is-the-wrong-choice) lists the
+other reasons to skip it.
 
 The migration has seven steps. Steps 1-3 are mandatory for any
 modupy adoption. Steps 4-5 are optional but recommended — they are
@@ -340,7 +342,10 @@ async def place_order(order_id: str) -> None:
 Put the block in the function, not in a `yield` dependency: FastAPI runs that
 teardown after the response is sent, so a commit that fails there still answers
 200. Sync SQLAlchemy works the same way, with `with transaction(session_maker)`
-and `publish_sync()`. Code that already owns its commit can bind its session
+and `publish_sync()`: your session writes the event, and it is delivered right
+after the commit. Only `outbox_url` names an async driver
+(`postgresql+asyncpg://`), which modupy reads the saved events with, beside the
+sync one your sessions use. Code that already owns its commit can bind its session
 itself with `bind_session`/`unbind_session`; see recipe 6 in
 [docs/COOKBOOK.md](docs/COOKBOOK.md).
 
@@ -698,7 +703,9 @@ Skip modupy if:
   structural pain for the abstraction to pay off
 - You're already on microservices — coming back to a monolith is rare
   and the migration cost would dwarf the benefit
-- Your team is fully sync — the outbox requires async DB integration
+- You cannot add an async database driver (`asyncpg`, `aiomysql`,
+  `aiosqlite`) — the outbox reads its table through one, though your own
+  sessions and routes may stay sync
 - You have no events anywhere yet and aren't willing to introduce them
   — modupy is fundamentally event-driven; without that, you're just
   using folders and getting almost no benefit

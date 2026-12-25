@@ -89,7 +89,7 @@ Equally important to be honest about:
 - **Solo developers on small apps** — you don't have the structural pain modupy solves
 - **Teams already on microservices** — you've paid the cost; coming back to a monolith is rare
 - **Teams using Django** — different conventions, different ORM, different ecosystem, and the process runtime builds FastAPI workers. A separate Django integration is listed under Phase 4 in [ROADMAP.md](ROADMAP.md); it does not exist yet
-- **Sync-only codebases that won't go async** — the outbox runs on an async SQLAlchemy engine
+- **Codebases that cannot add an async database driver** — the outbox runs on an async SQLAlchemy engine of its own. The application's sessions and routes may stay synchronous ([§5.2](#52-sync-vs-async))
 - **Teams that need in-process parallelism** — modupy parallelises by giving each module its own process, not by running threads in one interpreter
 
 ### 2.3 The Adoption Calculus

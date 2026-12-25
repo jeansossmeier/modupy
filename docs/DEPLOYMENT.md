@@ -1731,14 +1731,37 @@ With one process per module, the broker decides whether the new module's listene
 
 ### Retiring a Module
 
-1. Remove listeners via `@listener` markers (existing events are no-longer-delivered)
-2. Stop publishing events to that module
-3. Run outstanding events via `modulith outbox retry` if needed
-4. Delete the subpackage
-5. Restart
+The steps below retire `myapp.receipts`. Its listeners go only after its events:
+a saved event whose listener is gone cannot be delivered.
+
+1. Stop publishing the events that only this module listens to, and deploy that.
+2. With the outbox on, wait until everything saved for the module is delivered.
+   The last lines of this command count its events by state:
+
+   ```bash
+   modulith outbox log myapp.receipts --since 30d --limit 100000 | tail -n 2
+   ```
+
+   Pending events are on their way. For failing and dead-lettered ones, fix the
+   cause that `modulith outbox failing` or `modulith outbox dead-letter --listener
+   receipts` shows. A failing event is then retried by itself; `modulith outbox
+   dead-letter --retry-all --listener receipts` replays the others.
+3. Delete the subpackage, and its name in `[tool.modulith]` (`own_process`,
+   `workers`).
+4. Restart, or deploy.
+5. Run the command of step 2 again. An event that other modules listen to as well
+   may have been saved for this one until the restart, and nothing can deliver
+   it now. Hand it to another listener
+   ([Renaming or moving a listener](#renaming-or-moving-a-listener)), or delete
+   it from your database:
+
+   ```sql
+   DELETE FROM event_publications
+   WHERE completed_at IS NULL AND listener LIKE 'myapp.receipts.%';
+   ```
 6. Drop the retired module's broker consumer group (`modulith-<module>`; a
    renamed module leaves its old name's group behind the same way). Its
-   consumer served the group until step 5, so for 24 hours after that the
+   consumer served the group until step 4, so for 24 hours after that the
    group still counts as live: `drop-group` refuses it unless you pass
    `--force`; it checks again after you answer the confirmation prompt, so a
    consumer that started meanwhile still stops the drop. Pass `--force` once
@@ -1749,7 +1772,7 @@ With one process per module, the broker decides whether the new module's listene
    hours. The startup warning for a
    forgotten group likewise appears only when `modulith run --topology
    processes` restarts at least 24 hours after the group's last consumer
-   activity; the restart in step 5 does not report it.
+   activity; the restart in step 4 does not report it.
 
 On the SHM and database brokers, the retired group moves through these states.
 
@@ -1816,7 +1839,7 @@ Step 6 depends on the broker:
   store holds nothing for the group, and refuses a group that a current module
   derives or a consumer served in the last 24 hours unless `--force` is given.
   Before asking, it lists the targets the group is the only subscriber of and
-  says what happens to later publishes to them, which step 2 stops first:
+  says what happens to later publishes to them, which step 1 stops first:
   - database broker, `error` policy (the default): each raises
     `NoSubscribersError`;
   - database broker, `wait` policy: each waits up to
