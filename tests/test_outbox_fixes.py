@@ -1910,7 +1910,10 @@ async def test_a_listener_error_the_database_cannot_store_is_still_recorded(
     assert received == [1]
     row = await store.find_by_id(bad.id)
     assert row is not None
-    assert (row.attempt_count, row.last_error) == (1, r"no such file: report-\udcff.csv\x00")
+    assert (row.attempt_count, row.last_error) == (
+        1,
+        r"FileNotFoundError: no such file: report-\udcff.csv\x00",
+    )
 
 
 class _UnprintableError(Exception):
@@ -1929,7 +1932,7 @@ class _UnprintableAndUnreprableError(_UnprintableError):
 @pytest.mark.parametrize(
     ("error", "stored"),
     [
-        (_UnprintableError(7), "_UnprintableError(7)"),
+        (_UnprintableError(7), "_UnprintableError: _UnprintableError(7)"),
         (_UnprintableAndUnreprableError(7), "_UnprintableAndUnreprableError"),
     ],
 )
@@ -1989,7 +1992,7 @@ async def test_a_broker_error_whose_text_cannot_be_produced_is_logged_and_record
 
     row = await store.find_by_id(route.id)
     assert row is not None
-    assert (row.attempt_count, row.last_error) == (1, "_UnprintableError(7)")
+    assert (row.attempt_count, row.last_error) == (1, "_UnprintableError: _UnprintableError(7)")
     assert "test:events failed for publication" in caplog.text
     assert "_UnprintableError(7)" in caplog.text
 
@@ -2047,15 +2050,17 @@ async def test_a_full_batch_it_delivered_nothing_from_waits_for_the_interval(
     )
     _bootstrap_with_listener(always_fails)
     for value in range(3):
-        waited = timedelta(0) if rows == "in backoff" else timedelta(hours=1)
-        last_attempt_at = datetime.now(UTC) - waited
-        await store.save(
-            _pub(value, always_fails, attempt_count=1, last_attempt_at=last_attempt_at)
-        )
+        now = datetime.now(UTC)
+        if rows == "in backoff":
+            pub = _pub(value, always_fails, attempt_count=9, last_attempt_at=now)
+        else:
+            an_hour_ago = now - timedelta(hours=1)
+            pub = _pub(value, always_fails, attempt_count=1, last_attempt_at=an_hour_ago)
+        await store.save(pub)
 
     assert await outbox._sweep(timedelta(0)) is False
     attempts = {pub.attempt_count for pub in await store.find_incomplete(timedelta(0))}
-    assert attempts == {1 if rows == "in backoff" else 2}
+    assert attempts == {9 if rows == "in backoff" else 2}
 
 
 @pytest.mark.parametrize("strategy", ["none", "lease"])

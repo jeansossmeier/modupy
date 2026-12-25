@@ -468,9 +468,12 @@ def _deliveries_at_once(pool: Any) -> int:
     ``pool`` keeps connections for, which leaves its overflow to the
     application, and one less where it has no overflow. A pool that keeps no
     set number of them counts as SQLAlchemy's default of 5."""
-    size = pool.size() if isinstance(pool, AsyncAdaptedQueuePool) else 0
-    if size and pool._max_overflow == 0:
-        return max(1, size - 1)
+    size = 0
+    if isinstance(pool, AsyncAdaptedQueuePool):
+        with contextlib.suppress(AttributeError):  # a release that keeps it elsewhere
+            size = pool.size()
+            if size and pool._max_overflow == 0:
+                return max(1, size - 1)
     return size or 5
 
 
