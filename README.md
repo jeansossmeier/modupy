@@ -202,19 +202,9 @@ modulith skill install
 ```
 
 With uv, run `uv add 'modupy[cli]'` and then `uv run modulith skill install`.
-It writes `.claude/skills/modupy` and `.agents/skills/modupy` next to your `pyproject.toml`, where these assistants look for skills, so commit both and your whole team's assistants have them:
-
-| Assistant | In the project | Under your home directory, with `--user` |
-|---|---|---|
-| [Claude Code](https://code.claude.com/docs/en/skills) | `.claude/skills` | `~/.claude/skills` |
-| [Codex](https://learn.chatgpt.com/docs/build-skills) | `.agents/skills` | `~/.agents/skills` |
-| [Cursor](https://cursor.com/docs/context/skills) | `.agents/skills`, `.claude/skills` | `~/.agents/skills`, `~/.claude/skills` |
-| [Gemini CLI](https://geminicli.com/docs/cli/skills/) | `.agents/skills` | `~/.agents/skills` |
-| [GitHub Copilot](https://docs.github.com/en/copilot/concepts/agents/about-agent-skills) | `.agents/skills`, `.claude/skills` | `~/.agents/skills` |
-| [OpenCode](https://opencode.ai/docs/skills/) | `.agents/skills`, `.claude/skills` | `~/.agents/skills`, `~/.claude/skills` |
-
-`--user` installs it for all your projects, and `--dir PATH` writes to any other skills directory instead.
-Run the command again after upgrading modupy to replace the skill's files with the new version's; files you added beside them stay, and a `modupy` there that is not this skill is never overwritten.
+It writes `.claude/skills/modupy`, which Claude Code reads, and `.agents/skills/modupy`, which Codex, Cursor, Gemini CLI, GitHub Copilot and OpenCode read, next to your `pyproject.toml`. Commit both, and your whole team's assistants have them.
+`--user` installs them under your home directory for all your projects instead, and `--dir PATH` writes to any other skills directory.
+Run the command again after upgrading modupy: it replaces the skill's files and keeps any you added beside them.
 
 ## The 30-second pitch
 
@@ -551,9 +541,8 @@ declare_module(
 )
 ```
 
-Set `strict_boundaries = true` and modupy refuses to boot on any boundary violation, warnings included.
-With `--topology processes` it then stops before anything starts; in a single process, call `bootstrap()` at startup ([step 2](#2-never-lose-an-event) shows where) to fail there rather than at the first `publish()`.
-`modulith verify` itself still passes on warnings, so run `modulith verify --fail-on-warnings` in CI to catch there what would stop the app.
+Set `strict_boundaries = true` and modupy refuses to boot on any boundary violation, warnings included: at startup with `--topology processes`, and at the first `publish()` in one process, or at startup when you call `bootstrap()` there ([step 2](#2-never-lose-an-event) shows where).
+In CI, `modulith verify --fail-on-warnings` catches the same violations before a deploy.
 Single-process `modulith dev` only warns, so a violation never stops your dev server.
 
 ### 2. Never lose an event
@@ -637,7 +626,7 @@ async def create_order(customer_id: str) -> str:
 With a sync sessionmaker, write `with transaction(sessionmaker) as session:` and call `publish_sync()`.
 A `publish()` outside such a block saves nothing: it is delivered directly, and modupy logs one WARNING per event type.
 
-And start the outbox with your app, keeping its `include_router()` lines:
+And start the outbox with your app. The `include_router()` lines below `app` stay:
 
 ```python
 # in myapp/main.py
