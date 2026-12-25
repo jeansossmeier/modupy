@@ -352,7 +352,7 @@ Same options as `dev`, without `--isolate` and `--reload`, and with two differen
 | `--host` | `0.0.0.0` | bind address |
 | `--workers` | none | a JSON object such as `'{"orders": 4}'`; process topology only, a single process ignores it with a warning. It replaces the whole `[tool.modulith.workers]` table. Each key is a discovered module or `default`, each value a positive integer |
 
-`run` prints no boundary warnings. Single process prints `modulith run → myapp.main:app on http://0.0.0.0:8000` and becomes uvicorn; Ctrl-C and SIGTERM give open requests 30 seconds to finish (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` sets another number). Behind a load balancer that keeps idle connections longer than 75 seconds, set `UVICORN_TIMEOUT_KEEP_ALIVE` above its number, or some requests get a 502.
+`run` prints no boundary warnings. Single process prints `modulith run → myapp.main:app on http://0.0.0.0:8000` and becomes uvicorn; Ctrl-C and SIGTERM give open requests 30 seconds to finish (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` sets another number). From Python 3.12 on a second Ctrl-C does not shorten that; `Ctrl-\` does, on Linux and macOS, without running the shutdown half of the lifespan. Behind a load balancer that keeps idle connections longer than 75 seconds, set `UVICORN_TIMEOUT_KEEP_ALIVE` above its number, or some requests get a 502.
 Under the process topology, `run` and `dev` print one line and then serve until SIGINT (Ctrl-C) or SIGTERM, after which they finish the requests in flight and exit 0. A second Ctrl-C ends everything at once:
 
 ```text
