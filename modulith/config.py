@@ -564,9 +564,13 @@ def _refuse_misread_url(setting: str, url: object, *, redis: bool = False) -> No
             "as %40."
         )
     if not _port_is_a_number(url, redis=redis):
+        scheme = url.partition("://")[0]
+        mysql = scheme.startswith(("mysql", "mariadb"))
+        place = "6379/0" if redis else "3306/database" if mysql else "5432/database"
         raise ConfigurationError(
             f"{setting} cannot be read as written: its port is not a number, and its driver "
-            'would show that text in its errors. A password needs "@" and the host after it.'
+            f"would show that text in its errors. Write it as {scheme}://user:password@host:"
+            f'{place}, with an "@" in the password as %40.'
         )
 
 
