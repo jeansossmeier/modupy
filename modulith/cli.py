@@ -547,6 +547,12 @@ _TOPOLOGIES = ("single", "processes")
 _T = TypeVar("_T")
 
 
+def _echo_json(document: object) -> None:
+    """Print *document* as the one JSON document a ``--json`` command writes to stdout."""
+    # ASCII, so it survives a stdout that is not UTF-8.
+    typer.echo(json.dumps(document, indent=2, default=str))
+
+
 def _validate_topology(topology: str) -> None:
     """Reject anything outside the two supported topologies.
 
