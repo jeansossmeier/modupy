@@ -69,6 +69,7 @@ try:
         delete,
         false,
         func,
+        inspect,
         or_,
         select,
         text,
@@ -81,7 +82,7 @@ try:
     from sqlalchemy.exc import DBAPIError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-    from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+    from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, object_session
     from sqlalchemy.pool import SingletonThreadPool, StaticPool
 except ImportError as exc:  # pragma: no cover — exercised in a subprocess test
     raise ImportError(
@@ -228,6 +229,80 @@ _hook_installed = False
 _store_stack: list[PostgresPublicationStore] = []
 
 
+# ``session.info`` keys. ``_modulith_pending`` lists the queued ids in publish
+# order; the others are dicts keyed by those ids.
+_UNFLUSHED_ROWS = "_modulith_unflushed_rows"
+_DROPPED_SESSION_GUARD = "_modulith_dropped_session_guard"
+
+
+def _enqueue(session: Session, row: EventPublicationRow) -> None:
+    """Queue a row added to ``session`` for dispatch after its commit."""
+    info = session.info
+    if "_modulith_pending" not in info:
+        pending = info["_modulith_pending"] = []
+        types = info["_modulith_pending_types"] = {}
+        # A closed session accepts add() and opens a transaction that nothing
+        # ends when the session is dropped, so no session event reports the loss.
+        info[_DROPPED_SESSION_GUARD] = weakref.finalize(
+            session, _warn_dropped_with_session, pending, types
+        )
+    info["_modulith_pending"].append(row.id)
+    info["_modulith_pending_types"][row.id] = row.event_type
+    info.setdefault(_UNFLUSHED_ROWS, {})[row.id] = row
+
+
+def _take_pending(session: Session) -> tuple[list[UUID], dict[UUID, str]]:
+    """Empty the session's queue, returning its ids and their event types."""
+    info = session.info
+    guard = info.pop(_DROPPED_SESSION_GUARD, None)
+    if guard is not None:
+        guard.detach()
+    info.pop(_UNFLUSHED_ROWS, None)
+    return info.pop("_modulith_pending", []), info.pop("_modulith_pending_types", {})
+
+
+def _type_names(pending: list[UUID], types: dict[UUID, str]) -> str:
+    return ", ".join(sorted({types.get(pid, "<unknown>") for pid in pending}))
+
+
+def _warn_dropped_with_session(pending: list[UUID], types: dict[UUID, str]) -> None:
+    if pending:
+        logger.warning(
+            "lost %d outbox publication(s) of %s: the bound session was dropped without "
+            "a commit after they were published. They were published after the session "
+            "closed, or nothing committed it. Publish inside `async with "
+            "transaction(session_maker) as session:` (modulith.builtin.outbox), which "
+            "commits and unbinds for you.",
+            len(pending),
+            _type_names(pending, types),
+        )
+
+
+def _forget_flushed_rows(session: Session, flush_context: Any) -> None:
+    """Keep only the rows no flush has written yet, so that a long
+    transaction does not hold every payload it published in memory."""
+    rows = session.info.get(_UNFLUSHED_ROWS)
+    if rows:
+        for publication_id in [pid for pid, row in rows.items() if not _is_transient(row)]:
+            del rows[publication_id]
+
+
+def _readd_expunged_rows(session: Session) -> None:
+    """Put back rows the application expunged before a flush wrote them.
+
+    ``session.expunge_all()``, which bulk code calls to free memory, also
+    evicts the publication rows, and the business rows would then commit
+    without their events.
+    """
+    for row in session.info.get(_UNFLUSHED_ROWS, {}).values():
+        if _is_transient(row):
+            session.add(row)
+
+
+def _is_transient(row: EventPublicationRow) -> bool:
+    return bool(inspect(row).transient)
+
+
 def _schedule_after_commit_dispatch(session: Session) -> None:
     """Sync after-commit callback: schedule dispatch of queued publications.
 
@@ -240,8 +315,7 @@ def _schedule_after_commit_dispatch(session: Session) -> None:
     """
     if session.in_nested_transaction():
         return
-    pending = session.info.pop("_modulith_pending", [])
-    session.info.pop("_modulith_pending_types", None)
+    pending, _ = _take_pending(session)
     if not pending:
         return
     store = _active_store
@@ -305,8 +379,10 @@ def _drop_rolled_back_savepoint_pending(session: Session, previous_transaction: 
     if mark is None or not pending:
         return
     types = session.info.get("_modulith_pending_types", {})
+    unflushed = session.info.get(_UNFLUSHED_ROWS, {})
     for publication_id in pending[mark:]:
         types.pop(publication_id, None)
+        unflushed.pop(publication_id, None)
     del pending[mark:]
 
 
@@ -336,8 +412,7 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
     if transaction.parent is not None:
         return
     session.info.pop(_SAVEPOINT_MARKS, None)
-    pending = session.info.pop("_modulith_pending", None)
-    types = session.info.pop("_modulith_pending_types", {})
+    pending, types = _take_pending(session)
     if not pending:
         return
     logger.warning(
@@ -346,11 +421,13 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
         "its last commit). Publish before the final commit, or commit after "
         "the work that publishes (see the bind_session docs).",
         len(pending),
-        ", ".join(sorted({types.get(pid, "<unknown>") for pid in pending})),
+        _type_names(pending, types),
     )
 
 
 _SESSION_HOOKS: tuple[tuple[str, Any], ...] = (
+    ("after_flush_postexec", _forget_flushed_rows),
+    ("before_commit", _readd_expunged_rows),
     ("after_commit", _schedule_after_commit_dispatch),
     ("after_transaction_create", _mark_savepoint_start),
     ("after_soft_rollback", _drop_rolled_back_savepoint_pending),
@@ -626,6 +703,14 @@ class PostgresPublicationStore:
         self._check_cross_loop_usage()
         return self._sessionmaker()
 
+    def check_session(self, session: Any) -> None:
+        """Raise ``TypeError`` unless ``save`` can enlist a row in ``session``."""
+        if not (hasattr(session, "add") and hasattr(session, "info")):
+            raise TypeError(
+                "bind_session() takes a SQLAlchemy Session or AsyncSession, "
+                f"got {type(session).__name__}"
+            )
+
     async def save(self, publication: EventPublication) -> None:
         """Persist a publication.
 
@@ -644,16 +729,13 @@ class PostgresPublicationStore:
         dead = publication.attempt_count >= self.dead_letter_after_attempts
 
         if session is not None:
-            session.add(_pub_to_row(publication, dead=dead))
-            # ``.info`` lives on the sync Session; an AsyncSession exposes it
-            # via ``.sync_session``, while a plain (sync) Session — legitimate
-            # on the documented no-running-loop degraded path — IS the sync
-            # session already. bind_session() accepts either.
-            sync_session = getattr(session, "sync_session", session)
-            sync_session.info.setdefault("_modulith_pending", []).append(publication.id)
-            sync_session.info.setdefault("_modulith_pending_types", {})[publication.id] = (
-                publication.event_type
-            )
+            row = _pub_to_row(publication, dead=dead)
+            session.add(row)
+            # The sync Session that owns the row, whichever of an AsyncSession,
+            # a scoped session or a sync Session was bound.
+            owner = object_session(row)
+            assert owner is not None  # add() just attached the row
+            _enqueue(owner, row)
             return
 
         async with self._open_session() as s:

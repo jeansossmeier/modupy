@@ -412,59 +412,83 @@ MODULITH_DB_URL='postgresql+psycopg://user:pass@localhost/mydb' \
   upgrade head
 ```
 
-The store is only half of the wiring. Bind a SQLAlchemy session around each
-business transaction so the `publish()` calls inside it are captured by the
-outbox. The service function binds, publishes, commits and unbinds before the
-route returns:
+The store is only half of the wiring. Run each business transaction in a
+`transaction()` block, so the `publish()` calls inside it are captured by the
+outbox. Give it your sessionmaker; the end of the block commits, and an
+exception rolls back:
 
 ```python
 # myapp/orders/__init__.py
 from modulith import publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 from myapp.contracts.events import OrderPlaced
 from myapp.db import async_session_maker, Order   # your engine, sessionmaker and model
 
 async def place_order(order_id: str, customer_id: str, total: float) -> None:
-    async with async_session_maker() as session:
-        token = bind_session(session)
-        try:
-            session.add(Order(id=order_id, customer_id=customer_id, total=total))
-            await publish(OrderPlaced(order_id=order_id, customer_id=customer_id, total=total))
-            await session.commit()   # the order row and the event commit together
-        finally:
-            unbind_session(token)
+    async with transaction(async_session_maker) as session:
+        session.add(Order(id=order_id, customer_id=customer_id, total=total))
+        await publish(OrderPlaced(order_id=order_id, customer_id=customer_id, total=total))
+    # the order row and the event are committed together, before the route returns
 ```
 
-Put the commit in the service function, or in a `transaction()` helper you own
-that wraps this bind-publish-commit-unbind sequence. Do not put it in a `yield`
-dependency's teardown: FastAPI runs that teardown after the response is sent,
-so a commit that fails there still answers 200.
+`transaction()` also takes a session that is already open, such as the one a
+FastAPI dependency yields: `async with transaction(session):`. It then commits
+or rolls back that session and leaves closing it to its owner. With a sync
+sessionmaker or session, write `with transaction(...)` and call
+`publish_sync()`.
 
-Now a `publish()` inside a bound transaction is persisted atomically with your
+Put the block in the route or in the service function. Do not put it in a
+`yield` dependency: FastAPI runs that teardown after the response is sent, so a
+commit that fails there still answers 200.
+
+Now a `publish()` inside the block is persisted atomically with your
 data: a rollback discards the event (no ghosts), and a commit stores it, to be
 retried until it is delivered or set aside as a dead letter. Because delivery is
 at-least-once, **listeners must be idempotent**.
 
+**When something else owns the commit.** `transaction()` is built on
+`bind_session` and `unbind_session`, which you can call yourself when the commit
+belongs to other code, such as a unit of work you already have:
+
+```python
+from modulith.builtin.outbox import bind_session, unbind_session
+
+token = bind_session(session)
+try:
+    ...                      # publish(), then whatever commits the session
+finally:
+    unbind_session(token)
+```
+
 A publish joins whatever transaction the bound session has open, and only a
 later `commit()` delivers it. A transaction that ends uncommitted (a rollback,
 or the session closing) discards its publications, and the adapter logs a
-WARNING naming their event types. A publish made after `unbind_session` is not
-transactional: it dispatches directly, with no outbox row, exactly like a
-publish outside any bound scope.
+WARNING naming their event types. The same goes for a session that was closed
+before the publish: its WARNING comes when the session object is dropped. A
+publish made after `unbind_session` is not transactional: it dispatches
+directly, with no outbox row, exactly like a publish outside any bound scope.
+While a store is bound, the first such publish of each event type logs a
+WARNING, unless a listener made it.
+
+Call `bind_session` where the publishing code runs. FastAPI runs a `def`
+dependency with `yield` in another context than the route, so `bind_session`
+raises `ConfigurationError` there: declare that dependency `async def` (a sync
+session works in it too), or use `with transaction(session):` in the route.
 
 A task started with `asyncio.create_task` inside the bound scope inherits the
-binding only until `unbind_session`. Its publishes before then join the
-session's open transaction, under the same rule: they are delivered only if a
-later commit covers them. Its publishes after then are not transactional. For
-a durable publish from such a task, open and bind a session in the task itself.
+binding only until `unbind_session` or the end of the `transaction()` block. Its
+publishes before then join the session's open transaction, under the same rule:
+they are delivered only if a later commit covers them. Its publishes after then
+are not transactional. For a durable publish from such a task, open a
+`transaction()` in the task itself.
 Inspect the queue with `modulith outbox status`; a persistently-failing
 publication is dead-lettered after 10 attempts. `modulith outbox failing` lists
 the ones still being retried, with their attempts, last error and next retry
 time (it needs a store with `find_failing`, which the built-in SQL store has).
 
-`bind_session` and `unbind_session` live in `modulith.builtin.outbox`. The
-older `modulith.adapters.postgres_outbox` import path still works, as aliases
-of the same functions.
+`transaction`, `bind_session` and `unbind_session` live in
+`modulith.builtin.outbox`. The older `modulith.adapters.postgres_outbox` import
+path still works for the last two, as aliases of the same functions.
 
 Bootstrap runs lazily, at the first `publish()`, and every sweep skips its rows
 until the runtime is bootstrapped. Call `modulith.bootstrap()` and then

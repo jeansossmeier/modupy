@@ -65,8 +65,8 @@ Add persistence without splitting processes: publish events atomically with your
 Three steps make it durable. Set `outbox_url` so modupy binds the store in
 every process, the `modulith outbox` CLI included (see **Binding the store from
 configuration** and **Outbox operations**). Create the outbox tables with
-`modulith migrate`. Then wrap each business transaction in a bound session, as
-`bind_session` below shows. `myapp/main.py` needs only a lifespan that starts
+`modulith migrate`. Then run each business transaction in a `transaction()`
+block, as shown below. `myapp/main.py` needs only a lifespan that starts
 and stops the retry loop. Module-scope code runs before the server's event loop
 exists, so a module-scope `outbox.configure()` cannot start the retry loop:
 call `modulith.bootstrap()` and then `outbox.start()` in the lifespan's
@@ -277,34 +277,30 @@ no `--url`.
 **Listeners and durability:**
 - The outbox persists only the **first hop** of events (e.g., `orders` → `inventory`).
 - If `inventory` publishes a downstream event (e.g., `StockReserved` → `notifications`), that hop is **not durable by default**—it rides the in-memory bus.
-- A listener takes exactly one argument — the event. No session is injected, and `publish()` takes no `session=` keyword. For a durable cascade, the listener opens its own session and binds it, so `publish()` finds it and enlists the outbox row in that transaction:
+- A listener takes exactly one argument — the event. No session is injected, and `publish()` takes no `session=` keyword. For a durable cascade, the listener opens its own `transaction()`, so `publish()` finds the session and enlists the outbox row in that transaction:
   ```python
-  from modulith.builtin.outbox import bind_session, unbind_session
+  from modulith.builtin.outbox import transaction
 
   @listener
   async def on_order_placed(event: OrderPlaced) -> None:
-      async with async_session_maker() as session:
-          token = bind_session(session)
-          try:
-              await session.execute(insert(Reservation).values(...))
-              # Bound session ⇒ publish() persists StockReserved into this
-              # transaction instead of dispatching it in-memory.
-              await publish(StockReserved(...))
-              await session.commit()
-          finally:
-              unbind_session(token)
+      async with transaction(async_session_maker) as session:
+          await session.execute(insert(Reservation).values(...))
+          # Inside the block, publish() persists StockReserved into this
+          # transaction instead of dispatching it in-memory.
+          await publish(StockReserved(...))
   ```
-  A route handler follows the same pattern: it calls a service function (or a
-  `transaction()` helper you own) that binds, publishes, commits and unbinds
-  before the route returns. Do not commit in a `yield` dependency's teardown:
-  FastAPI runs it after the response is sent, so a commit that fails there
-  still answers 200. `examples/demo_app` does this in
+  A route handler follows the same pattern: it calls a service function whose
+  `transaction()` block commits before the route returns. Do not commit in a
+  `yield` dependency's teardown: FastAPI runs it after the response is sent, so
+  a commit that fails there still answers 200. `examples/demo_app` does this in
   `shop/orders/__init__.py::place_order` (called by the route in
   `shop/orders/api.py`) and in the `reserve_stock` listener of
-  `shop/inventory/__init__.py`, which binds its own session for the durable
+  `shop/inventory/__init__.py`, which opens its own transaction for the durable
   cascade.
-  `bind_session` and `unbind_session` live in `modulith.builtin.outbox`; the
-  `modulith.adapters.postgres_outbox` import path still works as aliases.
+  `transaction` is built on `bind_session` and `unbind_session`, which live
+  beside it in `modulith.builtin.outbox` for code whose commit happens
+  elsewhere; the `modulith.adapters.postgres_outbox` import path of those two
+  still works as aliases.
 
 **Outbox operations:**
 

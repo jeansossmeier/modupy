@@ -489,7 +489,7 @@ Single-process `modulith dev` only warns, so a violation never stops your dev se
 
 The outbox writes each event you publish inside a database session into the same transaction as your data.
 If the transaction rolls back, the event is gone too; if the process crashes after the commit, the event is still there and is delivered after the app restarts.
-A `publish()` outside a session is delivered directly and saves nothing, so the session wiring below is required.
+A `publish()` outside a session is delivered directly and saves nothing, so the `transaction()` block below is required; modupy logs one WARNING per event type published without it.
 With `auto_discover = false` the store is not bound at bootstrap: call `outbox.configure()` yourself, or a publish inside a session is also delivered directly, with one logged WARNING per process.
 
 ![One commit saves the order and one event_publications row per listener; after the commit each listener runs in the background, and a failing one is retried, then dead-lettered](https://github.com/jeansossmeier/modupy/raw/main/docs/images/outbox.svg)
@@ -515,23 +515,20 @@ Publish inside your transaction:
 from uuid import uuid4
 
 from modulith import publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 
 from myapp.contracts.events import OrderCreated
 
 
 async def create_order(customer_id: str) -> str:
     order_id = str(uuid4())
-    async with sessionmaker() as session:  # your SQLAlchemy async sessionmaker
-        token = bind_session(session)
-        try:
-            session.add(Order(id=order_id, customer_id=customer_id))  # your model
-            await publish(OrderCreated(order_id=order_id))
-            await session.commit()  # the order and its event are saved together
-        finally:
-            unbind_session(token)
-    return order_id
+    async with transaction(sessionmaker) as session:  # your SQLAlchemy async sessionmaker
+        session.add(Order(id=order_id, customer_id=customer_id))  # your model
+        await publish(OrderCreated(order_id=order_id))
+    return order_id  # the order and its event were committed together
 ```
+
+With a sync sessionmaker, write `with transaction(sessionmaker) as session:` and call `publish_sync()`.
 
 And start the outbox with your app:
 

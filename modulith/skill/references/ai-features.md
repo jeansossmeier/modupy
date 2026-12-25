@@ -122,7 +122,7 @@ The same request answered 200 when the listener closed its session first. Read, 
 import os
 
 from modulith import listener, publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 
 from myapp.assistant import model
 from myapp.assistant.storage import Note, sessionmaker
@@ -139,18 +139,13 @@ async def write_thank_you_note(event: OrderCreated) -> None:
     text = await model.generate(
         f"Write a thank-you note for order {event.order_id}"
     )  # 2. nothing held
-    async with sessionmaker() as session:  # 3. a short transaction for the result
-        token = bind_session(session)
-        try:
-            session.add(Note(order_id=event.order_id, text=text))
-            await publish(NoteWritten(order_id=event.order_id))
-            await session.commit()
-        finally:
-            unbind_session(token)
+    async with transaction(sessionmaker) as session:  # 3. a short transaction for the result
+        session.add(Note(order_id=event.order_id, text=text))
+        await publish(NoteWritten(order_id=event.order_id))
 ```
 
 - `Note` is the module's own table, with `order_id` as its primary key; `NoteWritten` is an event in `myapp/contracts/events.py`.
-- With the outbox on, `bind_session` stores `NoteWritten` in the same commit as the note ([outbox.md](outbox.md)).
+- With the outbox on, `transaction()` stores `NoteWritten` in the same commit as the note ([outbox.md](outbox.md)).
 - The existence check skips the model on a redelivery: publishing the same `OrderCreated` twice called the model once and published one `NoteWritten`. Two overlapping deliveries can both pass the check; the primary key makes the second commit fail instead of storing a second note.
 
 ## A process of its own

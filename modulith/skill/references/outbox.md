@@ -35,7 +35,7 @@ Check which one a project uses with `modulith info` (the `outbox:` line), or the
 
 ## Turn it on
 
-All four steps are required. With step 4 skipped, nothing is saved and nothing warns: every event is delivered directly, as before.
+All four steps are required. With step 4 skipped, nothing is saved: every event is delivered directly, as before, and the first publish of each event type logs a WARNING that says `was not saved in the outbox`.
 
 **1. Install the database extra.**
 
@@ -68,7 +68,7 @@ It migrates `outbox_url` (pass `--url <sqlalchemy url>` for another database, `-
 Run it again after every modupy upgrade, before the new version starts.
 It never creates your own tables.
 
-**4. Bind a session around each write, and start the outbox with the app.**
+**4. Run each write in a `transaction()` block, and start the outbox with the app.**
 
 ```python
 # myapp/database.py: a plain file beside the modules, so it is not a module
@@ -88,7 +88,7 @@ sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
 from uuid import uuid4
 
 from modulith import publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 
 from myapp.contracts.events import OrderCreated
 from myapp.database import sessionmaker
@@ -97,16 +97,16 @@ from myapp.orders.models import Order  # your SQLAlchemy model
 
 async def create_order(customer_id: str) -> str:
     order_id = str(uuid4())
-    async with sessionmaker() as session:
-        token = bind_session(session)
-        try:
-            session.add(Order(id=order_id, customer_id=customer_id))
-            await publish(OrderCreated(order_id=order_id))  # saved, not delivered yet
-            await session.commit()  # the order and its event are saved together
-        finally:
-            unbind_session(token)
-    return order_id
+    async with transaction(sessionmaker) as session:
+        session.add(Order(id=order_id, customer_id=customer_id))
+        await publish(OrderCreated(order_id=order_id))  # saved, not delivered yet
+    return order_id  # the block's end committed the order and its event together
 ```
+
+- An exception inside the block rolls back the order and the event, and propagates.
+- Do not commit inside the block; its end commits.
+- For a session that is already open, such as one a FastAPI dependency yields: `async with transaction(session):`. It commits that session and leaves it open.
+- For sync SQLAlchemy: `with transaction(sessionmaker) as session:` and `publish_sync(...)`.
 
 ```python
 # myapp/main.py
@@ -142,14 +142,17 @@ Why each lifespan line is there:
 
 ## What "published inside a transaction" means
 
-A `publish()` is durable only when both hold: a session is bound with `bind_session()` in the current context, and that session is **committed after** the publish.
+A `publish()` is durable only when both hold: a session is bound in the current context, and that session is **committed after** the publish. A `transaction()` block does both. Below it are `bind_session()` and `unbind_session()`, for code whose commit happens elsewhere: `token = bind_session(session)`, then `unbind_session(token)` in a `finally`.
 
 | What you wrote | What happens |
 |---|---|
-| bind, `publish()`, `commit()`, unbind | one row per listener is saved with your data; listeners run after the commit, in the background |
-| `publish()` with no session bound | delivered directly, as with the memory outbox; nothing is saved; no warning |
+| `publish()` inside `transaction()`, or bind, `publish()`, `commit()`, unbind | one row per listener is saved with your data; listeners run after the commit, in the background |
+| `publish()` with no session bound | delivered directly, as with the memory outbox; nothing is saved; one WARNING per event type (`was not saved in the outbox`), unless a listener published it |
 | bind, `publish()`, then rollback or close without a commit | the event is discarded and a WARNING is logged (text below) |
 | bind, `commit()`, then `publish()` with no later commit | same: discarded with the WARNING |
+| `publish()` into a session that is already closed | lost, with a WARNING that starts `lost 1 outbox publication(s)` once the session object is dropped |
+| `bind_session()` in a `def` dependency with `yield` | `ConfigurationError`: FastAPI runs it in another context than the route. Make it `async def`, or use `with transaction(session):` in the route |
+| `bind_session()` on a connection or a sessionmaker | `TypeError` naming what it takes |
 
 ```text
 WARNING:modulith.adapters.postgres:discarded 2 outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing (rolled back, or closed after its last commit). Publish before the final commit, or commit after the work that publishes (see the bind_session docs).
@@ -157,8 +160,8 @@ WARNING:modulith.adapters.postgres:discarded 2 outbox publication(s) of myapp.co
 
 More rules that follow from this:
 
-- `publish()` takes no `session=` argument and a listener receives only the event. The binding travels through the context, so always pair `bind_session` with `unbind_session` in a `try/finally`.
-- **Only the hop you bind is durable.** When the `payments` listener publishes `PaymentReceived` with no session bound, that second event is delivered directly. To make it durable, the listener opens its own session and binds it, exactly as `create_order` does.
+- `publish()` takes no `session=` argument and a listener receives only the event. The binding travels through the context, so pair every `bind_session` with `unbind_session` in a `try/finally`; `transaction()` does it for you.
+- **Only the hop you bind is durable.** When the `payments` listener publishes `PaymentReceived` with no session bound, that second event is delivered directly. To make it durable, the listener opens its own `transaction()`, exactly as `create_order` does.
 - Commit before the route returns. FastAPI runs a `yield` dependency's teardown after the response is sent, so a commit there can fail after the client already got a 200.
 - Use `await publish()`. `publish_sync()` runs on another event loop, and one outbox engine must be used from one loop.
 - With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly, with one WARNING per process that starts `outbox is 'postgres' but no outbox store is bound`.
@@ -292,16 +295,16 @@ Run `modulith doctor` after any change to outbox settings. All nine checks are i
 
 | Looks right | Why it is wrong | Do this |
 |---|---|---|
-| Setting `outbox = "postgres"` and `outbox_url`, and nothing else | without a bound session every `publish()` is still delivered directly; nothing is saved and nothing warns | wrap each write as in step 4, then confirm with `modulith outbox status` that `completed` grows |
+| Setting `outbox = "postgres"` and `outbox_url`, and nothing else | outside a `transaction()` every `publish()` is still delivered directly and nothing is saved, with one WARNING per event type | wrap each write as in step 4, then confirm with `modulith outbox status` that `completed` grows |
 | `await session.commit()` first, then `await publish(...)` | the publish joins a new transaction that is never committed, so the event is discarded | publish before the commit |
-| Binding the session in a FastAPI dependency and committing in its teardown | the commit runs after the response; a failure there still answered 200 | bind, publish, commit and unbind inside the service function |
+| Binding the session in a FastAPI dependency and committing in its teardown | the commit runs after the response; a failure there still answered 200 | `transaction()` inside the service function |
 | Calling `outbox.configure(...)` or `outbox.start()` only in `main.py` | the CLI and every process-topology worker never run `main.py` | set `outbox_url`; keep only `bootstrap()`, `outbox.start()` and `outbox.shutdown()` in the lifespan |
 | A `[tool.modulith.outbox]` table for tuning | `outbox` is the adapter name; the table is rejected at startup | `[tool.modulith.outbox_options]` |
 | Pointing `outbox_url` at a separate "events" database | the event and the data no longer commit together | use the business database |
 | A sync URL such as `postgresql://` or `sqlite:///` | the store needs an async driver | `postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///` |
 | Catching every exception inside a listener "so it never fails" | the row is marked delivered and the event is gone | let it raise: the outbox retries and dead-letters it |
 | Running `modulith outbox dead-letter --retry-all` from a laptop to "poke production" | the listeners run on the laptop, with the laptop's environment | run it in the app's environment |
-| Assuming a listener that publishes is durable because the first event was | each hop needs its own bound, committed session | bind a session in the listener too |
+| Assuming a listener that publishes is durable because the first event was | each hop needs its own bound, committed session | open a `transaction()` in the listener too |
 | Expecting `modulith outbox status` to see a store configured in a lifespan | the command is another process | set `outbox_url` |
 
 Further reading: [Durable Single-Process](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#durable-single-process-outbox-pattern) and [ARCHITECTURE.md section 7](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md#7-the-transactional-outbox).

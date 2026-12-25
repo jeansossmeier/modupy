@@ -395,7 +395,7 @@ def reserve_stock(event: OrderCreated) -> None:  # sync def, not async def
 ```
 Sync listeners run in the event loop's executor; async listeners run directly.
 
-The transactional outbox does not pick up a session on its own: a publish is recorded in it only inside a session bound with `bind_session()`, and dispatch happens after commit via SQLAlchemy's `after_commit` event. [§7.2](#72-sqlalchemy-integration) lists every step to turn the outbox on.
+The transactional outbox does not pick up a session on its own: a publish is recorded in it only inside a `transaction()` block, or a session bound with `bind_session()`, and dispatch happens after commit via SQLAlchemy's `after_commit` event. [§7.2](#72-sqlalchemy-integration) lists every step to turn the outbox on.
 
 ### 5.3 The Contracts Module Pattern
 
@@ -576,7 +576,7 @@ With an outbox: publish writes to a database table in the same transaction as th
 1. Install the extra for the store, `modupy[postgres]` (`modupy[database]` for MySQL or SQLite), and `modupy[cli]` for the `modulith` command.
 2. Set `outbox = "postgres"` and `outbox_url` (or `MODULITH_OUTBOX_URL`) under `[tool.modulith]`.
 3. Run `modulith migrate` to create the tables.
-4. Publish inside a session bound with `bind_session`/`unbind_session`, both from `modulith.builtin.outbox`. A `publish()` outside a bound session is delivered directly and saves nothing.
+4. Publish inside `async with transaction(session_maker) as session:`, from `modulith.builtin.outbox` (`with` for a sync sessionmaker). It opens the session, binds it with `bind_session()`, commits at the end of the block and unbinds it. A `publish()` outside a bound session is delivered directly and saves nothing; outside a listener, the first one of each event type logs a WARNING.
 5. In the app's lifespan, call `bootstrap()` and `outbox.start()` on startup and `await outbox.shutdown()` on exit.
 
 [README.md](README.md#2-never-lose-an-event), "2. Never lose an event", shows each step in code, and recipe 6 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the options.
@@ -593,11 +593,11 @@ def _after_commit(session: Session) -> None:
 ```
 
 When `publish()` is called:
-- If a session is bound with `bind_session()`, the event is serialized and added as a record in the same session, queued in `session.info["_modulith_pending"]`.
+- If a session is bound (by `transaction()` or `bind_session()`), the event is serialized and added as a record in the same session, queued in `session.info["_modulith_pending"]`.
 - After commit, the queued records are dispatched.
-- If commit fails (rollback), the session pops the pending list and nothing is dispatched.
+- If commit fails (rollback), the session pops the pending list and nothing is dispatched. A session that is dropped with publications nobody committed logs a WARNING naming their event types.
 
-When `publish()` is called outside a transaction context, the bus dispatches directly without persistence (the outbox doesn't apply). On this direct path, an event that routes to a cross-process broker is sent inline (awaited), and a broker publish failure **propagates to the caller** — fail-loud by design: with no outbox row persisted, a swallowed send would lose the event for every remote consumer with zero trace. Callers that need `publish()` decoupled from broker availability use the transactional outbox path (bind a session + durable store), where the send happens after commit with retry/dead-letter handling.
+When `publish()` is called outside a transaction context, the bus dispatches directly without persistence (the outbox doesn't apply). On this direct path, an event that routes to a cross-process broker is sent inline (awaited), and a broker publish failure **propagates to the caller** — fail-loud by design: with no outbox row persisted, a swallowed send would lose the event for every remote consumer with zero trace. Callers that need `publish()` decoupled from broker availability use the transactional outbox path (`transaction()` + durable store), where the send happens after commit with retry/dead-letter handling.
 
 ### 7.3 Completion Modes
 

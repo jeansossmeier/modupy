@@ -88,6 +88,10 @@ class _ModuleListeners:
 # boundary violations, because the command reports them under its own contract.
 _inspection_bootstrap: ContextVar[bool] = ContextVar("modulith_inspection_bootstrap", default=False)
 
+# True while a listener runs: its own publishes are follow-ups of a delivery,
+# not a route that forgot to bind its session (``_warn_once_if_not_saved``).
+_in_listener: ContextVar[bool] = ContextVar("_modulith_in_listener", default=False)
+
 # Strong references for fire-and-forget background tasks (currently just the
 # best-effort provisional-broker close below). asyncio only holds a weak
 # reference to a scheduled task — without this, the task can be garbage
@@ -224,6 +228,7 @@ class Runtime:
         # ``outbox_url``; shutdown() disposes both.
         self._owned_outbox: tuple[Any, Any] | None = None
         self._warned_missing_outbox_store = False
+        self._warned_unsaved: set[type] = set()
         self._warned_unroutable: set[str] = set()
 
         # Plugins injected programmatically (not via entry points), registered
@@ -644,8 +649,44 @@ class Runtime:
             pm.hook.modulith_after_event_published(event=event, publication=receipt)
             return
 
-        self._warn_once_if_outbox_store_missing()
+        self._warn_once_if_not_saved(event)
         await self._dispatch_with_hooks(event)
+
+    def _warn_once_if_not_saved(self, event: Any) -> None:
+        """Warn when a publish that takes the direct path was probably meant
+        for the outbox: once per process while no store is bound, and once per
+        event type while one is.
+
+        A listener's own unbound publish stays quiet: the delivery that runs
+        the listener is what gets retried.
+        """
+        from .builtin import outbox
+
+        if outbox._store is None:
+            self._warn_once_if_outbox_store_missing()
+            return
+        assert self._event_bus is not None and self._config is not None
+        event_type = type(event)
+        abandoned_bind = outbox._has_open_bind()
+        if (
+            event_type in self._warned_unsaved
+            or (_in_listener.get() and not abandoned_bind)
+            or (self._config.topology == "single" and not self._event_bus.listeners_for(event_type))
+        ):
+            return
+        self._warned_unsaved.add(event_type)
+        logger.warning(
+            "%s.%s was not saved in the outbox: it was published %s. It is delivered "
+            "directly, without retries, and is lost if this process stops first. To save "
+            "it with your data, publish inside `async with transaction(session_maker) as "
+            "session:` (from modulith.builtin.outbox import transaction). If you want "
+            "direct delivery here, ignore this message; it is logged once per event type.",
+            event_type.__module__,
+            event_type.__qualname__,
+            "after the bound session was gone, because unbind_session() was never called"
+            if abandoned_bind
+            else "with no session bound",
+        )
 
     def _warn_once_if_outbox_store_missing(self) -> None:
         """Warn once per process that a bound session's publish skipped the outbox.
@@ -663,8 +704,7 @@ class Runtime:
             self._warned_missing_outbox_store
             or cfg is None
             or cfg.outbox == "memory"
-            or outbox._store is not None
-            or outbox._bound_session() is None
+            or not outbox._has_open_bind()
         ):
             return
         self._warned_missing_outbox_store = True
@@ -940,6 +980,7 @@ class Runtime:
                 trace_context=trace_context,
             )
             pm.hook.modulith_on_listener_dispatch(event=event, listener_name=name, publication=pub)
+            _in_listener.set(True)  # gather() runs this in a task of its own
             try:
                 await handler(event)
             except BaseException as exc:
@@ -1603,6 +1644,7 @@ class Runtime:
         self._remote_event_types = None
         self._consumer_built = False
         self._warned_missing_outbox_store = False
+        self._warned_unsaved = set()
         self._warned_unroutable = set()
         if self._owned_outbox is not None:
             from .adapters import postgres_outbox

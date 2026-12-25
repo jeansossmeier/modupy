@@ -1,5 +1,5 @@
 from modulith import listener, publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
@@ -15,22 +15,18 @@ class DuplicateTicketError(Exception):
 async def open_ticket(ticket_id: str, subject: str, body: str) -> None:
     """Store the ticket and its TicketOpened event in one transaction.
 
-    The bound session puts the event in the outbox table, so the agent's work
+    The transaction puts the event in the outbox table, so the agent's work
     is committed with the ticket and is retried until it succeeds.
     """
-    async with sessionmaker() as session:
-        token = bind_session(session)
-        try:
+    try:
+        async with transaction(sessionmaker) as session:
             # Inserting first lets the primary key reject a duplicate, even one
             # from a request racing this one, before the event is published.
             session.add(Ticket(ticket_id=ticket_id, subject=subject, body=body))
             await session.flush()
             await publish(TicketOpened(ticket_id=ticket_id, subject=subject, body=body))
-            await session.commit()
-        except IntegrityError:
-            raise DuplicateTicketError(ticket_id) from None
-        finally:
-            unbind_session(token)
+    except IntegrityError:
+        raise DuplicateTicketError(ticket_id) from None
 
 
 async def get_ticket(ticket_id: str) -> Ticket | None:

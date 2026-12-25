@@ -256,8 +256,9 @@ serializers are "one wins" drivers: exactly one is active per app, wired
 
 Either way a server calls `outbox.start()` from its ASGI startup, after
 `modulith.bootstrap()`, because `configure()` at import time runs before the
-event loop exists and the retry loop and crash sweep need it; it binds a
-session around the transaction that publishes with `outbox.bind_session()` and
+event loop exists and the retry loop and crash sweep need it; it publishes
+inside `outbox.transaction()`, which binds the session with
+`outbox.bind_session()`, commits, and ends the bind with
 `outbox.unbind_session()`; and it calls `outbox.shutdown()` on the way out.
 All of those, and `PostgresPublicationStore`, are the documented wiring surface
 in [STABILITY.md](STABILITY.md), even though the module holding the store is

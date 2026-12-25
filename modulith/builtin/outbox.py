@@ -77,16 +77,19 @@ loop skips such records; ``status`` counts them separately.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import logging
 import math
+import sys
 import threading
 import time
-from collections.abc import Callable
+import weakref
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextvars import Context, ContextVar, Token
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar, overload
 from uuid import UUID, uuid4
 
 from modulith import EventPublication, PublicationStore, hookimpl
@@ -129,18 +132,35 @@ class _SessionBinding:
     """Mutable holder ``bind_session`` puts in ``_current_session``.
 
     A task created inside the bound scope copies the context and so shares
-    this very object. ``unbind_session`` clears ``session``, which ends the
+    this very object. ``unbind_session`` calls ``end``, which ends the
     binding for those tasks too: their later publishes take the unbound path
     instead of enlisting in a session nobody will commit again.
+
+    The session is held weakly for the same reason: once its owner has dropped
+    it nobody can commit it, so a binding that ``unbind_session`` never ended
+    must not keep it alive to swallow the context's later publishes.
     """
 
-    __slots__ = ("previous", "session")
+    __slots__ = ("_session", "ended", "previous")
 
     def __init__(self, session: Any, previous: Any | None) -> None:
-        self.session: Any | None = session
+        self._session: Callable[[], Any | None]
+        try:
+            self._session = weakref.ref(session)
+        except TypeError:  # a session type without weak references
+            self._session = lambda: session
+        self.ended = False
         # The value ``_current_session`` held before this bind: ``unbind_session``
         # follows these links to find the holder a token's bind created.
         self.previous = previous
+
+    @property
+    def session(self) -> Any | None:
+        return None if self.ended else self._session()
+
+    def end(self) -> None:
+        self.ended = True
+        self._session = lambda: None
 
 
 def _bound_session() -> Any | None:
@@ -152,8 +172,53 @@ def _bound_session() -> Any | None:
     return value
 
 
+def _has_open_bind() -> bool:
+    """True after a ``bind_session`` that ``unbind_session`` has not ended,
+    also once the session it bound is gone."""
+    value = _current_session.get()
+    return not value.ended if isinstance(value, _SessionBinding) else value is not None
+
+
+def _refuse_a_bind_the_route_cannot_see() -> None:
+    """Raise when ``bind_session`` runs in the setup of a ``def`` dependency
+    with ``yield``.
+
+    FastAPI sends that setup, the route and the teardown to a worker thread
+    one by one, each in its own copy of the request's context, so the route
+    would publish unbound. The setup shows as a generator context manager that
+    a thread pool entered, where a ``with`` statement would have.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        return  # an event loop's thread, not a pool's
+    frame = sys._getframe(2)
+    while (caller := frame.f_back) is not None:
+        if (
+            frame.f_code.co_name == "__enter__"
+            and frame.f_globals.get("__name__") == "contextlib"
+            and caller.f_globals.get("__name__", "").partition(".")[0] in ("anyio", "concurrent")
+        ):
+            raise ConfigurationError(
+                "bind_session() was called in a `def` dependency with `yield`. FastAPI runs "
+                "that dependency in another context than the route, so the route's events "
+                "would skip the outbox: they would be delivered before the commit, even when "
+                "the transaction rolls back. Declare the dependency with `async def` (its "
+                "body can stay as it is, also for a sync Session), or leave the bind out of "
+                "it and write `with transaction(session):` in the route "
+                "(from modulith.builtin.outbox import transaction)."
+            )
+        frame = caller
+
+
 def bind_session(session: Any) -> Any:
     """Bind a SQLAlchemy session to the current context.
+
+    ``transaction`` does this for you, together with the commit and the
+    unbind, and cannot be wired wrongly: prefer it. Use ``bind_session`` where
+    something else owns the commit.
 
     Call at the start of a transaction so publish() finds the session via
     ``_current_session``. Returns the contextvar token; pass it to
@@ -182,7 +247,16 @@ def bind_session(session: Any) -> Any:
     the binding until ``unbind_session``: its publishes before then enlist in
     this session under the same rule, and its publishes after then take the
     unbound path (direct dispatch, no outbox row).
+
+    Raises ``TypeError`` for an object the bound store cannot save through,
+    such as a connection or a sessionmaker, and ``ConfigurationError`` in the
+    setup of a ``def`` dependency with ``yield``, whose context the route
+    never sees. An ``async def`` dependency works, for a sync session too.
     """
+    check = getattr(_store, "check_session", None)
+    if check is not None:
+        check(session)
+    _refuse_a_bind_the_route_cannot_see()
     return _current_session.set(_SessionBinding(session, _current_session.get()))
 
 
@@ -203,14 +277,125 @@ def unbind_session(token: Any) -> None:
     are discarded, with a WARNING, if it closes or rolls back instead.
     """
     newest = _current_session.get()
-    _current_session.reset(token)
+    try:
+        _current_session.reset(token)
+    except ValueError:
+        raise ValueError(
+            "unbind_session() ran in another context than the bind_session() that returned "
+            "this token, so publishes between the two may not have seen the session and "
+            "skipped the outbox. Bind and unbind in the same function, or use "
+            "`transaction(session)` around the work that publishes."
+        ) from None
     before = None if token.old_value is Token.MISSING else token.old_value
     binding = newest
     while isinstance(binding, _SessionBinding):
         if binding.previous is before:
-            binding.session = None
+            binding.end()
             return
         binding = binding.previous
+
+
+_S = TypeVar("_S")
+
+
+class transaction(Generic[_S]):
+    """Save the rows a block writes and the events it publishes in one commit.
+
+    Give it your SQLAlchemy sessionmaker; the block gets a new session::
+
+        async def place_order(order_id: str) -> None:
+            async with transaction(async_session_maker) as session:
+                session.add(Order(id=order_id))
+                await publish(OrderPlaced(order_id=order_id))
+
+    The block's end commits, and only then are the events delivered. An
+    exception rolls everything back, events included, and propagates. The
+    session is bound for exactly as long as it is open, so no publish can miss
+    it or outlive it.
+
+    With a sync sessionmaker, write ``with`` and call ``publish_sync()``::
+
+        with transaction(session_maker) as session:
+            session.add(Order(id=order_id))
+            publish_sync(OrderPlaced(order_id=order_id))
+
+    An open session, such as the one a FastAPI dependency yields, works in
+    place of the sessionmaker: ``transaction`` commits it or rolls it back and
+    leaves closing it to its owner.
+
+    Put the block in the route or in a function it calls, not in a ``yield``
+    dependency: FastAPI runs a dependency's teardown after the response is
+    sent, so a commit that failed there would still have answered 200. Each
+    ``with`` needs its own ``transaction(...)`` call.
+    """
+
+    @overload
+    def __init__(self, sessions: Callable[[], _S]) -> None: ...
+    @overload
+    def __init__(self, sessions: _S) -> None: ...
+    def __init__(self, sessions: Any) -> None:
+        self._sessions = sessions
+        self._block: Any = None
+
+    async def __aenter__(self) -> _S:
+        self._block = _async_transaction(self._open("async with"))
+        session: _S = await self._block.__aenter__()
+        return session
+
+    async def __aexit__(self, *exc_info: Any) -> bool | None:
+        suppressed: bool | None = await self._block.__aexit__(*exc_info)
+        return suppressed
+
+    def __enter__(self) -> _S:
+        self._block = _sync_transaction(self._open("with"))
+        session: _S = self._block.__enter__()
+        return session
+
+    def __exit__(self, *exc_info: Any) -> bool | None:
+        suppressed: bool | None = self._block.__exit__(*exc_info)
+        return suppressed
+
+    def _open(self, statement: str) -> Any:
+        """The session wrapped so that leaving the wrapper closes it only when
+        it was opened here."""
+        if self._block is not None:
+            raise RuntimeError("write transaction(...) in each `with`: one call runs one block")
+        borrowed = hasattr(self._sessions, "commit")
+        session = self._sessions if borrowed else self._sessions()
+        needed = "async with" if inspect.iscoroutinefunction(session.commit) else "with"
+        if statement != needed:
+            raise TypeError(
+                f"use `{needed} transaction(...)` for a {type(session).__name__}, not `{statement}`"
+            )
+        return contextlib.nullcontext(session) if borrowed else session
+
+
+@contextlib.asynccontextmanager
+async def _async_transaction(opened: Any) -> AsyncIterator[Any]:
+    async with opened as session:
+        token = bind_session(session)
+        try:
+            yield session
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+        finally:
+            unbind_session(token)
+
+
+@contextlib.contextmanager
+def _sync_transaction(opened: Any) -> Iterator[Any]:
+    with opened as session:
+        token = bind_session(session)
+        try:
+            yield session
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
+        finally:
+            unbind_session(token)
 
 
 # Module-level state. Bound during configure().
@@ -1014,6 +1199,7 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                 event=event, listener_name=publication.listener, publication=publication
             )
 
+        in_listener = _rt._in_listener.set(True)
         try:
             await handler(event)
         except Exception as exc:
@@ -1032,6 +1218,8 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                     exception=exc,
                 )
             return
+        finally:
+            _rt._in_listener.reset(in_listener)
 
         try:
             await _complete(publication)
@@ -2069,5 +2257,6 @@ __all__ = [
     "shutdown",
     "start",
     "status",
+    "transaction",
     "unbind_session",
 ]
