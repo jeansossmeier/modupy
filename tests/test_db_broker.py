@@ -24,9 +24,11 @@ Covered:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -37,6 +39,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -61,7 +64,7 @@ from modulith.adapters.db_broker import (
     _create_engine,
     _delivery_message_id,
     _is_already_exists,
-    _is_pg_namespace_unique_race,
+    _is_pg_catalog_unique_race,
     _is_sqlite_locked,
     _is_sqlite_url,
     _make_db_consumer,
@@ -4264,6 +4267,7 @@ class _FakeMySQLConnection:
     def __init__(self, engine: _FakeMySQLEngine) -> None:
         self._engine = engine
         self._in_transaction = False
+        self.invalidated = False
 
     async def __aenter__(self) -> _FakeMySQLConnection:
         self._engine.checked_out += 1
@@ -5116,11 +5120,16 @@ def test_pg_namespace_unique_race_classifier_is_exact() -> None:
         )(),
     )
 
-    assert _is_pg_namespace_unique_race(namespace_race) is True
-    assert _is_pg_namespace_unique_race(wrapped_namespace_race) is True
-    assert _is_pg_namespace_unique_race(other_constraint) is False
-    assert _is_pg_namespace_unique_race(other_code) is False
-    assert _is_pg_namespace_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
+    assert _is_pg_catalog_unique_race(namespace_race) is True
+    assert _is_pg_catalog_unique_race(wrapped_namespace_race) is True
+    for index in ("pg_type_typname_nsp_index", "pg_class_relname_nsp_index"):
+        table_race = type(
+            "UniqueViolation", (Exception,), {"sqlstate": "23505", "constraint_name": index}
+        )()
+        assert _is_pg_catalog_unique_race(IntegrityError("s", {}, table_race)) is True
+    assert _is_pg_catalog_unique_race(other_constraint) is False
+    assert _is_pg_catalog_unique_race(other_code) is False
+    assert _is_pg_catalog_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
 
 
 async def test_ensure_schema_reconciles_postgres_namespace_unique_race() -> None:
@@ -6474,6 +6483,261 @@ async def test_drop_group_with_targets_removes_only_those_targets(engine: Any) -
 
 
 # ---------------------------------------------------------------------------
+# Server-database transactions: retry only what the server rolled back
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedTransactionEngine:
+    """A server-database engine whose transactions fail where the test says.
+
+    ``statement_errors`` are raised by the operation's statement, one per
+    transaction, and ``commit_errors`` when the transaction commits.
+    """
+
+    def __init__(
+        self,
+        dialect: str,
+        *,
+        statement_errors: tuple[Exception, ...] = (),
+        commit_errors: tuple[Exception, ...] = (),
+    ) -> None:
+        self.dialect = SimpleNamespace(name=dialect)
+        self.statement_errors = list(statement_errors)
+        self.commit_errors = list(commit_errors)
+        self.begins = 0
+        self.committed: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def begin(self) -> Any:
+        self.begins += 1
+        yield self
+        if self.commit_errors:
+            raise self.commit_errors.pop(0)
+        self.committed.append("row")
+
+    async def insert(self) -> str:
+        if self.statement_errors:
+            raise self.statement_errors.pop(0)
+        return "ok"
+
+
+def _mysql_error(code: int, *, lost: bool = False) -> Exception:
+    from sqlalchemy.exc import OperationalError
+
+    return OperationalError("stmt", {}, Exception(code, "text"), connection_invalidated=lost)
+
+
+def _postgres_error(sqlstate: str) -> Exception:
+    from sqlalchemy.exc import DBAPIError
+
+    return DBAPIError("stmt", {}, type("PgError", (Exception,), {"sqlstate": sqlstate})())
+
+
+@pytest.mark.parametrize(
+    ("dialect", "script"),
+    [
+        ("mysql", {"statement_errors": (_mysql_error(1213), _mysql_error(1213))}),
+        ("mysql", {"commit_errors": (_mysql_error(1213),)}),
+        ("postgresql", {"statement_errors": (_postgres_error("40P01"),)}),
+        ("postgresql", {"commit_errors": (_postgres_error("40001"),)}),
+        ("mysql", {"statement_errors": (_mysql_error(2013, lost=True),)}),
+    ],
+    ids=["deadlock", "deadlock-at-commit", "pg-deadlock", "pg-serialization", "idle-connection"],
+)
+async def test_a_transaction_the_server_rolled_back_is_run_again(
+    dialect: str, script: dict[str, Any]
+) -> None:
+    engine = _ScriptedTransactionEngine(dialect, **script)
+    broker = DatabaseBroker(engine=engine)
+    failures = sum(len(errors) for errors in script.values())
+
+    assert await broker._write(lambda conn: conn.insert()) == "ok"
+
+    assert engine.begins == failures + 1
+    assert engine.committed == ["row"]
+
+
+@pytest.mark.parametrize(
+    ("script", "why"),
+    [
+        ({"commit_errors": (_mysql_error(2013, lost=True),)}, "may have committed"),
+        ({"statement_errors": (_mysql_error(1205),)}, "already waited for the lock"),
+        ({"statement_errors": (_mysql_error(1146),)}, "fails the same way again"),
+    ],
+)
+async def test_a_transaction_that_may_have_committed_or_cannot_succeed_runs_once(
+    script: dict[str, Any], why: str
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    engine = _ScriptedTransactionEngine("mysql", **script)
+
+    with pytest.raises(OperationalError):
+        await DatabaseBroker(engine=engine)._write(lambda conn: conn.insert())
+
+    assert engine.begins == 1, why
+
+
+async def test_a_transaction_that_keeps_deadlocking_gives_up() -> None:
+    from sqlalchemy.exc import OperationalError
+
+    errors = tuple(_mysql_error(1213) for _ in range(99))
+    engine = _ScriptedTransactionEngine("mysql", statement_errors=errors)
+
+    with pytest.raises(OperationalError):
+        await DatabaseBroker(engine=engine)._write(lambda conn: conn.insert())
+
+    assert engine.begins == _SQLITE_BUSY_MAX_RETRIES
+
+
+# ---------------------------------------------------------------------------
+# A database server that stops answering
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def unanswering_broker(monkeypatch: Any) -> DatabaseBroker:
+    """A broker whose Postgres server accepts a transaction and then says nothing."""
+    import modulith.adapters.db_broker as db_broker_module
+
+    monkeypatch.setattr(db_broker_module, "_SERVER_CALL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(db_broker_module, "_CLAIM_TIMEOUT_FACTOR", 1.0)
+    engine: Any = _BlockedEngine("postgresql")
+    engine.url = make_url("postgresql+asyncpg://app:s3cret@db.internal/shop?password=s3cret")
+    broker = DatabaseBroker(engine=engine)
+    broker._schema_ready = True
+    return broker
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda b: b.publish("t", b"{}", {"event_type": "t"}),
+        lambda b: b.ack("r1", consumer_name="c1"),
+        lambda b: b.fail("r1", "boom", consumer_name="c1", max_attempts=3),
+        lambda b: b.dead_letter("r1", "boom", consumer_name="c1"),
+        lambda b: b.renew_claims(["r1"], consumer_name="c1"),
+        lambda b: b.release_claims(["r1"], consumer_name="c1"),
+        lambda b: b.release_interrupted_claims(["r1"], consumer_name="c1"),
+        lambda b: b.touch_subscriptions(["t"], "g"),
+        lambda b: b.claim_batch("g", batch_size=1, consumer_name="c1", reclaim_stale_seconds=0.05),
+    ],
+    ids=[
+        "publish",
+        "ack",
+        "fail",
+        "dead_letter",
+        "renew_claims",
+        "release_claims",
+        "release_interrupted_claims",
+        "touch_subscriptions",
+        "claim_batch",
+    ],
+)
+async def test_a_call_the_database_never_answers_times_out_naming_it(
+    unanswering_broker: DatabaseBroker, call: Any
+) -> None:
+    task = await _settled(call(unanswering_broker), "a call to a frozen server")
+
+    with pytest.raises(TimeoutError) as raised:
+        task.result()
+
+    assert str(raised.value) == (
+        "the database at postgresql+asyncpg://app:***@db.internal/shop?password=*** "
+        "did not answer within 0.05s"
+    )
+
+
+async def test_the_first_call_of_a_process_times_out_on_a_frozen_server(
+    unanswering_broker: DatabaseBroker,
+) -> None:
+    unanswering_broker._schema_ready = False
+
+    task = await _settled(
+        unanswering_broker.publish("t", b"{}", {"event_type": "t"}), "creating the tables"
+    )
+
+    with pytest.raises(TimeoutError, match=r"did not answer within 0\.05s"):
+        task.result()
+
+
+async def test_reclaim_stale_seconds_raises_the_time_a_call_may_take() -> None:
+    def limit(options: dict[str, Any]) -> float:
+        engine = _BlockedEngine("postgresql")
+        return DatabaseBroker(engine=engine, engine_options=options)._call_timeout_s
+
+    assert limit({}) == limit({"reclaim_stale_seconds": 5}) == 60.0
+    assert limit({"reclaim_stale_seconds": 300}) == 300.0
+    # A process that only publishes starts with a value its consumers reject.
+    assert limit({"reclaim_stale_seconds": "soon"}) == 60.0
+
+
+# ---------------------------------------------------------------------------
+# SQLite: one process's own writes take turns
+# ---------------------------------------------------------------------------
+
+
+async def test_a_burst_of_publishes_waits_for_its_turn_past_the_lock_budget(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """The budget is for a lock another process holds. Queueing behind this
+    process's own writes must not spend it, or a burst drops its tail."""
+    import modulith.adapters.db_broker as db_broker_module
+
+    broker = DatabaseBroker(url=f"sqlite+aiosqlite:///{tmp_path / 'burst.db'}")
+    try:
+        await broker.subscribe(["t"], "g")
+        monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.25)
+        monkeypatch.setattr(db_broker_module, "_SQLITE_TURN_TIMEOUT_S", 120.0)
+
+        results = await asyncio.gather(
+            *(broker.publish("t", b"{}", {"event_type": "t"}) for _ in range(300)),
+            return_exceptions=True,
+        )
+
+        assert [r for r in results if r is not None] == []
+        assert await broker.group_backlog() == {"g": 300}
+    finally:
+        await broker.close()
+
+
+async def test_a_write_that_never_gets_its_turn_says_what_to_use_instead(monkeypatch: Any) -> None:
+    import modulith.adapters.db_broker as db_broker_module
+
+    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 60.0)
+    monkeypatch.setattr(db_broker_module, "_SQLITE_TURN_TIMEOUT_S", 0.05)
+    engine = _BlockedEngine()
+    broker = DatabaseBroker(engine=engine)
+
+    async def op(_conn: Any) -> None:
+        pytest.fail("neither write may enter its operation")
+
+    first = asyncio.create_task(broker._write(op))
+    await engine.entered.wait()
+    try:
+        task = await _settled(broker._write(op), "a write waiting for its turn")
+        with pytest.raises(TimeoutError, match=r'busy with earlier writes.*broker = "shm"'):
+            task.result()
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+async def test_a_blocked_sqlite_write_names_the_lock_it_waited_for(monkeypatch: Any) -> None:
+    import modulith.adapters.db_broker as db_broker_module
+
+    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.05)
+
+    async def op(_conn: Any) -> None:
+        pytest.fail("a blocked transaction must not enter the operation")
+
+    task = await _settled(DatabaseBroker(engine=_BlockedEngine())._write(op), "a blocked write")
+
+    with pytest.raises(TimeoutError, match=r"did not get its lock within 0\.05s"):
+        task.result()
+
+
+# ---------------------------------------------------------------------------
 # Terminal rows age from the moment they became terminal
 # ---------------------------------------------------------------------------
 
@@ -6519,3 +6783,128 @@ async def test_prune_by_count_keeps_the_rows_that_finished_last(engine: Any) -> 
     assert await broker.prune(retention_count=1) == 1
 
     assert [entry.id for entry in await broker.list_dead_letters()] == ["old"]
+
+
+async def test_a_stored_publish_removes_a_bounded_number_of_expired_messages(
+    engine: Any, monkeypatch: Any
+) -> None:
+    import modulith.adapters.db_broker as db_broker_module
+
+    monkeypatch.setattr(db_broker_module, "_RETAINED_ID_CHUNK", 2)
+    broker = DatabaseBroker(engine=engine, no_subscriber_policy="store")
+    await broker._ensure_schema()
+    retained, _ = db_broker_module._retained_tables()
+    long_ago = datetime.now(UTC) - timedelta(days=2)
+    async with engine.begin() as conn:
+        await conn.execute(
+            retained.insert(),
+            [
+                {
+                    "id": f"expired-{i}",
+                    "target": "t",
+                    "event_type": "t",
+                    "payload": b"{}",
+                    "headers": None,
+                    "created_at": long_ago,
+                    "expires_at": long_ago,
+                }
+                for i in range(5)
+            ],
+        )
+
+    async def left() -> int:
+        from sqlalchemy import func, select
+
+        async with engine.connect() as conn:
+            query = select(func.count()).where(retained.c.id.like("expired-%"))
+            return int((await conn.execute(query)).scalar_one())
+
+    remaining = []
+    for _ in range(3):
+        await broker.publish("t", b"{}", {"event_type": "t"})
+        remaining.append(await left())
+
+    assert remaining == [3, 1, 0]
+
+
+# ---------------------------------------------------------------------------
+# A url the broker cannot use
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "says"),
+    [
+        ("notaurl", "is not a database URL"),
+        ("postgresql+asyncpg://app:s3cret@db:port/shop", "is not a database URL"),
+        ("postgres://app:s3cret@db/shop", "Use postgresql+asyncpg://"),
+        ("sqlite:///broker.db", "Use sqlite+aiosqlite://"),
+        ("mysql+pymysql://app:s3cret@db/shop?password=s3cret", "Use mysql+aiomysql://"),
+        ("mysql+nodriver://app:s3cret@db/shop", "Use mysql+aiomysql://"),
+        ("nosuchdb://app:s3cret@db/shop", "Use one of mariadb+aiomysql"),
+    ],
+)
+def test_an_unusable_url_names_the_setting_and_the_fix_but_no_password(url: str, says: str) -> None:
+    from modulith import ConfigurationError
+
+    with pytest.raises(ConfigurationError) as raised:
+        DatabaseBroker(url=url)
+
+    message = str(raised.value)
+    assert "[tool.modulith.broker_options].url or MODULITH_BROKER_URL" in message
+    assert says in message
+    assert "s3cret" not in message
+
+
+def test_a_missing_driver_names_the_extra(monkeypatch: Any) -> None:
+    from modulith import ConfigurationError
+
+    monkeypatch.setitem(sys.modules, "asyncpg", None)
+
+    with pytest.raises(ConfigurationError, match=r"pip install 'modupy\[database\]'") as raised:
+        DatabaseBroker(url="postgresql+asyncpg://app:s3cret@db/shop")
+
+    assert "s3cret" not in str(raised.value)
+
+
+@pytest.mark.parametrize("url", ["sqlite+aiosqlite:///broker.db", None])
+def test_selecting_the_broker_without_sqlalchemy_names_the_extra(
+    make_fake_app: Any, monkeypatch: Any, url: str | None
+) -> None:
+    from modulith import ConfigurationError, configure
+
+    make_fake_app({"orders": ""})
+    for name in [n for n in sys.modules if n.partition(".")[0] == "sqlalchemy"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "sqlalchemy", None)
+    options = {} if url is None else {"url": url}
+    configure(package="fakeapp", topology="processes", broker="database", broker_options=options)
+
+    with pytest.raises(ConfigurationError, match=r"pip install 'modupy\[database\]'"):
+        _runtime.ensure_bootstrapped()
+
+
+async def test_ensure_schema_waits_for_a_peer_that_is_still_creating_the_tables() -> None:
+    from sqlalchemy.exc import OperationalError
+
+    class _BusyPeerEngine(_SequencedSchemaEngine):
+        """MySQL while another process runs its CREATE TABLE statements."""
+
+        def __init__(self) -> None:
+            super().__init__([])
+            self.dialect = SimpleNamespace(name="mysql")
+            self.refusals = 6
+
+        def begin(self) -> _RaceBegin:
+            if self.refusals:
+                self.refusals -= 1
+                raise OperationalError(
+                    "SHOW", {}, Exception(1684, "skipped since its definition is being modified")
+                )
+            return super().begin()
+
+    broker = DatabaseBroker(engine=_BusyPeerEngine())
+
+    await broker._ensure_schema()
+
+    assert broker._schema_ready is True

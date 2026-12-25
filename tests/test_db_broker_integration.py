@@ -21,6 +21,8 @@ mysql, postgres and sqlite".
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -1379,3 +1381,251 @@ async def test_concurrent_retry_dead_letters_redelivers_each_dead_row_once(
     assert sorted(claimed) == sorted(dead_ids)  # each re-delivered exactly once
     done = await _message_row(pg_broker._engine, "done-0")
     assert done is not None and done.status == "done"
+
+
+# ---------------------------------------------------------------------------
+# Brokers built from a url, whose engine (isolation level, pool) is the broker's
+# own, as an application configured with a url gets them
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def connect(broker_engine: Any) -> AsyncIterator[Callable[..., DatabaseBroker]]:
+    """Build url brokers on ``broker_engine``'s tables; ``url`` may reroute them."""
+    translate = broker_engine.get_execution_options().get("schema_translate_map") or {}
+    options = {"schema": translate[None]} if translate else {}
+    brokers: list[DatabaseBroker] = []
+
+    def build(url: Any = None, **kwargs: Any) -> DatabaseBroker:
+        broker = DatabaseBroker(url=url or broker_engine.url, engine_options=options, **kwargs)
+        brokers.append(broker)
+        return broker
+
+    try:
+        yield build
+    finally:
+        await asyncio.gather(*(broker.close() for broker in brokers))
+
+
+async def test_concurrent_publishes_claims_and_acks_neither_fail_nor_lose_an_event(
+    connect: Callable[..., DatabaseBroker], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Every publish here inserts rows between the ones the consumers claim and
+    delete, which deadlocks when those statements also lock the gaps."""
+    publishers, events_each, concurrent = 3, 80, 6
+    groups = ("g-orders", "g-billing")
+    received: dict[str, list[str]] = {group: [] for group in groups}
+    serializer = JsonEventSerializer(allowed_event_types=[WidgetCreated])
+
+    def consumer(group: str, name: str) -> DatabaseConsumer:
+        async def listener(widget: WidgetCreated) -> None:
+            received[group].append(widget.name)
+
+        bus = InMemoryEventBus()
+        bus.register(WidgetCreated, listener)
+        return DatabaseConsumer(
+            broker=connect(),
+            bus=bus,
+            serializer=serializer,
+            consumer_name=name,
+            group=group,
+            targets=[_TARGET],
+            reclaim_stale_seconds=300.0,
+        )
+
+    async def publish_all(broker: DatabaseBroker, publisher: int) -> None:
+        gate = asyncio.Semaphore(concurrent)
+
+        async def publish(number: int) -> None:
+            async with gate:
+                payload = serializer.serialize(WidgetCreated(name=f"{publisher}-{number}"))
+                await broker.publish(_TARGET, payload, {"event_type": _EVENT_TYPE})
+
+        await asyncio.gather(*(publish(number) for number in range(events_each)))
+
+    consumers = [consumer(group, f"{group}:{n}") for group in groups for n in range(2)]
+    for started in consumers:
+        await started.start()
+    try:
+        await asyncio.gather(*(publish_all(connect(), n) for n in range(publishers)))
+        async with asyncio.timeout(240):
+            while any(len(names) < publishers * events_each for names in received.values()):
+                await asyncio.sleep(0.05)
+    finally:
+        for started in consumers:
+            await started.stop()
+
+    expected = sorted(f"{p}-{n}" for p in range(publishers) for n in range(events_each))
+    assert {group: sorted(names) for group, names in received.items()} == {
+        group: expected for group in groups
+    }
+    assert await connect().group_backlog() == dict.fromkeys(groups, 0)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+async def _close_all_connections_to_the_database(engine: Any) -> int:
+    """What a server's idle timeout, a failover or a firewall does to a pool."""
+    from sqlalchemy import text
+
+    async with engine.connect() as conn:
+        if engine.dialect.name == "postgresql":
+            result = await conn.execute(
+                text(
+                    "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+                )
+            )
+            return int(result.scalar_one())
+        ids = await conn.execute(
+            text(
+                "SELECT id FROM information_schema.processlist "
+                "WHERE db = DATABASE() AND id <> CONNECTION_ID()"
+            )
+        )
+        peers = [int(row[0]) for row in ids]
+        for peer in peers:
+            await conn.execute(text(f"KILL {peer}"))
+        return len(peers)
+
+
+async def test_publish_succeeds_after_the_server_closed_every_pooled_connection(
+    connect: Callable[..., DatabaseBroker], broker_engine: Any
+) -> None:
+    broker = connect()
+    await broker.subscribe([_TARGET], "g")
+    await asyncio.gather(
+        *(broker.publish(_TARGET, b"{}", {"event_type": _EVENT_TYPE}) for _ in range(5))
+    )
+
+    assert await _close_all_connections_to_the_database(broker_engine) >= 1
+    await asyncio.gather(
+        *(broker.publish(_TARGET, b"{}", {"event_type": _EVENT_TYPE}) for _ in range(5))
+    )
+
+    assert await broker.group_backlog() == {"g": 10}
+
+
+async def test_workers_starting_together_on_an_empty_database_all_start(
+    connect: Callable[..., DatabaseBroker], broker_engine: Any
+) -> None:
+    metadata, _, _ = broker_schema()
+    for _deploy in range(3):
+        async with broker_engine.begin() as conn:
+            await conn.run_sync(metadata.drop_all)
+        brokers = [connect() for _ in range(6)]
+
+        await asyncio.gather(
+            *(broker.subscribe([_TARGET], f"g-{n}") for n, broker in enumerate(brokers))
+        )
+
+        assert await brokers[0].subscribed_groups() == {f"g-{n}" for n in range(6)}
+
+
+class _FreezableProxy:
+    """A TCP relay to the database that can stop passing bytes without closing."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self._address = (host, port)
+        self._tasks: set[asyncio.Task[None]] = set()
+        self.answering = asyncio.Event()
+        self.answering.set()
+
+    async def __aenter__(self) -> _FreezableProxy:
+        self._server = await asyncio.start_server(self._relay, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        self._server.close()
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def _relay(
+        self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
+    ) -> None:
+        server_reader, server_writer = await asyncio.open_connection(*self._address)
+        for reader, writer in ((client_reader, server_writer), (server_reader, client_writer)):
+            task = asyncio.create_task(self._copy(reader, writer))
+            self._tasks.add(task)
+
+    async def _copy(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while data := await reader.read(65536):
+                await self.answering.wait()
+                writer.write(data)
+                await writer.drain()
+        except ConnectionError:
+            pass  # either side hung up
+        finally:
+            writer.close()
+
+
+async def test_a_frozen_server_fails_the_publish_and_a_thawed_one_takes_the_next(
+    connect: Callable[..., DatabaseBroker], broker_engine: Any
+) -> None:
+    url = broker_engine.url
+    default_port = 5432 if broker_engine.dialect.name == "postgresql" else 3306
+    async with _FreezableProxy(url.host, url.port or default_port) as proxy:
+        broker = connect(url.set(host="127.0.0.1", port=proxy.port))
+        await broker.subscribe([_TARGET], "g")
+        await broker.publish(_TARGET, b"{}", {"event_type": _EVENT_TYPE})
+
+        broker._call_timeout_s = 1.0
+        proxy.answering.clear()
+        async with asyncio.timeout(60):  # only turns a hang into a failure
+            with pytest.raises(TimeoutError, match="did not answer within 1s") as raised:
+                await broker.publish(_TARGET, b"{}", {"event_type": _EVENT_TYPE})
+            fresh = connect(url.set(host="127.0.0.1", port=proxy.port))
+            fresh._call_timeout_s = 1.0
+            with pytest.raises(TimeoutError, match="did not answer within 1s"):
+                await fresh.has_schema()
+        assert f":{url.password}@" not in str(raised.value)
+
+        proxy.answering.set()
+        broker._call_timeout_s = 60.0
+        await broker.publish(_TARGET, b"{}", {"event_type": _EVENT_TYPE})
+
+        assert (await broker.group_backlog())["g"] >= 2
+
+        proxy.answering.clear()
+        async with asyncio.timeout(60):
+            await broker.close()
+
+
+async def test_a_mysql_server_logging_statements_still_takes_every_publish(
+    mysql_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Such a server refuses writes under READ COMMITTED, the broker's isolation."""
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    admin = create_async_engine(mysql_url, isolation_level="AUTOCOMMIT")
+    async with admin.connect() as conn:
+        before = (await conn.execute(text("SELECT @@GLOBAL.binlog_format"))).scalar_one()
+        try:
+            await conn.execute(text("SET GLOBAL binlog_format = 'STATEMENT'"))
+        except OperationalError as exc:
+            await admin.dispose()
+            pytest.skip(f"cannot change binlog_format on this server: {exc.orig}")
+    broker = DatabaseBroker(url=mysql_url)
+    try:
+        await broker.subscribe([_TARGET], "g")
+        for _ in range(20):
+            await broker.publish(_TARGET, b"{}", {"event_type": _EVENT_TYPE})
+        rows = await broker.claim_batch("g", batch_size=20, consumer_name="c1")
+        assert len(rows) == 20
+        async with broker.engine.connect() as conn:
+            level = (await conn.execute(text("SELECT @@transaction_isolation"))).scalar_one()
+        assert level == "REPEATABLE-READ"
+        warnings = [r for r in caplog.records if "binlog_format=STATEMENT" in r.getMessage()]
+        assert len(warnings) == 1
+    finally:
+        metadata, _, _ = broker_schema()
+        async with broker.engine.begin() as conn:
+            await conn.run_sync(metadata.drop_all)
+        await broker.close()
+        async with admin.connect() as conn:
+            await conn.execute(text(f"SET GLOBAL binlog_format = '{before}'"))
+        await admin.dispose()

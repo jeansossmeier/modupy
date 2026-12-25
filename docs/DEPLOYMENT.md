@@ -633,14 +633,19 @@ This has two consequences:
 
 modupy logs one warning the first time a call arrives from a second loop.
 
+**SQLite writes one event at a time.** A burst of `publish()` calls in one
+process queues, and each call waits up to 30 seconds for its turn. A longer queue
+fails with `TimeoutError: the SQLite database broker is still busy with earlier
+writes`. For a sustained load use the `shm` broker, Postgres or MySQL.
+
 The database broker needs `FOR UPDATE SKIP LOCKED` to claim messages: MySQL
 8.0.1 or newer, or MariaDB 10.6 or newer. A consumer connected to an older
 server fails at startup with a `ConfigurationError` that prints the server's
 `SELECT VERSION()` string unchanged, with both minimums. The gate trusts
 that string alone and has no override: a fork or vendor build whose string
 the check cannot read as a supported release is refused even when the server
-supports the clause. There is no unlocked fallback, because under InnoDB's
-REPEATABLE READ two consumers would claim the same rows.
+supports the clause. There is no unlocked fallback, because two consumers
+would claim the same rows.
 
 **Configuration:**
 
@@ -753,6 +758,20 @@ URL both commands connect through `psycopg`, which the `postgres` extra
 installs (`pip install 'modupy[postgres]'`). Offline `--sql` output has no
 connection to inspect and skips nothing, so apply it only to a database
 without those objects, as described above.
+
+**Transactions.** The broker's own connections run in READ COMMITTED, whatever
+the server's default is, and a transaction the server rolls back for a deadlock is
+run again, so neither needs any setting. A MySQL server that logs its binary log
+as statements (`binlog_format=STATEMENT`) refuses writes under READ COMMITTED. The
+broker then keeps REPEATABLE READ and logs a WARNING, because publishes and
+consumers deadlock under load there and only the retry hides it. Set
+`binlog_format=ROW`, the default since MySQL 5.7.7.
+
+**A server that stops answering.** A frozen server or a dropped network path gives
+no error by itself, so the broker limits each wait. A direct `publish()` raises
+`TimeoutError: the database at ... did not answer within 60s`. The limit is
+`reclaim_stale_seconds` when you set that above 60. Connections that the server or
+a firewall closed while they were idle are replaced without an error.
 
 **Role privileges.** On first use the broker creates any missing table and adds
 a missing `broker_message.dispatch_started` column to a table an older build
