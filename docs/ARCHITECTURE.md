@@ -679,6 +679,20 @@ broker) are untrusted input: `JsonEventSerializer` takes an
 `allowed_event_types` allowlist and rejects anything else before resolving a
 class.
 
+The annotations of an event class are its schema: they say what each JSON value
+is read back as. `JsonEventSerializer.serialize` reads its own bytes back before
+it returns them, so an event no listener could ever receive raises `TypeError`
+in the publisher, inside the transaction that would have stored it, instead of
+becoming a dead letter. An event that reads back as something else (a `datetime`
+under `Any` comes back as a `str`) is published, with one WARNING per field. In
+one process without the outbox nothing is serialized, so neither check runs
+there; a test that calls `serialize` runs both.
+
+The writer and the reader of an event can be different versions of the
+application, during a rolling deploy or after a rollback. A stored field the
+event class does not declare is therefore left out with a WARNING, and a missing
+one takes its default. SPEC §4.2 has the complete rules.
+
 ---
 
 ## 8. Cross-process delivery

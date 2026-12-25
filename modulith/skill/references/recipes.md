@@ -149,7 +149,7 @@ def test_shipping_an_order_publishes_order_shipped(scenario: Scenario) -> None:
 ```
 
 - Put on the event what listeners will need (ids and plain values), so they never call back into the publisher. From sync code use `publish_sync(event)` from `modulith`.
-- To change an existing event, add fields with a default. Removing or renaming a field breaks events already stored by the outbox or a broker.
+- To change an existing event, add fields with a default: older processes ignore a field they do not declare, so a rolling deploy and a rollback keep delivering. Removing or renaming a field breaks events already stored by the outbox or a broker, and so does a new field on a dataclass nested in an event while older processes still run.
 - With the outbox on, publish inside the bound database session: [outbox.md](outbox.md).
 
 ## 4. Add a listener

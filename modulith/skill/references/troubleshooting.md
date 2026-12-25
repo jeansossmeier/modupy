@@ -212,12 +212,12 @@ The same applies to exception handlers (the route answers 500 instead of your ma
 ## An event will not serialize
 
 ```text
-TypeError: cannot JSON-serialize Customer in event payload
+TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form. Publish str, int, float, ...
 ```
 
 - **When:** at `publish()`, as soon as the event has to leave the process or be stored: under the process topology, or with the outbox on. In one process with the memory outbox the same event worked, because nothing serialized it. In a route the caller sees a 500.
-- **Cause:** a field holds something JSON cannot carry: an ORM model, a custom class, `bytes`. Allowed: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, nested dataclasses, and `list`, `tuple`, `set`, `frozenset` or `dict` of those.
-- **Fix:** carry ids and plain values in the event, and let the listener load the rest. Prove it in a test:
+- **Cause:** the named field holds something JSON cannot carry (an ORM model, a custom class, `bytes`), or a value its annotation cannot read back: `it is annotated date and holds a value of type datetime`. Allowed: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, nested dataclasses, and `list`, `tuple`, `set`, `frozenset` or `dict` of those.
+- **Fix:** carry ids and plain values in the event, annotated with the types they have, and let the listener load the rest. Prove it in a test:
 
   ```python
   from modulith.serializers import JsonEventSerializer
@@ -230,7 +230,7 @@ TypeError: cannot JSON-serialize Customer in event payload
   assert serializer.deserialize(data, "myapp.contracts.events.OrderCreated") == event
   ```
 
-Related messages: `cannot JSON-serialize dict key of type ... in event payload` (use `str`, numbers, dates, UUIDs or enums as keys); `... payload is N bytes, exceeding max_payload_bytes=16777216` (the event is too big: send an id, not the data); `undeserializable message ...` in a worker (the consumer could not rebuild the event, usually because publisher and consumer run different versions of the contracts).
+Related messages: `a dict key of type ... has no JSON form` (use `str`, numbers, dates, UUIDs or enums as keys); `no listener could rebuild it from its stored fields` (the class has its own `__init__` that does not take every attribute it sets: make it a dataclass); the WARNING `... holds a value of type datetime, but listeners receive str once the event is stored or sent to a broker` (the field is annotated `Any`, or its type is imported under `if TYPE_CHECKING:`: annotate the real type and import it normally); the WARNING `ignored stored field(s) this version of the class does not declare` (a newer version of the application stored the event: expected during a rolling deploy or after a rollback); `... payload is N bytes, exceeding max_payload_bytes=16777216` (the event is too big: send an id, not the data); `undeserializable message ...` in a worker (the consumer could not rebuild the event, usually because publisher and consumer run different versions of the contracts).
 
 ## "database is locked" on SQLite
 
