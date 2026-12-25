@@ -20,8 +20,10 @@ executors that run a runbook import them from here.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import difflib
+import functools
 import http.client
 import json
 import os
@@ -784,6 +786,53 @@ def _exit_status(process: subprocess.Popen[bytes]) -> int | None:
     return None if result is None else result.si_status
 
 
+# Reads "+command" and "-command" lines, and runs the commands left when the test
+# process is gone, however it ended.
+_REAPER = """
+import subprocess, sys
+left = {}
+for line in sys.stdin:
+    if line[0] == "+":
+        left[line[1:]] = None
+    else:
+        left.pop(line[1:], None)
+for command in left:
+    subprocess.run(command, shell=True, stderr=subprocess.DEVNULL)
+"""
+
+
+@functools.cache
+def _reaper() -> subprocess.Popen[bytes]:
+    reaper = subprocess.Popen(
+        [sys.executable, "-c", _REAPER], stdin=subprocess.PIPE, start_new_session=True
+    )
+    atexit.register(reaper.communicate)
+    return reaper
+
+
+def _reap(sign: str, command: str) -> None:
+    """Have ``command`` run (``+``), or no longer (``-``), if this process is killed."""
+    stdin = _reaper().stdin
+    assert stdin is not None
+    os.write(stdin.fileno(), f"{sign}{command}\n".encode())
+
+
+def _start_group(command: str, **options: Any) -> subprocess.Popen[bytes]:
+    """``bash -c command`` as the leader of a process group that does not outlive this process."""
+    _reaper()
+    return subprocess.Popen(
+        ["bash", "-c", command],
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        preexec_fn=lambda: _reap("+", _kill_command(os.getpid())),
+        **options,
+    )
+
+
+def _kill_command(pgid: int) -> str:
+    return f"kill -s KILL -- -{pgid}"
+
+
 def _finish(process: subprocess.Popen[bytes], timeout: float) -> int | None:
     """Wait up to ``timeout`` for the group leader, then kill its whole group and reap it.
 
@@ -796,6 +845,7 @@ def _finish(process: subprocess.Popen[bytes], timeout: float) -> int | None:
         status = _exit_status(process)
     with contextlib.suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGKILL)
+    _reap("-", _kill_command(process.pid))
     process.wait()
     return status
 
@@ -824,6 +874,7 @@ def _stop_group(process: subprocess.Popen[bytes], wait: float) -> None:
     if _group_alive(process.pid):
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
+    _reap("-", _kill_command(process.pid))
     process.wait()
 
 
@@ -836,14 +887,8 @@ def _run_shell(
     process group is killed when it ends. The exit code is ``None`` after ``timeout``.
     """
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        process = subprocess.Popen(
-            ["bash", "-c", command],
-            cwd=cwd,
-            env=dict(env),
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=out if merge else err,
-            start_new_session=True,
+        process = _start_group(
+            command, cwd=cwd, env=dict(env), stdout=out, stderr=out if merge else err
         )
         code = _finish(process, timeout)
         texts = []
@@ -994,6 +1039,11 @@ class Runbook:
     def run_section(self, position: int) -> None:
         section = self.sections[position]
         first = sum(len(earlier.steps) for earlier in self.sections[:position])
+        compose_down = (
+            f"docker compose -p {self.env['COMPOSE_PROJECT_NAME']} down -v --remove-orphans"
+        )
+        if _has_docker_step(section.steps):
+            _reap("+", compose_down)
         completed = False
         try:
             for number, step in enumerate(section.steps, start=first):
@@ -1005,6 +1055,7 @@ class Runbook:
             finally:
                 if _has_docker_step(section.steps):
                     self._compose_down()
+                    _reap("-", compose_down)
 
     def _fail(self, command: Command, reason: str) -> NoReturn:
         raise RunbookFailure(f"{self.readme}:{command.line}: {reason}\n\n{self.transcript}")
@@ -1069,14 +1120,12 @@ class Runbook:
         self._log.append(f"$ {executed}\n(serve)\n")
         log = self.workdir / f".serve-{len(self.pgids)}.log"
         with log.open("wb") as out:
-            process = subprocess.Popen(
-                ["bash", "-c", executed],
+            process = _start_group(
+                executed,
                 cwd=self.workdir,
                 env={**self.env, "MODULITH_WORKER_PORT_BASE": str(base + 1)},
-                stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
             )
         serve = _Serve(executed, command, process, log, ports, workers)
         self._serves.append(serve)
@@ -2010,6 +2059,39 @@ def _group_gone(pgid: int, seconds: float = 5.0) -> bool:
 
 def _all_gone(runbook: Runbook) -> bool:
     return bool(runbook.pgids) and all(_group_gone(pgid) for pgid in runbook.pgids)
+
+
+def test_a_killed_test_process_takes_what_its_runbook_started_with_it(tmp_path: Path) -> None:
+    steps = (
+        Step("echo $$ > serve.pid; python server.py", serve=True),
+        Step("echo $$ > step.pid; sleep 600"),
+    )
+    readme = _bash(*(f"$ {step.command}" for step in steps))
+    script = tmp_path / "run.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "from test_example_readmes import SERVED, Step, _run\n"
+        f"_run(Path({str(tmp_path)!r}), *{readme!r}, steps={steps!r}, files=SERVED)\n"
+    )
+    pid_files = [tmp_path / "work" / "serve.pid", tmp_path / "work" / "step.pid"]
+    runner = subprocess.Popen(
+        [sys.executable, str(script)],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)},
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not all(path.exists() and path.read_text().strip() for path in pid_files):
+            assert runner.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        os.killpg(runner.pid, signal.SIGKILL)
+        runner.wait()
+
+    left = [pgid for path in pid_files if not _group_gone(pgid := int(path.read_text()), 30)]
+    for pgid in left:
+        os.killpg(pgid, signal.SIGKILL)
+    assert not left
 
 
 def test_a_serve_is_reached_at_its_documented_port_and_its_log_matches_at_stop(
