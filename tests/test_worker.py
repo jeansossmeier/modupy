@@ -2289,7 +2289,7 @@ def test_worker_refuses_durable_outbox_without_a_bound_store(
         ("sqlite+aiosqlite:///{}/w%40.db", "ERROR:    the SQLite file "),
         (
             "nosuchdialect+nosuchdriver://db/app",
-            "ERROR:    outbox_url nosuchdialect+nosuchdriver://",
+            "ERROR:    MODULITH_OUTBOX_URL uses nosuchdialect+nosuchdriver://, which ",
         ),
     ],
 )
@@ -2321,17 +2321,19 @@ def test_worker_refuses_an_outbox_url_its_engine_cannot_use_in_one_line(
         (
             "database",
             "nosuchdialect+nosuchdriver://app:SECa@db/app",
-            "ERROR:    broker URL nosuchdialect+nosuchdriver://***@db/app cannot be used ",
+            "ERROR:    the database broker url ([tool.modulith.broker_options].url or "
+            "MODULITH_BROKER_URL) nosuchdialect+nosuchdriver://***@db/app cannot be used: ",
         ),
         (
             "database",
             "postgresql+nosuchdriver://app:SECa@127.0.0.1/app",
-            "ERROR:    broker URL postgresql+nosuchdriver://***@127.0.0.1/app cannot be used ",
+            "ERROR:    the database broker url ([tool.modulith.broker_options].url or "
+            "MODULITH_BROKER_URL) postgresql+nosuchdriver://***@127.0.0.1/app cannot be used: ",
         ),
         (
             "redis-streams",
             "redis://:SECa[b@127.0.0.1:1/0",
-            "ERROR:    could not bootstrap the application: ValueError: Invalid IPv6 URL. ",
+            "ERROR:    MODULITH_BROKER_URL is not a valid Redis URL: ",
         ),
     ],
 )
@@ -3167,7 +3169,7 @@ async def test_worker_names_a_broker_it_cannot_reach_in_one_line(
     named = [line for line in text.splitlines() if "database broker" in line]
     assert len(named) == 1
     assert named[0].startswith(
-        f"cannot use the database broker at postgresql+asyncpg://app:***@{where}: "
+        f"cannot use the database broker at postgresql+asyncpg://***@{where}: "
     )
 
 
