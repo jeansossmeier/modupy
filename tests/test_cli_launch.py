@@ -162,18 +162,6 @@ def test_help_describes_the_app_argument(command: str) -> None:
     assert "ASGI app, e.g. 'myapp.main:app'" in result.stdout
 
 
-@pytest.mark.parametrize(("flag", "said"), [("--reload", True), ("--no-reload", False)])
-def test_dev_says_that_the_process_topology_does_not_reload(
-    flag: str, said: bool, monkeypatch
-) -> None:
-    monkeypatch.setattr("modulith.cli._run_process_topology", lambda **_: None)
-
-    result = runner.invoke(app, ["dev", "shop.main:app", "--topology", "processes", flag])
-
-    assert result.exit_code == 0, result.output
-    assert ("does not reload on file changes" in result.stderr) is said
-
-
 @pytest.mark.real_process
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
 def test_sigterm_while_the_modules_are_imported_leaves_no_process_behind(tmp_path) -> None:

@@ -2657,7 +2657,11 @@ def audit(
 
     configured = _project_package_dir(_project_root(), cfg.package) if cfg.package else None
     root = path or configured or find_audit_root(Path("."))
-    result = audit_codebase(root, contracts_module=cfg.contracts_module)
+    result = audit_codebase(
+        root,
+        contracts_module=cfg.contracts_module,
+        package=cfg.package if path is None and configured else None,
+    )
     if not result.has_candidates:
         _fail(
             f"no Python packages under {result.audited_root}. Pass the directory whose "

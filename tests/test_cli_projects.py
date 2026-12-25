@@ -140,8 +140,9 @@ def test_a_command_without_a_project_says_where_to_run_it_or_how_to_start_one(
 
     assert result.returncode == 1
     assert result.stderr == (
-        f"error: no pyproject.toml in {tmp_path} or above. Run this from your project folder, "
-        "or start a project with `modulith init myapp`.\n"
+        "error: could not determine the application package. There is no pyproject.toml here or "
+        "above: run this in your project's directory, start a project with `modulith init "
+        "myapp`, or set the MODULITH_PACKAGE environment variable.\n"
     )
 
 
@@ -189,17 +190,17 @@ async def ship(event: object) -> None: ...
 """
 
 
-def test_dev_prints_a_listener_nothing_imports_and_verify_does_not(tmp_path: Path) -> None:
-    """A warning in verify would stop an application that sets strict_boundaries."""
+def test_dev_and_verify_report_a_listener_nothing_imports(tmp_path: Path) -> None:
     _project(tmp_path, {"shop/orders/handlers.py": _LISTENER_FILE})
-    line = "shop/orders/handlers.py defines a @listener, but nothing imports the file"
+    line = "nothing imports shop/orders/handlers.py, so its listener never runs"
 
     dev = _modulith(*_DEV, cwd=tmp_path)
-    verify = _modulith("verify", "--fail-on-warnings", cwd=tmp_path)
+    verify = _modulith("verify", cwd=tmp_path)
 
-    assert f"modulith: {line}" in dev.stderr
-    assert verify.returncode == 0, verify.stdout + verify.stderr
-    assert "listener" not in verify.stdout + verify.stderr
+    assert line in dev.stderr
+    assert "modulith dev " in dev.stdout
+    assert verify.returncode == 1
+    assert line in verify.stdout
 
 
 def test_commands_find_a_package_in_src_that_is_not_installed(tmp_path: Path) -> None:

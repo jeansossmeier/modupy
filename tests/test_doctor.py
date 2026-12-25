@@ -222,7 +222,7 @@ def test_a_check_raising_an_exception_whose_text_cannot_be_produced_is_still_rep
 
     assert check.status == "error"
     raised_at = f"{__file__}:{_raise.__code__.co_firstlineno + 1}"
-    assert check.summary == f"check raised: _UnprintableError(7) ({raised_at})"
+    assert check.summary == f"check raised: _UnprintableError: _UnprintableError(7) ({raised_at})"
 
 
 def test_a_check_raising_an_os_error_keeps_the_file_name_in_its_summary(
@@ -240,7 +240,8 @@ def test_a_check_raising_an_os_error_keeps_the_file_name_in_its_summary(
 
     raised_at = f"{__file__}:{_raise.__code__.co_firstlineno + 1}"
     assert check.summary == (
-        f"check raised: [Errno 13] Permission denied: '.modulith-schemas.json' ({raised_at})"
+        "check raised: PermissionError: [Errno 13] Permission denied: "
+        f"'.modulith-schemas.json' ({raised_at})"
     )
 
 
@@ -262,7 +263,8 @@ def test_doctor_reports_an_unreachable_database_in_one_line(
         result = CliRunner().invoke(app, ["doctor"])
 
     assert result.exit_code == 1, result.output
-    assert "outbox health — check raised: " in result.stdout
+    assert "outbox health — cannot use the outbox database postgresql" in result.stdout
+    assert "TOPSECRET" not in result.output
     logged = [r for r in caplog.records if r.name == "modulith.doctor" and r.exc_info]
     assert [r.levelno for r in logged] == [logging.DEBUG], logged
 
@@ -291,7 +293,8 @@ def test_a_check_s_error_names_where_it_was_raised_and_debug_logging_shows_its_t
         root.setLevel(level)
 
     line = (
-        f"actuator token — check raised: argument of type 'NoneType' is not iterable ({raised_at})"
+        "actuator token — check raised: TypeError: argument of type 'NoneType' is not iterable "
+        f"({raised_at})"
     )
     assert line in quiet.stdout, quiet.stdout
     assert quiet_records == []
@@ -602,20 +605,20 @@ async def ship(event: OrderPlaced) -> None: ...
 """
 
 
-def test_listener_registration_warns_of_a_listener_file_nothing_imports(make_fake_app) -> None:
+def test_listener_registration_reports_a_listener_file_nothing_imports(make_fake_app) -> None:
     """Discovery imports ``__init__.py`` alone, so every command said all is well."""
     make_fake_app({"shipping": ""}, extra_files={"shipping/handlers.py": _LISTENER_FILE})
     configure(package="fakeapp")
 
     check = _check(run_doctor(), "listener registration")
 
-    assert check.status == "warn"
-    assert check.summary == "1 file(s) with a listener that never runs"
-    assert check.details == [
-        "fakeapp/shipping/handlers.py defines a @listener, but nothing imports the file, so the "
-        "listener never runs: add `from fakeapp.shipping import handlers as handlers` at the "
-        "bottom of the __init__.py of fakeapp.shipping"
-    ]
+    assert check.status == "error"
+    assert check.summary == "1 issue(s)"
+    assert (
+        "nothing imports fakeapp/shipping/handlers.py, so its listener never runs"
+        in (check.details[0])
+    )
+    assert "Add `from fakeapp.shipping import handlers as handlers" in check.details[0]
 
 
 @pytest.mark.parametrize(
@@ -646,6 +649,7 @@ def test_listener_registration_warns_of_a_listener_file_nothing_imports(make_fak
             {
                 "shipping/tests/__init__.py": "",
                 "shipping/tests/fakes.py": _LISTENER_FILE,
+                "shipping/tests/test_ship.py": "",
                 "shipping/test_flow.py": _LISTENER_FILE,
             },
             id="test-code",
@@ -653,12 +657,10 @@ def test_listener_registration_warns_of_a_listener_file_nothing_imports(make_fak
         pytest.param(
             "",
             {
-                "shipping/factory.py": "def make():\n    from modulith import listener\n\n"
-                "    @listener\n    async def ship(event: object) -> None: ...\n",
                 "shipping/signals.py": "from blinker import listener\n\n\n"
                 "@listener\ndef ship(event: object) -> None: ...\n",
             },
-            id="no-top-level-modulith-listener",
+            id="listener-of-another-library",
         ),
     ],
 )
@@ -813,12 +815,12 @@ def test_doctor_cli_runs_and_reports(make_fake_app, monkeypatch) -> None:
     assert result.exit_code == 0, result.output
     assert "modulith doctor" in result.output
     assert "boundary health" in result.output
-    assert "no modules discovered" not in result.stderr
+    assert "✓ modules — 2 found: inventory, orders" in result.stdout
 
 
-def test_doctor_cli_warns_when_no_module_is_discovered(make_fake_app, monkeypatch) -> None:
-    """Every check passes vacuously over an app with no discovered module, so
-    the report must not read as a clean bill of health without a warning."""
+def test_doctor_cli_checks_the_modules_of_an_app_with_discovery_off(
+    make_fake_app, monkeypatch
+) -> None:
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     monkeypatch.setenv("MODULITH_AUTO_DISCOVER", "0")
     make_fake_app({"orders": "", "inventory": ""})
@@ -826,7 +828,19 @@ def test_doctor_cli_warns_when_no_module_is_discovered(make_fake_app, monkeypatc
     result = runner.invoke(app, ["doctor"])
 
     assert result.exit_code == 0, result.output
-    assert "no modules discovered under 'fakeapp'" in result.stderr
+    assert "✓ modules — 2 found: inventory, orders" in result.stdout
+
+
+def test_doctor_cli_warns_when_there_is_no_module(make_fake_app, monkeypatch) -> None:
+    """Every check passes vacuously over an app without a module, so the
+    report must not read as a clean bill of health without a warning."""
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({})
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 0, result.output
+    assert "⚠ modules — no modules found, so nothing was checked" in result.stdout
 
 
 def test_doctor_cli_exits_nonzero_on_error(make_fake_app, monkeypatch) -> None:
@@ -1194,7 +1208,7 @@ def test_outbox_health_says_to_run_migrate_for_a_never_migrated_outbox(
     assert result.exit_code == 1, result.output
     lines = [line for line in result.stdout.splitlines() if "outbox health" in line]
     assert len(lines) == 1, result.stdout
-    assert lines[0].startswith("✗ outbox health — the outbox tables in sqlite")
+    assert lines[0].startswith("✗ outbox health — the outbox database sqlite")
     assert "Run `modulith migrate`" in lines[0]
     assert "[SQL:" not in result.stdout
     assert [r for r in caplog.records if r.exc_info] == []
