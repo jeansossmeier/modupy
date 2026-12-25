@@ -99,7 +99,9 @@ def _bootstrap() -> None:
     _runtime.event_bus.register(MailQueued, send_mail)
 
 
-async def _leave_behind(engine: AsyncEngine, count: int, attempts: int = 0) -> None:
+async def _leave_behind(
+    engine: AsyncEngine, count: int, attempts: int = 0, listener: str = "send_mail"
+) -> None:
     """Rows a crashed process committed a moment ago and never delivered."""
     now = datetime.now(UTC)
     rows = [
@@ -107,7 +109,7 @@ async def _leave_behind(engine: AsyncEngine, count: int, attempts: int = 0) -> N
             "id": uuid4(),
             "event_type": f"{__name__}.MailQueued",
             "payload": f'{{"mail_id": {mail_id}}}'.encode(),
-            "listener": f"{__name__}.send_mail",
+            "listener": f"{__name__}.{listener}",
             "published_at": now,
             "attempt_count": attempts,
             "is_dead_lettered": False,
@@ -197,6 +199,37 @@ async def test_rows_over_a_lowered_limit_are_dead_lettered_in_one_go(
     await _idle()
     assert await _count(empty_database, EventPublicationRow.is_dead_lettered.is_(True)) == 25
     assert not sent
+
+
+async def send_invoice(event: MailQueued) -> None: ...
+
+
+@pytest.mark.parametrize(
+    ("empty_database", "strategy"),
+    [
+        ("sqlite", "none"),
+        pytest.param("postgres", "advisory_lock", marks=pytest.mark.integration),
+        pytest.param("mysql", "none", marks=pytest.mark.integration),
+    ],
+    indirect=["empty_database"],
+)
+async def test_a_worker_gets_its_rows_past_the_backlog_of_a_stopped_sibling(
+    empty_database: AsyncEngine, strategy: str
+) -> None:
+    await _create_tables(empty_database)
+    await _leave_behind(empty_database, 120, listener="send_invoice")
+    await _leave_behind(empty_database, 3)
+    _configure(empty_database, claim_strategy=strategy, retry_interval_seconds=3600)
+    _bootstrap()
+    assert _runtime.event_bus is not None
+    _runtime.event_bus.register(MailQueued, send_invoice)
+    _runtime._listener_owners[send_invoice] = "sweeptest.billing"
+    _runtime.host_module("sweeptest.mail")
+    outbox.start()
+    await _idle()
+    assert sent == Counter(range(3))
+    billing = EventPublicationRow.listener.endswith("send_invoice")
+    assert await _count(empty_database, billing, EventPublicationRow.attempt_count == 0) == 120
 
 
 def _messages(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:

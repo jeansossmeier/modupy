@@ -57,6 +57,7 @@ try:
     # a base install fails with the actionable extra, not a bare ModuleNotFound.
     from sqlalchemy import (
         Boolean,
+        ColumnElement,
         CursorResult,
         DateTime,
         Index,
@@ -70,6 +71,7 @@ try:
         false,
         func,
         inspect,
+        literal,
         or_,
         select,
         text,
@@ -434,26 +436,36 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
     logger.warning(
         "discarded %d outbox publication(s) of %s: the bound session's "
         "transaction ended without committing (rolled back, or closed after "
-        "its last commit). Publish before the final commit, or commit after "
+        "its last commit). An error that ended the transaction is the thing to "
+        "fix. Without one, publish before the final commit, or commit after "
         "the work that publishes (see the bind_session docs).",
         len(pending),
         _type_names(pending, types),
     )
 
 
-_SESSION_HOOKS: tuple[tuple[str, Any], ...] = (
-    ("after_flush_postexec", _forget_flushed_rows),
-    ("before_commit", _readd_expunged_rows),
-    ("after_commit", _schedule_after_commit_dispatch),
-    ("after_transaction_create", _mark_savepoint_start),
-    ("after_soft_rollback", _drop_rolled_back_savepoint_pending),
-    ("after_transaction_end", _discard_uncommitted_pending),
+def _note_missing_schema(context: Any) -> None:
+    """Add the command to run to the error the application gets when its own
+    transaction writes a publication and the outbox tables are not there."""
+    exc = context.sqlalchemy_exception
+    if _is_missing_schema(exc) and EventPublicationRow.__tablename__ in (context.statement or ""):
+        exc.add_note(_missing_schema_advice(context.engine))
+
+
+_HOOKS: tuple[tuple[Any, str, Any], ...] = (
+    (Session, "after_flush_postexec", _forget_flushed_rows),
+    (Session, "before_commit", _readd_expunged_rows),
+    (Session, "after_commit", _schedule_after_commit_dispatch),
+    (Session, "after_transaction_create", _mark_savepoint_start),
+    (Session, "after_soft_rollback", _drop_rolled_back_savepoint_pending),
+    (Session, "after_transaction_end", _discard_uncommitted_pending),
+    (Engine, "handle_error", _note_missing_schema),
 )
 
 
-def _remove_session_hooks() -> None:
-    for name, hook in _SESSION_HOOKS:
-        sa_event.remove(Session, name, hook)
+def _remove_hooks() -> None:
+    for target, name, hook in _HOOKS:
+        sa_event.remove(target, name, hook)
 
 
 # ---------------------------------------------------------------------------
@@ -521,7 +533,7 @@ def _pub_to_row(publication: EventPublication, *, dead: bool) -> EventPublicatio
     )
 
 
-def _row_to_pub(row: EventPublicationRow) -> EventPublication:
+def _row_to_pub(row: EventPublicationRow | EventPublicationArchiveRow) -> EventPublication:
     return EventPublication(
         id=row.id,
         payload=row.payload,
@@ -533,6 +545,15 @@ def _row_to_pub(row: EventPublicationRow) -> EventPublication:
         last_error=row.last_error,
         last_attempt_at=_aware(row.last_attempt_at),
         trace_context=None if row.trace_context is None else json.loads(row.trace_context),
+        is_dead_lettered=isinstance(row, EventPublicationRow) and row.is_dead_lettered,
+    )
+
+
+def _taken_by_worker_of(listeners: Collection[str]) -> ColumnElement[bool]:
+    """The rows for ``listeners``, and the broker-route rows any worker may send."""
+    return or_(
+        EventPublicationRow.listener.in_(listeners),
+        EventPublicationRow.listener.startswith(BROKER_ROUTE_LISTENER_PREFIX, autoescape=True),
     )
 
 
@@ -557,6 +578,14 @@ def _is_missing_schema(exc: BaseException) -> bool:
     codes = (getattr(exc.orig, "sqlstate", None), *exc.orig.args[:1])
     return any(code in _MISSING_SCHEMA_CODES for code in codes) or str(exc.orig).startswith(
         ("no such table", "no such column")
+    )
+
+
+def _missing_schema_advice(bind: Any) -> str:
+    return (
+        f"the outbox tables in {_database_name(bind)} are missing or "
+        "from an older version. Run `modulith migrate` against that database (with "
+        "`--schema` if yours live in one); saved events are delivered once it has run"
     )
 
 
@@ -697,15 +726,15 @@ class PostgresPublicationStore:
             )
         _store_stack.append(self)
         _active_store = self
-        self._install_session_hooks()
+        self._install_hooks()
 
-    def _install_session_hooks(self) -> None:
-        """Register the global session listeners exactly once."""
+    def _install_hooks(self) -> None:
+        """Register the global SQLAlchemy listeners exactly once."""
         global _hook_installed
         if _hook_installed:
             return
-        for name, hook in _SESSION_HOOKS:
-            sa_event.listen(Session, name, hook)
+        for target, name, hook in _HOOKS:
+            sa_event.listen(target, name, hook)
         _hook_installed = True
 
     def _check_cross_loop_usage(self) -> None:
@@ -760,16 +789,15 @@ class PostgresPublicationStore:
                 f"got {type(session).__name__}"
             )
 
+    @property
+    def store_location(self) -> str:
+        """The database, and the schema, this store uses, without user or password."""
+        return _database_name(self._engine.sync_engine)
+
     def missing_schema_advice(self, exc: BaseException) -> str | None:
         """What to do about ``exc`` when it says that the outbox tables, or a
         column a later version added, do not exist; None for any other error."""
-        if not _is_missing_schema(exc):
-            return None
-        return (
-            f"the outbox tables in {_database_name(self._engine.sync_engine)} are missing or "
-            "from an older version. Run `modulith migrate` against that database (with "
-            "`--schema` if yours live in one); saved events are delivered once it has run"
-        )
+        return _missing_schema_advice(self._engine.sync_engine) if _is_missing_schema(exc) else None
 
     async def save(self, publication: EventPublication) -> None:
         """Persist a publication.
@@ -822,7 +850,9 @@ class PostgresPublicationStore:
                 row.completed_at = datetime.now(UTC)
                 await s.commit()
 
-    async def find_incomplete(self, older_than: timedelta) -> list[EventPublication]:
+    async def find_incomplete(
+        self, older_than: timedelta, *, listeners: Collection[str] | None = None
+    ) -> list[EventPublication]:
         """Return up to 100 *retryable* incomplete publications, least-recently-
         attempted first (never-attempted rows sort by ``published_at``).
 
@@ -852,6 +882,9 @@ class PostgresPublicationStore:
         unfenced path (``claim_strategy="none"``), which is why delivery is
         at-least-once and listeners must be idempotent (see the outbox
         plugin's correctness properties).
+
+        ``listeners`` keeps the rows of a process-per-module worker's own
+        listeners, as in ``claim_batch``.
         """
         cutoff = datetime.now(UTC) - older_than
         async with self._open_session() as s:
@@ -870,6 +903,8 @@ class PostgresPublicationStore:
                 )
                 .limit(100)
             )
+            if listeners is not None:
+                stmt = stmt.where(_taken_by_worker_of(listeners))
             if self._supports_skip_locked:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = (await s.execute(stmt)).scalars().all()
@@ -1038,6 +1073,50 @@ class PostgresPublicationStore:
             rows = (await s.execute(stmt)).scalars().all()
             return [_row_to_pub(r) for r in rows]
 
+    async def find_recent(
+        self, since: datetime, *, text: str | None = None, limit: int = 100
+    ) -> list[EventPublication]:
+        """The newest ``limit`` publications published at or after ``since``,
+        oldest first, with the delivered and archived ones.
+
+        ``text`` keeps those whose event type, listener or payload contains it,
+        and the one whose id it is.
+        """
+        found: dict[UUID, EventPublication] = {}
+        async with self._open_session() as s:
+            # The archive last: a row that moves there between the two queries
+            # is returned once, as delivered.
+            for table in (EventPublicationRow, EventPublicationArchiveRow):
+                stmt = select(table).where(table.published_at >= _to_utc(since))
+                if text:
+                    stmt = stmt.where(self._mentions(table, text))
+                stmt = stmt.order_by(table.published_at.desc(), table.id.desc()).limit(limit)
+                for row in (await s.execute(stmt)).scalars():
+                    found[row.id] = _row_to_pub(row)
+        return sorted(found.values(), key=lambda pub: (pub.published_at, pub.id))[-limit:]
+
+    def _mentions(
+        self, table: type[EventPublicationRow | EventPublicationArchiveRow], text: str
+    ) -> ColumnElement[bool]:
+        """Whether a row is about ``text``. The payload is a binary column, which
+        has no portable LIKE, and JSON stores quotes and non-ASCII text escaped."""
+        conditions = [
+            table.event_type.contains(text, autoescape=True),
+            table.listener.contains(text, autoescape=True),
+        ]
+        for needle in {text.encode(), json.dumps(text)[1:-1].encode()}:
+            wanted = literal(needle, LargeBinary())
+            conditions.append(
+                func.position(wanted.op("IN")(table.payload)) > 0
+                if self._engine.dialect.name == "postgresql"
+                else func.instr(table.payload, wanted) > 0
+            )
+        try:
+            conditions.append(table.id == UUID(text))
+        except ValueError:
+            pass  # not an id
+        return or_(*conditions)
+
     async def find_untaken_listeners(self, idle: timedelta) -> list[tuple[str, int]]:
         """Listener ids with undelivered rows that nobody has tried or claimed
         for ``idle``, and how many such rows each has.
@@ -1145,14 +1224,7 @@ class PostgresPublicationStore:
         if exclude_ids:
             stmt = stmt.where(EventPublicationRow.id.not_in(exclude_ids))
         if listeners is not None:
-            stmt = stmt.where(
-                or_(
-                    EventPublicationRow.listener.in_(listeners),
-                    EventPublicationRow.listener.startswith(
-                        BROKER_ROUTE_LISTENER_PREFIX, autoescape=True
-                    ),
-                )
-            )
+            stmt = stmt.where(_taken_by_worker_of(listeners))
         if not self._supports_skip_locked:
             return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
         stmt = stmt.with_for_update(skip_locked=True)
@@ -1569,6 +1641,16 @@ class PostgresPublicationStore:
             await s.commit()
         return purged
 
+    async def count_purgeable(self, older_than: timedelta) -> int:
+        """How many rows ``purge_completed`` would remove."""
+        cutoff = datetime.now(UTC) - older_than
+        count = 0
+        async with self._open_session() as s:
+            for table in (EventPublicationRow, EventPublicationArchiveRow):
+                stmt = select(func.count()).select_from(table).where(table.completed_at <= cutoff)
+                count += int((await s.execute(stmt)).scalar_one())
+        return count
+
     # ----- Dispatch + lifecycle -------------------------------------------
 
     def _deliveries_at_once(self) -> int:
@@ -1580,7 +1662,7 @@ class PostgresPublicationStore:
 
     def _note_database(self, session: Session, pending: list[UUID]) -> None:
         name = _database_name(session.get_bind(mapper=EventPublicationRow))
-        if name != _database_name(self._engine.sync_engine) and name not in self._same_database:
+        if name != self.store_location and name not in self._same_database:
             self._written_to.update(dict.fromkeys(pending, name))
 
     def _report_missing_row(self, publication_id: UUID, written_to: str | None) -> None:
@@ -1598,7 +1680,7 @@ class PostgresPublicationStore:
                 "names are one database, the row was deleted before its delivery.)",
                 publication_id,
                 written_to,
-                _database_name(self._engine.sync_engine),
+                self.store_location,
             )
         elif outbox._completion_mode in ("delete", "archive"):
             # Completing the row removes it under these modes, so a sweep
@@ -1804,7 +1886,7 @@ class PostgresPublicationStore:
         if _active_store is self:
             _active_store = _store_stack[-1] if _store_stack else None
             if _active_store is None and _hook_installed:
-                _remove_session_hooks()
+                _remove_hooks()
                 _hook_installed = False
 
 
@@ -1836,7 +1918,7 @@ def _reset_for_testing(keep: Collection[PostgresPublicationStore] = ()) -> None:
     _store_stack[:] = [store for store in _store_stack if store in keep]
     _active_store = _store_stack[-1] if _store_stack else None
     if _hook_installed and _active_store is None:
-        _remove_session_hooks()
+        _remove_hooks()
         _hook_installed = False
 
 

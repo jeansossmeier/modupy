@@ -492,7 +492,7 @@ _shutdown_grace_seconds: float = 10.0
 # process (the cross-process case is handled by the store's row-level claim).
 _inflight_ids: set[UUID] = set()
 
-ForceRetryOutcome = Literal["retried", "held", "not_found"]
+ForceRetryOutcome = Literal["retried", "failed", "held", "not_found"]
 
 # (id, attempt_count) of rows a sweep already recorded as dead-lettered. Keyed
 # on the count so a row reopened with a fresh budget is not mistaken for one.
@@ -1628,10 +1628,32 @@ def _report_unready_runtime(count: int) -> None:
     )
 
 
+def _hosted_listener_ids(*, runtime_ready: bool) -> frozenset[str] | None:
+    """The listeners whose rows this process asks the store for: its own in a
+    process-per-module worker, and None, for every row, in one that hosts every
+    module or is not bootstrapped yet."""
+    from .. import runtime as _rt
+
+    if not runtime_ready or _rt._runtime._hosted_module is None:
+        return None
+    return _local_listener_ids()
+
+
+async def _find_pending(older_than: timedelta, *, runtime_ready: bool) -> list[EventPublication]:
+    """``find_incomplete`` for this process's rows. A page of a store that does
+    not take ``listeners`` may hold only a sibling worker's, which the sweep skips."""
+    assert _store is not None
+    return await _store.find_incomplete(
+        older_than,
+        **_optional_kwargs(
+            _store.find_incomplete, listeners=_hosted_listener_ids(runtime_ready=runtime_ready)
+        ),
+    )
+
+
 async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> bool:
     """Unclaimed find_incomplete path (claim_strategy=none or no capability)."""
-    assert _store is not None
-    pending = await _store.find_incomplete(older_than)
+    pending = await _find_pending(older_than, runtime_ready=runtime_ready)
     if pending and not runtime_ready:
         _report_unready_runtime(len(pending))
         return False
@@ -1690,14 +1712,13 @@ def _declared_parameters(func: Callable[..., Any]) -> frozenset[str]:
     return frozenset(p.name for p in parameters if p.kind in named)
 
 
-def _optional_claim_batch_kwargs(**candidates: Any) -> dict[str, Any]:
-    """The ``claim_batch`` keywords beyond the protocol's required four that
-    the active store names as parameters (see ``ClaimingStore.claim_batch``).
-    A store's signature is read once per function, a ``**kwargs`` store
-    receives none of them, and a candidate of ``None`` is never passed."""
-    assert _store is not None
-    claim_batch = _store.claim_batch  # type: ignore[attr-defined]
-    declared = _declared_parameters(getattr(claim_batch, "__func__", claim_batch))
+def _optional_kwargs(method: Callable[..., Any], **candidates: Any) -> dict[str, Any]:
+    """The keywords beyond the protocol's required ones that a store's
+    ``claim_batch`` or ``find_incomplete`` names as parameters (see
+    ``ClaimingStore`` and ``PublicationStore``). A signature is read once per
+    function, a ``**kwargs`` store receives none of them, and a candidate of
+    ``None`` is never passed."""
+    declared = _declared_parameters(getattr(method, "__func__", method))
     return {
         name: value for name, value in candidates.items() if name in declared and value is not None
     }
@@ -1710,19 +1731,16 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
     assert _store is not None
     with _inflight_lock:
         delivering = frozenset(_inflight_ids)
-    from .. import runtime as _rt
-
-    # A process-per-module worker claims only the rows its listeners deliver;
-    # one hosting every module (or not yet bootstrapped) claims them all.
-    hosted = runtime_ready and _rt._runtime._hosted_module is not None
-    claimed = await _store.claim_batch(  # type: ignore[attr-defined]
+    claim_batch = _store.claim_batch  # type: ignore[attr-defined]
+    claimed = await claim_batch(
         owner=_claim_owner,
         batch_size=_claim_batch_size,
         lease_seconds=_claim_lease_seconds,
         older_than=older_than,
-        **_optional_claim_batch_kwargs(
+        **_optional_kwargs(
+            claim_batch,
             exclude_ids=delivering,
-            listeners=_local_listener_ids() if hosted else None,
+            listeners=_hosted_listener_ids(runtime_ready=runtime_ready),
         ),
     )
     if claimed and not runtime_ready:
@@ -1787,8 +1805,7 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> bool
     A row another dispatcher holds the lock of is left to it. Each such row is
     logged at DEBUG as it is skipped, and a sweep that skipped any ends with
     one INFO line counting them."""
-    assert _store is not None
-    pending = await _store.find_incomplete(older_than)
+    pending = await _find_pending(older_than, runtime_ready=runtime_ready)
     if pending and not runtime_ready:
         _report_unready_runtime(len(pending))
         return False
@@ -1861,8 +1878,7 @@ async def _dispatch_under_advisory_lock(
             await _dispatch_publication(current)
             delivered = current.completed_at is not None
             # The caller judges the delivery by the row it passed in.
-            publication.completed_at = current.completed_at
-            publication.attempt_count = current.attempt_count
+            _copy_attempt(current, publication)
     finally:
         try:
             await store_any.unlock_publication(handle, publication.id)
@@ -2296,9 +2312,11 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     The row is delivered under the fence the configured claim strategy gives
     ``retry_all_dead_lettered`` (``_dispatch_resubmitted``), and a dead-lettered
     row first gets a fresh attempt budget. Returns ``"retried"`` once the row
-    was delivered here, ``"held"`` when another dispatcher holds its claim or
-    lock (or the lock pool had no free connection) and the row was left to it,
-    and ``"not_found"`` for an unknown or already completed id.
+    was delivered here, ``"failed"`` when the delivery ran here and failed
+    again (the retry loop goes on with it), ``"held"`` when another dispatcher
+    holds its claim or lock (or the lock pool had no free connection) and the
+    row was left to it, and ``"not_found"`` for an unknown or already completed
+    id.
 
     Uses the store's ``find_by_id`` capability (a direct point lookup) when
     available: ``find_incomplete``/``find_dead_lettered`` are both capped
@@ -2307,6 +2325,14 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     (third-party stores implementing only the paged finders) fall back to the
     bounded scan.
     """
+    _, outcome = await _force_retry(publication_id)
+    return outcome
+
+
+async def _force_retry(
+    publication_id: UUID,
+) -> tuple[EventPublication | None, ForceRetryOutcome]:
+    """``force_retry``, with the publication as the attempt left it."""
     assert _store is not None
     pub: EventPublication | None = None
     finder = getattr(_store, "find_by_id", None)
@@ -2320,10 +2346,10 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
         pub = next((c for c in candidates if c.id == publication_id), None)
     if pub is None:
         logger.warning("force_retry: publication %s not found or already complete", publication_id)
-        return "not_found"
-    if pub.attempt_count >= _dead_letter_after_attempts:
+        return None, "not_found"
+    if _is_dead_lettered(pub):
         await _reopen(pub)
-    return "retried" if await _dispatch_resubmitted(pub) else "held"
+    return pub, await _dispatch_resubmitted(pub)
 
 
 async def purge_completed(older_than: timedelta) -> int:
@@ -2415,14 +2441,25 @@ async def retry_all_dead_lettered() -> int:
     Each reopened row is delivered under the fence the configured claim
     strategy gives a sweep (``_dispatch_resubmitted``), so a sweep in another
     process cannot deliver it at the same time. A row a peer already holds is
-    the peer's to deliver; it still counts as resubmitted.
+    the peer's to deliver, and a row whose listener fails again goes back to
+    the retry loop; both still count as resubmitted.
     """
-    assert _store is not None
-    dead = await list_dead_lettered()
+    return len([pub async for pub, _ in _retry_dead_lettered(await list_dead_lettered())])
+
+
+async def _retry_dead_lettered(
+    dead: list[EventPublication],
+) -> AsyncIterator[tuple[EventPublication, ForceRetryOutcome]]:
+    """Reopen and deliver each of ``dead``, yielding every row with its outcome."""
     for pub in dead:
         await _reopen(pub)
-        await _dispatch_resubmitted(pub)
-    return len(dead)
+        yield pub, await _dispatch_resubmitted(pub)
+
+
+def _is_dead_lettered(publication: EventPublication) -> bool:
+    """Whether the row is a dead letter: under the limit it died with, which the
+    store flagged, or under today's."""
+    return publication.is_dead_lettered or publication.attempt_count >= _dead_letter_after_attempts
 
 
 async def _reopen(publication: EventPublication) -> None:
@@ -2430,38 +2467,57 @@ async def _reopen(publication: EventPublication) -> None:
     assert _store is not None
     publication.attempt_count = 0
     publication.last_error = None
+    publication.is_dead_lettered = False
     await _store.save(publication)
 
 
-async def _dispatch_resubmitted(publication: EventPublication) -> bool:
+async def _dispatch_resubmitted(publication: EventPublication) -> ForceRetryOutcome:
     """Deliver a reopened row the way the configured claim strategy delivers a
     swept one: under a lease, under its advisory lock, or unfenced.
 
-    Returns False when the row was left undelivered: a peer holds its claim or
-    lock, or no lock connection was free. The retry backoff does not apply.
+    ``publication`` ends up with the state the attempt left: ``"retried"`` means
+    it is complete, ``"failed"`` that ``last_error`` holds the reason (or the log
+    does, for a broker that was full), and ``"held"`` that nothing was attempted
+    here, because a peer holds its claim or lock, or no lock connection was free.
+    The retry backoff does not apply.
     """
+    last_attempt = publication.last_attempt_at
+    await _attempt_resubmitted(publication)
+    if publication.completed_at is not None:
+        return "retried"
+    return "held" if publication.last_attempt_at == last_attempt else "failed"
+
+
+async def _attempt_resubmitted(publication: EventPublication) -> None:
     assert _store is not None
     store_any: Any = _store
     if _claim_strategy == "lease" and hasattr(_store, "claim_publication"):
         claimed = await store_any.claim_publication(
             publication.id, owner=_claim_owner, lease_seconds=_claim_lease_seconds
         )
-        if claimed is None:
-            return False
-        await _dispatch_with_lease_renewal(claimed)
-        return True
+        if claimed is not None:
+            await _dispatch_with_lease_renewal(claimed)
+            _copy_attempt(claimed, publication)
+        return
     if _claim_strategy == "advisory_lock" and hasattr(_store, "try_lock_publication"):
         try:
-            return await _dispatch_under_advisory_lock(publication, ignore_backoff=True)
+            await _dispatch_under_advisory_lock(publication, ignore_backoff=True)
         except _LockConnectionTimeout:
             logger.warning(
                 "retry-all: no advisory-lock connection for publication %s within "
                 "the pool timeout; it stays reopened for the next sweep",
                 publication.id,
             )
-            return False
+        return
     await _dispatch_publication(publication)
-    return True
+
+
+def _copy_attempt(source: EventPublication, target: EventPublication) -> None:
+    """Carry what an attempt did to a fresh read of a row over to the caller's copy."""
+    target.completed_at = source.completed_at
+    target.attempt_count = source.attempt_count
+    target.last_error = source.last_error
+    target.last_attempt_at = source.last_attempt_at
 
 
 # ---------------------------------------------------------------------------

@@ -279,6 +279,12 @@ modulith = "modulith.cli:main"
 [project.entry-points."pytest11"]
 modulith = "modulith.testing"
 
+# Alembic plugin entry point (Alembic 1.18+). Keeps the application's own
+# `alembic revision --autogenerate` from dropping modupy's tables. The name
+# must stay inside `alembic.autogenerate.*`, the plugins Alembic runs by default.
+[project.entry-points."alembic.plugins"]
+"alembic.autogenerate.modupy" = "modulith._alembic:plugin"
+
 # ---------------------------------------------------------------------------
 # Tool configurations
 # ---------------------------------------------------------------------------
@@ -538,8 +544,9 @@ disallow_subclassing_any = false
 # The runtime forwards these keys, validated, only when it binds the store
 # from `outbox_url`: claim_strategy, claim_lease_seconds, claim_batch_size,
 # dead_letter_after_attempts, retry_interval_seconds, retry_stale_seconds,
-# max_retry_backoff_seconds and completion_mode. Any other key here is
-# accepted and ignored; a store the application binds itself takes its
+# max_retry_backoff_seconds, completion_mode and renamed_listeners, and the
+# engine's pool_size, max_overflow and sqlite_wal. Any other key here is
+# rejected at startup; a store the application binds itself takes its
 # settings as outbox.configure() keyword arguments instead.
 [tool.modulith.outbox_options]
 # completion_mode = "update" # "update" | "delete" | "archive"

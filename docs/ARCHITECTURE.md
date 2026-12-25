@@ -670,7 +670,9 @@ way and is exception-shielded (a transient store error must cost one sweep,
 not the whole retry loop), so a process that only reads the outbox delivers
 nothing and logs one ERROR, `outbox sweep failed: the outbox tables in ... are
 missing or from an older version`, with the `modulith migrate` command to run;
-but any publish inside a bound transaction aborts that write.
+but any publish inside a bound transaction aborts that write. The error the
+application gets then carries the same line as a note, which Python prints
+under it in the traceback.
 
 Timestamps are normalized to UTC-aware on write because SQLite (used by the
 fast test suite against the same code path) loses tz. The default suite runs

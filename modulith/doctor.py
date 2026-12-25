@@ -413,13 +413,34 @@ def _check_schema_drift(rt: Runtime) -> HealthCheck:
 
 
 def _check_outbox_health(rt: Runtime) -> HealthCheck:
-    """Query the outbox for stuck or dead-lettered events."""
+    """Query the outbox for stuck or dead-lettered events.
+
+    With tables in the database, also check that the application's own Alembic
+    leaves them alone.
+    """
+    check = _outbox_backlog(rt)
+    cfg = rt.config
+    if cfg is not None and (cfg.outbox != "memory" or cfg.broker == "database"):
+        from ._alembic import application_findings
+        from .config import _find_pyproject
+
+        pyproject = _find_pyproject()
+        findings = application_findings(pyproject.parent if pyproject else Path.cwd())
+        if findings:
+            check.details.extend(findings)
+            check.status = "warn" if check.status == "ok" else check.status
+    return check
+
+
+def _outbox_backlog(rt: Runtime) -> HealthCheck:
+    """The outbox's counts, judged against the backlog thresholds."""
     import asyncio
 
     cfg = rt.config
     if cfg is None or cfg.outbox == "memory":
         return HealthCheck("outbox health", "ok", "in-memory bus, no durable outbox")
 
+    from ._outbox_cli import outbox_failure
     from .builtin import outbox
 
     if outbox._store is None:
@@ -442,6 +463,11 @@ def _check_outbox_health(rt: Runtime) -> HealthCheck:
             "error",
             f"outbox status query timed out after {_OUTBOX_HEALTH_TIMEOUT}s",
         )
+    except Exception as exc:
+        failure = outbox_failure(outbox._store, exc)
+        if failure is None:
+            raise
+        return HealthCheck("outbox health", "error", failure)
     dead = counts["dead_lettered"]
     incomplete = counts["incomplete"]
     summary = f"{incomplete} incomplete, {counts['completed']} completed, {dead} dead-lettered"

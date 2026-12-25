@@ -176,11 +176,23 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 
   The chain records its revision in its own table, `modulith_alembic_version`
   (in the migration schema when one is set), so it can share a database with
-  your application's Alembic history in `alembic_version`. After upgrading
-  modupy, run `modulith migrate` again before the new version starts: the
-  store maps each of its columns on every save, so against a table that lacks
-  one each publish fails, and with a bound session that takes the business
-  transaction down with it.
+  your application's Alembic history in `alembic_version`. Your own
+  `alembic revision --autogenerate` leaves modupy's tables alone: modupy
+  registers the Alembic plugin `alembic.autogenerate.modupy`, which takes their
+  drops out of the revision and logs `Kept modupy's tables: ...`. Two setups
+  need a line in your `env.py`: Alembic before 1.18 loads no plugins, so add
+  `import modulith`; and an `autogenerate_plugins` list passed to
+  `context.configure()` must keep `alembic.autogenerate.*` or name the plugin.
+  Without the plugin, autogenerate proposes `op.drop_table('event_publications')`,
+  which destroys every undelivered event; `modulith migrate` and
+  `modulith doctor` warn about both setups, and about a revision that already
+  drops one of the tables. To remove the tables on purpose, write the drops by
+  hand.
+
+  After upgrading modupy, run `modulith migrate` again before the new version
+  starts: the store maps each of its columns on every save, so against a table
+  that lacks one each publish fails, and with a bound session that takes the
+  business transaction down with it.
 - In a single-process app, call `modulith.bootstrap()` and then
   `outbox.start()` in the lifespan's startup half. Bootstrap binds the store,
   and it is lazy: without the explicit call it first runs at the first
@@ -317,19 +329,54 @@ no `--url`.
 **Outbox operations:**
 
 ```bash
-modulith outbox status              # pending events
-modulith outbox retry <event-id>    # retry a failed event
-modulith outbox purge               # remove delivered events
-modulith outbox failing             # events still being retried: attempts, last error, next retry
-modulith outbox dead-letter         # inspect stuck events
+modulith outbox status                  # incomplete, completed and dead-lettered counts
+modulith outbox log ord-1               # what happened to one order, listener by listener
+modulith outbox failing                 # events still being retried: attempts, last error, next retry
+modulith outbox dead-letter             # events whose listeners gave up
+modulith outbox retry <publication-id>  # deliver one event now
+modulith outbox dead-letter --retry-all --listener payments  # deliver a module's dead letters
+modulith outbox purge --dry-run         # count the delivered events older than 30 days
+modulith outbox purge                   # delete them
 ```
+
+`log` answers "what happened to this order?", as long as your events carry its
+id. It searches the stored events, their names and the listeners in the
+database, over the last 24 hours unless `--since 7d` says otherwise, and shows
+the newest 100 unless `--limit` does:
+
+```text
+$ modulith outbox log ord-1
+2026-11-14T02:56:32+00:00  2h ago  OrderCreated  myapp.payments.charge    delivered in 0.045s
+2026-11-14T02:56:32+00:00  2h ago  OrderCreated  myapp.inventory.reserve  dead-lettered  attempts=10  id=e0dfa129-c145-4d62-b14b-7334612e192f  last_error=KeyError: 'sku'
+2 publication(s): 1 delivered, 1 dead-lettered
+`modulith outbox retry <id>` delivers one again
+```
+
+The time in `delivered in` runs from the publish to the listener's end, so it
+includes the wait for a commit and any retries. The stored data is searched and
+not shown, since it may be personal; `--payload` shows it. Delivered events are
+there until a purge deletes them, and never under `completion_mode = "delete"`.
+Under the process topology a row for the broker says `sent`: what the
+listeners in the other workers made of it is in `modulith broker dead-letter`.
 
 `retry` delivers the row at once, ignoring its backoff, under the same claim or
 advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
-budget. A row another dispatcher holds is left to its holder: the command
+budget. When the listener fails again, the command prints its error and exits 1.
+A row another dispatcher holds is left to its holder: the command
 prints that and exits 1, like an unknown id, and a row whose lease has lapsed
 is left to the next sweep. Run it again once the holder has finished or the
 sweep has taken the row.
+
+`dead-letter --retry-all` does the same for every dead letter, or for those
+`--event OrderCreated` and `--listener myapp.payments.charge` select (a module's
+name selects all its listeners). It prints one line per event, `delivered`,
+`failed again` with the error, or `not attempted` for a row another process
+holds, and exits 1 when any failed again. Run both where the listeners have
+their credentials and network: they run inside the command. Both, and `purge`,
+begin with the name of the database they change.
+
+For a script, `status`, `log`, `failing` and `dead-letter` take `--json`:
+`status` prints its counts as one object, the others `{"publications": [...]}`.
 
 `failing` lists undelivered rows that have failed at least once and are not yet
 dead-lettered. Its next-retry time is the last attempt plus the retry backoff
@@ -1700,14 +1747,37 @@ With one process per module, the broker decides whether the new module's listene
 
 ### Retiring a Module
 
-1. Remove listeners via `@listener` markers (existing events are no-longer-delivered)
-2. Stop publishing events to that module
-3. Run outstanding events via `modulith outbox retry` if needed
-4. Delete the subpackage
-5. Restart
+The steps below retire `myapp.receipts`. Its listeners go only after its events:
+a saved event whose listener is gone cannot be delivered.
+
+1. Stop publishing the events that only this module listens to, and deploy that.
+2. With the outbox on, wait until everything saved for the module is delivered.
+   The last lines of this command count its events by state:
+
+   ```bash
+   modulith outbox log myapp.receipts --since 30d --limit 100000 | tail -n 2
+   ```
+
+   Pending events are on their way. For failing and dead-lettered ones, fix the
+   cause that `modulith outbox failing` or `modulith outbox dead-letter --listener
+   receipts` shows. A failing event is then retried by itself; `modulith outbox
+   dead-letter --retry-all --listener receipts` replays the others.
+3. Delete the subpackage, and its name in `[tool.modulith]` (`own_process`,
+   `workers`).
+4. Restart, or deploy.
+5. Run the command of step 2 again. An event that other modules listen to as well
+   may have been saved for this one until the restart, and nothing can deliver
+   it now. Hand it to another listener
+   ([Renaming or moving a listener](#renaming-or-moving-a-listener)), or delete
+   it from your database:
+
+   ```sql
+   DELETE FROM event_publications
+   WHERE completed_at IS NULL AND listener LIKE 'myapp.receipts.%';
+   ```
 6. Drop the retired module's broker consumer group (`modulith-<module>`; a
    renamed module leaves its old name's group behind the same way). Its
-   consumer served the group until step 5, so for 24 hours after that the
+   consumer served the group until step 4, so for 24 hours after that the
    group still counts as live: `drop-group` refuses it unless you pass
    `--force`; it checks again after you answer the confirmation prompt, so a
    consumer that started meanwhile still stops the drop. Pass `--force` once
@@ -1718,7 +1788,7 @@ With one process per module, the broker decides whether the new module's listene
    hours. The startup warning for a
    forgotten group likewise appears only when `modulith run --topology
    processes` restarts at least 24 hours after the group's last consumer
-   activity; the restart in step 5 does not report it.
+   activity; the restart in step 4 does not report it.
 
 On the SHM and database brokers, the retired group moves through these states.
 
@@ -1785,7 +1855,7 @@ Step 6 depends on the broker:
   store holds nothing for the group, and refuses a group that a current module
   derives or a consumer served in the last 24 hours unless `--force` is given.
   Before asking, it lists the targets the group is the only subscriber of and
-  says what happens to later publishes to them, which step 2 stops first:
+  says what happens to later publishes to them, which step 1 stops first:
   - database broker, `error` policy (the default): each raises
     `NoSubscribersError`;
   - database broker, `wait` policy: each waits up to

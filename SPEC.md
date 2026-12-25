@@ -89,7 +89,7 @@ Equally important to be honest about:
 - **Solo developers on small apps** — you don't have the structural pain modupy solves
 - **Teams already on microservices** — you've paid the cost; coming back to a monolith is rare
 - **Teams using Django** — different conventions, different ORM, different ecosystem, and the process runtime builds FastAPI workers. A separate Django integration is listed under Phase 4 in [ROADMAP.md](ROADMAP.md); it does not exist yet
-- **Sync-only codebases that won't go async** — the outbox runs on an async SQLAlchemy engine
+- **Codebases that cannot add an async database driver** — the outbox runs on an async SQLAlchemy engine of its own. The application's sessions and routes may stay synchronous ([§5.2](#52-sync-vs-async))
 - **Teams that need in-process parallelism** — modupy parallelises by giving each module its own process, not by running threads in one interpreter
 
 ### 2.3 The Adoption Calculus
@@ -687,6 +687,8 @@ How a sweep finds its records depends on `claim_strategy`:
 
 A store without the matching capability falls back to the `find_incomplete` path.
 
+Under every strategy a process-per-module worker asks the store only for the records of its own listeners, through the `listeners` keyword of `claim_batch` and `find_incomplete`, so that the backlog of a stopped sibling cannot fill its batches. A store whose method does not name that keyword is not passed it, and may return a page of records the worker has to skip.
+
 A record belongs to the process that registers its listener, under the record's own listener id or the one `renamed_listeners` maps it to. A record whose listener nobody registers is charged and dead-lettered like a failure when one process hosts every module. A process-per-module worker cannot tell it from a sibling's, so it never charges it: it leaves the record incomplete, and logs one WARNING per listener when such records have waited `max_retry_backoff_seconds` plus ten retry intervals with no process claiming any.
 
 Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
@@ -696,10 +698,13 @@ Failed dispatches stay incomplete with `attempt_count` incremented and `last_err
 Exposed via the CLI and as plugin-callable APIs:
 
 - `modulith outbox status` — counts of incomplete, completed, dead-lettered
-- `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it (exit code 1)
-- `modulith outbox purge --older-than=30d` — clean up completed records
-- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them
+- `modulith outbox log [TEXT]` — what happened to the publications of the last 24 hours (`--since`), one line each, the archived ones included: state, listener, attempts and last error. `TEXT` keeps those whose payload, event type or listener contains it, or whose id it is; the database does the search. The payload itself is printed only with `--payload`
+- `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it. Exit code 1 when the listener failed again or the row was left to its holder
+- `modulith outbox purge --older-than=30d` — clean up completed records; `--dry-run` counts them
+- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them, prints each one's outcome (delivered, failed again with its error, or not attempted because a peer holds it) and exits 1 when any failed again. `--event` and `--listener` narrow both to a class or dotted name; a module's name selects all its listeners
 - `modulith outbox failing` — list publications that are failing but not yet dead-lettered, with attempts, last error and next retry time
+
+A list prints one line per publication whatever its error holds. `status`, `log`, `dead-letter` and `failing` take `--json`: the counts as one object, the others as `{"publications": [...]}`, whose objects hold `id`, `event_type`, `listener`, `state`, `attempt_count`, `last_error`, `published_at`, `last_attempt_at`, `next_retry_at` and `completed_at`, plus `outcome` for `--retry-all` and `payload` for `log --payload`. `retry`, `purge` and `--retry-all` first name the database they change. A database that cannot be used, or that lacks the tables, ends any of them with one `error:` line and exit code 1.
 
 ---
 
@@ -777,7 +782,7 @@ Output is Markdown, written to `MIGRATION.md` or the file `--output` names (`-` 
 - **Boundary health**: violation count, and drift from the ratchet baseline file that `--baseline=PATH` names (default `.modulith-baseline.json`, the same option and default as `modulith verify`): violations the baseline lists only warn, a violation it does not list is an error, and a missing file counts as an empty baseline
 - **Process-split readiness**: percentage of cross-module interactions that are events vs direct calls (the "are you ready to split this module?" metric), plus per-module counts of cross-module table references and of tables not prefixed with the module's name — table-only coupling reports a warning even when there are no import/event interactions, and the "microservice-ready" tier requires zero cross-module table references
 - **Schema drift**: events whose field definitions (name, annotation, default — fingerprinted via AST) changed since the last doctor run. The check is an unconditional fingerprint diff against a cache file (`.modulith-schemas.json`): it flags *every* definition change as the cue to version consciously — it does not read or compare any `schema_version` attribute
-- **Outbox health**: incomplete, completed, and dead-lettered counts
+- **Outbox health**: incomplete, completed, and dead-lettered counts, and whether the application's own Alembic would drop modupy's tables ([§10.1](#101-postgres-outbox-store))
 - **Listener registration coverage**: declared listeners vs actually-registered listeners
 - **SHM notifier**: whether each SHM broker's hint ring actually attached (a `shm_capacity` change on an existing hint file leaves the notifier dead — delivery still works, only slower)
 - **Actuator token**: under `topology = "processes"`, whether the actuator would start unmounted (`auto` mode, no `MODULITH_ACTUATOR_TOKEN`, non-loopback bind) or refuse to start (`token` mode, no token, reported as an error)
@@ -984,6 +989,17 @@ modulith migrate --url 'postgresql+psycopg://user:pass@localhost/mydb'
 The chain tracks its revision in `modulith_alembic_version`, not Alembic's
 default `alembic_version`, so it runs in a database that has its own Alembic
 history.
+
+An application's own `alembic revision --autogenerate` would propose to drop
+modupy's tables, since its metadata does not list them. The entry point
+`alembic.autogenerate.modupy` (group `alembic.plugins`, Alembic 1.18+) takes
+the drops of the outbox tables, the `broker_*` tables and
+`modulith_alembic_version` out of the revision, in any schema, and logs one
+INFO line. Older versions of Alembic load no plugins; there, importing
+`modulith` in `env.py` registers the same rule. `modulith migrate` and the
+outbox-health check of `modulith doctor` warn when the project's Alembic
+environment runs without the rule, and when one of its revisions already drops
+a modupy table.
 
 ### 10.2 Redis Streams Broker
 
@@ -1219,11 +1235,12 @@ modulith k8s-manifest [--output=FILE] [--image=IMAGE] [--namespace=NAME] [--port
 modulith openapi [--output=FILE] [--title=TITLE] [--api-version=VERSION]
 modulith doctor [--baseline=PATH]
 modulith migrate [REVISION] [--url=URL] [--schema=SCHEMA]
-modulith outbox status
+modulith outbox status [--json]
+modulith outbox log [TEXT] [--since=DURATION] [--limit=N] [--payload] [--json]
 modulith outbox retry <id>
-modulith outbox purge --older-than=DURATION
-modulith outbox dead-letter [--list|--retry-all]
-modulith outbox failing
+modulith outbox purge --older-than=DURATION [--dry-run]
+modulith outbox dead-letter [--list|--retry-all] [--event=NAME] [--listener=NAME] [--json]
+modulith outbox failing [--json]
 modulith broker dead-letter [--list|--retry-all]
 modulith broker drop-group GROUP [--target=TARGET] [--force] [--yes]
 modulith info  # show detected config, modules, plugins
@@ -1237,7 +1254,7 @@ modulith info  # show detected config, modules, plugins
 
 `dev` and `run` take a required positional `APP_MODULE` (the ASGI app, e.g. `myapp.main:app`), import it from the project root of the nearest `pyproject.toml`, also when started in a directory inside the project, and exit 1 when started in the directory above it, where the project directory would pass for the package. `--workers` and `--worker-port-base` apply to the process topology; the single one ignores them with a warning. `--isolate` with an explicit `--topology single` exits 1; `audit` takes an optional positional `PATH` (the directory whose subdirectories are the module candidates; by default the application package of the project in the current directory, see [§8.4](#84-the-audit-tool)).
 
-`migrate` applies the packaged outbox and broker migrations and `REVISION` defaults to `head` ([§10.1](#101-postgres-outbox-store)). `outbox failing` lists publications that are failing but not yet dead-lettered ([§7.5](#75-maintenance-operations)). `broker dead-letter` lists dead-lettered broker deliveries, or resubmits them with `--retry-all`, on the database, shm and redis-streams brokers. `broker drop-group` removes a retired module's consumer group, with its subscriptions and undelivered work, from the shm or database broker; `--target` limits it to one target (repeatable), it refuses a group a current module or a recent consumer still uses unless `--force`, and it asks for confirmation unless `--yes`, checking again after the answer that the group did not become live while the prompt waited.
+`migrate` applies the packaged outbox and broker migrations and `REVISION` defaults to `head` ([§10.1](#101-postgres-outbox-store)). It only upgrades: a database already past `REVISION` stays as it is, exit 1, and the message names the revision it is at. An error names the setting that holds an unusable URL and never shows the password. `outbox failing` lists publications that are failing but not yet dead-lettered ([§7.5](#75-maintenance-operations)). `broker dead-letter` lists dead-lettered broker deliveries, or resubmits them with `--retry-all`, on the database, shm and redis-streams brokers. `broker drop-group` removes a retired module's consumer group, with its subscriptions and undelivered work, from the shm or database broker; `--target` limits it to one target (repeatable), it refuses a group a current module or a recent consumer still uses unless `--force`, and it asks for confirmation unless `--yes`, checking again after the answer that the group did not become live while the prompt waited.
 
 `extract`, `k8s-manifest`, and `openapi` bootstrap and import configured
 application modules to derive artifacts; they are build-time tools for trusted
@@ -1259,7 +1276,7 @@ instead of silently discarding definitions.
 Uniform across every command:
 
 - **0** — success. Warnings may still have been reported (verify's WARNING-severity violations without `--fail-on-warnings`, `dev`'s startup boundary warnings, doctor's warn-tier checks).
-- **1** — violations or user error *within a recognized command line*: failed verification, invalid flag **values**/arguments (typo'd `--mode`/`--topology` values are rejected loudly, never silently defaulted), configuration errors, unknown ids, missing uvicorn, unwritable `--baseline` paths.
+- **1** — violations or user error *within a recognized command line*: failed verification, invalid flag **values**/arguments (typo'd `--mode`/`--topology` values are rejected loudly, never silently defaulted), configuration errors, a database that cannot be used, an event whose replay failed again, unknown ids, missing uvicorn, unwritable `--baseline` paths.
 - **2** — unexpected internal errors (a modupy bug; traceback printed to stderr) **and CLI usage errors** (a missing required argument, an unknown option): the CLI is built on click, whose convention exits 2 for usage errors — modupy follows it rather than fighting the framework.
 
 `modulith verify` exits 0 when no ERROR-severity violations are reported (strict) or none are new relative to the baseline (ratchet), and 1 when the package holds no module to check; `--fail-on-warnings` opts in to failing on WARNING-severity findings too. `modulith doctor` exits 1 only when a check reports an error, so both drop into CI as a single line.
@@ -1476,6 +1493,8 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `k8s.py` | ✅ | `modulith k8s-manifest`: a Deployment and Service per module plus one Ingress |
 | `openapi.py` | ✅ | `modulith openapi`: build each module's OpenAPI document and merge them |
 | `py.typed` | ✅ | PEP 561 marker: type checkers read the package's inline annotations |
+| `_alembic.py` | ✅ | Internal: the `alembic.plugins` entry point that keeps the application's `--autogenerate` from dropping modupy's tables, and the check behind the warnings about it |
+| `_outbox_cli.py` | ✅ | Internal: what the `modulith outbox` commands do and print, as lines and as JSON, and the one line for a database they cannot use |
 
 ### Built-in plugins: `modulith/builtin/`
 

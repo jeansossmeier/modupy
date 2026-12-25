@@ -45,9 +45,10 @@ Work down the list; stop at the first cause that matches.
 2. **The module is not discovered.** See the next section.
 3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides. When the value published is no event at all (an ORM row, a request body), the log has `publish() got an instance of ..., which is not an event class and has no listener`.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
-5. **It ran and failed** (outbox on). A failing listener logs nothing until it is a dead letter.
+5. **It ran and failed** (outbox on). Each failed attempt logs one WARNING, `listener <id> failed on <event> (publication <id>, attempt 1 of 10): ...`, and the last one an ERROR.
 
    ```bash
+   modulith outbox log ord-1      # what happened to one order, listener by listener
    modulith outbox failing        # last_error and next_retry_at per row
    modulith outbox dead-letter
    ```
@@ -158,7 +159,7 @@ modulith outbox status   # with the outbox on: does "completed" grow as you publ
 | rows sit in `incomplete` after a restart, or `the outbox retry loop starts only now` in the log | `bootstrap()` and `outbox.start()` are missing from the lifespan, so nothing sweeps until the next publish | add both to the lifespan's startup |
 | `no registered listener '...' for publication ...`, or `N saved event(s) for listener ... have waited ...`, in the log | the listener was renamed, moved or removed after the event was saved | map the old name to the new one under `[tool.modulith.outbox_options.renamed_listeners]` ([outbox.md](outbox.md)) and restart; for rows that are dead letters already, then run `modulith outbox dead-letter --retry-all` |
 | `outbox sweep: N saved event(s) wait for modulith to start` | `outbox.start()` runs without `bootstrap()`, so the sweep knows no listener | call `modulith.bootstrap()` before `outbox.start()` |
-| `outbox sweep failed: the outbox tables in ... are missing or from an older version` | the tables were never created in the database `outbox_url` names, or `modupy` was upgraded without migrating it | run `modulith migrate` against that database; the saved events are delivered afterwards |
+| `the outbox tables in ... are missing or from an older version`, after `outbox sweep failed:`, under the traceback of a request that publishes, or from a `modulith outbox` command | the tables were never created in the database `outbox_url` names, or `modupy` was upgraded without migrating it | run `modulith migrate` against that database; the saved events are delivered afterwards |
 | process topology, `shm` broker, events gone after a redeploy | the store sat in the default directory, which depends on the install path (`SHM broker state_dir is not set: ...` at startup) | set `state_dir` under `[tool.modulith.broker_options]` |
 | process topology, no outbox | the send to the broker happens inside `publish()`, separately from your commit | turn the outbox on, with `outbox_url`, so the send is saved with your data |
 | `redis-streams` broker | streams are trimmed to `max_stream_len` (`... were trimmed from the stream ...` at ERROR), Redis without AOF forgets on restart, and a cache with an `allkeys-*` eviction policy deletes streams | raise `max_stream_len`; enable Redis persistence; set `maxmemory-policy noeviction` |
@@ -281,9 +282,9 @@ The log line for each: `publication <id> dead-lettered after 10 attempt(s): <err
 
 1. Group by `last_error`, which starts with the exception type (`KeyError: 'sku'`): one cause usually explains the pile (a bug in one listener, an outside service that was down, an event that cannot be decoded).
 2. Fix and deploy the cause first. Replaying before that just fails again and, in the outbox, uses up a fresh budget.
-3. Replay. Listeners must be safe to run twice, because some of these events may have been half-handled.
+3. Replay. Listeners must be safe to run twice, because some of these events may have been half-handled. With several causes in the pile, `--listener payments` or `--event OrderCreated` replays the fixed ones. The outbox command exits 1 when a listener failed again and prints its error.
 4. Check: `modulith outbox status` shows `dead-lettered: 0`; `modulith broker dead-letter` shows `no dead-lettered messages`.
-5. To retry one outbox row: `modulith outbox retry <publication-id>`. To see what is on its way to becoming a dead letter: `modulith outbox failing`.
+5. To retry one outbox row: `modulith outbox retry <publication-id>`. To see what is on its way to becoming a dead letter: `modulith outbox failing`. To see what happened to one order: `modulith outbox log <order id>`.
 
 `modulith doctor` warns on any outbox dead letter and reports an error above 100. A dead letter that should never be delivered stays until you delete its row yourself; no command discards a single one.
 

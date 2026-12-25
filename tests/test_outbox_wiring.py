@@ -21,6 +21,7 @@ import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Column, Integer, MetaData, Table, create_engine, func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     async_scoped_session,
@@ -488,6 +489,34 @@ async def test_a_reused_session_reports_only_what_it_loses(
     assert sorted(delivered) == [1, 2]
     [message] = _outbox_messages(caplog)
     assert "discarded 1 outbox publication(s)" in message
+
+
+async def test_the_error_of_a_publish_without_the_tables_names_modulith_migrate(
+    engine: AsyncEngine, store: PostgresPublicationStore
+) -> None:
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+    with pytest.raises(DBAPIError) as raised:
+        async with transaction(async_sessionmaker(engine)) as session:
+            await session.execute(orders.insert())
+            await publish(OrderPlaced(1))
+
+    [note] = raised.value.__notes__
+    assert "Run `modulith migrate` against that database" in note
+    assert await _count(engine, orders) == 0
+
+
+async def test_the_error_of_another_missing_table_does_not_name_modulith_migrate(
+    engine: AsyncEngine, store: PostgresPublicationStore
+) -> None:
+    async with engine.begin() as conn:
+        await conn.run_sync(orders.metadata.drop_all)
+
+    with pytest.raises(DBAPIError) as raised:
+        await _count(engine, orders)
+
+    assert not hasattr(raised.value, "__notes__")
 
 
 # ---------------------------------------------------------------------------

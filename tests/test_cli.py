@@ -1950,6 +1950,22 @@ def test_outbox_failing_exits_1_for_a_store_without_find_failing(make_fake_app, 
     assert "find_failing" in result.output
 
 
+@pytest.mark.parametrize(
+    ("argv", "method"),
+    [(["log"], "find_recent"), (["purge", "--dry-run"], "count_purgeable")],
+    ids=["log", "purge-dry-run"],
+)
+def test_outbox_command_names_the_method_its_store_lacks(make_fake_app, monkeypatch, argv, method):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+    outbox.configure(store=StubStore(), serializer=JsonEventSerializer(), start_loop=False)
+
+    result = runner.invoke(app, ["outbox", *argv])
+
+    assert result.exit_code == 1
+    assert f"StubStore does not implement {method}" in result.stderr
+
+
 def test_outbox_failing_without_store_errors(make_fake_app, monkeypatch):
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     make_fake_app({"orders": ""})
@@ -2566,6 +2582,7 @@ def _outbox_url_engine_state() -> tuple[object, int]:
         pytest.param(["dead-letter"], 0, id="dead-letter"),
         pytest.param(["dead-letter", "--retry-all"], 0, id="dead-letter-retry-all"),
         pytest.param(["failing"], 0, id="failing"),
+        pytest.param(["log"], 0, id="log"),
     ],
 )
 def test_outbox_command_closes_the_engine_built_from_outbox_url(outbox_url_app, argv, exit_code):
@@ -5270,6 +5287,68 @@ def test_migrate_revision_argument_stops_at_that_revision(tmp_path, monkeypatch)
     assert "broker_message" not in _sqlite_tables(db_file)
 
 
+def test_migrate_to_an_older_revision_says_that_nothing_changed(tmp_path, monkeypatch) -> None:
+    db_file = tmp_path / "head.db"
+    _migrate_project(tmp_path, monkeypatch)
+    url = f"sqlite:///{db_file}"
+    assert runner.invoke(app, ["migrate", "--url", url]).exit_code == 0
+
+    for older in ("0001_initial", "0001", "base"):
+        result = runner.invoke(app, ["migrate", older, "--url", url])
+
+        assert result.exit_code == 1, result.output
+        assert "migrated" not in result.output
+        assert result.output.count("\n") == 1
+        assert f"{url} is at {_packaged_head()}, which is newer than {older}" in result.output
+        assert "only upgrades. Nothing was changed" in result.output
+    assert _sqlite_revision(db_file) == _packaged_head()
+
+
+def test_migrate_names_the_revision_reached_by_a_partial_id_or_a_step(
+    tmp_path, monkeypatch
+) -> None:
+    db_file = tmp_path / "stepwise.db"
+    _migrate_project(tmp_path, monkeypatch)
+    url = f"sqlite:///{db_file}"
+
+    first = runner.invoke(app, ["migrate", "0001", "--url", url])
+    second = runner.invoke(app, ["migrate", "+1", "--url", url])
+
+    assert (first.exit_code, second.exit_code) == (0, 0), first.output + second.output
+    assert f"migrated {url} to 0001_initial" in first.output
+    reached = _sqlite_revision(db_file)
+    assert reached.startswith("0002")
+    assert f"migrated {url} to {reached}" in second.output
+
+
+@pytest.mark.parametrize(
+    ("url", "says"),
+    [
+        ("not-a-url", "is not a valid database URL"),
+        ("postgresql+asyncpg://app:s3cret@db.example:port/app", "is not a valid database URL"),
+        ("nosuchdb://app:s3cret@db.example/app", "nosuchdb://"),
+    ],
+)
+@pytest.mark.parametrize("given_as", ["--url", "MODULITH_OUTBOX_URL", "[tool.modulith].outbox_url"])
+def test_migrate_names_the_setting_that_holds_an_unusable_url(
+    tmp_path, monkeypatch, url: str, says: str, given_as: str
+) -> None:
+    configured = given_as.startswith("[")
+    _migrate_project(
+        tmp_path, monkeypatch, tool_modulith=f'outbox_url = "{url}"\n' if configured else ""
+    )
+    if given_as.startswith("MODULITH"):
+        monkeypatch.setenv(given_as, url)
+
+    result = runner.invoke(app, ["migrate", *(["--url", url] if given_as == "--url" else [])])
+
+    assert result.exit_code == 1, result.output
+    assert result.output.startswith(f"error: {given_as} ")
+    assert says in result.output
+    assert result.output.count("\n") == 1
+    assert "s3cret" not in result.output
+
+
 def test_migrate_without_a_url_names_both_accepted_forms(tmp_path, monkeypatch) -> None:
     _migrate_project(tmp_path, monkeypatch)
 
@@ -5416,6 +5495,7 @@ def test_migrate_failure_reports_an_error_without_leaking_the_password(
 
     assert result.exit_code == 1, result.output
     assert result.output.startswith("error: migration failed")
+    assert result.output.count("\n") == 1
     assert "s3cret" not in result.output
 
 
@@ -5490,6 +5570,7 @@ def _collect_all_commands(
         ["outbox", "purge"],
         ["outbox", "dead-letter"],
         ["outbox", "failing"],
+        ["outbox", "log"],
         ["broker", "drop-group"],
         ["broker", "dead-letter"],
     ],

@@ -114,6 +114,11 @@ class EventPublication:
     # including every row written before the column existed.
     trace_context: dict[str, str] | None = None
 
+    # Whether the store has stopped retrying the row. Set by stores that flag
+    # dead letters, since the limit a row died under may have been raised since;
+    # False from a store that keeps no such flag.
+    is_dead_lettered: bool = False
+
 
 @dataclass(frozen=True)
 class EventPublishReceipt:

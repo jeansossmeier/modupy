@@ -6,10 +6,12 @@
 
 This guide assumes you have a FastAPI app of moderate size (50k-200k
 lines), structured as folders without enforced boundaries, with at
-least some database access via SQLAlchemy. Django projects and sync-only
-codebases that won't go async are outside the audience modupy is built
-for (SPEC.md, "Who This Is Not For"); [When modupy is the wrong
-choice](#when-modupy-is-the-wrong-choice) lists the other reasons to skip it.
+least some database access via SQLAlchemy. Synchronous SQLAlchemy sessions and
+`def` routes are fine: `publish_sync()` publishes from them, and the outbox
+saves the event in the sync session's own transaction. Django projects are
+outside the audience modupy is built for (SPEC.md, "Who This Is Not For");
+[When modupy is the wrong choice](#when-modupy-is-the-wrong-choice) lists the
+other reasons to skip it.
 
 The migration has seven steps. Steps 1-3 are mandatory for any
 modupy adoption. Steps 4-5 are optional but recommended — they are
@@ -292,10 +294,26 @@ modulith migrate
 ```
 
 Pass `--url <sqlalchemy url>` to migrate another database, and a revision
-(`modulith migrate <revision>`) to stop short of `head`. The chain creates the
+(`modulith migrate <revision>`) to stop short of `head`; it only upgrades, so a
+database already past that revision is left as it is, with exit 1. The chain creates the
 outbox tables and also the `broker_*` tables of the database broker. The chain
 records its revision in its own `modulith_alembic_version` table, so it can
 share a database with your application's Alembic history in `alembic_version`.
+
+`alembic revision --autogenerate` proposes to drop every table your metadata
+does not list, and dropping modupy's tables destroys every undelivered event.
+modupy registers an Alembic plugin that takes those drops out of the revision
+and logs `Kept modupy's tables: ...`, so on Alembic 1.18 and newer your
+`env.py` needs nothing. Older versions load no plugins: add this line to your
+`env.py`, or upgrade Alembic.
+
+```python
+import modulith  # keeps modupy's tables out of --autogenerate
+```
+
+`modulith migrate` and `modulith doctor` warn when an Alembic environment in
+your project is not protected, and when one of its revisions already drops a
+modupy table.
 
 On MySQL and MariaDB, run `modulith migrate` again after upgrading modupy if
 you already have the outbox tables. Revision `0009` widens their timestamp
@@ -324,7 +342,10 @@ async def place_order(order_id: str) -> None:
 Put the block in the function, not in a `yield` dependency: FastAPI runs that
 teardown after the response is sent, so a commit that fails there still answers
 200. Sync SQLAlchemy works the same way, with `with transaction(session_maker)`
-and `publish_sync()`. Code that already owns its commit can bind its session
+and `publish_sync()`: your session writes the event, and it is delivered right
+after the commit. Only `outbox_url` names an async driver
+(`postgresql+asyncpg://`), which modupy reads the saved events with, beside the
+sync one your sessions use. Code that already owns its commit can bind its session
 itself with `bind_session`/`unbind_session`; see recipe 6 in
 [docs/COOKBOOK.md](docs/COOKBOOK.md).
 
@@ -684,7 +705,9 @@ Skip modupy if:
   structural pain for the abstraction to pay off
 - You're already on microservices — coming back to a monolith is rare
   and the migration cost would dwarf the benefit
-- Your team is fully sync — the outbox requires async DB integration
+- You cannot add an async database driver (`asyncpg`, `aiomysql`,
+  `aiosqlite`) — the outbox reads its table through one, though your own
+  sessions and routes may stay sync
 - You have no events anywhere yet and aren't willing to introduce them
   — modupy is fundamentally event-driven; without that, you're just
   using folders and getting almost no benefit
