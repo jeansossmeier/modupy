@@ -69,6 +69,8 @@ A worker builds its own app from the module's `router`. Nothing your `main.py` a
 | exception handlers | not run: the exception becomes a 500 | raise `HTTPException` in the module |
 | the lifespan | not run | outbox: set `outbox_url` ([outbox.md](outbox.md)); other resources: create them when the module is imported, or on first use |
 | routes defined on `app` itself, a prefix other than `/<module>` | do not exist | a module's `router` |
+| `configure(...)` | not run: a worker reads only `[tool.modulith]` and `MODULITH_*` variables | `pyproject.toml` or the environment |
+| leaving a module's `router` out, `FastAPI(openapi_url=None)` | the routes and `/<module>/docs` are public | keep private routes off `router`; block the docs URLs in the ingress |
 | `logging.basicConfig(...)` | not run: a worker prints only WARNING and above from your own loggers | configure logging where the module is imported |
 
 ```python
@@ -105,10 +107,14 @@ WARNING:  myapp.main:app sets up what no worker runs: under the process topology
 Put a check a module's routes need on that module's own router, APIRouter(dependencies=[Depends(...)]), raise HTTPException in the module instead of relying on an app exception handler, and put app-wide middleware such as CORS in a proxy in front of modupy. ...
 ```
 
-The warning is only a warning: the workers start and serve the routes without the check. It does not report the lifespan, and it is skipped when importing `main.py` takes more than 5 seconds. Treat any such line as a bug to fix before shipping.
+The warning is only a warning: the workers start and serve the routes without the check. It does not report the lifespan. Treat any such line as a bug to fix before shipping.
 
-Two more startup lines to act on:
+More startup lines to act on:
 
+- `myapp.main:app does not serve these routes, but workers do, so the process topology makes them public`: a module exposes a `router` that `main.py` leaves out. Take the named routes off it, or guard it.
+- `myapp.main:app serves URLs that answer 404 under the process topology`: lists `moved: GET /api/orders/ -> /orders/` and `not served: GET /healthz`. Mount each router at `/<module>` and move the app's own routes onto a module.
+- `WebSocket routes answer 403 under the process topology`: the proxy forwards HTTP only. Use server-sent events, or the single topology.
+- `check of myapp.main:app skipped (...)`: `main.py` failed to import, took over 5 seconds, or is not a FastAPI app, so nothing above was checked. Go through the table by hand; silence about the login check proves nothing here.
 - `module 'orders' exposes no 'router' attribute — this worker serves no HTTP routes, so every request to /orders/... returns 404.` Expected for a listener-only module; otherwise re-export the router as above.
 - `no module exposes a 'router' attribute (...)`: nothing is served at all.
 

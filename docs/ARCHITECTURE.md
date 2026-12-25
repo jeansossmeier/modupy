@@ -1115,10 +1115,12 @@ split-readiness) with 80%/95% thresholds.
   `modulith run` discovers the names in a short-lived subprocess
   (`modulith._inspect`), so the supervisor itself imports no application
   module. The subprocess bootstraps the application, runs the boundary checks,
-  reports which modules serve HTTP and warns about the middleware,
-  dependencies and exception handlers the named app adds, which no worker runs.
-  It imports that app for the warning, skips the warning when the import takes
-  over 5 seconds, and exits without waiting for threads the import started.
+  reports which modules serve HTTP and warns about what changes for the named
+  app: what it sets up that no worker runs, the routes only workers make public,
+  the URLs that stop answering and the WebSocket routes the proxy does not
+  forward. It imports that app for the warnings and exits without waiting for
+  threads the import started. When it cannot read the app, or the import takes
+  over 5 seconds, it says so and names what to check by hand.
   With `own_process`, only the named modules get a spec each; the others share
   one spec named by their modules joined with commas, whose proxy rules route
   each module's prefix to it and check its identity under that joined name.

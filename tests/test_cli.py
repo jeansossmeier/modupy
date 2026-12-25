@@ -1056,8 +1056,16 @@ def index():
 """
 
 
-def _run_processes_with_main(make_fake_app, monkeypatch, tmp_path, main: str) -> Any:
-    make_fake_app({"orders": _GUARDED_ORDERS}, extra_files={"main.py": main})
+def _run_processes_with_main(
+    make_fake_app,
+    monkeypatch,
+    tmp_path,
+    main: str,
+    *,
+    target: str = "fakeapp.main:app",
+    **modules: str,
+) -> Any:
+    make_fake_app({"orders": _GUARDED_ORDERS, **modules}, extra_files={"main.py": main})
     (tmp_path / "pyproject.toml").write_text(
         '[tool.modulith]\npackage = "fakeapp"\nbroker = "testbroker"\n'
     )
@@ -1067,7 +1075,7 @@ def _run_processes_with_main(make_fake_app, monkeypatch, tmp_path, main: str) ->
         pass
 
     monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
-    return runner.invoke(app, ["run", "fakeapp.main:app", "--topology", "processes"])
+    return runner.invoke(app, ["run", target, "--topology", "processes"])
 
 
 @pytest.mark.parametrize(
@@ -1137,6 +1145,186 @@ def test_run_processes_warns_about_what_the_app_adds_that_no_worker_runs(
     assert "github.com/jeansossmeier/modupy#lay-out-your-project" in result.stderr
 
 
+_LOGIN_IN_MAIN = """\
+from fastapi import Depends, FastAPI
+from fakeapp.orders import router
+def require_login():
+    pass
+"""
+
+
+@pytest.mark.parametrize(
+    ("main", "target", "also_reported"),
+    [
+        pytest.param(
+            "from modulith import configure\n"
+            "configure(outbox='postgres', production=False)\n"
+            "app = FastAPI(dependencies=[Depends(require_login)])\n"
+            "app.include_router(router, prefix='/orders')\n",
+            "fakeapp.main:app",
+            "MODULITH_* variables only: outbox\n",
+            id="configure-call",
+        ),
+        pytest.param(
+            "def create_app():\n"
+            "    app = FastAPI(dependencies=[Depends(require_login)])\n"
+            "    app.include_router(router, prefix='/orders')\n"
+            "    return app\n",
+            "fakeapp.main:create_app",
+            "",
+            id="factory",
+        ),
+        pytest.param(
+            "from starlette.middleware.gzip import GZipMiddleware\n"
+            "app = FastAPI(dependencies=[Depends(require_login)])\n"
+            "app.include_router(router, prefix='/orders')\n"
+            "app = GZipMiddleware(app)\n",
+            "fakeapp.main:app",
+            "middleware: GZipMiddleware",
+            id="wrapped-in-middleware",
+        ),
+        pytest.param(
+            "api = FastAPI(dependencies=[Depends(require_login)])\n"
+            "api.include_router(router, prefix='/orders')\n"
+            "app = FastAPI()\n"
+            "app.mount('', api)\n",
+            "fakeapp.main:app",
+            "",
+            id="mounted-app",
+        ),
+    ],
+)
+def test_run_processes_finds_the_login_check_however_main_builds_the_app(
+    make_fake_app, monkeypatch, tmp_path, main, target, also_reported
+):
+    result = _run_processes_with_main(
+        make_fake_app, monkeypatch, tmp_path, _LOGIN_IN_MAIN + main, target=target
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "app dependencies: require_login" in result.stderr
+    assert also_reported in result.stderr
+    assert "skipped" not in result.stderr
+    assert "404" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("main", "target", "reason"),
+    [
+        pytest.param("", "fakeapp.main:app", '"app" not found in module', id="no-such-name"),
+        pytest.param(
+            "", "fakeapp.web:app", 'Could not import module "fakeapp.web"', id="no-such-module"
+        ),
+        pytest.param(
+            "import sys\nsys.exit('set DATABASE_URL')\n",
+            "fakeapp.main:app",
+            "SystemExit: set DATABASE_URL",
+            id="exits",
+        ),
+        pytest.param(
+            _LOGIN_IN_MAIN + "api = FastAPI(dependencies=[Depends(require_login)])\n"
+            "async def app(scope, receive, send):\n"
+            "    await api(scope, receive, send)\n",
+            "fakeapp.main:app",
+            "it is a function, not a FastAPI app",
+            id="plain-asgi-function",
+        ),
+    ],
+)
+def test_run_processes_says_what_to_check_by_hand_when_it_cannot_read_the_app(
+    make_fake_app, monkeypatch, tmp_path, main, target, reason
+):
+    """Silence would read as "nothing on the app guards a route"."""
+    result = _run_processes_with_main(make_fake_app, monkeypatch, tmp_path, main, target=target)
+
+    assert result.exit_code == 0, result.output
+    assert f"check of {target} skipped (" in result.stderr
+    assert reason in result.stderr
+    assert "no route relies on a login check" in result.stderr
+    assert "every route on a module's `router` may be public" in result.stderr
+    assert "Traceback" not in result.output
+
+
+def test_run_processes_names_the_routes_only_the_workers_make_public(
+    make_fake_app, monkeypatch, tmp_path
+):
+    """A module whose router the app leaves out, and a route it registers under
+    no URL at all, answer to anyone once a worker serves the module."""
+    result = _run_processes_with_main(
+        make_fake_app,
+        monkeypatch,
+        tmp_path,
+        "from fastapi import FastAPI\n"
+        "from fakeapp.orders import router\n"
+        "app = FastAPI(openapi_url=None)\n"
+        "app.include_router(router, prefix='/orders')\n",
+        debugtools="from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        "@router.get('/env')\n"
+        "def env(): ...\n"
+        "@router.post('/reset')\n"
+        "def reset(): ...\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "fakeapp.main:app does not serve these routes, but workers do, so the process "
+        "topology makes them public:\n"
+        "  debugtools: GET /debugtools/env, POST /debugtools/reset\n"
+        "  API docs, which fakeapp.main turns off: /<module>/openapi.json, /<module>/docs, "
+        "/<module>/redoc"
+    ) in result.stderr
+    assert "404" not in result.stderr
+
+
+def test_run_processes_names_the_urls_that_stop_answering(make_fake_app, monkeypatch, tmp_path):
+    result = _run_processes_with_main(
+        make_fake_app,
+        monkeypatch,
+        tmp_path,
+        "from fastapi import FastAPI\n"
+        "from starlette.staticfiles import StaticFiles\n"
+        "from fakeapp.orders import router\n"
+        "app = FastAPI()\n"
+        "app.include_router(router, prefix='/api/v1/orders')\n"
+        "app.mount('/static', StaticFiles(directory='.'))\n"
+        "@app.get('/healthz')\n"
+        "def healthz(): ...\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "fakeapp.main:app serves URLs that answer 404 under the process topology" in (
+        result.stderr
+    )
+    assert "  moved: GET /api/v1/orders/ -> /orders/\n" in result.stderr
+    assert "  not served: /static/*, GET /healthz\n" in result.stderr
+    assert "makes them public" not in result.stderr
+
+
+def test_run_processes_warns_that_the_proxy_forwards_no_websocket(
+    make_fake_app, monkeypatch, tmp_path
+):
+    result = _run_processes_with_main(
+        make_fake_app,
+        monkeypatch,
+        tmp_path,
+        "from fastapi import FastAPI\n"
+        "from fakeapp import chat, orders\n"
+        "app = FastAPI()\n"
+        "app.include_router(orders.router, prefix='/orders')\n"
+        "app.include_router(chat.router, prefix='/chat')\n",
+        chat="from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        "@router.websocket('/ws')\n"
+        "async def ws(websocket): ...\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "WebSocket routes answer 403 under the process topology" in result.stderr
+    assert "  chat: /chat/ws\n" in result.stderr
+    assert "404" not in result.stderr
+
+
 def test_run_processes_inspects_a_plain_app_without_a_warning(make_fake_app, monkeypatch, tmp_path):
     """Mounting the module routers, with a lifespan that bootstraps as every
     example's does, adds nothing a worker lacks."""
@@ -1166,6 +1354,7 @@ def test_run_processes_inspects_a_plain_app_without_a_warning(make_fake_app, mon
     assert (tmp_path / "main-imported").exists()
     assert "no worker runs" not in result.stderr
     assert "skipped" not in result.stderr
+    assert "process topology" not in result.stderr
 
 
 def test_run_processes_still_starts_when_the_app_fails_to_import(

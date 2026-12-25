@@ -620,6 +620,23 @@ the `dispatch_started` column.
 - Events published by one module are persisted to the broker database and fanned out to subscribed workers.
 - Listeners in other modules run in their own processes and are invoked via async message dispatch.
 
+**What answers differently over HTTP.** A worker serves its module's `router`
+under `/<module>` and nothing else; `main.py` never runs there. `modulith run`
+and `modulith dev` import `main.py` once at startup, in a short-lived process,
+and print one warning for each kind of difference they find:
+
+| Startup warning | What it means | What to do |
+|---|---|---|
+| `sets up what no worker runs` | middleware, `dependencies=`, exception handlers and `configure()` options of `main.py` have no effect in a worker | put checks on the module's `router`, middleware in a proxy in front of modupy, options in `[tool.modulith]` or `MODULITH_*` variables |
+| `does not serve these routes, but workers do` | a module's `router` that `main.py` leaves out, or API docs it turns off, become public | take the routes off that `router` or guard them there; block the docs URLs in the ingress |
+| `serves URLs that answer 404 under the process topology` | routes on the app itself, mounts, and a router mounted under another prefix | mount each router at `/<module>`; move the app's own routes onto a module's `router` |
+| `WebSocket routes answer 403` | the proxy forwards HTTP only | use server-sent events, or `--topology single` |
+| `check of myapp.main:app skipped` | the app could not be read: its import failed or took over 5 seconds, or it is not a FastAPI or Starlette app | check by hand what the warning lists; nothing was verified |
+
+The warnings never stop the start. The app may be a factory, may be wrapped in
+ASGI middleware that keeps the app it wraps as `.app`, and may mount other
+FastAPI apps; all three are looked through.
+
 **Characteristics:**
 - No Redis or other external infrastructure needed
 - Single database (SQLite or Postgres) is the inter-process broker
