@@ -366,7 +366,7 @@ def test_publish_sync_works_in_a_forked_child(loop_lock_held: bool) -> None:
 
 
 def test_publish_sync_survives_a_listener_raising_system_exit() -> None:
-    """A listener's SystemExit reaches its publish_sync() caller; the loop keeps serving.
+    """A listener's SystemExit is that listener's failure; the loop keeps serving.
 
     asyncio re-raises SystemExit out of run_forever(), which ended the daemon
     loop's thread. The cached loop was still handed out, so that call and every
@@ -387,7 +387,7 @@ def test_publish_sync_survives_a_listener_raising_system_exit() -> None:
         if evt.n == 1:
             sys.exit("bad job config")
 
-    with pytest.raises(SystemExit, match="bad job config"):
+    with pytest.raises(RuntimeError, match="bad job config"):
         publish_sync(Job(n=1), timeout=5)
     publish_sync(Job(n=2), timeout=5)
 

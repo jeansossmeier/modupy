@@ -499,10 +499,6 @@ class Runtime:
         observe-shield's ``modulith.observe-shield``), forwarded to
         ``create_plugin_manager(disable=...)``.
         """
-        known = {field.name for field in fields(Configuration)} - {"explicit_keys"}
-        known.add("disable_plugins")
-        if unknown := overrides.keys() - known:
-            raise ConfigurationError(_unknown_keys_message("config keys", unknown, known))
         repeat = partial(self.configure, **overrides)
         with self._lock:
             if self._configuration_read:
@@ -521,6 +517,10 @@ class Runtime:
                     "Call it at application startup, before any @listener "
                     "registration or publish() call."
                 )
+            known = {field.name for field in fields(Configuration)} - {"explicit_keys"}
+            known.add("disable_plugins")
+            if unknown := overrides.keys() - known:
+                raise ConfigurationError(_unknown_keys_message("config keys", unknown, known))
             # Runtime-level (non-Configuration) override: plugin names to skip
             # at bootstrap. Validated here — a bare string would silently
             # iterate as characters, disabling nothing.

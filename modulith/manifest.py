@@ -54,6 +54,7 @@ cross-validated at bootstrap (no single process knows every publisher).
 
 from __future__ import annotations
 
+import difflib
 import importlib
 import inspect
 import logging
@@ -358,9 +359,12 @@ def _publishes_errors(manifest: Manifest, mod: Any) -> list[str]:
         # gets flagged too, not just a missing name.
         value = getattr(mod, name, _MISSING)
         if value is _MISSING:
+            classes = [key for key, defined in vars(mod).items() if isinstance(defined, type)]
+            close = difflib.get_close_matches(name, classes, n=1)
+            hint = f". Did you mean {close[0]!r}?" if close else ""
             errors.append(
                 f"event type {name!r} declared in {manifest.package} "
-                f"but not defined in package namespace{where}"
+                f"but not defined in package namespace{where}{hint}"
             )
         elif value is None:
             errors.append(

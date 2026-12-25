@@ -19,12 +19,7 @@ import logging
 import sys
 import weakref
 from dataclasses import dataclass
-<<<<<<< HEAD
-from typing import NoReturn
-||||||| 4145127
-=======
-from typing import Any
->>>>>>> 26ac8f8
+from typing import Any, NoReturn
 
 import pytest
 
@@ -502,7 +497,6 @@ async def test_a_cohosted_listener_that_fails_at_publish_is_retried_from_the_bro
     assert billing.attempts == ["o-1", "o-1"]
 
 
-<<<<<<< HEAD
 class _CountingRouter:
     """Counts route resolutions; routes nothing itself."""
 
@@ -877,8 +871,6 @@ async def test_a_publish_frees_its_event_at_once_when_its_retry_copy_failed_to_e
         gc.enable()
 
 
-||||||| 4145127
-=======
 async def test_a_failed_listener_no_module_owns_is_retried_alone_from_the_broker_copy(
     make_fake_app,
 ) -> None:
@@ -904,7 +896,6 @@ async def test_a_failed_listener_no_module_owns_is_retried_alone_from_the_broker
     assert (attempts, billing.seen) == (["o-1", "o-1"], ["o-1"])
 
 
->>>>>>> 26ac8f8
 def test_only_a_shared_worker_leaves_a_failed_module_out_of_the_header() -> None:
     _runtime.host_module("fakeapp.orders")
     assert _runtime.publisher_modules({"fakeapp.orders"}) == "fakeapp.orders"
