@@ -2352,8 +2352,10 @@ def doctor(
     from .doctor import render_report, run_doctor, startup_warnings
 
     with startup_warnings() as warnings:
-        _bootstrap_or_exit(inspection=True)
+        rt = _bootstrap_or_exit(inspection=True)
     report = run_doctor(_baseline_path(baseline), warnings)
+    for check in report.checks:
+        check.details = [_from_cwd(rt, detail) for detail in check.details]
     if as_json:
         _echo_json(
             {

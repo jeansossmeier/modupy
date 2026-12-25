@@ -46,7 +46,9 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ._error_text import error_text, is_store_error, masked_url, store_failure
+from .builtin._source import shared_scan
 from .runtime import Runtime
+from .types import Violation
 
 logger = logging.getLogger("modulith.doctor")
 
@@ -195,16 +197,17 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH, warnings: Iterable[str] = (
         ("redis retention", redis_retention),
     ]
 
-    for name, check in checks_spec:
-        try:
-            checks.append(check(_runtime))
-        except Exception as exc:  # one broken check must not abort the rest
-            logger.exception("doctor check %r failed", name)
-            checks.append(
-                HealthCheck(
-                    name=name, status="error", summary=f"check raised: {str(exc) or repr(exc)}"
+    with shared_scan():
+        for name, check in checks_spec:
+            try:
+                checks.append(check(_runtime))
+            except Exception as exc:  # one broken check must not abort the rest
+                logger.exception("doctor check %r failed", name)
+                checks.append(
+                    HealthCheck(
+                        name=name, status="error", summary=f"check raised: {str(exc) or repr(exc)}"
+                    )
                 )
-            )
     cfg = _runtime.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
     return HealthReport(
@@ -289,6 +292,7 @@ def _count(number: int, noun: str) -> str:
 
 def _check_configuration(rt: Runtime) -> HealthCheck:
     """Name the sources of the settings, and every name in them modupy does not read."""
+    from .builtin.verifier import misspelled_rules_note
     from .config import (
         _env_str,
         _find_pyproject,
@@ -298,6 +302,8 @@ def _check_configuration(rt: Runtime) -> HealthCheck:
 
     assert rt.config is not None
     ignored, unknown = unused_settings(rt.config)
+    if note := misspelled_rules_note(rt.config.verify_disabled_rules):
+        ignored = [*ignored, note]
     others = []
     if unknown:
         names = ", ".join(unknown)
@@ -526,7 +532,7 @@ def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
                 "boundary health",
                 "warn",
                 f"0 error(s), {len(warnings)} warning(s)",
-                [v.message for v in warnings[:5]],
+                _violation_lines(warnings),
             )
         return HealthCheck("boundary health", "ok", "0 violation(s)")
 
@@ -538,7 +544,7 @@ def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
                 "boundary health",
                 "error",
                 f"{len(errors)} violation(s), {len(new)} new (not in baseline)",
-                [v.message for v in new[:5]],
+                _violation_lines(new),
             )
         return HealthCheck("boundary health", "warn", f"{len(errors)} violation(s), all baselined")
 
@@ -546,8 +552,15 @@ def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
         "boundary health",
         "error",
         f"{len(errors)} violation(s)",
-        [v.message for v in errors[:5]],
+        _violation_lines(errors),
     )
+
+
+def _violation_lines(violations: list[Violation]) -> list[str]:
+    lines = [f"{v.message}  ({v.location})" if v.location else v.message for v in violations[:5]]
+    if len(violations) > 5:
+        lines.append(f"and {len(violations) - 5} more: `modulith verify` lists them all")
+    return lines
 
 
 def _count_publish_calls(rt: Runtime, module: Any) -> int:
@@ -585,7 +598,6 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
     """
     from .builtin._source import scan_module
     from .builtin.verifier import (
-        _collect_imports,
         _configured_contracts_module,
         _owning_module,
         table_claims,
@@ -599,7 +611,8 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
 
     for module in modules:
         direct = 0
-        for record in _collect_imports(module):
+        # Boundary health reports the files that cannot be read.
+        for record in (record for file in scan_module(module).files for record in file.imports):
             owner = _owning_module(record.target_module, modules)
             # The contracts module is the sanctioned shared dependency that
             # survives a process split — importing it is the prescribed pattern,

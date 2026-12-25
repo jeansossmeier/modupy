@@ -234,7 +234,9 @@ def _announce_broker_default(decision: str, message: str, *args: object) -> None
 
 
 def _warn_once(finding: str, message: str, *args: object) -> None:
-    if finding not in _announced:
+    # The supervisor already said it for its workers, which also get every broker
+    # option as a MODULITH_BROKER_* variable the user never set.
+    if finding not in _announced and _env_str("MODULITH_SUPERVISOR_PID") is None:
         _announced.add(finding)
         logger.warning(message, *args)
 
@@ -280,11 +282,8 @@ def load_configuration(**overrides: Any) -> Configuration:
                 DEFAULT_SHM_BROKER_DB_FILENAME,
             )
     config = Configuration(**explicit, explicit_keys=explicit_keys)
-    # The supervisor's configuration already said it for its workers, which also
-    # get every broker option as a MODULITH_BROKER_* variable the user never set.
-    if _env_str("MODULITH_SUPERVISOR_PID") is None:
-        for note in unused_settings(config).ignored:
-            _warn_once(note, "%s", note)
+    for note in unused_settings(config).ignored:
+        _warn_once(note, "%s", note)
     return config
 
 

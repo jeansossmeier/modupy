@@ -227,24 +227,28 @@ def _looks_like_rule_typo(name: str) -> bool:
 
 
 def _configured_disabled_rules() -> frozenset[str]:
-    """The rule names disabled via runtime config, or none.
-
-    Plugin rules are legitimate names this module cannot know, so only a
-    name that nearly matches a built-in rule — a typo — draws a warning,
-    once per scan.
-    """
+    """The rule names disabled via runtime config, or none."""
     config = _config()
     disabled = frozenset(config.verify_disabled_rules) if config is not None else frozenset()
+    if note := misspelled_rules_note(disabled):
+        logger.warning(note)
+    return disabled
+
+
+def misspelled_rules_note(disabled: Iterable[str]) -> str | None:
+    """What to say about names in *disabled* that are no rule, once per scan.
+
+    Plugin rules are legitimate names this module cannot know, so only a
+    name that nearly matches a built-in rule — a typo — is reported.
+    """
     with shared_scan() as reader:
-        unreported = disabled - RULE_NAMES - reader.reported
+        unreported = set(disabled) - RULE_NAMES - reader.reported
         typos = sorted(name for name in unreported if _looks_like_rule_typo(name))
         reader.reported.update(typos)
-    if typos:
-        known_str = ", ".join(sorted(RULE_NAMES))
-        logger.warning(
-            f"disabled_rules names no known rule: {', '.join(typos)} (known: {known_str})"
-        )
-    return disabled
+    if not typos:
+        return None
+    known = ", ".join(sorted(RULE_NAMES))
+    return f"disabled_rules names no known rule: {', '.join(typos)} (known: {known})"
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +351,7 @@ def _check_parse_errors(module: ModuleInfo, unreadable: list[SourceFile]) -> lis
             module,
             rule="parse-error",
             message=f"{file.location} {file.error}",
-            advice="No other rule saw its imports.",
+            advice="— no other rule saw its imports.",
             subjects=["unreadable source"],
             location=f"{file.location}:{file.error_line}" if file.error_line else file.location,
             known=file.path.suffix == ".py",

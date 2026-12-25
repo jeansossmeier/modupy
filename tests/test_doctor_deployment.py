@@ -649,6 +649,39 @@ def test_doctor_json_is_one_document_with_the_same_exit_code(
     assert set(checks["workers"]) == {"name", "status", "summary", "details", "fix", "applies"}
 
 
+def test_doctor_says_each_problem_once_and_where(
+    make_fake_app: Callable[..., str],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = {"billing/_secret.py": "".join(f"x{n} = 1\n" for n in range(7))}
+    make_fake_app({"orders": "", "billing": ""}, extra_files=secret)
+    source = tmp_path / "fakeapp" / "orders"
+    imports = "".join(
+        f"def f{n}():\n    from fakeapp.billing._secret import x{n}\n" for n in range(7)
+    )
+    (source / "api.py").write_text(imports, encoding="utf-8")
+    (source / "broken.py").write_text("def f(:\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\n'
+        '[tool.modulith.verify]\ndisabled_rules = ["no-internal-import"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path / "fakeapp")
+
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        result = runner.invoke(app, ["doctor"])
+
+    assert result.exit_code == 1, result.output
+    assert caplog.records == []
+    assert "    disabled_rules names no known rule: no-internal-import" in result.stdout
+    assert result.stdout.count("could not be parsed") == 1
+    lines = result.stdout.splitlines()
+    assert any(line.endswith("(orders/api.py:2)") for line in lines), lines
+    assert "    and 3 more: `modulith verify` lists them all" in lines
+
+
 def test_the_report_of_a_configured_runtime_needs_no_pyproject(
     make_fake_app: Callable[..., str],
 ) -> None:

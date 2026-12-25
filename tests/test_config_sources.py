@@ -380,7 +380,7 @@ def test_a_worker_leaves_the_warning_to_its_supervisor(
     monkeypatch.setenv("MODULITH_SUPERVISOR_PID", "1")
 
     with caplog.at_level(logging.WARNING, logger="modulith.config"):
-        load_configuration()
+        assert load_configuration(topology="processes").broker == "shm"
 
     assert caplog.records == []
 
