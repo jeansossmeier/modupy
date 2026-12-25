@@ -495,7 +495,6 @@ async def test_a_failed_delivery_waits_out_the_configured_backoff(tmp_path: Path
         await shm.close()
         shm._ring.unlink()
         await engine.dispose()
-<<<<<<< HEAD
 
 
 async def test_a_row_under_an_old_path_of_a_listened_class_is_delivered(
@@ -560,7 +559,7 @@ async def test_a_listener_error_whose_text_cannot_be_produced_is_charged(
         await _until(lambda: bool(charged))
     finally:
         await consumer.stop()
-    assert charged == ["_UnprintableError()"]
+    assert charged == ["_UnprintableError: _UnprintableError()"]
 
 
 class _UnprintableSerializer(JsonEventSerializer):
@@ -602,9 +601,7 @@ async def test_a_decode_error_whose_text_cannot_be_produced_is_dead_lettered(
         await _until(lambda: bool(dead))
     finally:
         await consumer.stop()
-    assert dead == ["deserialize failed: _UnprintableError()"]
-||||||| 4145127
-=======
+    assert dead == ["deserialize failed: _UnprintableError: _UnprintableError()"]
 
 
 async def _dead_letter_of(broker: Any, error: Exception, *, max_attempts: int = 3) -> Any:
@@ -661,4 +658,3 @@ async def test_an_error_text_the_store_cannot_hold_is_escaped_not_lost(
 
     assert dead.attempts == 3
     assert dead.last_error.startswith("ValueError: bad sku a\\")
->>>>>>> 26ac8f8

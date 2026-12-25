@@ -21,19 +21,14 @@ mysql, postgres and sqlite".
 from __future__ import annotations
 
 import asyncio
-<<<<<<< HEAD
 import gc
+import logging
 import os
 import signal
 import threading
 import warnings
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import suppress
-||||||| 4145127
-=======
-import logging
-from collections.abc import AsyncIterator, Callable
->>>>>>> 26ac8f8
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar, cast

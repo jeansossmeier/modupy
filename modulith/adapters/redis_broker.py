@@ -109,6 +109,7 @@ from modulith import (
     hookimpl,
 )
 
+from .._error_text import error_text, exception_text
 from ..config import (
     DEFAULT_MAX_PAYLOAD_BYTES,
     DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
@@ -116,6 +117,7 @@ from ..config import (
     MAX_PAYLOAD_BYTES,
     MAX_REDIS_STREAM_LEN,
     _redact_broker_url,
+    _refuse_misread_url,
     _validate_retry_backoff,
 )
 from ._dead_letter import DeadLetter, DeadLetterRetryRefused
@@ -143,6 +145,13 @@ _MAX_CONNECTIONS = 100
 _CONNECTION_WAIT_S = 20
 # Most of one consumer's pending entries examined per purge_trimmed_pending call.
 _PURGE_SCAN_LIMIT = 1000
+# Most backlog entries a dead-letter retry leaves.
+_RETRY_MAX_BACKLOG = 1000
+# Most bytes of entries one dead-letter retry script copies, plus one entry: it
+# copies an entry to count it or to re-add it, so this bounds how long the script
+# blocks Redis however large the payloads and however long the backlog.
+_RETRY_SCRIPT_BYTES = 4 * 1024 * 1024
+
 # Owns the pending entries consumers handed back (see ``release``). No worker
 # reads under this name, so an entry another consumer owns past its idle time
 # means that consumer died or wedged while its listener ran.
@@ -401,6 +410,8 @@ class RedisStreamsBroker:
         if client is not None:
             self._client = self._read_client = client
         else:
+            # Configuration refuses such a URL at load; a broker built in code must too.
+            _refuse_misread_url("RedisStreamsBroker url", url, redis=True)
             self._client = _connect(url or _DEFAULT_URL, poll_block_ms)
             # A blocking read holds its connection for the whole block, so reads
             # have their own, one per stream, and never starve publishes and acks.
@@ -504,9 +515,9 @@ class RedisStreamsBroker:
                 raise ConfigurationError(
                     f"no Redis answers at {_DEFAULT_URL}, the default used because no URL is "
                     "set. Set REDIS_URL or [tool.modulith.broker] url to your Redis, or start "
-                    f"one there ({exc})"
+                    f"one there ({exception_text(exc)})"
                 ) from None
-            if "BUSYGROUP" not in str(exc):
+            if "BUSYGROUP" not in exception_text(exc):
                 raise
             logger.debug("consumer group %r already exists on %s", group_name, stream)
             return
@@ -518,7 +529,7 @@ class RedisStreamsBroker:
                 "before its first read will not be reported: %s",
                 group_name,
                 stream,
-                exc,
+                error_text(exc),
             )
 
     async def read(
@@ -550,11 +561,21 @@ class RedisStreamsBroker:
             self._unread_lost[(stream, group_name)] += int(lost)
         except Exception as exc:
             # A broker that is down fails the read below as well, which reports it.
-            logger.debug("could not look for entries trimmed unread on %s: %s", stream, exc)
+            logger.debug(
+                "could not look for entries trimmed unread on %s: %s", stream, error_text(exc)
+            )
         self._log_unread_lost(stream, group_name)
         messages = await self._read_client.xreadgroup(
             group_name, consumer, {stream: ">"}, count=count, block=block_ms
         )
+        if isinstance(messages, dict):
+            # RESP3 (``protocol=3`` in the URL) answers with a map, which
+            # redis-py's default parser gives each stream's entries wrapped in
+            # a one-item list (bare with ``legacy_responses=false``).
+            messages = [
+                (key, entries[0] if entries and isinstance(entries[0], list) else entries)
+                for key, entries in messages.items()
+            ]
         for _stream, entries in messages or ():
             if not entries:
                 continue
@@ -583,7 +604,7 @@ class RedisStreamsBroker:
                     "before they run charges each one delivery: %s",
                     len(entries),
                     stream,
-                    exc,
+                    error_text(exc),
                 )
         return messages
 
@@ -983,22 +1004,27 @@ class RedisStreamsBroker:
     # ----- dead-letter inspection and retry ---------------------------------
 
     async def _dead_streams(self) -> list[str]:
-        """Every ``<prefix>.<target>.dead`` stream that holds a dead letter of
-        this prefix, found with SCAN (never KEYS).
+        """Every ``<prefix>.<target>.dead`` stream, found with SCAN (never KEYS).
 
-        One prefix may extend another (``shop`` and ``shop.staging``), and the
-        pattern of the shorter one matches the streams of both, so the prefix
-        recorded in a stream's newest dead letter decides. A dead letter
-        written before the prefix was recorded counts as this prefix's.
+        The pattern also matches the dead streams of a prefix that extends this
+        one with a dot (``modulith.events.staging`` for ``modulith.events``), so
+        a stream whose newest dead letter is not ours (``_ours``) is skipped,
+        and in the others listing and retry skip each entry that is not.
         """
         pattern = f"{_glob_escape(self._stream_prefix)}.*{_DEAD_SUFFIX}"
         streams: list[str] = []
         async for key in self._client.scan_iter(match=pattern, _type="stream"):
-            newest = await self._client.xrevrange(key, count=1)
-            prefix = newest[0][1].get(_DEAD_PREFIX_FIELD) if newest else b""
-            if prefix is None or prefix == self._stream_prefix.encode():
-                streams.append(_cursor_str(key))
+            stream = _cursor_str(key)
+            newest = await self._client.xrevrange(stream, count=1)
+            if not newest or self._ours(newest[0][1]):
+                streams.append(stream)
         return sorted(streams)
+
+    def _ours(self, fields: dict[bytes, bytes]) -> bool:
+        """Whether a dead letter records this deployment's stream prefix. One
+        written before the prefix was recorded records none, and counts as ours."""
+        prefix = fields.get(_DEAD_PREFIX_FIELD)
+        return prefix is None or _cursor_str(prefix) == self._stream_prefix
 
     def _dead_target(self, dead_stream: str) -> str:
         return dead_stream.removeprefix(f"{self._stream_prefix}.").removesuffix(_DEAD_SUFFIX)
@@ -1043,6 +1069,8 @@ class RedisStreamsBroker:
             while taken < limit:
                 entries = await self._client.xrange(stream, min=start, max="+", count=limit)
                 for entry_id, fields in entries:
+                    if not self._ours(fields):
+                        continue
                     dead = self._dead_letter_of(target, entry_id, fields)
                     if after is None or dead.cursor > after:
                         found.append(dead)
@@ -1063,27 +1091,129 @@ class RedisStreamsBroker:
         try:
             groups = await self._client.xinfo_groups(stream)
         except Exception as exc:  # redis.exceptions.ResponseError on a missing stream
-            if "no such key" not in str(exc).lower():
+            if "no such key" not in exception_text(exc).lower():
                 raise
             return []
         return sorted(_cursor_str(group["name"]) for group in groups)
 
-    async def _resubmit(self, dead_stream: str, stream: str) -> int:
-        """Move every entry present now from ``dead_stream`` back to ``stream``."""
+    async def _resubmit(self, dead_stream: str, stream: str, limit: int) -> tuple[int, bool]:
+        """Move our entries (``_ours``) present now from ``dead_stream`` back to
+        ``stream``, oldest first; return how many moved and whether some were
+        left for want of room.
+
+        A re-add trims nothing, since the run's ``max_stream_len`` may be
+        smaller than the workers' and a trim to it would remove history they
+        keep (Redis stores no cap to check it against). The events published
+        after the run trim the stream back to the workers' cap, oldest first,
+        so a trim reaches an entry some consumer group has not yet read and
+        acknowledged only after every entry older than it: the group's backlog
+        is that entry and every later one. A run re-adds only while the largest
+        group's backlog, its re-adds included, stays at most ``limit``, at most
+        half of ``max_stream_len``, so the other half stays free for the events
+        published after it. With no group every entry
+        counts, since a group created later starts from the beginning of the
+        stream. Each batch runs as one script, so the room it measures still
+        holds when it re-adds, and a dead letter is deleted only after its
+        re-add succeeded.
+
+        A script copies every entry it reads, to count it or to re-add it. So
+        it reads one at a time and stops at ``_RETRY_SCRIPT_BYTES``: a count
+        that would copy more counts the backlog as full, and a batch of up to
+        100 dead letters ends early and the next script carries on. Redis 7
+        reports the entries a group has not read as its lag, so only the count
+        from its oldest pending entry copies, unless the lag is null (after an
+        XDEL in the stream, say); on Redis 6.2 every count copies.
+        """
         newest = await self._client.xrevrange(dead_stream, count=1)
         if not newest:
-            return 0
-        upper = newest[0][0]
-        moved = 0
-        while entries := await self._client.xrange(dead_stream, min="-", max=upper, count=100):
-            for entry_id, fields in entries:
-                original = {k: v for k, v in fields.items() if k not in _DEAD_ONLY_FIELDS}
-                await self._client.xadd(
-                    stream, original, maxlen=self._max_stream_len, approximate=True
-                )
-                await self._client.xdel(dead_stream, entry_id)
-                moved += 1
-        return moved
+            return 0, False
+        start, moved = "-", 0
+        while True:
+            count, stopped, last = await self._client.eval(
+                """
+                local limit, budget = tonumber(ARGV[3]), tonumber(ARGV[5])
+                local copied = 0
+                -- The first entry from id to last, or nil; XRANGE copies all of it.
+                local function first(key, id, last)
+                  local entry = redis.call('XRANGE', key, id, last, 'COUNT', 1)[1]
+                  if entry then
+                    for _, value in ipairs(entry[2]) do copied = copied + #value end
+                  end
+                  return entry
+                end
+                -- The entries from id on, counted up to the limit only, or the
+                -- limit once counting them copies more than the budget.
+                local function from(id)
+                  local n = 0
+                  while n < limit do
+                    local entry = first(KEYS[2], id, '+')
+                    if not entry then return n end
+                    if copied > budget then return limit end
+                    n, id = n + 1, '(' .. entry[1]
+                  end
+                  return n
+                end
+                -- A backlog starts at the oldest unread or pending entry, whichever comes
+                -- first: the larger of the two counts. Redis 7 reports the unread ones as
+                -- the group's lag (false when it cannot tell, absent on 6.2).
+                local backlog = 0
+                local groups = redis.pcall('XINFO', 'GROUPS', KEYS[2])
+                if groups.err or #groups == 0 then
+                  backlog = redis.call('XLEN', KEYS[2])
+                else
+                  for _, reply in ipairs(groups) do
+                    local group = {}
+                    for i = 1, #reply, 2 do group[reply[i]] = reply[i + 1] end
+                    backlog = math.max(
+                      backlog, group['lag'] or from('(' .. group['last-delivered-id']))
+                    local pending = redis.call('XPENDING', KEYS[2], group['name'])[2]
+                    if pending then backlog = math.max(backlog, from(pending)) end
+                  end
+                end
+                local room = limit - backlog
+                local dead_only = {}
+                for i = 6, #ARGV do dead_only[ARGV[i]] = true end
+                local moved, id, last = 0, ARGV[1], ''
+                for _ = 1, 100 do
+                  if last ~= '' and copied > budget then return {moved, 0, last} end
+                  local entry = first(KEYS[1], id, ARGV[2])
+                  if not entry then return {moved, 0, ''} end
+                  local fields, prefix = entry[2], nil
+                  for i = 1, #fields, 2 do
+                    if fields[i] == 'h:stream_prefix' then prefix = fields[i + 1] end
+                  end
+                  if prefix == nil or prefix == ARGV[4] then
+                    if moved >= room then return {moved, 1, ''} end
+                    local command = {KEYS[2], '*'}
+                    for i = 1, #fields, 2 do
+                      if not dead_only[fields[i]] then
+                        table.insert(command, fields[i])
+                        table.insert(command, fields[i + 1])
+                      end
+                    end
+                    redis.call('XADD', unpack(command))
+                    redis.call('XDEL', KEYS[1], entry[1])
+                    moved = moved + 1
+                  end
+                  last, id = entry[1], '(' .. entry[1]
+                end
+                return {moved, 0, last}
+                """,
+                2,
+                dead_stream,
+                stream,
+                start,
+                newest[0][0],
+                limit,
+                self._stream_prefix,
+                _RETRY_SCRIPT_BYTES,
+                *_DEAD_ONLY_FIELDS,
+            )
+            moved += int(count)
+            if stopped or not last:
+                return moved, bool(stopped)
+            # Entries of another prefix stay behind, so the next batch starts after this one.
+            start = f"({_cursor_str(last)}"
 
     async def retry_dead_letters(self) -> int:
         """Re-add every dead letter to its stream and remove it from the dead stream.
@@ -1092,26 +1222,53 @@ class RedisStreamsBroker:
         address one, so a target is resubmitted only when its stream has at
         most one consumer group. Targets with several groups are left
         untouched; once every other target has been resubmitted, a
-        ``DeadLetterRetryRefused`` names them and their groups. The re-added
-        entry gets a new id, so a later dead-lettering of it is not suppressed
-        by the dedup key of the first one.
+        ``DeadLetterRetryRefused`` names them and their groups. Entries are
+        re-added oldest first, and only while the entries the stream's group
+        has not read and acknowledged, re-adds included, stay at most half of
+        ``max_stream_len``, at most 1000 and, where Redis must copy them to
+        count them, at most 4 MiB (see ``_resubmit``); the same error names a
+        target whose entries it left for want of room. The run trims nothing;
+        events published after it trim re-added entries the group has not read
+        yet once they fill the rest, as for any backlog. The re-added entry gets a new
+        id, so a later dead-lettering of it is not suppressed by the dedup key
+        of the first one.
         """
         resubmitted = 0
         refused: list[str] = []
+        partial: list[str] = []
+        limit = min(self._max_stream_len // 2, _RETRY_MAX_BACKLOG)
         for dead_stream in await self._dead_streams():
             stream = dead_stream.removesuffix(_DEAD_SUFFIX)
             groups = await self._consumer_groups(stream)
             if len(groups) > 1:
                 refused.append(f"{self._dead_target(dead_stream)} (groups: {', '.join(groups)})")
                 continue
-            resubmitted += await self._resubmit(dead_stream, stream)
-        if refused:
-            raise DeadLetterRetryRefused(
-                f"{resubmitted} dead-lettered message(s) were resubmitted. Left in their dead "
-                f"streams: {'; '.join(refused)}. Redis cannot resubmit to one consumer group, "
-                "and re-adding to a stream with several groups would deliver the message to "
-                "all of them."
-            )
+            moved, stopped = await self._resubmit(dead_stream, stream, limit)
+            resubmitted += moved
+            if stopped:
+                partial.append(self._dead_target(dead_stream))
+        if refused or partial:
+            message = f"{resubmitted} dead-lettered message(s) were resubmitted."
+            if refused:
+                message += (
+                    f" Left in their dead streams: {'; '.join(refused)}. Redis cannot resubmit "
+                    "to one consumer group, and re-adding to a stream with several groups would "
+                    "deliver the message to all of them."
+                )
+            if partial:
+                message += f" Stopped early for want of room: {'; '.join(partial)}." + (
+                    " A run re-adds only while the entries the consumer group has not read and "
+                    f"acknowledged stay at most {limit} (half of max_stream_len="
+                    f"{self._max_stream_len}, at most {_RETRY_MAX_BACKLOG}) and, where Redis must "
+                    f"copy them to count them, at most {_RETRY_SCRIPT_BYTES // 2**20} MiB, so new "
+                    "events fill the rest before a trim reaches them; run it again once the "
+                    "consumers have caught up."
+                    if limit
+                    else " max_stream_len=1 leaves no room: a run keeps the entries the consumer "
+                    "group has not read and acknowledged at most half of it. Set max_stream_len "
+                    "(MODULITH_STREAM_MAXLEN) to at least 2 to resubmit any."
+                )
+            raise DeadLetterRetryRefused(message)
         return resubmitted
 
     async def close(self) -> None:

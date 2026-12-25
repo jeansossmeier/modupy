@@ -131,7 +131,6 @@ async def test_running_consumer_receives_event_published_after_start(
         await broker.close()
 
 
-<<<<<<< HEAD
 async def test_an_idle_stream_does_not_throttle_a_busy_one_on_real_redis(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
@@ -362,8 +361,6 @@ async def test_running_consumer_receives_events_over_resp3(
         await broker.close()
 
 
-||||||| 4145127
-=======
 async def test_subscriber_groups_names_every_group_of_each_target(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
@@ -381,7 +378,6 @@ async def test_subscriber_groups_names_every_group_of_each_target(
         await broker.close()
 
 
->>>>>>> 26ac8f8
 # ---------------------------------------------------------------------------
 # Backlog: a message published before the group exists is still delivered
 # ---------------------------------------------------------------------------

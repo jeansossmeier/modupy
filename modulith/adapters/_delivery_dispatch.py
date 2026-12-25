@@ -8,18 +8,14 @@ import logging
 import math
 import time
 from collections import deque
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
-from .._consumer import is_foreign_event_type
+from .._consumer import is_foreign_event_type, listened_event_type_name
 from .._error_text import error_text, storable_text
 from ..runtime import _PUBLISHER_MODULE_HEADER, _runtime
-from ._consumer_protocol import (
-    RECLAIMED_MID_DISPATCH,
-    OutageLog,
-    PollingBroker,
-    log_dead_letter,
-)
+from ._consumer_protocol import RECLAIMED_MID_DISPATCH, OutageLog, PollingBroker
 
 _MAX_LEASE_EXTENSION_FACTOR = 10.0
 _MAX_MALFORMED_ROW_LOGS = 10
@@ -355,6 +351,8 @@ class DeliveryDispatch:
                     start_dispatch=True,
                 )
             except asyncio.CancelledError:
+                # The listener never ran, whether or not the mark was written.
+                await self._release_interrupted(row_id, 0.0)
                 raise
             except Exception as exc:
                 self._mark_broker_failure("renew", target, exc, started_at)
@@ -456,21 +454,27 @@ class DeliveryDispatch:
         payload = cast(bytes, row["payload"])
         if not event_type:
             self._logger.warning("message %s missing event_type -- dead-lettering", row_id)
-            await self._dead_letter(row_id, "missing event_type", target)
+            await self._settle(row_id, self._dead_letter(row_id, "missing event_type", target))
             return
-        if is_foreign_event_type(event_type, self._bus):
+        own_name = (
+            listened_event_type_name(event_type, self._bus) if isinstance(event_type, str) else None
+        )
+        if own_name is None and is_foreign_event_type(event_type, self._bus):
             self._logger.debug(
                 "message %s has event type %s, which this module has no listener for -- completing",
                 row_id,
                 event_type,
             )
-            await self._ack(row_id, target)
+            await self._settle(row_id, self._ack(row_id, target))
             return
         try:
-            event = self._serializer.deserialize(payload, event_type)
+            # The worker's serializer allows each class by its own name only;
+            # a row under an old path that re-exports it is decoded under that.
+            event = self._serializer.deserialize(payload, own_name or event_type)
         except Exception as exc:
             self._logger.exception("undeserializable message %s -- dead-lettering", row_id)
-            await self._dead_letter(row_id, f"deserialize failed: {error_text(exc)}", target)
+            error = f"deserialize failed: {error_text(exc)}"
+            await self._settle(row_id, self._dead_letter(row_id, error, target))
             return
         dispatched_at = time.monotonic()
         try:
@@ -497,8 +501,7 @@ class DeliveryDispatch:
                 await self._release_interrupted(row_id, time.monotonic() - dispatched_at)
                 raise
             self._logger.warning("listener cancelled delivery for %s", row_id)
-            if await self._fail(row_id, "listener cancelled", target):
-                self._log_if_last_attempt(row, event_type, target, "listener cancelled")
+            await self._fail(row_id, "listener cancelled", target)
             return
         except Exception as exc:
             attempts = cast(int, row.get("attempts", 0))
@@ -512,30 +515,22 @@ class DeliveryDispatch:
                 # A retry fails at the same place; its line is enough.
                 exc_info=exc if attempts == 0 else None,
             )
-            if await self._fail(row_id, error, target):
-                self._log_if_last_attempt(row, event_type, target, error)
+            await self._fail(row_id, error, target)
             return
-        await self._ack(row_id, target)
+        await self._settle(row_id, self._ack(row_id, target))
 
-    def _log_if_last_attempt(
-        self, row: dict[str, Any], event_type: str, target: str, error: str
-    ) -> None:
-        """Log at ERROR when the failure just recorded used the delivery's last attempt.
+    async def _settle(self, row_id: str, completion: Awaitable[None]) -> None:
+        """Await the ack or dead-letter of a row whose listener did not fail.
 
-        The broker's ``fail`` dead-letters a delivery once its attempts reach
-        ``max_attempts``, counted from the same ``attempts`` the claim returned.
+        A stop that cancels it hands the row back uncharged, as it does a
+        cancelled listener: left claimed and marked started, the row would
+        be charged by the next reclaim and run alone as a crash suspect.
         """
-        attempts = cast(int, row.get("attempts", 0)) + 1
-        if attempts >= self._max_attempts:
-            log_dead_letter(
-                self._logger,
-                row_id=row["id"],
-                event_type=event_type,
-                target=target,
-                group=self._group,
-                attempts=attempts,
-                reason=error,
-            )
+        try:
+            await completion
+        except asyncio.CancelledError:
+            await self._release_interrupted(row_id, 0.0)
+            raise
 
     async def _ack(self, row_id: str, target: str) -> None:
         started_at = time.monotonic()
@@ -554,11 +549,11 @@ class DeliveryDispatch:
         else:
             self._store_call_worked("ack", target)
 
-    async def _fail(self, row_id: str, error: str, target: str) -> bool:
-        """Record a failed delivery; False when the claim was lost and nothing was written."""
+    async def _fail(self, row_id: str, error: str, target: str) -> None:
+        """Record a failed delivery; the broker logs a dead letter it writes."""
         started_at = time.monotonic()
         try:
-            recorded = await self._broker.fail(
+            await self._broker.fail(
                 row_id,
                 storable_text(error),
                 consumer_name=self._consumer_name,
@@ -570,7 +565,6 @@ class DeliveryDispatch:
             self._mark_broker_failure("fail", target, exc, started_at)
             raise
         self._mark_broker_recovered("fail", target)
-        return recorded
 
     async def _dead_letter(self, row_id: str, reason: str, target: str) -> None:
         started_at = time.monotonic()

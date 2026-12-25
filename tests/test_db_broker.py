@@ -5590,19 +5590,6 @@ def test_pg_catalog_unique_race_classifier_is_exact() -> None:
         )(),
     )
 
-<<<<<<< HEAD
-    assert _is_pg_catalog_unique_race(namespace_race) is True
-    assert _is_pg_catalog_unique_race(wrapped_namespace_race) is True
-    assert _is_pg_catalog_unique_race(other_constraint) is False
-    assert _is_pg_catalog_unique_race(other_code) is False
-    assert _is_pg_catalog_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
-||||||| 4145127
-    assert _is_pg_namespace_unique_race(namespace_race) is True
-    assert _is_pg_namespace_unique_race(wrapped_namespace_race) is True
-    assert _is_pg_namespace_unique_race(other_constraint) is False
-    assert _is_pg_namespace_unique_race(other_code) is False
-    assert _is_pg_namespace_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
-=======
     assert _is_pg_catalog_unique_race(namespace_race) is True
     assert _is_pg_catalog_unique_race(wrapped_namespace_race) is True
     for index in ("pg_type_typname_nsp_index", "pg_class_relname_nsp_index"):
@@ -5613,7 +5600,6 @@ def test_pg_catalog_unique_race_classifier_is_exact() -> None:
     assert _is_pg_catalog_unique_race(other_constraint) is False
     assert _is_pg_catalog_unique_race(other_code) is False
     assert _is_pg_catalog_unique_race(RuntimeError("pg_namespace_nspname_index")) is False
->>>>>>> 26ac8f8
 
 
 async def test_ensure_schema_reconciles_postgres_namespace_unique_race() -> None:
