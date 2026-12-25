@@ -130,6 +130,47 @@ def test_outbox_tests_leave_no_connection_open(suite) -> None:
     result.assert_outcomes(passed=5)
 
 
+def test_a_test_that_ends_while_the_outbox_opens_a_connection_leaves_none_open(suite) -> None:
+    result = suite(
+        """
+        import asyncio
+        import gc
+        import sqlite3
+        import time
+
+        import pytest
+
+        connect = sqlite3.connect
+
+
+        def slow_connect(*args, **kwargs):
+            time.sleep(0.3)
+            return connect(*args, **kwargs)
+
+
+        async def test_an_order_is_shipped(database, monkeypatch):
+            from shop.orders import place_order, shipped
+
+            monkeypatch.setattr(sqlite3, "connect", slow_connect)
+            await place_order("a")
+            async with asyncio.timeout(20):
+                while "a" not in shipped:
+                    await asyncio.sleep(0.02)
+
+
+        def test_collects():
+            time.sleep(1)
+            gc.collect()
+        """,
+        "-W",
+        "error::ResourceWarning",
+        "-W",
+        "error::pytest.PytestUnraisableExceptionWarning",
+    )
+
+    result.assert_outcomes(passed=2)
+
+
 def test_a_store_that_a_test_configures_is_gone_for_the_next(suite) -> None:
     """It would take the events of the next test's sessions for its own."""
     result = suite(
