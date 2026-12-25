@@ -2069,7 +2069,7 @@ This path is why modupy exists: **every module is a potential microservice, but 
 
 ### Events Not Delivered
 
-1. Check that the listener's module was discovered: `modulith info` lists it under `modules`, and the INFO-level startup log names it in the `discovered N module(s)` line. A module without a `_manifest.py` shows `[no manifest]`, which is normal: manifests are optional. (`info` prints modules, configuration, plugins, and registered broker schemes — there is no per-listener listing. A module whose import fails stops the boot with a `ConfigurationError` that names it, and for a module that has a manifest, a declared listener that never registered is a boot failure too.)
+1. Check that the listener's module was discovered: `modulith info` lists it under `modules`, and the INFO-level startup log names it in the `discovered N module(s)` line. A module without a `_manifest.py` shows `[no manifest]`, which is normal: manifests are optional. (`info` prints modules, configuration, plugins, and registered broker schemes; `modulith events` lists the listeners of each event and marks one that never runs because nothing imports its file. A module whose import fails stops the boot with a `ConfigurationError` that names it, and for a module that has a manifest, a declared listener that never registered is a boot failure too.)
 2. If the module has a manifest, verify that it declares the event: `_manifest.py` → check `consumes`
 3. Inspect broker state:
    - Database: `SELECT * FROM broker_message WHERE status IN ('pending','claimed')` for work still in flight, and `WHERE status = 'dead'` for the dead-letter view. The column only ever holds `pending`, `claimed`, `done`, or `dead`.

@@ -209,9 +209,9 @@ def test_a_misspelled_disabled_rule_is_logged_once(project, tmp_path: Path, capl
 
     assert [r.getMessage() for r in caplog.records if "no known rule" in r.getMessage()] == [
         "disabled_rules names no known rule: no-internal-import (known: "
-        "contracts-is-sink, data-ownership, missing-init, no-cyclic-dependency, "
-        "no-internal-imports, own-process-import, parse-error, undeclared-dependency, "
-        "unused-ignore, use-contracts)"
+        "contracts-is-sink, data-ownership, listener-not-imported, missing-init, "
+        "no-cyclic-dependency, no-internal-imports, own-process-import, parse-error, "
+        "undeclared-dependency, unused-ignore, use-contracts)"
     ]
 
 

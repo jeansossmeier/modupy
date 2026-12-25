@@ -129,7 +129,7 @@ payments:
 
 It exits with code 1, so CI fails.
 Add it to your agent's instructions (`AGENTS.md`, `CLAUDE.md`) and the agent can catch the mistake before you see it.
-Small modules with a public API also keep the context an assistant needs small, and `modulith docs` draws Mermaid diagrams of how your modules connect.
+Small modules with a public API also keep the context an assistant needs small. `modulith events` tells it, and you, who publishes each event and who listens, and `modulith docs` draws Mermaid diagrams of how your modules connect.
 
 An assistant that has never seen modupy guesses at its API.
 modupy ships an [Agent Skill](https://agentskills.io) that teaches it: modules and contracts, the outbox, processes and brokers, deployment, testing, configuration and the CLI, with recipes, troubleshooting and a guide to adopting modupy in existing code.
@@ -371,7 +371,7 @@ myproject/
 
 Four rules keep this working:
 
-- Every module is a package with an `__init__.py`, and its `@listener` functions must be imported from there (for example `from . import handlers`) so they register.
+- Every module is a package with an `__init__.py`, and its `@listener` functions must be imported from there (for example `from . import handlers`) so they register. `modulith verify` fails on a file with listeners that nothing imports, and prints the import to add.
 - Names that start with `_` are private to their module.
 - A module with routes re-exports its `router` from `__init__.py`, because a module running in its own process serves exactly that `router` under `/<module>`. A listener-only module like `payments` needs none.
 - A check every route of a module needs, such as a login check or a rate limit, goes on that module's own `router`: `APIRouter(dependencies=[Depends(require_user)])`. A module in its own process serves its routes without `main.py`'s middleware, exception handlers and `dependencies`, including the ones `main.py` passes to `include_router`. Under the process topology, `modulith run` and `modulith dev` name each of these in a startup warning, but only moving the check onto the router makes it run. A module's `router` is public there even when `main.py` leaves it out, and the same startup check names such routes, the URLs that stop answering and WebSocket routes, which the proxy does not forward. App-wide middleware such as CORS goes in a proxy in front of modupy.
@@ -674,6 +674,7 @@ Every setting directly under `[tool.modulith]` can also come from an environment
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
 | `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module | CI, and AI agents |
 | `modulith info` | shows the detected package, modules and settings | finding your way |
+| `modulith events` | shows who publishes each event, who listens to it, and what is not connected; name an event or a module to see only that, or add `--json` | finding your way, and before you change an event |
 | `modulith docs` | writes Mermaid diagrams of your modules to `docs/modulith` | onboarding |
 | `modulith doctor` | reports architecture and operations health | reviews and incidents |
 | `modulith migrate` | creates the outbox and database-broker tables | deploying |

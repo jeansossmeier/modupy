@@ -124,7 +124,9 @@ subclasses' events, so give each event type its own listener.
 
 > **Registration timing.** Discovery imports each module *package*, so keep
 > `@listener` functions reachable from the module's `__init__.py` (e.g.
-> `from . import handlers`). A listener that never imports never registers.
+> `from . import handlers`). A listener that never imports never registers:
+> `modulith verify` fails and prints the import to add (`listener-not-imported`),
+> and `modulith events` marks it `✗`.
 
 ---
 

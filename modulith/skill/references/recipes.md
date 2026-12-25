@@ -169,7 +169,7 @@ async def on_payment(event: PaymentReceived) -> None:
     await ship(event.order_id)
 ```
 
-Import it from the module's `__init__.py`, or it never registers:
+Import it from the module's `__init__.py`, or it never registers and `modulith verify` fails with `listener-not-imported`:
 
 ```python
 # myapp/shipping/__init__.py, add at the end
@@ -184,7 +184,7 @@ from myapp.shipping import handlers as handlers  # noqa: E402
 
 ## 5. Test an event flow
 
-A listener is not done until a test proves it fires. Without the `__init__.py` import from recipe 4, `modulith verify` still passes and only this test fails, with `AssertionError: expected event OrderShipped not seen within 2s`.
+A listener is not done until a test proves it fires. `modulith verify` sees a listener whose file nothing imports, but not one with the wrong event class or a body that does nothing; there this test fails, with `AssertionError: expected event OrderShipped not seen within 2s`.
 
 ```python
 # tests/test_shipping_flow.py, add at the end
@@ -410,10 +410,10 @@ Import it inside the module with `from myapp.shipping._tracking import new_track
 
 **Remove:**
 
-1. Find what depends on it: imports (`grep -rn --include='*.py' "myapp.alerts" myapp tests`), events only it publishes (their listeners go quiet) and events only it listens to.
+1. Find what depends on it: imports (`grep -rn --include='*.py' "myapp.alerts" myapp tests`), and with `modulith events alerts` the events only it publishes (their listeners go quiet) and those only it listens to.
 2. Delete the package and its tests, its router mount in `main.py`, and its names in `[tool.modulith]`.
 3. Delete from contracts only the events that no remaining module publishes or listens to.
-4. Run `modulith info`, `modulith verify`, `pytest`.
+4. Run `modulith info`, `modulith verify`, `modulith events` (it lists what is not connected any more), `pytest`.
 
 What the checks do not catch:
 
@@ -427,7 +427,7 @@ What the checks do not catch:
 |---|---|
 | Running `modulith init` to "add modupy" to an existing repository | Follow [adopting-existing-code.md](adopting-existing-code.md) |
 | Registering a new module in a list or config file | Run `modulith add module NAME`, or create the package with `__init__.py`; confirm with `modulith info` |
-| Writing a listener and trusting `modulith verify` | Add the flow test from recipe 5; `verify` cannot see a listener that never registers |
+| Writing a listener and trusting `modulith verify` | Add the flow test from recipe 5; `verify` checks that the file is imported, not that the listener works |
 | Importing `handlers` or `router` at the top of `__init__.py` when they import from the package | Put those imports at the bottom, with `# noqa: E402` |
 | Calling `payments.charge()` from `orders` to make a flow explicit | Publish an event and let `payments` listen |
 | Fixing the 404 from way 2 by sharing the dict through a root-level file | Each process still has its own copy; use way 1 or shared storage |

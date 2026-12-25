@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import difflib
 import functools
 import importlib
 import importlib.util
@@ -49,6 +50,7 @@ import traceback
 from collections import defaultdict
 from collections.abc import Coroutine
 from contextlib import suppress
+from dataclasses import asdict
 from datetime import timedelta
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
@@ -65,6 +67,7 @@ except ImportError:
     )
     sys.exit(1)
 
+from . import _events
 from ._error_text import masked_url as _masked_url
 from ._error_text import store_failure
 from .builtin import outbox, verifier
@@ -665,6 +668,15 @@ def _from_cwd(rt: Runtime, text: str) -> str:
         return (path.relative_to(cwd) if path.is_relative_to(cwd) else path).as_posix()
 
     return re.sub(r"\w+(?:/[\w.-]+)+", shown, text)
+
+
+def _each_from_cwd(rt: Runtime, document: Any) -> Any:
+    """*document* with ``_from_cwd`` applied to every string in it."""
+    if isinstance(document, dict):
+        return {key: _each_from_cwd(rt, value) for key, value in document.items()}
+    if isinstance(document, list):
+        return [_each_from_cwd(rt, value) for value in document]
+    return _from_cwd(rt, document) if isinstance(document, str) else document
 
 
 def _print_violations(rt: Runtime, violations: list[Violation], coverage: str) -> None:
@@ -1894,6 +1906,73 @@ def _against_baseline(
 
 
 # ---------------------------------------------------------------------------
+# modulith events — who publishes what, and who listens
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def events(
+    name: str | None = typer.Argument(
+        None, help="Show only this event, or only the events this module publishes or receives"
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"events": [{name, type, location, externalized, publishers: [{module, '
+        'function, location, status}], listeners: [the same and note}]}], "not_connected": '
+        "[{problem, event, message, location, fix}]}",
+    ),
+) -> None:
+    """Show who publishes each event, who listens to it, and what is not connected.
+
+    A publisher is a place that builds the event. A listener is marked when it
+    never runs because nothing imports its file. Reads the source and the
+    listeners registered at startup; needs no manifest, database or broker.
+
+    Exit code 0, also with unconnected events; `modulith verify` is the check
+    for CI. Exit code 1 for a name that is no event and no module.
+    """
+    _mute_broker_default_announcements()  # this command uses no broker
+    with suppress(ConfigurationError):  # _bootstrap_or_exit reports it
+        if not _runtime.explicit_settings().get("auto_discover", True):
+            typer.echo(
+                "note: this application sets auto_discover = false, so at startup only the "
+                "modules it imports itself register their listeners; here all are imported",
+                err=True,
+            )
+    rt = _bootstrap_or_exit(inspection=True)
+    if not rt.modules:
+        _exit_without_modules(rt)
+    assert rt.config is not None
+    flows = _events.event_flows(rt.modules, rt.config.contracts_module)
+    gaps = _events.not_connected(flows)
+    for module in rt.modules:
+        for file in scan_module(module).unreadable:
+            typer.echo(_from_cwd(rt, f"warning: {file.location} {file.error}; left out"), err=True)
+    summary = f"{len(flows)} event{'s' if len(flows) != 1 else ''}"
+    if name is not None:
+        modules = [module.name for module in rt.modules]
+        known = sorted({flow.name for flow in flows} | set(modules))
+        flows = [flow for flow in flows if flow.involves(name)]
+        if not flows and name not in modules:
+            close = difflib.get_close_matches(name, known, n=1)
+            hint = f"did you mean {close[0]}?" if close else "`modulith events` lists them"
+            typer.echo(f"error: no event and no module is named {name!r}; {hint}", err=True)
+            raise typer.Exit(code=1)
+        gaps = [gap for gap in gaps if gap.event in {flow.type for flow in flows}]
+        summary = f"{len(flows)} of {summary}"
+
+    if as_json:
+        document = {
+            "events": [flow.as_json() for flow in flows],
+            "not_connected": [asdict(gap) for gap in gaps],
+        }
+        _echo_json(_each_from_cwd(rt, document))
+        return
+    typer.echo(_from_cwd(rt, _events.render(flows, gaps, summary)))
+
+
+# ---------------------------------------------------------------------------
 # modulith docs — generate architecture documentation
 # ---------------------------------------------------------------------------
 
@@ -2277,9 +2356,9 @@ def doctor(
     """
     from .doctor import render_report, run_doctor
 
-    _bootstrap_or_exit(inspection=True)
+    rt = _bootstrap_or_exit(inspection=True)
     report = run_doctor(_baseline_path(baseline))
-    typer.echo(render_report(report))
+    typer.echo(_from_cwd(rt, render_report(report)))
     if report.overall_status == "error":
         raise typer.Exit(code=1)
 

@@ -221,7 +221,8 @@ return a non-`None` list wins). The built-in implementation:
 
 Because discovery *imports* module packages, `@listener` functions must be
 reachable from the module's `__init__.py` (e.g. `from . import handlers`) to be
-registered at startup. Override the hook for custom layouts — namespace
+registered at startup. `modulith verify` reports a file with listeners that
+nothing imports. Override the hook for custom layouts — namespace
 packages, multi-root projects, filesystem manifests.
 
 ---
@@ -1247,8 +1248,9 @@ surfaces by cost (`modulith/manifest.py` module docstring):
   `strict_boundaries = true`): the rules that need static analysis — no
   cross-module use of internals, no dependency cycles, cross-module imports
   match `declared_dependencies`, the contracts module is a sink, best-effort
-  data-ownership (`owns_tables`), and a warning when a module imports an
-  `own_process` module. One scan feeds them all (`modulith/builtin/_source.py`):
+  data-ownership (`owns_tables`), a warning when a module imports an
+  `own_process` module, and a file with listeners that nothing imports. One
+  scan feeds them all (`modulith/builtin/_source.py`):
   `scan_module()` picks a module's files, parses each once and records its
   imports, uses of a module object, tables and ignore comments, and a file it
   cannot read is a finding. `shared_scan()` makes several checks share the

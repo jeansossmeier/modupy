@@ -404,6 +404,7 @@ RUNBOOKS: dict[str, tuple[Section, ...]] = {
                 Step('pip install -e ".[test]"'),
                 Step("pytest"),
                 Step("modulith verify"),
+                Step("modulith events StockRejected"),
                 Step("modulith docs --output-dir build/docs"),
                 Step("modulith openapi --output build/openapi.json"),
                 Step("modulith k8s-manifest --image marketplace:1.0.0 --output build/k8s.yaml"),

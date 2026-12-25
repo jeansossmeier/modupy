@@ -86,7 +86,7 @@ modulith doctor
 ✓ process-split readiness — 100% of cross-module interactions via events — microservice-ready
 ✓ schema drift — 2 event schema(s) stable
 ⚠ outbox health — 0 incomplete, 3 completed, 1 dead-lettered
-✓ listener registration — no manifests declared
+✓ listener registration — 3 listener(s) registered
 ✓ shm notifier — no shm broker registered
 ✓ actuator token — single-process topology, no actuator proxy
 ✓ single-host broker — single-process topology
@@ -106,7 +106,7 @@ overall: warn
 | `process-split readiness` | at least 80% of cross-module interactions are `publish()` calls rather than direct imports of another module | under 80%, or a shared table when no import or event links the modules; the details name the modules | never |
 | `schema drift` | event fields unchanged since the last run | an event's fields changed or an event was removed: plan a compatible rollout | the cache file is corrupt |
 | `outbox health` | no dead letter, at most 1,000 incomplete | a dead letter, more than 1,000 incomplete, or a durable outbox with no store bound | more than 100 dead letters, or no answer in 10 s. See [outbox.md](outbox.md) |
-| `listener registration` | every listener a manifest declares is registered | never | a declared listener was not registered, usually because its file is not imported |
+| `listener registration` | every file with listeners is imported, and every listener a manifest declares is registered | nothing imports a file with listeners, but a computed import may | nothing imports a file with listeners, or a declared listener was not registered |
 | `shm notifier` | the `shm` broker's notification file is attached | not attached: delivery still works, more slowly. Stop every worker and delete the file it names | never |
 | `actuator token` | single process, or mode `open`/`disabled`, or a token is set | `actuator_mode = "auto"` and no token: `/_modulith/*` will not be mounted on `0.0.0.0` | `actuator_mode = "token"` and no token: `modulith run` will refuse to start |
 | `single-host broker` | single process, a networked broker, or no container detected | `shm` or a SQLite `database` broker inside a container | the same under Kubernetes with `production = true` |

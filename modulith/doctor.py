@@ -10,7 +10,7 @@ Output sections:
   2. Process-split readiness — % of cross-module interactions via events
   3. Schema drift — events whose definitions changed since the last check
   4. Outbox health — incomplete/dead-letter counts
-  5. Listener registration — declared vs actually registered
+  5. Listener registration — listeners no file imports, declared vs actually registered
   6. SHM notifier — whether each SHM broker's hint ring attached
   7. Actuator token — missing bearer token on a multi-process actuator proxy
   8. Single-host broker — a per-host broker (shm/sqlite) under a container runtime
@@ -34,12 +34,17 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from .builtin._source import shared_scan
 from .runtime import Runtime
+from .types import Violation, ViolationSeverity
 
 logger = logging.getLogger("modulith.doctor")
 
 _BASELINE_PATH = Path(".modulith-baseline.json")
 _SCHEMA_CACHE_PATH = Path(".modulith-schemas.json")
+
+# The rule of ``modulith verify`` that a check of its own reports here.
+_UNIMPORTED = "listener-not-imported"
 
 # Outbox-health thresholds (operate on unbounded counts from the store).
 # A standing dead-letter pile this large is an outage; a large incomplete
@@ -115,7 +120,10 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
         ("process-split readiness", _check_split_readiness),
         ("schema drift", _check_schema_drift),
         ("outbox health", _check_outbox_health),
-        ("listener registration", _check_listener_registration),
+        (
+            "listener registration",
+            partial(_check_listener_registration, baseline_path=baseline_path),
+        ),
         ("shm notifier", _check_shm_notifier),
         ("actuator token", _check_actuator_token),
         ("single-host broker", _check_single_host_broker),
@@ -123,16 +131,17 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
     ]
 
     checks: list[HealthCheck] = []
-    for name, check in checks_spec:
-        try:
-            checks.append(check(_runtime))
-        except Exception as exc:  # one broken check must not abort the rest
-            logger.exception("doctor check %r failed", name)
-            checks.append(
-                HealthCheck(
-                    name=name, status="error", summary=f"check raised: {str(exc) or repr(exc)}"
+    with shared_scan():
+        for name, check in checks_spec:
+            try:
+                checks.append(check(_runtime))
+            except Exception as exc:  # one broken check must not abort the rest
+                logger.exception("doctor check %r failed", name)
+                checks.append(
+                    HealthCheck(
+                        name=name, status="error", summary=f"check raised: {str(exc) or repr(exc)}"
+                    )
                 )
-            )
     return HealthReport(checks=checks)
 
 
@@ -144,11 +153,14 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
 def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
     """Run the verifier; report violation count and drift from ``baseline_path``."""
     from .builtin.verifier import collect_violations, filter_against_baseline, load_baseline
-    from .types import ViolationSeverity
 
     if not rt.modules:
         return HealthCheck("boundary health", "warn", "no modules found, so nothing was checked")
-    violations = collect_violations(rt.modules, rt.plugin_manager)
+    violations = [
+        violation
+        for violation in collect_violations(rt.modules, rt.plugin_manager)
+        if violation.rule != _UNIMPORTED
+    ]
 
     errors = [v for v in violations if v.severity is ViolationSeverity.ERROR]
     warnings = [v for v in violations if v.severity is ViolationSeverity.WARNING]
@@ -183,6 +195,16 @@ def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
         f"{len(errors)} violation(s)",
         [v.message for v in errors[:5]],
     )
+
+
+def _violations(rt: Runtime, rules: set[str], baseline_path: Path) -> list[Violation]:
+    """The violations of *rules* that the baseline does not cover."""
+    from .builtin.verifier import collect_violations, filter_against_baseline, load_baseline
+
+    found = [v for v in collect_violations(rt.modules, rt.plugin_manager) if v.rule in rules]
+    if found and baseline_path.exists():
+        found = filter_against_baseline(found, load_baseline(baseline_path))
+    return found
 
 
 def _count_publish_calls(rt: Runtime, module: Any) -> int:
@@ -462,8 +484,8 @@ def _check_outbox_health(rt: Runtime) -> HealthCheck:
     return HealthCheck("outbox health", "ok", summary)
 
 
-def _check_listener_registration(rt: Runtime) -> HealthCheck:
-    """Compare manifest-declared listeners to actually-registered ones."""
+def _check_listener_registration(rt: Runtime, baseline_path: Path) -> HealthCheck:
+    """Find listeners no file imports, and manifest-declared ones that did not register."""
     from . import manifest as manifest_module
 
     bus = rt.event_bus
@@ -472,20 +494,27 @@ def _check_listener_registration(rt: Runtime) -> HealthCheck:
         for handlers in bus._handlers.values():
             registered.update(handlers)
 
-    manifests = manifest_module.all_manifests()
-    if not manifests:
-        return HealthCheck("listener registration", "ok", "no manifests declared")
+    unimported = _violations(rt, {_UNIMPORTED}, baseline_path)
+    certain = any(violation.severity is ViolationSeverity.ERROR for violation in unimported)
 
+    manifests = manifest_module.all_manifests()
     errors: list[str] = []
     for pkg, m in manifests.items():
         errors.extend(f"[{pkg}] {e}" for e in manifest_module.verify_manifest(m, registered))
 
-    if errors:
-        return HealthCheck("listener registration", "error", f"{len(errors)} issue(s)", errors[:5])
+    if errors or unimported:
+        findings = [*(violation.message for violation in unimported), *errors]
+        status = "error" if errors or certain else "warn"
+        return HealthCheck(
+            "listener registration", status, f"{len(findings)} issue(s)", findings[:5]
+        )
     declared = sum(len(m.listeners) for m in manifests.values())
-    return HealthCheck(
-        "listener registration", "ok", f"{declared} declared listener(s), all registered"
+    summary = (
+        f"{declared} declared listener(s), all registered"
+        if manifests
+        else f"{len(registered)} listener(s) registered"
     )
+    return HealthCheck("listener registration", "ok", summary)
 
 
 def _check_shm_notifier(rt: Runtime) -> HealthCheck:

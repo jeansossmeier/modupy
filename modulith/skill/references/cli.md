@@ -13,7 +13,7 @@ Read this when:
 - [How the CLI finds the project and the package](#how-the-cli-finds-the-project-and-the-package)
 - [Which commands import your code](#which-commands-import-your-code)
 - [Exit codes](#exit-codes)
-- [Commands](#commands): [`init`](#modulith-init), [`add module`](#modulith-add-module), [`skill install`](#modulith-skill-install), [`info`](#modulith-info), [`verify`](#modulith-verify), [`doctor`](#modulith-doctor), [`dev`](#modulith-dev), [`run`](#modulith-run), [`docs`](#modulith-docs), [`audit`](#modulith-audit), [`migrate`](#modulith-migrate), [`outbox`](#modulith-outbox), [`broker`](#modulith-broker), [`extract`](#modulith-extract), [`k8s-manifest`](#modulith-k8s-manifest), [`openapi`](#modulith-openapi)
+- [Commands](#commands): [`init`](#modulith-init), [`add module`](#modulith-add-module), [`skill install`](#modulith-skill-install), [`info`](#modulith-info), [`verify`](#modulith-verify), [`events`](#modulith-events), [`doctor`](#modulith-doctor), [`dev`](#modulith-dev), [`run`](#modulith-run), [`docs`](#modulith-docs), [`audit`](#modulith-audit), [`migrate`](#modulith-migrate), [`outbox`](#modulith-outbox), [`broker`](#modulith-broker), [`extract`](#modulith-extract), [`k8s-manifest`](#modulith-k8s-manifest), [`openapi`](#modulith-openapi)
 - [Mistakes that look right](#mistakes-that-look-right)
 
 ## Run these, in this order
@@ -22,6 +22,7 @@ Read this when:
 |---|---|---|
 | First, in any project you did not just create | `modulith info` | the package, its modules, and `outbox` / `broker` / `topology`. Exit 1 means no package was found or it does not import: fix that first |
 | There is no project yet | `modulith init myapp .` in the directory you were given, or `modulith init myapp`, then `cd myapp`; add `--empty` when the user's domain is not orders and payments | a runnable project with tests; every later command runs from the project root, the directory with its `pyproject.toml` |
+| Before you change an event or a listener | `modulith events OrderCreated`, or `modulith events payments` for one module | who publishes it, who listens, and the file and line of each |
 | A new module | `modulith add module shipping` | the module with a router and its test, mounted in `main.py` |
 | After every change, before you call the work done | `modulith verify` | exit 0 and `✓ no boundary violations` |
 | At the same moment | `pytest` | exit 0 and the number of tests that ran, which must not be 0 |
@@ -55,10 +56,10 @@ Settings, their environment variables and their precedence are in [configuration
 
 | Import your modules (run them where the app's dependencies are installed, on code you trust) | Do not |
 |---|---|
-| `info`, `verify`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only, and imports the package just when `outbox_url` is set nowhere else) |
+| `info`, `verify`, `events`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only, and imports the package just when `outbox_url` is set nowhere else) |
 
 - A module that fails to import stops every command in the left column with exit 1 and the exception. Fix the import before anything else.
-- With `strict_boundaries = true`, a boundary violation (warnings included) stops `info`, `openapi`, `k8s-manifest`, the `outbox` and `broker` commands, and `run` / `dev` under the process topology, with exit 1 and `error: boundary violations detected with strict_boundaries=True:`. `verify`, `docs`, `doctor` and `extract` still run and report the violations themselves. Single-process `dev` only warns.
+- With `strict_boundaries = true`, a boundary violation (warnings included) stops `info`, `openapi`, `k8s-manifest`, the `outbox` and `broker` commands, and `run` / `dev` under the process topology, with exit 1 and `error: boundary violations detected with strict_boundaries=True:`. `verify`, `events`, `docs`, `doctor` and `extract` still run. Single-process `dev` only warns.
 
 ## Exit codes
 
@@ -220,6 +221,42 @@ payments:
 - On stderr: `note: ... only a run can tell what ... imports` for a computed import, and `warning: this checks the installed copy in ...` when the application is installed and differs from the source in the project: `pip install -e .`.
 - Each rule and its fix: [modules-and-contracts.md](modules-and-contracts.md). Baselines and ratchet mode: [adopting-existing-code.md](adopting-existing-code.md).
 
+### `modulith events`
+
+```text
+modulith events [NAME] [--json]
+```
+
+Shows, for every event, each place that builds it (`from`) and each listener that receives it (`to`), with module, function and `file:line`. It reads the source and the listeners registered at startup, so it needs no manifest, database or broker.
+
+| Option | Default | Effect |
+|---|---|---|
+| `NAME` | all events | only this event, or only the events this module publishes or receives |
+| `--json` | off | one JSON object on stdout: `events` (each with `name`, `type`, `location`, `externalized`, `publishers`, `listeners`) and `not_connected` (each with `problem`, `event`, `message`, `location`, `fix`) |
+
+```text
+$ modulith events
+OrderCreated  myapp/contracts/events.py:8
+  from  orders     create_order  myapp/orders/__init__.py:12
+  to    inventory  reserve       myapp/inventory/__init__.py:12
+  to    payments   charge        myapp/payments/__init__.py:7
+
+PaymentReceived  myapp/contracts/events.py:14
+  from  payments   charge        myapp/payments/__init__.py:8
+  to    orders     on_payment    myapp/orders/__init__.py:21
+✗ to    shipping   ship          myapp/shipping/handlers.py:7  never runs: nothing imports this file
+
+2 events. Not connected (1):
+  shipping.ship never runs: nothing imports myapp/shipping/handlers.py
+    fix: add `from myapp.shipping import handlers as handlers  # noqa: E402` at the end of myapp/shipping/__init__.py
+```
+
+- Exit 0 also when something is not connected: `modulith verify` is the check for CI, and it fails for a listener that never runs. Exit 1: `NAME` is no event and no module, or no module was found.
+- `Not connected` also lists an event that is published but nobody listens to, one that has a listener but no publisher, and one that is neither. Nothing fails for these: an event may be there for later. An `@externalized` event is never listed, since its other end can be another application.
+- A listener that runs only once something imports its file, such as a worker script, shows `runs once scripts/worker.py:3 imports it`.
+- A publisher is a place that builds the event, `OrderCreated(...)`, also when another function publishes it. One built through a variable that holds the class, or with `dataclasses.replace`, can be missed.
+- Test suites inside modules neither publish nor listen here.
+
 ### `modulith doctor`
 
 ```text
@@ -237,7 +274,7 @@ modulith doctor
 ✓ process-split readiness — 100% of cross-module interactions via events — microservice-ready
 ✓ schema drift — recorded 2 event schema(s)
 ✓ outbox health — in-memory bus, no durable outbox
-✓ listener registration — no manifests declared
+✓ listener registration — 3 listener(s) registered
 ✓ shm notifier — no shm broker registered
 ✓ actuator token — single-process topology, no actuator proxy
 ✓ single-host broker — single-process topology

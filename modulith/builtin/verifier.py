@@ -40,6 +40,9 @@ The default rules:
      it may not import from any application module (SPEC 5.3).
   7. A module that runs in a process of its own (``own_process``) is not
      imported at runtime by another (warning only).
+  8. A file with a ``@listener`` is imported by something, or the listener
+     never registers. Like a cycle, this is a fact about the whole project
+     and is checked once by ``collect_violations``.
 
 Imports in code that never runs, such as ``if TYPE_CHECKING:`` blocks, are
 collected too (tagged ``type_only``) and checked by the boundary rules
@@ -73,6 +76,7 @@ import pluggy
 from modulith import ModuleInfo, Violation, hookimpl
 from modulith.types import ViolationSeverity
 
+from .._events import unloaded_files
 from ._source import (
     NON_APPLICATION_DIRS,
     Ignore,
@@ -110,6 +114,7 @@ RULE_NAMES: frozenset[str] = frozenset(
         "no-cyclic-dependency",
         "own-process-import",
         "missing-init",
+        "listener-not-imported",
         "unused-ignore",
     }
 )
@@ -782,6 +787,46 @@ def _check_missing_initializers(all_modules: list[ModuleInfo]) -> list[Violation
 
 
 # ---------------------------------------------------------------------------
+# Rule 8: listeners in a file nothing imports
+# ---------------------------------------------------------------------------
+
+
+def _check_unimported_listeners(all_modules: list[ModuleInfo]) -> list[Violation]:
+    """One violation per file whose listeners never register.
+
+    An import whose target only a run can tell may load the file after all, so
+    then it is a warning.
+    """
+    violations: list[Violation] = []
+    for found in unloaded_files(all_modules):
+        if not found.never_runs:
+            continue
+        several = len(found.listeners) > 1
+        subject = "its listeners never run" if several else "its listener never runs"
+        names, fix = ", ".join(found.names()), found.fix
+        maybe = found.may_be_imported_at
+        unless = f", unless the computed import at {maybe} loads it" if maybe else ""
+        first = found.listeners[0]
+        violations.append(
+            _finding(
+                found.module,
+                rule="listener-not-imported",
+                message=f"nothing imports {found.file.location}, so {subject}{unless}: {names}.",
+                advice=(
+                    f"{fix[0].upper()}{fix[1:]}. If something else loads the file, end the line "
+                    f"`def {first.qualname.rpartition('.')[2]}` with "
+                    "`# modulith: ignore[listener-not-imported]`."
+                ),
+                subjects=[f"{listener.qualname} never runs" for listener in found.listeners],
+                severity=ViolationSeverity.WARNING if maybe else ViolationSeverity.ERROR,
+                location=f"{found.file.location}:{first.line}",
+                known=False,
+            )
+        )
+    return violations
+
+
+# ---------------------------------------------------------------------------
 # Rule 5: data ownership (best-effort)
 # ---------------------------------------------------------------------------
 
@@ -970,6 +1015,7 @@ def collect_violations(
         violations += detect_cycles(modules)
         violations += _check_unknown_dependencies(modules)
         violations += _check_missing_initializers(modules)
+        violations += _check_unimported_listeners(modules)
         violations = [v for v in violations if v.rule not in disabled]
 
         comments = _ignore_comments(modules)

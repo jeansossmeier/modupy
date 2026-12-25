@@ -7,7 +7,8 @@ Find the symptom below, run the diagnostic command, match the message, apply the
 
 ```bash
 modulith info      # package, discovered modules, outbox, broker, topology
-modulith verify    # boundary violations
+modulith verify    # boundary violations, and listeners in a file nothing imports
+modulith events    # who publishes each event, who listens, what is not connected
 modulith doctor    # the nine health checks; exit 1 on an error
 ```
 
@@ -38,12 +39,12 @@ Work down the list; stop at the first cause that matches.
 1. **The file holding the `@listener` is never imported.** A module's `__init__.py` must import it; discovery imports only the package itself.
 
    ```bash
-   python -c "import sys, myapp.payments; print('myapp.payments.handlers' in sys.modules)"
+   modulith events OrderCreated
    ```
 
-   `False` means nothing imports `handlers.py`. Add `from myapp.payments import handlers as handlers  # noqa: E402` at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
+   `✗ to  payments ... never runs: nothing imports this file` is this cause, and the `fix:` line below it is the import to add. It goes at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
 2. **The module is not discovered.** See the next section.
-3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides.
+3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides. `modulith events` lists both, and says `... is another class of that name, not this one`.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
 5. **It ran and failed** (outbox on). A failing listener logs nothing until it is a dead letter.
 

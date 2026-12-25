@@ -271,7 +271,7 @@ async def on_order_created(event: OrderCreated) -> None:
 from myapp.inventory import handlers as handlers  # registers the listener
 ```
 
-Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith verify --update-baseline` (rule 2 or 3 above). Without the import in `inventory/__init__.py` the listener never registers and nothing reports it, so a test must prove the stock is reserved; the [recipes.md](recipes.md) flow tests show how. `modulith doctor`'s process-split readiness rises as calls become events.
+Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith verify --update-baseline` (rule 2 or 3 above). Without the import in `inventory/__init__.py` the listener never registers and `verify` reports `listener-not-imported`. A test must still prove the stock is reserved; the [recipes.md](recipes.md) flow tests show how. `modulith doctor`'s process-split readiness rises as calls become events.
 
 - In one process `publish()` waits for every listener and re-raises the first failure, as the direct call did.
 - A sync view cannot `await`; it calls `publish_sync(event)` from `modulith`.
