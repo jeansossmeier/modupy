@@ -341,3 +341,59 @@ async def test_a_failed_delivery_waits_out_the_configured_backoff(tmp_path: Path
         await shm.close()
         shm._ring.unlink()
         await engine.dispose()
+
+
+async def _dead_letter_of(broker: Any, error: Exception, *, max_attempts: int = 3) -> Any:
+    """Deliver one event to a listener that always raises ``error``; its dead letter."""
+
+    async def triage(ticket: Ticket) -> None:
+        raise error
+
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "t1")
+    # A reclaim could not record an attempt within the wait below.
+    consumer = _consumer(
+        broker, bus, "agent-1", max_attempts=max_attempts, reclaim_stale_seconds=60.0
+    )
+    await consumer.start()
+    try:
+        deadline = asyncio.get_running_loop().time() + 20.0
+        while not (dead := list(await broker.list_dead_letters())):
+            assert asyncio.get_running_loop().time() < deadline, "never dead-lettered"
+            await asyncio.sleep(0.02)
+    finally:
+        await consumer.stop()
+    return dead[0]
+
+
+@pytest.mark.parametrize(
+    ("error", "recorded"),
+    [(KeyError("sku"), "KeyError: 'sku'"), (AssertionError(), "AssertionError")],
+)
+async def test_a_listener_failure_is_recorded_with_its_type_and_one_traceback(
+    broker: Any, caplog: pytest.LogCaptureFixture, error: Exception, recorded: str
+) -> None:
+    caplog.set_level(logging.WARNING, logger="modulith.adapters")
+
+    dead = await _dead_letter_of(broker, error)
+
+    assert (dead.attempts, dead.last_error) == (3, recorded)
+    failures = [r for r in caplog.records if "dispatch failed for" in r.getMessage()]
+    assert len(failures) == 3
+    assert all(r.getMessage().endswith(recorded) for r in failures)
+    assert [r.exc_info is not None for r in failures] == [True, False, False]
+    assert "in triage" in caplog.text
+
+
+@pytest.mark.parametrize("sku", ["a\x00b", "a\ud800b"], ids=["nul", "lone-surrogate"])
+async def test_an_error_text_the_store_cannot_hold_is_escaped_not_lost(
+    broker: Any, sku: str
+) -> None:
+    """The store refusing the text would leave the row claimed until a reclaim,
+    which records a crash that never happened instead of the real error."""
+    dead = await _dead_letter_of(broker, ValueError(f"bad sku {sku}"))
+
+    assert dead.attempts == 3
+    assert dead.last_error.startswith("ValueError: bad sku a\\")

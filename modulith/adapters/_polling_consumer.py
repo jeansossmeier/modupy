@@ -9,10 +9,11 @@ import random
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, runtime_checkable
 
+from .._error_text import error_text
 from .._health_failures import HealthFailures
 from .._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
 from ..protocols import ConsumerHealth
-from ._consumer_protocol import PollingBroker
+from ._consumer_protocol import OutageLog, PollingBroker
 from ._delivery_dispatch import DeliveryDispatch, _DispatchGate
 
 _BACKOFF_BASE_S = 0.05
@@ -22,6 +23,8 @@ _IDLE_BACKOFF_CAP_S = 0.5
 _DEFAULT_PRUNE_INTERVAL_S = 300.0
 # Between two full prune batches, so publishes and claims get the write lock.
 _PRUNE_BATCH_PAUSE_S = 0.05
+# A claim still unanswered after this long counts against health while it waits.
+_CLAIM_STALL_S = 30.0
 # Must stay well under cli._LIVE_GROUP_WINDOW_S, the age after which the
 # retired-group check stops counting a subscription as served.
 SUBSCRIPTION_REFRESH_S = 3600.0
@@ -93,6 +96,7 @@ class PollingConsumer(DeliveryDispatch):
         self._consecutive_failures = 0
         self._gate = _DispatchGate(dispatch_concurrency, self._renew_deadline_s())
         self._batches = set()
+        self._outages = OutageLog(logger)
 
     async def start(self) -> None:
         """Subscribe once and launch the poll and optional prune loops."""
@@ -121,6 +125,7 @@ class PollingConsumer(DeliveryDispatch):
             return
         self._stopping = False
         self._health_failures.clear()
+        self._outages.clear()
         self._health = ConsumerHealth(ready=False, status="starting")
         try:
             await self._broker.subscribe(self._targets, self._group)
@@ -283,9 +288,11 @@ class PollingConsumer(DeliveryDispatch):
             await self._broker.touch_subscriptions(self._targets, self._group)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             self._logger.warning(
-                "could not refresh the subscriptions of group %s", self._group, exc_info=True
+                "could not refresh the subscriptions of group %s: %s",
+                self._group,
+                error_text(exc),
             )
         return now
 
@@ -316,28 +323,19 @@ class PollingConsumer(DeliveryDispatch):
                 )
                 continue
             try:
-                rows = await self._broker.claim_batch(
-                    self._group,
-                    batch_size=self._batch_size,
-                    consumer_name=self._consumer_name,
-                    reclaim_stale_seconds=self._reclaim_stale_seconds,
-                    max_attempts=self._max_attempts,
-                    targets=self._targets,
-                    # A listener past its renew deadline holds a lapsed claim;
-                    # reclaiming it here would run it a second time beside itself.
-                    exclude_ids=[admission.row["id"] for admission in self._gate.running],
-                )
+                rows = await self._claim()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._mark_broker_failure("claim", self._group, exc)
-                self._logger.exception("claim failed for group %s", self._group)
+                self._store_call_failed(
+                    "claim", self._group, exc, f"claim failed for group {self._group}"
+                )
                 if self._should_stop():
                     return
                 await self._backoff_after_failure()
                 continue
             self._consecutive_failures = 0
-            self._mark_broker_recovered("claim", self._group)
+            self._store_call_worked("claim", self._group)
             if rows:
                 idle_empty_streak = 0
                 self._start_batch(rows)
@@ -353,6 +351,32 @@ class PollingConsumer(DeliveryDispatch):
             if self._should_stop():
                 return
             await self._wait_when_idle(delay)
+
+    async def _claim(self) -> list[dict[str, Any]]:
+        stalled = asyncio.get_running_loop().call_later(_CLAIM_STALL_S, self._report_stalled_claim)
+        try:
+            return await self._broker.claim_batch(
+                self._group,
+                batch_size=self._batch_size,
+                consumer_name=self._consumer_name,
+                reclaim_stale_seconds=self._reclaim_stale_seconds,
+                max_attempts=self._max_attempts,
+                targets=self._targets,
+                # A listener past its renew deadline holds a lapsed claim;
+                # reclaiming it here would run it a second time beside itself.
+                exclude_ids=[admission.row["id"] for admission in self._gate.running],
+            )
+        finally:
+            stalled.cancel()
+
+    def _report_stalled_claim(self) -> None:
+        """Degrade health while a claim waits for a store that has stopped answering."""
+        self._store_call_failed(
+            "claim",
+            self._group,
+            TimeoutError(f"no {self._scheme} broker claim completed in {_CLAIM_STALL_S:g}s"),
+            f"claim for group {self._group} is still waiting for the store",
+        )
 
     async def _cancel_batches(self) -> None:
         """Cancel the batches still dispatching and wait for them to unwind."""
@@ -395,5 +419,12 @@ class PollingConsumer(DeliveryDispatch):
                 await self._prune()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                self._logger.exception("prune failed for group %s -- loop continues", self._group)
+            except Exception as exc:
+                self._outages.failed(
+                    "prune",
+                    self._group,
+                    f"prune failed for group {self._group} -- loop continues",
+                    exc,
+                )
+            else:
+                self._outages.recovered("prune", self._group)

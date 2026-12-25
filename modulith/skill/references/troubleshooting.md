@@ -259,7 +259,7 @@ There are two queues. Find out which one holds the pile, then read `last_error`.
 
 The log line for each: `publication <id> dead-lettered after 10 attempt(s): <error>` (outbox) and `delivery <id> of <event> on <target> for group modulith-<module> dead-lettered after 5 attempt(s): <error>` (broker).
 
-1. Group by `last_error`: one cause usually explains the pile (a bug in one listener, an outside service that was down, an event that cannot be decoded).
+1. Group by `last_error`, which starts with the exception type (`KeyError: 'sku'`): one cause usually explains the pile (a bug in one listener, an outside service that was down, an event that cannot be decoded).
 2. Fix and deploy the cause first. Replaying before that just fails again and, in the outbox, uses up a fresh budget.
 3. Replay. Listeners must be safe to run twice, because some of these events may have been half-handled.
 4. Check: `modulith outbox status` shows `dead-lettered: 0`; `modulith broker dead-letter` shows `no dead-lettered messages`.

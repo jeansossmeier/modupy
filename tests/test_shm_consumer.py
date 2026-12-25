@@ -642,7 +642,7 @@ async def test_listener_failure_retries_then_dead_letters(
     assert len(errors) == 1
     assert errors[0].endswith(
         f"of {EVENT_TYPE} on {TARGET} for group {GROUP} dead-lettered after 2 attempt(s): "
-        "listener failed"
+        "RuntimeError: listener failed"
     )
 
 

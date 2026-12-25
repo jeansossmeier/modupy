@@ -2312,7 +2312,7 @@ async def test_dispatch_failure_stores_at_most_500_characters_of_the_error(engin
 
         async with engine.connect() as conn:
             row = (await conn.execute(select(message.c.last_error))).one()
-        assert row.last_error == "x" * 500
+        assert row.last_error == ("RuntimeError: " + "x" * 500)[:500]
     finally:
         await consumer.stop()
 
