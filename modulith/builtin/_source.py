@@ -20,14 +20,17 @@ import logging
 import os
 import re
 import tokenize
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from modulith.types import ModuleInfo
+
+if TYPE_CHECKING:
+    from ._fastapi import _Run
 
 logger = logging.getLogger("modulith.verifier")
 
@@ -161,14 +164,19 @@ def holds_tests(directory: Path) -> bool:
 
 
 def source_files(
-    root: Path, skip_dirs: Collection[str] = (), *, tests: bool = False
+    root: Path,
+    skip_dirs: Collection[str] = (),
+    *,
+    top_skip: Collection[str] = (),
+    tests: bool = False,
 ) -> SourceListing:
     """The source files of the package at *root*, in a stable order.
 
     Left out: hidden files and directories (an editor's dangling
     ``.#service.py`` lock link, ``.ipynb_checkpoints``), caches, virtualenvs,
-    directories named in *skip_dirs*, and, unless *tests* is set, test suites —
-    reaching across module boundaries is precisely what test code is allowed to do.
+    directories named in *skip_dirs* or, directly in *root*, in *top_skip*, and,
+    unless *tests* is set, test suites — reaching across module boundaries is
+    precisely what test code is allowed to do.
     """
     listing = SourceListing([], [], [])
     for directory, dirnames, filenames in os.walk(root, onerror=listing.unreadable.append):
@@ -180,6 +188,7 @@ def source_files(
                 name.startswith(".")
                 or name in ("__pycache__", "node_modules")
                 or name in skip_dirs
+                or (name in top_skip and here == root)
                 or os.path.isfile(child / "pyvenv.cfg")
             ):
                 continue
@@ -303,17 +312,31 @@ class ImportRecord:
     location: str = ""  # portable path of source_file
 
     # True for a dynamic import resolved from the importing file's own
-    # ``__package__``/``__name__``, which list-format baselines never recorded.
+    # ``__package__``/``__name__``.
     from_own_package: bool = False
 
+    # Set when the record stands for a use of a module object and not for an
+    # import statement: after ``import myapp``, ``myapp.orders.place()`` depends
+    # on ``myapp.orders`` as an import of it would. It names the module the use
+    # starts from, which the file did import, or for a name read off a module
+    # (``orders._rows``) that module.
+    via: str | None = None
 
-class ModuleUse(NamedTuple):
-    """``orders.store._rows``: names read off a name bound to a module."""
+    @property
+    def newly_seen(self) -> bool:
+        """Whether the versions that wrote list-format baselines missed it."""
+        return self.from_own_package or self.via is not None
+
+
+class _ModuleUse(NamedTuple):
+    """``stock.store._rows``: names read off a name bound to a module."""
 
     module: str  # what the first name is bound to
     names: tuple[str, ...]
+    local: str  # the first name
     line: int
-    runtime: bool  # False in an annotation, or in code that never runs
+    runtime: bool  # loaded by code that runs, outside annotations
+    type_only: bool
 
 
 class TableRef(NamedTuple):
@@ -362,12 +385,21 @@ class SourceFile:
     package: str  # the package containing the file
     location: str  # portable path: relative to the application's source root
 
+    # Import statements in source order, then uses of module objects (``via``).
     imports: list[ImportRecord] = field(default_factory=list)
-    uses: list[ModuleUse] = field(default_factory=list)
     tables: list[TableRef] = field(default_factory=list)
 
-    # Names loaded in runtime positions, i.e. outside annotations.
+    # Names loaded in runtime positions, i.e. outside annotations. A class read
+    # off a module object is here by its dotted path.
     runtime_names: set[str] = field(default_factory=set)
+
+    # Names, dotted as spelled, in an annotation that has metadata or a default:
+    # evaluating it, or FastAPI reading it, may use them. ``_fastapi`` decides.
+    maybe_called: set[str] = field(default_factory=set)
+
+    # Names that only dead code loads. Earlier versions took code under a test
+    # they did not know, such as ``if TYPE_CHECKING and x:``, for code that runs.
+    dead_names: set[str] = field(default_factory=set)
 
     # Dynamic imports outside type-only code whose target only a run could
     # tell, as ``(line, source)``.
@@ -423,61 +455,175 @@ def is_private(name: str) -> bool:
 
 
 class _Scope:
-    """The names one function, class or module body binds.
+    """The names one function, lambda, comprehension, class or module body binds.
 
-    A name maps to a dotted module only while every binding of it in the scope
-    is an import of that same module; anything else that binds it maps it to
-    None. A lookup is therefore either certain or None. ``origins`` maps a name
-    to the dotted path of whatever was imported, in the same way.
+    Names resolve as Python scopes them but regardless of statement order.
     """
 
-    __slots__ = ("in_class", "names", "origins", "parent", "qualname", "schema")
+    __slots__ = (
+        "aliases",
+        "body",
+        "declared",
+        "imported",
+        "is_block",
+        "is_class",
+        "is_comprehension",
+        "modules",
+        "origins",
+        "others",
+        "parent",
+        "qualname",
+        "reads",
+        "rebound",
+        "schema",
+    )
 
     def __init__(
-        self, parent: _Scope | None = None, qualname: str = "", *, in_class: bool = False
+        self,
+        parent: _Scope | None = None,
+        qualname: str | None = None,
+        *,
+        is_class: bool = False,
+        is_comprehension: bool = False,
+        block: Iterable[str] | None = None,
+        body: Sequence[ast.stmt] = (),
+        reads: tuple[_Scope, ...] = (),
     ) -> None:
         self.parent = parent
-        self.qualname = qualname
-        self.in_class = in_class
-        self.names: dict[str, str | None] = {}
+        self.qualname: str = qualname or (parent.qualname if parent is not None else "")
+        self.is_class = is_class
+        self.is_comprehension = is_comprehension
+        self.body = body
+
+        # The block of a loop, ``with``, ``except`` or ``case`` target: in it the
+        # names in ``others`` hold what the target bound. It binds nothing itself.
+        self.is_block = block is not None
+
+        # name -> (the module an import binds it to, bound only by type-only imports)
+        self.modules: dict[str, tuple[str, bool]] = {}
+        # name -> (the chain ``name = <chain>`` assigns, whether in type-only code,
+        # where a ``getattr`` stands in it)
+        self.aliases: dict[str, tuple[list[str], bool, int | None]] = {}
+        self.others: set[str] = set(block or ())  # bound to anything else
+        # Names in ``modules`` that surely hold something else once the scope ran.
+        self.rebound: set[str] = set()
+        self.declared: dict[str, bool] = {}  # ``global`` (True) and ``nonlocal`` (False)
+
+        # name -> the dotted path of whatever was imported under it, None when
+        # its bindings differ or one is no import.
         self.origins: dict[str, str | None] = {}
+
+        # name -> what each import of it binds it to, in source order (``_fastapi``)
+        self.imported: dict[str, list[str]] = {}
+        # A namespace of no code: the scopes whose own names it reads, in order.
+        self.reads = reads
         self.schema: str | None = None  # a class body's ``__table_args__`` schema
 
-    def bind(self, name: str, module: str | None = None, origin: str | None = None) -> None:
-        self.names[name] = module if self.names.get(name, module) == module else None
-        origin = origin or module
-        self.origins[name] = origin if self.origins.get(name, origin) == origin else None
+    @property
+    def home(self) -> _Scope:
+        """The scope that code here binds names in, but for ``global`` and ``nonlocal``."""
+        scope = self
+        while scope.is_block and scope.parent is not None:
+            scope = scope.parent
+        return scope
 
-    def module(self, name: str) -> str | None:
+    def landing(self, name: str) -> _Scope:
+        """The scope a binding of *name* by code here lands in."""
+        scope = self.home
+        while (declared := scope.declared.get(name)) is not None and scope.parent is not None:
+            scope = scope.parent.home
+            while scope.parent is not None and (declared or scope.is_class):
+                scope = scope.parent.home
+        return scope
+
+    def binder(self, name: str) -> _Scope | None:
+        """The scope whose binding of *name* is read here, or None."""
+        if self.reads:
+            return next((s for s in self.reads if name not in s.declared and s.binds(name)), None)
+        own = self.home
         scope: _Scope | None = self
         while scope is not None:
-            if "*" in scope.names:
-                return None
-            if name in scope.names:
-                return scope.names[name]
+            # A class body's names are not visible in the functions inside it.
+            visible = scope is own or not scope.is_class
+            if visible and scope.declared.get(name):
+                # ``global``: the module's binding, whatever the scopes between bind.
+                while scope.parent is not None:
+                    scope = scope.parent
+                return scope if scope.binds(name) else None
+            if name not in scope.declared and visible and scope.binds(name):
+                return scope
             scope = scope.parent
         return None
+
+    def binds(self, name: str) -> bool:
+        return (
+            name in self.others
+            or name in self.modules
+            or name in self.aliases
+            or name in self.imported
+        )
+
+    def bind(
+        self,
+        name: str,
+        module: str | None = None,
+        origin: str | None = None,
+        *,
+        type_only: bool = False,
+    ) -> _Scope:
+        """Bind *name* to *module*, or to anything else, and return the scope it lands in."""
+        scope = self.landing(name)
+        previous = scope.modules.get(name)
+        if module is None or (previous is not None and previous[0] != module):
+            scope.others.add(name)
+        if module is not None:
+            type_only = type_only and (previous is None or previous[1])
+            scope.modules[name] = (module, type_only)
+            if previous is None or previous[0] == module:
+                scope.rebound.discard(name)
+            else:  # which of the two it is depends on a run
+                scope.rebound.add(name)
+        origin = origin or module
+        scope.origins[name] = origin if scope.origins.get(name, origin) == origin else None
+        return scope
+
+    def bind_alias(self, name: str, alias: tuple[list[str], bool, int | None]) -> _Scope:
+        """Bind *name* to the chain in *alias*, and return the scope it lands in.
+
+        Two different chains: which one a use reads depends on the run.
+        """
+        scope = self.landing(name)
+        if scope.aliases.setdefault(name, alias)[0] != alias[0]:
+            scope.others.add(name)
+        scope.aliases[name] = alias
+        scope.origins[name] = None
+        return scope
+
+    def rebind(self, name: str, statement: ast.stmt) -> None:
+        """Note that *statement*, which binds *name* to no import, surely runs.
+
+        A name bound to a module and conditionally to something else, such as
+        after ``except ImportError:``, may still be the module and is read as it.
+        """
+        scope = self.landing(name)
+        if name in scope.modules and any(statement is each for each in scope.body):
+            scope.rebound.add(name)
 
     def origin(self, names: list[str], module: str) -> str | None:
         """The dotted path *names* stand for in the file imported as *module*.
 
         None for a name local to a function that no import binds.
         """
-        scope = self
-        while scope.parent is not None and names[0] not in scope.names:
-            scope = scope.parent
-        origin = scope.origins.get(names[0])
-        if origin is None and scope.parent is None:
+        binder = self.binder(names[0])
+        scope = binder and binder.home
+        origin = scope.origins.get(names[0]) if scope is not None else None
+        if origin is None and (scope is None or scope.parent is None):
             origin = f"{module}.{names[0]}"
         return origin and ".".join([origin, *names[1:]])
 
     def nested(self, name: str) -> str:
         """The ``__qualname__`` of what *name* defines in this scope."""
         return f"{self.qualname}.{name}" if self.qualname else name
-
-    def visible_to_functions(self) -> _Scope:
-        """The scope a nested function or class looks names up in: never a class body."""
-        return self.parent if self.in_class and self.parent is not None else self
 
 
 # Nodes that hold no other node: left out, since they are most of a tree.
@@ -486,9 +632,16 @@ _LEAVES = frozenset({ast.Constant, ast.Load, ast.Store, ast.Pass, *ast.operator.
 _SQLALCHEMY_TABLE_SYMBOLS = frozenset({"Table", "ForeignKey", "ForeignKeyConstraint"})
 _SQLALCHEMY_TABLE_MODULES = frozenset({"schema", "sql"})
 
-# A node to visit: the node, its scope, whether it ever runs, and whether it
-# sits in an annotation.
-_Visit = tuple[ast.AST, _Scope, bool, bool]
+# Where an expression stands: in code, in the metadata of an ``Annotated``, or
+# where an annotation names a type.
+_CODE, _METADATA, _TYPE = range(3)
+
+# A node to visit: the node, its scope, whether it ever runs, and where it stands.
+_Visit = tuple[ast.AST, _Scope, bool, int]
+
+# A chain of names: the scope it is read in, the names, where a ``getattr``
+# stands among them, the line, and the rest as in ``_Visit``.
+_Chain = tuple[_Scope, list[str], int | None, int, bool, int]
 
 # A class or decorated function, the scope around it, and the annotation of a
 # function's first parameter.
@@ -517,6 +670,137 @@ def _dotted_name(node: ast.expr) -> list[str] | None:
         names.append(node.attr)
         node = node.value
     return [node.id, *reversed(names)] if isinstance(node, ast.Name) else None
+
+
+def _chain(node: ast.expr) -> tuple[ast.expr, list[str], int | None]:
+    """What a chain starts from, the names read off it, and where a ``getattr`` stands in it.
+
+    ``getattr(a.b, "c").d`` with a literal name reads as ``a.b.c.d``; its
+    ``getattr`` stands after 2 names, ``a`` and ``b``.
+    """
+    names: list[str] = []
+    getattr_at = None
+    while True:
+        if isinstance(node, ast.Attribute):
+            names.append(node.attr)
+            node = node.value
+        elif (read := _literal_getattr(node)) is not None:
+            node, name = read
+            names.append(name)
+            getattr_at = len(names)
+        else:
+            names.reverse()
+            return node, names, None if getattr_at is None else len(names) - getattr_at + 1
+
+
+def _literal_getattr(node: ast.expr) -> tuple[ast.expr, str] | None:
+    """The object and the name of ``getattr(<object>, "<name>")``, else None."""
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) == 2
+        and not node.keywords
+        and isinstance(name := node.args[1], ast.Constant)
+        and isinstance(name.value, str)
+        and name.value.isidentifier()
+    ):
+        return node.args[0], name.value
+    return None
+
+
+def _import_from_target(node: ast.ImportFrom, package: str) -> str:
+    """The module ``from <module> import ...`` names in a file of *package*."""
+    if not node.level:  # absolute import
+        return node.module or ""
+    base_parts = package.split(".")
+    if node.level > 1:
+        base_parts = base_parts[: -(node.level - 1)]
+    base = ".".join(base_parts)
+    return f"{base}.{node.module}" if node.module else base
+
+
+def _type_checking_names(node: ast.ImportFrom) -> list[str]:
+    """What this import binds ``typing``'s ``TYPE_CHECKING`` to, if anything."""
+    if node.level or node.module not in ("typing", "typing_extensions"):
+        return []
+    return [alias.asname or alias.name for alias in node.names if alias.name == "TYPE_CHECKING"]
+
+
+def _static_truth(test: ast.expr, type_checking: Collection[str]) -> bool | None:
+    """What *test* evaluates to at runtime, where ``TYPE_CHECKING`` is false.
+
+    None when only a run could tell. ``TYPE_CHECKING`` is recognized under each
+    name in *type_checking* and as any ``<module>.TYPE_CHECKING`` attribute.
+    """
+    if isinstance(test, ast.Constant):
+        return bool(test.value)
+    if isinstance(test, ast.Name):
+        return False if test.id in type_checking else None
+    if isinstance(test, ast.Attribute):
+        return False if test.attr == "TYPE_CHECKING" else None
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        value = _static_truth(test.operand, type_checking)
+        return None if value is None else not value
+    if isinstance(test, ast.BoolOp):
+        values = [_static_truth(value, type_checking) for value in test.values]
+        decisive = isinstance(test.op, ast.Or)
+        if decisive in values:
+            return decisive
+        return None if None in values else not decisive
+    return None
+
+
+def _stored_names(target: ast.expr) -> list[str]:
+    """The names an assignment target binds (``a``, ``a, *b``), not ``a.x`` or ``a[i]``."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    return [
+        node.id
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    ]
+
+
+def _captured_names(pattern: ast.pattern) -> list[str]:
+    """The names a ``case`` pattern binds."""
+    found: list[str | None] = []
+    for node in ast.walk(pattern):
+        if isinstance(node, ast.MatchAs | ast.MatchStar):
+            found.append(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            found.append(node.rest)
+    return [name for name in found if name]
+
+
+def _comprehension_parts(
+    node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp,
+) -> tuple[ast.expr, list[ast.expr]]:
+    """A comprehension's first iterable, which runs in the enclosing scope, and
+    its other parts, which run in the comprehension's own."""
+    inside: list[ast.expr] = []
+    for index, generator in enumerate(node.generators):
+        inside += [generator.target, *([generator.iter] if index else []), *generator.ifs]
+    inside += [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+    return node.generators[0].iter, inside
+
+
+def _names_in(annotation: ast.expr) -> set[str]:
+    """Each name in *annotation*, dotted ones as spelled, those in its strings too."""
+    found: set[str] = set()
+    pending: list[ast.AST] = [annotation]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Name):
+            found.add(node.id)
+        elif isinstance(node, ast.Attribute | ast.Call):
+            base, names, _getattr_at = _chain(node)
+            if names and isinstance(base, ast.Name):
+                found.add(".".join([base.id, *names]))
+        elif isinstance(node, ast.Constant) and (quoted := _unquoted(node)) is not node:
+            pending += [quoted] if quoted is not None else []
+        pending += ast.iter_child_nodes(node)
+    return found
 
 
 def _literal_strings(node: ast.expr | None) -> list[str]:
@@ -566,18 +850,25 @@ class _Scanner:
     is resolved when *package* is a literal, ``__package__`` or ``__name__``.
     A target the source cannot name (a variable, a call result) produces no
     ImportRecord; ``SourceFile.unresolved`` lists each such call.
+
+    ``uses`` collects each chain of names read off a module the file imported,
+    also through ``stock = myapp.stock``, ``getattr(myapp, "stock")`` and a
+    quoted annotation. ``SourceReader`` turns those into import records.
     """
 
     def __init__(self, file: SourceFile, submodules: Callable[[str], Collection[str]]) -> None:
         self.file = file
+        self.uses: list[_ModuleUse] = []
         self._submodules = submodules
         self._module = _Scope()
-        self._chains: list[tuple[_Scope, str, tuple[str, ...], int, bool]] = []
+        self._chains: list[_Chain] = []
         self._classes: list[_Defined] = []
         self._decorated: list[_Defined] = []
         self._constructions: list[tuple[_Scope, list[str], int, list[str] | None]] = []
         self._first_arguments: dict[int, list[str]] = {}
         self._declared_exports: list[str] | None = None
+        self._postponed = False  # ``from __future__ import annotations``
+        self._star = False
         self._type_checking = {"TYPE_CHECKING"}
         self._importlib: set[str] = set()
         self._import_module: set[str] = set()
@@ -594,41 +885,51 @@ class _Scanner:
             ast.AsyncFunctionDef: self._function,
             ast.ClassDef: self._class,
             ast.Name: self._name,
+            ast.NamedExpr: self._walrus,
             ast.Attribute: self._attribute,
             ast.Subscript: self._subscript,
-            ast.arg: self._lambda_parameter,
-            ast.Global: self._rebind_outer,
-            ast.Nonlocal: self._rebind_outer,
-            ast.ExceptHandler: self._bind_name,
-            ast.MatchAs: self._bind_name,
-            ast.MatchStar: self._bind_name,
-            ast.MatchMapping: self._bind_name,
+            ast.Constant: self._quoted_type,
+            ast.Lambda: self._lambda,
+            ast.ListComp: self._comprehension,
+            ast.SetComp: self._comprehension,
+            ast.GeneratorExp: self._comprehension,
+            ast.DictComp: self._comprehension,
+            ast.For: self._for,
+            ast.AsyncFor: self._for,
+            ast.With: self._with,
+            ast.AsyncWith: self._with,
+            ast.ExceptHandler: self._except,
+            ast.match_case: self._case,
+            ast.Global: self._declare,
+            ast.Nonlocal: self._declare,
         }
 
     def scan(self, tree: ast.Module) -> None:
-        pending: list[_Visit] = [(tree, self._module, True, False)]
+        self._module.body = tree.body
+        pending: list[_Visit] = [(tree, self._module, True, _CODE)]
         while pending:
-            node, scope, live, typed = pending.pop()
+            node, scope, live, place = pending.pop()
             handler = self._handlers.get(type(node))
-            children = handler(node, scope, live, typed) if handler is not None else None
+            children = handler(node, scope, live, place) if handler is not None else None
             if children is None:
                 children = [
-                    (child, scope, live, typed)
+                    (child, scope, live, place)
                     for child in ast.iter_child_nodes(node)
                     if type(child) not in _LEAVES
+                    or (place == _TYPE and type(child) is ast.Constant)
                 ]
             children.reverse()
             pending += children
 
-        file = self.file
-        file.bindings = self._module.names
+        file, module = self.file, self._module
+        file.bindings = {name: bound for name, (bound, _type_only) in module.modules.items()}
+        file.bindings |= dict.fromkeys(module.others | module.rebound | set(module.aliases))
+        if self._star:
+            file.bindings["*"] = None
         if self._declared_exports is not None:
             file.exports = self._declared_exports
-        application = file.package.split(".")[0]
-        for scope, name, names, line, runtime in self._chains:
-            module = scope.module(name)
-            if module is not None and module.split(".")[0] == application:
-                file.uses.append(ModuleUse(module, names, line, runtime))
+        for chain in self._chains:
+            self._resolve(*chain)
         file.classes = [self._definition(*defined) for defined in self._classes]
         file.decorated = [self._definition(*defined) for defined in self._decorated]
         for scope, called, line, outer in self._constructions:
@@ -662,7 +963,13 @@ class _Scanner:
     # -- imports ------------------------------------------------------------
 
     def _record(
-        self, line: int, target: str, aliases: list[ast.alias], live: bool, **flags: bool
+        self,
+        line: int,
+        target: str,
+        aliases: list[ast.alias],
+        live: bool,
+        *,
+        from_own_package: bool = False,
     ) -> None:
         self.file.imports.append(
             ImportRecord(
@@ -674,15 +981,15 @@ class _Scanner:
                 type_only=not live,
                 name_lines=[alias.lineno for alias in aliases],
                 location=self.file.location,
-                **flags,
+                from_own_package=from_own_package,
             )
         )
 
-    def _import(self, node: ast.Import, scope: _Scope, live: bool, typed: bool) -> list[_Visit]:
+    def _import(self, node: ast.Import, scope: _Scope, live: bool, place: int) -> list[_Visit]:
         for alias in node.names:
             root = alias.name.split(".", 1)[0]
             local = alias.asname or root
-            scope.bind(local, alias.name if alias.asname else root)
+            scope.bind(local, alias.name if alias.asname else root, type_only=not live)
             if root == "importlib":
                 self._importlib.add(local)
             elif root == "sqlalchemy":
@@ -691,14 +998,14 @@ class _Scanner:
         return []
 
     def _import_from(
-        self, node: ast.ImportFrom, scope: _Scope, live: bool, typed: bool
+        self, node: ast.ImportFrom, scope: _Scope, live: bool, place: int
     ) -> list[_Visit]:
-        target = self._import_target(node)
+        target = _import_from_target(node, self.file.package)
+        self._type_checking.update(_type_checking_names(node))
+        home = scope.home
         for alias in node.names:
             local = alias.asname or alias.name
-            if target in ("typing", "typing_extensions") and alias.name == "TYPE_CHECKING":
-                self._type_checking.add(local)
-            elif target == "importlib" and alias.name == "import_module":
+            if target == "importlib" and alias.name == "import_module":
                 self._import_module.add(local)
             elif target.split(".", 1)[0] == "sqlalchemy":
                 if alias.name in _SQLALCHEMY_TABLE_SYMBOLS:
@@ -713,30 +1020,29 @@ class _Scanner:
             # A ``_``-prefixed name is never split off: application modules are
             # never private, and rule 1 reads such names from the statement.
             if alias.name in submodules and not alias.name.startswith("_"):
-                scope.bind(local, f"{target}.{alias.name}")
+                scope.bind(local, f"{target}.{alias.name}", type_only=not live)
                 self._record(alias.lineno, f"{target}.{alias.name}", [], live)
                 continue
-            scope.bind(local, origin=f"{target}.{alias.name}")
             names.append(alias)
-            if scope is self._module and f"{target}.".startswith(f"{self.file.package}."):
+            if alias.name == "*":
+                # What the star binds is not known here, so no name bound so far is sure.
+                self._star = True
+                home.rebound.update(home.modules)
+                continue
+            scope.bind(local, origin=f"{target}.{alias.name}")
+            self._postponed = self._postponed or (target == "__future__" and local == "annotations")
+            if home is self._module and f"{target}.".startswith(f"{self.file.package}."):
                 self._export(local)
         if names:
             self._record(node.lineno, target, names, live)
         return []
 
-    def _import_target(self, node: ast.ImportFrom) -> str:
-        if not node.level:  # absolute import
-            return node.module or ""
-        base_parts = self.file.package.split(".")
-        if node.level > 1:
-            base_parts = base_parts[: -(node.level - 1)]
-        base = ".".join(base_parts)
-        return f"{base}.{node.module}" if node.module else base
-
-    def _call(self, node: ast.Call, scope: _Scope, live: bool, typed: bool) -> None:
+    def _call(self, node: ast.Call, scope: _Scope, live: bool, place: int) -> list[_Visit] | None:
+        if _literal_getattr(node) is not None:
+            return self._attribute(node, scope, live, place)
         function = _dotted_name(node.func)
         if function is None:
-            return
+            return None
         if function == ["__import__"] or (
             len(function) == 1 and function[0] in self._import_module
         ):
@@ -748,13 +1054,14 @@ class _Scanner:
         else:
             self._table_call(node, function)
         if not live:
-            return
+            return None
         self._first_arguments[id(_argument(node, 0, "event"))] = function
         # ``Placed(...)``, and ``Placed.of(...)`` where the class builds itself.
         called = function if _names_class(function[-1]) else function[:-1]
         if called and _names_class(called[-1]):
             outer = self._first_arguments.get(id(node))
             self._constructions.append((scope, called, node.lineno, outer))
+        return None
 
     def _dynamic_import(self, node: ast.Call, live: bool, *, relative: bool) -> None:
         """Record the import *node* performs, or list it as unresolved.
@@ -806,171 +1113,318 @@ class _Scanner:
     def _table_name(self, node: ast.Assign | ast.AnnAssign, scope: _Scope) -> None:
         if "__tablename__" in _assigned_names(node):
             for table in _literal_strings(node.value):
-                self.file.tables.append(TableRef(table, scope.schema, node.lineno, "define"))
+                self.file.tables.append(TableRef(table, scope.home.schema, node.lineno, "define"))
 
     # -- branches that never run --------------------------------------------
 
-    def _if(self, node: ast.If, scope: _Scope, live: bool, typed: bool) -> list[_Visit]:
-        value = self._static_truth(node.test)
+    def _if(self, node: ast.If, scope: _Scope, live: bool, place: int) -> list[_Visit]:
+        value = _static_truth(node.test, self._type_checking)
         return [
-            (node.test, scope, live, typed),
-            *((child, scope, live and value is not False, typed) for child in node.body),
-            *((child, scope, live and value is not True, typed) for child in node.orelse),
+            (node.test, scope, live, place),
+            *((child, scope, live and value is not False, place) for child in node.body),
+            *((child, scope, live and value is not True, place) for child in node.orelse),
         ]
 
-    def _static_truth(self, test: ast.expr) -> bool | None:
-        """What *test* evaluates to at runtime, where ``TYPE_CHECKING`` is false.
-
-        None when only a run could tell. ``TYPE_CHECKING`` is recognized as the
-        bare name, as any ``<module>.TYPE_CHECKING`` attribute, and under an
-        alias bound by ``from typing import TYPE_CHECKING as TC``.
-        """
-        if isinstance(test, ast.Constant):
-            return bool(test.value)
-        if isinstance(test, ast.Name):
-            return False if test.id in self._type_checking else None
-        if isinstance(test, ast.Attribute):
-            return False if test.attr == "TYPE_CHECKING" else None
-        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-            value = self._static_truth(test.operand)
-            return None if value is None else not value
-        if isinstance(test, ast.BoolOp):
-            values = [self._static_truth(value) for value in test.values]
-            decisive = isinstance(test.op, ast.Or)
-            if decisive in values:
-                return decisive
-            return None if None in values else not decisive
-        return None
-
-    # -- bindings and uses --------------------------------------------------
+    # -- scopes -------------------------------------------------------------
 
     def _function(
-        self, node: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope, live: bool, typed: bool
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef, scope: _Scope, live: bool, place: int
     ) -> list[_Visit]:
         decorators = [_decorator_name(decorator) for decorator in node.decorator_list]
         self.file.functions.append((node.name, decorators))
-        self._define(node.name, scope, exported="listener" not in decorators)
-        body = _Scope(scope.visible_to_functions(), f"{scope.nested(node.name)}.<locals>")
+        self._define(node, scope, exported="listener" not in decorators)
         args = node.args
         parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs]
         if live and decorators:
             event = parameters[0].annotation if parameters else None
             self._decorated.append((scope, node, event))
-        parameters += [arg for arg in (args.vararg, args.kwarg) if arg is not None]
+        defaults = [*args.defaults, *args.kw_defaults]
+        first_default = len(args.posonlyargs) + len(args.args) - len(args.defaults)
+        for parameter, default in zip(parameters[first_default:], defaults, strict=True):
+            self._maybe_called(parameter.annotation, default)
+        around = self._with_type_parameters(node, scope)
+        body = _Scope(around, f"{scope.nested(node.name)}.<locals>", body=node.body)
+        for each in (*parameters[:first_default], args.vararg, args.kwarg):
+            if each is not None:
+                self._maybe_called(each.annotation)
+                parameters.append(each)
+        self._maybe_called(node.returns)
         for parameter in parameters:
-            body.bind(parameter.arg)
-        evaluated = [*node.decorator_list, *args.defaults, *args.kw_defaults]
+            body.others.add(parameter.arg)
+        evaluated = [*node.decorator_list, *defaults]
         annotations = [node.returns, *(parameter.annotation for parameter in parameters)]
         return [
-            *((child, scope, live, False) for child in evaluated if child is not None),
-            *((child, scope, live, True) for child in annotations if child is not None),
-            *((child, body, live, True) for child in self._type_parameters(node, body)),
-            *((child, body, live, False) for child in node.body),
+            *((child, scope, live, _CODE) for child in evaluated if child is not None),
+            *((child, around, live, _TYPE) for child in annotations if child is not None),
+            *((child, around, live, _TYPE) for child in getattr(node, "type_params", ())),
+            *((child, body, live, _CODE) for child in node.body),
         ]
 
-    def _class(self, node: ast.ClassDef, scope: _Scope, live: bool, typed: bool) -> list[_Visit]:
-        self._define(node.name, scope, exported=True)
+    def _class(self, node: ast.ClassDef, scope: _Scope, live: bool, place: int) -> list[_Visit]:
+        self._define(node, scope, exported=True)
         if live:
             self._classes.append((scope, node, None))
-        body = _Scope(scope.visible_to_functions(), scope.nested(node.name), in_class=True)
+        around = self._with_type_parameters(node, scope)
+        body = _Scope(around, scope.nested(node.name), is_class=True, body=node.body)
         body.schema = _table_args_schema(node.body)
         return [
-            *((child, scope, live, False) for child in node.decorator_list),
-            *((child, scope, live, False) for child in (*node.bases, *node.keywords)),
-            *((child, body, live, False) for child in self._type_parameters(node, body)),
-            *((child, body, live, False) for child in node.body),
+            *((child, scope, live, _CODE) for child in node.decorator_list),
+            *((child, around, live, _CODE) for child in (*node.bases, *node.keywords)),
+            *((child, around, live, _CODE) for child in getattr(node, "type_params", ())),
+            *((child, body, live, _CODE) for child in node.body),
         ]
 
-    def _define(self, name: str, scope: _Scope, *, exported: bool) -> None:
-        scope.bind(name)
-        if exported and scope is self._module:
-            self._export(name)
+    def _define(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+        scope: _Scope,
+        *,
+        exported: bool,
+    ) -> None:
+        scope.bind(node.name)
+        scope.rebind(node.name, node)
+        if exported and scope.home is self._module:
+            self._export(node.name)
 
-    def _type_parameters(self, node: ast.AST, body: _Scope) -> list[ast.AST]:
-        parameters: list[ast.AST] = getattr(node, "type_params", [])  # PEP 695, Python 3.12
-        for parameter in parameters:
-            body.bind(parameter.name)  # type: ignore[attr-defined]
-        return parameters
+    def _with_type_parameters(self, node: ast.AST, scope: _Scope) -> _Scope:
+        """*scope*, or one inside it that binds *node*'s PEP 695 parameters (Python 3.12)."""
+        parameters = getattr(node, "type_params", ())
+        return _Scope(scope, block=[p.name for p in parameters]) if parameters else scope
 
     def _export(self, name: str) -> None:
-        if not name.startswith("_") and name != "*" and name not in self.file.exports:
+        if not name.startswith("_") and name not in self.file.exports:
             self.file.exports.append(name)
 
-    def _assign(self, node: ast.Assign, scope: _Scope, live: bool, typed: bool) -> None:
-        self._table_name(node, scope)
-        if scope is self._module and "__all__" in _assigned_names(node):
-            self._declared_exports = _literal_strings(node.value)
-
-    def _annotated_assign(
-        self, node: ast.AnnAssign, scope: _Scope, live: bool, typed: bool
-    ) -> list[_Visit]:
-        self._table_name(node, scope)
-        children: list[_Visit] = [
-            (node.target, scope, live, False),
-            (node.annotation, scope, live, True),
+    def _lambda(self, node: ast.Lambda, scope: _Scope, live: bool, place: int) -> list[_Visit]:
+        args = node.args
+        body = _Scope(scope)
+        for parameter in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+            if parameter is not None:
+                body.others.add(parameter.arg)
+        return [
+            *(
+                (default, scope, live, place)
+                for default in (*args.defaults, *args.kw_defaults)
+                if default is not None
+            ),
+            (node.body, body, live, place),
         ]
-        if node.value is not None:
-            children.append((node.value, scope, live, False))
-        return children
 
-    def _name(self, node: ast.Name, scope: _Scope, live: bool, typed: bool) -> list[_Visit]:
-        if not isinstance(node.ctx, ast.Load):
-            scope.bind(node.id)
-        elif live and not typed:
-            self.file.runtime_names.add(node.id)
-        return []
-
-    def _attribute(
-        self, node: ast.Attribute, scope: _Scope, live: bool, typed: bool
-    ) -> list[_Visit]:
-        """Take ``a.b.c`` as one use, then continue below the whole chain."""
-        names = []
-        base: ast.expr = node
-        while isinstance(base, ast.Attribute):
-            names.append(base.attr)
-            base = base.value
-        if isinstance(base, ast.Name):
-            self._chains.append(
-                (scope, base.id, tuple(reversed(names)), node.lineno, live and not typed)
-            )
-        return [(base, scope, live, typed)]
-
-    def _subscript(
-        self, node: ast.Subscript, scope: _Scope, live: bool, typed: bool
-    ) -> list[_Visit] | None:
-        """``Annotated[T, metadata]``: the metadata is evaluated, whatever T is."""
-        name = _dotted_name(node.value)
-        if not typed or name is None or name[-1] != "Annotated":
-            return None
-        if not isinstance(node.slice, ast.Tuple):
-            return None
-        annotated, *metadata = node.slice.elts
-        return [(annotated, scope, live, True), *((item, scope, live, False) for item in metadata)]
-
-    def _lambda_parameter(self, node: ast.arg, scope: _Scope, live: bool, typed: bool) -> None:
-        # Lambdas and comprehensions get no scope of their own, so what they
-        # bind makes the name uncertain in the scope around them.
-        scope.bind(node.arg)
-
-    def _rebind_outer(
-        self, node: ast.Global | ast.Nonlocal, scope: _Scope, live: bool, typed: bool
-    ) -> None:
-        outer: _Scope | None = scope
-        while outer is not None:
-            for name in node.names:
-                outer.names[name] = None
-            outer = outer.parent
-
-    def _bind_name(
+    def _comprehension(
         self,
-        node: ast.ExceptHandler | ast.MatchAs | ast.MatchStar | ast.MatchMapping,
+        node: ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp,
         scope: _Scope,
         live: bool,
-        typed: bool,
-    ) -> None:
-        name = node.rest if isinstance(node, ast.MatchMapping) else node.name
-        if name is not None:
+        place: int,
+    ) -> list[_Visit]:
+        first, inside = _comprehension_parts(node)
+        own = _Scope(scope, is_comprehension=True)
+        return [(first, scope, live, place), *((child, own, live, place) for child in inside)]
+
+    def _for(
+        self, node: ast.For | ast.AsyncFor, scope: _Scope, live: bool, place: int
+    ) -> list[_Visit]:
+        block = _Scope(scope, block=_stored_names(node.target))
+        return [
+            (node.iter, scope, live, place),
+            (node.target, scope, live, place),
+            *((child, block, live, place) for child in node.body),
+            *((child, scope, live, place) for child in node.orelse),
+        ]
+
+    def _with(
+        self, node: ast.With | ast.AsyncWith, scope: _Scope, live: bool, place: int
+    ) -> list[_Visit]:
+        targets = [item.optional_vars for item in node.items if item.optional_vars is not None]
+        names = [name for target in targets for name in _stored_names(target)]
+        block = _Scope(scope, block=names) if names else scope
+        return [
+            *((item, scope, live, place) for item in node.items),
+            *((child, block, live, place) for child in node.body),
+        ]
+
+    def _except(
+        self, node: ast.ExceptHandler, scope: _Scope, live: bool, place: int
+    ) -> list[_Visit] | None:
+        if node.name is None:
+            return None
+        scope.bind(node.name)
+        block = _Scope(scope, block=[node.name])
+        caught = [(node.type, scope, live, place)] if node.type is not None else []
+        return [*caught, *((child, block, live, place) for child in node.body)]
+
+    def _case(
+        self, node: ast.match_case, scope: _Scope, live: bool, place: int
+    ) -> list[_Visit] | None:
+        names = _captured_names(node.pattern)
+        if not names:
+            return None
+        for name in names:
             scope.bind(name)
+        block = _Scope(scope, block=names)
+        inside = [node.guard, *node.body] if node.guard is not None else node.body
+        return [(node.pattern, scope, live, place), *((c, block, live, place) for c in inside)]
+
+    def _declare(
+        self, node: ast.Global | ast.Nonlocal, scope: _Scope, live: bool, place: int
+    ) -> None:
+        scope.home.declared.update(dict.fromkeys(node.names, isinstance(node, ast.Global)))
+
+    # -- bindings and uses --------------------------------------------------
+
+    def _assign(
+        self, node: ast.Assign, scope: _Scope, live: bool, place: int
+    ) -> list[_Visit] | None:
+        self._table_name(node, scope)
+        names = _assigned_names(node)
+        if scope.home is self._module and "__all__" in names:
+            self._declared_exports = _literal_strings(node.value)
+        base, chain, getattr_at = _chain(node.value)
+        if len(node.targets) == 1 and names and isinstance(base, ast.Name):
+            # ``stock = myapp.stock`` binds the module the chain names, if it names one.
+            alias = ([base.id, *chain], not live, getattr_at)
+            scope.bind_alias(names[0], alias)
+            scope.rebind(names[0], node)
+            return [(node.value, scope, live, place)]
+        for name in names:
+            scope.bind(name)
+            scope.rebind(name, node)
+        return None
+
+    def _annotated_assign(
+        self, node: ast.AnnAssign, scope: _Scope, live: bool, place: int
+    ) -> list[_Visit]:
+        self._table_name(node, scope)
+        self._maybe_called(node.annotation, node.value)
+        children: list[_Visit] = [
+            (node.target, scope, live, _CODE),
+            (node.annotation, scope, live, _TYPE),
+        ]
+        if node.value is not None:
+            children.append((node.value, scope, live, _CODE))
+            for name in _assigned_names(node):
+                scope.bind(name)
+                scope.rebind(name, node)
+        return children
+
+    def _name(self, node: ast.Name, scope: _Scope, live: bool, place: int) -> list[_Visit]:
+        if not isinstance(node.ctx, ast.Load):
+            scope.bind(node.id)
+        elif place == _CODE:
+            (self.file.runtime_names if live else self.file.dead_names).add(node.id)
+        return []
+
+    def _walrus(self, node: ast.NamedExpr, scope: _Scope, live: bool, place: int) -> list[_Visit]:
+        around = scope.home
+        while around.is_comprehension and around.parent is not None:  # PEP 572
+            around = around.parent.home
+        around.bind(node.target.id)
+        return [(node.value, scope, live, place)]
+
+    def _attribute(
+        self, node: ast.Attribute | ast.Call, scope: _Scope, live: bool, place: int
+    ) -> list[_Visit]:
+        """Take ``a.b.c`` as one use, then continue below the whole chain."""
+        base, names, getattr_at = _chain(node)
+        if isinstance(base, ast.Name):
+            self._chains.append((scope, [base.id, *names], getattr_at, node.lineno, live, place))
+        return [(base, scope, live, place)]
+
+    def _resolve(
+        self,
+        scope: _Scope,
+        names: list[str],
+        getattr_at: int | None,
+        line: int,
+        live: bool,
+        place: int,
+    ) -> None:
+        """Keep a chain that starts from a module of the application."""
+        if getattr_at is not None and scope.binder("getattr") is not None:
+            names = names[:getattr_at]  # the file's own ``getattr`` returns anything
+        bound = self._module_named(names[0], scope)
+        if bound is None or bound[0].split(".", 1)[0] != self.file.package.split(".", 1)[0]:
+            return
+        # A name only type-only imports bind does not exist when the code runs.
+        type_only = not live or bound[1] or (place == _TYPE and self._postponed)
+        runtime = live and place == _CODE
+        self.uses.append(_ModuleUse(bound[0], tuple(names[1:]), names[0], line, runtime, type_only))
+
+    def _module_named(
+        self, name: str, scope: _Scope, seen: frozenset[tuple[_Scope, str]] = frozenset()
+    ) -> tuple[str, bool] | None:
+        """The module *name* is in *scope* and whether only type-only code
+        binds it, or None when it is, or may be, anything else.
+
+        *seen* holds the ``(scope, name)`` aliases already followed.
+        """
+        binder = scope.binder(name)
+        if binder is None or binder.is_block or (binder, name) in seen:
+            return None
+        if name in binder.modules and name not in binder.rebound:
+            if binder.is_class and binder.modules[name][1]:
+                # A class body that only type-only code binds the name in reads
+                # the module's binding at runtime, never an enclosing function's.
+                found = self._module_named(name, self._module, seen)
+                if found is not None and not found[1]:
+                    return found
+            return binder.modules[name]
+        if name in binder.others or name not in binder.aliases:
+            return None
+        parts, type_only, getattr_at = binder.aliases[name]
+        if getattr_at is not None and binder.binder("getattr") is not None:
+            return None
+        found = self._module_named(parts[0], binder, seen | {(binder, name)})
+        if found is None:
+            return None
+        module, bound_type_only = found
+        for part in parts[1:]:
+            if part.startswith("_") or part not in self._submodules(module):
+                return None
+            module = f"{module}.{part}"
+        return module, type_only or bound_type_only
+
+    # -- annotations --------------------------------------------------------
+
+    def _maybe_called(self, annotation: ast.expr | None, default: ast.expr | None = None) -> None:
+        """Note the names of an annotation that has metadata, or a default FastAPI may read."""
+        if annotation is None:
+            return
+        computed = default is not None and not isinstance(default, ast.Constant)
+        if isinstance(annotation, ast.Name) and not computed:
+            return
+        names = _names_in(annotation)
+        if computed or any(name.rpartition(".")[2] == "Annotated" for name in names):
+            self.file.maybe_called |= names
+
+    def _subscript(
+        self, node: ast.Subscript, scope: _Scope, live: bool, place: int
+    ) -> list[_Visit] | None:
+        """``Annotated[T, metadata]``: the metadata is evaluated and names no
+        type. Nor do the strings of ``Literal["a"]``."""
+        name = _dotted_name(node.value)
+        if place != _TYPE or name is None:
+            return None
+        items = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        if name[-1] == "Annotated":
+            annotated, *metadata = items or [node.slice]
+            return [
+                (annotated, scope, live, _TYPE),
+                *((item, scope, live, _METADATA) for item in metadata),
+            ]
+        if name[-1] == "Literal":
+            return [(item, scope, live, _TYPE) for item in items if type(item) is not ast.Constant]
+        return None
+
+    def _quoted_type(
+        self, node: ast.Constant, scope: _Scope, live: bool, place: int
+    ) -> list[_Visit]:
+        """A type in quotes names what the unquoted one does, but nothing evaluates it."""
+        quoted = _unquoted(node) if place == _TYPE else node
+        if quoted is None or quoted is node:
+            return []
+        ast.increment_lineno(quoted, node.lineno - 1)
+        return [(quoted, scope, False, _TYPE)]
 
 
 def _names_class(name: str) -> bool:
@@ -983,7 +1437,7 @@ def _unquoted(annotation: ast.expr | None) -> ast.expr | None:
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         try:
             return ast.parse(annotation.value, mode="eval").body
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
     return annotation
 
@@ -1048,24 +1502,24 @@ class SourceReader:
     package whose source is not the application's.
     """
 
-    def __init__(
-        self,
-        find_dir: Callable[[str], Path | None] | None = None,
-        skip_dirs: Collection[str] = (),
-    ) -> None:
+    def __init__(self, find_dir: Callable[[str], Path | None] | None = None) -> None:
         self._find_dir = find_dir or _find_package_dir
         self._module_dir = find_dir or _package_dir
-        self._skip_dirs = skip_dirs
         self.reported: set[str] = set()  # misspelled rule names already logged
         self._directories: dict[str, Path | None] = {}
         self._modules: dict[str, ModuleScan] = {}
         self._files: dict[Path, SourceFile] = {}
+        self._uses: dict[Path, list[_ModuleUse]] = {}  # of scanned files, until recorded
+        self._paths: dict[str, Path | None] = {}
         self._submodules: dict[str, frozenset[str]] = {}
+        self.followed: _Run | None = None  # what ``_fastapi`` read
 
     def module(self, package: str) -> ModuleScan:
         """The scan of the module at the dotted path *package*."""
         if package not in self._modules:
-            root = self._module_dir(package)
+            path = self.source_path(package)
+            single = path is not None and path.name != "__init__.py"
+            root = path if single else self._module_dir(package)
             self._modules[package] = (
                 ModuleScan([], [], []) if root is None else self._scan_module(package, root)
             )
@@ -1077,9 +1531,14 @@ class SourceReader:
         def portable(path: Path) -> str:
             return path.relative_to(source_root).as_posix()
 
-        if holds_tests(root):
+        if root.is_file():  # a module of one file, such as ``contracts.py``
+            package = package.rpartition(".")[0]
+            listing = SourceListing([root], [], [])
+            root = root.parent
+        elif holds_tests(root):
             return ModuleScan([], [], [portable(root)])
-        listing = source_files(root, self._skip_dirs)
+        else:
+            listing = source_files(root)
         scan = ModuleScan([], [], [portable(path) for path in listing.skipped])
         for path in listing.files:
             file = self.file(path, _file_package(root, package, path), portable(path))
@@ -1091,6 +1550,15 @@ class SourceReader:
 
     def file(self, path: Path, package: str, location: str) -> SourceFile:
         """The scan of one file; ``error`` is set when it cannot be read."""
+        file = self._scanned(path, package, location)
+        uses = self._uses.pop(path, None)
+        if uses:
+            self._record_uses(file, uses)
+        return file
+
+    def _scanned(self, path: Path, package: str, location: str) -> SourceFile:
+        """The scan of one file, its uses of module objects aside: recording
+        those may need the scan of another file, and that one's of this."""
         if path not in self._files:
             self._files[path] = self._scan_file(SourceFile(path, package, location))
         return self._files[path]
@@ -1100,7 +1568,9 @@ class SourceReader:
         try:
             source = file.path.read_bytes()
             tree = _parse(source, file.path)
-            _Scanner(file, self.submodules).scan(tree)
+            scanner = _Scanner(file, self.submodules)
+            scanner.scan(tree)
+            self._uses[file.path] = scanner.uses
         except (OSError, SyntaxError, RecursionError) as exc:
             line = exc.lineno if isinstance(exc, SyntaxError) else None
             file = SourceFile(
@@ -1109,6 +1579,86 @@ class SourceReader:
             tree = None
         file.ignores = _ignores(source, tree)
         return file
+
+    def _record_uses(self, file: SourceFile, uses: list[_ModuleUse]) -> None:
+        """Add to *file* the imports its uses of module objects amount to.
+
+        A use adds only what the file's imports do not name, once however often
+        it repeats: a module that no import names, and a private or capitalized
+        name read off a module. A use in running code counts only the imports
+        that run as naming it, so a type-only import never hides it.
+        """
+        every = _Named(file.imports)
+        running = _Named([record for record in file.imports if not record.type_only])
+        found: dict[tuple[str | int | None, ...], ImportRecord] = {}
+        for use in uses:
+            reached = self._follow(use, every if use.type_only else running)
+            if reached is None:
+                continue
+            module, via, rest = reached
+            # An ignore comment accepts the use on its line, not the ones after it.
+            at = use.line if use.line in file.ignores else None
+            records: list[tuple[tuple[str | int | None, ...], list[str], list[str], str]] = []
+            if module != via:
+                records.append(((module, via, use.local, at), [], [], via))
+            name = rest[0] if rest else ""
+            if name[:1].isupper() and use.runtime:
+                file.runtime_names.add(f"{module}.{name}")
+            if (is_private(name) or name[:1].isupper()) and (module, name) not in (
+                every if use.type_only else running
+            ).names:
+                local = ".".join([use.local, *use.names[: len(use.names) - len(rest) + 1]])
+                records.append(((module, local, at), [name], [local], module))
+            for key, names, local_names, start in records:
+                record = ImportRecord(
+                    file.path,
+                    use.line,
+                    module,
+                    names,
+                    local_names=local_names,
+                    type_only=use.type_only,
+                    name_lines=[use.line] * len(names),
+                    location=file.location,
+                    via=start,
+                )
+                first = found.setdefault(key, record)
+                first.type_only = first.type_only and use.type_only
+        file.imports += found.values()
+
+    def _follow(self, use: _ModuleUse, named: _Named) -> tuple[str, str, tuple[str, ...]] | None:
+        """The module *use* reaches, the one of *named* it starts from, and the names it reads on.
+
+        A package may bind a submodule's name to something else: after ``from
+        .router import router`` in ``orders/__init__.py``, ``orders.router`` is
+        an object of any kind, and its ``_attributes`` are not the module's.
+        None when that happens on the way to the module the use starts from, or
+        when a private module lies on the way: its import is reported itself.
+        """
+        module, *imported = use.module.split(".")
+        for name in imported:
+            if is_private(name) or self._rebinds(module, name):
+                return None
+            module = f"{module}.{name}"
+        rest = use.names
+        while rest:
+            name, target = rest[0], f"{module}.{rest[0]}"
+            if name.startswith("_") or name not in self.submodules(module):
+                if target in named.modules:
+                    return None
+                break
+            if self._rebinds(module, name):
+                break
+            module, rest = target, rest[1:]
+        start = module
+        while start != use.module and start not in named.modules:
+            start = start.rpartition(".")[0]
+        return module, start, rest
+
+    def _rebinds(self, package: str, name: str) -> bool:
+        """Whether *package* may bind its submodule's name to something else."""
+        bindings = self.initializer(package).bindings
+        submodule = f"{package}.{name}"
+        return "*" in bindings or bindings.get(name, submodule) != submodule
 
     def _directory(self, package: str) -> Path | None:
         if package not in self._directories:
@@ -1130,33 +1680,43 @@ class SourceReader:
             )
         return self._submodules[package]
 
-    def follow(self, use: ModuleUse) -> tuple[str, str] | None:
-        """The module *use* reaches and the name it reads there.
+    def source_path(self, module: str) -> Path | None:
+        """The file that importing *module* runs, or None without one on disk."""
+        if module not in self._paths:
+            self._paths[module] = self._source_path(module)
+        return self._paths[module]
 
-        None when the use names no more than a module, and when a package on
-        the way binds the segment to something else: after ``from .router
-        import router`` in ``orders/__init__.py``, ``orders.router`` is an
-        object of any kind, and its ``_attributes`` are not the module's.
-        """
-        first, *imported = use.module.split(".")
-        current = first
-        for index, name in enumerate((*imported, *use.names)):
-            if name not in self.submodules(current) or is_private(name):
-                return None if index < len(imported) else (current, name)
-            bindings = self.initializer(current).bindings
-            if "*" in bindings or bindings.get(name, f"{current}.{name}") != f"{current}.{name}":
-                return None
-            current = f"{current}.{name}"
-        return None
+    def _source_path(self, module: str) -> Path | None:
+        directory = self._directory(module)
+        if directory is not None and (directory / "__init__.py").is_file():
+            return directory / "__init__.py"
+        parent, _dot, name = module.rpartition(".")
+        folder = self._directory(parent) if parent else None
+        if folder is None or name not in self.submodules(parent):
+            return None
+        path = folder / f"{name}.py"
+        return path if path.is_file() else None
 
     def initializer(self, package: str) -> SourceFile:
-        """The scan of *package*'s ``__init__.py``; empty when it has none."""
-        directory = self._directory(package)
-        path = (directory or Path()) / "__init__.py"
-        if directory is None or not path.is_file():
-            return SourceFile(path, package, path.name)
-        source_root = directory.parents[package.count(".")]
-        return self.file(path, package, path.relative_to(source_root).as_posix())
+        """The scan of the file that importing *package* runs; empty when it has none."""
+        path = self.source_path(package)
+        if path is None:
+            missing = (self._directory(package) or Path()) / "__init__.py"
+            return SourceFile(missing, package, missing.name)
+        depth = package.count(".")
+        if path.name == "__init__.py":
+            source_root = path.parents[depth + 1]
+        else:
+            source_root, package = path.parents[depth], package.rpartition(".")[0]
+        return self._scanned(path, package, path.relative_to(source_root).as_posix())
+
+
+class _Named:
+    """What some of a file's imports name: modules, and ``(module, name)`` pairs."""
+
+    def __init__(self, imports: Iterable[ImportRecord]) -> None:
+        self.modules = {record.target_module for record in imports}
+        self.names = {(r.target_module, name) for r in imports for name in r.imported_names}
 
 
 def _reason(exc: Exception) -> str:

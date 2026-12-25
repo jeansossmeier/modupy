@@ -8,8 +8,10 @@ count as imports. ``from <pkg> import <name>`` (and the relative ``from ..
 import <name>``) counts as an import of ``<pkg>.<name>`` when that is a module
 or package on disk, so ``from myapp import orders`` breaks the same rules
 ``import myapp.orders`` does; a plain attribute stays an import of ``<pkg>``.
-A name bound to a module is followed: after either spelling,
-``orders._orders`` is private access like ``from myapp.orders import _orders``.
+A name bound to a module is followed: after either spelling, or ``o =
+myapp.orders``, ``o._orders`` is private access like ``from myapp.orders import
+_orders``, as is ``getattr(o, "_orders")``, and so is a type a quoted annotation
+names. Which annotated classes FastAPI calls is worked out in ``_fastapi.py``.
 A dynamically computed target (a variable, a call result) cannot be resolved
 statically and is an undetected residual limitation, not a guarantee;
 ``modulith verify`` lists each such call.
@@ -81,6 +83,7 @@ from modulith.types import ViolationSeverity
 
 from .._events import unloaded_files
 from .._schemas import compare, event_classes, load_record, record_path
+from ._fastapi import called_names
 from ._source import (
     NON_APPLICATION_DIRS,
     Ignore,
@@ -290,7 +293,6 @@ def modulith_verify_module(
             *_check_parse_errors(module, scan.unreadable),
             *_check_no_internal_imports(module, imports, all_modules),
             *_check_uses_contracts_module(module, imports, all_modules, contracts_module),
-            *_check_module_uses(module, scan.files, all_modules, contracts_module),
             *_check_declared_dependencies(module, imports, all_modules, contracts_module),
             *_check_data_ownership(module, all_modules),
             *_check_contracts_is_sink(module, imports, all_modules, contracts_module),
@@ -345,6 +347,22 @@ def _crossings(
         owner = _owner(record.target_module, packages)
         if owner is not None and owner.package != module.package:
             yield record, owner
+
+
+def _dependencies(
+    module: ModuleInfo, imports: Iterable[ImportRecord], all_modules: list[ModuleInfo]
+) -> Iterator[tuple[ImportRecord, ModuleInfo]]:
+    """``_crossings`` without the uses of a module that an import of the file names."""
+    for record, owner in _crossings(module, imports, all_modules):
+        if not _named_by_its_import(record, owner, all_modules):
+            yield record, owner
+
+
+def _named_by_its_import(
+    record: ImportRecord, owner: ModuleInfo, all_modules: list[ModuleInfo]
+) -> bool:
+    """Whether *record* is a use of a module that its file's import names already."""
+    return record.via is not None and _owning_module(record.via, all_modules) == owner
 
 
 # ---------------------------------------------------------------------------
@@ -426,8 +444,25 @@ def _check_no_internal_imports(
     crossings = list(_crossings(module, imports, all_modules))
     names: dict[tuple[Path, str], list[str]] = defaultdict(list)
     for record, owner in crossings:
-        names[record.source_file, owner.name] += _underscored(record)
+        if not record.newly_seen:
+            names[record.source_file, owner.name] += _underscored(record)
     for record, owner in crossings:
+        if record.via is not None:
+            for name in record.imported_names:
+                if is_private(name):
+                    path = f"{record.target_module}.{name}"
+                    violations.append(
+                        _finding(
+                            module,
+                            rule="no-internal-imports",
+                            message=_private_access(module, owner, f"uses {path!r}"),
+                            advice=_public_alternative(owner),
+                            subjects=[f"{owner.name}.{name}"],
+                            location=f"{record.location}:{record.line}",
+                            known=False,
+                        )
+                    )
+            continue
         # Any private segment makes the whole path private, not just the
         # first: ``owner.models._priv`` reaches into a private subpackage
         # exactly as ``owner._internal`` does.
@@ -443,7 +478,7 @@ def _check_no_internal_imports(
                         f"{owner.name}.{name}" for name in record.imported_names or segments[-1:]
                     ],
                     location=f"{record.location}:{record.line}",
-                    known=not record.from_own_package,
+                    known=not record.newly_seen,
                 )
             )
             continue
@@ -505,7 +540,8 @@ def _check_uses_contracts_module(
     ``PaymentStatus``) imported from a legitimate dependency. So a candidate is
     only flagged when it is NOT used at runtime in this module — i.e. it appears
     only in annotations, or is imported but unused. A name raised, compared, or
-    instantiated is a runtime value, not a shared type, and is left alone.
+    instantiated is a runtime value, not a shared type, and is left alone. So is
+    a class FastAPI calls for an annotation (``called_names``).
 
     Runtime usage is matched per file, against the *locally-bound* name
     (``asname or name``), so an aliased import is classified by the name the
@@ -514,9 +550,9 @@ def _check_uses_contracts_module(
     ``import *`` itself is flagged.
     """
     violations: list[Violation] = []
-    statements: list[tuple[ModuleInfo, ImportRecord, list[tuple[str, int]]]] = []
+    statements: list[tuple[ModuleInfo, ImportRecord, list[tuple[str, int, bool]]]] = []
     names: dict[tuple[Path, str], list[str]] = defaultdict(list)
-    runtime_names = {file.path: file.runtime_names for file in scan_module(module).files}
+    files = {file.path: file for file in scan_module(module).files}
     for record, owner in _crossings(module, imports, all_modules):
         if owner.name == contracts_module:
             continue
@@ -536,20 +572,20 @@ def _check_uses_contracts_module(
                 )
             )
             continue
-        used = runtime_names.get(record.source_file, set())
+        file = files.get(record.source_file) or SourceFile(record.source_file, "", "")
         types = [
-            (name, line)
+            (name, line, not record.newly_seen and local not in file.dead_names)
             for name, local, line in zip(
                 record.imported_names, record.local_names, record.name_lines, strict=True
             )
-            if name[:1].isupper() and local not in used
+            if name[:1].isupper() and not _runs(file, record, name, local)
         ]
         statements.append((owner, record, types))
-        names[record.source_file, owner.name] += [name for name, _line in types]
+        names[record.source_file, owner.name] += [name for name, _line, known in types if known]
 
     for owner, record, types in statements:
         wording = partial(_shared_type, module, owner, contracts_module)
-        for name, line in types:
+        for name, line, known in types:
             violations.append(
                 _finding(
                     module,
@@ -560,69 +596,28 @@ def _check_uses_contracts_module(
                         _former_messages,
                         wording,
                         name,
-                        [other for other, _line in types],
+                        [other for other, _line, _known in types],
                         names[record.source_file, owner.name],
                         itertools.permutations,
                     ),
                     subjects=[f"{owner.name}.{name}"],
                     location=f"{record.location}:{line}",
+                    known=known,
                 )
             )
     return violations
 
 
-def _check_module_uses(
-    module: ModuleInfo,
-    files: list[SourceFile],
-    all_modules: list[ModuleInfo],
-    contracts_module: str,
-) -> list[Violation]:
-    """Rules 1 and 4 for names read off a module object, such as ``orders._orders``."""
-    violations: list[Violation] = []
-    packages = {other.package: other for other in all_modules}
-    for file in files:
-        types: dict[tuple[str, str], list[tuple[int, bool]]] = defaultdict(list)
-        for use in file.uses:
-            with shared_scan() as reader:
-                reached = reader.follow(use)
-            owner = _owner(reached[0], packages) if reached is not None else None
-            if reached is None or owner is None or owner.package == module.package:
-                continue
-            target, name = reached
-            path = f"{target}.{name}"
-            if name[:1].isupper() and owner.name != contracts_module:
-                types[path, owner.package].append((use.line, use.runtime))
-            # An import of the private path itself is reported where it stands.
-            if is_private(name) and not any(
-                f"{record.target_module}.".startswith(f"{path}.") for record in file.imports
-            ):
-                violations.append(
-                    _finding(
-                        module,
-                        rule="no-internal-imports",
-                        message=_private_access(module, owner, f"uses {path!r}"),
-                        advice=_public_alternative(owner),
-                        subjects=[f"{owner.name}.{name}"],
-                        location=f"{file.location}:{use.line}",
-                        known=False,
-                    )
-                )
-        for (path, package), uses in types.items():
-            if any(runtime for _line, runtime in uses):
-                continue
-            owner, name = packages[package], path.rpartition(".")[2]
-            violations.append(
-                _finding(
-                    module,
-                    rule="use-contracts",
-                    message=_shared_type(module, owner, contracts_module, name),
-                    advice=_contracts_alternative(name, owner, contracts_module),
-                    subjects=[f"{owner.name}.{name}"],
-                    location=f"{file.location}:{uses[0][0]}",
-                    known=False,
-                )
-            )
-    return violations
+def _runs(file: SourceFile, record: ImportRecord, name: str, local: str) -> bool:
+    """Whether running *file* uses the class *name* that *record* binds to *local*."""
+    used = local if record.via is None else f"{record.target_module}.{name}"
+    if used in file.runtime_names:
+        return True
+    if local not in file.maybe_called:
+        return False
+    with shared_scan() as reader:
+        called = called_names(file, reader)
+    return called is None or local in called
 
 
 def _check_declared_dependencies(
@@ -654,8 +649,9 @@ def _check_declared_dependencies(
             ),
             subjects=[owner.name],
             location=f"{record.location}:{record.line}",
+            known=not record.newly_seen,
         )
-        for record, owner in _crossings(module, imports, all_modules)
+        for record, owner in _dependencies(module, imports, all_modules)
         if owner.name not in allowed
     ]
 
@@ -717,8 +713,9 @@ def _check_own_process_imports(
             subjects=[owner.name],
             severity=ViolationSeverity.WARNING,
             location=f"{record.location}:{record.line}",
+            known=not record.newly_seen,
         )
-        for record, owner in _crossings(module, imports, all_modules)
+        for record, owner in _dependencies(module, imports, all_modules)
         if not record.type_only and owner.name in own_process
     ]
 
@@ -753,8 +750,9 @@ def _check_contracts_is_sink(
             ),
             subjects=[owner.name],
             location=f"{record.location}:{record.line}",
+            known=not record.newly_seen,
         )
-        for record, owner in _crossings(module, imports, all_modules)
+        for record, owner in _dependencies(module, imports, all_modules)
     ]
 
 
@@ -1065,6 +1063,13 @@ def collect_violations(
                 module=module, all_modules=modules
             ):
                 violations.extend(result)
+        contracts = _undiscovered_contracts(modules)
+        if contracts is not None:
+            modules = [*modules, contracts]
+            violations += [
+                replace(violation, former=None) if isinstance(violation, _Finding) else violation
+                for violation in modulith_verify_module(contracts, modules)
+            ]
         violations += detect_cycles(modules)
         violations += _check_unknown_dependencies(modules)
         violations += _check_missing_initializers(modules)
@@ -1077,6 +1082,31 @@ def collect_violations(
         if "unused-ignore" not in disabled:
             kept += _check_unused_ignores(modules, disabled)
         return kept
+
+
+def _undiscovered_contracts(modules: list[ModuleInfo]) -> ModuleInfo | None:
+    """The contracts module when discovery skipped it, or None.
+
+    Discovery makes modules of packages only, but contracts may also be a
+    single ``contracts.py`` or a directory without ``__init__.py``, shapes
+    ``modulith extract`` copies. Left out, the sink rule and cycle detection
+    never see what such contracts import.
+    """
+    name = _configured_contracts_module()
+    parents = {module.package.rpartition(".")[0] for module in modules}
+    if len(parents) != 1 or "" in parents or any(module.name == name for module in modules):
+        return None
+    package = f"{parents.pop()}.{name}"
+    with shared_scan() as reader:
+        exists = reader.source_path(package) or _find_package_dir(package)
+    return ModuleInfo(name=name, package=package) if exists else None
+
+
+def _is_discoverable(module: ModuleInfo) -> bool:
+    """False for the module ``_undiscovered_contracts`` finds."""
+    with shared_scan() as reader:
+        path = reader.source_path(module.package)
+    return path is not None and path.name == "__init__.py"
 
 
 def _ignore_comments(modules: list[ModuleInfo]) -> dict[str, list[Ignore]]:
@@ -1149,7 +1179,7 @@ def detect_cycles(all_modules: list[ModuleInfo]) -> list[Violation]:
         comments = _ignore_comments(all_modules)
         for module in all_modules:
             imports = [record for file in scan_module(module).files for record in file.imports]
-            for record, owner in _crossings(module, imports, all_modules):
+            for record, owner in _dependencies(module, imports, all_modules):
                 # A type-only import imposes no runtime dependency and is the
                 # sanctioned way to break a runtime cycle (it IS still checked
                 # by rules 1, 3, 4).
@@ -1167,8 +1197,11 @@ def detect_cycles(all_modules: list[ModuleInfo]) -> list[Violation]:
         ]
     edges = {edge: records for edge, records in edges.items() if records}
 
+    unread = {module.name for module in all_modules if not _is_discoverable(module)}
     formerly_seen = _cycles(
-        edge for edge, records in edges.items() if not all(r.from_own_package for r in records)
+        edge
+        for edge, records in edges.items()
+        if unread.isdisjoint(edge) and not all(record.newly_seen for record in records)
     )
     violations: list[Violation] = []
     for members in _cycles(edges):

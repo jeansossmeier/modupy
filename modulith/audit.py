@@ -26,13 +26,14 @@ from __future__ import annotations
 import itertools
 import sys
 from collections import defaultdict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .builtin._source import (
     NON_APPLICATION_DIRS,
     ImportRecord,
     SourceFile,
+    SourceListing,
     SourceReader,
     _file_package,
     shared_scan,
@@ -45,16 +46,21 @@ from .builtin.verifier import (
 )
 from .types import ModuleInfo
 
-# Directories that never contain application source worth auditing.
+# Directories that are no module candidate, by their name, directly under the
+# audited root; ``source_files`` recognizes test suites and virtualenvs anywhere.
 #
-# ``tests``/``test`` are here for a different reason than the vendored and
-# build directories: their contents are real source, they are just not module
+# The contents of ``tests``/``test`` are real source, they are just not module
 # candidates. Left in, a ``tests/`` directory becomes a proposed module and
 # every ``from myapp.orders import ...`` inside it is reported as a
 # cross-module import that would become a boundary violation — pure noise that
 # also drags the readiness score down, because reaching across module
 # boundaries is precisely what test code is allowed to do.
-_SKIP_DIRS = frozenset({"venv", "build", "dist", "tests", "test"})
+_TEST_DIRS = frozenset({"tests", "test"})
+
+# Build output and a virtualenv under these names, skipped only under a root
+# that is not a package (a project root): inside a package they are ordinary
+# subpackage names, as for ``modulith verify``.
+_PROJECT_SKIP_DIRS = _TEST_DIRS | {"venv", "build", "dist"}
 
 # Function-name prefixes that suggest an event-handler shape.
 _LISTENER_PREFIXES = ("on_", "handle_", "process_")
@@ -107,7 +113,7 @@ class AuditResult:
     # candidates.
     audited_root: Path | None = None
 
-    # Files directly under an audited package. They belong to no module: a
+    # Files directly under the audited root. They belong to no module: a
     # ``main.py`` may import every module's router.
     root_files: list[Path] = field(default_factory=list)
 
@@ -142,7 +148,7 @@ class AuditResult:
         Beside an application package, a directory of loose scripts (no
         ``__init__.py``, no subdirectories with Python), such as ``tools/``,
         is not one; inside a package it is a module that misses its
-        ``__init__.py``. A package whose code all lies directly under it is a
+        ``__init__.py``. A root whose code all lies directly under it is a
         single candidate itself.
         """
         root = self.audited_root
@@ -162,6 +168,11 @@ class AuditResult:
 
 def _is_package(directory: Path) -> bool:
     return (directory / "__init__.py").exists()
+
+
+def _source_files(root: Path) -> SourceListing:
+    """The files of the application at *root*, those that only surround it left out."""
+    return source_files(root, top_skip=_TEST_DIRS if _is_package(root) else _PROJECT_SKIP_DIRS)
 
 
 def find_audit_root(path: Path) -> Path:
@@ -200,8 +211,7 @@ def find_audit_root(path: Path) -> Path:
 def _is_script_dir(directory: Path) -> bool:
     """No ``__init__.py`` and every ``.py`` file directly inside: loose scripts."""
     return all(
-        f.parent == directory and f.name != "__init__.py"
-        for f in source_files(directory, _SKIP_DIRS).files
+        f.parent == directory and f.name != "__init__.py" for f in _source_files(directory).files
     )
 
 
@@ -217,7 +227,7 @@ def _is_application_dir(child: Path) -> bool:
             and child.name not in NON_APPLICATION_DIRS
             and not child.name.endswith(".egg-info")
             and not (child / "pyvenv.cfg").exists()
-            and bool(source_files(child, _SKIP_DIRS).files)
+            and bool(_source_files(child).files)
         )
     except OSError:
         # A directory the user cannot search (a bind-mounted ``pgdata/``)
@@ -225,7 +235,9 @@ def _is_application_dir(child: Path) -> bool:
         return False
 
 
-def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> AuditResult:
+def audit_codebase(
+    root: Path, contracts_module: str = CONTRACTS_MODULE, package: str | None = None
+) -> AuditResult:
     """Run the full audit pipeline over a directory tree.
 
     Walks ``root`` for ``.py`` files, parses each with ``ast``, and derives
@@ -238,9 +250,10 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     honor a codebase's already-configured ``[tool.modulith].contracts_module``
     (mid-migration) instead of always assuming the default ``"contracts"``.
 
-    ``root`` is resolved first: the root package name is derived from
-    ``root.name``, and a relative root like ``Path(".")`` — the CLI default —
-    has an empty name, which would make every ``rootpkg.module`` import look
+    ``package`` is the dotted name ``root`` is imported by, as
+    ``[tool.modulith].package`` gives it, and defaults to ``root.name``. For
+    that, ``root`` is resolved first: a relative root like ``Path(".")`` has
+    an empty name, which would make every ``rootpkg.module`` import look
     external and fabricate a perfect readiness score.
 
     ``root`` is audited as given; ``find_audit_root`` picks the application
@@ -249,13 +262,14 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     score.
     """
     root = root.resolve()
-    listing = source_files(root, _SKIP_DIRS)
-    reader = SourceReader(lambda package: _audited_dir(root, package), _SKIP_DIRS)
+    package = package or root.name
+    listing = _source_files(root)
+    reader = SourceReader(lambda dotted: _audited_dir(root, package, dotted))
     files: list[SourceFile] = []
     failures = [Path(error.filename) for error in listing.unreadable]
     for path in listing.files:
         file = reader.file(
-            path, _file_package(root, root.name, path), path.relative_to(root).as_posix()
+            path, _file_package(root, package, path), path.relative_to(root).as_posix()
         )
         if file.error is None:
             files.append(file)
@@ -265,16 +279,14 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     proposed: dict[str, list[Path]] = defaultdict(list)
     root_files: list[Path] = []
     for file in files:
-        if file.path.parent == root and _is_package(root):
-            root_files.append(file.path)
-        else:
-            proposed[_module_of(root, file.path)].append(file.path)
+        module = _module_of(root, file.path)
+        (root_files if module is None else proposed[module]).append(file.path)
 
-    crossing = _find_cross_module_imports(root, files, set(proposed), contracts_module)
+    crossing = _find_cross_module_imports(root, package, files, set(proposed), contracts_module)
     cross = [(*pair, len(found), found[0].source_file) for pair, found in crossing.items()]
     cross.sort(key=lambda edge: (-edge[2], edge[0], edge[1]))
     with shared_scan(reader):
-        flagged = _count_flagged(root, crossing, set(proposed), contracts_module)
+        flagged = _count_flagged(root, package, crossing, set(proposed), contracts_module)
     listeners = [file.path for file in files if _holds_listener_shape(file)]
     return AuditResult(
         readiness_score=_compute_readiness_score(cross, listeners),
@@ -291,24 +303,25 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     )
 
 
-def _audited_dir(root: Path, package: str) -> Path | None:
+def _audited_dir(root: Path, package: str, dotted: str) -> Path | None:
     """The directory of a dotted package inside the audited tree, never outside it.
 
-    Modules are importable as ``root.child``, and as plain ``child`` when the
-    root is a directory of packages rather than a package.
+    Modules are importable below *package*, the root's own name, and as plain
+    ``child`` when the root is a directory of packages rather than a package.
     """
-    first, *rest = package.split(".")
-    directories = [root.joinpath(*rest)] if first == root.name else []
+    directories = []
+    if f"{dotted}.".startswith(f"{package}."):
+        directories.append(root.joinpath(*dotted[len(package) + 1 :].split(".")))
     if not _is_package(root):
-        directories.append(root.joinpath(first, *rest))
+        directories.append(root.joinpath(*dotted.split(".")))
     return next((directory for directory in directories if directory.is_dir()), None)
 
 
-def _module_of(root: Path, path: Path) -> str:
-    """The top-level directory under ``root`` holding *path*; the root's own
-    name for a file directly inside it."""
+def _module_of(root: Path, path: Path) -> str | None:
+    """The top-level directory under ``root`` holding *path*; None for a file
+    directly inside the root, which belongs to no module."""
     first, *rest = path.relative_to(root).parts
-    return first if rest else root.name
+    return first if rest else None
 
 
 # ---------------------------------------------------------------------------
@@ -331,15 +344,12 @@ def _target_module(
     (non-package) layout a bare name can be local, but a stdlib name is
     resolved as stdlib, not as coupling.
     """
-    parts = dotted.split(".")
-    if not parts or not parts[0]:
-        return None
-    if parts[0] == root_package and len(parts) > 1:
-        candidate = parts[1]
+    if dotted.startswith(f"{root_package}."):
+        candidate = dotted[len(root_package) + 1 :].partition(".")[0]
     else:
-        if root_is_package or parts[0] in sys.stdlib_module_names:
+        candidate = dotted.partition(".")[0]
+        if root_is_package or candidate in sys.stdlib_module_names:
             return None
-        candidate = parts[0]
     return candidate if candidate in module_names else None
 
 
@@ -358,44 +368,52 @@ def _find_unresolved_packages(
 
 def _find_cross_module_imports(
     root: Path,
+    package: str,
     files: list[SourceFile],
     module_names: set[str],
     contracts_module: str = CONTRACTS_MODULE,
 ) -> dict[tuple[str, str], list[ImportRecord]]:
     """The imports that cross proposed module boundaries, by source and target.
 
-    Files directly under an audited package are left out: they are no module.
-    The conventional contracts module is the sanctioned shared dependency that
+    Files directly under the root are left out: they are no module. So is a use
+    of a module that an import of the file names already. The conventional contracts module is the sanctioned shared dependency that
     survives a process split — importing it is the prescribed pattern, so it
     must not count as coupling (mirrors the verifier's rule-4 exemption and the
     doctor readiness metric).
     """
     crossing: dict[tuple[str, str], list[ImportRecord]] = defaultdict(list)
     root_is_package = _is_package(root)
+
+    def module(dotted: str) -> str | None:
+        return _target_module(dotted, package, module_names, root_is_package)
+
     for file in files:
-        if file.path.parent == root and root_is_package:
-            continue
         source = _module_of(root, file.path)
+        if source is None:
+            continue
         for record in file.imports:
-            target = _target_module(record.target_module, root.name, module_names, root_is_package)
-            if target is not None and target not in (source, contracts_module):
+            target = module(record.target_module)
+            if target is None or target in (source, contracts_module):
+                continue
+            if record.via is None or module(record.via) != target:
                 crossing[source, target].append(record)
     return crossing
 
 
 def _count_flagged(
     root: Path,
+    package: str,
     crossing: dict[tuple[str, str], list[ImportRecord]],
     module_names: set[str],
     contracts_module: str,
 ) -> dict[tuple[str, str], int]:
     """How many imports of each pair ``modulith verify`` would report."""
-    modules = {name: ModuleInfo(name, f"{root.name}.{name}") for name in module_names}
+    modules = {name: ModuleInfo(name, f"{package}.{name}") for name in module_names}
     everything = list(modules.values())
+    if not _is_package(root):  # its packages are importable by their own names too
+        everything += [ModuleInfo(name, name) for name in module_names]
 
     def is_flagged(source: ModuleInfo, record: ImportRecord) -> bool:
-        if not record.target_module.startswith(f"{root.name}."):
-            record = replace(record, target_module=f"{root.name}.{record.target_module}")
         return bool(
             _check_no_internal_imports(source, [record], everything)
             or _check_uses_contracts_module(source, [record], everything, contracts_module)
@@ -423,7 +441,7 @@ def _find_shared_tables(
     schemas: dict[str, dict[str, set[str | None]]] = defaultdict(lambda: defaultdict(set))
     for file in files:
         module = _module_of(root, file.path)
-        if module != contracts_module:
+        if module not in (None, contracts_module):
             for table in file.tables:
                 schemas[table.name][module].add(table.schema)
     return sorted(
