@@ -56,6 +56,7 @@ import typing
 import unittest.mock
 from importlib.machinery import PathFinder as _PathFinder
 from types import ModuleType as _ModuleType
+from types import UnionType as _UnionType
 
 import pytest
 
@@ -709,6 +710,8 @@ def _cut(text: str) -> str:
 
 
 def _name_of(thing: Any) -> str:
+    if isinstance(thing, _UnionType):  # Python 3.14 names each one "Union"
+        return _short(thing)
     return getattr(thing, "__name__", None) or _short(thing)
 
 

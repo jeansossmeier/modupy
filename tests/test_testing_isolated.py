@@ -150,7 +150,8 @@ def test_a_breakpoint_behind_captured_output_fails_at_once(
         timeout=100,
     )
 
-    assert "BdbQuit" in result.stdout
+    assert result.returncode == 1
+    assert "PDB set_trace" in result.stdout
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo-terminal")
