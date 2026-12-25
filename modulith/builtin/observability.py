@@ -61,7 +61,7 @@ from contextvars import ContextVar, Token
 from typing import Any
 
 from modulith import EventPublication, __version__, hookimpl
-from modulith._errors import exception_text
+from modulith._error_text import exception_text
 from modulith.types import EventPublishReceipt
 
 logger = logging.getLogger("modulith.observability")
