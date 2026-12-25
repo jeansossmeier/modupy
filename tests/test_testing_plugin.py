@@ -12,6 +12,7 @@ event classes), matching how application code is typically written.
 """
 
 import os
+import re
 from dataclasses import dataclass
 
 import pytest
@@ -286,6 +287,50 @@ def test_modulith_module_mock_survives_auto_discovering_bootstrap(
         assert isinstance(importlib.import_module("fakeapp").inventory, MagicMock)
 
     assert importlib.import_module("fakeapp").inventory is real_inventory
+
+
+@pytest.mark.parametrize(
+    ("misnamed", "meant"),
+    [
+        ("fakeapp.inventroy", "'fakeapp.inventory'"),
+        ("inventory", "'fakeapp.inventory'"),
+        ("fakeapp.inventory.tabels", "'fakeapp.inventory.tables'"),
+        ("fakeapp.stock", "'fakeapp.contracts', 'fakeapp.inventory'"),
+    ],
+)
+def test_modulith_module_refuses_to_mock_a_module_that_does_not_exist(
+    make_fake_app, modulith_module, misnamed: str, meant: str
+) -> None:
+    """The real module would run in its place, and the test would not say so."""
+    import sys
+
+    make_fake_app(
+        {"orders": "from fakeapp import inventory\n", "inventory": "", "contracts": ""},
+        extra_files={"inventory/tables.py": ""},
+    )
+
+    with (
+        pytest.raises(ValueError, match=re.escape(f"mock_modules names {misnamed!r}")) as raised,
+        modulith_module("fakeapp.orders", mock_modules=[misnamed]),
+    ):
+        pytest.fail("the block ran")
+
+    assert str(raised.value).endswith(f"Name the module to mock in full: {meant}")
+    assert misnamed not in sys.modules
+
+
+def test_modulith_module_mocks_what_is_not_there_and_is_needed(
+    make_fake_app, modulith_module
+) -> None:
+    """A library that is not installed, and a module that a build step generates."""
+    make_fake_app(
+        {"orders": "from no_such_library import Client\nfrom fakeapp.generated import VERSION\n"}
+    )
+
+    with modulith_module("fakeapp.orders", mock_modules=["no_such_library", "fakeapp.generated"]):
+        from fakeapp import orders
+
+        orders.Client().send(orders.VERSION)
 
 
 def test_modulith_module_reenters_when_target_already_declared_a_manifest(

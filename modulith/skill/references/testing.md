@@ -338,7 +338,7 @@ def test_inventory_with_orders_mocked(modulith_module) -> None:
         is_fulfilled.assert_called_once_with("ord-1")
 ```
 
-Inside the block, the other modules of the package are unloaded, each name in `mock_modules` is a `MagicMock`, and the target is imported fresh against the mocks. Reach a mock with `from myapp.orders import ...`. `import myapp.orders` followed by `myapp.orders.is_fulfilled` raises `AttributeError: module 'myapp' has no attribute 'orders'` when `myapp` was not imported before the block.
+Inside the block, the other modules of the package are unloaded, each name in `mock_modules` is a `MagicMock`, and the target is imported fresh against the mocks. Write full names: a misspelled or shortened one raises `ValueError: mock_modules names 'myapp.ordres', which is no module, ...` instead of leaving the real module in place. Reach a mock with `from myapp.orders import ...`. `import myapp.orders` followed by `myapp.orders.is_fulfilled` raises `AttributeError: module 'myapp' has no attribute 'orders'` when `myapp` was not imported before the block.
 
 ## Markers and the ini option
 

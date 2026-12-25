@@ -37,12 +37,14 @@ import asyncio
 import concurrent.futures
 import contextlib
 import dataclasses
+import difflib
 import functools
 import importlib
 import inspect
 import json
 import math
 import os
+import pkgutil
 import shlex
 import subprocess
 import sys
@@ -52,6 +54,7 @@ import time
 import tomllib
 import typing
 import unittest.mock
+from importlib.machinery import PathFinder as _PathFinder
 
 import pytest
 
@@ -261,6 +264,31 @@ def pytest_fixture_setup(
 _UNSET: Any = object()
 
 
+def _require_module(mocked: str, target_module: str) -> None:
+    """Refuse a mock that took no module's place, so that the real one runs.
+
+    Another library may be missing: that is a reason to mock it.
+    """
+    app_package = target_module.split(".")[0]
+    is_own = mocked.startswith(app_package + ".")
+    package, _, name = (mocked if is_own else f"{app_package}.{mocked}").rpartition(".")
+    top, *subpackages = package.split(".")
+    locations = list(getattr(sys.modules[top], "__path__", ()))
+    for subpackage in subpackages:
+        spec = _PathFinder.find_spec(subpackage, locations)
+        locations = list((spec and spec.submodule_search_locations) or ())
+    exists = _PathFinder.find_spec(name, locations) is not None
+    if exists == is_own or (not is_own and _PathFinder.find_spec(mocked.split(".")[0])):
+        return
+    others = [m.name for m in pkgutil.iter_modules(locations)]
+    meant = difflib.get_close_matches(name, others, n=1) or others
+    names = ", ".join(repr(n) for m in meant if (n := f"{package}.{m}") != target_module)
+    raise ValueError(
+        f"mock_modules names {mocked!r}, which is no module, and importing {target_module!r} did "
+        f"not use it either. Name the module to mock in full: {names}"
+    )
+
+
 @contextlib.contextmanager
 def _module_isolation(
     target_module: str,
@@ -273,8 +301,8 @@ def _module_isolation(
     segment of ``target_module``) except its ancestors is removed from
     ``sys.modules`` — including ``target_module`` and its submodules. Each
     name in ``mock_modules`` is then replaced with a ``MagicMock`` so
-    importers get a stand-in. On exit the original ``sys.modules`` is
-    restored exactly.
+    importers get a stand-in. A name of no module raises ``ValueError``. On
+    exit the original ``sys.modules`` is restored exactly.
 
     The target must be dropped and re-imported too, not just its siblings:
     if it was already imported before entering this block, the cached module
@@ -338,6 +366,9 @@ def _module_isolation(
 
     try:
         importlib.import_module(target_module)
+        for name in mocks:
+            if name not in snapshot and not sys.modules[name]._mock_children:
+                _require_module(name, target_module)
         yield
     finally:
         for name in set(sys.modules) - set(snapshot):
