@@ -660,27 +660,27 @@ Exposed via the CLI and as plugin-callable APIs:
 
 The built-in verifier in `modulith/builtin/verifier.py` ships these rules:
 
-1. **No cross-module internal imports** — `myapp.orders` cannot import from `myapp.inventory._internal.*`
-2. **No cyclic dependencies** — the module dependency graph must be a DAG
-3. **Declared dependencies match observed** — if a manifest declares `declared_dependencies=["payments"]`, only those modules may be imported (when manifest is present)
-4. **Events flow through contracts module** — cross-module type imports must come from `myapp.contracts.*`, not from another module's package
-5. **Module data ownership** — when manifests declare `owns_tables=[...]`, a `Table(...)` definition, a `__tablename__` assignment or a `ForeignKey("table.col")` string literal that names a table another module owns is flagged, as is a table that two manifests both claim; a module with a non-empty `owns_tables` also gets a warning for any table it defines but omits from that list, so the manifest stays a complete inventory. The check is best-effort and reports warnings only ([§8.2](#82-the-ast-based-verifier))
-6. **Contracts is a sink** — every module may import from the contracts module, and the contracts module may not import any application module
+1. **No cross-module internal imports** (`no-internal-imports`) — `myapp.orders` cannot import from `myapp.inventory._internal.*`, nor import a `_name` from any file of `myapp.inventory`, nor read one off a module object (`from myapp import inventory`, then `inventory._rows`). Gettext's `_` and names such as `__version__` are not private
+2. **No cyclic dependencies** (`no-cyclic-dependency`) — the module dependency graph must be a DAG. The report lists every import inside the cycle with its file and line. An import that never runs, under `if TYPE_CHECKING:` or in the `else` of its negation, closes no cycle
+3. **Declared dependencies match observed** (`undeclared-dependency`) — if a manifest declares `declared_dependencies=["payments"]`, only those modules may be imported (when manifest is present). A declared name that is no module is a warning
+4. **Events flow through contracts module** (`use-contracts`) — cross-module type imports must come from `myapp.contracts.*`, not from another module's package
+5. **Module data ownership** (`data-ownership`) — when manifests declare `owns_tables=[...]`, a `Table(...)` definition, a `__tablename__` assignment or a `ForeignKey("table.col")` string literal that names a table another module owns is flagged, as is a table that two manifests both claim; a module with a non-empty `owns_tables` also gets a warning for any table it defines but omits from that list, so the manifest stays a complete inventory. The check is best-effort and reports warnings only ([§8.2](#82-the-ast-based-verifier))
+6. **Contracts is a sink** (`contracts-is-sink`) — every module may import from the contracts module, and the contracts module may not import any application module
 7. **No import of an `own_process` module** (`own-process-import`, a warning) — a module that imports, outside `if TYPE_CHECKING:`, a module `[tool.modulith] own_process` names loads that module's code into its own process too, which is what `own_process` keeps apart
+
+Three more findings are about the check itself. `parse-error` (an error, never disabled) names a file or directory that could not be read, because no other rule saw it. `missing-init` (a warning) names a directory beside the modules that holds Python files and no `__init__.py`: Python imports it, but it is no module, so nothing checks it. `unused-ignore` (a warning) names an ignore comment that silences nothing ([§8.3](#83-ratcheting-mode)).
 
 ![payments may import the public API of orders and the events in contracts, but modulith verify refuses an import of a private name such as _orders](docs/images/boundaries.svg)
 
 ### 8.2 The AST-Based Verifier
 
-Implementation: walk every `.py` file under the application package with `ast.parse()`. Collect all `Import` and `ImportFrom` nodes. For each, check:
+Implementation: one scan (`modulith/builtin/_source.py`), shared by `verify`, `doctor`, `audit`, `extract` and the strict start, decides which files belong to a module, parses each once with `ast.parse()` and records its imports, the uses of names read off a module object, the table names and the ignore comments, each with its line. The rules (`modulith/builtin/verifier.py`) compare those records and emit a `Violation` for each failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute.
 
-- Is the source inside an application module?
-- Is the target inside a different module's `_internal` package?
-- Is the target a different module's package (not contracts)?
+The scan leaves out hidden files and directories, caches, virtualenvs and test suites (a `tests/` or `test/` directory that holds test files): reaching across boundaries is what tests may do. It follows a name only while it is certainly bound to an application module, so a local variable that shares a module's name is never taken for it. What only a run can tell stays unseen: a target computed for `importlib.import_module()`, which `verify` lists on stderr, and `getattr(orders, "_rows")`. Files directly under the application package, such as `main.py`, belong to no module and are not checked.
 
-Emit `Violation` for each rule failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute.
+`verify` prints how many modules and files it read, and what it left out: `✓ no boundary violations (4 modules, 12 files)`. A package in which it finds no module is an error, not a clean result.
 
-The data-ownership rule does not analyse queries. It collects the table names written as string literals in `Table(...)` calls, `__tablename__` assignments and `ForeignKey(...)` or `ForeignKeyConstraint(...)` arguments, and compares them with the manifests' `owns_tables`. It is best-effort and reports warnings, not errors: a table named in raw SQL or computed at runtime is not seen, and nothing checks the SQL a module runs. `modulith verify --fail-on-warnings` makes the warnings fail the build.
+The data-ownership rule does not analyse queries. It collects the table names written as string literals in `Table(...)` calls, `__tablename__` assignments and `ForeignKey(...)` or `ForeignKeyConstraint(...)` arguments, and compares them with the manifests' `owns_tables`. An entry is a table name (`items`) or carries its database schema (`orders.items`); two modules may own a table of the same name in different schemas, stated by `schema=` or a literal `__table_args__`. It is best-effort and reports warnings, not errors: a table named in raw SQL or computed at runtime is not seen, and nothing checks the SQL a module runs. `modulith verify --fail-on-warnings` makes the warnings fail the build.
 
 ### 8.3 Ratcheting Mode
 
@@ -1410,6 +1410,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `__init__.py` | ✅ | Regular package: its docstring says the built-ins are ordinary first-party plugins with no special privileges |
 | `discovery.py` | ✅ | Default subpackage walker |
 | `verifier.py` | ✅ | AST-based boundary verification (Phase 1) |
+| `_source.py` | ✅ | Internal: the one source scan behind verify, doctor, audit and extract |
 | `outbox.py` | ✅ | Outbox plugin core, calls store adapter (Phase 1) |
 | `observability.py` | ✅ | OTel auto-instrumentation (Phase 2) |
 | `docs.py` | ✅ | Mermaid + canvas generation (Phase 1) |

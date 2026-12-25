@@ -137,21 +137,6 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
 
 
 # ---------------------------------------------------------------------------
-# Shared helpers
-# ---------------------------------------------------------------------------
-
-
-def _parse_file(path: Path) -> ast.Module | None:
-    from .builtin.verifier import _parse_source
-
-    try:
-        return _parse_source(path)
-    except (SyntaxError, OSError) as exc:
-        logger.debug("doctor: skipping unparseable file %s: %s", path, exc)
-        return None
-
-
-# ---------------------------------------------------------------------------
 # Individual checks
 # ---------------------------------------------------------------------------
 
@@ -161,6 +146,8 @@ def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
     from .builtin.verifier import collect_violations, filter_against_baseline, load_baseline
     from .types import ViolationSeverity
 
+    if not rt.modules:
+        return HealthCheck("boundary health", "warn", "no modules found, so nothing was checked")
     violations = collect_violations(rt.modules, rt.plugin_manager)
 
     errors = [v for v in violations if v.severity is ViolationSeverity.ERROR]
@@ -200,16 +187,13 @@ def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
 
 def _count_publish_calls(rt: Runtime, module: Any) -> int:
     """Count ``publish``/``publish_sync`` calls in a module's source."""
-    from .builtin.verifier import _package_dir
+    from .builtin._source import _package_dir, parsed_sources
 
     root = _package_dir(module.package)
     if root is None:
         return 0
     count = 0
-    for path in sorted(root.rglob("*.py")):
-        tree = _parse_file(path)
-        if tree is None:
-            continue
+    for _path, tree in parsed_sources(root):
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -234,12 +218,12 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
     process split; ``publish()`` calls are the event-shaped interactions
     that survive it.
     """
+    from .builtin._source import scan_module
     from .builtin.verifier import (
         _collect_imports,
-        _collect_table_refs,
         _configured_contracts_module,
         _owning_module,
-        _table_owners,
+        table_claims,
     )
 
     modules = rt.modules
@@ -265,7 +249,7 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
     # Cross-module table references (a shared table another module owns)
     # are a coupling the import/publish ratio can't see: the modules never
     # import each other, yet the tables can't split cleanly across processes.
-    owners_of = _table_owners(modules)
+    claims = table_claims(modules)
     table_refs_by_module: dict[str, int] = {}
     cross_module_table_refs = 0
     # Tables a module defines without its own name as prefix are legal today
@@ -274,11 +258,13 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
     unprefixed_by_module: dict[str, int] = {}
     for module in modules:
         count = 0
-        for table, _location, kind in _collect_table_refs(module):
-            owners = owners_of.get(table)
+        for table in (table for file in scan_module(module).files for table in file.tables):
+            owners = {claim.module for claim in claims if claim.covers(table)}
             if owners and module.name not in owners:
                 count += 1
-            if kind == "define" and not table.startswith(f"{module.name}_"):
+            if table.kind == "define" and not (
+                table.schema == module.name or table.name.startswith(f"{module.name}_")
+            ):
                 unprefixed_by_module[module.name] = unprefixed_by_module.get(module.name, 0) + 1
         table_refs_by_module[module.name] = count
         cross_module_table_refs += count
@@ -345,17 +331,14 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
 
 def _event_fingerprints(rt: Runtime) -> dict[str, str]:
     """Map ``module.EventClass`` -> a hash of its declared fields."""
-    from .builtin.verifier import _package_dir
+    from .builtin._source import _package_dir, parsed_sources
 
     fingerprints: dict[str, str] = {}
     for module in rt.modules:
         root = _package_dir(module.package)
         if root is None:
             continue
-        for path in sorted(root.rglob("*.py")):
-            tree = _parse_file(path)
-            if tree is None:
-                continue
+        for _path, tree in parsed_sources(root):
             for node in ast.walk(tree):
                 if isinstance(node, ast.ClassDef) and _has_event_decorator(node):
                     fields = []
