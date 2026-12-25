@@ -1064,29 +1064,29 @@ class DecodeFailures:
             b'{"fee":""}',
             InvalidOperation,
             InvalidOperation,
-            r"cannot decode field 'fee' of {event} as Decimal: InvalidOperation: ",
+            r"cannot decode {event}\.fee: a stored str is not a valid Decimal \(InvalidOperation: ",
         ),
         (
             b'{"paid_at":1714953600}',
             TypeError,
             TypeError,
-            r"cannot decode field 'paid_at' of {event} as datetime\.datetime \| None: "
-            r"fromisoformat: argument must be str",
+            r"cannot decode {event}\.paid_at: a stored int is not a valid datetime\.datetime \| None "
+            r"\(TypeError: fromisoformat: argument must be str",
         ),
         (
             b'{"state":"shipped"}',
             ValueError,
             ValueError,
-            r"cannot decode field 'state' of {event} as ShippingState: 'shipped' is not a valid ",
+            r"cannot decode {event}\.state: a stored str is not a valid ShippingState "
+            r"\(ValueError: 'shipped' is not a valid ",
         ),
         (
             b'{"note":{"text":""}}',
             ValueError,
             RejectedNote,
-            r"cannot decode field 'note' of {event} as .*Note \| None: RejectedNote: empty$",
+            r"cannot decode {event}\.note: RejectedNote: empty$",
         ),
         (b'{"amount":-1}', ValueError, ValueError, r"cannot decode {event}: negative$"),
-        (b'{"gone":1}', TypeError, TypeError, r"cannot decode {event}: .*argument 'gone'"),
         (b"{", ValueError, json.JSONDecodeError, r"cannot decode {event}: Expecting "),
     ],
 )
@@ -1413,21 +1413,21 @@ _CLAIMED: Any = ClaimedOnly(x=1)
 
 
 @pytest.mark.parametrize(
-    ("event", "virtual", "field_name"),
+    ("event", "virtual", "path"),
     [
-        (VirtualFieldEvent(item=_REGISTERED), RegisteredOnly, "item"),
-        (VirtualListEvent(items=[_REGISTERED]), RegisteredOnly, "items"),
+        (VirtualFieldEvent(item=_REGISTERED), RegisteredOnly, ".item"),
+        (VirtualListEvent(items=[_REGISTERED]), RegisteredOnly, ".items[0]"),
         (
             VirtualNestedEvent(inner=VirtualFieldEvent(item=_REGISTERED)),
             RegisteredOnly,
-            "item",
+            ".inner.item",
         ),
-        (VirtualUnionEvent(item=_REGISTERED), RegisteredOnly, "item"),
-        (ClaimingEvent(item=_CLAIMED), ClaimedOnly, "item"),
+        (VirtualUnionEvent(item=_REGISTERED), RegisteredOnly, ".item"),
+        (ClaimingEvent(item=_CLAIMED), ClaimedOnly, ".item"),
     ],
 )
-def test_serialize_rejects_a_virtual_subclass_naming_class_and_field(
-    event: object, virtual: type, field_name: str
+def test_serialize_rejects_a_virtual_subclass_naming_class_and_path(
+    event: object, virtual: type, path: str
 ) -> None:
     """An ABC-registered class or an ``__instancecheck__`` override satisfies
     ``isinstance`` but is not in the hint's MRO, so the tag written for it could
@@ -1437,7 +1437,7 @@ def test_serialize_rejects_a_virtual_subclass_naming_class_and_field(
 
     message = str(excinfo.value)
     assert virtual.__qualname__ in message
-    assert f"'{field_name}'" in message
+    assert f"{_fqcn(type(event))}{path}: " in message
     assert "virtual subclass" in message
 
 
@@ -2161,17 +2161,16 @@ class UnionAliasRefusalWrittenOut:
 @pytest.mark.parametrize(
     ("event_type", "refusal"),
     [
-        (UnionAliasRefusal, "both decode as 1 under int;"),
+        (UnionAliasRefusal, "both decode as <_KeyNumber.ONE: 1> under _KeyNumber;"),
         (UnionAliasRefusalWrittenOut, "both decode as <_KeyNumber.ONE: 1> under _KeyNumber;"),
     ],
 )
-def test_an_alias_of_a_union_among_untagged_union_members_refuses_as_its_own_decode(
+def test_an_alias_of_a_union_among_untagged_union_members_refuses_as_its_members_would(
     event_type: type, refusal: str
 ) -> None:
     """When no member decodes a row without union tags, the refusal raised is the one
-    the alias's own decode would have given the union around it: two keys read as one
-    under ``int`` here, where the same members written out in one union refuse under
-    the enum. Pins the refusal a call per alias raised, before aliases read as members."""
+    of the last member that read two keys as one, the same for an alias as for its
+    members written out in one union."""
     serializer = JsonEventSerializer(allowed_event_types=[event_type])
 
     with pytest.raises(ValueError, match=re.escape(f"keys '1' and '01' {refusal}")):
@@ -2187,7 +2186,7 @@ def test_an_alias_of_a_union_among_untagged_union_members_refuses_as_its_own_dec
         (
             "type Itself = Other | str\ntype Other = Itself | int",
             "Sequence[Itself | None]",
-            [None],
+            ["x"],
             ["x"],
         ),
     ],

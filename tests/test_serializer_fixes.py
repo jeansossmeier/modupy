@@ -265,7 +265,7 @@ def test_an_item_0_13_2_wrote_with_no_tag_still_decodes_as_the_first_member_it_f
 def test_stored_row_with_an_untagged_subclass_in_an_abstract_collection_is_still_delivered(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    monkeypatch.setattr(serializers, "_warned", set())
     stored = b'{"items":[{"price":"1","sku":"a"},{"discount":"0.5","price":"2","sku":"b"}]}'
     serializer = JsonEventSerializer(allowed_event_types=[Basket])
 
@@ -280,7 +280,7 @@ def test_stored_row_with_an_untagged_subclass_in_an_abstract_collection_is_still
             items=[{"price": "1", "sku": "a"}, {"discount": "0.5", "price": "2", "sku": "b"}]  # type: ignore[list-item]
         )
     )
-    assert caplog.text.count("did not decode by its annotations") == 1
+    assert caplog.text.count("does not fit its annotation") == 1
 
 
 @dataclass(frozen=True)
@@ -678,31 +678,48 @@ class HoldsSeeded:
 
 
 @pytest.mark.parametrize(
-    ("event", "nearest"),
+    ("event", "path", "name"),
     [
-        (MixedKeys({1: 1, "a": 2}), "by"),
-        (HoldsMixedKeys(MixedKeys({1: 1, "a": 2})), "by"),
-        (AnythingGoes({"k": {None: 1, "a": 2}}), "k"),
-        (DerivedAttribute("o-1"), "_created"),
-        (DroppedParameter("o-1", "n"), "note"),
-        (Seeded("n", seed=1), "seed"),
-        (HoldsSeeded(Seeded("n", seed=1)), "seed"),
+        (MixedKeys({1: 1, "1": 2}), ".by", "'1'"),
+        (HoldsMixedKeys(MixedKeys({1: 1, "1": 2})), ".inner.by", "'1'"),
+        (AnythingGoes({"k": {None: 1, "null": 2}}), ".anything['k']", "'null'"),
+        (DerivedAttribute("o-1"), "", "'_created'"),
+        (DroppedParameter("o-1", "n"), "", "'note'"),
+        (Seeded("n", seed=1), "", "'seed'"),
+        (HoldsSeeded(Seeded("n", seed=1)), ".inner", "'seed'"),
     ],
     ids=[
-        "unsortable-keys",
-        "unsortable-nested",
-        "unsortable-under-any",
+        "merged-keys",
+        "merged-nested",
+        "merged-under-any",
         "extra-attribute",
         "missing-parameter",
         "initvar",
         "initvar-nested",
     ],
 )
-def test_a_refusal_names_the_event_type_and_the_nearest_field(event: Any, nearest: str) -> None:
+def test_a_refusal_names_the_event_type_the_path_and_the_name(
+    event: Any, path: str, name: str
+) -> None:
     with pytest.raises(TypeError) as excinfo:
         JsonEventSerializer().serialize(event)
 
-    assert f" in field {nearest!r} of {_fqcn(type(event))}: " in str(excinfo.value)
+    where, why = str(excinfo.value).split(": ", 1)
+    assert where == f"cannot JSON-serialize {_fqcn(type(event))}{path}"
+    assert name in why
+
+
+@pytest.mark.parametrize(
+    ("event", "wire"),
+    [
+        (MixedKeys({1: 1, "a": 2}), {"by": {"1": 1, "a": 2}}),
+        (HoldsMixedKeys(MixedKeys({1: 1, "a": 2})), {"inner": {"by": {"1": 1, "a": 2}}}),
+        (AnythingGoes({"k": {None: 1, "a": 2}}), {"anything": {"k": {"null": 1, "a": 2}}}),
+    ],
+    ids=["unsortable-keys", "unsortable-nested", "unsortable-under-any"],
+)
+def test_keys_that_do_not_sort_together_are_sent_as_text(event: Any, wire: Any) -> None:
+    assert json.loads(JsonEventSerializer().serialize(event)) == wire
 
 
 def test_a_dict_under_any_writes_a_rich_key_as_its_string_at_the_top_too() -> None:
@@ -718,7 +735,7 @@ class Opaque:
 
 def test_an_event_with_no_attributes_to_read_is_refused_by_its_full_name() -> None:
     with pytest.raises(
-        TypeError, match=rf"^cannot serialize {_fqcn(Opaque)}: it is not a dataclass"
+        TypeError, match=rf"^cannot JSON-serialize {_fqcn(Opaque)}: it is not a dataclass"
     ):
         JsonEventSerializer().serialize(Opaque())
 
@@ -745,16 +762,16 @@ _ID = UUID(int=1)
 
 
 @pytest.mark.parametrize(
-    ("event", "nearest"),
+    ("event", "path"),
     [
-        (AnythingGoes({_ID: 1, str(_ID): 2}), "anything"),
-        (AnythingGoes({Tint.RED: 1, "red": 2}), "anything"),
-        (AnythingGoes({Decimal("1.5"): 1, "1.5": 2}), "anything"),
-        (AnythingGoes({"k": {_ID: 1, str(_ID): 2}}), "k"),
-        (MixedKeys({Ordinal.ONE: 1, 1: 2}), "by"),
-        (BareKeyed({date(2024, 5, 6): 1, "2024-05-06": 2}), "by"),
-        (EitherKeyed({_ID: 1, str(_ID): 2}), "by"),
-        (StrTyped(name={_ID: 1, str(_ID): 2}), "name"),  # type: ignore[arg-type]
+        (AnythingGoes({_ID: 1, str(_ID): 2}), ".anything"),
+        (AnythingGoes({Tint.RED: 1, "red": 2}), ".anything"),
+        (AnythingGoes({Decimal("1.5"): 1, "1.5": 2}), ".anything"),
+        (AnythingGoes({"k": {_ID: 1, str(_ID): 2}}), ".anything['k']"),
+        (MixedKeys({Ordinal.ONE: 1, 1: 2}), ".by"),
+        (BareKeyed({date(2024, 5, 6): 1, "2024-05-06": 2}), ".by"),
+        (EitherKeyed({_ID: 1, str(_ID): 2}), ".by"),
+        (StrTyped(name={_ID: 1, str(_ID): 2}), ".name"),  # type: ignore[arg-type]
     ],
     ids=[
         "uuid-under-any",
@@ -767,11 +784,11 @@ _ID = UUID(int=1)
         "class-typed",
     ],
 )
-def test_two_dict_keys_written_as_one_fail_at_serialize(event: Any, nearest: str) -> None:
+def test_two_dict_keys_written_as_one_fail_at_serialize(event: Any, path: str) -> None:
     with pytest.raises(TypeError, match="so one entry would be lost") as excinfo:
         JsonEventSerializer().serialize(event)
 
-    assert f" in field {nearest!r} of {_fqcn(type(event))}: " in str(excinfo.value)
+    assert f"cannot JSON-serialize {_fqcn(type(event))}{path}: " in str(excinfo.value)
 
 
 @dataclass(frozen=True)
@@ -786,21 +803,21 @@ def _two_nans() -> dict[float, int]:
 
 
 @pytest.mark.parametrize(
-    ("event", "nearest"),
+    ("event", "path"),
     [
-        (AnythingGoes(_two_nans()), "anything"),
-        (AnythingGoes({"k": _two_nans()}), "k"),
-        (BareKeyed(_two_nans()), "by"),
-        (FloatKeyed(by=_two_nans()), "by"),
-        (FloatKeyed(mapped=_two_nans()), "mapped"),
+        (AnythingGoes(_two_nans()), ".anything"),
+        (AnythingGoes({"k": _two_nans()}), ".anything['k']"),
+        (BareKeyed(_two_nans()), ".by"),
+        (FloatKeyed(by=_two_nans()), ".by"),
+        (FloatKeyed(mapped=_two_nans()), ".mapped"),
     ],
     ids=["under-any", "nested-under-any", "bare-dict", "float-keyed", "mapping"],
 )
-def test_two_nan_dict_keys_json_writes_as_one_fail_at_serialize(event: Any, nearest: str) -> None:
+def test_two_nan_dict_keys_json_writes_as_one_fail_at_serialize(event: Any, path: str) -> None:
     with pytest.raises(TypeError, match="so one entry would be lost") as excinfo:
         JsonEventSerializer().serialize(event)
 
-    assert f" in field {nearest!r} of {_fqcn(type(event))}: " in str(excinfo.value)
+    assert f"cannot JSON-serialize {_fqcn(type(event))}{path}: " in str(excinfo.value)
 
 
 def test_float_keys_json_writes_apart_still_round_trip() -> None:
@@ -838,7 +855,7 @@ def test_two_dict_keys_decoded_as_one_fail_at_serialize_and_at_decode(
 ) -> None:
     with pytest.raises(TypeError, match="would decode both as") as excinfo:
         JsonEventSerializer().serialize(ParsedKeys(**{name: keys}))  # type: ignore[arg-type]
-    assert f" in field {name!r} of {_fqcn(ParsedKeys)}: " in str(excinfo.value)
+    assert f"cannot JSON-serialize {_fqcn(ParsedKeys)}.{name}: " in str(excinfo.value)
 
     stored = json.dumps({name: keys}).encode()  # as modulith 0.13.2 wrote it
     with pytest.raises(ValueError, match="both decode as"):
@@ -880,7 +897,7 @@ def test_two_keys_an_abstract_collection_decodes_as_one_fail_at_serialize_but_st
     dead-lettered with their TypeError."""
     with pytest.raises(TypeError, match="would decode both as"):
         JsonEventSerializer().serialize(AbstractParsedKeys(**{name: value}))
-    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    monkeypatch.setattr(serializers, "_warned", set())
     stored = json.dumps({name: value}).encode()  # as modulith 0.13.2 wrote it
 
     with caplog.at_level(logging.WARNING, logger="modulith.serializers"):
@@ -889,7 +906,7 @@ def test_two_keys_an_abstract_collection_decodes_as_one_fail_at_serialize_but_st
         )
 
     assert getattr(restored, name) == value
-    assert "did not decode by its annotations" in caplog.text
+    assert "does not fit its annotation" in caplog.text
 
 
 @dataclass(frozen=True)
@@ -910,19 +927,24 @@ class ClassNamedParsedKeys:
 
 
 @pytest.mark.parametrize(
-    ("name", "value", "stored", "nearest"),
+    ("name", "value", "stored", "path"),
     [
-        ("mapping", {"+7": Slot(1), "7": Slot(2)}, {"+7": {"a": 1}, "7": {"a": 2}}, "mapping"),
-        ("either", {"+7": Slot(1), "7": 2}, {"+7": {"a": 1}, "7": 2}, "either"),
-        ("nested", [{"+7": Slot(1), "7": Slot(2)}], [{"+7": {"a": 1}, "7": {"a": 2}}], "nested"),
-        ("typed", {"m": {"+7": 1, "7": 2}}, {"m": {"+7": 1, "7": 2}}, "m"),
+        ("mapping", {"+7": Slot(1), "7": Slot(2)}, {"+7": {"a": 1}, "7": {"a": 2}}, ".mapping"),
+        ("either", {"+7": Slot(1), "7": 2}, {"+7": {"a": 1}, "7": 2}, ".either"),
+        (
+            "nested",
+            [{"+7": Slot(1), "7": Slot(2)}],
+            [{"+7": {"a": 1}, "7": {"a": 2}}],
+            ".nested[0]",
+        ),
+        ("typed", {"m": {"+7": 1, "7": 2}}, {"m": {"+7": 1, "7": 2}}, ".typed.m"),
     ],
 )
 def test_two_keys_a_class_named_collection_or_typeddict_reads_as_one_fail_at_serialize(
     name: str,
     value: Any,
     stored: Any,
-    nearest: str,
+    path: str,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -930,8 +952,8 @@ def test_two_keys_a_class_named_collection_or_typeddict_reads_as_one_fail_at_ser
     and keeps a stored row's parsed JSON, both entries, when two read as one."""
     with pytest.raises(TypeError, match="would decode both as 7") as excinfo:
         JsonEventSerializer().serialize(ClassNamedParsedKeys(**{name: value}))
-    assert f" in field {nearest!r} of {_fqcn(ClassNamedParsedKeys)}: " in str(excinfo.value)
-    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    assert f"cannot JSON-serialize {_fqcn(ClassNamedParsedKeys)}{path}: " in str(excinfo.value)
+    monkeypatch.setattr(serializers, "_warned", set())
 
     with caplog.at_level(logging.WARNING, logger="modulith.serializers"):
         restored = JsonEventSerializer(allowed_event_types=[ClassNamedParsedKeys]).deserialize(
@@ -939,7 +961,7 @@ def test_two_keys_a_class_named_collection_or_typeddict_reads_as_one_fail_at_ser
         )
 
     assert getattr(restored, name) == stored
-    assert "_MergedKeys" in caplog.text
+    assert "both decode as 7" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1276,7 +1298,7 @@ def test_a_nested_subclass_no_consumer_would_build_fails_at_serialize() -> None:
     with pytest.raises(TypeError, match="decorate it @dataclass") as excinfo:
         JsonEventSerializer().serialize(HoldsData(item=UndecoratedChild("p")))
 
-    assert f" in field 'item' of {_fqcn(HoldsData)}: " in str(excinfo.value)
+    assert f"cannot JSON-serialize {_fqcn(HoldsData)}.item: " in str(excinfo.value)
 
 
 class HoldsDataTyped(TypedDict):
@@ -1292,24 +1314,24 @@ class HoldsDataInCollections:
 
 
 @pytest.mark.parametrize(
-    ("name", "value", "nearest"),
+    ("name", "value", "path"),
     [
-        ("items", [UndecoratedChild("p")], "items"),
-        ("by_key", {"k": UndecoratedChild("p")}, "by_key"),
-        ("either", [UndecoratedChild("p")], "either"),
-        ("typed", {"item": UndecoratedChild("p")}, "item"),
+        ("items", [UndecoratedChild("p")], ".items[0]"),
+        ("by_key", {"k": UndecoratedChild("p")}, ".by_key['k']"),
+        ("either", [UndecoratedChild("p")], ".either[0]"),
+        ("typed", {"item": UndecoratedChild("p")}, ".typed.item"),
     ],
     ids=["sequence", "mapping", "sequence-of-union", "typeddict"],
 )
 def test_a_nested_subclass_no_consumer_would_build_fails_at_serialize_in_every_container(
-    name: str, value: Any, nearest: str
+    name: str, value: Any, path: str
 ) -> None:
     """Decode keeps such a value's parsed JSON there, so it would hand the listener
     the internal tag wrapper instead of the value."""
     with pytest.raises(TypeError, match="decorate it @dataclass") as excinfo:
         JsonEventSerializer().serialize(HoldsDataInCollections(**{name: value}))
 
-    assert f" in field {nearest!r} of {_fqcn(HoldsDataInCollections)}: " in str(excinfo.value)
+    assert f"cannot JSON-serialize {_fqcn(HoldsDataInCollections)}{path}: " in str(excinfo.value)
 
 
 def test_a_subclass_decode_would_not_build_goes_untagged_under_a_plain_base_as_in_0_13_2() -> None:
@@ -1526,7 +1548,7 @@ def test_decimal_in_a_number_field_decodes_as_that_number(
     ],
 )
 def test_number_field_value_no_consumer_could_decode_fails_at_serialize(event: Numbers) -> None:
-    with pytest.raises(TypeError, match="no consumer could decode it"):
+    with pytest.raises(TypeError, match="cannot be read back as"):
         JsonEventSerializer().serialize(event)
 
 
@@ -1653,19 +1675,20 @@ class Declared:
     ],
 )
 def test_value_its_declared_type_would_reject_fails_at_serialize(event: Declared) -> None:
-    with pytest.raises(TypeError, match="no consumer could decode it"):
+    with pytest.raises(TypeError, match=r"cannot be read back as|no listener could rebuild it"):
         JsonEventSerializer().serialize(event)
 
 
-def test_a_refused_value_names_its_event_type_and_nearest_field() -> None:
+def test_a_refused_value_names_its_event_type_and_the_path_to_it() -> None:
     event = Declared(item=Item("a", "many"))  # type: ignore[arg-type]
 
     with pytest.raises(TypeError) as excinfo:
         JsonEventSerializer().serialize(event)
 
     assert type(excinfo.value) is TypeError
-    assert f"str 'many' in field 'price' of {_fqcn(Declared)}: no consumer could decode it" in str(
-        excinfo.value
+    assert str(excinfo.value).startswith(
+        f"cannot JSON-serialize {_fqcn(Declared)}.item.price: it is annotated Decimal and holds a "
+        "value of type str, 'many', which cannot be read back as Decimal"
     )
 
 
@@ -1699,7 +1722,7 @@ def test_an_unknown_enum_value_in_an_abstract_collection_of_enums_fails_like_in_
 
     with pytest.raises(ValueError, match="'refunded' is not a valid Status"):
         JsonEventSerializer(allowed_event_types=[Statuses]).deserialize(stored, _fqcn(Statuses))
-    with pytest.raises(TypeError, match="no consumer could decode it"):
+    with pytest.raises(TypeError, match="cannot be read back as"):
         JsonEventSerializer().serialize(Statuses(statuses=["refunded"]))  # type: ignore[list-item]
 
 
@@ -1739,7 +1762,7 @@ def test_a_subclass_does_not_take_its_bases_cached_hints() -> None:
 
     serializers._event_hints(base)
 
-    assert serializers._event_hints(child) == {"n": int, "when": datetime}
+    assert serializers._event_hints(child) == ({"n": int, "when": datetime}, True)
 
 
 def test_annotation_that_did_not_resolve_resolves_once_its_name_exists(
@@ -1809,7 +1832,7 @@ def test_an_hour_24_string_decodes_on_no_python_version(name: str, text: str) ->
 
 @pytest.mark.parametrize("text", _HOUR_24)
 def test_an_hour_24_string_fails_at_serialize_on_every_python_version(text: str) -> None:
-    with pytest.raises(TypeError, match="no consumer could decode it as datetime"):
+    with pytest.raises(TypeError, match="cannot be read back as datetime"):
         JsonEventSerializer().serialize(Moments(stamp=text))  # type: ignore[arg-type]
 
 
@@ -2152,7 +2175,7 @@ def test_serialize_refuses_an_event_nested_deeper_than_200_lists_and_dicts(
     assert serializer.serialize(decoded) == payload
     with pytest.raises(TypeError) as refused:
         serializer.serialize(build(links + 1))
-    assert f"in field {name!r} of {_fqcn(type(event))}: it nests lists and dicts more than 200" in (
+    assert f"{_fqcn(type(event))}.{name}: it nests lists and dicts more than 200 deep" in (
         str(refused.value)
     )
 
@@ -2599,25 +2622,23 @@ _NESTED_UNION_ROWS: dict[str, tuple[type, Callable[[int], bytes]]] = {
 }
 
 
-def _reads(monkeypatch: pytest.MonkeyPatch, run: Callable[[], object]) -> int:
-    """How many times ``run`` decodes a value or checks one against its annotation,
-    nested ones included."""
+def _reads(run: Callable[[], object]) -> int:
+    """How many functions of the serializer ``run`` calls, once its classes are known."""
     calls = 0
 
-    def counting(read: Callable[..., Any]) -> Callable[..., Any]:
-        def counted(value: Any, hint: Any, *seen: Any) -> Any:
-            nonlocal calls
+    def count(frame: types.FrameType, kind: str, _: object) -> None:
+        nonlocal calls
+        if kind == "call" and frame.f_code.co_filename == serializers.__file__:
             calls += 1
-            if calls > 50_000:
-                raise AssertionError(f"read a value more than {calls - 1} times")
-            return read(value, hint, *seen)
+            if calls > 200_000:
+                raise AssertionError(f"called more than {calls - 1} functions")
 
-        return counted
-
-    with monkeypatch.context() as patch:
-        patch.setattr(serializers, "_coerce", counting(serializers._coerce))
-        patch.setattr(serializers, "_fits", counting(serializers._fits))
-        run()
+    for counted in (False, True):
+        sys.setprofile(count if counted else None)
+        try:
+            run()
+        finally:
+            sys.setprofile(None)
     return calls
 
 
@@ -2628,9 +2649,7 @@ def _decode(event_type: type, data: bytes) -> None:
 
 
 @pytest.mark.parametrize("case", list(_NESTED_UNION_ROWS))
-def test_decode_reads_a_nest_of_unions_once_per_level(
-    case: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_decode_reads_a_nest_of_unions_once_per_level(case: str) -> None:
     """A union retried a member whose decode did not come back as its declared class
     (an ``OrderedDict``, ``defaultdict``, ``Counter``, ``NamedTuple`` or generic
     dataclass decodes as parsed JSON or a ``dict``, and a TypedDict holding one fits
@@ -2641,14 +2660,12 @@ def test_decode_reads_a_nest_of_unions_once_per_level(
     annotation also walked every level below it again."""
     event_type, build = _NESTED_UNION_ROWS[case]
     rows = [build(depth) for depth in (6, 12, 18)]
-    reads = [_reads(monkeypatch, functools.partial(_decode, event_type, data)) for data in rows]
+    reads = [_reads(functools.partial(_decode, event_type, data)) for data in rows]
     # the same number of reads per level, wherever the level is
     assert reads[2] - reads[1] == reads[1] - reads[0], reads
 
 
-def test_serialize_checks_a_nest_of_unions_in_an_abstract_collection_once_per_level(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_serialize_checks_a_nest_of_unions_in_an_abstract_collection_once_per_level() -> None:
     """``serialize`` decodes an untagged union item of an abstract collection to check
     a consumer takes it; through a union retried per level, that check doubled its
     work per level too, so publishing such an event hung its producer."""
@@ -2656,7 +2673,7 @@ def test_serialize_checks_a_nest_of_unions_in_an_abstract_collection_once_per_le
         TypedDictItemsHolder([_nest(depth, {}, lambda x: {"kid": [x], "counts": Counter(a=1)})])
         for depth in (6, 12, 18)
     ]
-    reads = [_reads(monkeypatch, functools.partial(_ENCODER.serialize, event)) for event in events]
+    reads = [_reads(functools.partial(_ENCODER.serialize, event)) for event in events]
     assert reads[2] - reads[1] == reads[1] - reads[0], reads
 
 
@@ -2839,7 +2856,7 @@ def test_a_value_its_union_members_own_code_refuses_is_built_once_and_kept_as_pa
     nest around it: an event 330 levels deep and 50 wide took over a minute. The
     refusal is now the value's error, so each class's code runs once for it, and an
     abstract collection that may hold a dataclass hands over its parsed JSON."""
-    monkeypatch.setattr(serializers, "_kept_json_warned", set())
+    monkeypatch.setattr(serializers, "_warned", set())
     marking = json.loads(_ENCODER.serialize(_marking()))
     payload = json.dumps({"refused": {"m": marking}}).encode()  # untagged, as 0.13.2 wrote it
     _built.clear()

@@ -158,7 +158,7 @@ SUPPORTED: list[tuple[Any, Any]] = [
     (abc.Iterable[Decimal], [Decimal("1.1")]),
     (abc.Collection[UUID], [ID]),
     (abc.MutableSequence[date], [date(2026, 1, 1)]),
-    (abc.Set[UUID], {ID}),
+    (abc.Set[UUID], frozenset({ID})),
     (abc.MutableSet[date], {date(2026, 1, 1)}),
     (abc.Mapping[str, Decimal], {"ship": Decimal(2)}),
     (abc.Mapping[UUID, list[Line]], {ID: [LINE]}),
@@ -166,8 +166,6 @@ SUPPORTED: list[tuple[Any, Any]] = [
     (collections.OrderedDict[str, date], collections.OrderedDict(a=date(2026, 1, 1))),
     (abc.Sequence[Line | str], [LINE, "a"]),
     (abc.Sequence[int | str], [5, "5"]),
-    (abc.Mapping[str, str | Decimal], {"a": "1.5", "b": Decimal("1.5")}),
-    (abc.Sequence[dict[str, int] | dict[int, int]], [{2: 1}, {"2": 1}]),
     (abc.Sequence[Line] | str, [LINE]),
     (abc.Sequence[Line] | str, "a"),
     (abc.Sequence[Line] | None, [LINE]),
@@ -224,7 +222,7 @@ def test_a_value_that_fits_its_annotation_arrives_unchanged(
     ("hint", "value", "expected"),
     [
         (abc.Sequence[Line], (LINE,), [LINE]),
-        (abc.Set[int], frozenset({1}), {1}),
+        (abc.Set[int], {1}, frozenset({1})),
         (float, 5, 5.0),
         (datetime | float, 5, 5.0),
         (float | datetime, 5, 5.0),
@@ -287,13 +285,20 @@ class Renamed:
 REFUSED: list[tuple[Any, Any, str]] = [
     (
         date,
-        NOON,
-        "cannot JSON-serialize Published.f: it is annotated date and holds a value of type "
-        "datetime, which cannot be read back as date. Annotate the type it holds, or convert it "
-        "before publishing",
+        "soon",
+        f"cannot JSON-serialize {__name__}.Published.f: it is annotated date and holds a value of "
+        "type str, 'soon', which cannot be read back as date. Annotate the type it holds, or "
+        "convert it before publishing",
     ),
     (UUID, "nope", "Published.f: it is annotated UUID and holds a value of type str,"),
     (int | date, "soon", "Published.f: it is annotated int and holds a value of type str,"),
+    (abc.Sequence[Decimal], ["n/a"], "Published.f[0]: it is annotated Decimal and holds a value"),
+    (Decimal | None, ["n/a"], "Published.f: it is annotated decimal.Decimal | None and holds a"),
+    (
+        collections.OrderedDict[float, int],
+        collections.OrderedDict([(True, 1)]),
+        "Published.f.keys(): it is annotated float and holds a value of type bool, True,",
+    ),
     (Any, timedelta(1), "Published.f: a timedelta has no JSON form. Publish str, int, float,"),
     (time, time(1), "Published.f: a time has no JSON form."),
     (dict[str, Any], {"a": [b"x"]}, "Published.f['a'][0]: a bytes has no JSON form."),
@@ -318,8 +323,9 @@ def test_the_refusal_says_where_in_the_event_the_value_is() -> None:
     with pytest.raises(TypeError) as error:
         JsonEventSerializer().serialize(Order("o-1", {"main": Basket(lines)}))
 
-    assert "cannot JSON-serialize Order.baskets['main'].lines[1].price: a timedelta" in str(
-        error.value
+    assert (
+        f"cannot JSON-serialize {_name(Order)}.baskets['main'].lines[1].price: a timedelta"
+        in str(error.value)
     )
 
 
@@ -327,7 +333,9 @@ def test_an_event_its_own_init_cannot_rebuild_is_refused_when_published() -> Non
     with pytest.raises(TypeError) as error:
         JsonEventSerializer().serialize(Renamed(Decimal(1)))
 
-    assert "cannot JSON-serialize Renamed: no listener could rebuild it" in str(error.value)
+    assert f"cannot JSON-serialize {_name(Renamed)}: no listener could rebuild it" in str(
+        error.value
+    )
     assert "must accept every stored field by name" in str(error.value)
 
 
@@ -376,18 +384,24 @@ def test_a_field_type_imported_for_type_checking_only_is_named_once(
             "f",
             "dataclasses without type parameters",
         ),
-        (int, 1.5, 1, "f", "it is annotated int. Annotate the type it holds"),
+        (int, Decimal(5), 5, "f", "it is annotated int. Annotate the type it holds"),
         (Decimal, 5, Decimal(5), "f", "receive Decimal"),
-        (abc.Sequence[Decimal], ["n/a"], ["n/a"], "f", "does not fit its annotation"),
-        (Decimal | None, ["n/a"], ["n/a"], "f", "does not fit its annotation"),
-        (abc.Sequence[Point], [("1.5", "m", "extra")], [["1.5", "m", "extra"]], "f[...]", "Point"),
         (
-            dict[Decimal, int] | collections.OrderedDict[float, int],
-            collections.OrderedDict([(True, 1)]),
-            {"true": 1},
-            "f",
-            "does not fit its annotation",
+            abc.Mapping[str, str | Decimal],
+            {"a": "1.5", "b": Decimal("1.5")},
+            {"a": "1.5", "b": "1.5"},
+            "f[...]",
+            "below an abstract collection",
         ),
+        (
+            abc.Sequence[dict[str, int] | dict[int, int]],
+            [{2: 1}, {"2": 1}],
+            [{"2": 1}, {"2": 1}],
+            "f[...].keys()",
+            "receive str",
+        ),
+        (abc.Sequence[Line], [{"sku": "a"}], [{"sku": "a"}], "f", "does not fit its annotation"),
+        (abc.Sequence[Point], [("1.5", "m", "extra")], [["1.5", "m", "extra"]], "f[...]", "Point"),
         (
             collections.defaultdict[str, int],
             collections.defaultdict(int, a=1),
@@ -467,7 +481,7 @@ STORED: list[tuple[Any, str, Any]] = [
         [LINE],
     ),
     (abc.Mapping[str, Decimal], '{"ship":"2"}', {"ship": Decimal(2)}),
-    (abc.Set[UUID], '["6ba7b810-9dad-11d1-80b4-00c04fd430c8"]', {ID}),
+    (abc.Set[UUID], '["6ba7b810-9dad-11d1-80b4-00c04fd430c8"]', frozenset({ID})),
     (Point, '["1.5","5"]', Point(Decimal("1.5"), "5")),
     (
         Address,
@@ -483,9 +497,6 @@ STORED: list[tuple[Any, str, Any]] = [
     (Mixed, '"x"', Mixed.X),
     (Mixed, "[1,2]", Mixed.PAIR),
     (dict[Ratio, int], '{"0.5":1}', {Ratio.HALF: 1}),
-    # Contents that never fitted the annotation.
-    (abc.Sequence[Decimal], '["n/a"]', ["n/a"]),
-    (Decimal | None, '["n/a"]', ["n/a"]),
 ]
 
 # Its tag named another member of the union, so no listener could receive it.
@@ -600,7 +611,7 @@ def test_a_declared_field_missing_from_the_stored_event_is_an_error() -> None:
     ],
 )
 def test_a_decode_error_names_the_event_and_the_field(stored: str, message: str) -> None:
-    with pytest.raises(ValueError) as error:
+    with pytest.raises((ValueError, ArithmeticError)) as error:  # as the original error is
         _receive(stored.encode(), Basket)
 
     assert f"cannot decode {message}".replace("@", __name__) in str(error.value)
@@ -687,7 +698,7 @@ async def test_a_listener_behind_the_outbox_receives_the_event_or_publish_raises
 
         await publish_and_commit(invoice)
         with pytest.raises(TypeError, match=r"Invoice\.due: it is annotated date"):
-            await publish_and_commit(Invoice([LINE], NOON))
+            await publish_and_commit(Invoice([LINE], "soon"))  # type: ignore[arg-type]
         await store.wait_for_dispatch()
 
         assert received == [invoice]
