@@ -834,9 +834,9 @@ _POSITIVE_SECONDS_KEYS = (
     "retry_stale_seconds",
     "max_retry_backoff_seconds",
 )
-_POSITIVE_INTEGER_KEYS = ("claim_batch_size", "dead_letter_after_attempts")
+_POSITIVE_INTEGER_KEYS = ("claim_batch_size", "dead_letter_after_attempts", "pool_size")
 _OUTBOX_OPTION_KEYS = frozenset(
-    {"claim_strategy", "completion_mode", "sqlite_wal"}
+    {"claim_strategy", "completion_mode", "max_overflow", "sqlite_wal"}
     | set(_POSITIVE_SECONDS_KEYS)
     | set(_POSITIVE_INTEGER_KEYS)
 )
@@ -845,8 +845,9 @@ _OUTBOX_OPTION_KEYS = frozenset(
 def _validate_outbox_options(options: dict[str, Any]) -> None:
     """Validate the keys of [tool.modulith.outbox_options] that
     ``Runtime.bind_configured_outbox`` forwards to ``outbox.configure()``
-    (claim, retry, dead-letter and completion settings), plus the
-    ``sqlite_wal`` flag it applies to a SQLite engine, when present.
+    (claim, retry, dead-letter and completion settings), plus the ones it
+    applies to the engine it builds, when present: ``pool_size``,
+    ``max_overflow`` and, for SQLite, the ``sqlite_wal`` flag.
     ``sqlite_wal`` is not checked against ``outbox_url``: any other database
     ignores it, so one pyproject can serve a SQLite development setup and a
     Postgres deployment. Any other key is rejected with a "did you mean" hint:
@@ -893,6 +894,12 @@ def _validate_outbox_options(options: dict[str, Any]) -> None:
                 raise ConfigurationError(
                     f"outbox_options.{key} must be a positive integer, got {value!r}"
                 )
+    if "max_overflow" in options:
+        overflow = options["max_overflow"]
+        if isinstance(overflow, bool) or not isinstance(overflow, int) or overflow < 0:
+            raise ConfigurationError(
+                f"outbox_options.max_overflow must be an integer of 0 or more, got {overflow!r}"
+            )
     if "sqlite_wal" in options and type(options["sqlite_wal"]) is not bool:
         raise ConfigurationError(
             f"outbox_options.sqlite_wal must be true or false, got {options['sqlite_wal']!r}"

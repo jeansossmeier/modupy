@@ -73,7 +73,8 @@ call `modulith.bootstrap()` and then `outbox.start()` in the lifespan's
 startup half. Every sweep skips its rows until the runtime is bootstrapped,
 and bootstrap otherwise first runs at the first `publish()`, so without both
 calls rows a crashed process left undelivered can wait until this process's
-first transactional publish. A bare module-scope `outbox.configure()` with no
+first transactional publish, which then logs one WARNING that starts
+`the outbox retry loop starts only now`. A bare module-scope `outbox.configure()` with no
 matching `outbox.shutdown()` leaves the retry loop and the DB engine's
 connection pool running until the process is killed instead of draining
 gracefully. The outbox table must live in the same database as your business
@@ -117,6 +118,9 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
   `retry_stale_seconds`, `max_retry_backoff_seconds` and `completion_mode`
   (`update`, `delete` or `archive`). For `claim_strategy = "advisory_lock"`, see
   [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock).
+- `pool_size` and `max_overflow` in the same table size that engine's
+  connection pool; see
+  [Database connections per process](#database-connections-per-process).
 - `sqlite_wal = true` in the same table switches a SQLite `outbox_url` to WAL
   journal mode on every connection of that engine. It is off by default:
   modupy never changes a database file's journal mode unless asked. In the
@@ -177,9 +181,10 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 - In a single-process app, call `modulith.bootstrap()` and then
   `outbox.start()` in the lifespan's startup half. Bootstrap binds the store,
   and it is lazy: without the explicit call it first runs at the first
-  `publish()`. `outbox.start()` is a no-op while no store is bound, so a
+  `publish()`. `outbox.start()` starts nothing while no store is bound, so a
   lifespan that calls only `start()` runs no crash sweep and no retry loop
-  until something publishes.
+  until something publishes. After bootstrap it logs a WARNING when `outbox`
+  names a store and none is bound, and says which setting is missing.
 - In a single-process app, call `outbox.shutdown()` in the lifespan's
   teardown. It stops the retry loop, then drains in-flight after-commit
   deliveries and closes the connection pool of the engine modulith created
@@ -1215,6 +1220,41 @@ flowchart LR
     end
 ```
 
+### Database connections per process
+
+Each process opens its own connections, so the total grows with every worker
+and replica. One process can hold at most:
+
+| Pool | At most, by default | Set it with |
+|---|---|---|
+| Outbox (`outbox_url`) | 15 | `pool_size` and `max_overflow` in `[tool.modulith.outbox_options]` |
+| Outbox under `claim_strategy = "advisory_lock"` | 15 more, for the locks | the same two keys |
+| `database` broker | 15 | `pool_size` and `max_overflow` in `[tool.modulith.broker_options]` |
+| Your application's own engine | 15 | `create_async_engine(..., pool_size=..., max_overflow=...)` |
+
+15 is SQLAlchemy's default: 5 connections kept open (`pool_size`) plus 10 more
+under load (`max_overflow`). Multiply by the number of processes and compare
+with the database's limit, which is 100 on a default PostgreSQL. Eight workers
+with an outbox, the `database` broker and an engine of their own can ask for
+8 × 45 = 360 connections, and the server then refuses some with
+`TooManyConnectionsError: sorry, too many clients already`. Events are kept and
+retried, but they arrive late. Smaller pools fit:
+
+```toml
+[tool.modulith.outbox_options]
+pool_size = 2
+max_overflow = 2
+
+[tool.modulith.broker_options]
+pool_size = 2
+max_overflow = 2
+```
+
+With the same numbers on the application's engine that is 8 × 12 = 96. A small
+outbox pool slows a burst of events down and loses none: deliveries wait their
+turn for a connection. The alternatives are a higher `max_connections` or
+PgBouncer in front of the database.
+
 ### Vertical Scaling (Increase Worker Resources)
 
 Adjust worker memory and CPU in Kubernetes/Docker:
@@ -1847,7 +1887,7 @@ Windows it keeps running until it is killed.
    - All modules in one process
 
 2. **Add durability** — `MODULITH_OUTBOX=postgres` plus `MODULITH_OUTBOX_URL` (or `[tool.modulith].outbox_url`)
-   - `MODULITH_OUTBOX=postgres` alone persists nothing: the store binds only from `outbox_url` (or an explicit `outbox.configure()`), and only a session bound around each transaction (`bind_session`) lets `publish()` enlist the outbox row
+   - Each variable alone persists nothing: the store binds only from `outbox_url` (or an explicit `outbox.configure()`), and only a `transaction()` around each write lets `publish()` save its event with it. A WARNING names the missing one
    - Run `modulith migrate` to create the outbox tables, and add `bootstrap()`, `outbox.start()` and `outbox.shutdown()` to the lifespan
    - Same single-process deployment
    - Events now persist; listeners are at-least-once

@@ -434,6 +434,8 @@ _STORE_FULL_WARNING_INTERVAL_S = 60.0
 _store_full_warned_at = -math.inf
 _store_full_suppressed = 0
 
+_warned_late_start = False
+
 # Guards check-then-set access to ``_retry_task``. The module slot is
 # process-global while event loops are not: the main loop and sync.py's
 # persistent daemon-thread loop can race _ensure_retry_loop() from two OS
@@ -758,7 +760,8 @@ def configure(
 def start() -> None:
     """Start the retry loop and its one-shot crash sweep on the running loop.
 
-    Idempotent, and a no-op when no store is bound or no loop is running.
+    Idempotent, and a no-op when no loop is running. Without a store it logs a
+    WARNING when ``outbox`` names one, and otherwise does nothing.
     ``configure()`` at module import time runs before the server's event loop
     exists, so a server calls this from its ASGI startup, after
     ``modulith.bootstrap()``: every sweep skips its rows until the runtime is
@@ -766,8 +769,36 @@ def start() -> None:
     undelivered still wait for the first publish. CLI processes never call
     it, so they never sweep or dispatch.
     """
-    if _store is not None:
-        _ensure_retry_loop()
+    from .. import runtime as _rt
+
+    if _store is None:
+        _rt._runtime._warn_once_if_outbox_store_missing()
+        return
+    _ensure_retry_loop()
+
+
+def _ensure_retry_loop_for_publish() -> None:
+    """Start the retry loop at a transactional publish when startup did not."""
+    if not _retry_loop_enabled:
+        return
+    never_started = _retry_task is None
+    _ensure_retry_loop()
+    if never_started:
+        _warn_once_of_a_late_start()
+
+
+def _warn_once_of_a_late_start() -> None:
+    """Say that a publish, not the application's startup, started the retry loop."""
+    global _warned_late_start
+    if _retry_task is None or _warned_late_start:
+        return
+    _warned_late_start = True
+    logger.warning(
+        "the outbox retry loop starts only now, at the first publish: events a crashed "
+        "process left undelivered had to wait for it. In a server, call "
+        "modulith.bootstrap() and then outbox.start() in the lifespan. A script that "
+        "only publishes can ignore this."
+    )
 
 
 def _ensure_retry_loop() -> None:
@@ -904,8 +935,7 @@ async def persist(event: Any) -> list[EventPublication]:
     from .. import runtime as _rt
 
     assert _store is not None  # owns-dispatch guarantees this
-    if _retry_loop_enabled:
-        _ensure_retry_loop()
+    _ensure_retry_loop_for_publish()
     bus = _rt._runtime.event_bus
     if bus is None:
         return []
@@ -965,8 +995,7 @@ async def _persist_broker_payload(event: Any, target: str, payload: bytes) -> Ev
     from .. import runtime as _rt
 
     assert _store is not None  # owns-dispatch guarantees this
-    if _retry_loop_enabled:
-        _ensure_retry_loop()
+    _ensure_retry_loop_for_publish()
     fqcn = f"{type(event).__module__}.{type(event).__qualname__}"
     carrier = _publish_trace_context()
     publisher = _rt._runtime.publisher_modules()
@@ -2218,6 +2247,7 @@ def _reset_for_testing() -> None:
     global _max_retry_backoff_seconds, _retry_stale_seconds, _retry_loop_enabled
     global _claim_strategy, _claim_lease_seconds, _claim_batch_size, _claim_owner
     global _owned_resources, _shut_down, _store_full_warned_at, _store_full_suppressed
+    global _warned_late_start
     _cancel_retry_task()
     _stop_requested.clear()
     _shut_down = False
@@ -2236,6 +2266,7 @@ def _reset_for_testing() -> None:
     _claim_owner = ""
     _store_full_warned_at = -math.inf
     _store_full_suppressed = 0
+    _warned_late_start = False
     with _inflight_lock:
         _inflight_ids.clear()
     _swept_dead_letters.clear()

@@ -148,11 +148,13 @@ modulith outbox status   # with the outbox on: does "completed" grow as you publ
 | Finding | Cause | Fix |
 |---|---|---|
 | `outbox: memory` | nothing is stored; an event dies with the process, and a failing listener is not retried | turn the outbox on ([outbox.md](outbox.md)) |
+| `outbox_url is set but outbox is not` in the log | the URL is unused and nothing is stored | set `outbox = "postgres"` (`MODULITH_OUTBOX`) as well |
+| `outbox is 'postgres' but no outbox store is bound` in the log | events are delivered in memory, before the commit | set `outbox_url` (`MODULITH_OUTBOX_URL`), or `auto_discover = true` when the message says so |
 | `... was not saved in the outbox` in the log, or `completed` and `incomplete` stay 0 while the app publishes | `publish()` runs with no session bound, so it is delivered directly | publish inside `async with transaction(sessionmaker) as session:` ([outbox.md](outbox.md)) |
 | `discarded N outbox publication(s) ...` in the log | the session was rolled back, or closed with no commit after the publish | publish before the final commit |
 | `lost N outbox publication(s) ...` in the log | the event was published into a session that was already closed, or that nothing committed | `transaction(sessionmaker)` around the write and the publish |
 | `after-commit dispatch found no row ...` in the log | `outbox_url` names another database than the one your sessions write to | point `outbox_url` at the business database |
-| rows sit in `incomplete` after a restart | `bootstrap()` and `outbox.start()` are missing from the lifespan, so nothing sweeps until the next publish | add both to the lifespan's startup |
+| rows sit in `incomplete` after a restart, or `the outbox retry loop starts only now` in the log | `bootstrap()` and `outbox.start()` are missing from the lifespan, so nothing sweeps until the next publish | add both to the lifespan's startup |
 | process topology, `shm` broker, events gone after a redeploy | the store sat in the default directory, which depends on the install path (`SHM broker state_dir is not set: ...` at startup) | set `state_dir` under `[tool.modulith.broker_options]` |
 | process topology, no outbox | the send to the broker happens inside `publish()`, separately from your commit | turn the outbox on, with `outbox_url`, so the send is saved with your data |
 | `redis-streams` broker | streams are trimmed to `max_stream_len`, and Redis without AOF forgets on restart | raise `max_stream_len`; enable Redis persistence |

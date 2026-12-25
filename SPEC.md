@@ -609,7 +609,7 @@ Three modes, selected with `completion_mode`, either as the argument to `outbox.
 
 In pyproject.toml, `[tool.modulith.outbox_options]` is the home for outbox tuning. It is `outbox_options` and not `outbox` because `outbox = "postgres"` already uses that key as a scalar, and TOML forbids one key being both a scalar and a table. A legacy `[tool.modulith.outbox]` subtable is rejected with a `ConfigurationError` pointing at the correct spelling, and so is a pyproject.toml that fails to parse.
 
-When the runtime binds the store from `outbox_url`, it validates these keys and passes them to `outbox.configure()`:
+When the runtime binds the store from `outbox_url`, it validates these keys and applies them to the outbox and its engine:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -621,9 +621,10 @@ When the runtime binds the store from `outbox_url`, it validates these keys and 
 | `retry_interval_seconds` | 30 | pause between sweeps |
 | `retry_stale_seconds` | 30 | minimum age of a record before the retry loop picks it up |
 | `max_retry_backoff_seconds` | 300 | cap on the backoff between attempts at one record |
+| `pool_size`, `max_overflow` | SQLAlchemy's 5 and 10 | connections the engine built from `outbox_url` keeps open, and may add under load |
 | `sqlite_wal` | unset | `true` puts a SQLite `outbox_url` database in WAL journal mode; any other database ignores it |
 
-Any other key in the table is accepted and ignored. An application that binds its own store passes the same settings to `outbox.configure(...)` as keyword arguments.
+Any other key in the table is rejected with a `ConfigurationError` that suggests the closest valid one. An application that binds its own store passes the same settings, except the last three, to `outbox.configure(...)` as keyword arguments.
 
 ### 7.4 The Retry Loop
 
@@ -640,7 +641,7 @@ How a sweep finds its records depends on `claim_strategy`:
 
 A store without the matching capability falls back to the `find_incomplete` path.
 
-Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` and `modulith outbox failing`, and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
+Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
 
 ### 7.5 Maintenance Operations
 

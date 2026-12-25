@@ -763,8 +763,8 @@ completion_mode = "archive"
 ```
 
 The same table carries the other outbox tuning, and only when the runtime binds
-the store from `outbox_url`. It validates these eight keys and forwards them as
-the matching `outbox.configure()` keyword arguments:
+the store from `outbox_url`. It validates these keys and forwards them as the
+matching `outbox.configure()` keyword arguments:
 
 | Key | Value |
 |---|---|
@@ -777,8 +777,11 @@ the matching `outbox.configure()` keyword arguments:
 | `max_retry_backoff_seconds` | positive finite number |
 | `completion_mode` | `"update"`, `"delete"` or `"archive"` |
 
-`sqlite_wal` is the one key that is not a `configure()` setting: it applies to
-the engine the runtime builds from a SQLite `outbox_url`. `true` runs
+Three more keys are not `configure()` settings: they apply to the engine the
+runtime builds from `outbox_url`. `pool_size` (positive integer) and
+`max_overflow` (integer of 0 or more) size its connection pool, 5 and 10 unless
+set; [Database connections per process](DEPLOYMENT.md#database-connections-per-process)
+helps to choose them. `sqlite_wal` is for a SQLite `outbox_url`: `true` runs
 `PRAGMA journal_mode=WAL` on every connection; it is off by default, and modupy
 never changes a database file's journal mode unless asked. WAL persists in the
 database file, adds `-wal` and `-shm` files and cannot be used on network
@@ -801,10 +804,9 @@ def enable_wal(dbapi_connection, _record):
     cursor.close()
 ```
 
-A key outside these eight and `sqlite_wal` is rejected with a
-`ConfigurationError` that suggests the closest valid key. A store you
-bind yourself with `outbox.configure()` takes the eight settings as keyword
-arguments instead.
+Any other key is rejected with a `ConfigurationError` that suggests the closest
+valid one. A store you bind yourself with `outbox.configure()` takes the
+settings of the table as keyword arguments instead.
 
 ---
 

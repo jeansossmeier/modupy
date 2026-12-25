@@ -52,7 +52,8 @@ outbox = "postgres"                              # the SQL outbox, whatever the 
 outbox_url = "postgresql+asyncpg://app@db/app"   # an async SQLAlchemy URL
 ```
 
-- `"postgres"` names the SQL adapter; the URL picks the database: `postgresql+asyncpg://...`, `mysql+aiomysql://...` or `sqlite+aiosqlite:///myapp.db`.
+- `"postgres"` names the SQL adapter; the URL picks the database: `postgresql+asyncpg://...`, `mysql+aiomysql://...` or `sqlite+aiosqlite:///myapp.db`. A URL that cannot work, or a driver that is not installed, stops startup with a `ConfigurationError` that names the setting and the fix.
+- Set both keys. `outbox_url` alone logs a WARNING that starts `outbox_url is set but outbox is not`, and nothing is saved.
 - The outbox tables must live in the same database as your data: one commit has to cover both.
 - Keep passwords out of `pyproject.toml`: the environment variables `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL` override the file.
 
@@ -136,7 +137,7 @@ app.include_router(orders_router, prefix="/orders")
 
 Why each lifespan line is there:
 
-- `bootstrap()` is otherwise lazy and first runs at the first `publish()`. Until then no store is bound and `outbox.start()` does nothing, so rows a crashed process left behind would wait for the next order.
+- `bootstrap()` is otherwise lazy and first runs at the first `publish()`. Until then no store is bound and `outbox.start()` does nothing, so rows a crashed process left behind would wait for the next order. The publish that finally starts the loop logs a WARNING that starts `the outbox retry loop starts only now`.
 - `outbox.start()` must run inside the server's event loop, which is why it sits in the lifespan and not at module scope.
 - `outbox.shutdown()` is final for the process: do not start a second lifespan in the same process.
 
@@ -164,7 +165,8 @@ More rules that follow from this:
 - **Only the hop you bind is durable.** When the `payments` listener publishes `PaymentReceived` with no session bound, that second event is delivered directly. To make it durable, the listener opens its own `transaction()`, exactly as `create_order` does.
 - Commit before the route returns. FastAPI runs a `yield` dependency's teardown after the response is sent, so a commit there can fail after the client already got a 200.
 - Use `await publish()`. `publish_sync()` runs on another event loop, and one outbox engine must be used from one loop.
-- With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly, with one WARNING per process that starts `outbox is 'postgres' but no outbox store is bound`.
+- With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly.
+- `outbox = "postgres"` with no store, for that reason or because `outbox_url` is missing, logs one WARNING per process, at `outbox.start()` or the first publish inside a session. It starts `outbox is 'postgres' but no outbox store is bound` and names the setting to add.
 
 ## Delivery, retries and dead letters
 
@@ -301,7 +303,7 @@ Run `modulith doctor` after any change to outbox settings. All nine checks are i
 | Calling `outbox.configure(...)` or `outbox.start()` only in `main.py` | the CLI and every process-topology worker never run `main.py` | set `outbox_url`; keep only `bootstrap()`, `outbox.start()` and `outbox.shutdown()` in the lifespan |
 | A `[tool.modulith.outbox]` table for tuning | `outbox` is the adapter name; the table is rejected at startup | `[tool.modulith.outbox_options]` |
 | Pointing `outbox_url` at a separate "events" database | the event and the data no longer commit together | use the business database |
-| A sync URL such as `postgresql://` or `sqlite:///` | the store needs an async driver | `postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///` |
+| A URL without a driver, such as `postgresql://` or `sqlite:///` | the store needs an async driver, and the default one is synchronous on most SQLAlchemy versions; startup then stops with a `ConfigurationError` | `postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///` |
 | Catching every exception inside a listener "so it never fails" | the row is marked delivered and the event is gone | let it raise: the outbox retries and dead-letters it |
 | Running `modulith outbox dead-letter --retry-all` from a laptop to "poke production" | the listeners run on the laptop, with the laptop's environment | run it in the app's environment |
 | Assuming a listener that publishes is durable because the first event was | each hop needs its own bound, committed session | open a `transaction()` in the listener too |

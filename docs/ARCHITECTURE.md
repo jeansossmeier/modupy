@@ -137,8 +137,8 @@ silently guess:
   a table. Silently skipping it would revert every setting (including
   `production = true`) to defaults with no warning.
 
-**`[tool.modulith.outbox_options]`.** Config load validates these eight keys
-whenever they are present. When the store is bound from `outbox_url` (a
+**`[tool.modulith.outbox_options]`.** Config load validates these keys whenever
+they are present. When the store is bound from `outbox_url` (a
 durable outbox and no store bound yet), `Runtime.bind_configured_outbox`
 forwards them to `outbox.configure()` in the same call that binds the store.
 Bootstrap makes that call only while `auto_discover` is on (the default);
@@ -157,8 +157,11 @@ check:
 | `max_retry_backoff_seconds` | `300` | finite number > 0 |
 | `completion_mode` | `"update"` | `"update"`, `"delete"`, `"archive"` (§7.3) |
 
-A ninth key, `sqlite_wal`, is validated too but is not a `configure()`
-setting: `bind_configured_outbox` applies it to the engine it builds, running
+Three more keys are validated too but are not `configure()` settings:
+`bind_configured_outbox` applies them to the engine it builds. `pool_size`
+(integer > 0) and `max_overflow` (integer of 0 or more) are SQLAlchemy's
+settings of the same names and default to its 5 and 10; DEPLOYMENT.md does the
+arithmetic for a whole deployment. `sqlite_wal` runs
 `PRAGMA journal_mode=WAL` on every new connection. It accepts `true` or `false`
 (off by default, so a database file's journal mode is never changed unless
 asked). It applies to SQLite only and is ignored for other databases, so one
@@ -170,7 +173,14 @@ the valid keys and suggests the closest one, so a misspelled or obsolete key
 fails at startup instead of being dropped silently. An application that calls
 `outbox.configure()` before bootstrap keeps its own store and settings:
 `outbox_url` and these keys are then not applied, and bootstrap logs a WARNING
-naming the tuning keys it ignored.
+naming the keys it ignored.
+
+A URL the engine cannot be built from is a `ConfigurationError` that names the
+setting and the fix (the URL to use, or the extra to install) and repeats the
+URL's scheme only, never its password. Two incomplete setups log a WARNING
+instead, because the application may still complete them: `outbox_url` without
+`outbox` at bootstrap, and a durable `outbox` without a store at
+`outbox.start()` or the first publish with a session bound.
 
 Two cross-field safety checks run in `_validate()`:
 
