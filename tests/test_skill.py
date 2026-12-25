@@ -20,7 +20,7 @@ import sys
 import tomllib
 from collections.abc import Callable, Iterator
 from dataclasses import fields
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -574,6 +574,44 @@ def test_skill_links_resolve_inside_the_skill_and_reach_every_reference() -> Non
             problems.append(f"{rel} is not linked from SKILL.md, so no assistant is led to it")
 
     assert not problems, "\n".join(problems)
+
+
+@cache
+def _anchors(path: Path) -> set[str]:
+    """The fragments GitHub gives a document: one per heading, ``-1`` on a repeat."""
+    seen: dict[str, int] = {}
+    anchors: set[str] = set()
+    for _, line in _prose(path):
+        if heading := re.match(r"#{1,6} (.+)", line):
+            text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading[1]).lower()
+            slug = re.sub(r"[^\w\- ]", "", text.strip()).replace(" ", "-")
+            seen[slug] = seen.get(slug, -1) + 1
+            anchors.add(f"{slug}-{seen[slug]}" if seen[slug] else slug)
+        anchors.update(re.findall(r'<a (?:id|name)="([^"]+)"', line))
+    return anchors
+
+
+def test_links_between_the_documents_resolve() -> None:
+    """The README links to GitHub, because PyPI shows it too; those count as well."""
+    here = re.compile(r"https://github\.com/jeansossmeier/modupy/(?:blob|tree|raw)/main/")
+    documents = [*_guides(), REPO / "CHANGELOG.md", *sorted((REPO / "docs").glob("*/*.md"))]
+    broken = []
+    checked = 0
+    for path in documents:
+        for number, line in _prose(path):
+            for link in re.findall(r"\]\(([^)\s]+)\)", line):
+                on_main = here.sub("", link)
+                if on_main == link and re.match(r"[a-z]+:", link):
+                    continue
+                name, _, fragment = on_main.partition("#")
+                target = (path.parent if on_main == link else REPO) / name if name else path
+                checked += 1
+                if not target.exists() or (
+                    fragment and target.suffix == ".md" and fragment not in _anchors(target)
+                ):
+                    broken.append(f"{_where(path, number)}: {link}")
+    assert checked > 100
+    assert not broken, "\n".join(broken)
 
 
 class _Command(NamedTuple):

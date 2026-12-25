@@ -1421,16 +1421,17 @@ for the full contract.
 | Concern | Module(s) |
 |---|---|
 | Public API | `modulith/__init__.py`, `decorators.py`, `sync.py` |
-| Runtime & config | `runtime.py`, `config.py`, `manifest.py` |
+| Runtime & config | `runtime.py`, `config.py`, `manifest.py`, `_error_text.py` (how an error, and the store URL in it, is written for a person) |
 | Discovery | `discovery.py` (which package is the app), `builtin/discovery.py` (which subpackages are modules) |
 | Plugin system | `hooks.py`, `markers.py`, `manager.py`, `protocols.py`, `types.py` |
-| Event bus | `event_bus.py` |
-| Outbox | `builtin/outbox.py`, `adapters/postgres_outbox.py`, `_claims.py`, `serializers.py` |
+| Event bus | `event_bus.py`, `_dev_events.py` (the event lines of `modulith dev`) |
+| Outbox | `builtin/outbox.py`, `adapters/postgres_outbox.py`, `_claims.py`, `serializers.py`, `_outbox_cli.py` (the `modulith outbox` commands), `_alembic.py` (keeps an application's own Alembic away from modupy's tables) |
 | Schema migrations | `adapters/migrations/` and `adapters/alembic.ini` (the packaged Alembic revisions for the outbox and broker tables, applied by `modulith migrate`) |
 | Brokers | `brokers.py`, `adapters/redis_broker.py`, `adapters/db_broker.py`, `adapters/shm_broker.py`, `adapters/_shm_*.py`, `_consumer.py`, `adapters/_state_path.py` (private per-user paths for local broker state), `adapters/_dead_letter.py` (the shape `modulith broker dead-letter` reads) |
 | Consumer internals | `adapters/_polling_consumer.py`, `adapters/_delivery_dispatch.py` and `adapters/_consumer_protocol.py` (the lifecycle, delivery and contract the database and SHM consumers share), `adapters/_stream_dispatch.py` (the same delivery for the Redis consumer), `_health_failures.py` and `_shutdown.py` (consumer health and bounded shutdown, shared with the Redis consumer) |
-| Process topology | `_worker.py`, `supervisor.py`, `proxy.py` |
-| Verification & tooling | `builtin/verifier.py`, `builtin/_source.py`, `builtin/docs.py`, `audit.py`, `doctor.py`, `cli.py`, `__main__.py` (`python -m modulith`) |
+| Process topology | `_worker.py`, `supervisor.py`, `proxy.py`, `_inspect.py` (bootstraps the application in a throwaway process to learn its modules), `_uvicorn.py` (server timeouts) |
+| Verification & tooling | `builtin/verifier.py`, `builtin/_source.py`, `builtin/docs.py`, `_events.py` and `_schemas.py` (`modulith events` and the record of event schemas), `audit.py`, `doctor.py`, `cli.py`, `_terminal.py`, `__main__.py` (`python -m modulith`) |
+| Starting & teaching | `_starter.py` (`modulith init` and `add module`), `_skill.py` and `skill/` (`modulith skill install`) |
 | Extraction & deployment output | `extract.py` (`modulith extract`), `k8s.py` (`modulith k8s-manifest`), `openapi.py` (`modulith openapi`) |
 | Observability & testing | `builtin/observability.py`, `testing.py`, `_test_modules.py` |
 

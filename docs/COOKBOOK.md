@@ -11,6 +11,11 @@ in it: the demo publishes from async code only.
 modupy installs the `modulith` package, so you `import modulith` and run
 `modulith`.
 
+To follow along, `modulith init myapp` writes a project with three modules and
+their tests, and `modulith add module <name>` adds one more. For code you
+already have, start with [MIGRATION_GUIDE.md](../MIGRATION_GUIDE.md) instead.
+`modulith skill install` gives an AI coding assistant these recipes and more.
+
 **Contents**
 
 1. [Define an event and a listener](#1-define-an-event-and-a-listener)
