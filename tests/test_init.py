@@ -709,16 +709,12 @@ def test_add_module_refuses_a_file_where_the_tests_folder_goes(
         (["add", "module", "Billing"], "error: 'Billing' is not a lowercase Python module name"),
         (["add", "module", "contracts"], "error: 'contracts' is the contracts package"),
         (["add", "module", "orders"], "error: bakery/orders already exists; add never"),
-<<<<<<< HEAD
         (["add", "module", "test"], "error: 'test' is a name modupy takes for test code, not a"),
         (["add", "module", "tests"], "error: 'tests' is a name modupy takes for test code, not a"),
-||||||| 4145127
-=======
         (["add", "module", "gift-cards"], "module name, such as 'gift_cards'"),
         (["add", "module", "docs"], "error: 'docs' cannot be a module: FastAPI serves its API"),
         (["add", "module", "redoc"], "error: 'redoc' cannot be a module: FastAPI serves its API"),
         (["add", "module", "health"], "error: 'health' cannot be a module: a worker process"),
->>>>>>> 26ac8f8
     ],
 )
 def test_add_module_refuses_and_writes_nothing(
