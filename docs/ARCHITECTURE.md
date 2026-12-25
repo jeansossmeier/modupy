@@ -123,11 +123,22 @@ env vars runs. The design bias is *fail loud on misconfiguration* rather than
 silently guess:
 
 - **Unknown scalar keys raise**, listing the valid keys — a typo can't silently
-  no-op.
-- **Only scalar fields have env vars.** The table-valued fields
-  (`outbox_options`, `broker_options`, `workers`) come from
-  `[tool.modulith.*]` subtables only. An empty-string env var is treated as
-  *unset* (templated deploys commonly render `MODULITH_X=""`), and booleans are
+  no-op. Every refusal ends with the place the value came from: the path of the
+  `pyproject.toml`, the variable, or `configure()`.
+- **A name nothing reads warns.** A misspelled `broker_options` key, an option
+  that belongs to another built-in broker, another key of
+  `[tool.modulith.verify]`, or a `MODULITH_*` variable one typo away from a real
+  one (or named after a setting that has no variable) logs one WARNING per
+  process with the nearest valid name, and `modulith doctor` lists it. It does
+  not raise: an application with such a name runs today, on the default.
+  The options of a broker modupy does not ship are the plugin's own and are
+  never reported, and `doctor` alone mentions a table or variable that resembles
+  nothing modupy reads.
+- **Only single-value fields have env vars.** The list and table-valued fields
+  (`own_process`, `outbox_options`, `broker_options`, `workers`,
+  `subscriptions`) come from `pyproject.toml` only. An empty-string env var is treated as
+  *unset* (templated deploys commonly render `MODULITH_X=""`), whitespace around
+  a value is dropped, and booleans are
   parsed strictly (`1/true/yes` · `0/false/no`) — any other value raises rather
   than coercing garbage to `False`. Broker adapters additionally layer their
   own `MODULITH_BROKER_<KEY>` environment contract over `broker_options`.
@@ -137,8 +148,8 @@ silently guess:
   `broker`/`broker_options` are aliases but colliding subtables raise; a typo of
   a real subtable raises with a "did you mean" hint. `[tool.modulith.verify]`
   supports `disabled_rules`, a list of boundary-rule names to turn off (a
-  malformed value raises), and ignores any other key; genuinely-unknown
-  subtables are dropped silently for forward-compatibility.
+  malformed value raises); genuinely-unknown subtables are dropped, since a
+  plugin or a later version may own them.
 - **A `pyproject.toml` that fails to parse raises** — including the
   duplicate-key collision TOML throws when a key is written as both a scalar and
   a table. Silently skipping it would revert every setting (including

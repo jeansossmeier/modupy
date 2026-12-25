@@ -660,7 +660,7 @@ default = 1
 reports = 4
 ```
 
-Every setting directly under `[tool.modulith]` can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`.
+Every single-value setting under `[tool.modulith]` can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`. `own_process` and the tables (`outbox_options`, `broker_options`, `workers`, `subscriptions`) come from `pyproject.toml` only. A misspelled variable or broker option changes nothing, so modupy logs a warning that names it and the nearest real one.
 [API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists every setting and its default, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
 
 ## CLI

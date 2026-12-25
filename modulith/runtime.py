@@ -33,8 +33,7 @@ from .brokers import BrokerRegistry, ConsumerRegistry, _split_broker_target
 from .config import (
     Configuration,
     ConfigurationError,
-    _read_env_vars,
-    _read_pyproject,
+    _merge_sources,
     _validate,
     load_configuration,
 )
@@ -1435,8 +1434,8 @@ class Runtime:
         """
         with self._lock:
             overrides = dict(self._config_overrides)
-        settings = {**_read_pyproject(), **_read_env_vars(), **overrides}
-        _validate({**settings, "production": False})
+        settings, origins = _merge_sources(overrides)
+        _validate({**settings, "production": False}, origins)
         return settings
 
     def import_application_package(self, package: str) -> None:

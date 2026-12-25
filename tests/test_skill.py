@@ -590,24 +590,13 @@ def test_skill_invocations_name_real_commands_and_options() -> None:
 
 
 def test_skill_toml_blocks_show_only_real_settings() -> None:
-    """Keys are held to what ``modulith/config.py`` accepts.
-
-    Broker options have no list there, since each broker reads its own, so a
-    broker option only has to be a name the configuration or an adapter uses.
-    """
+    """Keys are held to what ``modulith/config.py`` accepts."""
     scalars = {f.name for f in fields(config.Configuration)} - config._DICT_FIELDS
     scalars.discard("explicit_keys")
-    package = Path(config.__file__).parent
-    sources = [package / "config.py", *sorted((package / "adapters").glob("*.py"))]
-    broker_words = {
-        word
-        for source in sources
-        for word in re.findall(r"[A-Za-z_]\w*", source.read_text(encoding="utf-8"))
-    }
     # None: the keys are the application's own names (modules, event types).
     known: dict[str, set[str] | frozenset[str] | None] = {
         "outbox_options": config._OUTBOX_OPTION_KEYS,
-        "broker_options": broker_words,
+        "broker_options": frozenset[str]().union(*config._BROKER_OPTION_KEYS.values()),
         "workers": None,
         "subscriptions": None,
         "verify": {"disabled_rules"},  # the one key _read_pyproject reads from that table
