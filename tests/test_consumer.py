@@ -30,7 +30,7 @@ from modulith.event_bus import InMemoryEventBus
 from modulith.protocols import Consumer, ConsumerHealth, HealthAwareConsumer
 from modulith.runtime import _runtime
 from modulith.serializers import JsonEventSerializer
-from tests.test_redis_broker import StatefulFakeRedis
+from tests.test_redis_broker import StatefulFakeRedis, handle, reclaim
 
 # Module scope so the serializer resolves the fully-qualified class name on the
 # round trip (consumer deserializes by the event_type header).
@@ -391,7 +391,7 @@ async def test_broker_consumer_completion_failures_recover_independently() -> No
         assert consumer.health().status == "degraded"
 
         # A healthy reclaim is unrelated to the failed completion writes.
-        await consumer._reclaim("t")
+        await reclaim(consumer, "t")
         assert consumer.health().status == "degraded"
 
         broker.failures.remove("ack")
@@ -1253,13 +1253,13 @@ async def test_reclaim_does_not_steal_fresh_in_flight_messages() -> None:
 
     broker.pending["t"] = [("8-0", fields)]
     broker.pending_idle_ms[("t", "8-0")] = 0  # freshly delivered to a live peer
-    await consumer._reclaim("t")
+    await reclaim(consumer, "t")
     assert received == []  # NOT stolen from the in-flight peer
     assert broker.acked == []
     assert broker.pending["t"] == [("8-0", fields)]  # still pending
 
     broker.pending_idle_ms[("t", "8-0")] = 120_000  # now idle past threshold
-    await consumer._reclaim("t")
+    await reclaim(consumer, "t")
     assert received == [42]
     assert ("t", "8-0") in broker.acked
 
@@ -1300,7 +1300,7 @@ async def test_reclaim_surfaces_trimmed_pending_ids_as_lost(caplog) -> None:
 
     broker.lost["t"] = ["4-0"]
     with caplog.at_level("ERROR", logger="modulith.consumer"):
-        await consumer._reclaim("t")
+        await reclaim(consumer, "t")
 
     assert "permanently lost" in caplog.text
     assert "4-0" in caplog.text
@@ -1332,7 +1332,7 @@ async def test_reclaim_survives_nil_claimed_entries() -> None:
     broker.pending["t"] = [None, ("5-0", fields)]  # nil row FIRST, then real work
 
     consumer = _make_consumer(broker, bus, targets=["t"])
-    await consumer._reclaim("t")  # must not raise
+    await reclaim(consumer, "t")  # must not raise
 
     assert received == [17]  # the entry after the nil row was still dispatched
     assert ("t", "5-0") in broker.acked
@@ -1351,7 +1351,7 @@ async def test_nil_claimed_entry_is_acked_and_reported_lost_like_redis_7(caplog)
     consumer._attempts[("t", "4-0")] = 3
 
     with caplog.at_level("INFO", logger="modulith.consumer"):
-        await consumer._reclaim("t")
+        await reclaim(consumer, "t")
 
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(errors) == 1
@@ -1664,9 +1664,9 @@ def _cross_message(value: int) -> dict[bytes, bytes]:
 
 async def _run_batch(how: str, broker: FakeConsumerBroker, consumer: BrokerConsumer) -> None:
     if how == "read":
-        await consumer._handle("t", await broker.read("t", consumer="orders:1", block_ms=1))
+        await handle(consumer, "t", await broker.read("t", consumer="orders:1", block_ms=1))
     else:
-        await consumer._reclaim("t")
+        await reclaim(consumer, "t")
 
 
 def _stage_batch(how: str, broker: FakeConsumerBroker, count: int) -> list[str]:
@@ -1842,9 +1842,9 @@ async def _publish_then_deliver_once(
     )
     if kills_worker:
         with pytest.raises(_WorkerKilled):
-            await consumer._handle(_POISON_TARGET, delivered)
+            await handle(consumer, _POISON_TARGET, delivered)
     else:
-        await consumer._handle(_POISON_TARGET, delivered)
+        await handle(consumer, _POISON_TARGET, delivered)
     return consumer
 
 
@@ -1863,7 +1863,7 @@ async def _reclaim_until_it_stops(
         else:
             await asyncio.sleep(after_ms / 1000)
         with contextlib.suppress(_WorkerKilled):
-            await consumer._reclaim(_POISON_TARGET)
+            await reclaim(consumer, _POISON_TARGET)
 
 
 def _fake_broker() -> tuple[_DeadLetteringFakeRedis, Any]:
@@ -1887,12 +1887,12 @@ async def test_message_that_kills_the_worker_runs_cap_times_then_is_dead_lettere
     assert starts == [1, 1, 1]
     assert _dead_source_ids(fake) == []
 
-    await consumer._reclaim(_POISON_TARGET)  # delivery 4: past the cap, dead-lettered unrun
+    await reclaim(consumer, _POISON_TARGET)  # delivery 4: past the cap, dead-lettered unrun
 
     assert starts == [1, 1, 1]
     assert _dead_source_ids(fake) == [b"1-0"]
     assert fake.groups[(f"p.{_POISON_TARGET}", "modulith-orders")]["pel"] == {}
-    await consumer._reclaim(_POISON_TARGET)
+    await reclaim(consumer, _POISON_TARGET)
     assert starts == [1, 1, 1]
 
 
@@ -1911,11 +1911,11 @@ async def test_listener_that_raises_runs_cap_times_then_is_dead_lettered() -> No
 async def test_message_that_kills_the_worker_does_not_dead_letter_the_entries_read_with_it(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """One read hands out three entries and the first kills the worker each time
-    it runs. A reclaim claims only the entry it is about to run, so the crashes
-    charge that entry alone: it is dead-lettered after ``_CAP`` runs. The other
-    two never started before the crash, so their reclaim is their first delivery,
-    uncharged and unlogged."""
+    """One read hands out three entries to a worker that runs one at a time, and
+    the first kills the worker each time it runs. A reclaim claims only the entry
+    it is about to run, so the crashes charge that entry alone: it is
+    dead-lettered after ``_CAP`` runs. The other two never started before the
+    crash, so their reclaim is their first delivery, uncharged and unlogged."""
     fake, broker = _fake_broker()
     starts: list[int] = []
 
@@ -1936,6 +1936,7 @@ async def test_message_that_kills_the_worker_does_not_dead_letter_the_entries_re
         poll_block_ms=10,
         reclaim_min_idle_ms=0,
         max_delivery_attempts=_CAP,
+        dispatch_concurrency=1,
     )
     await broker.ensure_group(_POISON_TARGET, "modulith-orders")
     for value in (1, 2, 3):
@@ -1943,7 +1944,7 @@ async def test_message_that_kills_the_worker_does_not_dead_letter_the_entries_re
         await broker.publish(_POISON_TARGET, payload, {"event_type": _POISON_TARGET})
     read = await broker.read(_POISON_TARGET, consumer="orders:1", group="modulith-orders")
     with pytest.raises(_WorkerKilled):
-        await consumer._handle(_POISON_TARGET, read)
+        await handle(consumer, _POISON_TARGET, read)
 
     with caplog.at_level(logging.WARNING, logger="modulith.consumer"):
         await _reclaim_until_it_stops(consumer, _CAP)
@@ -2019,7 +2020,7 @@ async def test_integration_message_that_kills_the_worker_is_dead_lettered_past_t
         assert starts == [1, 1, 1]
         assert await broker.list_dead_letters() == []
 
-        await consumer._reclaim(_POISON_TARGET)
+        await reclaim(consumer, _POISON_TARGET)
 
         assert starts == [1, 1, 1]
         [dead] = await broker.list_dead_letters()
@@ -2060,7 +2061,7 @@ async def _reclaim_one_entry(attempts: int | Exception | None) -> tuple[_Counted
     broker.attempts["1-0"] = attempts
     broker.pending["t"] = [("1-0", _cross_message(1))]
     consumer = _make_consumer(broker, bus, targets=["t"])
-    await consumer._reclaim("t")
+    await reclaim(consumer, "t")
     return broker, received
 
 
@@ -2110,7 +2111,7 @@ async def test_entry_a_peer_took_is_not_dead_lettered_for_its_delivery_count() -
     broker.pending["t"] = [("1-0", _cross_message(1)), ("2-0", _cross_message(2))]
     consumer = _make_consumer(broker, bus, targets=["t"])
 
-    await consumer._reclaim("t")
+    await reclaim(consumer, "t")
 
     assert received == [1]
     assert broker.dead == []
@@ -2183,6 +2184,8 @@ async def test_restarting_under_a_new_name_each_time_leaves_no_identities_behind
 
 
 async def test_stop_keeps_the_identity_of_a_consumer_that_still_owns_a_pending_entry() -> None:
+    """With ``reclaim_min_idle_ms=0`` the listener counts as stuck by the time it
+    is cancelled, so its entry is not handed back."""
     fake = StatefulFakeRedis()
     entered = asyncio.Event()
 

@@ -656,6 +656,16 @@ def test_retry_backoff_options_are_validated_at_load(
         load_configuration(topology="processes", broker=broker, broker_options=options)
 
 
+@pytest.mark.parametrize("value", [0, -1, True, "4", 2.5])
+def test_redis_dispatch_concurrency_is_validated_at_load(value: object) -> None:
+    with pytest.raises(ConfigurationError, match="dispatch_concurrency must be a positive integer"):
+        load_configuration(
+            topology="processes",
+            broker="redis-streams",
+            broker_options={"dispatch_concurrency": value},
+        )
+
+
 @pytest.mark.parametrize("broker", ["shm", "database", "redis-streams"])
 def test_retry_backoff_options_leave_the_base_and_cap_comparison_to_the_broker(
     broker: str,

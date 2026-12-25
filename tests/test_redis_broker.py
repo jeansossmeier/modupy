@@ -32,6 +32,8 @@ from modulith import ConfigurationError, event, externalized
 from modulith._consumer import BrokerConsumer, consumer_targets
 from modulith.adapters.redis_broker import (
     _COUNT_READS_SCRIPT,
+    _KEEP_CLAIMS_SCRIPT,
+    _RELEASE_SCRIPT,
     _UNREAD_LOSS_SCRIPT,
     RedisStreamsBroker,
     modulith_register_brokers,
@@ -810,7 +812,8 @@ class StatefulFakeRedis:
         return len(owned)
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
-        """Run the ownership-renewal, the read's reset or the single-entry claim script.
+        """Run the ownership-renewal, the read's reset, the keep, the release or the
+        single-entry claim script.
 
         Renewal returns 1, resets the idle clock and raises a delivery count of
         0 to 1 when the entry is pending for the named consumer, else 0
@@ -823,15 +826,20 @@ class StatefulFakeRedis:
             return 0  # the fake keeps no count of the entries a group read
         assert "XCLAIM" in script and "XPENDING" in script, "fake only models renew_claim"
         args = [a.decode() if isinstance(a, bytes) else str(a) for a in keys_and_args]
+        if script == _RELEASE_SCRIPT:
+            return self._release(*args)
         if "for i" in script:
             stream, group, consumer, *mids = args
             pel = self.groups[(stream, group)]["pel"]
+            kept = 0
             for mid in mids:
                 entry = pel.get(mid.encode())
                 if entry is not None and entry["consumer"] == consumer:
                     entry["delivered_ms"] = self.now_ms
-                    self.times_delivered[(stream, group, mid.encode())] = 0
-            return 1
+                    kept += 1
+                    if script != _KEEP_CLAIMS_SCRIPT:
+                        self.times_delivered[(stream, group, mid.encode())] = 0
+            return kept
         stream, group, mid, consumer = args
         entry = self.groups[(stream, group)]["pel"].get(mid.encode())
         if entry is None or entry["consumer"] != consumer:
@@ -840,6 +848,37 @@ class StatefulFakeRedis:
         key = (stream, group, mid.encode())
         self.times_delivered[key] = max(self.times_delivered.get(key, 1), 1)
         return 1
+
+    def _release(
+        self,
+        stream: str,
+        group: str,
+        consumer: str,
+        released: str,
+        idle_ms: str,
+        taken_back: str,
+        first: str,
+        last: str,
+        *keep: str,
+    ) -> list[bytes]:
+        """XCLAIM each entry ``consumer`` owns to ``released``; ids gone from the stream."""
+        pel = self.groups[(stream, group)]["pel"]
+        present = {mid for mid, _fields in self.streams.get(stream, [])}
+        dropped = []
+        for mid, entry in list(pel.items()):
+            if entry["consumer"] != consumer or mid.decode() in keep:
+                continue
+            if first != "-" and mid.decode() != first:
+                continue
+            if mid not in present:
+                del pel[mid]
+                dropped.append(mid)
+                continue
+            entry.update(consumer=released, delivered_ms=self.now_ms - int(idle_ms))
+            self.consumers.setdefault((stream, group), set()).add(released)
+            key = (stream, group, mid)
+            self.times_delivered[key] = max(self.times_delivered.get(key, 1) - int(taken_back), 0)
+        return dropped
 
     async def _claim_one(self, *keys_and_args: Any) -> list[Any]:
         """XPENDING IDLE on one id, then XAUTOCLAIM COUNT 1 from it, as raw Lua lists."""
@@ -858,6 +897,27 @@ class StatefulFakeRedis:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+async def worked_off(consumer: BrokerConsumer) -> None:
+    """Wait until every queued entry is through; raise what took a listener down."""
+    while batches := set(consumer._dispatch._batches):
+        try:
+            await asyncio.gather(*batches)
+        except BaseExceptionGroup as group:
+            raise group.exceptions[0] from None
+
+
+async def reclaim(consumer: BrokerConsumer, target: str) -> None:
+    """One reclaim of ``target``, until every listener it started has returned."""
+    await consumer._reclaim(target)
+    await worked_off(consumer)
+
+
+async def handle(consumer: BrokerConsumer, target: str, messages: Any) -> None:
+    """Hand a read's ``messages`` to the consumer and wait for their listeners."""
+    consumer._handle(target, messages)
+    await worked_off(consumer)
 
 
 @pytest.fixture
@@ -1140,7 +1200,7 @@ async def test_pending_entries_lists_every_idle_entry_page_by_page(
     listed = await stateful_broker.pending_entries("t", min_idle_ms=500, count=2)
 
     # The read counts no delivery: none of these entries started.
-    assert listed == [(f"{n}-0", 500, 0) for n in range(1, 5)]
+    assert listed == [(f"{n}-0", 500, 0, False) for n in range(1, 5)]
 
 
 async def test_read_returns_its_batch_when_marking_it_not_started_fails(caplog) -> None:
@@ -1231,6 +1291,7 @@ def _replica(
         targets=["t"],
         poll_block_ms=1,
         reclaim_min_idle_ms=min_idle_ms,
+        dispatch_concurrency=1,
     )
 
 
@@ -1259,7 +1320,7 @@ async def test_peer_reclaim_mid_batch_does_not_double_dispatch(
         calls.append(("a", evt.n))
         stateful_fake.advance(600)
         if evt.n == 2:
-            await replica_b._reclaim("t")
+            await reclaim(replica_b, "t")
 
     async def on_b(evt: ReplicaWork) -> None:
         calls.append(("b", evt.n))
@@ -1270,13 +1331,13 @@ async def test_peer_reclaim_mid_batch_does_not_double_dispatch(
     await _publish_work(stateful_broker, serializer, 3)
 
     if how == "read":
-        await replica_a._handle(
-            "t", await stateful_broker.read("t", consumer="a", count=10, block_ms=1)
+        await handle(
+            replica_a, "t", await stateful_broker.read("t", consumer="a", count=10, block_ms=1)
         )
     else:
         await stateful_broker.read("t", consumer="crashed", count=10, block_ms=1)
         stateful_fake.advance(1050)  # the threshold plus the 50 ms failure backoff
-        await replica_a._reclaim("t")
+        await reclaim(replica_a, "t")
 
     assert sorted(n for _who, n in calls) == [1, 2, 3]
     assert ("b", 3) in calls
@@ -1571,6 +1632,56 @@ def test_consumer_factory_reads_the_retry_backoff_from_options_and_environment(
 
     assert isinstance(consumer, BrokerConsumer)
     assert (consumer._retry_backoff_base_s, consumer._retry_backoff_cap_s) == (2.5, 40.0)
+
+
+@pytest.mark.parametrize(
+    ("env", "options", "expected"),
+    [(" ", {}, 10), (" ", {"dispatch_concurrency": 4}, 4), ("7", {"dispatch_concurrency": 4}, 7)],
+)
+def test_consumer_factory_reads_dispatch_concurrency_from_options_and_environment(
+    make_fake_app, monkeypatch, env: str, options: dict[str, Any], expected: int
+) -> None:
+    make_fake_app({"orders": ""})
+    from modulith import ConsumerSpec, configure
+    from modulith.adapters.redis_broker import _make_redis_consumer
+    from modulith.runtime import _runtime
+
+    monkeypatch.setenv("MODULITH_BROKER_DISPATCH_CONCURRENCY", env)
+    configure(package="fakeapp", broker="redis-streams", broker_options=options)
+    _runtime.ensure_bootstrapped()
+    registry = BrokerRegistry()
+    registry.register("redis-streams", object())  # type: ignore[arg-type]
+
+    consumer = _make_redis_consumer(
+        ConsumerSpec(
+            scheme="redis-streams",
+            module_name="orders",
+            group="modulith-orders",
+            consumer_name="orders:1",
+            targets=("t",),
+            bus=object(),
+            serializer=object(),
+            broker_registry=registry,
+        )
+    )
+
+    assert consumer._dispatch._dispatch_concurrency == expected
+
+
+def test_register_hook_rejects_an_invalid_dispatch_concurrency_env(
+    make_fake_app, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    from modulith import configure
+    from modulith.runtime import _runtime
+
+    monkeypatch.setenv("MODULITH_BROKER_DISPATCH_CONCURRENCY", "0")
+    configure(package="fakeapp", broker="redis-streams")
+
+    with pytest.raises(
+        ConfigurationError, match=r"MODULITH_BROKER_DISPATCH_CONCURRENCY.*positive integer"
+    ):
+        _runtime.ensure_bootstrapped()
 
 
 @pytest.mark.parametrize(
@@ -2049,7 +2160,7 @@ async def test_integration_redis_6_2_trimmed_pending_entries_are_acked_and_repor
         await asyncio.sleep(0.1)  # past reclaim_min_idle_ms plus the 50 ms failure backoff
 
         with caplog.at_level("INFO", logger="modulith.consumer"):
-            await consumer._reclaim("t")
+            await reclaim(consumer, "t")
 
         assert (await broker._client.xpending(stream, "g"))["pending"] == 0
         assert received == [2]
@@ -2151,7 +2262,7 @@ async def test_integration_replicas_do_not_double_dispatch_while_one_works_a_bat
 
     async def reclaim_forever() -> None:
         while True:
-            await replica_b._reclaim("t")
+            await reclaim(replica_b, "t")
             await asyncio.sleep(0.05)
 
     try:
@@ -2159,8 +2270,8 @@ async def test_integration_replicas_do_not_double_dispatch_while_one_works_a_bat
         await _publish_work(broker, serializer, 5)
         peer = asyncio.create_task(reclaim_forever())
         try:
-            await replica_a._handle(
-                "t", await broker.read("t", consumer="a", count=10, block_ms=1000)
+            await handle(
+                replica_a, "t", await broker.read("t", consumer="a", count=10, block_ms=1000)
             )
             await asyncio.sleep(0.2)
         finally:

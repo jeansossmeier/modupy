@@ -910,6 +910,7 @@ def _validate_redis_broker_options(options: dict[str, Any]) -> None:
         "poll_block_ms",
         "reclaim_min_idle_ms",
         "max_delivery_attempts",
+        "dispatch_concurrency",
     ):
         if name not in options:
             continue

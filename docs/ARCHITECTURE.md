@@ -743,41 +743,56 @@ with a bounded `MAXLEN`. Consuming side (`BrokerConsumer`, one per worker):
 creates the consumer group (`XGROUP CREATE`, idempotent), reads new messages
 with `XREADGROUP`, `XACK`s on success, and reclaims messages a crashed consumer
 left pending via `XAUTOCLAIM` past an idle threshold — the at-least-once
-recovery path. A reclaim lists the idle entries with `XPENDING ... IDLE` and
-claims them one at a time, each just before its dispatch, with one Lua script
-that checks that entry's idle time and runs `XAUTOCLAIM ... COUNT 1` from its
-id. An entry is claimed only once it has been idle for `reclaim_min_idle_ms`
-plus the failure backoff for its delivery count (`retry_backoff_base_seconds`
-× 2^(n-1), capped by `retry_backoff_cap_seconds`, as on the polling brokers).
-A claim raises only the claimed entry's count. `XREADGROUP` counts a delivery
-for every entry it returns, but the consumer reads all its streams at once and
-runs one listener at a time, so `read` sets the count of every entry back to 0 (`XCLAIM ...
-RETRYCOUNT 0 JUSTID`, in a Lua script that skips an entry a peer has claimed),
-and `renew_claim`, just before the entry runs, raises a 0 to 1. So when an
-entry kills the worker, the entries read with it are reclaimed as their first
-delivery, uncharged and unlogged, and each crash charges only the entry that
-caused it. Each charged claim logs a WARNING and a dead letter by reclaim
-an ERROR, worded like the polling brokers' `log_charged_reclaim`. As there,
-this holds per consumer: another module's consumer in the same worker is
-still charged by its crashes. Messages lacking an `event_type` header, or that exhaust
-handling, go to a bounded dead-letter stream. Exhaustion is counted on Redis's
-own delivery count for the entry (`XPENDING`'s times-delivered: 1 once the
-consumer starts the entry, raised by each `XAUTOCLAIM`). The consumer checks it before it
-dispatches a reclaimed entry and dead-letters one that has already had
-`max_delivery_attempts` deliveries (a count above the cap, since it includes
-the reclaim in hand) without running its listener, since a listener that
-kills the worker never reports a failure. A listener that raises is still
-judged by the failure path after its `max_delivery_attempts`-th run. The ownership renewal before each
-later entry of a read batch (`XCLAIM ... JUSTID`) leaves the count alone, so
-waiting behind slower siblings spends none of the budget. Three details carry the
-at-least-once guarantee here. A message is never `XACK`ed without a successful
-dispatch. `XAUTOCLAIM`'s third reply element lists pending ids a `MAXLEN` trim
-removed from under the PEL — those *are* permanently lost, so the consumer logs
-them at ERROR rather than discarding the element silently (this is the failure
-mode an undersized `max_stream_len` produces). And a `NOGROUP` error — a Redis
-that restarted without its snapshot — re-issues `ensure_group` instead of
-stalling consumption forever, since the group is otherwise created exactly once
-at `start()`.
+recovery path. Every stream has its own poll loop and blocking read. The loops
+hand their entries to the polling brokers' dispatch
+(`adapters/_delivery_dispatch.py`, through `adapters/_stream_dispatch.py`), so
+Redis shares their rules: up to `dispatch_concurrency` listeners at once, claims
+renewed while a listener runs (`XCLAIM ... JUSTID` every third of
+`reclaim_min_idle_ms`) for at most ten times that window, `degraded` health once
+one is stuck, and an entry whose consumer died running alone. A stop gives
+running listeners 1 s, then hands what is pending back uncharged and due at
+once; a crash hands nothing back.
+
+A reclaim lists the idle entries with `XPENDING ... IDLE` and claims them one at
+a time, each just before its dispatch, with one Lua script that checks that
+entry's idle time and runs `XAUTOCLAIM ... COUNT 1` from its id. An entry is
+claimed only once it has been idle for `reclaim_min_idle_ms` plus the failure
+backoff for its delivery count (`retry_backoff_base_seconds` × 2^(n-1), capped
+by `retry_backoff_cap_seconds`, as on the polling brokers). A claim raises only
+the claimed entry's count. `XREADGROUP` counts a delivery for every entry it
+returns, but an entry can wait for a dispatch slot, so `read` sets the count of
+every entry back to 0 (`XCLAIM ... RETRYCOUNT 0 JUSTID`, in a Lua script that
+skips an entry a peer has claimed), and `renew_claim`, just before the entry
+runs, raises a 0 to 1. So when an entry kills the worker, the entries that never
+started are reclaimed as their first delivery, uncharged and unlogged. The ones
+that ran beside it are charged once, and then run alone, so each later crash
+charges only the entry that caused it. A listener that raised is not a crash:
+the consumer hands its entry over to a consumer named `modulith:released`, which
+no worker reads as, so an idle entry with any other owner is one whose consumer
+died. Each charged claim of such an entry logs a WARNING and a dead letter by
+reclaim an ERROR, worded like the polling brokers' `log_charged_reclaim`. As
+there, this holds per consumer: another module's consumer in the same worker is
+still charged by its crashes. Messages lacking an `event_type` header, or that
+exhaust handling, go to a bounded dead-letter stream. Exhaustion is counted on
+Redis's own delivery count for the entry (`XPENDING`'s times-delivered: 1 once
+the consumer starts the entry, raised by each `XAUTOCLAIM`). The consumer checks
+it before it dispatches a reclaimed entry and dead-letters one that has already
+had `max_delivery_attempts` deliveries (a count above the cap, since it includes
+the reclaim in hand) without running its listener, since a listener that kills
+the worker never reports a failure. A listener that raises is still judged by
+the failure path after its `max_delivery_attempts`-th run. The claim renewals
+leave the count alone, so waiting behind slower siblings spends none of the
+budget. Four details carry the at-least-once guarantee here. A message is never
+`XACK`ed without a successful dispatch. `XAUTOCLAIM`'s third reply element lists
+pending ids a `MAXLEN` trim removed from under the PEL — those *are* permanently
+lost, so the consumer logs them at ERROR rather than discarding the element
+silently (this is the failure mode an undersized `max_stream_len` produces).
+Entries trimmed before the group read them never enter the PEL, so before each
+read the broker compares how many entries left the stream with how many the
+group has read (`XINFO`, Redis 7 only) and logs the difference at ERROR. And a
+`NOGROUP` error — a Redis that restarted without its snapshot — re-issues
+`ensure_group` instead of stalling consumption forever, since the group is
+otherwise created exactly once at `start()`.
 
 ### 8.4 The database broker and consumer
 
@@ -1224,7 +1239,7 @@ for the full contract.
 | Outbox | `builtin/outbox.py`, `adapters/postgres_outbox.py`, `_claims.py`, `serializers.py` |
 | Schema migrations | `adapters/migrations/` and `adapters/alembic.ini` (the packaged Alembic revisions for the outbox and broker tables, applied by `modulith migrate`) |
 | Brokers | `brokers.py`, `adapters/redis_broker.py`, `adapters/db_broker.py`, `adapters/shm_broker.py`, `adapters/_shm_*.py`, `_consumer.py`, `adapters/_state_path.py` (private per-user paths for local broker state), `adapters/_dead_letter.py` (the shape `modulith broker dead-letter` reads) |
-| Consumer internals | `adapters/_polling_consumer.py`, `adapters/_delivery_dispatch.py` and `adapters/_consumer_protocol.py` (the lifecycle, delivery and contract the database and SHM consumers share), `_health_failures.py` and `_shutdown.py` (consumer health and bounded shutdown, shared with the Redis consumer) |
+| Consumer internals | `adapters/_polling_consumer.py`, `adapters/_delivery_dispatch.py` and `adapters/_consumer_protocol.py` (the lifecycle, delivery and contract the database and SHM consumers share), `adapters/_stream_dispatch.py` (the same delivery for the Redis consumer), `_health_failures.py` and `_shutdown.py` (consumer health and bounded shutdown, shared with the Redis consumer) |
 | Process topology | `_worker.py`, `supervisor.py`, `proxy.py` |
 | Verification & tooling | `builtin/verifier.py`, `builtin/docs.py`, `audit.py`, `doctor.py`, `cli.py`, `__main__.py` (`python -m modulith`) |
 | Extraction & deployment output | `extract.py` (`modulith extract`), `k8s.py` (`modulith k8s-manifest`), `openapi.py` (`modulith openapi`) |

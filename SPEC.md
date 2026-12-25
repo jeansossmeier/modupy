@@ -950,7 +950,8 @@ url = "redis://localhost:6379"
 ```
 
 Each option also has an environment variable that takes precedence at deploy
-time: `REDIS_URL`, `MODULITH_STREAM_PREFIX`, `MODULITH_STREAM_MAXLEN`. An empty
+time: `REDIS_URL`, `MODULITH_STREAM_PREFIX`, `MODULITH_STREAM_MAXLEN`,
+`MODULITH_BROKER_DISPATCH_CONCURRENCY`. An empty
 or whitespace-only value counts as unset, so the TOML option or the default
 applies. (Values are literal — there is no `${VAR}` interpolation inside the
 TOML.)
@@ -971,6 +972,11 @@ Size `max_stream_len` well above the worst-case backlog (publish rate ×
 consumer downtime/latency). The dead-letter stream is likewise bounded
 (`dlq_max_stream_len`, default 10× `max_stream_len`) and best-effort, not a
 durable audit log — size it to the forensic retention window you need.
+
+A worker runs up to `dispatch_concurrency` (default 10) listeners at once, with
+the claim-renewal, stuck-listener and stop rules of the database and SHM
+consumers.
+
 
 ### 10.2a Durable Local SHM Broker
 
@@ -1428,6 +1434,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `_polling_consumer.py` | ✅ | Shared lifecycle of the durable polling consumers behind the SHM and database brokers |
 | `_consumer_protocol.py` | ✅ | `PollingBroker`: the store operations a polling consumer needs |
 | `_delivery_dispatch.py` | ✅ | Concurrent delivery and fenced completion for polling consumers |
+| `_stream_dispatch.py` | ✅ | The same concurrent delivery for the Redis Streams consumer |
 | `_dead_letter.py` | ✅ | The dead-letter shape `modulith broker dead-letter` reads from any adapter |
 | `alembic.ini` | ✅ | Alembic configuration for the packaged migrations; its `sqlalchemy.url` is empty because `migrations/env.py` takes the URL from `-x url=` or `MODULITH_DB_URL` |
 | `migrations/` | ✅ | The packaged Alembic environment and revision chain for the outbox and broker schemas: `env.py`, `script.py.mako`, `version_table.py` (keeps the revision in `modulith_alembic_version`) and `versions/` |
