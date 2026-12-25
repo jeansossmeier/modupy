@@ -213,6 +213,22 @@ So publish before you flush. `place_order` in the
 [demo app](../examples/demo_app/shop/orders/__init__.py) publishes `OrderPlaced`
 first, then adds the order row, and commits once.
 
+**See what happens to each event.** `modulith dev myapp.main:app` prints one line
+per event when its last listener is done, with the events published meanwhile
+indented below it:
+
+```text
+event:    OrderPlaced from orders → inventory.reserve 2 ms, payments.charge FAILED after 14 ms: KeyError at myapp/payments/__init__.py:18
+event:      StockReserved from inventory → nobody listens
+```
+
+With the outbox on, the event is `saved in the outbox for payments.charge`, and
+each delivery after the commit has a line of its own:
+`OrderPlaced from the outbox → payments.charge 14 ms (attempt 2)`. In separate
+processes it is `sent to the shm broker`, and the worker that receives it prints
+the rest. The lines name events, listeners and exception types, never the content
+of an event. `--no-events` turns them off, and `modulith run` never prints them.
+
 ---
 
 ## 4. Publish from sync code (views, scripts)

@@ -53,7 +53,7 @@ from dataclasses import asdict
 from datetime import UTC, timedelta
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO, TypeVar
 from uuid import UUID
 
 # typer is an optional dependency — only loaded when the CLI is invoked.
@@ -1138,6 +1138,7 @@ def _run_process_topology(
     warn_default_state_dir: bool = False,
     worker_port_base: int | None = None,
     reload: bool = False,
+    events: str | None = None,
 ) -> None:
     """Spin up the process topology: the workers + the supervisor and proxy.
 
@@ -1149,7 +1150,8 @@ def _run_process_topology(
     module. Blocks until a shutdown signal arrives. With ``verify_warn``
     (``modulith dev``), the subprocess echoes boundary violations as non-fatal
     warnings. With ``reload``, a change to a Python file of the project stops
-    everything and starts again from the inspection.
+    everything and starts again from the inspection. ``events`` is the
+    MODULITH_DEV_EVENTS of the workers, None for no event log.
 
     ``log_level`` is both this process's root log level (already installed by
     the caller) and the level forwarded to every worker subprocess, so one
@@ -1216,6 +1218,8 @@ def _run_process_topology(
     # rather than in the supervisor after the bytes have already crossed a pipe.
     # The supervisor reads a worker's output as UTF-8.
     worker_env: dict[str, str] = {"UVICORN_LOG_LEVEL": log_level, "PYTHONIOENCODING": "utf-8"}
+    if events is not None:
+        worker_env["MODULITH_DEV_EVENTS"] = events
     if cfg.is_explicit("broker"):
         worker_env["MODULITH_BROKER"] = cfg.broker
     # Workers bind their outbox store from these; a value already in the
@@ -1670,6 +1674,11 @@ def dev(
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
     ),
+    events: bool = typer.Option(
+        True,
+        help="Print one line per published event: which listeners ran, how long each took and "
+        "what failed (at --log-level info and debug). Never the event's content",
+    ),
 ) -> None:
     """Run the application in development mode.
 
@@ -1690,6 +1699,9 @@ def dev(
     uvicorn (and, under the process topology, to every worker subprocess), so
     the whole deployment's verbosity comes from one flag.
 
+    Every published event prints one line, unless `--no-events`, a
+    `--log-level` above info or `production = true`.
+
     Exit codes: 0 on a clean launch (dev-time verifier warnings never fail
     the command), 1 on invalid arguments or configuration errors, 2 on
     unexpected internal errors.
@@ -1707,6 +1719,8 @@ def dev(
     _validate_app_module(app_module)
     _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
+    os.environ.pop("MODULITH_DEV_EVENTS", None)
+    events = events and level in ("debug", "info")
     if topology == "processes" or isolate is not None:
         os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
         _run_process_topology(
@@ -1719,6 +1733,8 @@ def dev(
             verify_warn=True,
             worker_port_base=worker_port_base,
             reload=reload,
+            # The supervisor logs what the workers print.
+            events=_event_log_style(sys.stderr) if events else None,
         )
         return
 
@@ -1727,6 +1743,8 @@ def dev(
     # Keep the marker across uvicorn's reload child for single-process dev.
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
     _echo_dev_verify_warnings(app_module)
+    if events:
+        os.environ["MODULITH_DEV_EVENTS"] = _event_log_style(sys.stdout)
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
     reload_dirs = _export_project_root()
     if reload:
@@ -1735,6 +1753,11 @@ def dev(
         f"modulith dev → {app_module} on http://{host}:{port} (reload={'on' if reload else 'off'})"
     )
     _exec_uvicorn(argv)
+
+
+def _event_log_style(stream: TextIO) -> str:
+    """The value of MODULITH_DEV_EVENTS for a log read on *stream*."""
+    return "color" if stream.isatty() and not os.environ.get("NO_COLOR") else "plain"
 
 
 # ---------------------------------------------------------------------------
@@ -1795,6 +1818,7 @@ def run(
     _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
     os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
+    os.environ.pop("MODULITH_DEV_EVENTS", None)
     if topology == "processes":
         _run_process_topology(
             app_module=app_module,

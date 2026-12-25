@@ -268,6 +268,7 @@ Problems come first, errors before warnings, and `→` says what to type or chan
 ```text
 modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--reload/--no-reload]
                         [--host HOST] [--port PORT] [--log-level LEVEL] [--worker-port-base PORT]
+                        [--events/--no-events]
 ```
 
 | Option | Default | Effect |
@@ -280,6 +281,16 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `--port` | `8000` | public port |
 | `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker |
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology; a single process ignores it with a warning |
+| `--events/--no-events` | `--events` | one line per published event, at `--log-level` info or debug |
+
+Send a request and read the `event:` lines to see which listeners ran. An event's line comes when its last listener is done; the events published meanwhile are indented below it:
+
+```text
+event:    OrderCreated from orders → payments.charge 14 ms, inventory.reserve FAILED after 2 ms: KeyError at myapp/inventory/__init__.py:18
+event:      PaymentReceived from payments → nobody listens
+```
+
+`nobody listens`: no imported file has a listener for it. `saved in the outbox for payments.charge`: the delivery follows the commit and prints `OrderCreated from the outbox → ...`. `sent to the shm broker`: the line continues in the output of the worker that receives it, `[payments] event: OrderCreated from the broker → ...`. The lines never hold the content of an event or the text of an exception.
 
 `dev` and `run` work from any directory inside the project: the nearest `pyproject.toml` going up names the root the app is imported from. From the directory above it they exit 1 with `... is a project directory, not the package ...`; `cd` into the project.
 Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.

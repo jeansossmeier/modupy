@@ -323,6 +323,13 @@ $ curl -sX POST localhost:8000/orders \
 
 The order fanned out through events: `payments` charged it and published `PaymentReceived`, which marked it fulfilled, while `inventory` reserved the stock.
 
+Start it with `modulith dev myapp.main:app` instead of `uvicorn`, and the terminal says so, one line per event, with what failed and how long each listener took:
+
+```text
+event:    OrderCreated from orders → inventory.reserve 2 ms, payments.charge 14 ms
+event:      PaymentReceived from payments → orders.on_payment 1 ms
+```
+
 ```bash
 $ curl -s localhost:8000/orders/ord-1/fulfilment
 {"order_id":"ord-1","fulfilled":true}
@@ -670,7 +677,7 @@ Every single-value setting under `[tool.modulith]` can also come from an environ
 | `modulith init myapp` | writes the quickstart project, with its tests, a `.gitignore` and the AI skill, into a new `myapp` directory, or with `.` into the current one; `--empty` without the sample modules, `--install` with a ready `.venv`, `--ci github` with a CI workflow | starting a project |
 | `modulith add module billing` | adds a module with a router and its test, and mounts the router in `main.py` | growing a project |
 | `modulith skill install` | copies the modupy skill for AI coding assistants into `.claude/skills` and `.agents/skills` | starting a project, and after each upgrade |
-| `modulith dev myapp.main:app` | runs with auto-reload, also with `--topology processes`, and prints boundary warnings at startup | local development |
+| `modulith dev myapp.main:app` | runs with auto-reload, also with `--topology processes`, prints boundary warnings at startup, and one line per published event: which listeners ran, how long they took, what failed (`--no-events` turns that off) | local development |
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
 | `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module; `--json` for scripts | CI, and AI agents |
 | `modulith info` | shows the detected package, modules and settings; `--json` for scripts | finding your way |

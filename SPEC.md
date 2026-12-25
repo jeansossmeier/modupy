@@ -1213,7 +1213,7 @@ modulith_isolated_timeout = "120"
 modulith init NAME [DIR] [--empty] [--skill/--no-skill] [--install] [--ci=github]
 modulith add module NAME
 modulith skill install [--user] [--dir=PATH]
-modulith dev APP_MODULE [--topology=single|processes] [--isolate=MODULE] [--reload/--no-reload] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT]
+modulith dev APP_MODULE [--topology=single|processes] [--isolate=MODULE] [--reload/--no-reload] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT] [--events/--no-events]
 modulith run APP_MODULE [--topology=single|processes] [--workers=JSON] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT]
 modulith verify [--mode=strict|ratchet] [--baseline=PATH] [--update-baseline] [--fail-on-warnings] [--json]
 modulith docs [--output-dir=DIR]
@@ -1274,6 +1274,7 @@ With `--json`, stdout holds exactly one JSON document, or nothing when the comma
 - Prints the discovered module list at startup
 - Runs the boundary verifier at startup and echoes violations as **non-fatal warnings** on stderr — the "warnings in dev, hard checks via `modulith verify` in CI" promise of [§3.2](#32-defaults-so-good-you-dont-change-them). A dev server must start even when the project is half-configured, so a failing check downgrades to a note; it never blocks the launch
 - Shows a friendly banner with topology and detected adapters
+- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
 - Under `--topology=processes`, restarts every worker when a Python file of the project changes (uvicorn's reloader watches one process only). Code that does not import stops the workers, prints the error, and waits for the next change
 
 **It is not a different way to run the app; it's a nicer way.** Users with muscle memory for `uvicorn` keep using `uvicorn`. The CLI is a progressive enhancement.
@@ -1469,6 +1470,8 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `__main__.py` | ✅ | `python -m modulith`, the same entry point as the `modulith` command |
 | `_claims.py` | ✅ | Claim strategies (`lease`, `advisory_lock`, `none`) and the store capabilities the outbox sweep checks for |
 | `_health_failures.py` | ✅ | Broker-operation failures that hold a consumer's health at `degraded` |
+| `_dev_events.py` | ✅ | The event log of `modulith dev`: one line per published event |
+| `_terminal.py` | ✅ | Prints marks such as ✓ where the output is not UTF-8 |
 | `_error_text.py` | ✅ | Listener and store errors as one line: safe to store in any database, without secrets |
 | `_shutdown.py` | ✅ | Bounded cancellation for consumer shutdown |
 | `_starter.py` | ✅ | `modulith init`: the starter project, the quickstart example file for file; `modulith add module`: a new module |
