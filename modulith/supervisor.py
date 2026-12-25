@@ -1180,6 +1180,8 @@ async def _serve_uvicorn(
     exiting = asyncio.create_task(exit_on(restart)) if restart is not None else None
     try:
         await server.serve()
+        if not server.started and server.lifespan.should_exit:
+            raise SystemExit(3)  # older uvicorn returns as if the server had run
     except SystemExit as exc:
         # uvicorn exits 3 for a failed bind and for a failed app startup alike,
         # and older versions 1; a port still in use afterwards says which one it was.
