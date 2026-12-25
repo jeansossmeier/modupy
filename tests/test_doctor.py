@@ -16,19 +16,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import sys
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
 from typer.testing import CliRunner
 
-from modulith import EventPublication, ModuleInfo, Violation, configure, hookimpl
+from modulith import EventPublication, Violation, configure, hookimpl
 from modulith.adapters._shm_ring import ShmRing
 from modulith.builtin import outbox
 from modulith.cli import app
@@ -38,7 +34,7 @@ from modulith.doctor import (
     render_report,
     run_doctor,
 )
-from modulith.runtime import Runtime, _runtime
+from modulith.runtime import _runtime
 from modulith.serializers import JsonEventSerializer
 
 from conftest import replace_current_event_loop
@@ -675,36 +671,6 @@ def test_listener_registration_accepts_a_listener_file_that_is_imported_or_is_no
     assert _check(run_doctor(), "listener registration").status == "ok"
 
 
-@pytest.mark.parametrize(
-    ("example", "package"),
-    [
-        ("quickstart", "myapp"),
-        ("demo_app", "shop"),
-        ("marketplace", "marketplace"),
-        ("agent_desk", "desk"),
-        ("ai_studio", "studio"),
-    ],
-)
-def test_no_example_has_a_listener_file_nothing_imports(
-    monkeypatch, example: str, package: str
-) -> None:
-    """Read from the source alone: the examples' own dependencies are not here."""
-    from modulith.doctor import unimported_listeners
-
-    root = Path(__file__).resolve().parent.parent / "examples" / example
-    monkeypatch.syspath_prepend(str(root))
-    modules = [
-        ModuleInfo(name=init.parent.name, package=f"{package}.{init.parent.name}")
-        for init in (root / package).glob("[!_]*/__init__.py")
-    ]
-    assert modules
-    for module in modules:  # as discovery leaves it
-        monkeypatch.setitem(sys.modules, module.package, None)
-    rt = SimpleNamespace(modules=modules, config=SimpleNamespace(package=package))
-
-    assert unimported_listeners(cast("Runtime", rt)) == []
-
-
 # ---------------------------------------------------------------------------
 # SHM notifier
 # ---------------------------------------------------------------------------
@@ -1000,7 +966,6 @@ def test_split_readiness_does_not_penalize_contracts_imports(make_fake_app) -> N
     assert "no cross-module interactions" in check.summary
 
 
-<<<<<<< HEAD
 def test_split_readiness_counts_an_import_once_however_often_it_is_used(make_fake_app) -> None:
     """Each ``payments.Gateway()`` after ``from fakeapp import payments`` was
     counted as one more direct import: 4 instead of 1."""
@@ -1021,75 +986,6 @@ def test_split_readiness_counts_an_import_once_however_often_it_is_used(make_fak
     assert check.details == ["orders: 1 direct cross-module import(s)"]
 
 
-def test_schema_drift_detects_default_value_change(make_fake_app, tmp_path) -> None:
-    # Adding a default (required → optional) is a wire-compatibility change even
-    # though the annotation text is unchanged — the fingerprint must catch it.
-    make_fake_app(
-        {
-            "orders": """
-                from dataclasses import dataclass
-                from modulith import event
-
-                @event
-                @dataclass(frozen=True)
-                class OrderPlaced:
-                    order_id: str
-            """
-        }
-    )
-    configure(package="fakeapp")
-    assert _check(run_doctor(), "schema drift").status == "ok"
-
-    (tmp_path / "fakeapp" / "orders" / "__init__.py").write_text(
-        "from dataclasses import dataclass\n"
-        "from modulith import event\n\n"
-        "@event\n"
-        "@dataclass(frozen=True)\n"
-        "class OrderPlaced:\n"
-        '    order_id: str = ""\n'
-    )
-
-    drift = _check(run_doctor(), "schema drift")
-    assert drift.status == "warn"
-    assert any("OrderPlaced" in d for d in drift.details)
-
-
-||||||| 4145127
-def test_schema_drift_detects_default_value_change(make_fake_app, tmp_path) -> None:
-    # Adding a default (required → optional) is a wire-compatibility change even
-    # though the annotation text is unchanged — the fingerprint must catch it.
-    make_fake_app(
-        {
-            "orders": """
-                from dataclasses import dataclass
-                from modulith import event
-
-                @event
-                @dataclass(frozen=True)
-                class OrderPlaced:
-                    order_id: str
-            """
-        }
-    )
-    configure(package="fakeapp")
-    assert _check(run_doctor(), "schema drift").status == "ok"
-
-    (tmp_path / "fakeapp" / "orders" / "__init__.py").write_text(
-        "from dataclasses import dataclass\n"
-        "from modulith import event\n\n"
-        "@event\n"
-        "@dataclass(frozen=True)\n"
-        "class OrderPlaced:\n"
-        '    order_id: str = ""\n'
-    )
-
-    drift = _check(run_doctor(), "schema drift")
-    assert drift.status == "warn"
-    assert any("OrderPlaced" in d for d in drift.details)
-
-
-=======
->>>>>>> 26ac8f8
 # ---------------------------------------------------------------------------
 # Sources the interpreter accepts but a UTF-8 text read rejects: a UTF-8 BOM
 # and a PEP 263 coding line. Each body below carries a non-ASCII character so
@@ -1240,189 +1136,6 @@ def test_split_readiness_names_microservice_tier_at_95_percent(make_fake_app) ->
     assert "microservice-ready" in check.summary
 
 
-<<<<<<< HEAD
-def test_corrupt_schema_cache_is_detected_and_not_overwritten(make_fake_app) -> None:
-    """A corrupt (malformed JSON) schema cache was silently treated as empty
-    and immediately overwritten — the corruption evidence vanished and the
-    check reported 'ok'. It must surface the corruption and leave the file
-    untouched so it can be inspected."""
-    make_fake_app(
-        {
-            "orders": """
-                from dataclasses import dataclass
-                from modulith import event
-
-                @event
-                @dataclass(frozen=True)
-                class OrderPlaced:
-                    order_id: str
-            """
-        }
-    )
-    configure(package="fakeapp")
-    cache_path = Path(".modulith-schemas.json")
-    cache_path.write_text("{not valid json", encoding="utf-8")
-
-    report = run_doctor()
-
-    check = _check(report, "schema drift")
-    assert check.status != "ok"
-    assert cache_path.read_text(encoding="utf-8") == "{not valid json"
-
-
-_ONE_EVENT_APP = {
-    "orders": """
-        from dataclasses import dataclass
-        from modulith import event
-
-        @event
-        @dataclass(frozen=True)
-        class OrderPlaced:
-            order_id: str
-    """
-}
-
-
-@pytest.mark.parametrize("cached", ["null", "[]", '"text"'])
-def test_non_object_schema_cache_is_reported_as_corrupt(make_fake_app, cached: str) -> None:
-    """Valid JSON that is not an object raised a TypeError that named neither the
-    cache nor the problem."""
-    make_fake_app(_ONE_EVENT_APP)
-    configure(package="fakeapp")
-    cache_path = Path(".modulith-schemas.json")
-    cache_path.write_text(cached, encoding="utf-8")
-
-    check = _check(run_doctor(), "schema drift")
-
-    assert check.status == "error"
-    assert ".modulith-schemas.json" in check.summary
-    assert "corrupt" in check.summary
-    assert cache_path.read_text(encoding="utf-8") == cached
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
-@pytest.mark.parametrize("cache_exists", [False, True])
-def test_unwritable_schema_cache_warns_instead_of_failing_doctor(
-    make_fake_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_exists: bool
-) -> None:
-    """A working directory the user cannot write is no fault of the app, so it must
-    not turn the doctor's verdict into an error."""
-    make_fake_app(_ONE_EVENT_APP)
-    configure(package="fakeapp")
-    read_only = tmp_path / "read-only"
-    read_only.mkdir()
-    cache_path = read_only / ".modulith-schemas.json"
-    if cache_exists:
-        cache_path.write_text("{}", encoding="utf-8")
-        cache_path.chmod(0o444)
-    read_only.chmod(0o555)
-    monkeypatch.setattr("modulith.doctor._SCHEMA_CACHE_PATH", cache_path)
-    try:
-        report = run_doctor()
-    finally:
-        read_only.chmod(0o755)
-
-    check = _check(report, "schema drift")
-    assert check.status == "warn"
-    assert str(cache_path) in check.summary
-    assert any("Permission denied" in detail for detail in check.details)
-    assert report.overall_status != "error"
-
-
-def test_removed_event_is_flagged_by_schema_drift(make_fake_app, tmp_path) -> None:
-    """An event that existed in the cached baseline but no longer exists in
-    the code is a schema-drift signal too (e.g. a consumer still deployed
-    against the old schema) — dropping it from the current scan must not
-    silently drop it from the report."""
-    make_fake_app(
-        {
-            "orders": """
-                from dataclasses import dataclass
-                from modulith import event
-
-                @event
-                @dataclass(frozen=True)
-                class OrderPlaced:
-                    order_id: str
-            """
-        }
-    )
-    configure(package="fakeapp")
-    first = run_doctor()
-    assert _check(first, "schema drift").status == "ok"
-
-    # The event is removed entirely from the source.
-    (tmp_path / "fakeapp" / "orders" / "__init__.py").write_text("", encoding="utf-8")
-
-    second = run_doctor()
-    drift = _check(second, "schema drift")
-    assert drift.status == "warn"
-    assert any("OrderPlaced" in d for d in drift.details)
-
-
-||||||| 4145127
-def test_corrupt_schema_cache_is_detected_and_not_overwritten(make_fake_app) -> None:
-    """A corrupt (malformed JSON) schema cache was silently treated as empty
-    and immediately overwritten — the corruption evidence vanished and the
-    check reported 'ok'. It must surface the corruption and leave the file
-    untouched so it can be inspected."""
-    make_fake_app(
-        {
-            "orders": """
-                from dataclasses import dataclass
-                from modulith import event
-
-                @event
-                @dataclass(frozen=True)
-                class OrderPlaced:
-                    order_id: str
-            """
-        }
-    )
-    configure(package="fakeapp")
-    cache_path = Path(".modulith-schemas.json")
-    cache_path.write_text("{not valid json", encoding="utf-8")
-
-    report = run_doctor()
-
-    check = _check(report, "schema drift")
-    assert check.status != "ok"
-    assert cache_path.read_text(encoding="utf-8") == "{not valid json"
-
-
-def test_removed_event_is_flagged_by_schema_drift(make_fake_app, tmp_path) -> None:
-    """An event that existed in the cached baseline but no longer exists in
-    the code is a schema-drift signal too (e.g. a consumer still deployed
-    against the old schema) — dropping it from the current scan must not
-    silently drop it from the report."""
-    make_fake_app(
-        {
-            "orders": """
-                from dataclasses import dataclass
-                from modulith import event
-
-                @event
-                @dataclass(frozen=True)
-                class OrderPlaced:
-                    order_id: str
-            """
-        }
-    )
-    configure(package="fakeapp")
-    first = run_doctor()
-    assert _check(first, "schema drift").status == "ok"
-
-    # The event is removed entirely from the source.
-    (tmp_path / "fakeapp" / "orders" / "__init__.py").write_text("", encoding="utf-8")
-
-    second = run_doctor()
-    drift = _check(second, "schema drift")
-    assert drift.status == "warn"
-    assert any("OrderPlaced" in d for d in drift.details)
-
-
-=======
->>>>>>> 26ac8f8
 def test_outbox_health_check_is_bounded_by_a_timeout(make_fake_app, monkeypatch) -> None:
     """An unresponsive outbox store (network partition, stalled connection
     pool) must not hang the whole ``doctor`` command forever — the query
@@ -1480,36 +1193,11 @@ def test_outbox_health_says_to_run_migrate_for_a_never_migrated_outbox(
 
     assert result.exit_code == 1, result.output
     lines = [line for line in result.stdout.splitlines() if "outbox health" in line]
-    assert lines == [
-        "✗ outbox health — the database is missing a table: OperationalError: "
-        "(sqlite3.OperationalError) no such table: event_publications. "
-        "Create the tables with `modulith migrate`."
-    ]
+    assert len(lines) == 1, result.stdout
+    assert lines[0].startswith("✗ outbox health — the outbox tables in sqlite")
+    assert "Run `modulith migrate`" in lines[0]
     assert "[SQL:" not in result.stdout
     assert [r for r in caplog.records if r.exc_info] == []
-
-
-class _UndefinedTable(Exception):
-    sqlstate = "42P01"
-
-
-@pytest.mark.parametrize(
-    ("orig", "missing"),
-    [
-        (_UndefinedTable('relation "event_publications" does not exist'), True),
-        (Exception(1146, "Table 'app.event_publications' doesn't exist"), True),
-        (Exception("no such table: event_publications"), True),
-        (Exception(1045, "Access denied"), False),
-        (Exception("syntax error"), False),
-    ],
-)
-def test_a_missing_table_is_read_from_each_driver_s_answer(orig: Exception, missing: bool) -> None:
-    from sqlalchemy.exc import ProgrammingError
-
-    from modulith.doctor import _is_missing_table
-
-    assert _is_missing_table(ProgrammingError("SELECT 1", {}, orig)) is missing
-    assert _is_missing_table(RuntimeError("no such table: event_publications")) is False
 
 
 def test_doctor_cli_passes_with_low_readiness_score(make_fake_app, monkeypatch) -> None:

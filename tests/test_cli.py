@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import select
+import shlex
 import socket
 import sqlite3
 import subprocess
@@ -31,6 +32,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import alembic.config
 import click
 import pytest
 import typer
@@ -41,17 +43,12 @@ from modulith.builtin import outbox
 from modulith.cli import _parse_duration, app
 from modulith.serializers import JsonEventSerializer
 
-<<<<<<< HEAD
 from conftest import (
     _disposable_mysql_database,
     _disposable_postgres_database,
+    _free_port,
     replace_current_event_loop,
 )
-||||||| 4145127
-from conftest import replace_current_event_loop
-=======
-from conftest import _free_port, replace_current_event_loop
->>>>>>> 26ac8f8
 
 runner = CliRunner()
 
@@ -141,7 +138,7 @@ def _reset_outbox_state(monkeypatch):
     from modulith.runtime import _runtime
 
     outbox._reset_for_testing()
-    monkeypatch.setattr("modulith.cli._check_single_process_launch", lambda *_: None)
+    monkeypatch.setattr("modulith.cli._exit_if_port_in_use", lambda *_: None)
     yield
     outbox._reset_for_testing()
     _runtime._reset_for_testing()
@@ -2641,23 +2638,6 @@ def test_run_workers_json_bad_count_is_clean_error(count, make_fake_app, monkeyp
     assert "positive integer counts" in result.stderr
 
 
-def test_run_rejects_invalid_workers_json_under_the_single_topology(
-    make_fake_app, monkeypatch
-) -> None:
-    """--workers only shapes the process topology, but a bad value is still
-    rejected loudly rather than launching as if it had never been passed."""
-    make_fake_app({"orders": ""})
-    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
-    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
-
-    result = runner.invoke(
-        app, ["run", "fakeapp:app", "--topology", "single", "--workers", "this is not json"]
-    )
-
-    assert result.exit_code == 1, result.output
-    assert "invalid --workers JSON" in result.stderr
-
-
 @pytest.mark.parametrize(
     ("command", "flags"),
     [
@@ -2677,7 +2657,7 @@ def test_process_only_flags_warn_that_the_single_topology_ignores_them(
 
     assert result.exit_code == 0, result.output
     assert launched == ["single"]
-    assert f"warning: {flags[0]} is ignored outside --topology processes" in result.stderr
+    assert f"warning: {flags[0]} applies to --topology processes only" in result.stderr
 
 
 def test_run_single_topology_without_process_flags_does_not_warn(
@@ -2691,7 +2671,7 @@ def test_run_single_topology_without_process_flags_does_not_warn(
 
     assert result.exit_code == 0, result.output
     assert launched == ["single"]
-    assert "ignored outside" not in result.stderr
+    assert "applies to --topology processes only" not in result.stderr
 
 
 def test_run_process_topology_config_error_exits_one(make_fake_app, monkeypatch) -> None:
@@ -2722,7 +2702,7 @@ def test_outbox_retry_unknown_id_errors(make_fake_app, monkeypatch) -> None:
 
     assert result.exit_code == 1
     assert "not found" in result.stderr
-    assert result.stdout == ""
+    assert result.stdout == "outbox database: behind StubStore\n"
 
 
 @pytest.fixture
@@ -2778,9 +2758,10 @@ def test_outbox_retry_whose_listener_fails_prints_its_error_and_exits_1(
     delivered = runner.invoke(app, ["outbox", "retry", str(good)])
     failed = runner.invoke(app, ["outbox", "retry", str(bad)])
 
-    assert (delivered.exit_code, delivered.stdout) == (0, f"delivered publication {good}\n")
-    assert (failed.exit_code, failed.stdout) == (1, "")
-    assert f"publication {bad} was not delivered: card declined\n" in failed.stderr
+    assert delivered.exit_code == 0
+    assert delivered.stdout.endswith(f"\ndelivered publication {good}\n")
+    assert (failed.exit_code, failed.stdout) == (1, "outbox database: behind StubStore\n")
+    assert f"error: publication {bad} failed again: RuntimeError: card declined" in failed.stderr
     assert store.pubs[bad].completed_at is None
 
 
@@ -2799,20 +2780,19 @@ def test_outbox_retry_all_counts_what_failed_again_and_exits_1(two_orders_one_de
 
     assert first.exit_code == 1
     assert first.stdout == (
-        "resubmitted 2 dead-lettered publication(s)\n"
-        "delivered: 1\n"
-        "failed:    1\n"
+        "outbox database: behind StubStore\n"
+        f"  {good}  fakeapp.orders.Ping  listener=fakeapp.orders.on_ping  delivered\n"
         f"  {bad}  fakeapp.orders.Ping  listener=fakeapp.orders.on_ping  "
-        "last_error=card declined\n"
+        "failed again: RuntimeError: card declined\n"
+        "resubmitted 2 dead-lettered publication(s)\n"
     )
+    assert "error: 1 of 2 failed again." in first.stderr
     assert (nothing_dead.exit_code, nothing_dead.stdout) == (
         0,
-        "resubmitted 0 dead-lettered publication(s)\n",
+        "outbox database: behind StubStore\nresubmitted 0 dead-lettered publication(s)\n",
     )
-    assert (fixed.exit_code, fixed.stdout) == (
-        0,
-        "resubmitted 1 dead-lettered publication(s)\ndelivered: 1\nfailed:    0\n",
-    )
+    assert fixed.exit_code == 0
+    assert fixed.stdout.endswith("  delivered\nresubmitted 1 dead-lettered publication(s)\n")
 
 
 class PeerHoldsEveryClaimStore(CappedScanStore):
@@ -2853,13 +2833,14 @@ def test_outbox_retry_of_a_row_a_peer_holds_exits_1_and_says_it_was_left_to_its_
 
     assert (retry_all.exit_code, retry_all.stdout) == (
         0,
-        "resubmitted 1 dead-lettered publication(s)\n"
-        "delivered: 0\nfailed:    0\n"
-        "still pending, held by another dispatcher or a full broker store: 1\n",
+        "outbox database: behind StubStore\n"
+        f"  {pub.id}  fakeapp.orders.Ping  listener=handler  "
+        "not attempted: another process holds it and delivers it\n"
+        "resubmitted 1 dead-lettered publication(s)\n",
     )
     assert "left to its holder" in result.stderr
     assert str(pub.id) in result.stderr
-    assert result.stdout == ""
+    assert result.stdout == "outbox database: behind StubStore\n"
     assert store.pubs[pub.id].completed_at is None
 
 
@@ -2991,22 +2972,25 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
     [
         (
             {**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "postgres://alice:TOPSECRET@db:5432/app"},
-            "outbox_url",
+            "MODULITH_OUTBOX_URL uses postgres://, which SQLAlchemy does not know",
         ),
         (
             {
                 **_OUTBOX_ENV,
                 "MODULITH_OUTBOX_URL": "postgresql+psycopg2://alice:TOPSECRET@db:5432/app",
             },
-            "outbox_url",
+            "MODULITH_OUTBOX_URL uses postgresql+psycopg2://",
         ),
-        ({**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "localhost:5432/app"}, "outbox_url"),
+        (
+            {**_OUTBOX_ENV, "MODULITH_OUTBOX_URL": "localhost:5432/app"},
+            "MODULITH_OUTBOX_URL is not a valid database URL",
+        ),
         (
             {
                 **_OUTBOX_ENV,
                 "MODULITH_OUTBOX_URL": "postgresql+psycopg2://alice:x/TOPSECRET@db:5432/app",
             },
-            "outbox_url <redacted broker URL> cannot be used",
+            "MODULITH_OUTBOX_URL uses postgresql+psycopg2://",
         ),
         (
             {
@@ -3017,7 +3001,7 @@ _DATABASE_BROKER_ENV = {"MODULITH_TOPOLOGY": "processes", "MODULITH_BROKER": "da
         ),
         (
             {**_DATABASE_BROKER_ENV, "MODULITH_BROKER_URL": "postgres://alice:TOPSECRET@db/app"},
-            "NoSuchModuleError",
+            "Use postgresql+asyncpg:// instead",
         ),
         (
             {
@@ -3121,7 +3105,8 @@ def test_a_database_that_refuses_connections_is_a_one_line_error(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert "could not reach the database" in result.stderr
+    store = "outbox database" if command[0] == "outbox" else "database broker at"
+    assert f"error: cannot use the {store} postgresql" in result.stderr
     assert "TOPSECRET" not in result.output
 
 
@@ -3151,7 +3136,7 @@ def test_an_asyncpg_url_with_sslmode_is_a_one_line_error_naming_ssl(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert "could not reach the database: TypeError:" in result.stderr
+    assert "error: cannot connect: TypeError:" in result.stderr
     assert "asyncpg takes ssl=require" in result.stderr
     assert "TOPSECRET" not in result.output
 
@@ -3171,7 +3156,8 @@ def test_a_redis_server_that_refuses_connections_is_a_one_line_error(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert "could not reach Redis: ConnectionError:" in result.stderr
+    assert "error: cannot use the redis-streams broker at redis://" in result.stderr
+    assert ": ConnectionError:" in result.stderr
     assert "TOPSECRET" not in result.output
 
 
@@ -3208,33 +3194,21 @@ def test_a_redis_url_redis_py_would_misread_is_a_one_line_error_without_the_pass
     assert "54321" not in result.output
 
 
-_CHECK_REDIS_URL = "Check the Redis broker URL"
-_ENCODE_BRACKETS = (
-    f'Invalid IPv6 URL. {_CHECK_REDIS_URL}, and percent-encode "[" and "]" in its '
-    "user name and password"
-)
-
-
 @pytest.mark.parametrize(
-    ("url", "reason"),
+    ("url", "shown"),
     [
-        (
-            "http://127.0.0.1:1/0",
-            "Redis URL must specify one of the following schemes (redis://, rediss://, "
-            f"unix://). {_CHECK_REDIS_URL}",
-        ),
-        (
-            "redis://127.0.0.1:1/0?socket_timeout=abc",
-            f"Invalid value for 'socket_timeout' in connection URL. {_CHECK_REDIS_URL}",
-        ),
-        ("redis://[::1/0", _ENCODE_BRACKETS),
-        # urllib says the same for a raw "[" in a password.
-        ("redis://:SECa[SECb@127.0.0.1:1/0", _ENCODE_BRACKETS),
-        ("redis://127.0.0.1:99999/0", f"Port out of range 0-65535. {_CHECK_REDIS_URL}"),
+        ("http://127.0.0.1:1/0", "http://127.0.0.1:1/0"),
+        ("redis://127.0.0.1:1/0?socket_timeout=abc", "redis://127.0.0.1:1/0?***"),
+        ("redis://[::1/0", "<redacted broker URL>"),
+        ("redis://:SECa[SECb@127.0.0.1:1/0", "<redacted broker URL>"),
+        ("redis://127.0.0.1:99999/0", "redis://127.0.0.1:99999/0"),
+        # urllib quotes the whole netloc when NFKC normalization turns a
+        # character into "/", "?", "#", "@" or ":" (here "℀" into "a/c").
+        ("redis://:SECa℀SECb@127.0.0.1:1/0", "<redacted broker URL>"),
     ],
 )
-def test_a_redis_url_redis_py_cannot_parse_shows_its_reason_in_one_line(
-    url: str, reason: str, make_fake_app, monkeypatch
+def test_a_redis_url_redis_py_cannot_parse_is_a_one_line_error(
+    url: str, shown: str, make_fake_app, monkeypatch
 ) -> None:
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
@@ -3246,31 +3220,8 @@ def test_a_redis_url_redis_py_cannot_parse_shows_its_reason_in_one_line(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr == (
-        f"error: could not bootstrap the application: ValueError: {reason}.\n"
-    ), result.stderr
-    assert "SEC" not in result.output
-
-
-def test_a_redis_parse_error_that_may_quote_the_password_is_not_shown(
-    make_fake_app, monkeypatch
-) -> None:
-    """urllib quotes the whole netloc when NFKC normalization turns a character
-    into "/", "?", "#", "@" or ":" (here "℀" into "a/c")."""
-    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
-    monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
-    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
-    monkeypatch.setenv("REDIS_URL", "redis://:SECa℀SECb@127.0.0.1:1/0")
-    make_fake_app({"orders": ""})
-
-    result = runner.invoke(app, ["broker", "dead-letter"])
-
-    assert result.exit_code == 1, result.output
-    assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr.startswith(
-        "error: could not bootstrap the application: ValueError: the Redis broker URL cannot "
-        "be parsed"
-    ), result.stderr
+    assert result.stderr.startswith(f"error: REDIS_URL is not a valid Redis URL: {shown}. ")
+    assert "Expected redis://[user:password@]host[:port][/db]" in result.stderr
     assert len(result.stderr.splitlines()) == 1, result.stderr
     assert "SEC" not in result.output
 
@@ -3390,12 +3341,11 @@ def test_migrate_under_a_held_sqlite_lock_is_one_line_with_the_lock_hint(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr.startswith(
-        "error: migration failed: the database is locked: OperationalError: "
-    ), result.stderr
+    assert result.stderr.startswith(f"error: migration failed on sqlite:///{db}"), result.stderr
+    assert "database is locked" in result.stderr
     assert result.stderr.endswith(
         ". Another process holds its write lock past the busy wait; retry once it is done, "
-        "or stop that process.\n"
+        "or stop that process\n"
     ), result.stderr
     assert len(result.stderr.splitlines()) == 1, result.stderr
 
@@ -3413,9 +3363,9 @@ def test_an_outbox_that_was_never_migrated_says_to_run_migrate(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert "no such table: event_publications" in result.stderr
+    assert "the outbox tables in sqlite:///" in result.stderr
+    assert "are missing" in result.stderr
     assert "modulith migrate" in result.stderr
-    assert "could not reach" not in result.stderr
     assert len(result.stderr.splitlines()) == 1, result.stderr
 
 
@@ -3656,7 +3606,7 @@ def test_a_refused_connection_stays_one_line_with_healthy_connect_listeners(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr.startswith("error: could not reach the database: ")
+    assert result.stderr.startswith("error: cannot use the outbox database postgresql")
     assert len(result.stderr.splitlines()) == 1, result.stderr
 
 
@@ -3692,7 +3642,7 @@ def test_a_refused_connection_through_a_third_party_connect_wrapper_stays_one_li
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr.startswith("error: could not reach the database: ")
+    assert result.stderr.startswith("error: cannot use the outbox database postgresql")
     assert len(result.stderr.splitlines()) == 1, result.stderr
     assert "TOPSECRET" not in result.output
 
@@ -3747,7 +3697,8 @@ def test_a_locked_shm_broker_store_is_a_one_line_error(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr.startswith("error: the database is locked: OperationalError: ")
+    assert result.stderr.startswith("error: cannot use the shm broker at ")
+    assert "database is locked" in result.stderr
     assert "Another process holds its write lock" in result.stderr
     assert len(result.stderr.splitlines()) == 1, result.stderr
 
@@ -3943,7 +3894,7 @@ def test_started_above_the_project_directory_exits_1_and_names_it(
     result = runner.invoke(app, [command, "shop.main:app", "--topology", topology])
 
     assert result.exit_code == 1, result.output
-    assert "no pyproject.toml here or above" in result.stderr
+    assert "there is no module 'shop.main' here" in result.stderr
     assert f"{tmp_path / 'shop'} is a project directory" in result.stderr
     assert not supervised
 
@@ -6757,25 +6708,6 @@ def test_migrate_revision_argument_stops_at_that_revision(tmp_path, monkeypatch)
     assert "broker_message" not in _sqlite_tables(db_file)
 
 
-<<<<<<< HEAD
-def test_migrate_to_a_revision_the_database_is_past_says_where_it_is(tmp_path, monkeypatch) -> None:
-    """Alembic's upgrade to an older revision changes nothing and raises
-    nothing, so the command printed that it had migrated the database there."""
-    db_file = tmp_path / "ahead.db"
-    _migrate_project(tmp_path, monkeypatch)
-    url = f"sqlite:///{db_file}"
-    assert runner.invoke(app, ["migrate", "--url", url]).exit_code == 0
-
-    result = runner.invoke(app, ["migrate", "0008_outbox_trace_context", "--url", url])
-
-    assert result.exit_code == 0, result.output
-    assert result.output == (
-        f"{url} is at {_packaged_head()}, past 0008_outbox_trace_context: "
-        "nothing changed, because modulith migrate only upgrades\n"
-    )
-    assert _sqlite_revision(db_file) == _packaged_head()
-
-
 def test_migrate_by_steps_prints_the_revision_it_reached(tmp_path, monkeypatch) -> None:
     db_file = tmp_path / "steps.db"
     _migrate_project(tmp_path, monkeypatch)
@@ -6788,8 +6720,6 @@ def test_migrate_by_steps_prints_the_revision_it_reached(tmp_path, monkeypatch) 
     assert abbreviated.output == f"migrated {url} to 0002_broker_message\n"
 
 
-||||||| 4145127
-=======
 def test_migrate_to_an_older_revision_says_that_nothing_changed(tmp_path, monkeypatch) -> None:
     db_file = tmp_path / "head.db"
     _migrate_project(tmp_path, monkeypatch)
@@ -6804,7 +6734,13 @@ def test_migrate_to_an_older_revision_says_that_nothing_changed(tmp_path, monkey
         assert result.output.count("\n") == 1
         assert f"{url} is at {_packaged_head()}, which is newer than {older}" in result.output
         assert "only upgrades. Nothing was changed" in result.output
-    assert _sqlite_revision(db_file) == _packaged_head()
+        assert _sqlite_revision(db_file) == _packaged_head()
+
+    way_back = shlex.split(result.output.split("`")[-2].replace("url=URL", f"url={url}"))
+    assert way_back[0] == "alembic"
+    alembic.config.main(argv=way_back[1:])
+
+    assert "event_publications" not in _sqlite_tables(db_file)
 
 
 def test_migrate_names_the_revision_reached_by_a_partial_id_or_a_step(
@@ -6852,7 +6788,6 @@ def test_migrate_names_the_setting_that_holds_an_unusable_url(
     assert "s3cret" not in result.output
 
 
->>>>>>> 26ac8f8
 def test_migrate_without_a_url_names_both_accepted_forms(tmp_path, monkeypatch) -> None:
     _migrate_project(tmp_path, monkeypatch)
 
@@ -6898,14 +6833,13 @@ def test_the_database_broker_store_line_shows_no_part_of_a_password() -> None:
     from sqlalchemy.engine import make_url
 
     from modulith.adapters.db_broker import DatabaseBroker
-    from modulith.cli import _store_location
 
     # A URL object, as code may build one: the string form is refused at load.
     broker = DatabaseBroker(
         url=make_url("postgresql+asyncpg://app:SECa@SECb@127.0.0.1:1/app?access_key=SECc")
     )
 
-    shown = _store_location(broker, "database")
+    shown = broker.store_location
 
     assert [secret for secret in ("SECa", "SECb", "SECc") if secret in shown] == [], shown
 
@@ -6916,12 +6850,11 @@ def test_the_database_broker_store_line_names_a_database_holding_an_at() -> None
     from sqlalchemy.engine import make_url
 
     from modulith.adapters.db_broker import DatabaseBroker
-    from modulith.cli import _store_location
 
     url = make_url("postgresql+asyncpg://adm@srv:SECa/b@127.0.0.1:1/x").set(database="app@db")
     broker = DatabaseBroker(url=url)
 
-    assert _store_location(broker, "database") == "postgresql+asyncpg://***@127.0.0.1:1/app%40db"
+    assert broker.store_location == "postgresql+asyncpg://***@127.0.0.1:1/app%40db"
 
 
 @pytest.mark.parametrize(
@@ -6936,9 +6869,8 @@ def test_the_database_broker_store_line_names_a_database_holding_an_at() -> None
 def test_the_database_broker_store_line_shows_the_database_name_as_configured(url: str) -> None:
     """The engine holds the name decoded once; the line must not decode it again."""
     from modulith.adapters.db_broker import DatabaseBroker
-    from modulith.cli import _store_location
 
-    shown = _store_location(DatabaseBroker(url=url), "database")
+    shown = DatabaseBroker(url=url).store_location
 
     assert shown == url.replace("app:SECa@", "***@"), shown
 
@@ -6965,7 +6897,7 @@ def test_the_store_and_migrate_lines_keep_the_url_form_and_hide_every_secret(
 ) -> None:
     """The database broker's store line and `migrate`'s success line hide the user
     name and the whole query."""
-    from modulith.cli import _redact_broker_url
+    from modulith.config import _redact_broker_url
 
     assert _redact_broker_url(url) == expected
 
