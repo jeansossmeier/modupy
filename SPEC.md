@@ -570,7 +570,7 @@ In `modulith/discovery.py`. Used only when no source names the package. The firs
 
 1. **The nearest caller** (`_detect_from_caller_stack`): use `sys._getframe()` to walk back from the modupy bootstrap call, skipping frames inside the `modulith` package, the stdlib and `__main__`. The first frame left names the application, by its top-level package, when it is in a package of the project: not a single file, not a test file (`test_*.py`, `*_test.py`, `conftest.py`, or anything under a top-level `tests` or `*_tests`), and not installed in site-packages. A framework that runs the publish itself, such as starlette for a background task, is therefore never taken for the application.
 
-2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported.
+2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported. While tests run, the pytest plugin makes this lookup, and the one for `[tool.modulith]`, start at the test file instead when pytest was started above the project, as in a monorepo.
 
 3. **The code already seen**: the module that registered the first queued listener, then the one defining the event being published, with the same conditions as the caller.
 
@@ -1145,7 +1145,7 @@ Ships bundled in the main distribution as `modulith/testing.py`, installed via t
 ```python
 # Per-test isolation (opt-in: request the fixture by name)
 def test_orders_publishes_correctly(modulith_app):
-    # Fresh runtime singleton; modules first imported here are dropped on teardown
+    # Fresh runtime singleton; an import in the test body gets a fresh copy of the module
     from myapp.orders import create_order
     asyncio.run(create_order("123"))
     assert modulith_app.published_events_of_type(OrderCreated) == [...]
@@ -1170,23 +1170,23 @@ Spring's Scenario abstraction. Builder pattern:
 class Scenario:
     def publish(event) -> Self
     def call(callable, *args, **kwargs) -> Self
-    def expect_event(type) -> Self
+    def expect_event(type) -> Self     # typed: within() returns that type
     def matching(predicate) -> Self
     def within(seconds: float) -> Any  # terminal: returns the matched event;
                                        # raises AssertionError when it never arrives
 ```
 
-`within()` is the terminal operation: it fires the trigger and polls for the expected event, with the trigger and the poll sharing one `seconds` budget. Handles the eventual-consistency dance — async listeners need awaiting in tests. Internally polls the published events list with timeout, no `asyncio.sleep` in user code.
+`within()` is the terminal operation: it fires the trigger and polls for the expected event, with the trigger and the poll sharing one `seconds` budget, which does not run while modulith bootstraps. A call after `within()` begins a new step that takes nothing over from the last; without a trigger of its own it looks at the events published since the last trigger. The `AssertionError` of a miss names the likely cause, the events published and the outcome of each delivery. A test that sets up a step and never runs it with `within()` fails. Handles the eventual-consistency dance — async listeners need awaiting in tests. Internally polls the published events list with timeout, no `asyncio.sleep` in user code.
 
 ### 11.3 Module-Isolated Tests
 
 Module isolation means a test runs against one module while the rest of the application is stubbed out, and the import state it changed is reset afterwards. The fixtures below do this in the test's own process; for the strictest isolation a test runs in a child process of its own ([§11.4](#114-subprocess-per-test-mode)).
 
-For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test and, on teardown, drops every module of the application package first imported during it: the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names. Third-party, stdlib and `modulith` modules stay loaded. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores `sys.modules` and the manifest registry on exit. Names are dotted module paths: `"myapp.orders"`, not `"orders"`.
+For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test. It also sets the loaded copy of the application aside, so that an import in the test body makes a fresh one, and puts it back afterwards. It keeps the loaded copy, and registers its listeners again, when the test already has objects of it: when the test's file or the file of one of its fixtures imports the application at the top, or a fixture that ran earlier did. It also keeps an application that cannot be imported twice in one process, such as one with SQLModel tables. The application is the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names, plus the project's modules that import it, such as a root-level `main.py`. Other modules stay loaded. The engine modulith builds from `outbox_url` does not pool its connections in such a test: a pooled connection can only be closed on the event loop that opened it, which is gone when the fixture ends. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores the project's modules and the manifest registry on exit. Libraries that the block imported first stay loaded, because some, such as SQLAlchemy, cannot be imported twice. Names are dotted module paths: `"myapp.orders"`, not `"orders"`. A name of `mock_modules` that is no module raises `ValueError`, unless the target's import uses it: a library that is not installed and a generated module can be mocked.
 
 ### 11.4 Subprocess-Per-Test Mode
 
-Activated via `@pytest.mark.modulith_isolated`. The plugin re-invokes pytest on that single test in a child process (an env-var guard prevents recursion) and synthesizes the test report from the child's exit code and the outcome the child records: a skipped or xfailed child stays skipped or xfailed, and a child that runs no test fails. Under pytest-rerunfailures the retries run inside the child, and the child's last attempt decides the outcome. A test in its own process shares no in-process state with the others (the runtime singleton, `sys.modules`, the manifest registry); state outside the interpreter, such as a database, files and ports, is still shared. Cost: a full interpreter + pytest startup per test — fine for integration tests, not for unit tests on save.
+Activated via `@pytest.mark.modulith_isolated`. The plugin re-invokes pytest on that single test in a child process (an env-var guard prevents recursion) and synthesizes the test report from the child's exit code and the outcome the child records: a skipped or xfailed child stays skipped or xfailed, and a child that runs no test fails. Under pytest-rerunfailures the retries run inside the child, and the child's last attempt decides the outcome. A test in its own process shares no in-process state with the others (the runtime singleton, `sys.modules`, the manifest registry); state outside the interpreter, such as a database, files and ports, is still shared. The child gets the options of the run, from ini `addopts`, `PYTEST_ADDOPTS` and the command line, except those that belong to the run as a whole: the cache-backed ones, `--strict-config`, report and log files, `--basetemp`, coverage and pytest-xdist's workers. Coverage does not measure it, so code that only isolated tests reach counts as not covered. With `-s`, `--pdb` or `--trace` the child has pytest's own terminal, and no time limit when that is interactive. Cost: a full interpreter + pytest startup per test — fine for integration tests, not for unit tests on save.
 
 Each isolated subprocess is bounded by the `modulith_isolated_timeout` ini option (seconds, default `300`): a hung child is killed and reported as a failure of that one test — with its captured stdout/stderr — instead of blocking the suite forever. Tune it in pytest configuration, e.g.:
 
@@ -1458,6 +1458,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `_inspect.py` | ✅ | The subprocess `modulith run` bootstraps the application in under the process topology, so the supervisor imports no application module |
 | `proxy.py` | ✅ | Reverse proxy (Phase 3) |
 | `testing.py` | ✅ | pytest plugin entry points (Phase 2) |
+| `_test_modules.py` | ✅ | Internal: which copy of the application's modules a `modulith_app` test gets |
 | `__main__.py` | ✅ | `python -m modulith`, the same entry point as the `modulith` command |
 | `_claims.py` | ✅ | Claim strategies (`lease`, `advisory_lock`, `none`) and the store capabilities the outbox sweep checks for |
 | `_health_failures.py` | ✅ | Broker-operation failures that hold a consumer's health at `degraded` |

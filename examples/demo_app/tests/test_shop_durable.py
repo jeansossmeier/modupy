@@ -4,15 +4,6 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-# aiosqlite, alembic.command, sqlalchemy.ext.asyncio and sqlalchemy.orm stay at
-# module scope on purpose: modulith_app drops every module first imported
-# during a test. SQLAlchemy cannot be re-imported once its compiled extensions
-# are dropped, and the outbox's after-commit hook binds to the Session class of
-# its first import.
-import aiosqlite  # noqa: F401
-import alembic.command  # noqa: F401
-import sqlalchemy.ext.asyncio
-import sqlalchemy.orm  # noqa: F401
 from fastapi.testclient import TestClient
 from modulith.testing import ModulithTestApp
 from pytest import MonkeyPatch

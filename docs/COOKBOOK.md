@@ -1225,17 +1225,22 @@ point and loads in any pytest run where `modupy` is installed — the
 registration. Disable it in an unrelated suite with `pytest -p
 no:modulith`.
 
-`pip install 'modupy[test]'` brings `pytest` and `pytest-asyncio`. Two settings
-finish the setup: `pythonpath = ["."]` lets your tests import your package, and
+`pip install 'modupy[test]'` brings `pytest` and `pytest-asyncio`. Three settings
+finish the setup: `pythonpath = ["."]` lets your tests import your package,
 `asyncio_mode = "auto"` lets pytest-asyncio run the `async def` test below
-without a marker:
+without a marker, and `asyncio_default_fixture_loop_scope` silences the warning it
+prints when that is unset:
 
 ```toml
 # pyproject.toml
 [tool.pytest.ini_options]
 pythonpath = ["."]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 ```
+
+You can start pytest above the project too, as an editor does in a monorepo: the
+tests read `[tool.modulith]` from the `pyproject.toml` of the project they are in.
 
 Capture and assert directly with the `modulith_app` fixture:
 
@@ -1265,17 +1270,37 @@ def test_order_flow(scenario):
     )
 ```
 
-The imports sit inside the tests because each test gets a fresh copy of your
-modules. A module-scope import of a module with `@listener` functions registers
-them before the fixture resets the runtime, so the test runs without them; if
-its manifest declares them, boot fails with "not registered against the event
-bus: is it decorated with @listener?", although it is.
+The imports sit inside the tests so that each test gets a fresh copy of your
+modules, with empty in-memory state. Importing the application at the top of a
+test file or in `conftest.py`, as in FastAPI's own docs, works beside such tests
+in any order: the tests that do share the loaded copy, listeners included, so
+module-level state carries over from one to the next. The `configure()` values
+that copy set at import do not apply under `modulith_app` and `scenario`, which
+start every test with an unconfigured runtime.
 
 `.within()` is the terminal step: it fires the trigger, then polls the captured
 events for a match, raising `AssertionError` on a miss (never a bare
-`TimeoutError`). For tests that need full process isolation (import-time state,
-module reloading), mark them `@pytest.mark.modulith_isolated` to run in a
-subprocess.
+`TimeoutError`). The time modulith needs to start is not counted. The failure
+says what happened instead:
+
+```text
+AssertionError: expected event StockReserved not seen within 2s
+likely cause: myapp.inventory.reserve_stock failed on OrderPlaced(order_id='o-1') with KeyError: 'sku'
+events published:
+  OrderPlaced(order_id='o-1')
+    -> myapp.inventory.reserve_stock: failed with KeyError: 'sku'
+```
+
+One `scenario` runs as many steps as you need, each ending in `.within()` and
+none taking over the trigger or the filter of the one before. A step without a
+trigger, `scenario.expect_event(ReceiptSent).within(2)`, looks at what the last
+trigger published. A test that leaves out `.within()` fails.
+
+For tests that need full process isolation (import-time state, module
+reloading), mark them `@pytest.mark.modulith_isolated` to run in a subprocess,
+with the same pytest options as the rest. To stop at a `breakpoint()` in one, run
+pytest with `-s`. pytest-cov does not measure these tests, so code that only they
+reach counts as not covered.
 
 ---
 

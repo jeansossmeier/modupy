@@ -52,7 +52,7 @@ Always:
 - **Re-export `router` from the module's `__init__.py`, declare its paths without the module prefix, and mount it in `main.py` at `/<module>`**: a module's own process serves exactly `myapp.<module>.router` under `/<module>`, so the URLs stay the same in every topology.
 - **Set `package` under `[tool.modulith]`**: without it the running app takes the package of the code that first calls `publish()`, which in a test can be the test file.
 - **Write listeners that are safe to run twice**: the outbox and the brokers deliver at least once.
-- **In tests, request `scenario` or `modulith_app` and import application code inside the test function**: the fixtures reset the runtime and re-import your modules, and a top-level import registers listeners the reset then drops.
+- **In tests, request `scenario` or `modulith_app` and import application code inside the test function**: the test then gets a fresh runtime and fresh modules (`ord-1` every time). Existing tests that import the app at the top of the file keep working beside it; they share one copy, in-memory state included.
 - **Keep shared infrastructure that is not business logic** (database engine, settings, an auth dependency) **in a plain file at the package root**, such as `myapp/db.py`: it is not a module, every module may import it, and each process builds its own.
 
 ## Start a new project
@@ -206,7 +206,7 @@ def test_posting_an_order(modulith_app: ModulithTestApp) -> None:
     assert client.get("/orders/ord-1/fulfilment").status_code == 200
 ```
 
-`.call(fn, *args)` runs your function, `.publish(event)` publishes from the test, `.matching(predicate)` filters, and a miss raises `AssertionError: expected event PaymentReceived not seen within 2s`.
+`.call(fn, *args)` runs your function, `.publish(event)` publishes from the test, `.matching(predicate)` filters, and a miss raises `AssertionError: expected event PaymentReceived not seen within 2s` with the likely cause, every event published and what became of it in each listener.
 
 ## Which reference to open
 

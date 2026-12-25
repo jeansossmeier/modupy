@@ -446,7 +446,9 @@ def test_an_order_gets_paid(scenario: Scenario) -> None:
     assert payment.order_id == "ord-1"
 ```
 
-Save it under `tests/`; the imports sit inside the test because each test gets a fresh copy of your modules.
+Save it under `tests/`.
+Imports inside the test give it a fresh copy of your modules, so its first order is always `ord-1`.
+Imports at the top of the file, as in any FastAPI test, work beside it; such tests share one copy, so `ord-2` follows `ord-1`.
 
 ```bash
 pip install pytest httpx2

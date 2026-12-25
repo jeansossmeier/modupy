@@ -21,7 +21,7 @@ import math
 import os
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -713,11 +713,23 @@ def _resolve_subtable(key: str, *, already_mapped: set[str]) -> str | None:
     return None
 
 
-def _find_pyproject() -> Path | None:
-    """Walk up from cwd looking for pyproject.toml. Returns first match."""
-    current = Path.cwd()
-    for parent in (current, *current.parents):
-        candidate = parent / "pyproject.toml"
+# Set by the pytest plugin while the tests belong to another project than the
+# directory pytest was started in: that directory, and the one to search instead.
+_test_project: tuple[Path, Path] | None = None
+
+
+def _directories_to_search() -> list[Path]:
+    """Where a pyproject.toml can be: the working directory and those above it."""
+    start = Path.cwd()
+    if _test_project is not None and start == _test_project[0]:
+        start = _test_project[1]
+    return [start, *start.parents]
+
+
+def _find_pyproject(directories: Iterable[Path] | None = None) -> Path | None:
+    """The first pyproject.toml in *directories* (default: up from cwd)."""
+    for directory in directories or _directories_to_search():
+        candidate = directory / "pyproject.toml"
         if candidate.is_file():
             return candidate
     return None

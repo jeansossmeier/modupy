@@ -230,7 +230,7 @@ async def generate(prompt: str) -> str:
 ```
 
 - Validate the variable at import, so a typo (`hnag`) stops the start instead of silently running without a fault.
-- In tests, set the variable with `monkeypatch.setenv(...)`, then import the module inside the test; `modulith_app` re-imports your modules every test, so each test can choose its fault ([testing.md](testing.md)):
+- In tests, set the variable with `monkeypatch.setenv(...)`, then import the module inside the test, not at the top of the file; `modulith_app` runs your modules again for each such test, so each one can choose its fault ([testing.md](testing.md)):
 
 ```python
 def test_a_hung_model_call_fails_the_publisher_in_one_process(

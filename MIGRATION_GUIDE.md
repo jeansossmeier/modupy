@@ -665,7 +665,9 @@ loop's executor.
 
 **"Tests are flaky after adding modupy."** Request the `modulith_app` fixture
 in the flaky tests: it gives each test a fresh modupy runtime and resets it
-afterwards. Any install of modupy registers the pytest plugin, but a fixture
+afterwards. Import your application inside those tests to also give each one a
+fresh copy of its modules and their in-memory state; your existing tests can
+keep importing it at the top of the file or in `conftest.py`. Any install of modupy registers the pytest plugin, but a fixture
 only applies to a test that asks for it. `pip install 'modupy[test]'` adds
 pytest and pytest-asyncio.
 

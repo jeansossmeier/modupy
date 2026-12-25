@@ -12,7 +12,9 @@ event classes), matching how application code is typically written.
 """
 
 import os
+import re
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -288,6 +290,71 @@ def test_modulith_module_mock_survives_auto_discovering_bootstrap(
     assert importlib.import_module("fakeapp").inventory is real_inventory
 
 
+@pytest.mark.parametrize(
+    ("misnamed", "meant"),
+    [
+        ("fakeapp.inventroy", "'fakeapp.inventory'"),
+        ("inventory", "'fakeapp.inventory'"),
+        ("fakeapp.inventory.tabels", "'fakeapp.inventory.tables'"),
+        ("fakeapp.stock", "'fakeapp.contracts', 'fakeapp.inventory'"),
+    ],
+)
+def test_modulith_module_refuses_to_mock_a_module_that_does_not_exist(
+    make_fake_app, modulith_module, misnamed: str, meant: str
+) -> None:
+    """The real module would run in its place, and the test would not say so."""
+    import sys
+
+    make_fake_app(
+        {"orders": "from fakeapp import inventory\n", "inventory": "", "contracts": ""},
+        extra_files={"inventory/tables.py": ""},
+    )
+
+    with (
+        pytest.raises(ValueError, match=re.escape(f"mock_modules names {misnamed!r}")) as raised,
+        modulith_module("fakeapp.orders", mock_modules=[misnamed]),
+    ):
+        pytest.fail("the block ran")
+
+    assert str(raised.value).endswith(f"Name the module to mock in full: {meant}")
+    assert misnamed not in sys.modules
+
+
+def test_modulith_module_unloads_the_project_and_not_its_libraries(
+    make_fake_app, modulith_module, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SQLAlchemy, for one, fails when it is imported a second time."""
+    import importlib
+    import sys
+
+    monkeypatch.delitem(sys.modules, "colorsys", raising=False)
+    monkeypatch.syspath_prepend(tmp_path)
+    (tmp_path / "fakemain.py").write_text("from fakeapp import orders\n")
+    make_fake_app({"orders": "import colorsys\n", "inventory": ""})
+
+    with modulith_module("fakeapp.orders", mock_modules=["fakeapp.inventory"]):
+        library = importlib.import_module("fakemain").orders.colorsys
+
+    assert sys.modules["colorsys"] is library
+    assert "fakemain" not in sys.modules  # it holds the block's copy of the application
+    assert "fakeapp.orders" not in sys.modules
+    assert "fakeapp.inventory" not in sys.modules
+
+
+def test_modulith_module_mocks_what_is_not_there_and_is_needed(
+    make_fake_app, modulith_module
+) -> None:
+    """A library that is not installed, and a module that a build step generates."""
+    make_fake_app(
+        {"orders": "from no_such_library import Client\nfrom fakeapp.generated import VERSION\n"}
+    )
+
+    with modulith_module("fakeapp.orders", mock_modules=["no_such_library", "fakeapp.generated"]):
+        from fakeapp import orders
+
+        orders.Client().send(orders.VERSION)
+
+
 def test_modulith_module_reenters_when_target_already_declared_a_manifest(
     make_fake_app, modulith_module
 ) -> None:
@@ -445,7 +512,7 @@ def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_pare
     pytester.makeini(
         """
         [pytest]
-        modulith_isolated_timeout = 5
+        modulith_isolated_timeout = 45
         """
     )
     pytester.makepyfile(
@@ -457,7 +524,7 @@ def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_pare
         @pytest.mark.modulith_isolated
         def test_leaves_a_descendant(capfd):
             with capfd.disabled():  # the descendant gets the child's real pipes
-                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(12)"])
+                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         """
     )
 

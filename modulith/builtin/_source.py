@@ -224,6 +224,45 @@ def parsed_sources(root: Path) -> Iterator[tuple[Path, ast.Module]]:
             logger.debug("skipping unreadable file %s: %s", path, exc)
 
 
+def imported_on_load(path: Path, package: str) -> frozenset[str]:
+    """The dotted names that running the file at *path* as a module imports.
+
+    *package* resolves its relative imports. ``from a import b`` gives ``a`` and
+    ``a.b``: only the import system knows whether ``b`` is a module. ``"a.b"``
+    counts too, for ``import_module("a.b")``. Left out is what does not run
+    then: ``if TYPE_CHECKING:`` blocks, and functions that the rest of the file
+    does not use.
+    """
+    tree = _parse_source(path)
+    names: set[str] = set()
+    functions = {
+        node.name: node.body
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Name):
+            pending += functions.pop(node.id, [])
+        elif isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            target = "." * node.level + (node.module or "")
+            target = importlib.util.resolve_name(target, package)
+            names.update([target, *(f"{target}.{alias.name}" for alias in node.names)])
+        elif isinstance(node, ast.Constant):
+            if isinstance(node.value, str) and "." in node.value:
+                names.add(node.value)
+        elif isinstance(node, ast.If) and (_dotted_name(node.test) or [""])[-1] == "TYPE_CHECKING":
+            pending += node.orelse
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            pending += getattr(node, "decorator_list", [])
+        else:
+            pending += ast.iter_child_nodes(node)
+    return frozenset(names)
+
+
 def _file_package(root: Path, root_package: str, path: Path) -> str:
     """The package containing ``path`` (base for resolving relative imports)."""
     return ".".join([root_package, *path.relative_to(root).parts[:-1]])

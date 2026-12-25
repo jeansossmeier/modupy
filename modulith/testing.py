@@ -34,29 +34,44 @@ Plus markers:
 from __future__ import annotations as _annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import dataclasses
+import difflib
+import functools
 import importlib
 import inspect
 import json
 import math
 import os
+import pkgutil
+import shlex
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tomllib
 import typing
 import unittest.mock
+from importlib.machinery import PathFinder as _PathFinder
+from types import ModuleType as _ModuleType
+from types import UnionType as _UnionType
 
 import pytest
 
+from . import config as _config
 from . import manifest, markers
+from ._error_text import error_text as _error_text
+from .types import EventPublishReceipt as _EventPublishReceipt
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from concurrent.futures import Future
-    from typing import Any
+    from pathlib import Path
+    from typing import Any, Self
+
+    _E = typing.TypeVar("_E")
+    _P = typing.ParamSpec("_P")
 
 # ---------------------------------------------------------------------------
 # Fixture: modulith_app — fresh runtime per test
@@ -73,8 +88,10 @@ class ModulithTestApp:
 
     published_events: list[Any] = dataclasses.field(default_factory=list)
     listener_calls: list[tuple[str, Any]] = dataclasses.field(default_factory=list)
+    # By the id of the delivery's publication, in the order they began.
+    _deliveries: dict[Any, _Delivery] = dataclasses.field(default_factory=dict, repr=False)
 
-    def published_events_of_type(self, event_type: type) -> list[Any]:
+    def published_events_of_type(self, event_type: type[_E]) -> list[_E]:
         """Return only events of the given type — useful for assertions."""
         return [e for e in self.published_events if isinstance(e, event_type)]
 
@@ -82,6 +99,20 @@ class ModulithTestApp:
         """Clear all captured state."""
         self.published_events.clear()
         self.listener_calls.clear()
+        self._deliveries.clear()
+
+
+_DONE = "done"
+_FAILED = "failed"
+
+
+@dataclasses.dataclass
+class _Delivery:
+    """An event on its way to one listener, for the message of a failed scenario."""
+
+    event: Any
+    listener: str
+    outcome: str
 
 
 class _SpyPlugin:
@@ -97,12 +128,31 @@ class _SpyPlugin:
         self._app = app
 
     @markers.hookimpl
-    def modulith_after_event_published(self, event: Any) -> None:
+    def modulith_after_event_published(self, event: Any, publication: Any) -> None:
         self._app.published_events.append(event)
+        if isinstance(publication, _EventPublishReceipt):
+            for record in publication.records:
+                self._app._deliveries[record.id] = _Delivery(
+                    event, str(record.listener), "saved in the outbox, not delivered yet"
+                )
 
     @markers.hookimpl
-    def modulith_on_listener_dispatch(self, listener_name: str, event: Any) -> None:
+    def modulith_on_listener_dispatch(
+        self, listener_name: str, event: Any, publication: Any
+    ) -> None:
         self._app.listener_calls.append((listener_name, event))
+        self._app._deliveries[publication.id] = _Delivery(event, listener_name, "still running")
+
+    @markers.hookimpl
+    def modulith_on_listener_complete(
+        self, publication: Any, exception: BaseException | None
+    ) -> None:
+        delivery = self._app._deliveries.get(publication.id)
+        # Cancelled is what within() does to a listener that is still running.
+        if delivery is not None and not isinstance(exception, asyncio.CancelledError):
+            delivery.outcome = (
+                _DONE if exception is None else f"{_FAILED} with {_cut(_error_text(exception))}"
+            )
 
 
 def _application_package() -> str | None:
@@ -122,48 +172,90 @@ def _application_package() -> str | None:
 
 
 @pytest.fixture
-def modulith_app() -> Iterator[ModulithTestApp]:
+def modulith_app(request: pytest.FixtureRequest) -> Iterator[ModulithTestApp]:
     """Provide a fresh modulith runtime for each test.
 
     Resets the global runtime singleton, registers an event-capturing spy
     plugin, and yields a handle exposing what was published and dispatched.
-    On teardown the runtime is reset again and every module of the
-    application package first imported during the test is dropped from
-    ``sys.modules`` so import-time state can't leak into the next test. The
-    package is the one the test configured or bootstrapped (``configure(package=...)``
-    or the resolved ``Configuration.package``). For a test that did neither,
-    it is the package bootstrap would resolve from ``[tool.modulith] package``,
-    ``MODULITH_PACKAGE`` or ``[project] name``; with none of those set, nothing
-    is purged. Third-party, stdlib and ``modulith``'s own modules are
-    never dropped: libraries such as SQLAlchemy cannot be re-imported, and
-    ``modulith``'s identity backs the runtime singleton and other global state.
+    The teardown resets the runtime again.
 
-    Two consequences of the delete-and-reimport strategy for the application's
-    modules: a re-import yields *new* class objects (``isinstance`` checks
-    against instances created in an earlier test fail), and an application
-    module whose import-time side effects register against a persistent
-    external registry (e.g. a prometheus_client-style collector) can crash on
-    re-registration in a later test. Import such modules at collection time
-    (module scope / conftest), before this fixture's snapshot, so they are
-    never deleted.
+    A test that imports the application in its body gets a fresh copy of it, so
+    neither its listeners nor its in-memory state depend on other tests. The
+    teardown drops that copy, whose classes are therefore not those of the next
+    test, and puts back the one it found.
+
+    A test shares the loaded copy, listeners included, if its file or the file
+    of one of its fixtures imports a module of the application at the top, or a
+    fixture that ran before this one did. So does every test of an application
+    that cannot run twice in one process, because it registers with a library's
+    global registry: import that one at the top. Imported in the bodies of two
+    tests, it fails in the second, SQLModel tables excepted.
+
+    "The application" is the package the test configured or bootstrapped, or
+    else the one that ``[tool.modulith] package``, ``MODULITH_PACKAGE`` or
+    ``[project] name`` gives, and the modules of the project that import it, such
+    as a ``main.py`` beside it.
     """
+    from ._test_modules import application_for
     from .runtime import _runtime
 
-    snapshot = set(sys.modules)
-    _runtime._reset_for_testing()
-
-    test_app = ModulithTestApp()
-    _runtime._extra_plugins.append(_SpyPlugin(test_app))
-
-    try:
+    stash = request.config.stash
+    test_files, imports = stash.get(_TEST_FILES, set()), stash.get(_FIXTURE_IMPORTS, {})
+    with application_for(request, test_files, imports):
+        test_app = ModulithTestApp()
+        _runtime._extra_plugins.append(_SpyPlugin(test_app))
+        _runtime._pool_outbox = False
         yield test_app
-    finally:
-        package = _application_package()
-        _runtime._reset_for_testing()
-        if package:
-            for name in set(sys.modules) - snapshot:
-                if name == package or name.startswith(package + "."):
-                    del sys.modules[name]
+
+
+# For ``application_for``: the files collected, and what each fixture's set-up imported.
+_TEST_FILES = pytest.StashKey["set[str]"]()
+_FIXTURE_IMPORTS = pytest.StashKey["dict[Any, set[str]]"]()
+
+
+@functools.cache
+def _project_to_search(tests: Path, started_in: Path) -> tuple[Path, Path] | None:
+    """The value of ``_config._test_project`` for tests in this directory."""
+
+    def configures_modulith(pyproject: Path) -> bool:
+        try:
+            return "modulith" in tomllib.loads(pyproject.read_text("utf-8")).get("tool", {})
+        except (OSError, ValueError):  # reported by whoever reads the settings
+            return True
+
+    theirs = _config._find_pyproject([tests, *tests.parents])
+    here = _config._find_pyproject([started_in, *started_in.parents])
+    if theirs in (here, None):
+        return None
+    if here is not None and configures_modulith(here) and not configures_modulith(theirs):
+        return None
+    return started_in, tests
+
+
+def _read_settings_of(node: pytest.Collector | pytest.Item) -> None:
+    """Read modulith's settings from the project the tests are in, as pytest does."""
+    directory = node.path if node.path.is_dir() else node.path.parent
+    _config._test_project = _project_to_search(directory, node.config.invocation_params.dir)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_make_collect_report(collector: pytest.Collector) -> None:
+    """Prepare for the import of a test file, which can bootstrap the application."""
+    _read_settings_of(collector)
+    # Before pytest 8 a package is a Module too, the application's own included.
+    if isinstance(collector, pytest.Module) and not isinstance(collector, pytest.Package):
+        collector.config.stash.setdefault(_TEST_FILES, set()).add(str(collector.path))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(
+    fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest
+) -> Iterator[None]:
+    """Record what the set-up imports."""
+    before = set(sys.modules)
+    yield
+    imports = request.config.stash.setdefault(_FIXTURE_IMPORTS, {})
+    imports[fixturedef] = sys.modules.keys() - before
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +264,31 @@ def modulith_app() -> Iterator[ModulithTestApp]:
 
 
 _UNSET: Any = object()
+
+
+def _require_module(mocked: str, target_module: str) -> None:
+    """Refuse a mock that took no module's place, so that the real one runs.
+
+    Another library may be missing: that is a reason to mock it.
+    """
+    app_package = target_module.split(".")[0]
+    is_own = mocked.startswith(app_package + ".")
+    package, _, name = (mocked if is_own else f"{app_package}.{mocked}").rpartition(".")
+    top, *subpackages = package.split(".")
+    locations = list(getattr(sys.modules[top], "__path__", ()))
+    for subpackage in subpackages:
+        spec = _PathFinder.find_spec(subpackage, locations)
+        locations = list((spec and spec.submodule_search_locations) or ())
+    exists = _PathFinder.find_spec(name, locations) is not None
+    if exists == is_own or (not is_own and _PathFinder.find_spec(mocked.split(".")[0])):
+        return
+    others = [m.name for m in pkgutil.iter_modules(locations)]
+    meant = difflib.get_close_matches(name, others, n=1) or others
+    names = ", ".join(repr(n) for m in meant if (n := f"{package}.{m}") != target_module)
+    raise ValueError(
+        f"mock_modules names {mocked!r}, which is no module, and importing {target_module!r} did "
+        f"not use it either. Name the module to mock in full: {names}"
+    )
 
 
 @contextlib.contextmanager
@@ -186,8 +303,9 @@ def _module_isolation(
     segment of ``target_module``) except its ancestors is removed from
     ``sys.modules`` — including ``target_module`` and its submodules. Each
     name in ``mock_modules`` is then replaced with a ``MagicMock`` so
-    importers get a stand-in. On exit the original ``sys.modules`` is
-    restored exactly.
+    importers get a stand-in. A name of no module raises ``ValueError``. On
+    exit ``sys.modules`` is as it was, apart from the libraries that were
+    imported meanwhile.
 
     The target must be dropped and re-imported too, not just its siblings:
     if it was already imported before entering this block, the cached module
@@ -212,6 +330,8 @@ def _module_isolation(
     reached, including after a bootstrap whose auto-discovery imports the
     application package; they are restored on exit.
     """
+    from ._test_modules import _file, _is_own
+
     mocks = mock_modules or []
     app_package = target_module.split(".")[0]
     ancestors = {
@@ -251,9 +371,19 @@ def _module_isolation(
 
     try:
         importlib.import_module(target_module)
+        for name in mocks:
+            if name not in snapshot and not sys.modules[name]._mock_children:
+                _require_module(name, target_module)
         yield
     finally:
         for name in set(sys.modules) - set(snapshot):
+            module = sys.modules[name]
+            if (
+                isinstance(module, _ModuleType)
+                and name.split(".")[0] != app_package
+                and not _is_own(name, _file(vars(module)))
+            ):
+                continue  # a library: some cannot be imported twice
             del sys.modules[name]
             parent_name, _, attr = name.rpartition(".")
             parent = sys.modules.get(parent_name) if parent_name in ancestors else None
@@ -305,55 +435,79 @@ class Scenario:
     Each method returns self for chaining. ``.within()`` is the terminal
     operation — it triggers the publish/call, then polls the test app's
     captured ``published_events`` for the expected event, raising on miss.
+
+    A call after ``.within()`` begins the next step, which starts empty: it
+    takes nothing over from the one before. Without a trigger of its own, it
+    looks at what the last trigger published.
     """
 
     def __init__(self, app: ModulithTestApp) -> None:
         self._app = app
-        self._initial_event: Any = None
-        self._initial_call: Callable[..., Any] | None = None
-        self._initial_call_args: tuple[Any, ...] = ()
-        self._initial_call_kwargs: dict[str, Any] = {}
+        self._event: Any = None
+        self._call: Callable[[], Any] | None = None
         self._expected_type: type | None = None
         self._predicate: Callable[[Any], bool] | None = None
+        # Whether within() ran the step the builder calls describe; None
+        # without a step that still has to run.
+        self._step_ran: bool | None = None
+        # How many events and deliveries the test app held at the last trigger.
+        self._since: tuple[int, int] | None = None
 
-    def publish(self, event: Any) -> Scenario:
+    def _edit_step(self) -> None:
+        if self._step_ran:
+            self._event = self._call = self._expected_type = self._predicate = None
+        self._step_ran = False
+
+    def publish(self, event: object) -> Self:
         """Publish an event as the trigger.
 
         The event is stored and actually published in ``within()`` so the
         rest of the chain (and any test setup) completes first.
         """
-        self._initial_event = event
+        from .runtime import _require_event_instance
+
+        _require_event_instance(event, "scenario.publish")
+        self._edit_step()
+        self._event, self._call = event, None
         return self
 
-    def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Scenario:
+    def call(self, fn: Callable[_P, Any], *args: _P.args, **kwargs: _P.kwargs) -> Self:
         """Call a function as the trigger (alternative to publish)."""
-        self._initial_call = fn
-        self._initial_call_args = args
-        self._initial_call_kwargs = kwargs
+        self._edit_step()
+        self._event, self._call = None, functools.partial(fn, *args, **kwargs)
         return self
 
-    def expect_event(self, event_type: type) -> Scenario:
+    def expect_event(self, event_type: type[_E]) -> _ScenarioOf[_E]:
         """Set the expected event type to wait for."""
+        try:
+            isinstance(None, event_type)
+        except TypeError:
+            self._step_ran = None
+            raise TypeError(
+                f"expect_event() needs an event class, got {_short(event_type)}"
+            ) from None
+        self._edit_step()
         self._expected_type = event_type
-        return self
+        return typing.cast("_ScenarioOf[_E]", self)
 
-    def matching(self, predicate: Callable[[Any], bool]) -> Scenario:
+    def matching(self, predicate: Callable[[Any], bool]) -> Self:
         """Add a predicate that the expected event must satisfy."""
+        self._edit_step()
         self._predicate = predicate
         return self
 
     def within(self, seconds: float) -> Any:
         """Terminal: trigger and poll for the expected event.
 
-        The trigger phase and the poll phase share ONE ``seconds`` budget:
-        the deadline is computed before the trigger fires, a ``publish``
-        trigger is bounded via ``publish_sync(..., timeout=seconds)``, and a
-        coroutine ``call`` trigger gets the remaining budget. A trigger that
-        overruns the budget is cancelled (best-effort — the cancellation
+        The trigger phase and the poll phase share ONE ``seconds`` budget,
+        which does not run while modulith starts: the first test of a process
+        would otherwise pay for the import of the whole application. A trigger
+        that overruns the budget is cancelled (best-effort — the cancellation
         lands at the coroutine's next await point) so it cannot keep running
         on the shared daemon loop and dispatch into a later test's runtime;
         events captured before the overrun are still checked. A miss always
-        raises the documented ``AssertionError``, never a bare TimeoutError.
+        raises the documented ``AssertionError``, never a bare TimeoutError. It
+        names the events published, who received them, and the likely cause.
 
         ``publish_sync`` (and any synchronous trigger function) blocks until
         all listeners — and the events they publish in turn — have been
@@ -361,9 +515,13 @@ class Scenario:
         its first pass. The timeout is a safety net for genuinely async
         fan-out and a clean failure mode when the event never arrives.
         """
+        from .runtime import _runtime
+
+        self._step_ran = None
         if self._expected_type is None:
             raise ValueError("call expect_event(...) before within(...)")
-        if self._initial_event is None and self._initial_call is None:
+        triggers = self._event is not None or self._call is not None
+        if not triggers and self._since is None:
             raise ValueError("call publish(...) or call(...) before within(...)")
         if not math.isfinite(seconds) or seconds < 0:
             # A NaN budget makes every `>=` comparison against the deadline
@@ -372,26 +530,34 @@ class Scenario:
             # budgets are equally nonsensical. Reject before firing anything.
             raise ValueError(f"seconds must be a finite, non-negative number, got {seconds!r}")
 
-        mark = len(self._app.published_events)
-        deadline = time.monotonic() + seconds
-        self._fire_trigger(seconds, deadline)
+        self._step_ran = True
+        published, deliveries = self._app.published_events, self._app._deliveries
+        if triggers or self._since is None:
+            self._since = len(published), len(deliveries)
+        # The test may have called ModulithTestApp.reset() since the trigger.
+        self._since = min(self._since[0], len(published)), min(self._since[1], len(deliveries))
+        if self._event is not None:
+            _runtime.ensure_bootstrapped(type(self._event))
+        budget = _Budget(seconds)
+        overran = triggers and not self._fire_trigger(budget)
 
         while True:
-            for event in self._app.published_events[mark:]:
+            for event in published[self._since[0] :]:
                 if isinstance(event, self._expected_type) and (
                     self._predicate is None or self._predicate(event)
                 ):
                     return event
-            if time.monotonic() >= deadline:
+            if not budget.left():
                 break
             time.sleep(0.01)
 
         raise AssertionError(
-            f"expected event {self._expected_type.__name__} not seen within {seconds}s"
+            f"expected event {_name_of(self._expected_type)} not seen within {seconds}s\n"
+            + self._explain_miss(overran)
         )
 
-    def _fire_trigger(self, seconds: float, deadline: float) -> None:
-        """Fire the publish/call trigger, bounded by the shared budget.
+    def _fire_trigger(self, budget: _Budget) -> bool:
+        """Fire the publish/call trigger; whether it finished within the budget.
 
         ONLY the scenario's own budget overrun is swallowed:
         the trigger is cancelled and ``within()`` falls through to its poll
@@ -401,76 +567,209 @@ class Scenario:
         listener — is a real failure and propagates; swallowing it would
         produce false-green tests.
         """
-        from .sync import PublishSyncTimeout, publish_sync
+        from .sync import PublishSyncTimeout, _get_or_create_loop, publish_sync
 
-        if self._initial_event is not None:
+        if self._call is None:
             try:
-                publish_sync(self._initial_event, timeout=seconds)
+                publish_sync(self._event, timeout=budget.left())
             except PublishSyncTimeout:
-                # The trigger overran the shared budget; publish_sync already
-                # cancelled the abandoned dispatch. An application-raised
-                # TimeoutError is NOT this type and propagates.
-                pass
-            return
-
-        assert self._initial_call is not None
-        result_box: dict[str, Any] = {}
-
-        def _invoke() -> None:
-            try:
-                result_box["result"] = self._initial_call(  # type: ignore[misc]
-                    *self._initial_call_args, **self._initial_call_kwargs
-                )
-            except BaseException as exc:  # re-raised on the calling thread below
-                result_box["error"] = exc
+                # publish_sync already cancelled the abandoned dispatch. An
+                # application-raised TimeoutError is NOT this type and propagates.
+                return False
+            return True
 
         # A plain synchronous trigger runs on a background thread so it is
         # bounded by the shared budget like every other trigger kind — called
         # directly on this thread, a stalled trigger would hang within() forever.
-        # Python threads can't be force-killed, so an overrun is swallowed
-        # (best-effort, matching the coroutine trigger's cancellation) and the
-        # thread is left to finish in the background as a daemon.
-        thread = threading.Thread(target=_invoke, daemon=True)
-        thread.start()
-        thread.join(timeout=max(0.0, deadline - time.monotonic()))
-
-        if thread.is_alive():
-            return
-        if "error" in result_box:
-            raise result_box["error"]
-        result = result_box.get("result")
+        # Python threads can't be force-killed, so an overrun leaves the
+        # thread to finish in the background as a daemon.
+        called: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        threading.Thread(target=_resolve, args=(called, self._call), daemon=True).start()
+        if not budget.covers(called):
+            return False
+        result = called.result()
         if inspect.iscoroutine(result):
-            self._await_call_trigger(result, deadline)
+            task = asyncio.run_coroutine_threadsafe(result, _get_or_create_loop())
+            if not budget.covers(task):
+                # Left running, it would dispatch into a later test's runtime.
+                task.cancel()
+                return False
+            task.result()
+        return True
 
-    @staticmethod
-    def _await_call_trigger(coro: Any, deadline: float) -> None:
-        """Block on a coroutine trigger, swallowing ONLY the budget overrun.
+    def _explain_miss(self, overran: bool) -> str:
+        """Why the expected event is missing, and the events published instead."""
+        assert self._since is not None
+        events = self._app.published_events[self._since[0] :]
+        deliveries = list(self._app._deliveries.values())[self._since[1] :]
+        received: dict[str, list[str]] = {}
+        for delivery in deliveries:
+            receivers = received.setdefault(_short(delivery.event), [])
+            receivers.append(f"    -> {delivery.listener}: {delivery.outcome}")
+        for event in events:
+            received.setdefault(_short(event), [])
 
-        A budget overrun cancels the trigger so it cannot outlive this test
-        on the shared daemon loop and dispatch into a later test's runtime.
-        A TimeoutError raised by the coroutine itself is an application
-        failure and propagates.
-        """
-        from .sync import _get_or_create_loop
+        lines = [f"likely cause: {self._likely_cause(overran, events, deliveries, received)}"]
+        if received:
+            lines.append("events published:")
+        for text, receivers in list(received.items())[:_MAX_LISTED]:
+            lines.append(f"  {text}")
+            lines += receivers[:_MAX_LISTED] or ["    -> no listener"]
+        if len(received) > _MAX_LISTED:
+            lines.append(f"  and {len(received) - _MAX_LISTED} more")
+        return "\n".join(lines)
 
-        future: Future[Any] = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
-        try:
-            future.result(timeout=max(0.0, deadline - time.monotonic()))
-        except TimeoutError:
-            if future.done() and future.exception() is not None:
-                # future.result() re-raised a TimeoutError from the app
-                # coroutine itself, not the budget mechanism
-                # (concurrent.futures.TimeoutError is an alias of
-                # TimeoutError on Python >= 3.11) — a real application
-                # failure; surface it.
-                raise
-            future.cancel()
+    def _likely_cause(
+        self,
+        overran: bool,
+        events: list[Any],
+        deliveries: list[_Delivery],
+        received: dict[str, list[str]],
+    ) -> str:
+        from .runtime import _runtime
+
+        expected: Any = self._expected_type
+        name = _name_of(expected)
+        if refused := sum(isinstance(event, expected) for event in events):
+            which = "the" if refused == 1 else f"each of the {refused}"
+            return f"matching(...) returned False for {which} {name} published"
+        for event in events:
+            cls = type(event)
+            if cls.__name__ == name and cls.__module__ != expected.__module__:
+                return (
+                    f"the {name} that was published is {cls.__module__}.{cls.__qualname__}, "
+                    f"not {expected.__module__}.{expected.__qualname__}"
+                )
+            if cls.__name__ == name:
+                return (
+                    f"the {name} that was published is of another copy of {cls.__module__}, "
+                    "which was imported twice. Import the application inside the test function, "
+                    "and not in a module or fixture that keeps it from one test to the next"
+                )
+        if overran:
+            trigger = (
+                f"the publish of {_short(self._event)}"
+                if self._call is None
+                else f"{_name_of(self._call.func)}()"  # type: ignore[attr-defined]
+            )
+            return (
+                f"{trigger} was still running. Give within() more seconds, or look at what it "
+                "waits for"
+            )
+        for delivery in deliveries:
+            if delivery.outcome.startswith(_FAILED):
+                return (
+                    f"{delivery.listener} failed on {_short(delivery.event)} "
+                    f"{delivery.outcome.removeprefix(_FAILED).lstrip()}"
+                )
+        for delivery in deliveries:
+            if delivery.outcome != _DONE:
+                return (
+                    f"{delivery.listener} has not finished with {_short(delivery.event)}: "
+                    f"{delivery.outcome}. Give within() more seconds"
+                )
+        if not received:
+            return "the trigger published no event"
+        unheard = next((text for text, receivers in received.items() if not receivers), None)
+        package = _runtime.config.package if _runtime.config else None
+        modules = ", ".join(module.name for module in _runtime.modules)
+        return (
+            f"no listener received {unheard}. If you wrote one, "
+            if unheard
+            else "none of the listeners below published it. If one is missing, "
+        ) + (
+            "import its file in the __init__.py of its module. modulith found "
+            f"{f'these modules in {package!r}: {modules}' if modules else f'no module in {package!r}'}"
+        )
+
+
+if typing.TYPE_CHECKING:
+
+    class _ScenarioOf(Scenario, typing.Generic[_E]):
+        """A scenario that knows the class of the event it expects."""
+
+        def matching(self, predicate: Callable[[_E], bool]) -> Self: ...
+
+        def within(self, seconds: float) -> _E: ...
+
+
+# A miss lists this many events, and this many listeners of each.
+_MAX_LISTED = 10
+
+
+def _short(value: object) -> str:
+    try:
+        return _cut(repr(value))
+    except Exception:
+        return f"<{type(value).__name__}: its repr() failed>"
+
+
+def _cut(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= 200 else f"{text[:200]}..."
+
+
+def _name_of(thing: Any) -> str:
+    if isinstance(thing, _UnionType):  # Python 3.14 names each one "Union"
+        return _short(thing)
+    return getattr(thing, "__name__", None) or _short(thing)
+
+
+def _resolve(future: concurrent.futures.Future[Any], fn: Callable[[], Any]) -> None:
+    try:
+        future.set_result(fn())
+    except BaseException as exc:  # raised again on the thread that waits
+        future.set_exception(exc)
+
+
+class _Budget:
+    """A number of seconds, not counting those in which modulith starts."""
+
+    def __init__(self, seconds: float) -> None:
+        self._looked = time.monotonic()
+        self._deadline = self._looked + seconds
+
+    def left(self) -> float:
+        from .runtime import _runtime
+
+        now = time.monotonic()
+        if _runtime._bootstrapping_thread is not None:
+            self._deadline += now - self._looked
+        self._looked = now
+        return max(0.0, self._deadline - now)
+
+    def covers(self, future: concurrent.futures.Future[Any]) -> bool:
+        """Wait for ``future``; whether it was done before the time was up."""
+        while not future.done():
+            if not (left := self.left()):
+                return False
+            concurrent.futures.wait([future], timeout=min(left, 0.05))
+        return True
+
+
+_SCENARIO = pytest.StashKey[Scenario]()
 
 
 @pytest.fixture
-def scenario(modulith_app: ModulithTestApp) -> Scenario:
-    """Provide a fresh Scenario builder bound to the test app."""
-    return Scenario(modulith_app)
+def scenario(modulith_app: ModulithTestApp, request: pytest.FixtureRequest) -> Scenario:
+    """Provide a fresh Scenario builder bound to the test app.
+
+    A test that sets up a step and never runs it with ``within()`` fails.
+    """
+    scenario = request.node.stash[_SCENARIO] = Scenario(modulith_app)
+    return scenario
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_call(item: pytest.Item) -> None:
+    """Fail a test that passed without running its scenario."""
+    scenario = item.stash.get(_SCENARIO, None)
+    if scenario is not None and scenario._step_ran is False:
+        pytest.fail(
+            "The scenario never ran: end the chain with .within(seconds=...), "
+            "which fires the trigger and waits for the event.",
+            pytrace=False,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -507,6 +806,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Apply per-test marker behavior before the test body runs."""
+    _read_settings_of(item)
     if item.get_closest_marker("modulith_no_outbox") is None:
         return
 
@@ -546,24 +846,6 @@ _RESULT_FILE_ENV = "MODULITH_ISOLATED_RESULT_FILE"
 # The writer runs while the test's own monkeypatches are still active, so it
 # must not look ``open`` up in ``builtins`` at write time.
 _open = open
-# Must match the ``pytest11`` entry-point name in pyproject.toml.
-_ENTRY_POINT_NAME = "modulith"
-
-
-def _child_plugin_args(config: pytest.Config) -> list[str]:
-    """``-p`` options that load this plugin in the isolated child exactly once.
-
-    The child clears ini ``addopts``, so a plugin loaded there (typical with
-    plugin autoload disabled) would be missing. Loading it under the name the
-    parent used is a no-op when the child registers it anyway. Under any other
-    name than the entry point, the parent did not autoload the entry point, so
-    the child blocks it too: pluggy refuses one module under two names.
-    """
-    name = config.pluginmanager.get_name(sys.modules[__name__]) or _ENTRY_POINT_NAME
-    args = ["-p", name]
-    if name != _ENTRY_POINT_NAME:
-        args += ["-p", f"no:{_ENTRY_POINT_NAME}"]
-    return args
 
 
 class _IsolatedResultWriter:
@@ -590,9 +872,9 @@ class _IsolatedResultWriter:
 
 # Options never forwarded to the isolated child. The child runs with the
 # cacheprovider plugin disabled (``-p no:cacheprovider``), so cache-backed
-# options would be rejected there as unrecognized, and stepwise depends on
-# the cache. ``--basetemp`` is per-run private: pytest WIPES that directory
-# at startup, so sharing the parent's would destroy its live tmp artifacts.
+# options would be rejected there as unrecognized, as would a ``cache_dir`` ini
+# value under ``--strict-config``, and stepwise depends on the cache.
+# ``--looponfail`` never ends.
 _CHILD_UNSAFE_FLAGS = {
     "--cache-clear",
     "--cache-show",
@@ -600,47 +882,59 @@ _CHILD_UNSAFE_FLAGS = {
     "--ff",
     "--lf",
     "--last-failed",
+    "--looponfail",
     "--new-first",
     "--nf",
     "--stepwise",
     "--stepwise-reset",
     "--stepwise-skip",
+    "--strict-config",
     "--sw",
     "--sw-reset",
     "--sw-skip",
+    "-f",
 }
-# Unsafe options that take a value (possibly as a separate argv token). The
-# child runs from the rootdir, so a relative junit path would leave a stray
-# report there; its outcomes reach the parent's report through the result file.
+# Unsafe options that take a value (possibly as a separate argv token): places
+# the parent run writes to. pytest wipes ``--basetemp`` at startup, and the
+# child's outcome reaches the parent's report through the result file.
 _CHILD_UNSAFE_VALUE_OPTS = {
+    "--alluredir",
     "--basetemp",
     "--lfnf",
     "--last-failed-no-failures",
     "--junitxml",
     "--junit-xml",
+    "--log-file",
+    "--report-log",
 }
 
 
 def _forwarded_parent_args(config: pytest.Config) -> list[str]:
-    """The parent invocation's CLI args, minus positional test targets and
+    """The options the parent was started with, minus positional test targets and
     options that are meaningless or destructive in the isolated child.
 
-    The child re-runs a single nodeid, so everything else about the parent
-    invocation — custom ``pytest_addoption`` flags, ``-m``/``-k`` filters,
-    verbosity — must carry over; dropping them would silently revert isolated
-    tests to option defaults. ``--cov*`` options are forwarded verbatim too
-    but neutralized by the trailing ``--no-cov`` the caller appends: they
-    cannot be filtered out here because ``--cov`` takes an optional value
-    (``--cov myapp`` is two tokens), so dropping the flag alone would leave a
-    stray positional in the child. Positional targets are
+    The child re-runs a single test, so everything else about the parent
+    invocation — custom ``pytest_addoption`` flags, plugins, ``-m``/``-k``
+    filters, verbosity — must carry over from where pytest reads options, in its
+    order: ini ``addopts``, ``PYTEST_ADDOPTS``, the command line. The child reads
+    neither of the first two itself, which would undo the filter. ``--cov*`` and
+    pytest-xdist's options are forwarded verbatim too but neutralized by what the
+    caller appends: ``--cov`` cannot be filtered out here because it takes an
+    optional value (``--cov myapp`` is two tokens), so dropping the flag alone
+    would leave a stray positional in the child. Positional targets are
     identified by membership in ``config.option.file_or_dir`` (an option
     *value* that string-equals a positional target would be dropped too —
     a heuristic, but pytest itself offers no cleaner split).
     """
     positionals = set(config.option.file_or_dir or [])
+    given = [
+        *config.getini("addopts"),
+        *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
+        *map(os.fspath, config.invocation_params.args),
+    ]
     forwarded: list[str] = []
     skip_next = False
-    for arg in config.invocation_params.args:
+    for arg in given:
         if skip_next:
             skip_next = False
             continue
@@ -678,6 +972,7 @@ def _run_to_files(
     for a pipe's EOF, which a descendant that outlives the child and holds the
     pipe never delivers, so a finished child would still stall until the
     timeout. A timeout raises ``TimeoutExpired`` carrying what was written.
+    Input is empty: nobody would see what a debugger asks.
     """
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
 
@@ -687,13 +982,45 @@ def _run_to_files(
 
         try:
             completed = subprocess.run(
-                argv, env=env, cwd=cwd, stdout=out, stderr=err, check=False, timeout=timeout
+                argv,
+                env=env,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                check=False,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
             raise subprocess.TimeoutExpired(
                 exc.cmd, exc.timeout, output=read(out), stderr=read(err)
             ) from None
         return completed.returncode, read(out), read(err)
+
+
+def _shows_output(config: pytest.Config) -> bool:
+    """Whether a test's output belongs on the terminal: ``-s``, ``--pdb``, ``--trace``."""
+    if config.getoption("capture", "no") == "no":
+        return True
+    return any(config.getoption(name, False) for name in ("usepdb", "trace"))
+
+
+def _run_on_terminal(
+    argv: list[str], *, env: dict[str, str], cwd: str, timeout: float, capture: Any
+) -> int:
+    """Run *argv* on pytest's own input and output; return its exit code.
+
+    Without the timeout when somebody sits there: a debugger waits for them, and
+    they can press Ctrl-C. ``capture`` is pytest's capture manager, if any.
+    """
+    if capture is not None:
+        capture.suspend(in_=True)
+    try:
+        limit = None if os.isatty(0) else timeout
+        return subprocess.run(argv, env=env, cwd=cwd, check=False, timeout=limit).returncode
+    finally:
+        if capture is not None:
+            capture.resume()
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -712,12 +1039,11 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     every other case hands control straight back to pytest's default
     protocol, so unmarked tests are completely unaffected.
 
-    The child inherits the parent invocation's CLI arguments (see
-    ``_forwarded_parent_args``) and loads this plugin under the parent's name
-    (see ``_child_plugin_args``), runs from pytest's rootdir so the nodeid
-    resolves regardless of the parent's cwd, and is killed after
-    ``modulith_isolated_timeout`` seconds (ini option, default 300) so one
-    hung test can't block the suite forever. The launch itself happens
+    The child inherits the parent's options (see ``_forwarded_parent_args``),
+    runs from pytest's rootdir, and is killed after ``modulith_isolated_timeout``
+    seconds (ini option, default 300) so one hung test can't block the suite
+    forever; it has the terminal when one debugs it there (see
+    ``_run_on_terminal``). The launch itself happens
     inside the reported call, so any failure — fork/exec error, timeout,
     nonzero exit — fails only this test item, never the whole session.
     """
@@ -731,15 +1057,20 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     ihook = item.ihook
     ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
 
+    config = item.config
     env = dict(os.environ)
     env[_ISOLATION_GUARD] = "1"
+    env.pop("PYTEST_ADDOPTS", None)
     argv = [
         sys.executable,
         "-m",
         "pytest",
-        *_forwarded_parent_args(item.config),
-        item.nodeid,
-        *_child_plugin_args(item.config),
+        *_forwarded_parent_args(config),
+        # The child has another working directory than a relative path given here.
+        f"--rootdir={config.rootpath}",
+        *(["-c", str(config.inipath)] if config.inipath is not None else []),
+        # Not the nodeid itself, whose path says nothing for a file outside the rootdir.
+        "::".join([str(item.path), *item.nodeid.split("::")[1:]]),
         "-p",
         "no:cacheprovider",
         "-o",
@@ -750,12 +1081,14 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # always trip and fail the isolated test for reasons unrelated to it.
     # Only pass --no-cov when pytest-cov actually armed itself for this run:
     # the option does not exist otherwise and pytest would exit the child 4.
-    if item.config.pluginmanager.hasplugin("_cov"):
+    if config.pluginmanager.hasplugin("_cov"):
         argv.append("--no-cov")
+    if hasattr(config.option, "numprocesses"):  # pytest-xdist
+        argv.append("-n0")
 
     def _outcome() -> dict[str, Any] | None:
         """Run the child; return its skip/xfail/xpass record, or None for a pass."""
-        raw_timeout = item.config.getini("modulith_isolated_timeout")
+        raw_timeout = config.getini("modulith_isolated_timeout")
         try:
             timeout = float(raw_timeout)
         except (TypeError, ValueError):
@@ -766,16 +1099,19 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
         fd, result_path = tempfile.mkstemp(prefix="modulith-isolated-", suffix=".jsonl")
         os.close(fd)
         env[_RESULT_FILE_ENV] = result_path
+        run: dict[str, Any] = {"env": env, "cwd": str(config.rootpath), "timeout": timeout}
+        shows_output = _shows_output(config)
         try:
             try:
-                returncode, stdout, stderr = _run_to_files(
-                    argv,
-                    env=env,
-                    # Nodeids are rootdir-relative; the parent's incidental cwd
-                    # need not be (and often isn't) the rootdir.
-                    cwd=str(item.config.rootpath),
-                    timeout=timeout,
-                )
+                if shows_output:
+                    capture = config.pluginmanager.getplugin("capturemanager")
+                    returncode, stdout, stderr = (
+                        _run_on_terminal(argv, **run, capture=capture),
+                        "",
+                        "",
+                    )
+                else:
+                    returncode, stdout, stderr = _run_to_files(argv, **run)
             except subprocess.TimeoutExpired as exc:
                 raise AssertionError(
                     f"isolated subprocess for {item.nodeid} timed out after "
@@ -784,17 +1120,20 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
                     f"--- stdout ---\n{_stream_text(exc.stdout)}\n"
                     f"--- stderr ---\n{_stream_text(exc.stderr)}"
                 ) from exc
-            if returncode != 0:
-                raise AssertionError(
-                    f"isolated subprocess for {item.nodeid} exited "
-                    f"{returncode}\n"
-                    f"--- stdout ---\n{stdout}\n"
-                    f"--- stderr ---\n{stderr}"
-                )
             with open(result_path, encoding="utf-8") as fh:
                 records = [json.loads(line) for line in fh if line.strip()]
         finally:
             os.unlink(result_path)
+        if shows_output:
+            # The terminal has the rest. A report file, such as junitxml, has only this.
+            stdout = "\n".join(r["longrepr"] for r in records if r["outcome"] == "failed")
+        if returncode != 0:
+            raise AssertionError(
+                f"isolated subprocess for {item.nodeid} exited "
+                f"{returncode}\n"
+                f"--- stdout ---\n{stdout}\n"
+                f"--- stderr ---\n{stderr}"
+            )
         # The child retries on its own under pytest-rerunfailures and logs each
         # superseded attempt as a "rerun" report; only the last attempt decides.
         records = [r for r in records if r["outcome"] != "rerun"]

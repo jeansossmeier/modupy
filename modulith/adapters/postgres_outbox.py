@@ -1813,8 +1813,10 @@ class PostgresPublicationStore:
 # ---------------------------------------------------------------------------
 
 
-def _reset_for_testing() -> None:
+def _reset_for_testing(keep: Collection[PostgresPublicationStore] = ()) -> None:
     """Clear adapter module globals and unregister the after-commit listener.
+
+    The stores in ``keep`` stay live, and with one of them the listener.
 
     ONLY for tests. The after-commit hook is registered on the global sync
     ``Session`` class, so without this it leaks across tests/process lifetime
@@ -1829,11 +1831,11 @@ def _reset_for_testing() -> None:
     """
     global _active_store, _hook_installed
     for store in _store_stack:
-        for task in list(store._inflight):
+        for task in list(store._inflight) if store not in keep else ():
             _cancel_task_threadsafe(task)
-    _store_stack.clear()
-    _active_store = None
-    if _hook_installed:
+    _store_stack[:] = [store for store in _store_stack if store in keep]
+    _active_store = _store_stack[-1] if _store_stack else None
+    if _hook_installed and _active_store is None:
         _remove_session_hooks()
         _hook_installed = False
 

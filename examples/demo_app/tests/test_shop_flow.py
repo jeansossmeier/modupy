@@ -1,11 +1,5 @@
 from pathlib import Path
 
-# aiosqlite, sqlalchemy.ext.asyncio and sqlalchemy.orm stay at module scope on
-# purpose: modulith_app drops every module first imported during a test, and
-# SQLAlchemy cannot be re-imported once its compiled extensions are dropped.
-import aiosqlite  # noqa: F401
-import sqlalchemy.ext.asyncio
-import sqlalchemy.orm  # noqa: F401
 from fastapi.testclient import TestClient
 from modulith.testing import ModulithTestApp, Scenario
 from pytest import MonkeyPatch, mark
