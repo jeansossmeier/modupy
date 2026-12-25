@@ -381,11 +381,11 @@ def _testcontainer_class(module: str, name: str) -> Any:
 
 
 @pytest.fixture(scope="session")
-def postgres_url() -> Iterator[str]:
-    """Yield an isolated disposable PostgreSQL URL using the asyncpg driver."""
+def postgres_server_url() -> Iterator[str]:
+    """Yield the URL of the PostgreSQL server the tests create their databases on."""
     env_url = os.environ.get("MODULITH_TEST_POSTGRES_URL")
     if env_url:
-        yield from _disposable_postgres_database(env_url)
+        yield env_url
         return
     try:
         PostgresContainer = _testcontainer_class("postgres", "PostgresContainer")
@@ -394,7 +394,13 @@ def postgres_url() -> Iterator[str]:
     if not _docker_available():
         pytest.skip("Docker unavailable and MODULITH_TEST_POSTGRES_URL unset")
     with PostgresContainer(_PG_IMAGE, driver="asyncpg") as pg:
-        yield from _disposable_postgres_database(pg.get_connection_url())
+        yield pg.get_connection_url()
+
+
+@pytest.fixture
+def postgres_url(postgres_server_url: str) -> Iterator[str]:
+    """Yield the asyncpg URL of a disposable database of this test's own."""
+    yield from _disposable_postgres_database(postgres_server_url)
 
 
 def _disposable_postgres_database(base_url: str) -> Iterator[str]:

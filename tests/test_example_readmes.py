@@ -1118,6 +1118,14 @@ class Runbook:
 
     def _stop_serve(self, serve: _Serve, *, check: bool) -> None:
         documented = self._ports()
+        if check:
+            # The section's last command can answer before the server logs its effect.
+            deadline = time.monotonic() + self.eventually_timeout
+            while (
+                _missing_line(serve.command.output, _map_back(serve.text(), documented)) is not None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(self.eventually_interval)
         self._serves.remove(serve)
         with contextlib.suppress(ProcessLookupError):
             os.killpg(serve.process.pid, signal.SIGINT)

@@ -52,7 +52,7 @@ from contextlib import suppress
 from datetime import timedelta
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
 from uuid import UUID
 
 # typer is an optional dependency — only loaded when the CLI is invoked.
@@ -411,11 +411,20 @@ def _configure_process_runtime(app_module: str) -> str:
     return configured or implied
 
 
+class _Inspection(NamedTuple):
+    """What ``modulith._inspect`` reports about an application."""
+
+    modules: list[str]
+    # Event type name -> the modules that consume it.
+    consumers: dict[str, list[str]]
+    # The ``configure()`` values the application package ended up with.
+    configured: dict[str, Any]
+
+
 def _inspect_application(
     package: str, *, app_module: str, log_level: str, verify_warn: bool, isolate: str | None
-) -> tuple[list[str], dict[str, list[str]]]:
-    """Bootstrap the application in a subprocess and return its module names,
-    with the modules that consume each event type (see ``modulith._inspect``).
+) -> _Inspection:
+    """Bootstrap the application in a subprocess and return what it found.
 
     The supervisor never imports an application module (see
     ``modulith._inspect``), so the import-time checks that used to fail its own
@@ -423,8 +432,7 @@ def _inspect_application(
     is relayed line by line as it arrives, so a slow import shows its progress
     and a failure keeps its message. It gets this process's ``sys.path``,
     which is how it finds the package the CLI made importable. A failed
-    bootstrap exits with the child's code. The ``configure()`` values the
-    application package set in the child are applied to this process's runtime.
+    bootstrap exits with the child's code.
     """
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
     with tempfile.TemporaryDirectory() as scratch:
@@ -467,8 +475,7 @@ def _inspect_application(
             )
             raise typer.Exit(code=1)
         report = json.loads(out.read_text(encoding="utf-8"))
-    _runtime.configure(**report["configured"])
-    return report["modules"], report["consumers"]
+    return _Inspection(**report)
 
 
 def _prefer_sibling_uvicorn() -> None:
@@ -1124,7 +1131,10 @@ def _run_process_topology(
             verify_warn=verify_warn,
             isolate=isolate,
         )
-        names, consumers = inspect()
+        found = inspect()
+        names = found.modules
+        # What the application package configured, which only the child imported.
+        _runtime.configure(**found.configured)
         # This process resolves configuration and brokers only: discovery
         # would import every module into the process that outlives them all.
         _runtime.configure(auto_discover=False)
@@ -1220,7 +1230,7 @@ def _run_process_topology(
         "env": worker_env,
         "contracts_module": cfg.contracts_module,
         "own_process": list(cfg.own_process),
-        "consumers": consumers,
+        "consumers": found.consumers,
         "worker_port_base": (
             worker_port_base if worker_port_base is not None else cfg.worker_port_base
         ),
@@ -1304,13 +1314,20 @@ def _run_process_topology(
             typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
             sources.accept()
             try:
-                config["modules"], config["consumers"] = inspect()
+                latest = inspect()
+                config["modules"], config["consumers"] = latest.modules, latest.consumers
                 specs = specs_or_exit()
                 break
             except typer.Exit:
                 typer.echo("modulith dev: not started; waiting for the next change", err=True)
                 while not sources.changed():
                     time.sleep(_RELOAD_POLL_SECONDS)
+        if latest.configured != found.configured:
+            typer.echo(
+                "warning: the configure() values changed, and the supervisor still runs with "
+                "the earlier ones: stop `modulith dev` and start it again to apply them",
+                err=True,
+            )
 
 
 # ---------------------------------------------------------------------------

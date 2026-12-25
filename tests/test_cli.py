@@ -1166,7 +1166,7 @@ def require_login():
             "app = FastAPI(dependencies=[Depends(require_login)])\n"
             "app.include_router(router, prefix='/orders')\n",
             "fakeapp.main:app",
-            "MODULITH_* variables only: outbox\n",
+            "or a configure() call in fakeapp/__init__.py only: outbox\n",
             id="configure-call",
         ),
         pytest.param(
@@ -2818,6 +2818,38 @@ def test_dev_processes_topology_starts_again_when_a_source_file_changes(
     changed = os.path.join("fakeapp", "billing", "__init__.py")
     assert result.stdout.count(f"modulith dev: {changed} changed; restarting the workers") == 2
     assert "not started; waiting for the next change" in result.stderr
+    assert "the configure() values changed" not in result.stderr
+
+
+def test_dev_processes_topology_says_when_a_reload_cannot_apply_new_configure_values(
+    make_fake_app, monkeypatch, tmp_path
+) -> None:
+    from modulith import cli
+
+    make_fake_app({"orders": ""})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    package = tmp_path / "fakeapp" / "__init__.py"
+    rounds: list[object] = []
+
+    async def fake_run_supervised(specs, host, port, *, restart, **kwargs):
+        rounds.append(specs)
+        if len(rounds) == 1:
+            package.write_text("import modulith\nmodulith.configure(worker_port_base=9500)\n")
+            await asyncio.wait_for(restart.wait(), 60.0)
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+    monkeypatch.setattr(cli, "_RELOAD_POLL_SECONDS", 0.05)
+    # Runs only when the edited version does not start: fail instead of waiting.
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: pytest.fail("did not start again"))
+
+    result = runner.invoke(app, ["dev", "fakeapp:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert len(rounds) == 2
+    assert "the configure() values changed" in result.stderr
+    assert "stop `modulith dev` and start it again" in result.stderr
 
 
 @pytest.mark.parametrize(

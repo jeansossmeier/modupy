@@ -14,7 +14,6 @@ Provisioned by the shared ``postgres_url`` fixture (testcontainers Postgres or
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -24,7 +23,6 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 import modulith.adapters as adapters_pkg
@@ -63,40 +61,10 @@ def _drop(engine) -> None:
             conn.execute(text(f"DROP TABLE IF EXISTS {tbl} CASCADE"))
 
 
-@pytest.fixture(scope="module")
-def migration_postgres_url(postgres_url: str) -> Iterator[str]:
-    """Run destructive migration checks only inside a disposable database."""
-    admin_url = make_url(_sync_url(postgres_url))
-    database_name = f"modupy_migration_{uuid4().hex}"
-    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
-    database_created = False
-    try:
-        try:
-            with admin_engine.connect() as conn:
-                conn.execute(text(f'CREATE DATABASE "{database_name}"'))
-            database_created = True
-        except SQLAlchemyError as exc:
-            pytest.skip(
-                "PostgreSQL migration tests require CREATEDB privilege to protect "
-                f"the supplied database; temporary database creation failed ({type(exc).__name__})"
-            )
-
-        test_url = admin_url.set(database=database_name).render_as_string(hide_password=False)
-        yield test_url
-    finally:
-        try:
-            if database_created:
-                with admin_engine.connect() as conn:
-                    conn.execute(
-                        text(
-                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                            "WHERE datname = :database_name AND pid <> pg_backend_pid()"
-                        ),
-                        {"database_name": database_name},
-                    )
-                    conn.execute(text(f'DROP DATABASE IF EXISTS "{database_name}"'))
-        finally:
-            admin_engine.dispose()
+@pytest.fixture
+def migration_postgres_url(postgres_url: str) -> str:
+    """This test's own disposable database, as the synchronous driver names it."""
+    return make_url(_sync_url(postgres_url)).render_as_string(hide_password=False)
 
 
 @pytest.fixture
@@ -138,7 +106,7 @@ def test_alembic_upgrade_head_on_real_postgres(clean_pg) -> None:
     url, engine = clean_pg
     with engine.connect() as conn:
         database_name = conn.execute(text("SELECT current_database()")).scalar_one()
-    assert database_name.startswith("modupy_migration_")
+    assert database_name.startswith("modupy_test_")
 
     command.upgrade(_cfg(url), "head")
 

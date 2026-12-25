@@ -137,12 +137,22 @@ async def _idle() -> None:
     assert not task.done()
 
 
-@pytest.mark.parametrize("strategy", ["lease", "advisory_lock", "none"])
+@pytest.mark.parametrize(
+    ("empty_database", "strategy"),
+    [
+        ("sqlite", "lease"),
+        ("sqlite", "none"),
+        pytest.param("postgres", "lease", marks=pytest.mark.integration),
+        pytest.param("postgres", "advisory_lock", marks=pytest.mark.integration),
+        pytest.param("postgres", "none", marks=pytest.mark.integration),
+        pytest.param("mysql", "lease", marks=pytest.mark.integration),
+        pytest.param("mysql", "none", marks=pytest.mark.integration),
+    ],
+    indirect=["empty_database"],
+)
 async def test_a_backlog_larger_than_one_batch_is_delivered_without_waiting(
     empty_database: AsyncEngine, strategy: str
 ) -> None:
-    if strategy == "advisory_lock" and empty_database.dialect.name != "postgresql":
-        pytest.skip("advisory locks need PostgreSQL")
     await _create_tables(empty_database)
     await _leave_behind(empty_database, 120)
     _configure(
