@@ -394,12 +394,14 @@ refused with a `ConfigurationError`.
 `outbox.start()` ran on, and a delivery uses it on the loop of the commit, or on
 the sweeps' loop when the commit was made in a thread without one (a `def`
 route with a sync session). Call `outbox.start()` in the server's lifespan and
-all of them share the server's loop. Without the call, a first publish made
-with `publish_sync()` starts the retry loop on that function's daemon-thread
-loop, and async routes then use the same engine from a second one. asyncpg and aiomysql connections only work on
-the loop that opened them, so on Postgres and MySQL the first query a loop
-runs on a pooled connection the other loop opened raises `RuntimeError: ...
-attached to a different loop`, even when the pool has idle connections; an
+all of them share the server's loop. Without the call, the first publish starts
+the retry loop: on the server's loop when it comes from a route, `def` or
+`async def`, and on `publish_sync()`'s daemon-thread loop when it comes from a
+thread of your own. In the last case, async routes then use the same engine from
+a second loop. asyncpg and aiomysql connections only work on the loop that
+opened them, so on Postgres and MySQL the first query a loop runs on a pooled
+connection the other loop opened raises `RuntimeError: ... attached to a
+different loop`, even when the pool has idle connections; an
 asyncpg connection is then also unusable from its own loop (`InterfaceError:
 cannot perform operation: another operation is in progress`). On SQLite,
 connections work from any loop, but the pool's wait queue belongs to the first

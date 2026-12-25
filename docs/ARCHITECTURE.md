@@ -383,7 +383,9 @@ before you flush, as `place_order` in the
     bootstrap raises from the call. Sync code has no running loop to start the
     durable outbox's retry loop on: with an outbox bound from `outbox_url`, the
     retry loop and its crash sweep start at the first publish made inside a
-    bound session, as after `modulith.bootstrap()` from sync code.
+    bound session, as after `modulith.bootstrap()` from sync code. They start on
+    the server's loop when that publish comes from a `def` route, whose thread
+    can reach it, and on the daemon-thread loop otherwise.
   - **Outbox:** an outbox `AsyncEngine` also driven by `await publish()` on the
     app loop is shared across both loops. On Postgres and MySQL the first query
     one loop runs on a connection the other loop opened raises `RuntimeError:

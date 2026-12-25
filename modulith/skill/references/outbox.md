@@ -164,7 +164,7 @@ More rules that follow from this:
 - `publish()` takes no `session=` argument and a listener receives only the event. The binding travels through the context, so pair every `bind_session` with `unbind_session` in a `try/finally`; `transaction()` does it for you.
 - **Only the hop you bind is durable.** When the `payments` listener publishes `PaymentReceived` with no session bound, that second event is delivered directly. To make it durable, the listener opens its own `transaction()`, exactly as `create_order` does.
 - Commit before the route returns. FastAPI runs a `yield` dependency's teardown after the response is sent, so a commit there can fail after the client already got a 200.
-- With `publish_sync()`, call `outbox.start()` in the lifespan. Otherwise the first publish starts the retry loop on another event loop than the server's, and one outbox engine must be used from one loop.
+- With `publish_sync()`, call `outbox.start()` in the lifespan. Otherwise the first publish starts the retry loop, and one made in a thread of your own starts it on another event loop than the server's, while one outbox engine must be used from one loop.
 - One commit can publish many events: `pool_size` of them (5) are delivered at a time, the rest wait their turn.
 - With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly.
 - `outbox = "postgres"` with no store, for that reason or because `outbox_url` is missing, logs one WARNING per process, at `outbox.start()` or the first publish inside a session. It starts `outbox is 'postgres' but no outbox store is bound` and names the setting to add.

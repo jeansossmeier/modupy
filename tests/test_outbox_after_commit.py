@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import anyio.to_thread
 import pytest
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.engine import make_url
@@ -36,16 +38,19 @@ class ItemImported:
 
 
 delivered: Counter[int] = Counter()
+delivered_on: set[asyncio.AbstractEventLoop] = set()
 
 
 async def index_item(event: ItemImported) -> None:
     await asyncio.sleep(0)
     delivered[event.item_id] += 1
+    delivered_on.add(asyncio.get_running_loop())
 
 
 @pytest.fixture(autouse=True)
 def _reset() -> Iterator[None]:
     delivered.clear()
+    delivered_on.clear()
     for reset in (_runtime, outbox, postgres_outbox):
         reset._reset_for_testing()
     yield
@@ -117,14 +122,9 @@ async def _completed(engine: AsyncEngine) -> int:
         return (await conn.execute(done)).scalar_one()
 
 
-async def test_a_sync_session_delivers_after_its_commit_on_the_retry_loop(
-    database_url: str,
-    engines: Callable[..., AsyncEngine],
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    engine = engines(database_url)
-    store = _configure(engine)
-    outbox.start()
+@pytest.fixture
+def import_items(database_url: str) -> Iterator[Callable[[], None]]:
+    """Saves and publishes three items through a sync session."""
     sync_url = make_url(database_url)
     driver = "sqlite" if sync_url.get_backend_name() == "sqlite" else "postgresql+psycopg"
     sync_engine = create_engine(sync_url.set(drivername=driver))
@@ -134,13 +134,67 @@ async def test_a_sync_session_delivers_after_its_commit_on_the_retry_loop(
             with transaction(sessionmaker(sync_engine)):
                 publish_sync(ItemImported(item_id))
 
+    yield import_items
+    sync_engine.dispose()
+
+
+async def test_a_sync_session_delivers_after_its_commit_on_the_retry_loop(
+    database_url: str,
+    engines: Callable[..., AsyncEngine],
+    import_items: Callable[[], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = engines(database_url)
+    store = _configure(engine)
+    outbox.start()
+
     with caplog.at_level(logging.WARNING, logger="modulith"):
         await asyncio.to_thread(import_items)
         await _until(lambda: len(delivered) == 3)
         await store.wait_for_dispatch()
     assert await _completed(engine) == 3
     assert [r.getMessage() for r in caplog.records] == []
-    sync_engine.dispose()
+
+
+async def test_a_def_route_that_publishes_first_starts_the_retry_loop_on_the_servers_loop(
+    database_url: str, engines: Callable[..., AsyncEngine], import_items: Callable[[], None]
+) -> None:
+    """A server without ``outbox.start()`` in its lifespan: an async engine
+    works on one event loop only, and the async routes use the server's."""
+    engine = engines(database_url)
+
+    def first_request() -> None:
+        _configure(engine)
+        import_items()
+
+    await anyio.to_thread.run_sync(first_request)  # how Starlette runs a def route
+    await _until(lambda: len(delivered) == 3)
+    async with transaction(async_sessionmaker(engine)):
+        await publish(ItemImported(3))
+    await _until(lambda: len(delivered) == 4)
+
+    assert delivered_on == {asyncio.get_running_loop()}
+    await postgres_outbox._store_stack[-1].wait_for_dispatch()
+    assert await _completed(engine) == 4
+
+
+def test_without_a_server_the_retry_loop_runs_on_the_loop_of_publish_sync(
+    database_url: str, import_items: Callable[[], None]
+) -> None:
+    engine = create_async_engine(database_url)
+    _configure(engine)
+    import_items()
+    deadline = time.monotonic() + 30
+    while len(delivered) < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert delivered == Counter(range(3))
+
+    async def stop() -> None:
+        await outbox.shutdown()
+        await postgres_outbox._store_stack[-1].dispose()
+        await engine.dispose()
+
+    asyncio.run_coroutine_threadsafe(stop(), delivered_on.pop()).result(30)
 
 
 @pytest.mark.parametrize("strategy", ["lease", "advisory_lock", "none"])

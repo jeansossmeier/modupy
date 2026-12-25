@@ -158,7 +158,8 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
     starts no outbox retry loop, because no event loop is running on that
     thread: with a durable outbox bound from ``outbox_url``, the retry loop
     and its crash-recovery sweep start at the first publish made inside a
-    bound session.
+    bound session. They run on the server's loop when that publish comes from
+    a ``def`` route, and on the daemon-thread loop otherwise.
 
     Calling publish_sync() while modulith is bootstrapping on this same
     thread (module code imported by discovery) raises RuntimeError
@@ -191,6 +192,10 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
     # Bootstrap here, not on the loop thread: package auto-detection walks THIS
     # thread's call stack, and a failure should raise from the caller's frame.
     _runtime.ensure_bootstrapped()
+    if _runtime._outbox_owns_dispatch():
+        from .builtin import outbox
+
+        outbox._start_on_the_servers_loop()
 
     coro = _runtime.publish(event)
 

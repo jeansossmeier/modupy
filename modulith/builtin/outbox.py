@@ -440,7 +440,7 @@ _store_full_suppressed = 0
 
 _warned_late_start = False
 
-# Sweeps in a row that found rows and no bootstrapped runtime to deliver them.
+# Sweeps that found rows and no bootstrapped runtime to deliver them.
 _unready_sweeps = 0
 
 # Set once a sweep failed for want of the outbox tables; a sweep that works
@@ -832,6 +832,24 @@ def _ensure_retry_loop_for_publish() -> None:
         _warn_once_of_a_late_start()
 
 
+def _start_on_the_servers_loop() -> None:
+    """Start the retry loop on the event loop a ``def`` route's server runs on.
+
+    ``publish_sync()`` runs the publish, and so would start the retry loop, on
+    a loop of its own. The deliveries that follow would run there, while the
+    server's async routes use the same async engines on the server's loop, and
+    an async engine works on one loop only.
+    """
+    if not _retry_loop_enabled or _retry_loop_alive():
+        return
+    try:
+        from anyio import from_thread
+
+        from_thread.run_sync(_ensure_retry_loop_for_publish)
+    except (ImportError, RuntimeError):
+        pass  # not a server's worker thread: there is no other loop
+
+
 def _warn_once_of_a_late_start() -> None:
     """Say that a publish, not the application's startup, started the retry loop."""
     global _warned_late_start
@@ -874,16 +892,17 @@ def _ensure_retry_loop() -> None:
     with _retry_task_lock:
         if _shut_down:
             return
-        if (
-            _retry_task is not None
-            and not _retry_task.done()
-            and not _retry_task.get_loop().is_closed()
-        ):
+        if _retry_loop_alive():
             return
         _stop_requested.clear()
         # Empty context: a task copies its creator's ContextVars, and this
         # call site is inside a publish (its bound session, its publish span).
         _retry_task = loop.create_task(_retry_loop(), context=Context())
+
+
+def _retry_loop_alive() -> bool:
+    task = _retry_task
+    return task is not None and not task.done() and not task.get_loop().is_closed()
 
 
 def _on_task_loop(task: asyncio.Task[Any], callback: Callable[[], object]) -> bool:
@@ -1084,8 +1103,8 @@ def _resolve_listener(publication: EventPublication, event: Any) -> Any:
     id ``renamed_listeners`` replaces it with.
 
     Raises ``LookupError`` when there is none. Only reached for a publication
-    whose event type is registered, which
-    cannot be true without a bound bus — so the bus is never None here.
+    whose event type is registered, which cannot be true without a bound bus —
+    so the bus is never None here.
     """
     from .. import runtime as _rt
 

@@ -266,9 +266,10 @@ Three sharp edges (the first two from `wrap_sync_listener`'s contract):
     is saved through your own sync session. Right after the commit it is
     delivered on the event loop the retry loop runs on, so start that one on
     the server's loop: call `outbox.start()` in the lifespan. Without the call
-    the first such publish starts it on the daemon-thread loop. If async routes
-    use the outbox too, its engine then serves two loops, which fails on
-    Postgres and MySQL
+    the first such publish starts it: on the server's loop from a `def` route,
+    on the daemon-thread loop from a thread of your own. In the second case, if
+    async routes use the outbox too, its engine serves two loops, which fails
+    on Postgres and MySQL
     ([One event loop per engine](DEPLOYMENT.md#reference-outbox-details)).
   - **Database broker:** the broker submits the call to the loop that first
     used it, which in a worker is the app loop, and runs it there. That loop
