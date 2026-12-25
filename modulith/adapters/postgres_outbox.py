@@ -434,26 +434,36 @@ def _discard_uncommitted_pending(session: Session, transaction: Any) -> None:
     logger.warning(
         "discarded %d outbox publication(s) of %s: the bound session's "
         "transaction ended without committing (rolled back, or closed after "
-        "its last commit). Publish before the final commit, or commit after "
+        "its last commit). An error that ended the transaction is the thing to "
+        "fix. Without one, publish before the final commit, or commit after "
         "the work that publishes (see the bind_session docs).",
         len(pending),
         _type_names(pending, types),
     )
 
 
-_SESSION_HOOKS: tuple[tuple[str, Any], ...] = (
-    ("after_flush_postexec", _forget_flushed_rows),
-    ("before_commit", _readd_expunged_rows),
-    ("after_commit", _schedule_after_commit_dispatch),
-    ("after_transaction_create", _mark_savepoint_start),
-    ("after_soft_rollback", _drop_rolled_back_savepoint_pending),
-    ("after_transaction_end", _discard_uncommitted_pending),
+def _note_missing_schema(context: Any) -> None:
+    """Add the command to run to the error the application gets when its own
+    transaction writes a publication and the outbox tables are not there."""
+    exc = context.sqlalchemy_exception
+    if _is_missing_schema(exc) and EventPublicationRow.__tablename__ in (context.statement or ""):
+        exc.add_note(_missing_schema_advice(context.engine))
+
+
+_HOOKS: tuple[tuple[Any, str, Any], ...] = (
+    (Session, "after_flush_postexec", _forget_flushed_rows),
+    (Session, "before_commit", _readd_expunged_rows),
+    (Session, "after_commit", _schedule_after_commit_dispatch),
+    (Session, "after_transaction_create", _mark_savepoint_start),
+    (Session, "after_soft_rollback", _drop_rolled_back_savepoint_pending),
+    (Session, "after_transaction_end", _discard_uncommitted_pending),
+    (Engine, "handle_error", _note_missing_schema),
 )
 
 
-def _remove_session_hooks() -> None:
-    for name, hook in _SESSION_HOOKS:
-        sa_event.remove(Session, name, hook)
+def _remove_hooks() -> None:
+    for target, name, hook in _HOOKS:
+        sa_event.remove(target, name, hook)
 
 
 # ---------------------------------------------------------------------------
@@ -706,15 +716,15 @@ class PostgresPublicationStore:
             )
         _store_stack.append(self)
         _active_store = self
-        self._install_session_hooks()
+        self._install_hooks()
 
-    def _install_session_hooks(self) -> None:
-        """Register the global session listeners exactly once."""
+    def _install_hooks(self) -> None:
+        """Register the global SQLAlchemy listeners exactly once."""
         global _hook_installed
         if _hook_installed:
             return
-        for name, hook in _SESSION_HOOKS:
-            sa_event.listen(Session, name, hook)
+        for target, name, hook in _HOOKS:
+            sa_event.listen(target, name, hook)
         _hook_installed = True
 
     def _check_cross_loop_usage(self) -> None:
@@ -1822,7 +1832,7 @@ class PostgresPublicationStore:
         if _active_store is self:
             _active_store = _store_stack[-1] if _store_stack else None
             if _active_store is None and _hook_installed:
-                _remove_session_hooks()
+                _remove_hooks()
                 _hook_installed = False
 
 
@@ -1852,7 +1862,7 @@ def _reset_for_testing() -> None:
     _store_stack.clear()
     _active_store = None
     if _hook_installed:
-        _remove_session_hooks()
+        _remove_hooks()
         _hook_installed = False
 
 

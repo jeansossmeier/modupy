@@ -160,7 +160,7 @@ A `publish()` is durable only when both hold: a session is bound in the current 
 | `bind_session()` on a connection or a sessionmaker | `TypeError` naming what it takes |
 
 ```text
-WARNING:modulith.adapters.postgres:discarded 2 outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing (rolled back, or closed after its last commit). Publish before the final commit, or commit after the work that publishes (see the bind_session docs).
+WARNING:modulith.adapters.postgres:discarded 2 outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing (rolled back, or closed after its last commit). An error that ended the transaction is the thing to fix. Without one, publish before the final commit, or commit after the work that publishes (see the bind_session docs).
 ```
 
 More rules that follow from this:
