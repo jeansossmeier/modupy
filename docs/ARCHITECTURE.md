@@ -1076,8 +1076,8 @@ surfaces by cost (`modulith/manifest.py` module docstring):
 
 - **Bootstrap manifest verification** (`verify_manifest`, every startup when
   `verify_manifests` is on — cheap, in-process, no AST): every declared
-  `listeners` name actually registered (catches "module silently failed to
-  import" — the worst kind of bug, since it drops events silently), and every
+  function in `listeners` actually registered (catches one that lost its
+  `@listener`, which drops events silently), and every
   declared `publishes` name is defined in the package namespace (catches dead
   code and renamed events). A failure aborts boot with a `file:line`.
 - **The AST boundary verifier** (`modulith/builtin/verifier.py`, run via

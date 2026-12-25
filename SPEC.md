@@ -436,7 +436,7 @@ declare_module(
 )
 ```
 
-The framework reads manifests at startup. If a declared listener wasn't registered (because the module failed to import, was renamed, etc.), startup fails with a clear error and file:line.
+The framework reads manifests at startup. If a declared listener wasn't registered (because it lost its `@listener`), startup fails with a clear error and file:line. A field that takes names reads a lone string or an event class as that one name, with a WARNING.
 
 The manifest also drives:
 - The documentation generator (canvas content)
