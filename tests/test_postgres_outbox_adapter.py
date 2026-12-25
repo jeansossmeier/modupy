@@ -5079,3 +5079,46 @@ async def test_the_pool_decides_how_many_deliveries_run_at_once(
     assert store._delivery_limit == limit
     assert sorted(received) == list(range(45))
     assert peak <= limit
+
+
+@pytest.mark.integration
+async def test_a_serializable_postgres_engine_delivers_each_event_once(
+    postgres_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The store's own transactions run at READ COMMITTED, from every event
+    loop, so they neither fail nor deliver twice on the serialization errors
+    they would give one another. The application's sessions stay SERIALIZABLE."""
+    eng = create_async_engine(postgres_url, isolation_level="SERIALIZABLE")
+    async with eng.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+    store = PostgresPublicationStore(engine=eng)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+
+    async def records(event: G04Event) -> None:
+        received.append(event.value)
+
+    _bootstrap_with_listener(records)
+
+    async def level(open_session: Callable[[], Any]) -> Any:
+        async with open_session() as session:
+            return await session.scalar(text("SHOW transaction_isolation"))
+
+    try:
+        for value in range(100):
+            await _publish_committed(eng, value)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=30)
+        levels = [
+            await level(store._open_session),
+            await asyncio.to_thread(asyncio.run, level(store._open_session)),
+            await level(async_sessionmaker(eng)),
+        ]
+    finally:
+        await store.dispose()
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        await eng.dispose()
+
+    assert sorted(received) == list(range(100))
+    assert levels == ["read committed", "read committed", "serializable"]
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []

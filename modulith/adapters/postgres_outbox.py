@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import json
 import logging
@@ -76,6 +77,7 @@ try:
         TypeDecorator,
         Uuid,
         and_,
+        bindparam,
         case,
         delete,
         false,
@@ -477,13 +479,22 @@ def _lock_engine_of(sync_engine: Engine) -> AsyncEngine:
     return AsyncEngine(Engine(sync_engine.pool.recreate(), sync_engine.dialect, sync_engine.url))
 
 
+def _session_options(engine: AsyncEngine) -> dict[str, Any]:
+    """Execution options of the store's own sessions. They take rows by locks
+    and conditional UPDATEs, so on a Postgres engine set to SERIALIZABLE they
+    would only fail one another; the application's sessions keep its level."""
+    if engine.dialect.name != "postgresql":
+        return {}
+    return {"isolation_level": "READ COMMITTED"}
+
+
 class _LoopPools:
     """The pools of a store's calls from one more event loop, see
     ``PostgresPublicationStore._pools_of_this_loop``."""
 
     def __init__(self, engine: AsyncEngine) -> None:
         self._sync_engine = engine.sync_engine
-        copy = _OwnPoolEngine(self._sync_engine, {})
+        copy = _OwnPoolEngine(self._sync_engine, _session_options(engine))
         copy.pool = self._sync_engine.pool.recreate()
         self.engine = AsyncEngine(copy)
         self.sessionmaker = async_sessionmaker(self.engine, expire_on_commit=False)
@@ -887,7 +898,7 @@ def _due_rows(backoff_seconds: Sequence[float], now: datetime, dialect: str) -> 
     )
 
 
-def _unleased(now: datetime, dialect: str) -> Any:
+def _unleased(now: Any, dialect: str) -> Any:
     """Rows no live lease holds: never claimed, released, lapsed by ``now``,
     or holding a lease expiry the store reads as unset (``_readable``), which
     no claimer wrote."""
@@ -969,6 +980,25 @@ def _is_mysql_deadlock(exc: DBAPIError) -> bool:
     return bool(exc.orig and exc.orig.args and exc.orig.args[0] == _MYSQL_DEADLOCK_ERROR)
 
 
+@functools.cache
+def _claim_statement(dialect: str, first_claim: bool, columns: tuple[str, ...]) -> Any:
+    """The UPDATE of ``_try_claim_row``, built once: building it for each
+    delivery took about a fifth of the delivery's Python calls."""
+    token = EventPublicationRow.claim_token
+    return (
+        update(EventPublicationRow)
+        .where(
+            EventPublicationRow.id == bindparam("row_id"),
+            EventPublicationRow.completed_at.is_(None),
+            EventPublicationRow.is_dead_lettered.is_(False),
+            _unleased(bindparam("now"), dialect),
+            token.is_(None) if first_claim else token == bindparam("previous_token"),
+        )
+        .values({column: bindparam(f"new_{column}") for column in columns})
+        .execution_options(synchronize_session=False)
+    )
+
+
 async def _try_claim_row(
     s: AsyncSession,
     publication_id: UUID,
@@ -983,22 +1013,12 @@ async def _try_claim_row(
     no live lease (``_unleased``), and still carrying ``previous_token`` (None
     for a row never claimed or released since). Only a rowcount of 1 counts;
     the caller commits."""
-    token_unchanged = (
-        EventPublicationRow.claim_token.is_(None)
-        if previous_token is None
-        else EventPublicationRow.claim_token == previous_token
-    )
+    params = {"row_id": publication_id, "now": now}
+    if previous_token is not None:
+        params["previous_token"] = previous_token
+    params.update((f"new_{column}", value) for column, value in values.items())
     result = await s.execute(
-        update(EventPublicationRow)
-        .where(
-            EventPublicationRow.id == publication_id,
-            EventPublicationRow.completed_at.is_(None),
-            EventPublicationRow.is_dead_lettered.is_(False),
-            _unleased(now, dialect),
-            token_unchanged,
-        )
-        .values(**values)
-        .execution_options(synchronize_session=False)
+        _claim_statement(dialect, previous_token is None, tuple(values)), params
     )
     return cast(CursorResult[Any], result).rowcount == 1
 
@@ -1055,7 +1075,9 @@ class PostgresPublicationStore:
     ) -> None:
         global _active_store
         self._engine = engine
-        self._sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
+        self._sessionmaker = async_sessionmaker(
+            engine.execution_options(**_session_options(engine)), expire_on_commit=False
+        )
         # Public (no leading underscore) and paired with an explicit-ness
         # marker: outbox.configure() duck-types both to unify this store's
         # threshold with the plugin's own (see _resolve_dead_letter_threshold

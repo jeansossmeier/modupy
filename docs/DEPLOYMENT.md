@@ -534,6 +534,10 @@ store an engine with a larger pool
 ([Wiring the store yourself](#durable-single-process-outbox-pattern)); the
 engine built from `outbox_url` has the default pool.
 
+**Isolation level.** On Postgres the store's own transactions run at `READ
+COMMITTED`, also on an engine set to `SERIALIZABLE` or `REPEATABLE READ`. Your
+own sessions, and the publications they save, keep the engine's level.
+
 **One event loop per engine.** Drive one `PostgresPublicationStore`/outbox
 `AsyncEngine` from a single event loop. `await publish()` on the app loop and
 `publish_sync()` (which runs on a daemon-thread loop — see below) share the
