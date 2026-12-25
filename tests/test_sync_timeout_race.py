@@ -30,11 +30,19 @@ import asyncio
 import concurrent.futures
 import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
+from modulith.runtime import _runtime
 from modulith.sync import PublishSyncTimeout, _run_nested_dispatch, publish_sync
+
+
+@pytest.fixture(autouse=True)
+def _reset_runtime() -> Iterator[None]:
+    yield
+    _runtime._reset_for_testing()  # publish_sync() bootstraps on the calling thread
 
 
 class _Ping:

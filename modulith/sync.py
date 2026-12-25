@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -26,6 +27,8 @@ import os
 import threading
 from collections.abc import Callable, Coroutine
 from typing import Any
+
+from .event_bus import _listener_name
 
 logger = logging.getLogger("modulith.sync")
 
@@ -73,6 +76,19 @@ if hasattr(os, "register_at_fork"):  # absent on Windows
     os.register_at_fork(after_in_child=_forget_loop_in_child)
 
 
+def _run_until_stopped(loop: asyncio.AbstractEventLoop) -> None:
+    """Run ``loop`` until ``loop.stop()``, whatever its tasks raise.
+
+    asyncio lets a task's ``SystemExit`` or ``KeyboardInterrupt`` out of
+    ``run_forever()``; the task keeps the exception, and the loop can go on. If
+    the thread ended instead, every later publish_sync() would wait on a loop
+    that nothing runs.
+    """
+    while True:
+        with contextlib.suppress(SystemExit, KeyboardInterrupt):
+            return loop.run_forever()
+
+
 def _get_or_create_loop() -> asyncio.AbstractEventLoop:
     """Return a long-lived event loop running on a daemon thread.
 
@@ -89,7 +105,8 @@ def _get_or_create_loop() -> asyncio.AbstractEventLoop:
             return _loop  # type: ignore[unreachable]
         loop = asyncio.new_event_loop()
         thread = threading.Thread(
-            target=loop.run_forever,
+            target=_run_until_stopped,
+            args=(loop,),
             name="modulith-sync-loop",
             daemon=True,  # dies with the main thread; no shutdown needed
         )
@@ -107,13 +124,15 @@ def _get_or_create_loop() -> asyncio.AbstractEventLoop:
 # The user-facing sync entrypoint. Detects context and dispatches.
 
 
-# Set (in the copied context) for the duration of a sync listener's body by
-# wrap_sync_listener below. Lets a nested publish_sync() — a sync listener
-# publishing a follow-up event — detect that it is running inside the shared
-# executor and pick the fresh-thread dispatch path instead of competing for
-# the same bounded pool that is running its caller.
-_in_sync_listener: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "_modulith_in_sync_listener", default=False
+# Set in the context of everything the persistent loop dispatches, and for the
+# duration of a sync listener's body by wrap_sync_listener below. Lets a nested
+# publish_sync() — a sync listener publishing a follow-up event, or sync code an
+# async listener reached with asyncio.to_thread(), which copies the context —
+# detect that it is running inside a shared executor and pick the fresh-thread
+# dispatch path instead of competing for the same bounded pool that is running
+# its caller.
+_in_dispatch: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_modulith_in_dispatch", default=False
 )
 
 
@@ -128,8 +147,9 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
          a different thread (e.g. FastAPI's main-thread loop while a sync view
          runs in Starlette's threadpool) is invisible here and falls through
          to case 2 — exactly what those callers need.
-      2. Called from inside a *sync listener* (itself running in the daemon
-         loop's executor): dispatch on a fresh short-lived thread + loop.
+      2. Called from inside a dispatch — a *sync listener* (itself running in
+         the daemon loop's executor), or sync code an async listener runs with
+         ``asyncio.to_thread``: dispatch on a fresh short-lived thread + loop.
          Nested dispatches must not compete for the same bounded executor
          that is running their caller — with a shared pool, N concurrent
          outer listeners each blocking on a nested publish_sync() exhaust the
@@ -201,11 +221,15 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
 
     coro = _runtime.publish(event)
 
-    if _in_sync_listener.get():
+    if _in_dispatch.get():
         _run_nested_dispatch(coro, event, timeout)
         return
 
-    future = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
+    token = _in_dispatch.set(True)  # the dispatch runs in a copy of this context
+    try:
+        future = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
+    finally:
+        _in_dispatch.reset(token)
 
     try:
         future.result(timeout=timeout)
@@ -243,14 +267,14 @@ def _run_nested_dispatch(
 ) -> None:
     """Run a nested publish coroutine on a fresh thread with its own loop.
 
-    Used when publish_sync() is called from inside a sync listener (see
+    Used when publish_sync() is called from inside a dispatch (see
     detection case 2). The fresh loop gives the nested dispatch its own
     event loop AND its own default executor, so nested sync listeners never
     queue behind — or deadlock against — the bounded pool slot occupied by
     their caller.
 
-    Two properties a bare ``asyncio.run(coro)`` on a fresh thread doesn't
-    give us, both needed here:
+    Three properties a bare ``asyncio.run(coro)`` on a fresh thread doesn't
+    give us, all needed here:
 
       * ContextVar propagation. A brand-new OS thread starts with an empty
         top-level ``contextvars.Context`` — any ContextVar the calling
@@ -265,6 +289,9 @@ def _run_nested_dispatch(
         ``call_soon_threadsafe`` from the calling thread, bounding the
         nested thread's lifetime to "until cancellation lands" instead of
         "until the hung coroutine finishes."
+      * Background work. A task a listener starts outlives the dispatch, as it
+        does on the persistent loop: the caller gets its result at once, and
+        the thread and its loop end when the last task does.
     """
     from concurrent.futures import Future
     from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -300,6 +327,10 @@ def _run_nested_dispatch(
                 done.set_result(None)
         finally:
             try:
+                while pending := asyncio.all_tasks(loop):
+                    # A task's SystemExit leaves the loop but not the other tasks done.
+                    with contextlib.suppress(SystemExit, KeyboardInterrupt):
+                        loop.run_until_complete(asyncio.wait(pending))
                 loop.run_until_complete(loop.shutdown_asyncgens())
             finally:
                 loop.close()
@@ -365,16 +396,23 @@ def _run_in_listener_context(func: Callable[..., None], event: Any) -> None:
     visible only to code the handler itself calls — a nested publish_sync()
     uses it to pick the fresh-thread dispatch path.
     """
-    token = _in_sync_listener.set(True)
+    token = _in_dispatch.set(True)
     try:
         result: object = func(event)  # type: ignore[func-returns-value]
+    except StopIteration as exc:
+        # Python 3.11 cannot store it in the executor's future, so the await on
+        # that future would never end.
+        raise RuntimeError(
+            f"listener {_listener_name(func)} raised StopIteration: give next() a default, "
+            "or catch it"
+        ) from exc
     finally:
-        _in_sync_listener.reset(token)
+        _in_dispatch.reset(token)
     if inspect.iscoroutine(result) or inspect.isgenerator(result) or inspect.isasyncgen(result):
         if not inspect.isasyncgen(result):
             result.close()  # keeps Python's own "never awaited" warning out of the log
         raise TypeError(
-            f"listener {getattr(func, '__qualname__', repr(func))} returned a "
+            f"listener {_listener_name(func)} returned a "
             f"{type(result).__name__} that nothing runs, so its work would be lost. Make it "
             "'async def' and await the call."
         )

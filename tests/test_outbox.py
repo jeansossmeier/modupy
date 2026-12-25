@@ -415,6 +415,25 @@ async def test_dispatch_failure_increments_count_and_records_error() -> None:
     assert pub.last_attempt_at is not None
 
 
+async def leaves(event: OutboxEvent) -> None:
+    raise SystemExit(2)
+
+
+@pytest.mark.asyncio
+async def test_a_listener_that_exits_is_a_failed_attempt() -> None:
+    """Out of the sweep, SystemExit ended the process, which met the same row at every restart."""
+    store = StubStore()
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    _bootstrap_with_listener(leaves)
+    pub = _make_pub(leaves)
+    await store.save(pub)
+
+    await outbox._dispatch_publication(pub)
+
+    assert pub.attempt_count == 1
+    assert pub.last_error is not None and "raised SystemExit(2)" in pub.last_error
+
+
 @pytest.mark.asyncio
 async def test_dispatch_deserialize_failure_increments_count_and_records_error() -> None:
     store = StubStore()
@@ -4035,6 +4054,7 @@ def _publish_after_bootstrap_from_outbox_url(
     *,
     settled: Any,
     timeout: float,
+    before_publish: Any = None,
 ) -> tuple[Any, list[tuple[bool, int, bool]], dict[str, int]]:
     """Bootstrap ``fakeapp`` from ``outbox_url``, publish one OrderPlaced and
     wait until ``settled(rows)`` or ``timeout`` seconds pass. Returns the
@@ -4044,6 +4064,8 @@ def _publish_after_bootstrap_from_outbox_url(
     _runtime.configure(package="fakeapp", outbox="postgres", outbox_url=url, outbox_options=options)
     _runtime.ensure_bootstrapped()
     orders = __import__("fakeapp.orders", fromlist=["OrderPlaced"])
+    if before_publish is not None:
+        before_publish(orders)
 
     async def rows_of(engine: Any) -> list[tuple[bool, int, bool]]:
         async with async_sessionmaker(engine)() as session:
@@ -4095,6 +4117,41 @@ def test_outbox_url_dead_letter_after_attempts_dead_letters_after_one_failure(
         [(False, 1, True)],
         {"incomplete": 0, "completed": 0, "dead_lettered": 1},
     )
+
+
+def test_outbox_url_delivers_to_a_listener_registered_after_bootstrap(
+    make_fake_app: Any, tmp_path: Path
+) -> None:
+    """A route that imports a listener's file runs after the store was bound."""
+    orders, rows, _ = _publish_after_bootstrap_from_outbox_url(
+        make_fake_app,
+        tmp_path,
+        {
+            "orders": """
+                from dataclasses import dataclass
+
+                from modulith import event, listener
+
+                RECEIVED: list[str] = []
+
+                @event
+                @dataclass(frozen=True)
+                class OrderPlaced:
+                    order_id: str
+
+                def import_handlers() -> None:
+                    @listener
+                    async def on_placed(evt: OrderPlaced) -> None:
+                        RECEIVED.append(evt.order_id)
+            """
+        },
+        {},
+        settled=lambda rows: any(done or attempts for done, attempts, _ in rows),
+        timeout=5.0,
+        before_publish=lambda orders: orders.import_handlers(),
+    )
+
+    assert (orders.RECEIVED, rows) == (["o1"], [(True, 0, False)])
 
 
 def test_outbox_url_completion_mode_delete_leaves_no_row_for_a_delivered_publication(

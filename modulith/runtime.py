@@ -38,8 +38,14 @@ from .config import (
     load_configuration,
 )
 from .discovery import detect_application_package, find_module_spec
-from .event_bus import InMemoryEventBus, _require_async_handler
+from .event_bus import (
+    InMemoryEventBus,
+    _require_async_handler,
+    invoke_listener,
+    log_listener_failure,
+)
 from .manager import create_plugin_manager
+from .serializers import JsonEventSerializer, _event_type_name
 from .types import EventPublication, EventPublishReceipt, ModuleInfo
 
 logger = logging.getLogger("modulith")
@@ -270,6 +276,8 @@ class Runtime:
         # The (store, engine) pair bind_configured_outbox built from
         # ``outbox_url``; shutdown() disposes both.
         self._owned_outbox: tuple[Any, Any] | None = None
+        # That store's serializer, whose allow-list each new local listener extends.
+        self._outbox_serializer: JsonEventSerializer | None = None
         self._warned_missing_outbox_store = False
         self._warned_unroutable: set[str] = set()
 
@@ -382,7 +390,7 @@ class Runtime:
         the single flush that runs near the end of bootstrap.
         Post-bootstrap: register directly on the live bus. In a worker whose
         consumer is already built, that listener is local-only: it is never
-        subscribed or allow-listed, so a WARNING says so.
+        subscribed, so a WARNING says so.
 
         The check-then-act runs under ``_lock``, and so does the commit point
         of ``_bootstrap``, which moves what is still queued onto the bus it
@@ -411,11 +419,21 @@ class Runtime:
                         event_type.__module__,
                         event_type.__qualname__,
                     )
-                self._event_bus.register(event_type, handler)
+                self._register_on(self._event_bus, event_type, handler)
             else:
                 self._pending_listeners.append((event_type, handler))
                 if importing:
                     self._queued_listener_modules[handler] = importing
+
+    def _register_on(
+        self, event_bus: InMemoryEventBus, event_type: type, handler: Callable[..., Any]
+    ) -> None:
+        """Register on ``event_bus``, and let the outbox read the event's saved rows back."""
+        event_bus.register(event_type, handler)
+        if self._outbox_serializer is not None and self.local_listeners([handler]):
+            allowed = self._outbox_serializer._allowed_event_types
+            assert allowed is not None  # bind_configured_outbox passed a list
+            allowed.add(_event_type_name(event_type))
 
     def mark_consumer_built(self) -> None:
         """Record that a worker fixed its broker subscriptions from the current listeners."""
@@ -587,7 +605,8 @@ class Runtime:
         store = PostgresPublicationStore(engine)
         try:
             event_types = self.local_event_types(bus) if bus is not None else []
-            outbox.configure(store, JsonEventSerializer(allowed_event_types=event_types), **tuning)
+            serializer = JsonEventSerializer(allowed_event_types=event_types)
+            outbox.configure(store, serializer, **tuning)
         except BaseException:
             # A refused configure() must not strand the store on the live-store
             # stack or the engine's pool: each retried bootstrap would leak both.
@@ -595,6 +614,7 @@ class Runtime:
             engine.sync_engine.dispose()
             raise
         self._owned_outbox = outbox._owned_resources = (store, engine)
+        self._outbox_serializer = serializer
 
     def local_event_types(self, bus: Any) -> list[type]:
         """Registered event types with at least one listener this process owns."""
@@ -977,7 +997,7 @@ class Runtime:
             )
             pm.hook.modulith_on_listener_dispatch(event=event, listener_name=name, publication=pub)
             try:
-                await handler(event)
+                await invoke_listener(handler, event)
             except BaseException as exc:
                 pm.hook.modulith_on_listener_error(
                     event=event, listener_name=name, publication=pub, exception=exc
@@ -995,12 +1015,7 @@ class Runtime:
         failures: list[tuple[Callable[..., Any], BaseException]] = []
         for handler, result in zip(handlers, results, strict=False):
             if isinstance(result, BaseException):
-                logger.error(
-                    "listener %s failed for %s: %s",
-                    getattr(handler, "__qualname__", repr(handler)),
-                    type(event).__name__,
-                    result,
-                )
+                log_listener_failure(logger, handler, event, result)
                 failures.append((handler, result))
         return failures
 
@@ -1535,7 +1550,7 @@ class Runtime:
         """
         with self._lock:
             for event_type, handler in self._pending_listeners[flushed:]:
-                event_bus.register(event_type, handler)
+                self._register_on(event_bus, event_type, handler)
             return len(self._pending_listeners)
 
     def _drop_listeners_of_unloaded_modules(self) -> None:
@@ -1678,7 +1693,7 @@ class Runtime:
             waiter = getattr(store, "wait_for_dispatch", None) if store is not None else None
             if waiter is not None:
                 await waiter()
-            self._owned_outbox = None
+            self._owned_outbox = self._outbox_serializer = None
         except BaseException as exc:
             local_error = exc
 
@@ -1750,7 +1765,7 @@ class Runtime:
             from .adapters import postgres_outbox
 
             postgres_outbox._reset_for_testing()
-            self._owned_outbox = None
+            self._owned_outbox = self._outbox_serializer = None
         self._extra_plugins = []
         self._disabled_plugins = []
         # The manifest registry is a separate module-global, populated by

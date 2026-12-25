@@ -142,7 +142,7 @@ Listener rules:
 What a failure does in one process (the default: no outbox, `topology = "single"`):
 
 1. `publish()` runs every listener of that event concurrently and waits for all of them, including the events they publish in turn.
-2. Each failure is logged. The other listeners still finish.
+2. Each failure is logged with the listener's full name, the exception's type and its traceback. The other listeners still finish. A `sys.exit()` in a listener is such a failure; it does not stop the process.
 3. `publish()` then re-raises the first failure, in registration order, to the caller. A route that called it answers 500, although the publisher's earlier writes and the other listeners' effects stay.
 
 So in one process a slow or failing listener slows or fails the publisher. With the outbox the listener runs after the commit and is retried ([outbox.md](outbox.md)); in a process of its own the broker retries it ([processes-and-brokers.md](processes-and-brokers.md)). Both deliver at least once, so write listeners that are safe to run twice.

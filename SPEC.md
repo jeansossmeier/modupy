@@ -385,7 +385,7 @@ there.
 
 `publish_sync()` detects context:
 - **No event loop running on the calling thread** (a plain script, or a sync FastAPI view in Starlette's threadpool while the app's loop runs on another thread) → dispatches on modupy's own persistent daemon-thread loop and blocks until done. It never runs on the app's loop, so an async resource tied to the app's loop, such as an `AsyncEngine` the app also uses, raises "attached to a different loop"; recipe 4 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the caveat
-- **Called from inside a sync listener** → dispatches on a fresh short-lived thread with its own loop, so a nested publish does not compete for the executor that is running its caller
+- **Called from inside a dispatch** (a sync listener, or sync code an async listener runs with `asyncio.to_thread`) → dispatches on a fresh thread with its own loop, so a nested publish does not compete for the executor that is running its caller. The thread ends when the last task the listeners started there does
 
 Sync listeners are accepted:
 ```python
@@ -394,6 +394,8 @@ def reserve_stock(event: OrderCreated) -> None:  # sync def, not async def
     ...
 ```
 Sync listeners run in the event loop's executor; async listeners run directly.
+
+Whatever a listener raises is that listener's failure and nothing else's. `SystemExit` (a `sys.exit()`, or a command-line parser that rejects its arguments) becomes a `RuntimeError` naming the listener, because asyncio would let it end the event loop, and with it the server, the worker or the thread behind `publish_sync()`. A sync listener's `StopIteration`, which a future cannot carry on Python 3.11, becomes one too.
 
 The transactional outbox does not pick up a session on its own: a publish is recorded in it only inside a session bound with `bind_session()`, and dispatch happens after commit via SQLAlchemy's `after_commit` event. [§7.2](#72-sqlalchemy-integration) lists every step to turn the outbox on.
 

@@ -101,6 +101,7 @@ from modulith._claims import (
 from modulith.adapters._shm_types import ShmStoreFullError
 from modulith.brokers import _split_broker_target
 from modulith.config import MAX_CLAIM_LEASE_SECONDS, ConfigurationError
+from modulith.event_bus import invoke_listener
 from modulith.serializers import JsonEventSerializer, _event_type_name
 
 logger = logging.getLogger("modulith.outbox")
@@ -1015,7 +1016,7 @@ async def _dispatch_publication(publication: EventPublication) -> None:
             )
 
         try:
-            await handler(event)
+            await invoke_listener(handler, event)
         except Exception as exc:
             await _record_failure(publication, exc)
             if pm is not None:

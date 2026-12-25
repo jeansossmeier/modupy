@@ -85,7 +85,10 @@ Bootstrap assembles the whole system in one shot:
 bootstrap the runtime queues the listener and flushes it when the bus is
 created; after bootstrap it registers directly. In a single process the
 listener is wired correctly either way — the decorator never has to care
-whether bootstrap has happened yet.
+whether bootstrap has happened yet. The outbox bound from `outbox_url` delivers
+to it as well. After a restart, though, a publication saved for it fails its
+attempts until the listener's file is imported again, so import that file with
+its module.
 
 A process-per-module worker is stricter. It builds its broker consumer once at
 startup, and that subscription list and the serializer's allowed event types
@@ -312,7 +315,7 @@ flowchart TD
     A["await publish(event)"] --> R["Runtime.publish()"]
     S["publish_sync(event)"] --> Q{"loop running<br>on this thread?"}
     Q -->|yes| E["RuntimeError:<br>use await publish()"]
-    Q -->|no| N{"called from a<br>sync listener?"}
+    Q -->|no| N{"called from inside<br>a dispatch?"}
     N -->|no| D["block on the persistent<br>daemon-thread loop"]
     N -->|yes| F["block on a fresh<br>short-lived loop"]
     D --> R
@@ -363,8 +366,9 @@ before you flush, as `place_order` in the
 - **Async, inside a bound session** → durable outbox path.
 - **Sync code** → `publish_sync()` detects its context (SPEC §5.2): it refuses
   to run on a thread that already has a running loop (use `await publish`), runs
-  nested sync-listener publishes on a fresh short-lived loop to avoid exhausting
-  the shared executor, and otherwise dispatches on a persistent daemon-thread
+  a publish made from inside a dispatch (by a sync listener, or by sync code an
+  async one runs with `asyncio.to_thread`) on a fresh short-lived loop to avoid
+  exhausting the shared executor, and otherwise dispatches on a persistent daemon-thread
   loop and blocks. A budget timeout (default 30s) protects against listener
   deadlocks and raises `PublishSyncTimeout` — a subclass of `TimeoutError` that
   is deliberately distinct from a `TimeoutError` raised *by* a listener, so the
