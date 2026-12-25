@@ -15,6 +15,7 @@ Covers three failure modes of modulith/builtin/discovery.py:
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import subprocess
 import sys
@@ -129,14 +130,14 @@ def test_an_import_error_is_shown_from_the_applications_first_frame(
         f"({package / 'service.py'}:3)\n"
     ) in str(caught.value)
     [record] = [r for r in caplog.records if r.levelname == "ERROR"]
-    lines = record.getMessage().splitlines()
-    assert lines[:3] == [
-        "module 'fakeapp.orders' failed to import",
+    assert record.getMessage().startswith("module 'fakeapp.orders' failed to import")
+    lines = logging.Formatter().formatException(record.exc_info).splitlines()  # type: ignore[arg-type]
+    assert lines[:2] == [
         "Traceback (most recent call last):",
         f'  File "{package / "__init__.py"}", line 1, in <module>',
     ]
     # A library the application called stays, down to where it raised.
-    assert "decoder.py" in record.getMessage()
+    assert any("decoder.py" in line for line in lines)
     assert lines[-1].endswith(message)
 
 
