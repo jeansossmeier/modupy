@@ -2525,3 +2525,82 @@ def test_the_outbox_engine_replaces_a_pooled_connection_the_server_closed(
             await engine.dispose()
 
     assert asyncio.run(scenario()) == 1
+
+
+async def test_a_delivery_cancelled_after_a_reset_still_releases_its_row(
+    engine: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A test's teardown resets the outbox, then its event loop cancels the
+    deliveries still running. Their claims are released, uncharged."""
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    started = asyncio.Event()
+
+    async def hangs(event: FixEvent) -> None:
+        started.set()
+        await asyncio.sleep(60)
+
+    _bootstrap_with_listener(hangs)
+    pub = _pub(1, hangs)
+    await store.save(pub)
+    sweep = asyncio.create_task(outbox._sweep(timedelta(0)))
+    await asyncio.wait_for(started.wait(), timeout=30)
+
+    outbox._reset_for_testing()
+    sweep.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sweep
+
+    assert [r.getMessage() for r in caplog.records if r.name == "modulith.outbox"] == []
+    (released,) = await store.claim_batch(
+        owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
+    )
+    assert (released.id, released.attempt_count) == (pub.id, 0)
+
+
+@pytest.mark.parametrize("dead_letter_after", [10, 1])
+async def test_an_interrupted_delivery_is_logged_with_its_event_and_listener(
+    engine: Any, caplog: pytest.LogCaptureFixture, dead_letter_after: int
+) -> None:
+    """The row of a process that died inside its listener is charged by the
+    next claim, whose log line is all that names what was interrupted."""
+    store = PostgresPublicationStore(engine=engine, dead_letter_after_attempts=dead_letter_after)
+    pub = _pub(1)
+    await store.save(pub)
+    assert await store.claim_publication(pub.id, owner="died", lease_seconds=-1.0) is not None
+
+    claimed = await store.claim_batch(
+        owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
+    )
+
+    (line,) = [r for r in caplog.records if "delivery interrupted" in r.getMessage()]
+    assert f"(event {pub.event_type}, listener {pub.listener})" in line.getMessage()
+    if dead_letter_after == 1:
+        assert claimed == []
+        assert line.levelno == logging.ERROR
+        assert f"modulith outbox retry {pub.id}" in line.getMessage()
+    else:
+        assert [(p.id, p.attempt_count) for p in claimed] == [(pub.id, 1)]
+        assert line.levelno == logging.WARNING
+
+
+@pytest.mark.parametrize("strategy", ["lease", "none"])
+async def test_a_retry_of_a_dead_letter_another_retry_took_reports_it_held(
+    engine: Any, strategy: str
+) -> None:
+    """Between a retry's read of a dead letter and its reopen, another retry
+    can take the row; delivering it here too would deliver it twice."""
+    store = _retry_store(engine, strategy)
+    dead = _pub(1, fails_on_13, attempt_count=10, last_error="boom")
+    await store.save(dead)
+    real_find = store.find_by_id
+
+    async def find_then_lose_the_race(publication_id: UUID) -> EventPublication | None:
+        found = await real_find(publication_id)
+        assert await store.reopen(publication_id)
+        return found
+
+    store.find_by_id = find_then_lose_the_race  # type: ignore[method-assign]
+
+    assert await outbox.force_retry(dead.id) == "held"
+    assert received == []
