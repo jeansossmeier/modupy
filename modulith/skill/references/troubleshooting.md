@@ -188,7 +188,7 @@ To see the routing table on a loopback bind: `curl http://127.0.0.1:8000/_moduli
 `502 {"detail":"backend unreachable"}` means the module's worker is not accepting connections. The proxy stays up while a worker crash-loops, so the cause is in the supervisor's output, in the lines prefixed with the module's name:
 
 ```text
-WARNING:  [orders] modulith.config.ConfigurationError: outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
+ERROR:  [orders] ERROR:    outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
 WARNING:  worker orders exited with code 1; restarting in 2.0s
 ```
 

@@ -44,11 +44,13 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+
+from .config import ConfigurationError
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -241,6 +243,41 @@ def _start_parent_watchdog() -> None:
     threading.Thread(target=watch, name="modulith-parent-watchdog", daemon=True).start()
 
 
+class _WorkerConfigurationError(ConfigurationError, RuntimeError, SystemExit):
+    """A mistake in the settings that keeps the worker from starting.
+
+    As a SystemExit it ends the server that called the factory with this one
+    line and exit code 1, where any other exception prints the server's whole
+    call stack. A test that builds the app still catches a ConfigurationError.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.code = f"ERROR:    {message}"
+
+
+@contextmanager
+def _mistakes_in_one_line() -> Iterator[None]:
+    try:
+        yield
+    except ConfigurationError as exc:
+        raise _WorkerConfigurationError(str(exc)) from exc
+
+
+def _import_named(dotted: str, variable: str) -> ModuleType:
+    """Import the module that ``variable`` names, blaming the variable when there is none."""
+    try:
+        return importlib.import_module(dotted)
+    except ModuleNotFoundError as exc:
+        if exc.name is None or not f"{dotted}.".startswith(f"{exc.name}."):
+            raise  # something the module itself imports
+        raise ConfigurationError(
+            f"{variable}={os.environ.get(variable)!r}: there is no module {dotted!r}. Check "
+            "the name, and that the application is installed or in the working directory"
+        ) from exc
+
+
+@_mistakes_in_one_line()
 def create_app() -> FastAPI:
     """Build a FastAPI app exposing only this worker's module.
 
@@ -285,13 +322,13 @@ def create_app() -> FastAPI:
     module_name = os.environ.get("MODULITH_MODULE")
     app_package = os.environ.get("MODULITH_APP_PACKAGE")
     if not module_name or not app_package:
-        raise RuntimeError(
+        raise ConfigurationError(
             "process-per-module worker requires the MODULITH_MODULE and "
             "MODULITH_APP_PACKAGE environment variables to be set"
         )
     names = list(dict.fromkeys(name.strip() for name in module_name.split(",")))
     if not all(names):
-        raise RuntimeError(
+        raise ConfigurationError(
             f"MODULITH_MODULE={module_name!r} names an empty module: expected a "
             "module name, or module names separated by commas"
         )
@@ -312,7 +349,7 @@ def create_app() -> FastAPI:
 
     # First, so what the package configures counts here too, and what the worker
     # sets below wins over it.
-    importlib.import_module(app_package)
+    _import_named(app_package, "MODULITH_APP_PACKAGE")
     # auto_discover=False: bootstrap must NOT walk and import sibling modules —
     # selective import is the whole point of an isolated worker.
     configure(package=app_package, auto_discover=False, topology="processes")
@@ -329,7 +366,7 @@ def create_app() -> FastAPI:
     elif remote is not None:
         remote_event_types = [t for t in remote.split(",") if t]
     _runtime.host_module(*packages, remote_event_types=remote_event_types)
-    modules = [importlib.import_module(package) for package in packages]
+    modules = [_import_named(package, "MODULITH_MODULE") for package in packages]
     for package in packages:
         _import_manifest(package)
     # auto_discover=False means the bootstrap loop above never populates a
@@ -462,7 +499,7 @@ def create_app() -> FastAPI:
         docs_url=None,
         redoc_url=None,
     )
-    _report_an_unusable_broker_in_one_line(app)
+    _report_a_failed_start_in_one_line(app)
 
     # /health proves this worker's deployment to the supervisor's proxy, which
     # sends a fresh nonce with each probe; see ``health_identity``.
@@ -752,7 +789,7 @@ async def _start_consumer(consumer: Any, module_name: str) -> None:
         raise _BrokerUnusable(unusable) from None
 
 
-def _report_an_unusable_broker_in_one_line(app: FastAPI) -> None:
+def _report_a_failed_start_in_one_line(app: FastAPI) -> None:
     """Starlette hands the server a whole traceback when startup fails, which
     buries the reason a wrong password or a stopped server gives."""
     serve_lifespan = app.router.lifespan
@@ -761,7 +798,7 @@ def _report_an_unusable_broker_in_one_line(app: FastAPI) -> None:
         async def send_brief(message: Any) -> None:
             failure = sys.exception()
             if message["type"] == "lifespan.startup.failed" and isinstance(
-                failure, _BrokerUnusable
+                failure, _BrokerUnusable | ConfigurationError
             ):
                 message = {**message, "message": str(failure)}
             await send(message)
@@ -789,7 +826,6 @@ def _build_consumer(module_name: str, consumer_name: str | None = None) -> Any:
     """
     from ._consumer import consumer_targets
     from .brokers import ConsumerSpec
-    from .config import ConfigurationError
     from .runtime import _runtime
     from .serializers import JsonEventSerializer, _resolve_max_payload_bytes
 
@@ -847,7 +883,6 @@ def _require_outbox_store() -> None:
     either of which may bind the store.
     """
     from .builtin import outbox
-    from .config import ConfigurationError
     from .runtime import _runtime
 
     cfg = _runtime.config
