@@ -60,7 +60,7 @@ Work down the list; stop at the first cause that matches.
    ```
 
 8. **It did run, in another process.** Under the process topology a listener changes its own worker's memory. State kept in a module-level variable is invisible to other workers and replicas; keep it in the database. A read right after the request can also come before the event was handled: wait or poll.
-9. **In a test, the listener was imported before the fixture reset the runtime.** Import app code inside the test function ([testing.md](testing.md)).
+9. **In a test, the event is a class of another copy of your modules.** Import app code inside the test function, not in a helper that keeps it between tests ([testing.md](testing.md)).
 
 ## A module is not discovered
 

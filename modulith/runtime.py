@@ -19,12 +19,13 @@ import pkgutil
 import re
 import sys
 import threading
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from types import ModuleType
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 import modulith
@@ -228,6 +229,41 @@ def _importing_module_names() -> tuple[str, ...]:
     return tuple(names)
 
 
+class ImportTimeCall(NamedTuple):
+    """Something a module set up in modulith while it was imported.
+
+    Python runs a module once per process, so after ``_reset_for_testing()``
+    only repeating the call sets it up again.
+    """
+
+    module: ModuleType
+    repeat: Callable[[], object]
+    is_setting: bool  # a configure() call, as opposed to a listener or a manifest
+
+    @property
+    def is_current(self) -> bool:
+        """Whether ``module`` is still the copy that an import of its name gives."""
+        return sys.modules.get(self.module.__name__) is self.module
+
+
+def _module_being_imported() -> ModuleType | None:
+    """The module whose import runs the calling code.
+
+    None under a bootstrap that a module starts while it is imported: what the
+    bootstrap sets up, the next one sets up again.
+    """
+    frame: Any = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code is Runtime._bootstrap.__code__:
+            return None
+        if frame.f_code.co_name == "<module>":
+            name = frame.f_globals.get("__name__")
+            module = sys.modules.get(name) if name != "__main__" else None
+            return module if getattr(module, "__dict__", None) is frame.f_globals else None
+        frame = frame.f_back
+    return None
+
+
 def _waits_for_import_in(waiting: int | None, importing: int) -> bool:
     """Whether thread ``waiting`` is blocked on a module that thread ``importing`` is importing.
 
@@ -345,6 +381,9 @@ class Runtime:
         # manager loads, gets its _listener_owners entry from here at the commit
         # point; a failed bootstrap reads which module registered each one.
         self._queued_listener_modules: dict[Callable[..., Any], tuple[str, ...]] = {}
+        # In order, for the pytest plugin, which resets this runtime around a
+        # test while the application's modules stay imported.
+        self._import_time_calls: list[ImportTimeCall] = []
 
         # The (store, engine) pair bind_configured_outbox built from
         # ``outbox_url``; shutdown() disposes both.
@@ -422,6 +461,7 @@ class Runtime:
         observe-shield's ``modulith.observe-shield``), forwarded to
         ``create_plugin_manager(disable=...)``.
         """
+        repeat = partial(self.configure, **overrides)
         with self._lock:
             if self._configuration_read:
                 # The override would be silently dropped — fail loudly instead.
@@ -456,6 +496,21 @@ class Runtime:
                     )
                 self._disabled_plugins = list(disable)
             self._config_overrides.update(overrides)
+        self.remember_import_time_call(repeat, is_setting=True)
+
+    def remember_import_time_call(
+        self, repeat: Callable[[], object], *, is_setting: bool = False
+    ) -> None:
+        """Record that a module made this call while it was imported, if one did."""
+        module = _module_being_imported()
+        if module is not None:
+            self._import_time_calls.append(ImportTimeCall(module, repeat, is_setting))
+
+    def repeat_import_time_calls(self, calls: Iterable[ImportTimeCall]) -> None:
+        """Set up again what the modules of ``calls`` had set up while they were imported."""
+        for call in calls:
+            call.repeat()
+            self._import_time_calls.append(call)
 
     def register_listener(self, event_type: type, handler: Callable[..., Any]) -> None:
         """Register a listener. Works before, during, and after bootstrap.
@@ -477,6 +532,12 @@ class Runtime:
         # confusing failure when the queued listener is flushed at bootstrap.
         _require_async_handler(event_type, handler)
         importing = _importing_module_names()
+        self._register(event_type, handler, importing)
+        self.remember_import_time_call(partial(self._register, event_type, handler, importing))
+
+    def _register(
+        self, event_type: type, handler: Callable[..., Any], importing: tuple[str, ...]
+    ) -> None:
         with self._lock:
             owner = self._owning_module_package(importing)
             if owner is not None:
@@ -1741,9 +1802,10 @@ class Runtime:
         again. The module that registered a handler is not always the one that
         defines it: ``listener(Service().method)`` names the class's file. Each
         dropped handler also
-        loses its ownership entry, which would otherwise pin the dead module's
-        namespace for the process lifetime.
+        loses its ownership entry and its import-time call, which would otherwise
+        pin the dead module's namespace for the process lifetime.
         """
+        self._import_time_calls = [c for c in self._import_time_calls if c.is_current]
         kept: list[tuple[type, Callable[..., Any]]] = []
         for event_type, handler in self._pending_listeners:
             importing = self._queued_listener_modules.get(handler)
@@ -1913,7 +1975,7 @@ class Runtime:
 
     # ----- Test support -----------------------------------------------------
 
-    def _reset_for_testing(self) -> None:
+    def _reset_for_testing(self) -> list[ImportTimeCall]:
         """Reset to uninitialized state. ONLY for tests.
 
         Beyond nulling the runtime's own fields, this tears down the
@@ -1930,9 +1992,15 @@ class Runtime:
 
         Waits for a bootstrap still running in another thread, which would
         otherwise install its state on the runtime this resets.
+
+        Returns what the imported modules had set up, for
+        ``repeat_import_time_calls``: they stay imported, so nothing else sets
+        it up again.
         """
         with self._bootstrap_lock:
+            calls, self._import_time_calls = self._import_time_calls, []
             self._reset()
+            return calls
 
     def _reset(self) -> None:
         self._teardown_test_resources()

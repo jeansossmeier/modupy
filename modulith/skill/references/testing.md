@@ -45,16 +45,17 @@ package = "myapp"        # so your app, your tests and the CLI all use the same 
 
 | Fixture | Before the test | After the test |
 |---|---|---|
-| `modulith_app` | resets the runtime (no bootstrap, no listeners, no `configure()` values, no outbox store, brokers closed) and installs a spy that records events; returns a `ModulithTestApp` | resets the runtime again, then removes from `sys.modules` every module of the application package that was first imported during the test |
+| `modulith_app` | resets the runtime (no bootstrap, no `configure()` values, no outbox store, brokers closed), makes your app importable afresh, and installs a spy that records events; returns a `ModulithTestApp` | resets the runtime again and puts back the modules, listeners and settings it found |
 | `scenario` | requests `modulith_app`; returns a `Scenario` | as `modulith_app` |
 | `modulith_module` | nothing; returns a context manager | the context manager restores `sys.modules` on exit |
 
-What follows from the reset and re-import:
+Where a test imports your app decides which copy of it the test gets:
 
-- **Import your app inside the test function**, or in a fixture that requests `modulith_app`. A test file that does `from myapp.orders import create_order` at the top registers `orders.on_payment` at collection; the fixture's reset then drops that registration, the cached module is never imported again, and `is_fulfilled("ord-1")` stays `False`.
-- **A fixture that imports your app must request `modulith_app`.** Otherwise it can run before the reset (it does when the test lists it before `scenario` or `modulith_app`), its import registers the listeners, the reset drops them, and the expected event never arrives.
-- **Each test starts with fresh module state**, so in-memory counters and dicts restart (`ord-1` in every test). Without the fixture they carry over: two tests that each call `create_order` get `ord-1` and `ord-2`.
-- Modules of other packages (SQLAlchemy, pydantic, modupy itself) are never removed.
+- **Inside the test function, or in a fixture that requests `modulith_app`: a fresh copy.** In-memory counters and dicts restart (`ord-1` in every test), and environment variables read at import are read again. Write new tests this way.
+- **At the top of the test file, or of the file that defines one of its fixtures: the loaded copy**, listeners included. Such tests share its in-memory state, as without modupy: two that each call `create_order` get `ord-1` and `ord-2`. The ordinary `from myapp.main import app` with `client = TestClient(app)` at the top works beside tests of the first kind, in any order.
+- With the loaded copy, `configure()` values and an `outbox.configure()` store that your modules set at import do not apply in a `modulith_app` or `scenario` test. `[tool.modulith]` and environment variables do.
+- Your app is the application package and the files that import it, such as a root-level `main.py` or `tests/factories.py`. Modules of other packages (SQLAlchemy, pydantic, modupy itself) are never loaded twice.
+- Some code cannot run twice in one process. With SQLModel tables, every test gets the loaded copy. For a Prometheus metric (`Duplicated timeseries`), import the app at the top of the test file or in `conftest.py`.
 
 ## Scenario: trigger, then expect
 
@@ -165,7 +166,7 @@ def test_a_listener_past_its_timeout(scenario: Scenario) -> None:
         scenario.call(create_order, "alice").expect_event(OrderCreated).within(seconds=2)
 ```
 
-The full message is `listener slow did not finish within 0.1s`. To make your real listener fail on demand (a model that hangs, a provider that errors), use a stand-in read from an environment variable at import; because `modulith_app` re-imports your modules per test, `monkeypatch.setenv(...)` before the import works ([ai-features.md](ai-features.md#stand-in-models-and-fault-injection)). With the outbox or a broker, a failing listener does not fail the publisher: it is retried and then dead-lettered ([outbox.md](outbox.md)).
+The full message is `listener slow did not finish within 0.1s`. To make your real listener fail on demand (a model that hangs, a provider that errors), use a stand-in read from an environment variable at import; `monkeypatch.setenv(...)` before an import inside the test works, because `modulith_app` runs your modules again ([ai-features.md](ai-features.md#stand-in-models-and-fault-injection)). With the outbox or a broker, a failing listener does not fail the publisher: it is retried and then dead-lettered ([outbox.md](outbox.md)).
 
 ## Async tests
 
@@ -319,9 +320,9 @@ Inside the block, the other modules of the package are unloaded, each name in `m
 
 | Looks right | Why it is wrong | Do this |
 |---|---|---|
-| `from myapp.orders import create_order` at the top of the test file | registers listeners before the fixture's reset; they never run | import inside the test function |
+| `from myapp.orders import create_order` at the top of a file whose tests expect `ord-1` | the tests share the modules, so the second one gets `ord-2` | import inside the test function |
 | Leaving `package` unset when the import package is not `[project] name` | a test that publishes can become the application package | `package = "myapp"` under `[tool.modulith]` |
-| A fixture that imports `myapp` and does not request `modulith_app` | it can run before the reset and register listeners that are then dropped | `def my_fixture(modulith_app, ...)` |
+| A fixture that imports `myapp` and does not request `modulith_app` | when it runs first, the test gets the loaded copy with its in-memory state | `def my_fixture(modulith_app, ...)` |
 | `pytest_plugins = ["modulith.testing"]` in `conftest.py` | the plugin is already registered; pytest refuses to start | nothing; it loads by itself |
 | `assert modulith_app.published_events == [OrderCreated(...), PaymentReceived(...)]` | nested events are recorded first in memory, last with the outbox | `published_events_of_type(...)` or `in` |
 | `TestClient(app)` for an app whose lifespan starts the outbox | the lifespan only runs inside `with` | `with TestClient(app) as client:` |

@@ -1265,11 +1265,13 @@ def test_order_flow(scenario):
     )
 ```
 
-The imports sit inside the tests because each test gets a fresh copy of your
-modules. A module-scope import of a module with `@listener` functions registers
-them before the fixture resets the runtime, so the test runs without them; if
-its manifest declares them, boot fails with "not registered against the event
-bus: is it decorated with @listener?", although it is.
+The imports sit inside the tests so that each test gets a fresh copy of your
+modules, with empty in-memory state. Importing the application at the top of a
+test file or in `conftest.py`, as in FastAPI's own docs, works beside such tests
+in any order: the tests that do share the loaded copy, listeners included, so
+module-level state carries over from one to the next. The `configure()` values
+that copy set at import do not apply under `modulith_app` and `scenario`, which
+start every test with an unconfigured runtime.
 
 `.within()` is the terminal step: it fires the trigger, then polls the captured
 events for a match, raising `AssertionError` on a miss (never a bare

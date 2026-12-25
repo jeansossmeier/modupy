@@ -445,7 +445,7 @@ def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_pare
     pytester.makeini(
         """
         [pytest]
-        modulith_isolated_timeout = 5
+        modulith_isolated_timeout = 45
         """
     )
     pytester.makepyfile(
@@ -457,7 +457,7 @@ def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_pare
         @pytest.mark.modulith_isolated
         def test_leaves_a_descendant(capfd):
             with capfd.disabled():  # the descendant gets the child's real pipes
-                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(12)"])
+                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         """
     )
 

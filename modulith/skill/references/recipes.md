@@ -203,7 +203,7 @@ def test_a_paid_order_gets_shipped(scenario: Scenario) -> None:
     assert tracking_for("ord-1") == shipped.tracking_number
 ```
 
-- Request the `scenario` fixture, or `modulith_app` for HTTP tests (recipe 7). Each gives the test a fresh runtime and fresh copies of your modules, so import application code inside the test function, not at the top of the file.
+- Request the `scenario` fixture, or `modulith_app` for HTTP tests (recipe 7). Import application code inside the test function: each test then gets a fresh runtime and fresh copies of your modules. Imported at the top of the file it works too, but the tests share the modules' in-memory state.
 - Trigger with `scenario.call(function, *args)` or `scenario.publish(event)`, name the event with `.expect_event(Type)`, optionally filter with `.matching(predicate)`, and finish with `.within(seconds=N)`, which returns the matching event or raises the `AssertionError` above.
 - In one process the whole chain of listeners has finished when `.within()` returns, so assert on state through public functions right after it.
 - Fixtures, markers and async tests: [testing.md](testing.md).

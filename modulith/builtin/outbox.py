@@ -727,6 +727,7 @@ def configure(
     global _claim_strategy, _claim_lease_seconds, _claim_batch_size, _claim_owner
     global _shut_down, _renamed_listeners
 
+    given = dict(locals())
     if completion_mode not in ("update", "delete", "archive"):
         raise ValueError(
             f"completion_mode must be 'update', 'delete', or 'archive', got {completion_mode!r}"
@@ -799,6 +800,10 @@ def configure(
     _renamed_listeners = dict(renamed_listeners or {})
     # Unique per configure() so two processes / reconfigs don't share an owner id.
     _claim_owner = uuid4().hex
+
+    from .. import runtime as _rt
+
+    _rt._runtime.remember_import_time_call(lambda: configure(**given), is_setting=True)
 
     if start_loop:
         _ensure_retry_loop()

@@ -255,7 +255,11 @@ def declare_module(
             package, "declared_dependencies", declared_dependencies
         )
 
-    _manifests[package] = Manifest(**manifest_kwargs)
+    manifest = _manifests[package] = Manifest(**manifest_kwargs)
+
+    from .runtime import _runtime
+
+    _runtime.remember_import_time_call(lambda: _manifests.update({package: manifest}))
 
 
 def get_manifest(package: str) -> Manifest | None:

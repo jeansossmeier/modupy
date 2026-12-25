@@ -1145,7 +1145,7 @@ Ships bundled in the main distribution as `modulith/testing.py`, installed via t
 ```python
 # Per-test isolation (opt-in: request the fixture by name)
 def test_orders_publishes_correctly(modulith_app):
-    # Fresh runtime singleton; modules first imported here are dropped on teardown
+    # Fresh runtime singleton; an import in the test body gets a fresh copy of the module
     from myapp.orders import create_order
     asyncio.run(create_order("123"))
     assert modulith_app.published_events_of_type(OrderCreated) == [...]
@@ -1182,7 +1182,7 @@ class Scenario:
 
 Module isolation means a test runs against one module while the rest of the application is stubbed out, and the import state it changed is reset afterwards. The fixtures below do this in the test's own process; for the strictest isolation a test runs in a child process of its own ([§11.4](#114-subprocess-per-test-mode)).
 
-For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test and, on teardown, drops every module of the application package first imported during it: the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names. Third-party, stdlib and `modulith` modules stay loaded. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores `sys.modules` and the manifest registry on exit. Names are dotted module paths: `"myapp.orders"`, not `"orders"`.
+For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test. It also sets the loaded copy of the application aside, so that an import in the test body makes a fresh one, and puts it back afterwards. It keeps the loaded copy, and registers its listeners again, when the test already has objects of it: when the test's file or the file of one of its fixtures imports the application at the top, or a fixture that ran earlier did. It also keeps an application that cannot be imported twice in one process, such as one with SQLModel tables. The application is the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names, plus the project's modules that import it, such as a root-level `main.py`. Other modules stay loaded. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores `sys.modules` and the manifest registry on exit. Names are dotted module paths: `"myapp.orders"`, not `"orders"`.
 
 ### 11.4 Subprocess-Per-Test Mode
 
@@ -1458,6 +1458,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `_inspect.py` | ✅ | The subprocess `modulith run` bootstraps the application in under the process topology, so the supervisor imports no application module |
 | `proxy.py` | ✅ | Reverse proxy (Phase 3) |
 | `testing.py` | ✅ | pytest plugin entry points (Phase 2) |
+| `_test_modules.py` | ✅ | Internal: which copy of the application's modules a `modulith_app` test gets |
 | `__main__.py` | ✅ | `python -m modulith`, the same entry point as the `modulith` command |
 | `_claims.py` | ✅ | Claim strategies (`lease`, `advisory_lock`, `none`) and the store capabilities the outbox sweep checks for |
 | `_health_failures.py` | ✅ | Broker-operation failures that hold a consumer's health at `degraded` |

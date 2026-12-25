@@ -1380,10 +1380,11 @@ prefixing each schema name with its module and failing on a conflict; see
   shielded — a failing exporter can't affect delivery.
 - **Testing** (`modulith/testing.py`, SPEC Part XI): a pytest plugin whose
   fixtures are opt-in, so a test gets one only by naming it as an argument.
-  `modulith_app` resets the runtime singleton around the test, drops the
-  application package's modules first imported during it, and hands back a
-  capture handle for asserting
-  published events. `modulith_module("myapp.orders", mock_modules=[...])`
+  `modulith_app` resets the runtime singleton around the test and hands back a
+  capture handle for asserting published events. A test that imports the
+  application itself gets a fresh copy of its modules
+  (`modulith/_test_modules.py`); one whose file already imported it keeps the
+  loaded copy, whose listeners the fixture registers again. `modulith_module("myapp.orders", mock_modules=[...])`
   isolates one module from its siblings, with dotted module names. A
   `modulith_isolated` marker runs a test in its own subprocess, and a fluent
   `Scenario` API publishes a trigger and polls for the expected downstream
@@ -1410,6 +1411,6 @@ for the full contract.
 | Process topology | `_worker.py`, `supervisor.py`, `proxy.py` |
 | Verification & tooling | `builtin/verifier.py`, `builtin/_source.py`, `builtin/docs.py`, `audit.py`, `doctor.py`, `cli.py`, `__main__.py` (`python -m modulith`) |
 | Extraction & deployment output | `extract.py` (`modulith extract`), `k8s.py` (`modulith k8s-manifest`), `openapi.py` (`modulith openapi`) |
-| Observability & testing | `builtin/observability.py`, `testing.py` |
+| Observability & testing | `builtin/observability.py`, `testing.py`, `_test_modules.py` |
 
 For the design rationale behind any of these, see the corresponding SPEC part.

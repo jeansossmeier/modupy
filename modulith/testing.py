@@ -56,6 +56,7 @@ from . import manifest, markers
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from concurrent.futures import Future
+    from pathlib import Path
     from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -122,48 +123,61 @@ def _application_package() -> str | None:
 
 
 @pytest.fixture
-def modulith_app() -> Iterator[ModulithTestApp]:
+def modulith_app(request: pytest.FixtureRequest) -> Iterator[ModulithTestApp]:
     """Provide a fresh modulith runtime for each test.
 
     Resets the global runtime singleton, registers an event-capturing spy
     plugin, and yields a handle exposing what was published and dispatched.
-    On teardown the runtime is reset again and every module of the
-    application package first imported during the test is dropped from
-    ``sys.modules`` so import-time state can't leak into the next test. The
-    package is the one the test configured or bootstrapped (``configure(package=...)``
-    or the resolved ``Configuration.package``). For a test that did neither,
-    it is the package bootstrap would resolve from ``[tool.modulith] package``,
-    ``MODULITH_PACKAGE`` or ``[project] name``; with none of those set, nothing
-    is purged. Third-party, stdlib and ``modulith``'s own modules are
-    never dropped: libraries such as SQLAlchemy cannot be re-imported, and
-    ``modulith``'s identity backs the runtime singleton and other global state.
+    The teardown resets the runtime again.
 
-    Two consequences of the delete-and-reimport strategy for the application's
-    modules: a re-import yields *new* class objects (``isinstance`` checks
-    against instances created in an earlier test fail), and an application
-    module whose import-time side effects register against a persistent
-    external registry (e.g. a prometheus_client-style collector) can crash on
-    re-registration in a later test. Import such modules at collection time
-    (module scope / conftest), before this fixture's snapshot, so they are
-    never deleted.
+    A test that imports the application in its body gets a fresh copy of it, so
+    neither its listeners nor its in-memory state depend on other tests. The
+    teardown drops that copy, whose classes are therefore not those of the next
+    test, and puts back the one it found.
+
+    A test shares the loaded copy, listeners included, if its file or the file
+    of one of its fixtures imports a module of the application at the top, or a
+    fixture that ran before this one did. So does every test of an application
+    that cannot run twice in one process, because it registers with a library's
+    global registry: import that one at the top. Imported in the bodies of two
+    tests, it fails in the second, SQLModel tables excepted.
+
+    "The application" is the package the test configured or bootstrapped, or
+    else the one that ``[tool.modulith] package``, ``MODULITH_PACKAGE`` or
+    ``[project] name`` gives, and the modules of the project that import it, such
+    as a ``main.py`` beside it.
     """
+    from ._test_modules import application_for
     from .runtime import _runtime
 
-    snapshot = set(sys.modules)
-    _runtime._reset_for_testing()
-
-    test_app = ModulithTestApp()
-    _runtime._extra_plugins.append(_SpyPlugin(test_app))
-
-    try:
+    stash = request.config.stash
+    test_files, imports = stash.get(_TEST_FILES, set()), stash.get(_FIXTURE_IMPORTS, {})
+    with application_for(request, test_files, imports):
+        test_app = ModulithTestApp()
+        _runtime._extra_plugins.append(_SpyPlugin(test_app))
         yield test_app
-    finally:
-        package = _application_package()
-        _runtime._reset_for_testing()
-        if package:
-            for name in set(sys.modules) - snapshot:
-                if name == package or name.startswith(package + "."):
-                    del sys.modules[name]
+
+
+# For ``application_for``: the files collected, and what each fixture's set-up imported.
+_TEST_FILES = pytest.StashKey["set[str]"]()
+_FIXTURE_IMPORTS = pytest.StashKey["dict[Any, set[str]]"]()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pycollect_makemodule(module_path: Path, parent: pytest.Collector) -> None:
+    """Record the file as one of tests."""
+    parent.config.stash.setdefault(_TEST_FILES, set()).add(str(module_path))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(
+    fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest
+) -> Iterator[None]:
+    """Record what the set-up imports."""
+    before = set(sys.modules)
+    yield
+    imports = request.config.stash.setdefault(_FIXTURE_IMPORTS, {})
+    imports[fixturedef] = sys.modules.keys() - before
 
 
 # ---------------------------------------------------------------------------
