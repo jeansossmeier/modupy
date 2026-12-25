@@ -71,7 +71,8 @@ and stops the retry loop. Module-scope code runs before the server's event loop
 exists, so a module-scope `outbox.configure()` cannot start the retry loop:
 call `modulith.bootstrap()` and then `outbox.start()` in the lifespan's
 startup half. Every sweep skips its rows until the runtime is bootstrapped,
-and bootstrap otherwise first runs at the first `publish()`, so without both
+and the second one to do so logs a WARNING (`saved event(s) wait for modulith
+to start`). Bootstrap otherwise first runs at the first `publish()`, so without both
 calls rows a crashed process left undelivered can wait until this process's
 first transactional publish, which then logs one WARNING that starts
 `the outbox retry loop starts only now`. A bare module-scope `outbox.configure()` with no

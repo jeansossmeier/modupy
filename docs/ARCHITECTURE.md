@@ -497,6 +497,13 @@ A background retry loop drives redelivery:
   `retry_interval_seconds` (30) and takes only rows at least
   `retry_stale_seconds` (30) old, so it doesn't thrash on freshly-published
   events.
+- A full batch means that more rows are probably waiting, so the loop does not
+  wait for the interval then: it sweeps again at once, until a batch comes back
+  short or a whole batch moves nothing on. A row counts as moved on when it was
+  delivered, dead-lettered or tried for the first time, so a table full of rows
+  that only fail is still retried at the interval's pace. One sweep delivers
+  its rows one after the other, so a backlog uses at most a few connections of
+  the pool while live events are delivered beside it.
 - Start-up recovery is immediate: no grace period holds fresh rows back, so a
   new publication can wait behind a crashed process's backlog. Under the
   default `"lease"` strategy, `claim_batch` takes up to `claim_batch_size`
@@ -618,9 +625,10 @@ bound-session path enlists a row naming those columns in the caller's own
 session, and the caller's business `commit()` — not just the sweep — fails
 outright on the missing column. The sweep's own claim query fails the same
 way and is exception-shielded (a transient store error must cost one sweep,
-not the whole retry loop), so a process that only reads the outbox degrades
-to "nothing is ever delivered" plus a repeating `outbox sweep failed`
-traceback; but any publish inside a bound transaction aborts that write.
+not the whole retry loop), so a process that only reads the outbox delivers
+nothing and logs one ERROR, `outbox sweep failed: the outbox tables in ... are
+missing or from an older version`, with the `modulith migrate` command to run;
+but any publish inside a bound transaction aborts that write.
 
 Timestamps are normalized to UTC-aware on write because SQLite (used by the
 fast test suite against the same code path) loses tz. The default suite runs

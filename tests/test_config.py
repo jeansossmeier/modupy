@@ -1464,6 +1464,8 @@ _ALL_OUTBOX_OPTIONS = {
     "max_retry_backoff_seconds": 4,
     "completion_mode": "delete",
     "sqlite_wal": True,
+    "pool_size": 2,
+    "max_overflow": 0,
 }
 
 

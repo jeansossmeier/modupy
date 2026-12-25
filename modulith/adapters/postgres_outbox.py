@@ -546,6 +546,20 @@ _CLAIM_DEADLOCK_ATTEMPTS = 3
 _MYSQL_DEADLOCK_ERROR = 1213
 
 
+# undefined_table, undefined_column; ER_NO_SUCH_TABLE, ER_BAD_FIELD_ERROR
+_MISSING_SCHEMA_CODES = ("42P01", "42703", 1146, 1054)
+
+
+def _is_missing_schema(exc: BaseException) -> bool:
+    """Whether a query failed for want of a table or column."""
+    if not isinstance(exc, DBAPIError) or exc.orig is None:
+        return False
+    code = getattr(exc.orig, "sqlstate", None) or next(iter(exc.orig.args), None)
+    return code in _MISSING_SCHEMA_CODES or str(exc.orig).startswith(
+        ("no such table", "no such column")
+    )
+
+
 def _is_mysql_deadlock(exc: DBAPIError) -> bool:
     return bool(exc.orig and exc.orig.args and exc.orig.args[0] == _MYSQL_DEADLOCK_ERROR)
 
@@ -745,6 +759,17 @@ class PostgresPublicationStore:
                 "bind_session() takes a SQLAlchemy Session or AsyncSession, "
                 f"got {type(session).__name__}"
             )
+
+    def missing_schema_advice(self, exc: BaseException) -> str | None:
+        """What to do about ``exc`` when it says that the outbox tables, or a
+        column a later version added, do not exist; None for any other error."""
+        if not _is_missing_schema(exc):
+            return None
+        return (
+            f"the outbox tables in {_database_name(self._engine.sync_engine)} are missing or "
+            "from an older version. Run `modulith migrate` against that database (with "
+            "`--schema` if yours live in one); saved events are delivered once it has run"
+        )
 
     async def save(self, publication: EventPublication) -> None:
         """Persist a publication.
@@ -1646,8 +1671,12 @@ class PostgresPublicationStore:
                 "the outbox sweep will deliver it",
                 publication_id,
             )
-        except Exception:
-            logger.exception("after-commit dispatch failed for %s", publication_id)
+        except Exception as exc:
+            if written_to is not None and _is_missing_schema(exc):
+                # The session found the tables and this store does not.
+                self._report_missing_row(publication_id, written_to)
+            else:
+                logger.exception("after-commit dispatch failed for %s", publication_id)
         finally:
             _current_session.reset(token)
 
