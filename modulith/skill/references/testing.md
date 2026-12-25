@@ -50,7 +50,7 @@ From the root of a monorepo, `pytest services/shop` works too: the tests read `[
 |---|---|---|
 | `modulith_app` | resets the runtime (no bootstrap, no `configure()` values, no outbox store, brokers closed), makes your app importable afresh, and installs a spy that records events; returns a `ModulithTestApp` | resets the runtime again and puts back the modules, listeners and settings it found |
 | `scenario` | requests `modulith_app`; returns a `Scenario` | as `modulith_app` |
-| `modulith_module` | nothing; returns a context manager | the context manager restores `sys.modules` on exit |
+| `modulith_module` | nothing; returns a context manager | the context manager puts back the modules of your project on exit |
 
 Where a test imports your app decides which copy of it the test gets:
 

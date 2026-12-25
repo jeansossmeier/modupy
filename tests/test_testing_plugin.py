@@ -14,6 +14,7 @@ event classes), matching how application code is typically written.
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -317,6 +318,27 @@ def test_modulith_module_refuses_to_mock_a_module_that_does_not_exist(
 
     assert str(raised.value).endswith(f"Name the module to mock in full: {meant}")
     assert misnamed not in sys.modules
+
+
+def test_modulith_module_unloads_the_project_and_not_its_libraries(
+    make_fake_app, modulith_module, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SQLAlchemy, for one, fails when it is imported a second time."""
+    import importlib
+    import sys
+
+    monkeypatch.delitem(sys.modules, "colorsys", raising=False)
+    monkeypatch.syspath_prepend(tmp_path)
+    (tmp_path / "fakemain.py").write_text("from fakeapp import orders\n")
+    make_fake_app({"orders": "import colorsys\n", "inventory": ""})
+
+    with modulith_module("fakeapp.orders", mock_modules=["fakeapp.inventory"]):
+        library = importlib.import_module("fakemain").orders.colorsys
+
+    assert sys.modules["colorsys"] is library
+    assert "fakemain" not in sys.modules  # it holds the block's copy of the application
+    assert "fakeapp.orders" not in sys.modules
+    assert "fakeapp.inventory" not in sys.modules
 
 
 def test_modulith_module_mocks_what_is_not_there_and_is_needed(

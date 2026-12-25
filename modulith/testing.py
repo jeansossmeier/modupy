@@ -55,6 +55,7 @@ import tomllib
 import typing
 import unittest.mock
 from importlib.machinery import PathFinder as _PathFinder
+from types import ModuleType as _ModuleType
 
 import pytest
 
@@ -302,7 +303,8 @@ def _module_isolation(
     ``sys.modules`` — including ``target_module`` and its submodules. Each
     name in ``mock_modules`` is then replaced with a ``MagicMock`` so
     importers get a stand-in. A name of no module raises ``ValueError``. On
-    exit the original ``sys.modules`` is restored exactly.
+    exit ``sys.modules`` is as it was, apart from the libraries that were
+    imported meanwhile.
 
     The target must be dropped and re-imported too, not just its siblings:
     if it was already imported before entering this block, the cached module
@@ -327,6 +329,8 @@ def _module_isolation(
     reached, including after a bootstrap whose auto-discovery imports the
     application package; they are restored on exit.
     """
+    from ._test_modules import _file, _is_own
+
     mocks = mock_modules or []
     app_package = target_module.split(".")[0]
     ancestors = {
@@ -372,6 +376,13 @@ def _module_isolation(
         yield
     finally:
         for name in set(sys.modules) - set(snapshot):
+            module = sys.modules[name]
+            if (
+                isinstance(module, _ModuleType)
+                and name.split(".")[0] != app_package
+                and not _is_own(name, _file(vars(module)))
+            ):
+                continue  # a library: some cannot be imported twice
             del sys.modules[name]
             parent_name, _, attr = name.rpartition(".")
             parent = sys.modules.get(parent_name) if parent_name in ancestors else None
