@@ -1101,7 +1101,7 @@ class Runbook:
         banner = WORKER_BANNER.search(serve.text())
         if banner is None:
             return ""
-        for port in re.findall(r":(\d+)", banner.group(1)):
+        for port in re.findall(r"[:-](\d+)", banner.group(1)):
             if _http_status(int(port), "/health") != 200:
                 return f"GET /health on worker port {port} did not answer 200"
         return ""

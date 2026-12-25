@@ -841,6 +841,8 @@ def test_run_processes_topology_runs_supervisor(make_fake_app, monkeypatch):
     by_name = {s.module_name: s for s in captured["specs"]}
     assert set(by_name) == {"orders", "inventory"}
     assert by_name["orders"].worker_count == 2
+    # The banner names every process, the second worker of a module too.
+    assert "process topology: 3 worker(s) [inventory:9001, orders:9002-9003]" in result.output
 
 
 def test_run_processes_topology_uses_pyproject_worker_counts(make_fake_app, monkeypatch, tmp_path):
@@ -1217,7 +1219,10 @@ def test_run_processes_finds_the_login_check_however_main_builds_the_app(
     [
         pytest.param("", "fakeapp.main:app", '"app" not found in module', id="no-such-name"),
         pytest.param(
-            "", "fakeapp.web:app", 'Could not import module "fakeapp.web"', id="no-such-module"
+            "",
+            "fakeapp.web:app",
+            "there is no module 'fakeapp.web': check the name for a typo",
+            id="no-such-module",
         ),
         pytest.param(
             "import sys\nsys.exit('set DATABASE_URL')\n",
@@ -2669,8 +2674,24 @@ def test_processes_topology_names_an_app_module_that_does_not_exist(
 
     assert result.exit_code == 0, result.output
     assert supervised["specs"]
-    assert "there is no module 'fakeapp.mian'" in result.stderr
-    assert "typo" in result.stderr
+    [warning] = [line for line in result.stderr.splitlines() if "fakeapp.mian'" in line]
+    assert "there is no module 'fakeapp.mian'" in warning
+    assert "typo" in warning
+    assert result.stderr.count("fakeapp.mian:app") == 1
+
+
+def test_processes_topology_says_once_that_it_ignores_an_app_of_another_package(
+    make_fake_app, supervised, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+
+    result = runner.invoke(app, ["run", "elsewhere.main:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert supervised["specs"]
+    [line] = [line for line in result.stderr.splitlines() if "elsewhere" in line]
+    assert "ignores the app-module argument" in line
 
 
 def _write_starter(root: Path) -> None:
@@ -4967,8 +4988,9 @@ def test_broker_dead_letter_reports_an_unreachable_redis_in_one_line(make_fake_a
 
     assert result.exit_code == 1, result.output
     [error] = result.stderr.splitlines()
-    assert error.startswith("error: cannot use the redis-streams broker")
-    assert address in error
+    assert error.startswith(
+        f"error: cannot use the redis-streams broker at redis://***@{address}/0: ConnectionError: "
+    )
     assert "s3cret" not in result.output
 
 

@@ -50,7 +50,7 @@ or stuck one holds only its own slot. What follows from that:
     dead-lettered. A crash hands nothing back.
 
 Broker failures retry with capped exponential backoff rather than
-busy-spinning, and ``_OutageLog`` keeps an outage from flooding the log.
+busy-spinning, and ``OutageLog`` keeps an outage from flooding the log.
 
 Consumer groups are **per consuming module** (``modulith-<module>``) so that an
 event consumed by several modules reaches all of them — a single shared group
@@ -78,7 +78,7 @@ from typing import Any
 
 from ._health_failures import HealthFailures
 from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
-from .adapters._consumer_protocol import log_dead_letter
+from .adapters._consumer_protocol import OutageLog, log_dead_letter
 from .brokers import _split_broker_target
 from .config import (
     DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
@@ -113,10 +113,6 @@ _BACKOFF_MAX_EXPONENT = 7
 # Health turns degraded when a read round stays pending this many block
 # intervals (plus one second of slack for round-trip time).
 _READ_STALL_POLL_INTERVALS = 5
-# How often an outage that goes on is logged again.
-_OUTAGE_REPEAT_S = 30.0
-# The operations the poll loops keep repeating, so that they show when the broker is back.
-_POLL_OPERATIONS = frozenset({"read", "reclaim"})
 # A failed listener's entry stays with its consumer when it could not be handed
 # back, so the reclaim logs name both possibilities.
 _RECLAIMED = (
@@ -196,78 +192,6 @@ class StreamEntry:
     suspect: bool = False
 
 
-@dataclass
-class _Failing:
-    error: str
-    last_at: float
-
-
-class _OutageLog:
-    """Logs a broker outage once in full and then briefly.
-
-    Every stream polls on its own, so an outage fails many calls again and
-    again. The first failure is an ERROR with its traceback. Until the broker
-    works again, a call that starts failing for another reason gets one line,
-    and one line every ``_OUTAGE_REPEAT_S`` counts the failures. One line says
-    that it is over.
-    """
-
-    def __init__(self) -> None:
-        self._failing: dict[tuple[str, str], _Failing] = {}
-        self._started_at = self._logged_at = 0.0
-        self._failures = 0
-
-    def failed(self, operation: str, target: str, message: str, exc: BaseException) -> None:
-        now = time.monotonic()
-        error = f"{type(exc).__name__}: {exc}"
-        self._drop_quiet(now)
-        known = any(failing.error == error for failing in self._failing.values())
-        key = (operation, target)
-        started, new = not self._failing, key not in self._failing and not known
-        self._failing[key] = _Failing(error, now)
-        if started:
-            self._started_at = self._logged_at = now
-            self._failures = 1
-            logger.error("%s", message, exc_info=exc)
-            return
-        self._failures += 1
-        if new:
-            logger.warning("%s: %s", message, error)
-        elif now - self._logged_at >= _OUTAGE_REPEAT_S:
-            self._logged_at = now
-            logger.warning(
-                "%s: %s (%d broker calls failed in the last %.0fs)",
-                message,
-                error,
-                self._failures,
-                now - self._started_at,
-            )
-
-    def recovered(self, operation: str, target: str) -> None:
-        now = time.monotonic()
-        if self._failing.pop((operation, target), None) is None:
-            return
-        self._drop_quiet(now)
-        if operation in _POLL_OPERATIONS and not any(
-            failing in _POLL_OPERATIONS for failing, _target in self._failing
-        ):
-            # A completion that failed is not tried again under its key: its
-            # message is redelivered, so its key would never recover.
-            self._failing.clear()
-        if not self._failing:
-            logger.warning(
-                "the broker answers again after %.0fs (%d calls failed)",
-                now - self._started_at,
-                self._failures,
-            )
-
-    def _drop_quiet(self, now: float) -> None:
-        """Forget completions that have not failed again for a while."""
-        for key, failing in list(self._failing.items()):
-            if key[0] not in _POLL_OPERATIONS and now - failing.last_at > 2 * _OUTAGE_REPEAT_S:
-                del self._failing[key]
-
-
 class BrokerConsumer:
     """Drives one worker's subscribed broker streams into its local bus."""
 
@@ -318,7 +242,7 @@ class BrokerConsumer:
         self._read_stall_s = _READ_STALL_POLL_INTERVALS * poll_block_ms / 1000 + 1.0
         # The redelivery window: past it, reclaim retries the message.
         self._health_failures = HealthFailures(completion_expiry_s=reclaim_min_idle_ms / 1000)
-        self._outages = _OutageLog()
+        self._outages = OutageLog(logger)
         # Consecutive broker read()/reclaim() failures per target — drives the
         # capped exponential backoff. Reset on any success for the target.
         self._consecutive_failures: Counter[str] = Counter()
@@ -357,6 +281,7 @@ class BrokerConsumer:
         self._stopping = False
         self._dispatch.hung.clear()
         self._health_failures.clear()
+        self._outages.clear()
         self._health = ConsumerHealth(ready=False, status="starting")
         try:
             for target in self._targets:

@@ -57,6 +57,7 @@ from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Any
 
+from ._uvicorn import KEEP_ALIVE_S
 from ._worker import (
     LIVENESS_PROBE_TARGET,
     LogTargetQueryFilter,
@@ -399,6 +400,14 @@ def _line_level(text: str, default: int) -> int:
     if separator and len(head) <= _MAX_LEVEL_TOKEN_LEN:
         return _LEVEL_TOKENS.get(head.upper(), default)
     return default
+
+
+def _signal_note(return_code: int) -> str:
+    """`` (SIGKILL)`` for the exit code of a process that signal ended, else nothing."""
+    try:
+        return f" ({signal.Signals(-return_code).name})"
+    except ValueError:
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -779,10 +788,11 @@ class Supervisor:
                 self._failed_instances.add(name)
                 return
             logger.warning(
-                "worker %s exited with code %s; restarting in %.1fs",
+                "worker %s exited with code %s; restarting in %.1fs%s",
                 name,
                 return_code,
                 delay,
+                _signal_note(return_code),
             )
             # Interruptible backoff: waiting on _stop_event (vs. plain
             # asyncio.sleep(delay)) means stop() wakes this immediately —
@@ -985,7 +995,10 @@ class Supervisor:
     @staticmethod
     def _log_worker_line(prefix: str, raw: bytes, default_level: int) -> None:
         text = raw.decode(errors="replace").rstrip()
-        logger.log(_line_level(text, default_level), "[%s] %s", prefix, text)
+        level = _line_level(text, logging.NOTSET)
+        if level:  # the record carries the level the line named
+            text = text.partition(":")[2].lstrip()
+        logger.log(level or default_level, "[%s] %s", prefix, text)
 
     def hold_restarts(self) -> None:
         """Respawn nothing from here on: a shutdown has begun.
@@ -1152,11 +1165,13 @@ async def _serve_uvicorn(
     """
     import uvicorn
 
+    keep_alive = os.environ.get("UVICORN_TIMEOUT_KEEP_ALIVE", "")
     config = uvicorn.Config(
         app,
         host=host,
         port=port,
         log_level=logging.getLogger().getEffectiveLevel(),
+        timeout_keep_alive=int(keep_alive) if keep_alive.isdecimal() else KEEP_ALIVE_S,
         timeout_graceful_shutdown=_SHUTDOWN_TIMEOUT,
     )
     install_access_log_filter()
@@ -1180,6 +1195,8 @@ async def _serve_uvicorn(
     exiting = asyncio.create_task(exit_on(restart)) if restart is not None else None
     try:
         await server.serve()
+        if not server.started and server.lifespan.should_exit:
+            raise SystemExit(3)  # older uvicorn returns as if the server had run
     except SystemExit as exc:
         # uvicorn exits 3 for a failed bind and for a failed app startup alike,
         # and older versions 1; a port still in use afterwards says which one it was.

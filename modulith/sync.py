@@ -185,8 +185,8 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
     Calling publish_sync() while modulith is bootstrapping on this same
     thread (module code imported by discovery) raises RuntimeError
     immediately instead of deadlocking against the bootstrap lock until the
-    timeout expires. A class or ``None`` in place of an event instance raises
-    TypeError.
+    timeout expires. What ``publish()`` refuses with a TypeError, such as a class
+    in place of an event instance, raises it here too.
 
     Example::
 
@@ -219,6 +219,7 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
     # Bootstrap here, not on the loop thread: package auto-detection walks THIS
     # thread's call stack, and a failure should raise from the caller's frame.
     _runtime.ensure_bootstrapped(type(event))
+    _runtime._question_a_value_that_is_no_event(event, "publish_sync")
     if _runtime._outbox_owns_dispatch():
         from .builtin import outbox
 

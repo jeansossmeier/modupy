@@ -171,10 +171,13 @@ It writes, into one YAML file:
 
 - one **Deployment** and one **Service** per module (`myapp-orders`, `myapp-payments`, ...), with `replicas` from `[tool.modulith.workers]`. `own_process` is ignored: every module gets its own Deployment;
 - one **Ingress** (`myapp-ingress`) routing `/<module>` to each Service;
+- each container keeps idle connections open for 620 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), which must be longer than the ingress does or some requests get a 502, and gives open requests 20 s to finish when it stops (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`; raise it together with `terminationGracePeriodSeconds`);
 - each container runs `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE`, `MODULITH_APP_PACKAGE`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_CONTRACTS_MODULE`, the non-secret broker options and, when you set them, `MODULITH_OUTBOX` and the other settings a pod reads as environment variables. Settings from the environment you run the command in count as well as those in `pyproject.toml`;
 - probes on each pod: readiness `GET /health`, liveness a TCP check. There is no supervisor, no proxy and no `/_modulith/*` in this layout.
 
 Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host, a DNS name without a scheme, port or path).
+
+On stderr it warns, as `modulith run --topology processes` does, about what `main.py` sets up that no pod runs: `WARNING:  myapp.main:app sets up what no worker runs: ...`. Fix a login check named there before you deploy ([processes-and-brokers.md](processes-and-brokers.md)). `note: there is no myapp.main:app to check` means it found no app to read; go through that list by hand.
 
 Before applying:
 
@@ -217,7 +220,8 @@ skipped (no router): payments
 
      ```bash
      MODULITH_MODULE=payments MODULITH_APP_PACKAGE=myapp \
-       uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000
+       uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000 \
+       --timeout-keep-alive 620  # longer than the load balancer keeps an idle connection
      ```
 
      It serves `/payments/...` and its own `/health`, and consumes its module's events. Routing `/<module>` to the right host is your load balancer's job; `modulith run`'s proxy only reaches workers on its own machine.
@@ -246,6 +250,7 @@ extracted 'payments' to payments-service (8 file(s)):
 
 - The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; with `memory`, `shm` or a SQLite broker it still writes the service, and warns that no event passes between the two until both sides use the same networked broker.
 - `modulith verify` is clean for that module and it shares no table with another module.
+- No login check or middleware the module needs sits in `main.py`, which is not copied. `extract` warns about those it finds: `WARNING:  myapp.main:app sets up what no worker runs: ...`. Put them on the module's own `router`.
 - A plugin your application registers itself under `[project.entry-points."modulith"]` is not copied; `extract` warns and lists it. Add its distribution to the service's dependencies, or its event routing and tracing are gone there.
 - The module's third-party dependencies are installed where you run `extract`: it imports the extracted copy to check it.
 - `--output` (default `<module>-service`) does not exist or is empty, and is outside the package.
@@ -254,7 +259,7 @@ extracted 'payments' to payments-service (8 file(s)):
 
 - the module, the contracts package, and every package-level helper file they import (listed in the generated README under "Copied helper modules");
 - `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
-- `Dockerfile`: installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set;
+- `Dockerfile`: installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set, and the same two uvicorn timeouts as a generated pod;
 - `.env.example`: `MODULITH_BROKER`, `MODULITH_BROKER_URL`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and the other variables to fill in;
 - `README.md`: how to run it, how to create its tables (`MODULITH_OUTBOX_URL=... modulith migrate`), and "Extraction notes" for anything you must finish by hand.
 

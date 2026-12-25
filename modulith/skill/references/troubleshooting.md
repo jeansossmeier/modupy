@@ -43,7 +43,7 @@ Work down the list; stop at the first cause that matches.
 
    `False` means nothing imports `handlers.py`. Add `from myapp.payments import handlers as handlers  # noqa: E402` at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
 2. **The module is not discovered.** See the next section.
-3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides.
+3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides. When the value published is no event at all (an ORM row, a request body), the log has `publish() got an instance of ..., which is not an event class and has no listener`.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
 5. **It ran and failed** (outbox on). A failing listener logs nothing until it is a dead letter.
 
@@ -177,7 +177,7 @@ Read the body first; it says who answered.
 
 **`{"detail":"Not Found"}` comes from the module's worker:** the worker has no such route.
 
-- The module package has no `router` attribute. Startup said: `module 'orders' exposes no 'router' attribute — this worker serves no HTTP routes, so every request to /orders/... returns 404.` Add `from myapp.orders.api import router as router` at the end of `myapp/orders/__init__.py`. With the router in `orders/router.py`, the message says `myapp.orders.router is a submodule, not an APIRouter` until you re-export it the same way.
+- The module package has no `router` attribute. Startup said: `module(s) with no 'router' attribute serve no HTTP routes: orders`, or, in a pod or an extracted service, `module 'orders' exposes no 'router' attribute`. Add `from myapp.orders.api import router as router` at the end of `myapp/orders/__init__.py`. With the router in `orders/router.py`, the message says `myapp.orders.router is a submodule, not an APIRouter` until you re-export it the same way.
 - The router carries its own prefix, `APIRouter(prefix="/orders")`. The worker adds `/orders` again, giving `/orders/orders/...`. Remove the router's prefix and let `main.py` pass `prefix="/orders"`.
 - Several modules share a worker (`own_process`): only the first one serves API docs, so `/orders/docs` can be a 404 while `/inventory/docs` works.
 
@@ -188,7 +188,7 @@ To see the routing table on a loopback bind: `curl http://127.0.0.1:8000/_moduli
 `502 {"detail":"backend unreachable"}` means the module's worker is not accepting connections. The proxy stays up while a worker crash-loops, so the cause is in the supervisor's output, in the lines prefixed with the module's name:
 
 ```text
-WARNING:  [orders] modulith.config.ConfigurationError: outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
+ERROR:  [orders] ERROR:    outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
 WARNING:  worker orders exited with code 1; restarting in 2.0s
 ```
 
@@ -239,7 +239,7 @@ TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON f
   assert serializer.deserialize(data, "myapp.contracts.events.OrderCreated") == event
   ```
 
-Related messages: `a dict key of type ... has no JSON form` (use `str`, numbers, dates, UUIDs or enums as keys); `no listener could rebuild it from its stored fields` (the class has its own `__init__` that does not take every attribute it sets: make it a dataclass); the WARNING `... holds a value of type datetime, but listeners receive str once the event is stored or sent to a broker` (the field is annotated `Any`, or its type is imported under `if TYPE_CHECKING:`: annotate the real type and import it normally); the WARNING `ignored stored field(s) this version of the class does not declare` (a newer version of the application stored the event: expected during a rolling deploy or after a rollback); `... payload is N bytes, exceeding max_payload_bytes=16777216` (the event is too big: send an id, not the data); `undeserializable message ...` in a worker (the consumer could not rebuild the event, usually because publisher and consumer run different versions of the contracts).
+Related messages: `a dict key of type ... has no JSON form` (use `str`, numbers, dates, UUIDs or enums as keys); `no listener could rebuild it from its stored fields` (the class has its own `__init__` that does not take every attribute it sets: make it a dataclass); `the class is defined inside a function` (nothing can import it to read the event back: move it to the top level of a module); the WARNING `... holds a value of type datetime, but listeners receive str once the event is stored or sent to a broker` (the field is annotated `Any`, or its type is imported under `if TYPE_CHECKING:`: annotate the real type and import it normally); the WARNING `ignored stored field(s) this version of the class does not declare` (a newer version of the application stored the event: expected during a rolling deploy or after a rollback); `... payload is N bytes, exceeding max_payload_bytes=16777216` (the event is too big: send an id, not the data); `undeserializable message ...` in a worker (the consumer could not rebuild the event, usually because publisher and consumer run different versions of the contracts).
 
 ## "database is locked" on SQLite
 
@@ -264,7 +264,7 @@ RuntimeError: cannot use the database broker at postgresql+asyncpg://app:***@db/
 ```
 
 - **At startup:** the worker stops with this line and the supervisor starts it again. `ConfigurationError: the database broker url (...)` instead means the URL itself is wrong or its driver is not installed; the message says which, and a restart does not help.
-- **While running:** the worker's `/health` is 503. A `database` or `shm` consumer logs `claim failed for group modulith-<module>` with a traceback once, then one line a minute, then `claim for modulith-<module> works again after ...`. Nothing is lost and nothing needs a restart: consumers retry by themselves.
+- **While running:** the worker's `/health` is 503. A consumer logs the first failure with a traceback (`claim failed for group modulith-<module>`, or `broker read failed for ...` on Redis), then one line a minute, then `the broker answers again after ...`. Nothing is lost and nothing needs a restart: consumers retry by themselves.
 - **`no database broker claim completed in 30s`** in the health detail: the server accepts connections and does not answer. Look at the database, not at the app.
 - `publish()` without the outbox raises in the caller during the outage; with the outbox the event is sent later ([outbox.md](outbox.md)).
 

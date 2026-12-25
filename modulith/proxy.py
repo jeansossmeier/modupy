@@ -372,6 +372,8 @@ def create_proxy_app(
     # injected client's jar is part of the ``client`` contract (docstring).
     http_client.cookies = _cookieless_jar()
     probe_client.cookies = _cookieless_jar()
+    if isinstance(http_client, httpx.AsyncClient):
+        http_client.event_hooks["response"].append(_leave_redirect_unread)
 
     async def read_health(url: str, nonce: str | None = None) -> httpx.Response:
         """GET ``url``/health with ``nonce`` as the identity challenge, keeping at
@@ -936,6 +938,23 @@ _DROPPED_FORWARDING_HEADERS = frozenset(
         "x-real-ip",
     }
 )
+
+
+class _UnreadRedirect(httpx.Response):
+    """A redirect whose ``Location`` httpx does not look at.
+
+    httpx parses it even when told not to follow it, and answers one it cannot
+    read with the error of a worker that broke the connection.
+    """
+
+    @property
+    def has_redirect_location(self) -> bool:
+        return False
+
+
+async def _leave_redirect_unread(response: httpx.Response) -> None:
+    if response.has_redirect_location:
+        response.__class__ = _UnreadRedirect
 
 
 def _header_pairs(raw: list[tuple[bytes, bytes]]) -> list[tuple[str, str]]:

@@ -621,7 +621,11 @@ async def publish(event: Any) -> None:
     route is saved as a row and sent after the commit. Otherwise it is sent
     inline, and a broker failure propagates to the caller.
 
-    A class or ``None`` in place of an event instance raises ``TypeError``.
+    A class, ``None``, or a value of a builtin type that no listener takes, such
+    as a dict, raises ``TypeError`` in place of an event instance. An event that
+    is saved or sent to a broker is read back from JSON by importing its class,
+    so a field without a JSON form and a class defined inside a function raise
+    ``TypeError`` too.
 
     Example::
 

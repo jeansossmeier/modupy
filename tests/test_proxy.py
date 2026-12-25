@@ -633,6 +633,56 @@ async def test_a_redirect_keeps_its_target_whether_or_not_it_is_made_relative(
     assert response.headers["location"] == received
 
 
+@pytest.mark.parametrize(
+    "location", ["http://example.com:abc/x", "http://[broken", "/näch\x01ste", "https://"]
+)
+async def test_a_redirect_target_httpx_cannot_read_reaches_the_client(
+    location: str, caplog
+) -> None:
+    """What the application answers is the client's to judge, as without the
+    proxy, and says nothing about the health of the worker."""
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                302,
+                headers=[(b"location", location.encode("latin-1")), (b"set-cookie", b"a=1")],
+                stream=httpx.ByteStream(b"moved"),
+            )
+        )
+    )
+    rule = RoutingRule("/orders", "http://orders-worker")
+    received: asyncio.Queue[MutableMapping[str, Any]] = asyncio.Queue()
+    received.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    # The test's own HTTP client could not read the answer either.
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/orders/go",
+        "raw_path": b"/orders/go",
+        "query_string": b"",
+        "headers": [(b"host", b"shop.example.com")],
+        "scheme": "https",
+        "server": ("shop.example.com", 443),
+        "client": ("127.0.0.1", 1),
+    }
+    with caplog.at_level("WARNING", logger="modulith.proxy"):
+        await create_proxy_app([rule], client=client)(scope, received.get, send)
+
+    assert sent[0]["status"] == 302
+    assert sorted(sent[0]["headers"]) == [
+        (b"location", location.encode("latin-1")),
+        (b"set-cookie", b"a=1"),
+    ]
+    assert b"".join(message.get("body", b"") for message in sent[1:]) == b"moved"
+    assert rule._down == {}
+    assert caplog.records == []
+
+
 def _url_building_app() -> FastAPI:
     """A module that hands out absolute URLs: links, a redirect, a slash redirect."""
     app = FastAPI()

@@ -232,7 +232,7 @@ async def notify_customer(event: OrderShipped) -> None:
 ```
 
 - Test it by publishing the event itself: `scenario.publish(OrderShipped(order_id="ord-1", tracking_number="trk-1")).expect_event(OrderShipped).within(seconds=2)`, then `assert sent_messages() == ["order ord-1 shipped: trk-1"]`.
-- This is the shape for side effects such as email, analytics or an LLM call: the publisher is untouched, and the module can later run in its own process without code changes. There its worker logs `module 'notifications' exposes no 'router' attribute`, which is expected for this shape.
+- This is the shape for side effects such as email, analytics or an LLM call: the publisher is untouched, and the module can later run in its own process without code changes. Startup then says `module(s) with no 'router' attribute serve no HTTP routes: notifications`, which is expected for this shape.
 
 ## 7. Add an HTTP endpoint
 

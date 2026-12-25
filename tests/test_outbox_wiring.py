@@ -143,6 +143,32 @@ async def test_transaction_commits_the_rows_and_the_event_together(
     assert _outbox_messages(caplog) == []
 
 
+async def test_an_event_class_defined_in_a_function_is_refused_before_it_is_saved(
+    engine: AsyncEngine, store: PostgresPublicationStore
+) -> None:
+    @event
+    @dataclass(frozen=True)
+    class OrderHeld:
+        order_id: int
+
+    assert _runtime.event_bus is not None
+    _runtime.event_bus.register(OrderHeld, reserve_stock)
+
+    with pytest.raises(TypeError) as excinfo:
+        async with transaction(async_sessionmaker(engine)) as session:
+            await session.execute(orders.insert().values(id=1))
+            await publish(OrderHeld(1))
+    await store.wait_for_dispatch()
+
+    message = str(excinfo.value)
+    assert "OrderHeld: the class is defined inside a function" in message
+    assert "top level of a module" in message
+    assert (await _count(engine, orders), await _count(engine, EventPublicationRow)) == (0, 0)
+    # Without a transaction nothing has to read it back.
+    await publish(OrderHeld(2))
+    assert delivered == [2]
+
+
 async def test_transaction_rolls_back_the_event_with_the_rows(
     engine: AsyncEngine, store: PostgresPublicationStore
 ) -> None:

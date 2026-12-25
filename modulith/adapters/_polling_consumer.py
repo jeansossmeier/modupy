@@ -9,7 +9,7 @@ import random
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, runtime_checkable
 
-from .._error_text import error_text
+from .._error_text import error_text, is_store_error
 from .._health_failures import HealthFailures
 from .._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
 from ..protocols import ConsumerHealth
@@ -420,11 +420,10 @@ class PollingConsumer(DeliveryDispatch):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._outages.failed(
-                    "prune",
+                self._logger.warning(
+                    "prune failed for group %s, tried again in about %gs: %s",
                     self._group,
-                    f"prune failed for group {self._group} -- loop continues",
-                    exc,
+                    interval,
+                    error_text(exc).splitlines()[0],
+                    exc_info=None if is_store_error(exc) else exc,
                 )
-            else:
-                self._outages.recovered("prune", self._group)

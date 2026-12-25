@@ -407,6 +407,7 @@ class RedisStreamsBroker:
             self._read_client = _connect(
                 url or _DEFAULT_URL, poll_block_ms, max_connections=sys.maxsize
             )
+        self._url = None if client is not None else url or _DEFAULT_URL
         # Set when no setting named a URL, for the error of a failed connection.
         self._url_is_default = False
         # (stream, group) -> entries trimmed unread and not yet logged / last log.
@@ -437,6 +438,12 @@ class RedisStreamsBroker:
                 f"{MAX_PAYLOAD_BYTES}, got {max_payload_bytes!r}"
             )
         self._max_payload_bytes = max_payload_bytes
+
+    @property
+    def store_location(self) -> str | None:
+        """The Redis URL this broker uses, with any secret masked; None for an
+        injected client."""
+        return None if self._url is None else _redact_broker_url(self._url)
 
     # ----- stream naming ----------------------------------------------------
 

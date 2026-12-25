@@ -158,7 +158,7 @@ export DESK_AGENT_FAULT=crash
 ```bash
 $ modulith run desk.main:app --topology processes --host 127.0.0.1
 modulith → process topology: 2 worker(s) [activity,tickets:9001, agent:9002], reverse proxy on http://127.0.0.1:8000
-WARNING:  worker agent exited with code -9; restarting in 1.0s
+WARNING:  worker agent exited with code -9; restarting in 1.0s (SIGKILL)
 ```
 
 ```bash

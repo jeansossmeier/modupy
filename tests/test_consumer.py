@@ -1977,7 +1977,8 @@ async def test_message_that_kills_the_worker_does_not_dead_letter_the_entries_re
     assert [r.getMessage() for r in ours if r.levelno == logging.ERROR] == [
         f"delivery 1-0 of {_POISON_TARGET} on {_POISON_TARGET} for group modulith-orders "
         "dead-lettered after 3 attempt(s): reclaimed without completing (its listener "
-        "failed, or its consumer crashed or wedged mid-dispatch)"
+        "failed, or its consumer crashed or wedged mid-dispatch). Fix the cause, then run "
+        "`modulith broker dead-letter --retry-all`."
     ]
 
 

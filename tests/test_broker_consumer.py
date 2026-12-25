@@ -1079,8 +1079,8 @@ async def test_an_outage_logs_one_traceback_then_short_lines_then_the_recovery(
     lines = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert [r.exc_info is not None for r in lines] == [True] + [False] * (len(lines) - 1)
     assert lines[0].getMessage() == "claim failed for group workers"
-    assert "ConnectionRefusedError: connect call failed (failed 2x in" in lines[1].getMessage()
-    assert "works again after" in lines[-1].getMessage()
+    assert "ConnectionRefusedError: connect call failed (2 calls failed" in lines[1].getMessage()
+    assert lines[-1].getMessage().startswith("the broker answers again after ")
 
 
 def test_calls_that_fail_in_one_outage_share_its_traceback(
@@ -1091,13 +1091,14 @@ def test_calls_that_fail_in_one_outage_share_its_traceback(
     log = OutageLog(logging.getLogger("test.outages"))
     log.failed("claim", "g", "claim failed", ConnectionResetError("gone"))
     log.failed("claim", "g", "claim failed", ConnectionRefusedError("refused"))
-    log.failed("ack", "orders", "ack failed", ConnectionRefusedError("refused\nin detail"))
+    log.failed("renew", "g", "renewal failed", ConnectionRefusedError("refused"))
+    log.failed("ack", "orders", "ack failed", TimeoutError("no answer\nin detail"))
     log.failed("dispatch", "orders", "dispatch crashed", KeyError("sku"))
 
     logged = [(r.getMessage(), bool(r.exc_info)) for r in caplog.records]
     assert logged == [
         ("claim failed", True),
-        ("ack failed: ConnectionRefusedError: refused (failed 1x in 0s)", False),
+        ("ack failed: TimeoutError: no answer", False),
         ("dispatch crashed", True),
     ]
 
@@ -1106,9 +1107,25 @@ def test_calls_that_fail_in_one_outage_share_its_traceback(
     log.failed("claim", "g", "claim failed", ConnectionResetError("gone"))
 
     assert [(r.getMessage(), bool(r.exc_info)) for r in caplog.records] == [
-        ("claim for g works again after 0s (failed 2x)", False),
+        ("the broker answers again after 0s (5 calls failed)", False),
         ("claim failed", True),
     ]
+
+
+def test_a_write_that_failed_once_long_ago_is_no_outage(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import modulith.adapters._consumer_protocol as protocol
+
+    log = protocol.OutageLog(logging.getLogger("test.outages"))
+    log.failed("ack", "orders", "ack failed", ConnectionResetError("gone"))
+    monkeypatch.setattr(protocol, "_OUTAGE_REPEAT_S", 0.0)
+    log.recovered("ack", "orders")
+    log.failed("ack", "orders", "ack failed", ConnectionResetError("gone"))
+
+    assert [(r.getMessage(), bool(r.exc_info)) for r in caplog.records] == [
+        ("ack failed", True)
+    ] * 2
 
 
 async def test_a_failing_claim_is_repeated_in_the_log_at_a_bounded_rate(

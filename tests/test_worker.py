@@ -19,11 +19,14 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import sqlite3
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -3043,6 +3046,57 @@ async def test_worker_names_a_broker_it_cannot_reach_in_one_line(
     assert named[0].startswith(
         f"cannot use the database broker at postgresql+asyncpg://app:***@{where}: "
     )
+
+
+async def test_worker_reports_a_missing_broker_adapter_in_one_line(
+    make_fake_app, monkeypatch, server_log: _Lines
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    _set_worker_env(monkeypatch, "agent")
+
+    await _fail_to_start()
+
+    text = "\n".join(server_log.lines)
+    assert "Traceback" not in text
+    assert "no broker adapter is registered for scheme 'test-noop-broker'" in text
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"MODULITH_OUTBOX": "postgres"}, "outbox is 'postgres' but no outbox store is bound"),
+        ({"MODULITH_MODULE": ""}, "process-per-module worker requires the MODULITH_MODULE and"),
+        ({"MODULITH_MODULE": "ordrs"}, "MODULITH_MODULE='ordrs': there is no module"),
+        ({"MODULITH_APP_PACKAGE": "shopp"}, "MODULITH_APP_PACKAGE='shopp': there is no module"),
+    ],
+    ids=["outbox", "unset", "module", "package"],
+)
+def test_uvicorn_ends_with_one_line_for_a_mistake_in_the_settings(
+    make_fake_app, monkeypatch, tmp_path: Path, settings: dict[str, str], error: str
+) -> None:
+    make_fake_app({"orders": ""})
+    _set_worker_env(monkeypatch, "orders")
+    serve = ["uvicorn", "modulith._worker:create_app", "--factory", "--port", str(_free_port())]
+
+    done = subprocess.run(
+        [sys.executable, "-m", *serve],
+        env={**os.environ, "PYTHONPATH": str(tmp_path), **settings},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.returncode == 1
+    [line] = [line for line in done.stderr.splitlines() if "ERROR" in line or "Traceback" in line]
+    assert line.startswith(f"ERROR:    {error}")
+
+
+def test_worker_keeps_the_error_of_an_import_inside_its_module(make_fake_app, monkeypatch) -> None:
+    make_fake_app({"orders": "import not_installed_here"})
+    _set_worker_env(monkeypatch, "orders")
+
+    with pytest.raises(ModuleNotFoundError, match="not_installed_here"):
+        create_app()
 
 
 async def test_worker_keeps_the_traceback_of_a_bug_at_start(

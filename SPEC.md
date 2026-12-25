@@ -234,7 +234,8 @@ exactly the event types its listeners consume.
 
 Fields decode by their annotations, and `serialize` checks that they do: it
 reads its own bytes back before it returns them, which runs the event's
-`__init__` and `__post_init__` once more.
+`__init__` and `__post_init__` once more. It raises `TypeError` for a class
+defined inside a function, whose `event_type` no import can resolve.
 
 - An event that cannot be read back raises `TypeError` in the publisher. The
   message names the event class, the path to the value, its type and what to
@@ -385,7 +386,7 @@ from modulith import event, listener, publish, configure
 
 **`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)). A handler no publish could run is refused with a `TypeError` where it is decorated: an event class passed to the decorator, a method decorated in its class body, a `yield`, a second required parameter, or an annotation that names no single event class (`Any`, `object`, a union, a name imported only under `if TYPE_CHECKING:`).
 
-**`publish(event)`** — async. Dispatches to all registered listeners. A class or `None` in place of an event instance raises `TypeError`.
+**`publish(event)`** — async. Dispatches to all registered listeners. A class, `None`, or a builtin value such as a dict that no listener takes raises `TypeError` in place of an event instance; an object of another class that is no dataclass, carries no `@event` and has no listener logs one warning per class.
 
 **`configure(**kwargs)`** — overrides defaults before bootstrap. Most users never call it.
 
@@ -892,6 +893,7 @@ hook whose scheme or destination is empty.
 - Spawns one subprocess per module via `asyncio.create_subprocess_exec`
 - Each is a uvicorn invocation pointing at `modulith._worker:create_app`
 - Stdout/stderr stream back with module-name prefixes
+- The proxy keeps an idle client connection open for 75 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), longer than a load balancer does
 - SIGTERM and Ctrl-C stop the proxy first and the workers after it, and a second Ctrl-C kills them; crashed workers restart with exponential backoff
   (crash detection is process exit — there is no periodic health-check polling)
 - Topology changes (worker count, module isolation) without app code changes
@@ -1241,7 +1243,9 @@ modulith info  # show detected config, modules, plugins
 application modules to derive artifacts; they are build-time tools for trusted
 source. Extraction writes a wheel-buildable project through a staging
 directory and rejects output symlinks, output inside the source package,
-non-empty targets, and any symlink in the copied source. Kubernetes
+non-empty targets, and any symlink in the copied source. `extract` and
+`k8s-manifest` also read the app in `<package>/main.py`, in a process of its own,
+and warn on stderr about what it sets up that no worker runs. Kubernetes
 names are RFC-1123 labels with stable hashes for long inputs, ports must be
 1–65535, only supported broker environment contracts are emitted, the outbox and
 the other settings a pod reads from its environment are passed when they are set,
@@ -1452,10 +1456,11 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `audit.py` | ✅ | Codebase analysis (Phase 2) |
 | `doctor.py` | ✅ | Health diagnostics (Phase 2) |
 | `cli.py` | ✅ | Typer-based CLI (Phase 1) |
+| `_uvicorn.py` | ✅ | The timeouts of the uvicorn servers `modulith run`, `modulith dev`, the generated manifests and extracted images start |
 | `_worker.py` | ✅ | Per-module FastAPI app generator (Phase 3) |
 | `_consumer.py` | ✅ | BrokerConsumer: per-worker stream subscription + dispatch (Phase 3) |
 | `supervisor.py` | ✅ | Process orchestration (Phase 3) |
-| `_inspect.py` | ✅ | The subprocess `modulith run` bootstraps the application in under the process topology, so the supervisor imports no application module |
+| `_inspect.py` | ✅ | The subprocess `modulith run` bootstraps the application in under the process topology, so the supervisor imports no application module; `k8s-manifest` and `extract` check the application's `main.py` in it |
 | `proxy.py` | ✅ | Reverse proxy (Phase 3) |
 | `testing.py` | ✅ | pytest plugin entry points (Phase 2) |
 | `_test_modules.py` | ✅ | Internal: which copy of the application's modules a `modulith_app` test gets |

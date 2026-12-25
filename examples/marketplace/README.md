@@ -188,13 +188,13 @@ microservice-ready.
 $ modulith run marketplace.main:app --topology processes
 INFO:  discovered 8 module(s): catalog, contracts, inventory, notifications, orders, payments, reporting, shipping
 INFO:  outbox=postgres, broker=database, topology=processes
-modulith → process topology: 7 worker(s) [catalog:9001, inventory:9002, notifications:9003, orders:9004, payments:9005, reporting:9006, shipping:9008], reverse proxy on http://0.0.0.0:8000
+modulith → process topology: 8 worker(s) [catalog:9001, inventory:9002, notifications:9003, orders:9004, payments:9005, reporting:9006-9007, shipping:9008], reverse proxy on http://0.0.0.0:8000
 INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
 ```
 
 Every module runs in its own process behind a reverse proxy on port 8000, and
-`[tool.modulith.workers]` gives `reporting` a second process (`9007`, which the
-banner leaves out). The application code is the code you tested: `main.py` never
+`[tool.modulith.workers]` gives `reporting` a second process (`9007`). The
+application code is the code you tested: `main.py` never
 runs in a worker, so the plugin and the configured outbox wire each worker
 themselves.
 

@@ -67,6 +67,7 @@ except ImportError:
 
 from ._error_text import masked_url as _masked_url
 from ._error_text import store_failure
+from ._uvicorn import KEEP_ALIVE_S, timeout_options
 from .builtin import outbox, verifier
 from .builtin._source import scan_module, shared_scan, source_files
 from .config import (
@@ -401,13 +402,6 @@ def _configure_process_runtime(app_module: str) -> str:
             "the configured package's modules and ignores the app-module argument",
             err=True,
         )
-        module_path = ""
-    if module_path and _find_module(module_path) is None:
-        typer.echo(
-            f"warning: there is no module {module_path!r}: the workers start without the app "
-            f"{app_module!r}, but check the name for a typo",
-            err=True,
-        )
     return configured or implied
 
 
@@ -419,6 +413,50 @@ class _Inspection(NamedTuple):
     consumers: dict[str, list[str]]
     # The ``configure()`` values the application package ended up with.
     configured: dict[str, Any]
+
+
+def _run_inspection(*arguments: str) -> int:
+    """Run ``modulith._inspect``, relaying its stderr, and return its exit code."""
+    child = subprocess.Popen(
+        [sys.executable, "-m", "modulith._inspect", *arguments],
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)},
+    )
+    try:
+        assert child.stderr is not None  # stderr=PIPE
+        for line in child.stderr:
+            typer.echo(line, err=True, nl=False)
+        return child.wait()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+def _find_app(package: str) -> str | None:
+    """The module that holds the app by the documented layout, or else beside pyproject.toml."""
+    for name in (f"{package}.main", f"{package}.app"):
+        if _find_module(name) is not None:
+            return name
+    pyproject = _find_pyproject()
+    root = pyproject.parent if pyproject is not None else Path.cwd()
+    return next((name for name in ("main", "app") if (root / f"{name}.py").is_file()), None)
+
+
+def _warn_about_app(package: str, module: str = "") -> None:
+    """Report what the workers of ``package``, or of one ``module``, lack of the app,
+    as ``modulith run --topology processes`` does for the app it is given."""
+    main = _find_app(package)
+    if main is not None:
+        _run_inspection("--app", package, module, f"{main}:app")
+        return
+    typer.echo(
+        f"note: there is no {package}.main:app to check. What the application sets up for its "
+        "modules elsewhere (a login check, middleware, exception handlers) runs in no worker",
+        err=True,
+    )
 
 
 def _inspect_application(
@@ -434,32 +472,11 @@ def _inspect_application(
     which is how it finds the package the CLI made importable. A failed
     bootstrap exits with the child's code.
     """
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
     with tempfile.TemporaryDirectory() as scratch:
         out = Path(scratch) / "modules.json"
-        command = [
-            sys.executable,
-            "-m",
-            "modulith._inspect",
-            package,
-            log_level,
-            "1" if verify_warn else "0",
-            isolate or "",
-            app_module,
-            str(out),
-        ]
-        child = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env
+        code = _run_inspection(
+            package, log_level, "1" if verify_warn else "0", isolate or "", app_module, str(out)
         )
-        try:
-            assert child.stderr is not None  # stderr=PIPE
-            for line in child.stderr:
-                typer.echo(line, err=True, nl=False)
-            code = child.wait()
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait()
         if code != 0:
             if code < 0:
                 typer.echo(
@@ -1299,9 +1316,14 @@ def _run_process_topology(
             f"modulith dev: a change to a Python file under {sources.root} restarts the workers"
         )
     while True:
-        layout = ", ".join(f"{s.module_name}:{s.port}" for s in specs)
+        layout = ", ".join(
+            f"{s.module_name}:{s.port}"
+            + (f"-{s.port + s.worker_count - 1}" if s.worker_count > 1 else "")
+            for s in specs
+        )
         typer.echo(
-            f"modulith → process topology: {len(specs)} worker(s) [{layout}], "
+            f"modulith → process topology: {sum(max(1, s.worker_count) for s in specs)} "
+            f"worker(s) [{layout}], "
             f"reverse proxy on http://{host}:{port}"
         )
         try:
@@ -1681,6 +1703,8 @@ def dev(
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
     _echo_dev_verify_warnings(app_module)
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
+    # An open stream would otherwise hold up Ctrl-C, and every reload, until its client leaves.
+    argv += timeout_options(graceful_shutdown=3)
     reload_dirs = _export_project_root()
     if reload:
         argv += ["--reload", *reload_dirs]
@@ -1770,6 +1794,7 @@ def run(
         _warn_process_only_option("--worker-port-base")
     _export_project_root()
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
+    argv += timeout_options(keep_alive=KEEP_ALIVE_S, graceful_shutdown=30)
     typer.echo(f"modulith run → {app_module} on http://{host}:{port}")
     _exec_uvicorn(argv)
 
@@ -1976,7 +2001,9 @@ def extract(
     the extracted module, its contracts module and its `_manifest` in a
     subprocess, so the service's third-party dependencies must be installed,
     and warns about third-party distributions that import loaded but the
-    generated dependencies do not cover. Exit codes: 0 on success, 1 on an
+    generated dependencies do not cover, and about what the app in
+    `<package>/main.py` sets up for the module that the service does not run,
+    such as a login check. Exit codes: 0 on success, 1 on an
     unknown module, boundary violations / shared tables / imports of other
     modules not overridden by --force, or (never overridable) an extracted
     module, contracts module or manifest that fails to import or loads code
@@ -2067,6 +2094,7 @@ def extract(
     typer.echo(f"extracted {module!r} to {output} ({len(written)} file(s)):")
     for name in written:
         typer.echo(f"  {name}")
+    _warn_about_app(cfg.package, module)
 
 
 # ---------------------------------------------------------------------------
@@ -2195,7 +2223,8 @@ def k8s_manifest(
     topology, plus a single Ingress fanning out `/<module>` paths to each
     module's Service. The broker connection URL is never embedded in the
     manifest — see the generated header comment for the `kubectl create
-    secret` commands to run once per cluster/namespace.
+    secret` commands to run once per cluster/namespace. Warns about what the
+    app in `<package>/main.py` sets up that no pod runs, such as a login check.
     """
     from . import k8s
 
@@ -2239,18 +2268,19 @@ def k8s_manifest(
         )
     if str(output) == "-":
         typer.echo(manifest, nl=False)
-        return
-
-    try:
-        output.write_text(manifest, encoding="utf-8")
-    except OSError as exc:
-        typer.echo(
-            f"error: could not write manifest to {output} ({exc}). "
-            "Create the directory or pass a writable --output path.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
-    typer.echo(f"wrote {len(specs)} module manifest(s) to {output}")
+    else:
+        try:
+            output.write_text(manifest, encoding="utf-8")
+        except OSError as exc:
+            typer.echo(
+                f"error: could not write manifest to {output} ({exc}). "
+                "Create the directory or pass a writable --output path.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
+        typer.echo(f"wrote {len(specs)} module manifest(s) to {output}")
+    assert cfg.package is not None  # guaranteed by _bootstrap_or_exit
+    _warn_about_app(cfg.package)
 
 
 # ---------------------------------------------------------------------------

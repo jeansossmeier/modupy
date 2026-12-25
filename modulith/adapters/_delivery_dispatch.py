@@ -504,9 +504,10 @@ class DeliveryDispatch:
             attempts = cast(int, row.get("attempts", 0))
             error = error_text(exc)
             self._logger.warning(
-                "dispatch failed for %s (attempt %d) -- %s",
+                "dispatch failed for %s (attempt %d of %d) -- %s",
                 row_id,
                 attempts + 1,
+                self._max_attempts,
                 error,
                 # A retry fails at the same place; its line is enough.
                 exc_info=exc if attempts == 0 else None,

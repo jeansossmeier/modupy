@@ -185,6 +185,8 @@ def test_render_manifests_leaves_settings_nobody_set_to_the_pod() -> None:
         "MODULITH_TOPOLOGY",
         "MODULITH_BROKER",
         "MODULITH_CONTRACTS_MODULE",
+        "UVICORN_TIMEOUT_KEEP_ALIVE",
+        "UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN",
     }
 
 
@@ -600,6 +602,75 @@ def test_k8s_manifest_cli_writes_two_deployments_with_image(make_fake_app, monke
     assert text.count("kind: Deployment") == 2
     assert text.count("replicas: 2") == 2
     assert 'image: "reg/app:1"' in text
+
+
+_ROUTER = """
+from fastapi import APIRouter
+
+router = APIRouter()
+
+@router.get("/")
+def index():
+    return {}
+"""
+
+_LOGIN_IN_MAIN = """
+from fastapi import Depends, FastAPI
+
+from fakeapp.orders import router
+
+def require_login():
+    pass
+
+app = FastAPI(dependencies=[Depends(require_login)])
+app.include_router(router, prefix="/orders")
+"""
+
+
+@pytest.mark.parametrize("place", ["fakeapp/main.py", "main.py"])
+def test_k8s_manifest_cli_names_the_login_check_that_no_pod_runs(
+    make_fake_app, tmp_path, place
+) -> None:
+    make_fake_app({"orders": _ROUTER})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+    )
+    (tmp_path / place).write_text(_LOGIN_IN_MAIN)
+    output = tmp_path / "k8s.yaml"
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", str(output)])
+
+    assert result.exit_code == 0, result.output
+    assert "kind: Deployment" in output.read_text()
+    assert "sets up what no worker runs" in result.stderr
+    assert "app dependencies: require_login" in result.stderr
+
+
+def test_k8s_manifest_cli_keeps_stdout_a_manifest_when_the_app_cannot_be_read(
+    make_fake_app, tmp_path
+) -> None:
+    make_fake_app({"orders": _ROUTER}, extra_files={"main.py": "raise RuntimeError('no database')"})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+    )
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert set(_docs_by_kind(result.stdout)) == {"Deployment", "Service", "Ingress"}
+    assert "check of fakeapp.main:app skipped (RuntimeError: no database)" in result.stderr
+
+
+def test_k8s_manifest_cli_says_that_it_found_no_app_to_check(make_fake_app, tmp_path) -> None:
+    make_fake_app({"orders": _ROUTER})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+    )
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert "there is no fakeapp.main:app to check" in result.stderr
 
 
 def test_k8s_manifest_cli_default_shm_broker_exits_one(make_fake_app, monkeypatch, tmp_path):

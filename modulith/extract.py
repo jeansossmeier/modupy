@@ -24,6 +24,7 @@ import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ._uvicorn import CONTAINER_ENV
 from .config import _configured_broker_url, _find_pyproject
 from .k8s import single_host_broker
 
@@ -640,7 +641,8 @@ def _render_dockerfile(*, module: str, package: str) -> str:
         "RUN pip install --no-cache-dir .\n"
         f"ENV MODULITH_MODULE={module}\n"
         f"ENV MODULITH_APP_PACKAGE={package}\n"
-        "EXPOSE 8000\n"
+        + "".join(f"ENV {name}={value}\n" for name, value in CONTAINER_ENV.items())
+        + "EXPOSE 8000\n"
         'CMD ["uvicorn", "modulith._worker:create_app", "--factory", '
         '"--host", "0.0.0.0", "--port", "8000"]\n'
     )
@@ -778,6 +780,11 @@ def _render_readme(
         "| `MODULITH_OUTBOX` | Outbox adapter (`memory`, or a durable adapter such as `postgres`) |",
         "| `MODULITH_OUTBOX_URL` | Async SQLAlchemy URL of the database the outbox store binds to |",
         "| `UVICORN_LOG_LEVEL` | uvicorn log level |",
+        "| `UVICORN_TIMEOUT_KEEP_ALIVE` | Seconds an idle connection stays open; must be longer "
+        "than the idle timeout of the load balancer in front, or some requests get a 502 "
+        "(the image sets 620) |",
+        "| `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` | Seconds open requests get to finish when the "
+        "service stops (the image sets 20) |",
         "",
         "## Routes",
         "",

@@ -956,6 +956,38 @@ async def test_listener_registered_from_after_module_load_hook_survives(make_fak
 # ---------------------------------------------------------------------------
 
 
+@event
+@externalized
+@dataclass(frozen=True)
+class FanOut:
+    n: int
+
+
+async def test_an_event_class_defined_in_a_function_is_not_sent_to_the_broker() -> None:
+    """No consumer could import the class, so the message would fail at every delivery."""
+
+    @event
+    @externalized
+    @dataclass(frozen=True)
+    class Held:
+        n: int
+
+    configure(package="localclass", auto_discover=False, topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    registry = _runtime.broker_registry
+    assert registry is not None
+    broker = FakeBroker()
+    registry.register("testbroker", broker)
+
+    from modulith import publish
+
+    with pytest.raises(TypeError, match="Held: the class is defined inside a function"):
+        await publish(Held(n=1))
+    await publish(FanOut(n=2))
+
+    assert [payload for _, payload, _ in broker.published] == [b'{"n":2}']
+
+
 async def test_broker_route_failure_does_not_swallow_listener_failure(caplog) -> None:
     """The fan-out broker route is awaited between the listener gather and the
     per-listener error logging, and it re-raises. A broker outage therefore
@@ -966,12 +998,6 @@ async def test_broker_route_failure_does_not_swallow_listener_failure(caplog) ->
     class FailingBroker(FakeBroker):
         async def publish(self, target, payload, headers=None):
             raise ConnectionError("redis unreachable")
-
-    @event
-    @externalized
-    @dataclass(frozen=True)
-    class FanOut:
-        n: int
 
     configure(package="routefail", auto_discover=False, topology="processes", broker="testbroker")
     _runtime.ensure_bootstrapped()

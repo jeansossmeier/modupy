@@ -19,6 +19,7 @@ import pytest
 from modulith import _consumer as consumer_module
 from modulith import event
 from modulith._consumer import BrokerConsumer
+from modulith.adapters import _consumer_protocol
 from modulith.adapters.redis_broker import RedisStreamsBroker
 from modulith.event_bus import InMemoryEventBus
 from modulith.serializers import JsonEventSerializer
@@ -499,7 +500,7 @@ async def test_an_outage_logs_one_traceback_then_short_lines_and_its_end(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(consumer_module, "_BACKOFF_CAP_S", 0.05)
-    monkeypatch.setattr(consumer_module, "_OUTAGE_REPEAT_S", 0.5)
+    monkeypatch.setattr(_consumer_protocol, "_OUTAGE_REPEAT_S", 0.5)
     fake = _Unreliable()
     broker = _broker(fake)
     done: list[int] = []
