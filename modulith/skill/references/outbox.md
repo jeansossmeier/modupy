@@ -107,7 +107,7 @@ async def create_order(customer_id: str) -> str:
 - An exception inside the block rolls back the order and the event, and propagates.
 - Do not commit inside the block; its end commits.
 - For a session that is already open, such as one a FastAPI dependency yields: `async with transaction(session):`. It commits that session and leaves it open.
-- For sync SQLAlchemy: `with transaction(sessionmaker) as session:` and `publish_sync(...)`.
+- For sync SQLAlchemy: `with transaction(sessionmaker) as session:` and `publish_sync(...)`. Delivery still follows the commit, on the event loop where the lifespan called `outbox.start()`.
 
 ```python
 # myapp/main.py
@@ -164,7 +164,8 @@ More rules that follow from this:
 - `publish()` takes no `session=` argument and a listener receives only the event. The binding travels through the context, so pair every `bind_session` with `unbind_session` in a `try/finally`; `transaction()` does it for you.
 - **Only the hop you bind is durable.** When the `payments` listener publishes `PaymentReceived` with no session bound, that second event is delivered directly. To make it durable, the listener opens its own `transaction()`, exactly as `create_order` does.
 - Commit before the route returns. FastAPI runs a `yield` dependency's teardown after the response is sent, so a commit there can fail after the client already got a 200.
-- Use `await publish()`. `publish_sync()` runs on another event loop, and one outbox engine must be used from one loop.
+- With `publish_sync()`, call `outbox.start()` in the lifespan. Otherwise the first publish starts the retry loop on another event loop than the server's, and one outbox engine must be used from one loop.
+- One commit can publish many events: `pool_size` of them (5) are delivered at a time, the rest wait their turn.
 - With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly.
 - `outbox = "postgres"` with no store, for that reason or because `outbox_url` is missing, logs one WARNING per process, at `outbox.start()` or the first publish inside a session. It starts `outbox is 'postgres' but no outbox store is bound` and names the setting to add.
 

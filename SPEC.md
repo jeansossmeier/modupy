@@ -395,7 +395,7 @@ def reserve_stock(event: OrderCreated) -> None:  # sync def, not async def
 ```
 Sync listeners run in the event loop's executor; async listeners run directly.
 
-The transactional outbox does not pick up a session on its own: a publish is recorded in it only inside a `transaction()` block, or a session bound with `bind_session()`, and dispatch happens after commit via SQLAlchemy's `after_commit` event. [§7.2](#72-sqlalchemy-integration) lists every step to turn the outbox on.
+The transactional outbox does not pick up a session on its own: a publish is recorded in it only inside a `transaction()` block, or a session bound with `bind_session()`, and dispatch happens after commit via SQLAlchemy's `after_commit` event, for sync sessions as for async ones. [§7.2](#72-sqlalchemy-integration) lists every step to turn the outbox on.
 
 ### 5.3 The Contracts Module Pattern
 

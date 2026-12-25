@@ -859,6 +859,18 @@ def _on_task_loop(task: asyncio.Task[Any], callback: Callable[[], object]) -> bo
     return True
 
 
+def _run_on_retry_loop(callback: Callable[[], object]) -> bool:
+    """Run ``callback`` on the event loop of the retry loop, from any thread.
+    Returns False when no retry loop is running."""
+    task = _retry_task
+    return (
+        task is not None
+        and not task.done()
+        and task.get_loop().is_running()
+        and _on_task_loop(task, callback)
+    )
+
+
 def _request_stop(task: asyncio.Task[Any]) -> None:
     """Ask the retry loop to stop; cancel it at once unless it is mid-sweep.
 

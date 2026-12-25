@@ -356,9 +356,13 @@ process; two partials of one function share an id, and publishing to them is
 refused with a `ConfigurationError`.
 
 **One event loop per engine.** Drive one `PostgresPublicationStore`/outbox
-`AsyncEngine` from a single event loop. `await publish()` on the app loop and
-`publish_sync()` (which runs on a daemon-thread loop — see below) share the
-same engine across two loops. asyncpg and aiomysql connections only work on
+`AsyncEngine` from a single event loop. The sweeps use it on the loop that
+`outbox.start()` ran on, and a delivery uses it on the loop of the commit, or on
+the sweeps' loop when the commit was made in a thread without one (a `def`
+route with a sync session). Call `outbox.start()` in the server's lifespan and
+all of them share the server's loop. Without the call, a first publish made
+with `publish_sync()` starts the retry loop on that function's daemon-thread
+loop, and async routes then use the same engine from a second one. asyncpg and aiomysql connections only work on
 the loop that opened them, so on Postgres and MySQL the first query a loop
 runs on a pooled connection the other loop opened raises `RuntimeError: ...
 attached to a different loop`, even when the pool has idle connections; an
@@ -369,9 +373,8 @@ loop that ever waited for a free connection. Another loop that later has to
 wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
 waiting happens only once every pooled and overflow connection is checked
 out, so the SQLite failure depends on load. modupy logs one warning the
-first time a second loop uses the engine. Keep every publish for one outbox
-engine on one loop; a larger pool only delays the SQLite failure and does not
-help on Postgres or MySQL. Unlike the outbox store,
+first time a second loop uses the engine. A larger pool only delays the SQLite
+failure and does not help on Postgres or MySQL. Unlike the outbox store,
 the database broker hands a call from another loop to the loop that owns its
 engine; see [A. SQLite Database Broker](#a-sqlite-database-broker-zero-infrastructure).
 This also applies to the store bound from `outbox_url`.
@@ -1250,9 +1253,12 @@ pool_size = 2
 max_overflow = 2
 ```
 
-With the same numbers on the application's engine that is 8 × 12 = 96. A small
-outbox pool slows a burst of events down and loses none: deliveries wait their
-turn for a connection. The alternatives are a higher `max_connections` or
+With the same numbers on the application's engine that is 8 × 12 = 96.
+
+The outbox's `pool_size` is also how many events of one commit are delivered at
+a time (5 by default, also with an engine of your own that has no queue pool).
+A small one slows a burst down and loses nothing. Raise it when one commit
+publishes many events whose listeners mostly wait, on an HTTP call say. The alternatives are a higher `max_connections` or
 PgBouncer in front of the database.
 
 ### Vertical Scaling (Increase Worker Resources)

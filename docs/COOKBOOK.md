@@ -262,16 +262,14 @@ Three sharp edges (the first two from `wrap_sync_listener`'s contract):
   threads**, each with a copy of the caller's context. Share only thread-safe
   resources; give each listener its own session/lock.
 - `publish_sync()` runs on its own persistent daemon-thread loop.
-  - **Outbox:** if the outbox is also driven with `await publish()` on the
-    app's own loop, the same `AsyncEngine` is shared across two loops. On
-    Postgres and MySQL the first query one loop runs on a pooled connection the
-    other loop opened raises `RuntimeError: ... attached to a different loop`;
-    no pool exhaustion is needed. On SQLite, connections work from any loop,
-    but once every pooled connection is checked out, a loop that waits for one
-    after another loop already has raises `RuntimeError: <Queue> is bound to a
-    different event loop`. The outbox store, unlike the database broker, does
-    not hand calls to its engine's loop, and a larger pool only delays the
-    SQLite failure. Keep publishes for one outbox engine on one loop.
+  - **Outbox:** a publish inside `with transaction(sessionmaker):` (recipe 6)
+    is saved through your own sync session. Right after the commit it is
+    delivered on the event loop the retry loop runs on, so start that one on
+    the server's loop: call `outbox.start()` in the lifespan. Without the call
+    the first such publish starts it on the daemon-thread loop. If async routes
+    use the outbox too, its engine then serves two loops, which fails on
+    Postgres and MySQL
+    ([One event loop per engine](DEPLOYMENT.md#reference-outbox-details)).
   - **Database broker:** the broker submits the call to the loop that first
     used it, which in a worker is the app loop, and runs it there. That loop
     must stay running and unblocked, or the `publish_sync()` call waits for it
@@ -435,7 +433,8 @@ async def place_order(order_id: str, customer_id: str, total: float) -> None:
 FastAPI dependency yields: `async with transaction(session):`. It then commits
 or rolls back that session and leaves closing it to its owner. With a sync
 sessionmaker or session, write `with transaction(...)` and call
-`publish_sync()`.
+`publish_sync()`; delivery follows the commit there too, on the loop that
+`outbox.start()` ran on.
 
 Put the block in the route or in the service function. Do not put it in a
 `yield` dependency: FastAPI runs that teardown after the response is sent, so a
@@ -703,6 +702,12 @@ async_engine = create_async_engine(db_url).execution_options(
 )
 store = PostgresPublicationStore(engine=async_engine)
 ```
+
+One process has one outbox table: the store's. Give every module in the process
+a session that finds that same table, so with several modules sharing a process
+only one schema can hold the outbox. An event saved in another schema is not
+delivered, and an ERROR names both places. Under process-per-module, each worker
+can have its own.
 
 Run the migration against the same schema with `modulith migrate --schema
 <name>`, or with Alembic's `-x schema=<name>` or `MODULITH_DB_SCHEMA`:

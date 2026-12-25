@@ -454,7 +454,11 @@ sequenceDiagram
   events).
 - Dispatch happens **after commit**. The Postgres adapter registers a single
   SQLAlchemy `after_commit` listener that schedules delivery of the rows queued
-  during that transaction. Broker routing is **commit-gated** for the same
+  during that transaction, `pool_size` of them at a time. The deliveries run on
+  the committing event loop; a sync session that commits in a thread without one
+  hands them to the retry loop's. The listener also notes a session whose
+  database or schema is named differently from the store's: when a row is then
+  not found where the store reads, one ERROR names both places. Broker routing is **commit-gated** for the same
   reason: inside a transaction `publish()` must not touch the broker, because a
   rollback can't un-send a message.
 
