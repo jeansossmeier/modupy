@@ -521,3 +521,62 @@ def test_configure_in_a_module_says_where_to_put_it(run_app: RunApp) -> None:
         exit_code=1,
     )
     assert "at the top of the application package's __init__.py" in output, output
+
+
+_AWAY_FROM_DISCOVERY = {
+    "pyproject.toml": """
+        [tool.modulith]
+        package = "shop"
+        auto_discover = false
+        strict_boundaries = true
+    """,
+    "shop/__init__.py": "",
+    "shop/contracts/__init__.py": _EVENTS,
+    "shop/payments/__init__.py": _LISTENER,
+    "shop/payments/_store.py": "rows = []\n",
+    "shop/reports/__init__.py": "from shop.payments._store import rows\n",
+    "main.py": """
+        from modulith import cli
+
+        found = cli._inspect_application(
+            "shop", app_module="shop.main:app", log_level="warning", verify_warn=True, isolate=None
+        )
+        print("found", found.modules, found.consumers)
+    """,
+}
+
+
+def test_dev_warns_about_boundaries_with_auto_discover_off(run_app: RunApp) -> None:
+    """``auto_discover = false`` is about what the application imports as it starts. The
+    checks still see the modules, and refuse nothing that started without them."""
+    output = run_app(_AWAY_FROM_DISCOVERY)
+    assert "[ERROR] reports: no-internal-imports" in output, output
+    assert "found ['payments', 'reports'] {'shop.contracts.OrderPlaced': ['payments']}" in output
+
+
+def test_a_broken_module_with_auto_discover_off_leaves_the_consumers_unknown(
+    run_app: RunApp,
+) -> None:
+    """Its worker fails, the others start, and they send every event to the broker."""
+    output = run_app(
+        {**_AWAY_FROM_DISCOVERY, "shop/reports/__init__.py": "raise RuntimeError('boom')\n"}
+    )
+    assert "RuntimeError: boom" in output, output
+    assert "found ['payments', 'reports'] None" in output, output
+
+
+def test_run_warns_about_a_subscription_of_no_module(run_app: RunApp) -> None:
+    output = run_app(
+        {
+            **_AWAY_FROM_DISCOVERY,
+            "pyproject.toml": """
+                [tool.modulith]
+                package = "shop"
+                subscription_source = "config"
+                [tool.modulith.subscriptions]
+                payment = ["shm:orders"]
+            """,
+        }
+    )
+    assert "names 'payment'" in output, output
+    assert "Did you mean 'payments'?" in output, output

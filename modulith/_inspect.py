@@ -22,6 +22,8 @@ The child does everything that needs the modules imported:
 
 It then writes ``{"modules": [sorted names], "consumers": {...}, "configured":
 {...}}``, as JSON, to the file its last argument names, before it imports the app.
+``consumers`` is null when a module did not import, and the workers then send every
+event to the broker.
 ``configured`` holds the ``configure()`` values this process ended up with, the
 application package's own included, which the supervisor needs and cannot see. A bootstrap failure
 exits with the CLI's own message and code. The arguments are the package, the
@@ -84,6 +86,24 @@ def _event_consumers(rt: Runtime, names: list[str]) -> dict[str, list[str]]:
         if modules:
             consumers[f"{event_type.__module__}.{event_type.__qualname__}"] = sorted(modules)
     return consumers
+
+
+def _discover_anyway(rt: Runtime, package: str) -> bool:
+    """Import the modules of an application with ``auto_discover = false``.
+
+    Everything this process reports needs them, and each worker imports its
+    own. Runs after the bootstrap, whose manifest and ``strict_boundaries``
+    checks such an application starts without. False when a module does not
+    import: which modules listen to an event is then unknown.
+    """
+    from .builtin.discovery import _import_failures
+
+    try:
+        rt._modules = rt.plugin_manager.hook.modulith_discover_modules(app_package=package) or []
+    except Exception as exc:
+        logger.warning("the checks of %r's modules were skipped: %s", package, exc)
+        return False
+    return not _import_failures
 
 
 def _named(obj: object) -> str:
@@ -279,7 +299,8 @@ def _warn_about_app_differences(
             [
                 option
                 for option, value in configured.items()
-                if option != "topology" and getattr(cfg, option, None) != value
+                if option not in ("topology", "auto_discover")
+                and getattr(cfg, option, None) != value
             ],
         ),
     ]
@@ -393,6 +414,7 @@ def main(argv: list[str]) -> int:
         _echo_violation_warnings,
         _ensure_bootstrapped_or_exit,
     )
+    from .config import unknown_subscriptions
     from .runtime import _runtime
     from .supervisor import _log_http_surface, discover_module_names
 
@@ -402,20 +424,23 @@ def main(argv: list[str]) -> int:
         rt = _ensure_bootstrapped_or_exit()
     except typer.Exit as exc:
         return exc.exit_code
+    cfg = rt.config
+    assert cfg is not None  # ensure_bootstrapped guarantees this
+    complete = cfg.auto_discover or _discover_anyway(rt, package)
     if verify_warn == "1":
         try:
             _echo_violation_warnings(_collect_violations(rt))
         except Exception as exc:  # dev-time signal only — never fatal
             typer.echo(f"modulith: boundary check skipped ({exc})", err=True)
-    cfg = rt.config
-    assert cfg is not None  # ensure_bootstrapped guarantees this
     names = discover_module_names(package, cfg.contracts_module)
+    for note in unknown_subscriptions(cfg, names):
+        logger.warning("%s", note)
     started = [name for name in names if name == isolate or not isolate]
     _log_http_surface(package, started)
     # Before the app import below, so listeners it registers count for none.
     report = {
         "modules": names,
-        "consumers": _event_consumers(rt, names),
+        "consumers": _event_consumers(rt, names) if complete else None,
         "configured": {**rt._config_overrides, "disable_plugins": rt._disabled_plugins},
     }
     Path(out).write_text(json.dumps(report, default=str), encoding="utf-8")
