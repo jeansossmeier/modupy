@@ -527,13 +527,17 @@ The `explicit_keys: frozenset[str]` field tracks which values were set vs defaul
 
 ### 6.4 Auto-Discovery
 
-In `modulith/discovery.py`. Two strategies:
+In `modulith/discovery.py`. Used only when no source names the package. The first of these that answers wins:
 
-1. **Call-stack walking** (`_detect_from_caller_stack`): use `sys._getframe()` to walk back from the modupy bootstrap call. Skip frames inside the `modulith` package, the stdlib and `__main__`, but not site-packages: an installed application lives there. Return the top-level package of the first frame left. A third-party library that bootstraps modupy for the application can therefore be detected as the application, so installed deployments set the package explicitly.
+1. **The nearest caller** (`_detect_from_caller_stack`): use `sys._getframe()` to walk back from the modupy bootstrap call, skipping frames inside the `modulith` package, the stdlib and `__main__`. The first frame left names the application, by its top-level package, when it is in a package of the project: not a single file, not a test file (`test_*.py`, `*_test.py`, `conftest.py`, or anything under a top-level `tests` or `*_tests`), and not installed in site-packages. A framework that runs the publish itself, such as starlette for a background task, is therefore never taken for the application.
 
-2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.)
+2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported.
 
-If both fail, raise `ConfigurationError` with all three escape hatches in the message.
+3. **The code already seen**: the module that registered the first queued listener, then the one defining the event being published, with the same conditions as the caller.
+
+4. **What is left**: a single-file application, an installed one, a test file, and last the `[project].name` for which no package was found, so the import error names it.
+
+If nothing is found at all, raise `ConfigurationError` with all three escape hatches in the message. A detected package in which no listener was found is logged at WARNING under `topology = "single"`, because every event would then reach nobody.
 
 ### 6.5 The Friendly Banner
 

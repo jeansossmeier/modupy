@@ -171,3 +171,199 @@ def test_module_that_publishes_on_import_during_a_bootstrap_raises(run_app: RunA
     assert stopped.startswith("lazy_import raised ConfigurationError"), stopped
     assert "'shop.payments'" in stopped, stopped
     assert "publish after startup" in stopped, stopped
+
+
+# ---------------------------------------------------------------------------
+# Which package is the application
+# ---------------------------------------------------------------------------
+
+# A main.py that serves `shop.main:app` under uvicorn for one start and stop, and
+# an app whose lifespan makes the first publish the way `HOW` says.
+_SERVED = {
+    "shop/__init__.py": "",
+    "shop/contracts/__init__.py": _EVENTS,
+    "shop/payments/__init__.py": _LISTENER,
+    "main.py": """
+        import logging
+        import uvicorn
+
+        logging.basicConfig(level="INFO", format="%(levelname)s %(message)s")
+        server = uvicorn.Server(uvicorn.Config("shop.main:app", port=0, log_config=None))
+        server.should_exit = True
+        server.run()
+    """,
+}
+_FIRST_PUBLISH_BY = {
+    "background_task": """
+        tasks = BackgroundTasks()
+        tasks.add_task(publish, OrderPlaced("o1"))
+        await tasks()
+    """,
+    "create_task": """
+        await asyncio.create_task(publish(OrderPlaced("o1")))
+    """,
+}
+
+
+@pytest.mark.parametrize("how", list(_FIRST_PUBLISH_BY))
+@pytest.mark.parametrize("project", ["shop", "my-service", None])
+def test_first_publish_made_by_the_web_framework(
+    run_app: RunApp, how: str, project: str | None
+) -> None:
+    """The nearest caller is starlette or uvicorn, which is never the application."""
+    body = dedent(_FIRST_PUBLISH_BY[how]).strip().replace("\n", "\n    ")
+    output = run_app(
+        {
+            **_SERVED,
+            "shop/main.py": f"""\
+import asyncio
+from contextlib import asynccontextmanager
+from fastapi import BackgroundTasks, FastAPI
+from modulith import publish
+from shop.contracts import OrderPlaced
+
+@asynccontextmanager
+async def lifespan(app):
+    {body}
+    yield
+
+app = FastAPI(lifespan=lifespan)
+""",
+            **({"pyproject.toml": f'[project]\nname = "{project}"\n'} if project else {}),
+        }
+    )
+    assert "detected application package 'shop'" in output, output
+    assert output.count("charged o1") == 1, output
+
+
+def test_bootstrap_from_a_main_file_beside_the_package(run_app: RunApp) -> None:
+    output = run_app(
+        {
+            **_SERVED,
+            "pyproject.toml": '[project]\nname = "shop"\n',
+            "shop/main.py": "",
+            "server.py": """
+                from modulith import bootstrap, publish_sync
+                from shop.contracts import OrderPlaced
+
+                def start():
+                    bootstrap()
+                    publish_sync(OrderPlaced("o1"))
+            """,
+            "main.py": "import server\nserver.start()\n",
+        }
+    )
+    assert output.count("charged o1") == 1, output
+
+
+@pytest.mark.parametrize("project", ["shop", None])
+def test_first_publish_made_by_a_test_file(run_app: RunApp, project: str | None) -> None:
+    """Whatever the test imported, the application's own modules are the ones loaded."""
+    output = run_app(
+        {
+            **_SERVED,
+            "tests/test_orders.py": """
+                from modulith import publish_sync
+                from shop.contracts import OrderPlaced
+
+                def test_order():
+                    publish_sync(OrderPlaced("o1"))
+            """,
+            "main.py": "from tests.test_orders import test_order\ntest_order()\n",
+            **({"pyproject.toml": f'[project]\nname = "{project}"\n'} if project else {}),
+        }
+    )
+    assert output.count("charged o1") == 1, output
+
+
+def test_the_calling_package_wins_over_the_project_name(run_app: RunApp) -> None:
+    """A repository of several packages: the one that publishes is the application."""
+    output = run_app(
+        {
+            **_SERVED,
+            "pyproject.toml": '[project]\nname = "platform-tools"\n',
+            "platform_tools/__init__.py": "",
+            "shop/orders/__init__.py": """
+                from modulith import publish_sync
+                from shop.contracts import OrderPlaced
+
+                def place():
+                    publish_sync(OrderPlaced("o1"))
+            """,
+            "main.py": "from shop.orders import place\nplace()\n",
+        }
+    )
+    assert output.count("charged o1") == 1, output
+
+
+def test_an_installed_application_that_starts_itself(run_app: RunApp) -> None:
+    output = run_app(
+        {
+            **{f"site-packages/{name}": source for name, source in _SERVED.items()},
+            "site-packages/shop/cli.py": """
+                from modulith import bootstrap, publish_sync
+                from shop.contracts import OrderPlaced
+
+                def start():
+                    bootstrap()
+                    publish_sync(OrderPlaced("o1"))
+            """,
+            "main.py": """
+                import sys
+                sys.path.insert(0, "site-packages")
+                from shop.cli import start
+                start()
+            """,
+        }
+    )
+    assert output.count("charged o1") == 1, output
+
+
+_ONE_FILE = """
+    import logging
+
+    from modulith import bootstrap, event, listener, publish_sync
+    from dataclasses import dataclass
+
+    logging.basicConfig(format="%(levelname)s %(message)s")
+
+    @event
+    @dataclass(frozen=True)
+    class Asked:
+        n: int
+"""
+
+
+def test_an_application_in_one_file_starts_without_a_warning(run_app: RunApp) -> None:
+    output = run_app(
+        {
+            "pyproject.toml": '[project]\nname = "my-service"\n',
+            "app.py": _ONE_FILE
+            + """
+    @listener
+    def answer(evt: Asked) -> None:
+        print("answered", evt.n)
+
+    def start():
+        bootstrap()
+        publish_sync(Asked(1))
+""",
+            "main.py": "import app\napp.start()\n",
+        }
+    )
+    assert output.strip() == "answered 1", output
+
+
+def test_a_guessed_package_without_any_listener_is_a_warning(run_app: RunApp) -> None:
+    """The start file sits beside the package and nothing names the package: every
+    event would be dropped, so the log says which package was taken and what to set."""
+    output = run_app(
+        {
+            **_SERVED,
+            "app.py": _ONE_FILE + "\n    def start():\n        bootstrap()\n",
+            "main.py": "import app\napp.start()\n",
+        }
+    )
+    (warning,) = output.splitlines()
+    assert warning.startswith("WARNING no @listener was found in 'app'"), warning
+    assert '[tool.modulith] package = "' in warning, warning

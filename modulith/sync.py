@@ -190,7 +190,7 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
 
     # Bootstrap here, not on the loop thread: package auto-detection walks THIS
     # thread's call stack, and a failure should raise from the caller's frame.
-    _runtime.ensure_bootstrapped()
+    _runtime.ensure_bootstrapped(type(event))
 
     coro = _runtime.publish(event)
 

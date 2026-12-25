@@ -63,7 +63,7 @@ The new `pyproject.toml` names the package:
 package = "myapp"
 ```
 
-Keep it. Without it, a test that publishes from its own body (`scenario.publish(...)`, `publish_sync(...)`, `await publish(...)`) makes modupy take the test module for the application package: no module is discovered, only modules the test imported have listeners, and the test fails, for example with `expected event PaymentReceived not seen within 2s`.
+Keep it. Without it, modupy goes by the `name` under `[project]` and the code that publishes, which finds the wrong package once you rename one of them.
 
 The starter is sample code: `orders`, `payments`, `inventory`, the events `OrderCreated` and `PaymentReceived`, and `tests/test_quickstart_flow.py`. When the user's domain differs, start with `modulith init myapp --empty` instead, which writes none of it and one test, `tests/test_app.py`, then add the real modules with recipes 2 to 7, each with its test. When the sample is already there, delete the modules it does not need, their router imports and mounts in `main.py`, their events in `myapp/contracts/events.py` and `tests/test_quickstart_flow.py` (its worker test names `orders` and `inventory`). With no test left, `pytest` prints `no tests ran` and exits 5: that is not a pass.
 

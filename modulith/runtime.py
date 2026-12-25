@@ -204,6 +204,8 @@ class Runtime:
         # error instead of recursing into a second bootstrap or silently
         # mutating state the current bootstrap already consumed.
         self._bootstrapping_thread: int | None = None
+        # Type of the event whose publish() started the current bootstrap.
+        self._first_event_type: type | None = None
 
         # Caller-supplied overrides via configure(). Applied during boot.
         self._config_overrides: dict[str, Any] = {}
@@ -603,7 +605,7 @@ class Runtime:
         outbox path (bind a session + durable store), where the send
         happens after commit with retry/dead-letter handling.
         """
-        self.ensure_bootstrapped()
+        self.ensure_bootstrapped(type(event))
         assert self._plugin_manager is not None  # for type-checker
         pm = self._plugin_manager
 
@@ -1154,8 +1156,11 @@ class Runtime:
         await registry.publish(target, payload, headers)
         logger.debug("routed %s to broker target %s", event_type, target)
 
-    def ensure_bootstrapped(self) -> None:
+    def ensure_bootstrapped(self, event_type: type | None = None) -> None:
         """Run bootstrap if not yet done. Safe to call repeatedly.
+
+        ``event_type`` is the type being published, when a publish starts
+        modulith: the package defining it helps package detection.
 
         A *failed* bootstrap leaves the runtime un-bootstrapped and otherwise
         untouched: _bootstrap() builds all state in local variables and
@@ -1203,6 +1208,7 @@ class Runtime:
             if self._bootstrapped:
                 return  # type: ignore[unreachable]
             self._bootstrapping_thread = thread
+            self._first_event_type = event_type
             try:
                 self._bootstrap()
             finally:
@@ -1237,9 +1243,9 @@ class Runtime:
         config = load_configuration(**overrides)
 
         # 2. Detect application package if it wasn't configured.
-        if config.package is None:
-            detected = detect_application_package()
-            config = replace(config, package=detected)
+        detected = config.package is None
+        if detected:
+            config = replace(config, package=self._detect_application_package())
 
         # 3. Create the plugin manager (loads built-ins + entry points, plus
         # any programmatically-injected extras such as the test spy), skipping
@@ -1425,9 +1431,29 @@ class Runtime:
 
         # 7.5. Friendly startup banner so users see what's active.
         self._log_banner()
+        if (
+            detected
+            and config.auto_discover
+            and config.topology == "single"
+            and not event_bus.registered_event_types()
+        ):
+            logger.warning(
+                "no @listener was found in %r, the application package modupy detected, so "
+                "every event reaches nobody. If your modules are in another package, name it in "
+                'pyproject.toml: [tool.modulith] package = "myapp"',
+                config.package,
+            )
 
         # 8. Mark complete. Future calls take the fast path.
         self._bootstrapped = True
+
+    def _detect_application_package(self) -> str:
+        """Detect the package, given the modules that queued a listener or define the event."""
+        with self._lock:
+            seen = [importing[0] for importing in self._queued_listener_modules.values()]
+        if self._first_event_type is not None:
+            seen.append(self._first_event_type.__module__)
+        return detect_application_package(seen)
 
     def _flush_pending_listeners(self, event_bus: InMemoryEventBus, flushed: int) -> int:
         """Register the listeners queued after the first ``flushed`` on ``event_bus``.

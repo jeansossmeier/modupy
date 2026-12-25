@@ -194,7 +194,8 @@ different from "explicitly chose memory").
 the `modulith_discover_modules` hook (`firstresult=True`: the first plugin to
 return a non-`None` list wins). The built-in implementation:
 
-- detects the application package from the call stack / config,
+- takes the application package the runtime resolved from the configuration, or
+  detected (SPEC §6.4),
 - walks its immediate subpackages, treating each **non-underscore-prefixed**
   subpackage as a module (`_internal/` and friends are private),
 - imports each module package so its `@listener`s register, and imports the

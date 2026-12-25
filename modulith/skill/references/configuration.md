@@ -64,24 +64,24 @@ configure(production=os.environ.get("DEPLOY_ENV") == "prod")
 
 | Where | Order |
 |---|---|
-| Your app (`uvicorn`, `bootstrap()`, the first `publish()`) and your tests | `configure(package=...)` or `MODULITH_PACKAGE` or `[tool.modulith] package`; else the top-level package of the first calling frame outside modupy and the standard library; else `[project] name` with `-` turned into `_` |
+| Your app (`uvicorn`, `bootstrap()`, the first `publish()`) and your tests | `configure(package=...)` or `MODULITH_PACKAGE` or `[tool.modulith] package`; else it is detected, see below |
 | `modulith` commands | `MODULITH_PACKAGE` or `[tool.modulith] package`; else `[project] name`; `dev` and `run` also accept the package of `APP_MODULE`. Never the call stack |
 
-The call-stack step is right when `myapp/orders/__init__.py` calls `publish()`. It is wrong when the nearest caller is a test file: `await publish(...)` in a test body, or `scenario.publish(...)`. The test module then becomes the application package:
+Detection takes the first of these that it finds:
 
-```text
-detected application package 'test_payments'
-no modules discovered under 'test_payments'
-```
+1. the package of the code that calls `publish()` or `bootstrap()`, when that is a package of your project. A test file, a single file such as a `main.py` beside the package, and an installed library (the caller of a background task is `starlette`) do not count;
+2. `[project] name` with `-` turned into `_`, when a package of that name can be imported;
+3. the package that registered the first listener, or that defines the event being published;
+4. what is left: the single file or the installed package that made the call, then a test file, then `[project] name` although no such package was found.
 
-Only listeners in modules the test itself imported are registered, so `expected event PaymentReceived not seen within 2s`. The test fixtures also drop only `test_payments.*` after the test, so your modules' state leaks into the next test and results depend on test order.
-
-The fix, also needed whenever the import package is not `[project] name`:
+Set `package` in every project anyway. It is needed when the import package is not `[project] name` and `main.py` sits beside the package, or when a test publishes an event it defines itself:
 
 ```toml
 [tool.modulith]
 package = "myapp"
 ```
+
+A detected package without a single listener is logged as `WARNING no @listener was found in 'main', the application package modupy detected, so every event reaches nobody.`
 
 `modulith info` prints the package the CLI uses (`package: myapp`); the app logs `detected application package 'myapp'` at INFO.
 
@@ -283,7 +283,7 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | Trusting a `broker_options` key because startup passed | names there are not checked; `state_dirr` is ignored | copy the key from the tables above, then read the startup log |
 | `MODULITH_OWN_PROCESS=assistant` | `own_process` has no environment variable; it is ignored | `own_process = ["assistant"]` in `pyproject.toml` |
 | `configure(outbox_url=...)` in `main.py` | the CLI and every worker never run it | `outbox_url` in `pyproject.toml`, or `MODULITH_OUTBOX_URL` |
-| Leaving `package` unset because the CLI finds `[project] name` | the running app and tests detect the package from the call stack, not from that name | `package = "myapp"` |
+| Leaving `package` unset when the import package is not `[project] name` | the CLI looks for a package that does not exist, and the running app has to guess | `package = "myapp"` |
 | Putting the database password in `outbox_url` or `broker_options.url` in the file | it is committed with the code | `MODULITH_OUTBOX_URL`, `MODULITH_BROKER_URL`, `REDIS_URL` at run time |
 | `outbox_url = "postgresql://..."` | the store needs an async driver | `postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///` |
 | `production = true` with `outbox` unset | refused by design | `outbox = "postgres"`, or `outbox = "memory"` on purpose |
