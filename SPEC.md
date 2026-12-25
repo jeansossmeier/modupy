@@ -919,7 +919,8 @@ suite asserts that the ORM metadata and the migrations at `head` are
 identical against a real Postgres. Do not recreate the tables by hand. Apply
 the migrations with `modulith migrate`, which reads only configuration, so it
 runs before any table exists. Without `--url` it migrates `outbox_url` (or
-`MODULITH_OUTBOX_URL`), swapping the async driver for the sync one Alembic
+`MODULITH_OUTBOX_URL`, or the one the application package sets with
+`configure()`), swapping the async driver for the sync one Alembic
 connects with; `--schema` selects a Postgres schema:
 
 ```bash

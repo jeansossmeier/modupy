@@ -127,8 +127,13 @@ def _add_project_root_to_syspath() -> None:
         sys.path.insert(0, root)
 
 
-def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
+def _bootstrap_or_exit(*, inspection: bool = False, list_modules: bool = False) -> Runtime:
     """Bootstrap the runtime, converting config errors into a clean exit.
+
+    ``list_modules=True`` is for the commands that report on the modules; the
+    inspecting ones below imply it. ``auto_discover = false`` keeps the
+    application from importing them at startup, and says nothing about a command
+    that is asked to look at them.
 
     ``inspection=True`` is for the commands that report boundary findings
     themselves (``verify``, ``docs``, ``doctor``, ``extract``): under
@@ -166,6 +171,8 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
                 )
                 raise typer.Exit(code=1)
             _runtime.configure(package=pkg)
+        if inspection or list_modules:
+            _runtime.configure(auto_discover=True)
     token = _inspection_bootstrap.set(inspection)
     try:
         return _ensure_bootstrapped_or_exit()
@@ -303,6 +310,13 @@ def _inspect_application(
                     err=True,
                 )
             raise typer.Exit(code=code if code > 0 else 1)
+        if not out.is_file():
+            typer.echo(
+                f"error: inspecting package {package!r} ended without a report: something it "
+                "imports ends the process, for example with os._exit(0)",
+                err=True,
+            )
+            raise typer.Exit(code=1)
         report = json.loads(out.read_text(encoding="utf-8"))
     _runtime.configure(**report["configured"])
     return report["modules"], report["consumers"]
@@ -517,6 +531,8 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
     added_package = False
     try:
         added_package = _configure_dev_package(app_module)
+        if not _runtime._bootstrapped:
+            _runtime.configure(auto_discover=True)
         _runtime.ensure_bootstrapped()
         modules = _runtime.modules
         violations = _collect_violations(_runtime)
@@ -524,6 +540,7 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
         if added_package:
             # Leave the (un-bootstrapped) runtime as we found it.
             _runtime._config_overrides.pop("package", None)
+        _runtime._config_overrides.pop("auto_discover", None)
         typer.echo(f"modulith: boundary check skipped ({exc})", err=True)
         return
     names = ", ".join(sorted(m.name for m in modules)) or "(none discovered)"
@@ -1850,7 +1867,7 @@ def openapi(
         )
         raise typer.Exit(code=1) from None
 
-    rt = _bootstrap_or_exit()
+    rt = _bootstrap_or_exit(list_modules=True)
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
 
@@ -2439,7 +2456,7 @@ def info() -> None:
     Useful for debugging "why isn't my plugin loading" / "what package
     did modulith detect" questions.
     """
-    rt = _bootstrap_or_exit()
+    rt = _bootstrap_or_exit(list_modules=True)
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
     modules = rt.modules

@@ -102,7 +102,7 @@ A detected package without a single listener is logged as `WARNING no @listener 
 | `worker_port_base` | integer 1-65535, `9001` | `MODULITH_WORKER_PORT_BASE` | first loopback port of the workers; each replica takes the next one |
 | `subscription_source` | `"manifest"`, `"config"`, `"listener"`; `"manifest"` | `MODULITH_SUBSCRIPTION_SOURCE` | where extra broker targets a worker consumes are declared: `declare_module(broker_targets=...)`, `[tool.modulith.subscriptions]`, or `@listener(broker_targets=...)` |
 | `actuator_mode` | `"auto"`, `"token"`, `"open"`, `"disabled"`; `"auto"` | `MODULITH_ACTUATOR_MODE` | who may call the proxy's `/_modulith/*` ([deployment.md](deployment.md)) |
-| `auto_discover` | boolean, `true` | `MODULITH_AUTO_DISCOVER` | `false`: bootstrap imports no module, and in one process and in the CLI no outbox store is bound from `outbox_url` |
+| `auto_discover` | boolean, `true` | `MODULITH_AUTO_DISCOVER` | `false`: bootstrap imports no module, and in one process and in the `modulith outbox` commands no outbox store is bound from `outbox_url`. `info`, `verify`, `docs`, `doctor`, `extract` and `openapi` import your modules anyway |
 | `production` | boolean, `false` | `MODULITH_PRODUCTION` | refuses an unset `outbox` and a `database` broker without URL ([deployment.md](deployment.md)) |
 | `observability` | boolean, unset | `MODULITH_OBSERVABILITY` | unset: spans when OpenTelemetry is installed; `false`: none; `true`: startup fails without it (`observability = true needs OpenTelemetry, which is not installed.`) |
 | `verify_manifests` | boolean, `true` | `MODULITH_VERIFY_MANIFESTS` | check every `_manifest.py` against the code at bootstrap |
