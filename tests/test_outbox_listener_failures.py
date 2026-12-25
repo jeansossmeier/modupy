@@ -203,6 +203,32 @@ async def test_stopping_the_loop_does_not_charge_the_delivery_it_interrupts(
     assert (row.attempt_count, row.last_error, row.claim_token) == (0, None, None)
 
 
+async def test_a_cancelled_error_from_the_completion_write_leaves_the_row_to_its_lease(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The listener ran, so releasing the row would deliver it again at once."""
+
+    async def closed(*args: Any) -> bool:
+        raise asyncio.CancelledError("connection closed")
+
+    failure.append(RuntimeError())
+    _configure(engine)
+    await _publish_undelivered(engine, monkeypatch)
+    monkeypatch.setattr(PostgresPublicationStore, "complete_claim", closed)
+
+    assert await outbox._guarded_sweep(timedelta(0)) is False
+
+    assert "outbox sweep failed" in caplog.text
+    assert delivered == [1]
+    async with async_sessionmaker(engine)() as session:
+        rows = await session.scalars(
+            select(EventPublicationRow).order_by(EventPublicationRow.published_at)
+        )
+        row = rows.all()[1]
+    assert (row.completed_at, row.dispatch_started) == (None, True)
+    assert row.claim_token is not None
+
+
 async def _until(condition: Callable[[], bool]) -> None:
     async with asyncio.timeout(30):
         while not condition():
@@ -279,3 +305,33 @@ async def test_a_broker_send_that_raises_cancelled_error_is_charged(engine: Asyn
         row = await session.get(EventPublicationRow, route.id)
     assert row is not None
     assert (row.attempt_count, row.last_error) == (1, "CancelledError: connection closed")
+
+
+class HangingBroker(ClosedBroker):
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def publish(self, *args: Any, **kwargs: Any) -> None:
+        self.started.set()
+        await asyncio.Event().wait()
+
+
+async def test_stopping_the_loop_does_not_charge_the_broker_send_it_interrupts(
+    engine: AsyncEngine,
+) -> None:
+    _configure(engine)
+    broker = HangingBroker()
+    assert _runtime.broker_registry is not None
+    _runtime.broker_registry.register("hanging", broker)
+    async with transaction(async_sessionmaker(engine)):
+        route = await outbox.persist_broker_route(CardCharged(1), "hanging://orders")
+    await broker.started.wait()
+    [delivery] = postgres_outbox._store_stack[-1]._inflight
+    delivery.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await delivery
+
+    async with async_sessionmaker(engine)() as session:
+        row = await session.get(EventPublicationRow, route.id)
+    assert row is not None
+    assert (row.attempt_count, row.last_error, row.claim_token) == (0, None, None)
