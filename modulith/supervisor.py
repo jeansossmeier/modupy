@@ -402,6 +402,14 @@ def _line_level(text: str, default: int) -> int:
     return default
 
 
+def _signal_note(return_code: int) -> str:
+    """`` (SIGKILL)`` for the exit code of a process that signal ended, else nothing."""
+    try:
+        return f" ({signal.Signals(-return_code).name})"
+    except ValueError:
+        return ""
+
+
 # ---------------------------------------------------------------------------
 # Restart policy: backoff + circuit breaker (pure, unit-testable)
 # ---------------------------------------------------------------------------
@@ -780,10 +788,11 @@ class Supervisor:
                 self._failed_instances.add(name)
                 return
             logger.warning(
-                "worker %s exited with code %s; restarting in %.1fs",
+                "worker %s exited with code %s; restarting in %.1fs%s",
                 name,
                 return_code,
                 delay,
+                _signal_note(return_code),
             )
             # Interruptible backoff: waiting on _stop_event (vs. plain
             # asyncio.sleep(delay)) means stop() wakes this immediately —
@@ -986,7 +995,10 @@ class Supervisor:
     @staticmethod
     def _log_worker_line(prefix: str, raw: bytes, default_level: int) -> None:
         text = raw.decode(errors="replace").rstrip()
-        logger.log(_line_level(text, default_level), "[%s] %s", prefix, text)
+        level = _line_level(text, logging.NOTSET)
+        if level:  # the record carries the level the line named
+            text = text.partition(":")[2].lstrip()
+        logger.log(level or default_level, "[%s] %s", prefix, text)
 
     def hold_restarts(self) -> None:
         """Respawn nothing from here on: a shutdown has begun.

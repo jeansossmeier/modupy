@@ -50,7 +50,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from .config import ConfigurationError
+from .config import ConfigurationError, _mute_broker_default_announcements
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -204,6 +204,18 @@ _ORPHAN_GRACE_SECONDS = 30.0
 _PARENT_POLL_SECONDS = 1.0
 
 
+def _let_the_supervisor_speak() -> None:
+    """Leave out what the command that started the supervisor has printed, and
+    name the level of a record nobody configured logging for.
+
+    Without a handler such a record reaches stderr as its bare message, and the
+    supervisor, which relays the line, could not tell an error from a warning.
+    """
+    _mute_broker_default_announcements()
+    if logging.lastResort is not None:
+        logging.lastResort.setFormatter(logging.Formatter("%(levelname)s:  %(message)s"))
+
+
 def _start_parent_watchdog() -> None:
     """Exit this worker once the supervisor that spawned it has died.
 
@@ -336,6 +348,9 @@ def create_app() -> FastAPI:
 
     install_access_log_filter()
     _start_parent_watchdog()
+    supervised = bool(os.environ.get("MODULITH_SUPERVISOR_PID"))
+    if supervised:
+        _let_the_supervisor_speak()
 
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
@@ -641,8 +656,10 @@ def create_app() -> FastAPI:
             # logger is dropped in any deployment that doesn't set logging up
             # itself, and the one line explaining a dark worker has to survive the
             # default configuration. It costs a listener-only module one line per
-            # process start, which the message names as the expected case.
-            logger.warning(
+            # process start, which the message names as the expected case. Under a
+            # supervisor, _log_http_surface has said so for every module.
+            logger.log(
+                logging.DEBUG if supervised else logging.WARNING,
                 "module %r exposes no 'router' attribute — this worker serves no "
                 "HTTP routes, so every request to /%s/... returns 404. Expected "
                 "for a listener-only module; otherwise %s.",

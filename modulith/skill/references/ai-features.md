@@ -166,7 +166,7 @@ What it contains, from a run where the model call blocked its event loop in `tim
 
 - `POST /orders`, `GET /orders/ord-1/fulfilment` and `GET /inventory/ord-1` kept answering 200.
 - `GET /_modulith/health` answered 200 with `{"status":"degraded","backends":{"/assistant":"unreachable","/inventory":"ok","/orders":"ok","/payments":"ok"}}`.
-- The supervisor logged `worker assistant has not answered /health for 3s (pid 338840); killing it, and restarting it as after a crash`, then `worker assistant exited with code -9; restarting in 1.0s`.
+- The supervisor logged `worker assistant has not answered /health for 3s (pid 338840); killing it, and restarting it as after a crash`, then `worker assistant exited with code -9; restarting in 1.0s (SIGKILL)`.
 
 What it does not contain:
 

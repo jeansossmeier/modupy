@@ -188,7 +188,7 @@ app = FastAPI()
 app.include_router(orders_router, prefix="/orders")  # prefix = the module's name
 ```
 
-- **Re-export `router` from the module's `__init__.py`.** A module running in its own process serves exactly that attribute under `/<module>`. Without it the process answers 404 on `/<module>/...` and logs `module 'payments' exposes no 'router' attribute`, which is expected only for a module that just listens.
+- **Re-export `router` from the module's `__init__.py`.** A module running in its own process serves exactly that attribute under `/<module>`. Without it the process answers 404 on `/<module>/...`, and startup says `module(s) with no 'router' attribute serve no HTTP routes: payments`, which is expected only for a module that just listens.
 - **Mount it in `main.py` under `/<module>`** so URLs are the same in every topology.
 - **A check every route needs (login, rate limit) goes on the module's own `router`,** as above. A module in its own process never runs `main.py`, so `main.py`'s middleware, exception handlers, lifespan and the `dependencies=` it passes to `include_router` do not exist there.
 

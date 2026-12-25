@@ -27,7 +27,8 @@ def log_dead_letter(
 ) -> None:
     """Report a dead-lettered delivery in the one wording every broker logs."""
     logger.error(
-        "delivery %s of %s on %s for group %s dead-lettered after %d attempt(s): %s",
+        "delivery %s of %s on %s for group %s dead-lettered after %d attempt(s): %s. "
+        "Fix the cause, then run `modulith broker dead-letter --retry-all`.",
         row_id,
         event_type,
         target,

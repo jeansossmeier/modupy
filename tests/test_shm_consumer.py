@@ -642,7 +642,8 @@ async def test_listener_failure_retries_then_dead_letters(
     assert len(errors) == 1
     assert errors[0].endswith(
         f"of {EVENT_TYPE} on {TARGET} for group {GROUP} dead-lettered after 2 attempt(s): "
-        "RuntimeError: listener failed"
+        "RuntimeError: listener failed. Fix the cause, then run "
+        "`modulith broker dead-letter --retry-all`."
     )
 
 
@@ -671,7 +672,7 @@ async def test_a_cancelled_last_attempt_is_logged_as_a_dead_letter(
     ]
     assert _delivery_state(broker) == [("dead", 1)]
     assert len(errors) == 1
-    assert errors[0].endswith("dead-lettered after 1 attempt(s): listener cancelled")
+    assert "dead-lettered after 1 attempt(s): listener cancelled. Fix the cause" in errors[0]
 
 
 async def test_a_last_attempt_failing_after_a_peer_reclaimed_it_logs_no_dead_letter(
