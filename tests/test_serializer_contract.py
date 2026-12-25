@@ -538,7 +538,42 @@ def test_a_union_tag_is_read_as_any_python_version_spells_it(tag: str) -> None:
     assert arrived.f == [Decimal(1), None]
 
 
-# Data that does not fit the event class
+# Data written by a newer version of the application
+
+
+class PlainOrder:
+    def __init__(self, order_id: str) -> None:
+        self.order_id = order_id
+
+
+class OpenOrder:
+    def __init__(self, order_id: str, **extra: Any) -> None:
+        self.order_id = order_id
+        self.extra = extra
+
+
+@pytest.mark.parametrize("cls", [Shipped, PlainOrder])
+def test_a_stored_field_the_event_class_does_not_declare_is_left_out(
+    cls: type, caplog: pytest.LogCaptureFixture
+) -> None:
+    stored = {"order_id": "o-1", "gift": True, "wrap": "red"}
+    if cls is Shipped:
+        stored["at"] = "soon"
+
+    for _ in range(3):
+        arrived = _receive(json.dumps(stored).encode(), cls)
+
+    assert arrived.order_id == "o-1"
+    assert not hasattr(arrived, "gift")
+    assert caplog.messages == [
+        f"{_name(cls)}: ignored stored field(s) this version of the class does not declare: "
+        "'gift', 'wrap'. A newer version of the application wrote them, or they were removed "
+        "from the class."
+    ]
+
+
+def test_an_event_class_that_takes_any_field_receives_the_undeclared_ones() -> None:
+    assert _receive(b'{"order_id":"o-1","gift":true}', OpenOrder).extra == {"gift": True}
 
 
 def test_an_undeclared_field_of_a_nested_value_is_an_error() -> None:
@@ -546,6 +581,11 @@ def test_an_undeclared_field_of_a_nested_value_is_an_error() -> None:
 
     with pytest.raises(TypeError, match=r"cannot decode .*\.Basket\.lines\[0\]: .*'gift'"):
         _receive(stored, Basket)
+
+
+def test_a_declared_field_missing_from_the_stored_event_is_an_error() -> None:
+    with pytest.raises(TypeError, match=r"cannot decode .*\.PlainOrder: .*'order_id'"):
+        _receive(b'{"id":"o-1"}', PlainOrder)
 
 
 @pytest.mark.parametrize(

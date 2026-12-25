@@ -679,7 +679,10 @@ under `Any` comes back as a `str`) is published, with one WARNING per field. In
 one process without the outbox nothing is serialized, so neither check runs
 there; a test that calls `serialize` runs both.
 
-SPEC §4.2 has the complete rules.
+The writer and the reader of an event can be different versions of the
+application, during a rolling deploy or after a rollback. A stored field the
+event class does not declare is therefore left out with a WARNING, and a missing
+one takes its default. SPEC §4.2 has the complete rules.
 
 ---
 

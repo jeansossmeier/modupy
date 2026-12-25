@@ -304,6 +304,12 @@ What an event may hold:
 - A tag for a parameterized member holds its `repr`, which Python 3.14 spells
   differently (`Decimal | None` for `Optional[Decimal]`). Each version reads
   the other's spelling, so stored events survive a Python upgrade.
+- A stored field the event class does not declare is left out, with one
+  WARNING naming it, so a version that is rolled back, or still running during
+  a rolling deploy, delivers what the newer one stored. This covers the event's
+  own fields only: in a nested value an unknown field raises `TypeError`, since
+  it can mean that the value belongs to another member of a union. An event
+  class whose `__init__` takes `**kwargs` receives the field.
 - An event that cannot be decoded raises `TypeError` or `ValueError` naming the
   event type and the path to the field. Payloads stored by 0.11 and later stay
   readable.

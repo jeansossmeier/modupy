@@ -97,7 +97,7 @@ class OrderCreated:
 
 - Keep fields plain data. With the outbox or a broker the event is stored as JSON and each field is read back by its annotation: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, enums, nested dataclasses, and lists, tuples, sets or dicts of these round-trip (`Sequence[Line]` and `Mapping[str, Decimal]` too). A live object (a session, an ORM row) works in one process and then fails with `TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form.`
 - Annotate every field with the exact type it holds, and import that type normally, not under `if TYPE_CHECKING:`. A `datetime` under `Any`, in a bare `dict`, or behind a name that does not resolve at runtime reaches listeners as a `str`; a `modulith.serializers` WARNING names the field.
-- An event is a contract with every listener. Once events are stored (outbox, broker), add a field only with a default: a stored event that lacks a field without a default fails to load with `TypeError`.
+- An event is a contract with every listener. Once events are stored (outbox, broker), add a field only with a default: a stored event that lacks a field without a default fails to load with `TypeError`. An older version that reads a newer event ignores the fields it does not declare and logs a WARNING, so such an addition is also safe during a rolling deploy and after a rollback. That holds for the event's own fields; a new field on a nested dataclass still fails in the older version.
 - An event only one module uses may live in that module. Move it to contracts when a second module needs it.
 
 ## Events, publish and listeners

@@ -41,6 +41,7 @@ import collections
 import dataclasses
 import functools
 import importlib
+import inspect
 import itertools
 import json
 import logging
@@ -599,11 +600,27 @@ class _Walk:
 
     # Reading
 
-    def read_event(self, cls: type, data: bytes) -> Any:
-        """Rebuild an event of class ``cls`` from its JSON bytes."""
+    def read_event(self, cls: type, data: bytes, *, stored_as: str | None = None) -> Any:
+        """Rebuild an event of class ``cls`` from its JSON bytes.
+
+        ``stored_as`` is its event type when the bytes come from storage or a
+        broker. Another version of the class may have written those, so fields
+        this one does not declare are left out. Only the event's own fields: in
+        a nested value an unknown field can mean that it is of another class.
+        """
         raw = json.loads(data.decode("utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("the payload is not a JSON object")
+        if stored_as is not None:
+            unknown = _undeclared(cls, raw)
+            if unknown:
+                _warn_once(
+                    (stored_as, *unknown),
+                    f"{stored_as}: ignored stored field(s) this version of the class does not "
+                    f"declare: {', '.join(map(repr, unknown))}. A newer version of the "
+                    "application wrote them, or they were removed from the class.",
+                )
+                raw = {name: wire for name, wire in raw.items() if name not in unknown}
         return self._build(cls, raw)
 
     def _build(self, cls: Any, raw: dict[str, Any]) -> Any:
@@ -933,6 +950,20 @@ def _lost_init_var(cls: type) -> str | None:
     return None
 
 
+def _undeclared(cls: type, raw: dict[str, Any]) -> list[str]:
+    """The stored fields that ``cls`` has no field and no ``__init__`` parameter for."""
+    unknown = raw.keys() - getattr(cls, "__dataclass_fields__", {}).keys()
+    if not unknown:
+        return []
+    try:
+        parameters = inspect.signature(cls.__init__).parameters  # type: ignore[misc]
+    except (TypeError, ValueError):
+        return []
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return []
+    return sorted(unknown - parameters.keys())
+
+
 def _instance_attrs(event: Any) -> dict[str, Any]:
     """Read a non-dataclass event's instance attributes.
 
@@ -1082,7 +1113,8 @@ class JsonEventSerializer:
         then reconstructs it, reading each field back as its annotated
         type so a round-trip is equality-preserving. Non-dataclass events
         are read too, using the class-level annotations merged with
-        ``__init__``'s parameter annotations. Raises
+        ``__init__``'s parameter annotations. A stored field the class does
+        not declare is left out, with one WARNING naming it. Raises
         ``TypeError`` or ``ValueError`` naming the event type and the field
         when the event cannot be rebuilt.
 
@@ -1115,7 +1147,7 @@ class JsonEventSerializer:
         cls = _resolve_class(event_type)
         walk = _Walk()
         try:
-            event = walk.read_event(cls, data)
+            event = walk.read_event(cls, data, stored_as=event_type)
         except Exception as exc:
             kind = TypeError if isinstance(exc, TypeError) else ValueError
             raise kind(f"cannot decode {event_type}{walk.where()}: {exc}") from exc
