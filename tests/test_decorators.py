@@ -12,18 +12,32 @@ don't leak between cases.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import subprocess
 import sys
 import textwrap
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from modulith import ConfigurationError, event, externalized, listener, publish
+from modulith import (
+    ConfigurationError,
+    bootstrap,
+    configure,
+    declare_module,
+    event,
+    externalized,
+    listener,
+    publish,
+    publish_sync,
+)
 from modulith.builtin import outbox
+from modulith.config import Configuration
 from modulith.manifest import Manifest, verify_manifest
 from modulith.runtime import _runtime
 
@@ -61,6 +75,16 @@ def test_event_marks_class() -> None:
         order_id: str
 
     assert OrderCreated.__modulith_event__ is True
+
+
+def test_event_accepts_empty_parentheses() -> None:
+    @event()
+    @dataclass(frozen=True)
+    class OrderCreated:
+        order_id: str
+
+    assert OrderCreated.__modulith_event__ is True  # type: ignore[attr-defined]
+    assert OrderCreated("o-1").order_id == "o-1"
 
 
 # ---------------------------------------------------------------------------
@@ -537,57 +561,283 @@ def test_listener_rejects_unannotated_event_arg() -> None:
             pass
 
 
+class Repo:
+    pass
+
+
+@event
+@dataclass(frozen=True)
+class Shipment:
+    item: E
+
+
+def test_listener_given_the_event_type_says_how_to_write_it() -> None:
+    with pytest.raises(TypeError) as excinfo:
+
+        @listener(E)  # type: ignore[call-arg]
+        async def handler(evt: E) -> None:
+            pass
+
+    message = str(excinfo.value)
+    assert "'E'" in message
+    assert "'async def handler(event: E)'" in message
+
+
+def test_listener_given_an_event_whose_first_field_is_an_event_is_rejected() -> None:
+    with pytest.raises(TypeError, match="Shipment"):
+        listener(Shipment)
+
+
+def test_listener_on_a_callable_class_asks_for_an_instance() -> None:
+    with pytest.raises(TypeError, match=r"pass an instance: 'listener\(Handler\(\)\)'"):
+
+        @listener
+        class Handler:
+            async def __call__(self, evt: E) -> None:
+                pass
+
+
+def _yielding() -> Callable[..., Any]:
+    async def handler(evt: E) -> AsyncIterator[E]:
+        yield evt
+
+    return handler
+
+
+def _yielding_sync() -> Callable[..., Any]:
+    def handler(evt: E) -> Iterator[E]:
+        yield evt
+
+    return handler
+
+
+def _yielding_instance() -> Callable[..., Any]:
+    class Handler:
+        async def __call__(self, evt: E) -> AsyncIterator[E]:
+            yield evt
+
+    return Handler()
+
+
+@pytest.mark.parametrize("build", [_yielding, _yielding_sync, _yielding_instance])
+def test_listener_rejects_a_generator(build: Callable[[], Callable[..., Any]]) -> None:
+    """Calling a generator function runs none of its body, so the event would be lost."""
+    with pytest.raises(TypeError, match="yield") as excinfo:
+        listener(build())
+
+    assert "publish()" in str(excinfo.value)
+
+
+def _any() -> Callable[..., Any]:
+    async def handler(evt: Any) -> None: ...
+
+    return handler
+
+
+def _object() -> Callable[..., Any]:
+    async def handler(evt: object) -> None: ...
+
+    return handler
+
+
+@pytest.mark.parametrize("build", [_any, _object])
+def test_listener_rejects_an_annotation_no_event_has(
+    build: Callable[[], Callable[..., Any]],
+) -> None:
+    with pytest.raises(TypeError, match="modulith_after_event_published"):
+        listener(build())
+
+
+def _dependency_after_the_event() -> Callable[..., Any]:
+    async def handler(evt: E, repo: Repo) -> None: ...
+
+    return handler
+
+
+def _dependency_before_the_event() -> Callable[..., Any]:
+    async def handler(repo: Repo, evt: E) -> None: ...
+
+    return handler
+
+
+def _dependency_bound_by_keyword_before_the_event() -> Callable[..., Any]:
+    return functools.partial(_dependency_before_the_event(), repo=Repo())
+
+
+def _keyword_only_event() -> Callable[..., Any]:
+    async def handler(*, evt: E) -> None: ...
+
+    return handler
+
+
+def _sync_dependency_method() -> Callable[..., Any]:
+    class Handlers:
+        def handler(self, evt: E, repo: Repo) -> None: ...
+
+    return Handlers().handler
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _dependency_after_the_event,
+        _dependency_before_the_event,
+        _dependency_bound_by_keyword_before_the_event,
+        _keyword_only_event,
+        _sync_dependency_method,
+    ],
+)
+def test_listener_rejects_a_signature_the_event_alone_cannot_call(
+    build: Callable[[], Callable[..., Any]],
+) -> None:
+    with pytest.raises(TypeError, match="with the event and nothing else") as excinfo:
+        listener(build())
+
+    assert "handler" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_a_wrapper_that_supplies_the_other_arguments_is_a_listener() -> None:
+    """What counts is the function that is called, not the one it wraps."""
+    seen: list[tuple[E, str]] = []
+
+    def inject(func: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(func)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            return await func(*args, repo="repo", **kwargs)
+
+        return wrapper
+
+    @listener
+    @inject
+    async def handler(evt: E, repo: str) -> None:
+        seen.append((evt, repo))
+
+    await publish(E())
+
+    assert seen == [(E(), "repo")]
+
+
+def test_listener_on_a_method_in_a_class_body_asks_for_an_instance() -> None:
+    with pytest.raises(TypeError) as excinfo:
+
+        class Handlers:
+            @listener
+            async def on_e(self, evt: E) -> None: ...
+
+    message = str(excinfo.value)
+    assert "'listener(Handlers().on_e)'" in message
+    assert "'self'" in message
+
+
+def test_listener_on_a_union_asks_for_one_listener_per_event() -> None:
+    with pytest.raises(TypeError, match="one listener per event type"):
+
+        @listener
+        async def handler(evt: E | Shipment) -> None: ...
+
+
+@pytest.mark.asyncio
+async def test_listener_resolves_a_quoted_annotation_under_the_future_import() -> None:
+    seen: list[E] = []
+
+    @listener
+    async def handler(evt: "E") -> None:  # noqa: UP037
+        seen.append(evt)
+
+    await publish(E())
+
+    assert seen == [E()]
+
+
+@pytest.mark.asyncio
+async def test_a_plain_def_listener_that_returns_a_coroutine_fails() -> None:
+    """Nothing awaits the coroutine, so the work it stands for would be lost in silence."""
+    ran: list[E] = []
+
+    async def work(evt: E) -> None:
+        ran.append(evt)
+
+    @listener
+    def handler(evt: E) -> Any:
+        return work(evt)
+
+    with pytest.raises(TypeError, match="async def") as excinfo:
+        await publish(E())
+
+    assert "handler" in str(excinfo.value)
+    assert ran == []
+
+
+# ---------------------------------------------------------------------------
+# publish — what is not an event
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["publish", "publish_sync"])
+def test_publishing_the_event_class_says_what_to_write(sync: bool) -> None:
+    @listener
+    async def handler(evt: E) -> None: ...
+
+    name = "publish_sync" if sync else "publish"
+    with pytest.raises(TypeError) as excinfo:
+        publish_sync(E) if sync else asyncio.run(publish(E))
+
+    message = str(excinfo.value)
+    assert message.startswith(f"{name}() needs an event instance, got the class 'E'")
+    assert f"{name}(E(...))" in message
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["publish", "publish_sync"])
+def test_publishing_none_is_an_error(sync: bool) -> None:
+    with pytest.raises(TypeError, match="needs an event instance, got None"):
+        publish_sync(None) if sync else asyncio.run(publish(None))
+
+
+# ---------------------------------------------------------------------------
+# Editor hovers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "function",
+    [event, externalized, listener, publish, publish_sync, configure, bootstrap, declare_module],
+    ids=lambda function: function.__name__,
+)
+def test_the_example_in_a_docstring_renders_as_code(function: Callable[..., Any]) -> None:
+    """Editors join the lines of a block no ``::`` introduces into one paragraph."""
+    assert "::\n\n    " in (inspect.getdoc(function) or "")
+
+
+# ---------------------------------------------------------------------------
+# configure — static typing contract
+# ---------------------------------------------------------------------------
+
+
+def test_configure_declares_exactly_the_keys_it_accepts() -> None:
+    from modulith.decorators import _ConfigOverrides
+
+    accepted = {field.name for field in fields(Configuration)} - {"explicit_keys"}
+
+    assert set(_ConfigOverrides.__annotations__) == accepted | {"disable_plugins"}
+
+
 # ---------------------------------------------------------------------------
 # @listener — static typing contract
 # ---------------------------------------------------------------------------
 
 
-def test_listener_preserves_the_handler_signature_for_type_checkers(tmp_path: Path) -> None:
-    """A decorated handler must keep its own signature, not collapse to Any.
-
-    This package ships ``py.typed``, so a decorator declared only as
-    ``-> Any`` silently switches OFF type checking for every call to every
-    ``@listener`` function in a user's app, and the parameterized form trips
-    ``untyped-decorator`` under ``--strict``. Only a real type checker can
-    observe that, so this drives mypy over a probe module.
+def _run_mypy(source: str, tmp_path: Path) -> str:
+    """Return what ``mypy --strict`` prints for a user module holding ``source``.
 
     ``--follow-imports=silent`` keeps the assertions about the *probe*: errors
     inside ``modulith`` itself (which runs under the project's own, looser
     settings) must not leak into this file's output.
     """
     pytest.importorskip("mypy")
-
     probe = tmp_path / "probe.py"
-    probe.write_text(
-        textwrap.dedent(
-            """
-            from dataclasses import dataclass
-
-            from modulith import event, listener
-
-
-            @event
-            @dataclass(frozen=True)
-            class Placed:
-                n: int
-
-
-            @listener
-            async def on_placed(evt: Placed) -> None: ...
-
-
-            @listener(broker_targets=["redis-streams:orders"])
-            async def on_placed2(evt: Placed) -> None: ...
-
-
-            async def main() -> None:
-                await on_placed("nope")
-                await on_placed2()
-            """
-        )
-    )
-
-    result = subprocess.run(
+    probe.write_text(textwrap.dedent(source))
+    return subprocess.run(
         [
             sys.executable,
             "-m",
@@ -602,13 +852,92 @@ def test_listener_preserves_the_handler_signature_for_type_checkers(tmp_path: Pa
         cwd=Path(__file__).resolve().parent.parent,
         capture_output=True,
         text=True,
+    ).stdout
+
+
+def test_listener_preserves_the_handler_signature_for_type_checkers(tmp_path: Path) -> None:
+    """A decorated handler must keep its own signature, not collapse to Any.
+
+    This package ships ``py.typed``, so a decorator declared only as
+    ``-> Any`` silently switches OFF type checking for every call to every
+    ``@listener`` function in a user's app, and the parameterized form trips
+    ``untyped-decorator`` under ``--strict``. Only a real type checker can
+    observe that, so this drives mypy over a probe module.
+    """
+    output = _run_mypy(
+        """
+        from dataclasses import dataclass
+
+        from modulith import event, listener
+
+
+        @event
+        @dataclass(frozen=True)
+        class Placed:
+            n: int
+
+
+        @listener
+        async def on_placed(evt: Placed) -> None: ...
+
+
+        @listener(broker_targets=["redis-streams:orders"])
+        async def on_placed2(evt: Placed) -> None: ...
+
+
+        async def main() -> None:
+            await on_placed("nope")
+            await on_placed2()
+        """,
+        tmp_path,
     )
 
     # The bare form keeps the parameter type: a str where the event goes is an error.
-    assert "[arg-type]" in result.stdout, result.stdout
+    assert "[arg-type]" in output, output
     # The parameterized form keeps the arity AND is itself typed.
-    assert "[call-arg]" in result.stdout, result.stdout
-    assert "untyped-decorator" not in result.stdout, result.stdout
+    assert "[call-arg]" in output, output
+    assert "untyped-decorator" not in output, output
+
+
+def test_type_checkers_see_event_classes_and_configure_keys(tmp_path: Path) -> None:
+    output = _run_mypy(
+        """
+        import os
+        from typing import Any, assert_type
+
+        from modulith import configure, event, externalized
+
+
+        class Placed: ...
+
+
+        assert_type(event(Placed), type[Placed])
+        assert_type(event()(Placed), type[Placed])
+        assert_type(externalized(Placed), type[Placed])
+        assert_type(externalized(target="amqp:orders")(Placed), type[Placed])
+
+        settings: dict[str, Any] = {"package": "shop"}
+        configure(**settings)
+        configure(
+            package="shop",
+            outbox="postgres",
+            topology=os.environ["TOPOLOGY"],
+            own_process=["billing"],
+            workers={"orders": 2},
+            outbox_options={"claim_batch_size": 10},
+            observability=None,
+            disable_plugins=["modulith.observe-shield"],
+        )
+        configure(outbx="postgres")  # line 28
+        configure(package=3)  # line 29
+        """,
+        tmp_path,
+    )
+
+    errors = [line for line in output.splitlines() if ": error:" in line]
+    assert len(errors) == 2, output
+    assert "probe.py:28: " in errors[0] and "outbx" in errors[0], output
+    assert "probe.py:29: " in errors[1] and "package" in errors[1], output
 
 
 # ---------------------------------------------------------------------------
@@ -652,8 +981,31 @@ def test_externalized_rejects_target_without_scheme_or_destination(target: str) 
 )
 def test_externalized_rejects_non_string_target(target: object) -> None:
     with pytest.raises(ConfigurationError) as excinfo:
-        externalized(target=target)  # type: ignore[arg-type]
+        externalized(target=target)  # type: ignore[call-overload]
 
     message = str(excinfo.value)
     assert repr(target) in message
     assert "scheme:destination" in message
+
+
+def test_externalized_given_a_positional_target_names_the_keyword() -> None:
+    with pytest.raises(ConfigurationError) as excinfo:
+
+        @externalized("redis-streams:orders")  # type: ignore[call-overload]
+        class Placed: ...
+
+    assert "@externalized(target='redis-streams:orders')" in str(excinfo.value)
+
+
+def test_a_subclass_of_an_externalized_event_inherits_its_target() -> None:
+    @externalized(target="redis-streams:orders")
+    @dataclass(frozen=True)
+    class Placed:
+        order_id: str
+
+    @externalized
+    @dataclass(frozen=True)
+    class PlacedInStore(Placed):
+        store: str
+
+    assert PlacedInStore.__modulith_broker_target__ == "redis-streams:orders"  # type: ignore[attr-defined]

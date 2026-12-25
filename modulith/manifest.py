@@ -171,6 +171,17 @@ def declare_module(
 
     ``declared_dependencies=None`` leaves dependency enforcement off. An
     explicit empty sequence means "this module depends on nothing".
+
+    Example::
+
+        # shop/orders/_manifest.py
+        from modulith import declare_module
+
+        declare_module(
+            publishes=["OrderCreated"],
+            owns_tables=["orders"],
+            declared_dependencies=["payments"],
+        )
     """
     from .config import ConfigurationError
 

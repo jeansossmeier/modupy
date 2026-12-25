@@ -415,3 +415,22 @@ async def test_sync_listener_runs_on_publish() -> None:
     await publish(E(n=3))
 
     assert calls == [3]
+
+
+@pytest.mark.asyncio
+async def test_a_class_whose_constructor_takes_the_event_is_a_listener() -> None:
+    @event
+    @dataclass(frozen=True)
+    class Shipped:
+        order_id: str
+
+    seen: list[Shipped] = []
+
+    @listener
+    class Handle:
+        def __init__(self, evt: Shipped) -> None:
+            seen.append(evt)
+
+    await publish(Shipped("o-1"))
+
+    assert seen == [Shipped("o-1")]

@@ -20,6 +20,7 @@ import asyncio
 import atexit
 import contextvars
 import functools
+import inspect
 import logging
 import os
 import threading
@@ -163,12 +164,18 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
     Calling publish_sync() while modulith is bootstrapping on this same
     thread (module code imported by discovery) raises RuntimeError
     immediately instead of deadlocking against the bootstrap lock until the
-    timeout expires.
+    timeout expires. A class or ``None`` in place of an event instance raises
+    TypeError.
+
+    Example::
+
+        publish_sync(OrderCreated(order_id="o-1"))
     """
     from concurrent.futures import TimeoutError as FuturesTimeoutError
 
-    from .runtime import _runtime
+    from .runtime import _require_event_instance, _runtime
 
+    _require_event_instance(event, "publish_sync")
     if _runtime._bootstrapping_thread == threading.get_ident():
         raise RuntimeError(
             "publish_sync() called while modulith is bootstrapping on this "
@@ -360,9 +367,17 @@ def _run_in_listener_context(func: Callable[..., None], event: Any) -> None:
     """
     token = _in_sync_listener.set(True)
     try:
-        func(event)
+        result: object = func(event)  # type: ignore[func-returns-value]
     finally:
         _in_sync_listener.reset(token)
+    if inspect.iscoroutine(result) or inspect.isgenerator(result) or inspect.isasyncgen(result):
+        if not inspect.isasyncgen(result):
+            result.close()  # keeps Python's own "never awaited" warning out of the log
+        raise TypeError(
+            f"listener {getattr(func, '__qualname__', repr(func))} returned a "
+            f"{type(result).__name__} that nothing runs, so its work would be lost. Make it "
+            "'async def' and await the call."
+        )
 
 
 def wrap_sync_listener(func: Callable[..., None]) -> Callable[..., Any]:

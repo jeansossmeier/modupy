@@ -132,6 +132,7 @@ async def charge(event: OrderCreated) -> None:
 Listener rules:
 
 - **The event type is the first parameter's annotation**, a class defined at module scope. Without it the module fails to import: `TypeError: @listener 'untyped' must annotate its event parameter so modulith knows which event type to route.`
+- **modupy calls a listener with the event and nothing else.** A second required parameter (`session`, `repo`) is a `TypeError` at import, and so are `@listener(OrderCreated)`, `event: Any`, `event: A | B`, a `yield` in the body, `@listener` on a method in a class body, and an event imported only under `if TYPE_CHECKING:`. Each message says what to write. Obtain what a listener needs inside it, write one listener per event type, and register a method on an instance: `listener(Handlers().on_order)`.
 - **A listener registers when its file is imported, and modupy imports only `__init__.py`** (and `_manifest.py`). A listener in `handlers.py` needs `from myapp.orders import handlers as handlers` in the module's `__init__.py`. Without it the listener never runs and nothing reports it: `modulith verify` passes and `publish()` raises nothing. If `handlers.py` imports from its own package, put that import at the bottom of `__init__.py` with `# noqa: E402`.
 - **Dispatch is by exact class.** A listener annotated with a base class does not receive subclass events.
 - **`async def` is preferred.** A plain `def` listener is accepted and runs on a worker thread.

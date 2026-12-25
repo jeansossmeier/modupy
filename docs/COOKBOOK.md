@@ -60,7 +60,8 @@ async def reserve_stock(evt: OrderPlaced) -> None:
 ```
 
 The event type is inferred from the annotation, so `@listener` needs no
-arguments. Listeners may be `async def` (preferred) or plain `def` (recipe 4).
+arguments. modupy calls a listener with the event and nothing else, so any other
+parameter needs a default. Listeners may be `async def` (preferred) or plain `def` (recipe 4).
 Multiple listeners can subscribe to the same event; they run concurrently and
 one failing does not block the others. Once they have all finished, `publish()`
 re-raises the first failure, in registration order, to the publisher. That

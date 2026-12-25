@@ -167,6 +167,17 @@ def _waits_for_import_in(waiting: int | None, importing: int) -> bool:
     return False
 
 
+def _require_event_instance(event: Any, function: str = "publish") -> None:
+    """Refuse a value no listener can be registered for, instead of publishing it to nobody."""
+    if isinstance(event, type):
+        raise TypeError(
+            f"{function}() needs an event instance, got the class {event.__name__!r}. "
+            f"Write {function}({event.__name__}(...))."
+        )
+    if event is None:
+        raise TypeError(f"{function}() needs an event instance, got None.")
+
+
 def _set_journal_mode_wal(dbapi_connection: Any, _record: Any) -> None:
     """``connect`` listener that runs ``PRAGMA journal_mode=WAL``.
 
@@ -617,6 +628,7 @@ class Runtime:
         outbox path (bind a session + durable store), where the send
         happens after commit with retry/dead-letter handling.
         """
+        _require_event_instance(event)
         self.ensure_bootstrapped(type(event))
         assert self._plugin_manager is not None  # for type-checker
         pm = self._plugin_manager

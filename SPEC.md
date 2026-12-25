@@ -346,9 +346,9 @@ from modulith import event, listener, publish, configure
 
 **`@event`** — marks a class as a domain event. Sets `__modulith_event__ = True`. Beyond that, an event is a regular class (typically a frozen dataclass).
 
-**`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)).
+**`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)). A handler no publish could run is refused with a `TypeError` where it is decorated: an event class passed to the decorator, a method decorated in its class body, a `yield`, a second required parameter, or an annotation that names no single event class (`Any`, `object`, a union, a name imported only under `if TYPE_CHECKING:`).
 
-**`publish(event)`** — async. Dispatches to all registered listeners.
+**`publish(event)`** — async. Dispatches to all registered listeners. A class or `None` in place of an event instance raises `TypeError`.
 
 **`configure(**kwargs)`** — overrides defaults before bootstrap. Most users never call it.
 
@@ -359,7 +359,7 @@ broker so workers in other processes can consume it, even when it also has local
 listeners (fan-out). The publishing module's own listeners run once, in the
 publishing process: the broker copy names that module in a `publisher_module`
 header, and consumers skip its listeners.
-`@externalized(target="scheme:destination")` overrides the destination per event. Single-process applications never need it — the four
+`@externalized(target="scheme:destination")` overrides the destination per event; a subclass inherits it unless it names its own. Single-process applications never need it — the four
 names above are the complete single-process API. See [§9.2](#92-the-worker-pattern).
 
 ### 5.2 Sync vs Async
