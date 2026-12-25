@@ -39,7 +39,7 @@ The public API is defined by exports in `modulith/__init__.py`:
 - Exception types: `DuplicateBrokerError`, `UnknownBrokerError`, `DuplicateConsumerError`, `UnknownConsumerError`
 
 **Contract types** (plugin/extension data):
-- `EventPublication`, `ModuleInfo`, `Violation`, `ViolationSeverity` — event and manifest types
+- `EventPublication`, `ModuleInfo`, `Violation`, `ViolationSeverity` — event and manifest types. `EventPublication.is_dead_lettered` says whether the store has stopped retrying the row, and stays false for a store that keeps no such flag
 
 **Stability**: These exports are considered stable. **Before 1.0, a signature change or removal goes through the [deprecation policy](#deprecation-policy); from 1.0 on, it requires a major version bump.** 0.x minors may add optional parameters or new overloads if backward-compatible. The list above is `modulith.__all__` minus `__version__`; anything reachable only by a deeper import path is covered by one of the weaker tiers below.
 
@@ -72,12 +72,12 @@ fixtures and markers load in any pytest run where modupy is installed — the
 `modupy[test]` extra adds pytest and pytest-asyncio, and does not gate
 registration.
 
-- Fixtures: `modulith_app`, `modulith_module`, `scenario`
+- Fixtures: `modulith_app`, `modulith_module`, `scenario`. A `scenario` runs any number of steps, each ending in `.within()`, and one that never reaches `.within()` fails its test
 - Classes: `ModulithTestApp`, `Scenario` (what those fixtures hand you)
 - Markers: `modulith_isolated`, `modulith_no_outbox`
 - Ini option: `modulith_isolated_timeout` (seconds an isolated test's subprocess may run; default 300)
 
-**Stability**: same as the public API — a rename or signature change goes through the deprecation policy before 1.0 and needs a major bump after it, because test suites depend on these by name in every test function's arguments. The plugin is expected to move into a standalone `pytest-modupy` distribution in a future release; that split will keep the fixture, marker, and ini-option names identical, and will be documented in CHANGELOG.md.
+**Stability**: same as the public API — a rename or signature change goes through the deprecation policy before 1.0 and needs a major bump after it, because test suites depend on these by name in every test function's arguments. The text of a failure is written for people and may change in any release. The plugin is expected to move into a standalone `pytest-modupy` distribution in a future release; that split will keep the fixture, marker, and ini-option names identical, and will be documented in CHANGELOG.md.
 
 ---
 
@@ -85,13 +85,43 @@ registration.
 
 Drivers are wired **explicitly** at startup — there is no entry-point auto-discovery for them — so any durable deployment imports these directly (see [ARCHITECTURE.md §5.2](ARCHITECTURE.md#52-driver-protocols-exactly-one-wins)):
 
-- `modulith.builtin.outbox` — `configure()`, `start()`, `shutdown()`, `transaction()`, `bind_session()`, `unbind_session()`, `status()`, `force_retry()`, `list_dead_lettered()`, `retry_all_dead_lettered()`, `purge_completed()`
+- `modulith.builtin.outbox` — `configure()`, `start()`, `shutdown()`, `transaction()`, `bind_session()`, `unbind_session()`, `status()`, `force_retry()`, `list_failing()`, `list_dead_lettered()`, `retry_all_dead_lettered()`, `purge_completed()`
 - `modulith.serializers` — `JsonEventSerializer`
 - `modulith.adapters.postgres_outbox.PostgresPublicationStore` — the outbox store the wiring above hands to `configure()`. Only this class and the two aliases named under the adapter modules below carry the wiring guarantee; the rest of that module does not
-- `[tool.modulith] outbox_url` with `[tool.modulith.outbox_options]` — configuration binding: with a durable (non-`memory`) outbox, modupy builds a `PostgresPublicationStore` on the URL and forwards the tuning keys to `configure()`, unless the application already called `configure()`. In the single-process server and the CLI this happens only while `auto_discover` is on (the default); every process-topology worker binds regardless
+- `[tool.modulith] outbox_url` with `[tool.modulith.outbox_options]` — configuration binding: with a durable (non-`memory`) outbox, modupy builds a `PostgresPublicationStore` on the URL and forwards the tuning keys to `configure()`, among them `renamed_listeners`, whose keys and values are listener ids as `modulith outbox` prints them; `pool_size`, `max_overflow` and `sqlite_wal` apply to the engine it builds. None of this happens when the application already called `configure()`. In the single-process server and the CLI this happens only while `auto_discover` is on (the default); every process-topology worker binds regardless
 - `modulith._worker:create_app` — the per-module worker factory, started as `uvicorn modulith._worker:create_app --factory` with `MODULITH_MODULE` (one module, or several separated by commas for a worker they share) and `MODULITH_APP_PACKAGE` set. It is the supported deployment entry point for the manifests and Dockerfiles that `modulith k8s-manifest` and `modulith extract` generate, so the underscore exclusion below does not apply to this one name and its two environment variables
 
+**A store of your own.** The five methods of `PublicationStore` are the contract, and the outbox delivers, retries and dead-letters with those alone. A store may add these, which modupy uses when they are there:
+
+| Method | Used by | Without it |
+|---|---|---|
+| `find_by_id(publication_id)` | `modulith outbox retry` | it looks through `find_incomplete` |
+| `find_dead_lettered(*, after=None, limit=100)` | `modulith outbox dead-letter` | it looks through `find_incomplete` |
+| `find_failing(*, after=None, limit=100)` | `modulith outbox failing` | the command exits 1 |
+| `find_recent(since, *, text=None, limit=100)` | `modulith outbox log` | the command exits 1 |
+| `purge_completed(older_than)` | `modulith outbox purge` | nothing is deleted |
+| `count_purgeable(older_than)` | `modulith outbox purge --dry-run` | the command exits 1 |
+| `listeners=` on `find_incomplete` | the retry loop of a process-per-module worker, which passes the listener ids it hosts | a full page of another worker's rows can hide its own |
+
+Any other method that `PostgresPublicationStore` has, such as those for claims, is internal.
+
 **Stability**: weaker than the public API above, stronger than the adapter internals below. Signatures may change in a 0.x minor, but every change is documented in CHANGELOG.md with an upgrade note. Other underscore-prefixed names are excluded — in particular `modulith.builtin.outbox._current_session`, which exists so adapters can bind to it (it may hold a binding holder, so read the bound session through `_bound_session()` in the same module); applications use `transaction()`, or `bind_session()`/`unbind_session()`, from `modulith.builtin.outbox`.
+
+---
+
+## Stable surface: the command line, the configuration and the files you commit
+
+Scripts, CI jobs and deploys depend on these, so they carry the same guarantee as the public API: a removal or a change of meaning goes through the deprecation policy before 1.0 and needs a major bump after it. What a minor release may add at any time is said for each.
+
+- **Commands**: every command and option that `modulith --help` and `modulith <command> --help` list, and their defaults. A minor may add commands and options.
+- **Exit codes**: 0 for success, 1 for a negative result (a violation, an unhealthy check, a listener that failed again) or a mistake in the input, 2 for a mistyped option or a crash. A minor may turn a 0 into a 1 for a problem the command missed before; the changelog then says so.
+- **JSON output**: with `--json`, `verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter` print one document on stdout and everything else on stderr. Its keys keep their names, types and meaning. A minor may add keys, entries to a list, and values such as a new `rule`, `state` or check name, so ignore what you do not know. A `message`, `summary` or `fix` is written for people.
+- **Text output is not covered**: the lines a command prints without `--json`, the event lines of `modulith dev` and log messages may change in any release. Match JSON, exit codes and logger names instead.
+- **Configuration**: every key under `[tool.modulith]` and its tables, and every `MODULITH_*` variable that [DEPLOYMENT.md](DEPLOYMENT.md) and [API_REFERENCE.md](API_REFERENCE.md#configuration) list, with its default. A minor may add keys, and may refuse a value that never worked.
+- **Verifier rules**: the names `parse-error`, `no-internal-imports`, `use-contracts`, `undeclared-dependency`, `data-ownership`, `contracts-is-sink`, `no-cyclic-dependency`, `own-process-import`, `missing-init`, `listener-not-imported`, `event-schema` and `unused-ignore`, as `disabled_rules`, `# modulith: ignore[<rule>]` and the JSON output use them. A minor may add rules and let a rule find more, so `modulith verify` can turn red on unchanged code. It never stops an application that starts under `strict_boundaries` for that reason alone.
+- **`.modulith-baseline.json` and `.modulith-schemas.json`**: a release reads the files that earlier 0.x releases wrote for these two purposes, and says when to rewrite one. The reverse does not hold: an older release may refuse a newer file, so rewrite them once everyone on the project has upgraded. Let the commands write them; the content is not an interface. The cache that 0.13.2 and earlier kept under the name `.modulith-schemas.json` is not such a record and is ignored.
+
+What is stored for you, the outbox and broker tables, messages already sent and events already saved, stays readable: a release reads what the release before it wrote, and `modulith migrate` upgrades the tables without losing rows.
 
 ---
 

@@ -70,7 +70,7 @@ Settings, their environment variables and their precedence are in [configuration
 | 1 | a violation, an invalid value for an option, a configuration error, or nothing to act on | read the message; it names the key, file or module |
 | 2 | a usage error (missing argument, unknown option), or an internal error with a traceback | fix the command line; a traceback is a bug to report, not a boundary violation |
 
-With `--json` (`verify`, `doctor`, `info`, `broker dead-letter`), stdout holds one JSON document, or nothing when the command could not run. Notes and warnings go to stderr, and the exit code is the same.
+With `--json` (`verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter`), stdout holds one JSON document, or nothing when the command could not run. Notes and warnings go to stderr, and the exit code is the same.
 
 `modulith dev` and single-process `modulith run` replace themselves with uvicorn, so after a successful start their exit code is uvicorn's.
 

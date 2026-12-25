@@ -61,6 +61,14 @@ def test_every_public_export_is_named_in_stability_doc() -> None:
     )
 
 
+def test_stability_doc_promises_every_verifier_rule_name() -> None:
+    from modulith.builtin.verifier import RULE_NAMES
+
+    named = set(re.findall(r"`([a-z-]+)`", STABILITY_DOC.read_text(encoding="utf-8")))
+
+    assert named >= RULE_NAMES, f"docs/STABILITY.md leaves out {sorted(RULE_NAMES - named)}"
+
+
 # ---------------------------------------------------------------------------
 # Plugin-contract sizes quoted in prose
 # ---------------------------------------------------------------------------
