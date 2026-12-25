@@ -123,7 +123,7 @@ next:
 modulith add module NAME
 ```
 
-Adds a module to the project of the nearest `pyproject.toml`: `NAME/__init__.py`, whose public function `status()` its router calls, and `NAME/api.py` with `router` and one route, `GET /NAME`, in the application package (`./PACKAGE` or `./src/PACKAGE`), and `tests/test_NAME.py`, which requests that route. When the package's `main.py` builds `app = FastAPI(...)` at top level, it mounts the router there, at `/NAME`, with the import where ruff's isort puts it; a line past 88 characters is split, with a trailing comma.
+Adds a module to the project of the nearest `pyproject.toml`: `NAME/__init__.py`, whose public function `status()` its router calls, and `NAME/api.py` with `router` and one route, `GET /NAME`, in the application package (`./PACKAGE` or `./src/PACKAGE`), and `tests/test_NAME.py`, which requests that route. When the package's `main.py` builds `app = FastAPI(...)` at top level, it mounts the router there, at `/NAME`, with the import where ruff's isort puts it; a line past 88 characters is split, with a trailing comma. The routes `main.py` already serves stay: the router is imported as `NAME_router`, or as `NAME_module_router` when `main.py` uses that name.
 
 ```text
 $ modulith add module shipping
@@ -139,8 +139,8 @@ next:
 
 - Replace `status()` and the route with the module's real code. Keep the router import as the last line of `__init__.py`: `api.py` imports from the package.
 - With a `uv.lock` beside the `pyproject.toml`, the `next:` steps are `uv run pytest` and `uv run modulith verify`.
-- When no `main.py` builds `app = FastAPI(...)` at top level (an app a factory builds included), or it is read-only, it still writes the module, exits 0, and prints on stderr the two lines to add where the app is built. `tests/test_NAME.py` then serves the router on an app of its own, so it passes before they are added.
-- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found, a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
+- It leaves `main.py` alone when that does not build `app = FastAPI(...)` at top level (an app a factory builds included), does not exist, is read-only or a symlink, or uses the path `/NAME` already, such as for routes you are about to move into the module. It then still writes the module, exits 0, and prints on stderr the reason and the two lines to add. `tests/test_NAME.py` then serves the router on an app of its own, so it passes before they are added.
+- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found, a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), `docs`, `redoc` or `health`, whose URLs FastAPI and the worker processes answer, a `main.py` that does not parse (`error: myapp/main.py does not parse (line 3: ...); fix it and run this again`), a file that cannot be written, or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
 - For a module that only listens and serves no routes, create the package by hand ([recipes.md](recipes.md#6-add-a-module-that-only-listens)).
 
 ### `modulith skill install`

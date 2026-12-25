@@ -58,6 +58,7 @@ from uuid import UUID
 # typer is an optional dependency — only loaded when the CLI is invoked.
 try:
     import typer
+    from typer.core import TyperGroup
 except ImportError:
     print(
         "modulith CLI requires the 'cli' extra. Install with:\n  pip install 'modupy[cli]'",
@@ -1444,6 +1445,26 @@ def init(
     typer.echo("next:\n" + "".join(f"  {step}\n" for step in steps), nl=False)
 
 
+def _cd(root: Path) -> list[str]:
+    """The step into ``root``; none when it is the current directory."""
+    if root.resolve() == Path.cwd().resolve():
+        return []
+    return [shlex.join(["cd", _shown(root)])]
+
+
+def _shown(path: Path) -> str:
+    """``path`` from the working directory, or whole when that is another Windows drive."""
+    try:
+        return os.path.relpath(path)
+    except ValueError:
+        return str(path)
+
+
+def _unwritten(exc: OSError) -> str:
+    """What a failed write says: the file, then why."""
+    return f"cannot write {exc.filename}: {exc.strerror}" if exc.filename else str(exc)
+
+
 def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tuple[str, list[str]]:
     """Create ``root/.venv`` holding the project's dependencies.
 
@@ -1483,7 +1504,17 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
 # modulith add — add code to a project
 # ---------------------------------------------------------------------------
 
-add_app = typer.Typer(help="Add code to a modupy project.")
+
+class _AddGroup(TyperGroup):
+    def resolve_command(self, ctx: Any, args: list[str]) -> Any:
+        if args[0] not in self.commands:
+            ctx.fail(
+                f"No such command {args[0]!r}. To add a module: `modulith add module {args[0]}`"
+            )
+        return super().resolve_command(ctx, args)
+
+
+add_app = typer.Typer(cls=_AddGroup, help="Add code to a modupy project.")
 app.add_typer(add_app, name="add")
 
 
@@ -1493,13 +1524,14 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
 
     Writes NAME/__init__.py and NAME/api.py in the application package, and
     tests/test_NAME.py, then mounts the router at /NAME in the package's
-    main.py when it builds `app = FastAPI(...)`. Imports no application code,
-    and overwrites nothing. Exit codes:
-    0 on success, also when main.py could not be changed (the lines to add are
-    printed), 1 when there is no project or package, NAME cannot be a module
-    name, or a path the module needs already exists.
+    main.py when it builds `app = FastAPI(...)` and does not use that path
+    yet. Imports no application code, and overwrites nothing. Exit codes:
+    0 on success, also when main.py was left as it is (the reason and the lines
+    to add are printed), 1, with nothing changed, when there is no project or
+    package, NAME cannot be a module name, main.py does not parse, or a path the
+    module needs already exists or cannot be written.
     """
-    from ._starter import mount_lines, write_module
+    from ._starter import write_module
 
     pyproject = _find_pyproject()
     if pyproject is None:
@@ -1522,32 +1554,32 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
         )
         raise typer.Exit(code=1)
     try:
-        written, main = write_module(
-            pyproject.parent, package, name, contracts=resolved.contracts_module
-        )
+        added = write_module(pyproject.parent, package, name, contracts=resolved.contracts_module)
     except FileExistsError as exc:
-        taken = os.path.relpath(exc.filename or exc.args[0])
+        taken = _shown(Path(exc.filename or exc.args[0]))
         typer.echo(f"error: {taken} already exists; add never overwrites it", err=True)
         raise typer.Exit(code=1) from None
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        typer.echo(f"error: {_unwritten(exc)}; the project is as it was", err=True)
+        raise typer.Exit(code=1) from None
+    except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"created module {name}:")
-    for rel in written:
+    for rel in added.created:
         typer.echo(f"  {rel}")
-    if main is not None:
-        typer.echo(f"mounted its router at /{name} in {main}")
+    if added.main is not None:
+        typer.echo(f"mounted its router at /{name} in {added.main}")
     else:
+        lines = "\n".join(added.mount).splitlines()
         typer.echo(
-            "warning: no main.py in the package that could be changed builds "
-            "`app = FastAPI(...)` at top level, so the router is not mounted; add these "
-            "lines where your app is built:\n"
-            + "".join(f"  {line}\n" for line in mount_lines(package, name)),
+            f"warning: {added.not_mounted}:\n" + "".join(f"  {line}\n" for line in lines),
             err=True,
             nl=False,
         )
     run = "uv run " if (pyproject.parent / "uv.lock").is_file() else ""
-    typer.echo(f"next:\n  {run}pytest\n  {run}modulith verify")
+    steps = [*_cd(pyproject.parent), f"{run}pytest", f"{run}modulith verify"]
+    typer.echo("next:\n" + "".join(f"  {step}\n" for step in steps), nl=False)
 
 
 # ---------------------------------------------------------------------------

@@ -12,14 +12,19 @@ from __future__ import annotations
 import ast
 import importlib.util
 import io
+import itertools
 import keyword
 import os
 import re
 import shutil
 import tempfile
+import tokenize
 import tomllib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from string import Template
+from typing import NamedTuple
 
 # The package name the files below are written under, replaced by the user's.
 _PACKAGE = "myapp"
@@ -350,21 +355,21 @@ def status() -> str:
     return "ok"  # replace with this module's real public functions
 
 
-# `router` is what a worker process serves under /$module. It stays at the
-# bottom because api.py imports this module's public functions from here.
-from $package.$module.api import router as router  # noqa: E402
+# `router` is what a worker process serves under the module's name. It stays at
+# the bottom because api.py imports this module's public functions from here.
+$import_router
 ''',
     "$module/api.py": """\
 from fastapi import APIRouter
 
-from $package.$module import status
+$import_status
 
 router = APIRouter()
 
 
 @router.get("")
 async def get_status() -> dict[str, str]:
-    return {"module": "$module", "status": status()}
+    return {"status": status()}
 """,
     "test_$module.py": """\
 from fastapi.testclient import TestClient
@@ -376,17 +381,17 @@ $app
     response = TestClient(app).get("/$module")
 
     assert response.status_code == 200
-    assert response.json() == {"module": "$module", "status": "ok"}
+    assert response.json() == {"status": "ok"}
 """,
 }
 
 # The app the module's test requests: main.py's, where the router was mounted,
 # else an app of the test's own.
-_TEST_APP_FROM_MAIN = "    from $package.main import app\n"
+_TEST_APP_FROM_MAIN = "$import_app\n"
 _TEST_APP_OF_ITS_OWN = """\
     from fastapi import FastAPI
 
-    from $package.$module import router
+$import_router_in_test
 
     app = FastAPI()
     app.include_router(router, prefix="/$module")
@@ -396,10 +401,28 @@ _TEST_APP_OF_ITS_OWN = """\
 # which keeps ruff from joining them again under any longer limit.
 _LINE_LENGTH = 88
 
+# Module names whose URL is answered before the module's router sees a request.
+_TAKEN_URLS = {
+    "docs": "FastAPI serves its API docs at /docs",
+    "redoc": "FastAPI serves its API docs at /redoc",
+    "health": "a worker process answers its health checks at /health",
+}
+
+
+def _is_identifier(name: str) -> bool:
+    return bool(re.fullmatch(r"[a-z][a-z0-9_]*", name)) and not keyword.iskeyword(name)
+
 
 def _check_identifier(name: str, what: str, example: str) -> None:
-    if not re.fullmatch(r"[a-z][a-z0-9_]*", name) or keyword.iskeyword(name):
-        raise ValueError(f"{name!r} is not a lowercase Python {what} name, such as {example!r}")
+    if _is_identifier(name):
+        return
+    guess = re.sub(r"\W+", "_", Path(name).name.lower()).strip("_")
+    if _is_identifier(guess):
+        example = guess
+    message = f"{name!r} is not a lowercase Python {what} name, such as {example!r}"
+    if what == "package" and (name in (".", "..") or "/" in name or os.sep in name):
+        message += f"; the directory comes after the name: `modulith init {example} {name}`"
+    raise ValueError(message)
 
 
 def _refuse_existing(*paths: Path) -> None:
@@ -416,6 +439,37 @@ def _refuse_existing(*paths: Path) -> None:
             if parent.exists() or parent.is_symlink():
                 raise FileExistsError(parent)
             parent = parent.parent
+
+
+@contextmanager
+def all_or_nothing() -> Iterator[Callable[[Path, bytes], None]]:
+    """Yield a function that creates one file, with the directories it needs.
+
+    When the block raises, every file and directory it created is removed
+    again. A failed write raises an ``OSError`` that names the file.
+    """
+    created: list[Path] = []
+
+    def create(path: Path, content: bytes) -> None:
+        missing = [parent for parent in path.parents if not parent.exists()]
+        try:
+            for directory in reversed(missing):
+                directory.mkdir()
+                created.append(directory)
+            with path.open("xb") as handle:
+                created.append(path)
+                handle.write(content)
+        except OSError as exc:
+            # A write that fails, unlike an open or a mkdir, names no file.
+            raise OSError(exc.errno, exc.strerror, exc.filename or str(path)) from exc
+
+    try:
+        yield create
+    except BaseException:
+        for path in reversed(created):
+            with suppress(OSError):
+                path.rmdir() if path.is_dir() else path.unlink()
+        raise
 
 
 def requirements() -> list[str]:
@@ -473,12 +527,12 @@ def write_starter(
     return list(targets)
 
 
-def mount_lines(package: str, module: str) -> tuple[str, str]:
-    """The import and the ``include_router`` call that serve ``module``'s router."""
-    return (
-        f"from {package}.{module} import router as {module}_router",
-        f'app.include_router({module}_router, prefix="/{module}")',
-    )
+def _import_line(source: str, names: str, *, indent: str = "", comment: str = "") -> str:
+    """``from source import names``, split when it is longer than ruff's default allows."""
+    line = f"{indent}from {source} import {names}"
+    if len(line) <= _LINE_LENGTH:
+        return line + comment
+    return f"{indent}from {source} import ({comment}\n{indent}    {names},\n{indent})"
 
 
 def _natural(name: str) -> list[str | int]:
@@ -486,19 +540,66 @@ def _natural(name: str) -> list[str | int]:
     return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name.lower())]
 
 
-def _mount_router(source: str, package: str, module: str) -> str | None:
-    """``source`` with ``module``'s router imported and mounted on its ``app``.
+class _NotMountedError(Exception):
+    """Why the router is not mounted, and what to do with the lines that mount it."""
+
+
+class _Mount(NamedTuple):
+    """The import and the ``include_router`` call that serve a module's router."""
+
+    package: str
+    module: str
+    router: str  # the name the import gives it
+
+    @classmethod
+    def beside(cls, source: str, package: str, module: str) -> _Mount:
+        """A mount whose router name ``source`` does not use yet."""
+        names = itertools.chain(
+            (f"{module}_router", f"{module}_module_router"),
+            (f"{module}_module_router_{number}" for number in itertools.count(2)),
+        )
+        router = next(name for name in names if not re.search(rf"\b{name}\b", source))
+        return cls(package, module, router)
+
+    def lines(self) -> tuple[str, str]:
+        include = f'app.include_router({self.router}, prefix="/{self.module}")'
+        if len(include) > _LINE_LENGTH:
+            include = f'app.include_router(\n    {self.router},\n    prefix="/{self.module}",\n)'
+        return (
+            _import_line(f"{self.package}.{self.module}", f"router as {self.router}"),
+            include,
+        )
+
+
+def _mount_router(source: str, tree: ast.Module, shown: str, mount: _Mount) -> str:
+    """``source``, whose syntax tree is ``tree``, with ``mount`` added to its ``app``.
 
     The import goes where ruff's isort puts it among the package's own
     imports, and the mount after the last ``app.include_router(...)``, else
-    right after the app is built. None when ``source`` does not parse, or has
-    no top-level imports and ``app = FastAPI(...)`` to place them by: an app
-    that a factory builds is left for its author to mount the router in.
+    right after the app is built. Raises ``_NotMountedError`` when ``source`` has
+    no top-level imports and ``app = FastAPI(...)`` to place them by, as an app
+    that a factory builds is left for its author to mount the router in, or
+    when it uses the module's path already: the routes there would hide the
+    module's, or the other way round. ``shown`` names the file in that message.
     """
-    try:
-        body = ast.parse(source).body
-    except SyntaxError:
-        return None
+    package, module, _ = mount
+    body = tree.body
+    own_module = f"{package}.{module}"
+    taken = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and f"{node.value}/".startswith(f"/{module}/")
+    ]
+    if taken:
+        if any(isinstance(node, ast.ImportFrom) and node.module == own_module for node in body):
+            return source  # main.py was written before the module, or outlived an earlier one
+        raise _NotMountedError(
+            f"{shown} uses the path /{module} already (line {min(taken)}), so the router is not "
+            "mounted; move the routes there into the module, then mount its router with these "
+            "lines instead"
+        )
     apps = [
         node
         for node in body
@@ -508,20 +609,23 @@ def _mount_router(source: str, package: str, module: str) -> str | None:
             for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
         )
     ]
-    if not apps:
-        return None
-    built = apps[0].value
-    if not (
+    built = apps[0].value if apps else None
+    imports = (
+        [
+            node
+            for node in body
+            if isinstance(node, ast.Import | ast.ImportFrom) and node.lineno < apps[0].lineno
+        ]
+        if apps
+        else []
+    )
+    if not imports or not (
         isinstance(built, ast.Call) and ast.unparse(built.func) in ("FastAPI", "fastapi.FastAPI")
     ):
-        return None
-    imports = [
-        node
-        for node in body
-        if isinstance(node, ast.Import | ast.ImportFrom) and node.lineno < apps[0].lineno
-    ]
-    if not imports:
-        return None
+        raise _NotMountedError(
+            f"{shown} does not build `app = FastAPI(...)` at top level, so the router is not "
+            "mounted; add these lines where your app is built"
+        )
     mounts = [
         node
         for node in body
@@ -529,9 +633,10 @@ def _mount_router(source: str, package: str, module: str) -> str | None:
         and isinstance(node.value, ast.Call)
         and ast.unparse(node.value.func) == "app.include_router"
     ]
+    top = package.partition(".")[0]
 
     def first_party(name: str) -> bool:
-        return name == package or name.startswith(f"{package}.")
+        return name.partition(".")[0] == top
 
     own_from = [
         node
@@ -549,27 +654,21 @@ def _mount_router(source: str, package: str, module: str) -> str | None:
     eol = "\r\n" if lines[0].endswith("\r\n") else "\n"
     if not lines[-1].endswith(("\n", "\r")):
         lines[-1] += eol
-    import_line, mount_line = mount_lines(package, module)
-    if len(import_line) > _LINE_LENGTH:
-        import_line = f"from {package}.{module} import ({eol}    router as {module}_router,{eol})"
-    if len(mount_line) > _LINE_LENGTH:
-        mount_line = (
-            f'app.include_router({eol}    {module}_router,{eol}    prefix="/{module}",{eol})'
-        )
+    import_line, mount_line = (line.replace("\n", eol) for line in mount.lines())
     # The mount comes after every import, so inserting it first keeps their line numbers.
     lines.insert(
         max(node.end_lineno or node.lineno for node in [apps[0], *mounts]), mount_line + eol
     )
     # ruff's isort sorts `import` statements before `from` ones, and puts the
     # relative imports in a section of their own after the package's.
-    later = [
-        node for node in own_from if _natural(node.module or "") > _natural(f"{package}.{module}")
+    before = own_plain + [
+        node for node in own_from if _natural(node.module or "") <= _natural(own_module)
     ]
-    if later:
-        lines.insert(later[0].lineno - 1, import_line + eol)
-    elif own_from or own_plain:
-        last = (own_from or own_plain)[-1]
-        lines.insert(last.end_lineno or last.lineno, import_line + eol)
+    if before:
+        # Under this import, not above the next one, whose comments sit between them.
+        lines.insert(before[-1].end_lineno or before[-1].lineno, import_line + eol)
+    elif own_from:
+        lines.insert(own_from[0].lineno - 1, import_line + eol)
     elif relative:
         lines.insert(relative[0].lineno - 1, import_line + eol + eol)
     else:
@@ -577,55 +676,102 @@ def _mount_router(source: str, package: str, module: str) -> str | None:
     return "".join(lines)
 
 
-def _replace_text(path: Path, text: str) -> None:
-    """Write ``text`` over ``path`` by renaming a new file onto it, so a failed write leaves it whole."""
+def _replace(path: Path, content: bytes) -> None:
+    """Write over ``path`` by renaming a new file onto it, so a failed write leaves it whole."""
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
         shutil.copymode(path, temporary)
         os.replace(temporary, path)
+    except OSError as exc:
+        raise OSError(exc.errno, exc.strerror, str(path)) from exc
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
+def _package_dir(root: Path, package: str) -> Path:
+    """The directory of ``package`` in the project at ``root``: beside it, or in ``src/``."""
+    candidates = [base.joinpath(*package.split(".")) for base in (root, root / "src")]
+    for directory in candidates:
+        if (directory / "__init__.py").is_file():
+            return directory
+    for directory in candidates:
+        if directory.is_dir():
+            raise ValueError(
+                f"{directory.relative_to(root)} has no __init__.py, so it is not a package; "
+                "add an empty one and run this again"
+            )
+    raise ValueError(
+        f"there is no package {package!r} in {root}: create "
+        f"{candidates[0].relative_to(root) / '__init__.py'}, or name your package with "
+        "[tool.modulith] package in pyproject.toml"
+    )
+
+
+class AddedModule(NamedTuple):
+    """What ``write_module`` did, its paths relative to the project."""
+
+    created: list[str]
+    main: str | None  # the main.py that mounts the router, else None
+    not_mounted: str  # why, and what to do with the lines below; empty when it is mounted
+    mount: tuple[str, str]
+
+
 def write_module(
     root: Path, package: str, module: str, *, contracts: str = "contracts"
-) -> tuple[list[str], str | None]:
+) -> AddedModule:
     """Write module ``module`` of ``package``, with its test, into the project at ``root``.
 
     The package is ``root/package`` or ``root/src/package``. The module gets a
     router, and its test goes in ``root/tests``. When the package's
     ``main.py`` can be written and builds ``app = FastAPI(...)`` at top level,
     the router is mounted there at ``/module``; otherwise the test serves the
-    router on an app of its own. Returns the paths created and the ``main.py``
-    changed, or None, relative to ``root``. Raises ``ValueError`` for a name
-    that cannot be a module or a package not found, and ``FileExistsError``
-    naming a path in the way. Nothing is overwritten, and nothing is written
-    when it raises.
+    router on an app of its own. Raises ``ValueError`` for a name that cannot be
+    a module, a package not found and a ``main.py`` that does not parse,
+    ``FileExistsError`` naming a path in the way, and ``OSError`` naming a file
+    that cannot be written. No other file is changed, and nothing is when it
+    raises.
     """
     _check_identifier(module, "module", "billing")
     if module == contracts:
         raise ValueError(f"{module!r} is the contracts package; pick another module name")
-    package_dir = next(
-        (
-            directory
-            for directory in (root / package, root / "src" / package)
-            if (directory / "__init__.py").is_file()
-        ),
-        None,
-    )
-    if package_dir is None:
-        raise ValueError(f"no package {package!r} in {root} or {root / 'src'}")
+    if module in _TAKEN_URLS:
+        raise ValueError(f"{module!r} cannot be a module: {_TAKEN_URLS[module]}; pick another name")
+    package_dir = _package_dir(root, package)
     main = package_dir / "main.py"
-    try:
-        # Read undecoded line endings, so a CRLF file stays one; a symlink is not replaced.
-        writable = main.is_file() and not main.is_symlink() and os.access(main, os.W_OK)
-        source = main.read_bytes().decode("utf-8") if writable else None
-    except (OSError, UnicodeDecodeError):
-        source = None
-    mounted = None if source is None else _mount_router(source, package, module)
-    names = {"package": package, "module": module}
+    shown = main.relative_to(root).as_posix()
+    source, mounted, not_mounted = "", None, ""
+    # A symlink is not replaced: what it points to may belong to another project.
+    if main.is_file() and not main.is_symlink() and os.access(main, os.R_OK | os.W_OK):
+        data = main.read_bytes()
+        try:
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+            source = data.decode(encoding)
+            tree = ast.parse(data)
+        except (SyntaxError, ValueError) as exc:
+            line = f"line {exc.lineno}: " if isinstance(exc, SyntaxError) and exc.lineno else ""
+            reason = exc.msg if isinstance(exc, SyntaxError) else exc
+            raise ValueError(
+                f"{shown} does not parse ({line}{reason}); fix it and run this again"
+            ) from None
+        mount = _Mount.beside(source, package, module)
+        try:
+            mounted = _mount_router(source, tree, shown, mount).encode(encoding)
+        except _NotMountedError as exc:
+            not_mounted = str(exc)
+    else:
+        mount = _Mount.beside(source, package, module)
+        state = "cannot be changed" if main.exists() else "does not exist"
+        not_mounted = f"{shown} {state}, so the router is not mounted; add these lines where your app is built"
+    own = f"{package}.{module}"
+    names = {
+        "module": module,
+        "import_router": _import_line(f"{own}.api", "router as router", comment="  # noqa: E402"),
+        "import_status": _import_line(own, "status"),
+        "import_app": _import_line(f"{package}.main", "app", indent="    "),
+        "import_router_in_test": _import_line(own, "router", indent="    "),
+    }
     names["app"] = Template(
         _TEST_APP_OF_ITS_OWN if mounted is None else _TEST_APP_FROM_MAIN
     ).substitute(names)
@@ -635,14 +781,14 @@ def write_module(
         for template, content in _MODULE_FILES.items()
     }
     _refuse_existing(package_dir / module, package_dir / f"{module}.py", *targets)
-    for path, content in targets.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    created = [path.relative_to(root).as_posix() for path in targets]
-    if mounted is None:
-        return created, None
-    try:
-        _replace_text(main, mounted)
-    except OSError:
-        return created, None
-    return created, main.relative_to(root).as_posix()
+    with all_or_nothing() as create:
+        for path, content in targets.items():
+            create(path, content.encode())
+        if mounted is not None:
+            _replace(main, mounted)
+    return AddedModule(
+        [path.relative_to(root).as_posix() for path in targets],
+        None if mounted is None else shown,
+        not_mounted,
+        mount.lines(),
+    )

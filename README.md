@@ -346,7 +346,7 @@ The core alone, `pip install modupy`, has one dependency: `pluggy`.
 
 `modulith init myapp` writes the example above and its tests into a new `myapp` directory, ready to run, with a `.gitignore` and the AI skill, and `modulith init myapp .` writes them into the current directory, such as a fresh repository.
 `--empty` leaves out the sample modules, `--install` creates `.venv` with the dependencies (`uv sync` when uv is installed, else pip), `--ci github` adds a GitHub Actions workflow that runs `modulith verify`, pytest and ruff, and `--no-skill` skips the skill.
-`modulith add module billing` then adds a module: its package with a router, a test, and the router's mount in `main.py`.
+`modulith add module billing` then adds a module: its package with a router, a test, and the router's mount in `main.py`, where your own routes stay as they are.
 To lay a project out yourself:
 
 ```text
