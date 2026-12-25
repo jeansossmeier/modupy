@@ -42,11 +42,11 @@ Start `modulith dev myapp.main:app`, repeat the request and read the `event:` li
    modulith events OrderCreated
    ```
 
-   `✗ to  payments ... never runs: nothing imports this file` is this cause, and the `fix:` line below it is the import to add. It goes at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
+   `✗ to    payments   charge ... never runs: nothing imports this file` is this cause, and the `fix:` line below it is the import to add. It goes at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
 2. **The module is not discovered.** See the next section.
 3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides. `modulith events` lists both, and says `... is another class of that name, not this one`. When the value published is no event at all (an ORM row, a request body), the log has `publish() got an instance of ..., which is not an event class and has no listener`.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
-5. **It ran and failed** (outbox on). Each failed attempt logs one WARNING, `listener <id> failed on <event> (publication <id>, attempt 1 of 10): ...`, and the last one an ERROR.
+5. **It ran and failed** (outbox on). Each failed attempt logs one WARNING, `listener <id> failed on <event> (publication <id>, attempt 1 of 10): ...`, and the last one an ERROR as well, `publication <id> dead-lettered after 10 attempt(s): ...`.
 
    ```bash
    modulith outbox log ord-1      # what happened to one order, listener by listener
@@ -108,7 +108,7 @@ Every command except `init`, `add module`, `skill install`, `audit` and `migrate
 | `error: the application package 'my_shop' failed to import (ModuleNotFoundError: No module named 'my_shop').` | the project name is not the import package | `[tool.modulith] package = "shop"` |
 | the same, with the right package name | the package is not next to `pyproject.toml` (a `src/` layout), or you ran the command outside the project | `pip install -e .`, or run from the project root |
 | the same, naming a package you do not know | a nearer `pyproject.toml` in a subdirectory was picked up | run from the directory of the right `pyproject.toml`, or set `MODULITH_PACKAGE` |
-| `module discovery recorded import failure(s): ... ModuleNotFoundError("No module named 'stripe'")` | one of the app's dependencies is missing in the environment the `modulith` command runs in | install the app's dependencies in the same environment as modupy |
+| `module discovery recorded import failure(s): ... ModuleNotFoundError: No module named 'stripe'` | one of the app's dependencies is missing in the environment the `modulith` command runs in | install the app's dependencies in the same environment as modupy |
 | `error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.` | no `pyproject.toml` with a name was found | as the message says |
 | `modulith CLI requires the 'cli' extra.` | typer is not installed | `pip install 'modupy[cli]'` |
 
@@ -136,7 +136,7 @@ error: boundary violations detected with strict_boundaries=True:
 
 - **Cause:** `strict_boundaries = true` (or `MODULITH_STRICT_BOUNDARIES=true`) stops the start on **any** violation, warnings included. What modupy 0.13.2 did not detect, such as `orders._orders` through a module object or `missing-init`, is logged as `boundary violations that do not stop the app from starting` instead.
 - **Where it appears:** `modulith run --topology processes`, `modulith dev --topology processes`, a single-process app at its first `bootstrap()` or `publish()`, and the commands `info`, `openapi`, `k8s-manifest`, `outbox ...` and `broker ...`.
-- **What still runs:** `modulith verify`, `doctor`, `docs`, `extract` and `migrate`. Single-process `modulith dev` only logs the violations.
+- **What still runs:** `modulith verify`, `events`, `doctor`, `docs`, `audit`, `extract` and `migrate`. Single-process `modulith dev` only logs the violations.
 - **Fix:** run `modulith verify`, fix what it lists, start again. With warning-level violations use `modulith verify --fail-on-warnings`: plain `verify` exits 0 on warnings, while the boot refuses them.
 - While adopting modupy in existing code, leave `strict_boundaries` off and use the ratchet ([adopting-existing-code.md](adopting-existing-code.md)).
 
@@ -190,7 +190,7 @@ To see the routing table on a loopback bind: `curl http://127.0.0.1:8000/_moduli
 `502 {"detail":"backend unreachable"}` means the module's worker is not accepting connections. The proxy stays up while a worker crash-loops, so the cause is in the supervisor's output, in the lines prefixed with the module's name:
 
 ```text
-ERROR:  [orders] ERROR:    outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
+ERROR:  [orders] outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
 WARNING:  worker orders exited with code 1; restarting in 2.0s
 ```
 
@@ -227,7 +227,7 @@ TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON f
 ```
 
 - **When:** at `publish()`, as soon as the event has to leave the process or be stored: under the process topology, or with the outbox on. In one process with the memory outbox the same event worked, because nothing serialized it. In a route the caller sees a 500.
-- **Cause:** the named field holds something JSON cannot carry (an ORM model, a custom class, `bytes`), or a value its annotation cannot read back: `it is annotated date and holds a value of type datetime`. Allowed: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, nested dataclasses, and `list`, `tuple`, `set`, `frozenset` or `dict` of those.
+- **Cause:** the named field holds something JSON cannot carry (an ORM model, a custom class, `bytes`), or a value its annotation cannot read back: `it is annotated date and holds a value of type datetime`. Allowed: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, nested dataclasses, NamedTuples and TypedDicts, and `list`, `tuple`, `set`, `frozenset` or `dict` of those.
 - **Fix:** carry ids and plain values in the event, annotated with the types they have, and let the listener load the rest. Prove it in a test:
 
   ```python
@@ -262,10 +262,10 @@ SQLite files, including the `shm` broker's store and a SQLite `database` broker,
 ## The broker is down
 
 ```text
-RuntimeError: cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
+ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
 ```
 
-- **At startup:** the worker stops with this line and the supervisor starts it again. `ConfigurationError: the database broker url (...)` instead means the URL itself is wrong or its driver is not installed; the message says which, and a restart does not help.
+- **At startup:** the worker logs this line and stops, and the supervisor starts it again. `the database broker url (...)` instead means the URL itself is wrong or its driver is not installed; `modulith run` does not start, and the message says which it is.
 - **While running:** the worker's `/health` is 503. A consumer logs the first failure with a traceback (`claim failed for group modulith-<module>`, or `broker read failed for ...` on Redis), then one line a minute, then `the broker answers again after ...`. Nothing is lost and nothing needs a restart: consumers retry by themselves.
 - **`no database broker claim completed in 30s`** in the health detail: the server accepts connections and does not answer. Look at the database, not at the app.
 - `publish()` without the outbox raises in the caller during the outage; with the outbox the event is sent later ([outbox.md](outbox.md)).
