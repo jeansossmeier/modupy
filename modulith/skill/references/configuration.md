@@ -56,7 +56,7 @@ from modulith import configure
 configure(production=os.environ.get("DEPLOY_ENV") == "prod")
 ```
 
-- It accepts every `[tool.modulith]` key, the tables as dicts, plus `disable_plugins=[...]`.
+- It accepts every `[tool.modulith]` key, the tables as dicts, plus `disable_plugins=[...]`, which takes built-in plugin paths (`"modulith.builtin.docs"`) and entry-point names. A name no plugin has is logged as a WARNING.
 - At the top of the package's `__init__.py` it counts in every process: modupy imports the package before it reads the settings, in your app, in the supervisor and workers of the process topology, in the commands that load your modules, and in `modulith migrate` when nothing else sets `outbox_url`. What a process sets itself, with its own earlier `configure()` or a command's flag, wins over the package's value.
 - Anywhere else it affects only the process that calls it. A call in `main.py` never reaches the `modulith` commands or the workers, which do not run `main.py`. A call in a module such as `myapp/orders/__init__.py` can come too late, and then raises `configure() called while modulith is bootstrapping`.
 - Three settings are needed before the package is imported, so keep them in `pyproject.toml` or the environment: `package`, `topology` for `modulith run` and `dev`, and `contracts_module` for `audit` and `add module`. With `auto_discover = false`, modupy does not import the package at startup either; your own code has to.

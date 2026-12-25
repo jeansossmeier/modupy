@@ -264,7 +264,7 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker |
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology |
 
-Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
+Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.
 Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
 
 ### `modulith run`

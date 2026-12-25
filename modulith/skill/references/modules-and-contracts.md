@@ -210,7 +210,8 @@ declare_module(
 
 - `publishes` names must exist in the module package's namespace, so `__init__.py` imports each event it publishes.
 - `declared_dependencies` omitted leaves the dependency rule off. `[]` means "imports no other module". Entries are module names (`"shipping"`); `contracts` is always allowed.
-- A mismatch stops every command and the app's start: `error: Manifest verification failed:` followed by `[myapp.orders] event type 'OrderRefunded' declared in myapp.orders but not defined in package namespace (...)` or `[myapp.orders] listener on_payment (file:line) declared in myapp.orders but not registered against the event bus — module may have failed to import`. Fix the manifest or the code so they agree.
+- A mismatch stops every command and the app's start: `error: Manifest verification failed:` followed by `[myapp.orders] event type 'OrderRefunded' declared in myapp.orders but not defined in package namespace (...)` or `[myapp.orders] listener on_payment (file:line) declared in myapp.orders but not registered against the event bus: is it decorated with @listener?`. Fix the manifest or the code so they agree.
+- Every field takes a list of names as strings, except `listeners`, which takes the functions. A lone string (`owns_tables=("orders")`, without the comma) or an event class is read as that one name and logged: `WARNING [myapp.orders] declare_module() takes owns_tables as a list of names, got 'orders': write owns_tables=['orders']`.
 - Call `declare_module` once per module. `modulith info` shows `[manifest]` beside the module.
 
 ## The boundary rules
