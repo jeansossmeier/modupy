@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import weakref
 from collections.abc import Callable
@@ -18,10 +19,17 @@ class SerialStoreExecutor:
 
     def __init__(self, factory: Callable[[], SqliteQueueStore]) -> None:
         self._factory = factory
+        self._closed = False
+        self._start()
+        _live_executors.add(self)
+
+    def _start(self) -> None:
         self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="modulith-shm-store",
         )
+        # Held during each SQLite call, for _close_before_fork.
+        self._in_sqlite = threading.Lock()
         # Keyed per running loop: an asyncio.Lock binds to the first loop that
         # contends it and raises (or wedges the other side) for every other
         # loop thereafter, but this object is reached from more than one loop
@@ -38,7 +46,6 @@ class SerialStoreExecutor:
         )
         self._store: SqliteQueueStore | None = None
         self._worker_thread_id: int | None = None
-        self._closed = False
         self._close_task: asyncio.Task[None] | None = None
 
     def _lock_for_running_loop(self) -> asyncio.Lock:
@@ -64,9 +71,10 @@ class SerialStoreExecutor:
         self._worker_thread_id = threading.get_ident()
         if self._closed:
             raise RuntimeError("SHM cold store is closed")
-        if self._store is None:
-            self._store = self._factory()
-        return getattr(self._store, method)(*args)
+        with self._in_sqlite:
+            if self._store is None:
+                self._store = self._factory()
+            return getattr(self._store, method)(*args)
 
     async def close(self) -> None:
         """Shield one close path so a cancelled caller can safely retry it."""
@@ -93,9 +101,10 @@ class SerialStoreExecutor:
 
     def _close_worker(self) -> None:
         self._worker_thread_id = threading.get_ident()
-        if self._store is not None:
-            self._store.close()
-            self._store = None
+        with self._in_sqlite:
+            if self._store is not None:
+                self._store.close()
+                self._store = None
         # Set on the worker thread, so a call another loop queued behind this
         # one finds the store closed in _invoke instead of opening a new one.
         self._closed = True
@@ -119,3 +128,49 @@ async def _await_settled(future: asyncio.Future[Any]) -> Any:
             except BaseException:
                 pass
         raise
+
+
+_live_executors: weakref.WeakSet[SerialStoreExecutor] = weakref.WeakSet()
+_fork_lock = threading.Lock()
+_held_for_fork: list[threading.Lock] = []
+
+
+def _close_before_fork() -> None:
+    """Close each live store before a fork; its next call opens it again.
+
+    A child copies what SQLite records about the file locks its parent holds,
+    and holds none of them itself. Its calls hung or failed with "database is
+    locked" when the copy caught one halfway, and once the parent was gone they
+    wrote to a log the app's next start had replaced.
+    """
+    _fork_lock.acquire()
+    for executor in list(_live_executors):
+        executor._in_sqlite.acquire()
+        _held_for_fork.append(executor._in_sqlite)
+        if executor._store is not None:
+            executor._store.close()
+            executor._store = None
+
+
+def _resume_in_parent() -> None:
+    while _held_for_fork:
+        _held_for_fork.pop().release()
+    _fork_lock.release()
+
+
+def _start_over_in_child() -> None:
+    """Give each live executor in a forked child a thread and locks of its own:
+    fork() does not copy the parent's store thread, so a call queued for it
+    waited for good."""
+    _held_for_fork.clear()
+    _fork_lock.release()
+    for executor in _live_executors:
+        executor._start()
+
+
+if hasattr(os, "register_at_fork"):  # absent on Windows
+    os.register_at_fork(
+        before=_close_before_fork,
+        after_in_parent=_resume_in_parent,
+        after_in_child=_start_over_in_child,
+    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import logging
 import os
 import re
 import stat
@@ -12,7 +13,9 @@ import sys
 from os import PathLike
 from pathlib import Path
 
-from ..config import ConfigurationError
+from ..config import ConfigurationError, _symlinks_followed
+
+logger = logging.getLogger(__name__)
 
 _SAFE_NAMESPACE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -88,6 +91,48 @@ def _reject_linked_components(path: Path, label: str) -> None:
             )
 
 
+# Write access for anyone but the owner. It covers a POSIX ACL entry too: the
+# group bits show the most any entry may grant.
+_SHARED = stat.S_IWGRP | stat.S_IWOTH
+
+
+def _root_uids() -> set[int]:
+    """The uids whose directories hold no risk: root, and whoever owns ``/`` and
+    so controls every path anyway. In a user namespace that maps only the
+    current user (a sandbox, ``unshare``) that is how the host's root shows up.
+
+    shortcut: the kernel gives every unmapped user that one uid, so inside such
+    a namespace another host user passes for root; tighten it if Linux ever
+    tells them apart.
+    """
+    return {0, Path("/").lstat().st_uid}
+
+
+def _follow_system_links(path: Path, label: str, move: str) -> Path:
+    """``path`` with its symlinks resolved, which only root may have placed.
+
+    Root's own layout, such as ``/home`` to ``/var/home`` or macOS's ``/tmp``,
+    is as safe as a real directory: the link belongs to root, in a directory of
+    root's that nobody else may write. Any other link is refused, since whoever
+    can replace it chooses where the state goes. Windows refuses every link.
+    """
+    if os.name != "posix":
+        return path
+    try:
+        links = _symlinks_followed(path)
+    except OSError as exc:
+        raise ConfigurationError(f"{label} path {path} cannot be resolved: {exc}") from exc
+    for link in links:
+        holder = link.parent.lstat()
+        if holder.st_mode & _SHARED or not {link.lstat().st_uid, holder.st_uid} <= _root_uids():
+            raise ConfigurationError(
+                f"{label} path {path} traverses symlink {link}, which someone other than root "
+                "could replace; choose a real private directory instead."
+            )
+        _reject_shared_writable_ancestors(tuple(link.parent.parents), label, move)
+    return Path(os.path.realpath(path)) if links else path
+
+
 def _reject_foreign_owner(path: Path, info: os.stat_result, label: str) -> None:
     if os.name != "posix" or info.st_uid == os.geteuid():
         return
@@ -149,8 +194,9 @@ def _reject_shared_writable_ancestors(
     Anyone with write access to a directory can rename the private directory
     below it away and substitute their own, and a directory's owner can grant
     themselves that access, so one owned by anyone but the effective user or
-    root is always rejected. A sticky directory such as ``/tmp`` only lets
-    owners rename their own entries, so it is accepted. Otherwise:
+    root (see ``_root_uids``) is always rejected. A sticky directory such as
+    ``/tmp`` only lets owners rename their own entries, so it is accepted.
+    Otherwise:
 
     - other-writable is always rejected;
     - group-writable is accepted only when the directory belongs to the
@@ -169,7 +215,7 @@ def _reject_shared_writable_ancestors(
             info = directory.lstat()
         except FileNotFoundError:
             continue
-        if info.st_uid not in {os.geteuid(), 0}:
+        if info.st_uid != os.geteuid() and info.st_uid not in _root_uids():
             raise ConfigurationError(
                 f"{label} ancestor directory {directory} is owned by uid {info.st_uid}, "
                 f"neither the current user (uid {os.geteuid()}) nor root, so its owner "
@@ -195,7 +241,55 @@ def _reject_shared_writable_ancestors(
             )
 
 
-def _ensure_private_directory(path: Path, label: str, move: str = _MOVE_STATE) -> None:
+# Ancestors already warned about: one process checks the same path several times.
+_warned_ancestors: set[Path] = set()
+
+
+def _project_owner() -> int | None:
+    """The other user, not root, who alone may write to the working directory
+    and so already controls the code being run."""
+    try:
+        cwd = Path.cwd().lstat()
+    except OSError:  # deleted, or not readable
+        return None
+    if cwd.st_mode & _SHARED or cwd.st_uid in {os.geteuid(), *_root_uids()}:
+        return None
+    return cwd.st_uid
+
+
+def _reject_unsafe_ancestors(directories: tuple[Path, ...], label: str, move: str) -> None:
+    """``_reject_shared_writable_ancestors``, except that a directory of the
+    ``_project_owner`` that nobody else may write only gets a warning: root in
+    a development container, on a project mounted from the host, gains nothing
+    from refusing it."""
+    owner = _project_owner() if os.name == "posix" else None
+    for directory in directories:
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            continue
+        if info.st_uid != owner or info.st_mode & _SHARED:
+            _reject_shared_writable_ancestors((directory,), label, move)
+            continue
+        if directory not in _warned_ancestors:
+            _warned_ancestors.add(directory)
+            logger.warning(
+                "%s ancestor directory %s is owned by uid %d, neither the current user (uid %d) "
+                "nor root, so its owner could replace the private directory below it. Accepted "
+                "because uid %d also owns the working directory, and so controls the code being "
+                "run; in production, %s.",
+                label,
+                directory,
+                owner,
+                os.geteuid(),
+                owner,
+                move,
+            )
+
+
+def _ensure_private_directory(path: Path, label: str, move: str = _MOVE_STATE) -> Path:
+    """Create or check the private directory ``path``; return its real path."""
+    path = _follow_system_links(path, label, move)
     _reject_linked_components(path, label)
     missing: list[Path] = []
     component = path
@@ -215,7 +309,7 @@ def _ensure_private_directory(path: Path, label: str, move: str = _MOVE_STATE) -
             raise ConfigurationError(f"{label} directory {component} is not a directory.")
         break
 
-    _reject_shared_writable_ancestors(
+    _reject_unsafe_ancestors(
         (component, *component.parents) if missing else tuple(component.parents), label, move
     )
     created: list[Path] = []
@@ -250,6 +344,7 @@ def _ensure_private_directory(path: Path, label: str, move: str = _MOVE_STATE) -
             "refusing to change an existing directory."
         )
     _reject_linked_components(path, label)
+    return path
 
 
 def default_state_directory(package: str | None) -> Path:
@@ -377,19 +472,19 @@ def resolve_state_file(
                 raise ConfigurationError(
                     f"{label} relative path {path!r} points outside {directory}."
                 )
-    _ensure_private_directory(result.parent, label, move)
-    _reject_linked_components(result, label)
+    real = _ensure_private_directory(result.parent, label, move) / result.name
+    _reject_linked_components(real, label)
     try:
-        existing = result.lstat()
+        existing = real.lstat()
     except FileNotFoundError:
         existing = None
     if existing is not None:
-        _validate_regular_file(result, existing, label)
+        _validate_regular_file(real, existing, label)
     try:
-        _open_state_file(result, create=create, label=label)
+        _open_state_file(real, create=create, label=label)
     except OSError as exc:
-        raise ConfigurationError(f"could not open {label} path {result}: {exc}") from exc
-    _reject_linked_components(result, label)
-    if result.exists():
-        _validate_regular_file(result, result.lstat(), label)
+        raise ConfigurationError(f"could not open {label} path {real}: {exc}") from exc
+    _reject_linked_components(real, label)
+    if real.exists():
+        _validate_regular_file(real, real.lstat(), label)
     return result

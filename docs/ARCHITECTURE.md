@@ -868,7 +868,7 @@ with `FOR UPDATE SKIP LOCKED` (Postgres / MySQL 8.0.1+ / MariaDB 10.6+) so
 concurrent workers of a replicated module partition the backlog instead of
 blocking or double-claiming. An older MySQL or MariaDB server is rejected with a
 `ConfigurationError` when a consumer subscribes. It gets no unlocked claim,
-because InnoDB's REPEATABLE READ would let two consumers claim the same rows.
+because without the clause two consumers would claim the same rows.
 It deserializes each row by its `event_type` header, dispatches to the local
 listeners, then removes the row (`completion_mode="delete"`, the default) or
 marks it `done` (`"mark"`, leaving it for the prune job). Poison rows (missing

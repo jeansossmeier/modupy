@@ -6,10 +6,12 @@ import asyncio
 import gc
 import logging
 import os
+import signal
 import sqlite3
 import threading
 import time
-from collections.abc import AsyncIterator
+import warnings
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -487,6 +489,98 @@ async def test_publish_from_two_event_loops_does_not_deadlock(tmp_path: Path) ->
         other_loop.close()
         await broker.close()
         broker._ring.unlink()
+
+
+def _in_forked_child(work: Callable[[], object]) -> int:
+    """Fork a child that runs ``work`` within 10 seconds; return its pid."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.alarm(10)
+            work()
+            code = 0
+        finally:
+            os._exit(code)
+    return pid
+
+
+def _exit_code(pid: int) -> int:
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_publishes_even_after_its_parent_is_gone(tmp_path: Path) -> None:
+    """fork() does not copy the store thread, so the child's publish waited for
+    good. It copies what SQLite records about the parent's file locks: with the
+    parent gone, a restart replaced the log the child went on writing to."""
+
+    def broker() -> ShmBroker:
+        return ShmBroker(shm_name=str(tmp_path / "hints"), db_path=str(tmp_path / "broker.db"))
+
+    async def start(instance: ShmBroker) -> None:
+        await instance.subscribe(["events"], "workers")
+        await instance.publish("events", b"parent")
+
+    first = broker()
+    asyncio.run(start(first))
+    published, child_published = os.pipe()
+    restarted, parent_restarted = os.pipe()
+
+    def child() -> None:
+        asyncio.run(first.publish("events", b"child"))
+        os.write(child_published, b"1")
+        os.read(restarted, 1)
+        asyncio.run(first.publish("events", b"child, later"))
+
+    pid = _in_forked_child(child)
+    os.close(child_published)
+    child_ran = os.read(published, 1)
+    asyncio.run(first.close())
+    second = broker()
+    asyncio.run(start(second))
+    os.write(parent_restarted, b"1")
+    code = _exit_code(pid)
+    for descriptor in (published, restarted, parent_restarted):
+        os.close(descriptor)
+
+    assert (child_ran, code) == (b"1", 0)
+    assert asyncio.run(second.group_backlog()) == {"workers": 4}
+    asyncio.run(second.close())
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_fork_waits_for_the_sqlite_call_under_way(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child forked while the store thread held SQLite's write lock copied it
+    as taken, and every publish there failed with "database is locked"."""
+    broker = ShmBroker(shm_name=str(tmp_path / "hints"), db_path=str(tmp_path / "broker.db"))
+    writing = threading.Event()
+
+    def slow_touch(self: SqliteQueueStore, targets: list[str], group: str) -> None:
+        self._conn.execute("BEGIN IMMEDIATE")
+        writing.set()
+        time.sleep(0.5)
+        self._conn.execute("COMMIT")
+
+    monkeypatch.setattr(SqliteQueueStore, "touch_subscriptions", slow_touch)
+    asyncio.run(broker.subscribe(["events"], "workers"))
+    toucher = threading.Thread(
+        target=lambda: asyncio.run(broker.touch_subscriptions(["events"], "workers"))
+    )
+    toucher.start()
+    assert writing.wait(5)
+
+    code = _exit_code(_in_forked_child(lambda: asyncio.run(broker.publish("events", b"child"))))
+    toucher.join(5)
+
+    assert code == 0
+    assert asyncio.run(broker.group_backlog()) == {"workers": 1}
+    asyncio.run(broker.close())
 
 
 async def test_idle_hint_reads_answer_without_unpacking_every_slot(

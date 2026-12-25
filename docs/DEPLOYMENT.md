@@ -878,7 +878,13 @@ MODULITH_BROKER_STATE_DIR=/var/lib/myapp/modulith \
   modulith run myapp.main:app --topology processes
 ```
 
-modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). On Linux, an ancestor with a POSIX ACL entry giving another user or group write access is refused too (`getfacl` lists the entries); other ACL systems are not read. The refusal names the directory and what to change: its owner, its write access or ACL entry, or what moves the state below a directory the service user or root owns: `[tool.modulith.broker_options].state_dir` (`MODULITH_BROKER_STATE_DIR`), a `url` (`MODULITH_BROKER_URL`) in place of the database broker's embedded file, `hint_path` (`MODULITH_BROKER_HINT_PATH`) for an SHM hint file `hint_path` puts elsewhere, or, for an `ShmBroker` built in code, its `db_path` or `shm_name` argument. Windows has no such checks.
+modupy creates a missing state directory with mode 0700. One that already exists must already be 0700 (`chmod 700 /var/lib/myapp/modulith`): modupy never changes an existing directory's permissions and stops with a `ConfigurationError` instead. The directory and the SQLite file must also be owned by the user that runs the service, and no ancestor directory of the state directory may let another user swap the private directory out: an ancestor owned by anyone but the service user or root is refused, sticky bit or not, since its owner can rename what it holds; an ancestor writable by others is refused unless it has the sticky bit (like `/tmp`), and a group-writable one is refused unless its group is the service user's own group (the umask 002 layout, where each user has a private group). On Linux, an ancestor with a POSIX ACL entry giving another user or group write access is refused too (`getfacl` lists the entries); other ACL systems are not read. Three details:
+
+- A symlink on the way is followed only when root owns it and it sits in a directory of root's that nobody else can write, such as `/home` to `/var/home` or macOS's `/tmp`. The same rules then apply to the real directories behind it. Any other symlink is refused, your own included.
+- Whoever owns `/` counts as root. In a user namespace that maps only your user (`bwrap`, `unshare`), that is how the host's root shows up. The kernel shows every other unmapped user the same way, so there the check cannot tell them from root.
+- An ancestor owned by the user who also owns the working directory gets a `WARNING` instead of a refusal, because that user already controls the code being run: root in a development container, on a project mounted from the host. This applies only while neither directory is writable by a group or by others.
+
+The refusal names the directory and what to change: its owner, its write access or ACL entry, or what moves the state below a directory the service user or root owns: `[tool.modulith.broker_options].state_dir` (`MODULITH_BROKER_STATE_DIR`), a `url` (`MODULITH_BROKER_URL`) in place of the database broker's embedded file, `hint_path` (`MODULITH_BROKER_HINT_PATH`) for an SHM hint file `hint_path` puts elsewhere, or, for an `ShmBroker` built in code, its `db_path` or `shm_name` argument. Windows has no such checks.
 
 **Set `state_dir` for the SHM broker in production.** Without it, the `shm`
 store lives in a per-user directory named after a digest of the package's
@@ -978,6 +984,9 @@ lock pools; the application's own sessions on such an engine use the new pool
 too. The parent's loops never run in the child, and the child never uses,
 ends or closes the connections it copied: that would take over or end the
 parent's sessions. It keeps them unused, their sockets open, until it exits.
+The SHM broker works in such a child too: a fork first waits for the broker's
+SQLite call under way and closes its connection, and the parent and the child
+each open one of their own on their next call.
 
 **Closed connections.** On PostgreSQL and MySQL, the engine modupy builds from
 the broker URL tests a pooled connection each time a call takes it and
@@ -1014,8 +1023,19 @@ server fails at startup with a `ConfigurationError` that prints the server's
 `SELECT VERSION()` string unchanged, with both minimums. The gate trusts
 that string alone and has no override: a fork or vendor build whose string
 the check cannot read as a supported release is refused even when the server
-supports the clause. There is no unlocked fallback, because under InnoDB's
-REPEATABLE READ two consumers would claim the same rows.
+supports the clause. There is no unlocked fallback, because without the clause
+two consumers would claim the same rows.
+
+**MySQL transactions.** On MySQL and MariaDB, the engines modupy builds, from
+the broker URL and from `outbox_url`, run at READ COMMITTED. At MySQL's default,
+REPEATABLE READ, ordinary publishers and consumers deadlocked, and `publish()`
+raised `1213 Deadlock found`. READ COMMITTED needs row-based binary logging
+(`binlog_format` `ROW`, MySQL's default, or `MIXED`): with `STATEMENT`, writes
+fail with error 1665. An engine you build yourself and pass as
+`DatabaseBroker(engine=...)` keeps its level; give it
+`isolation_level="READ COMMITTED"`. On either engine, a broker transaction that
+ends in a deadlock (1213) or a lock wait timeout (1205) runs again, at most
+three times in all, before the error reaches the caller.
 
 The `database` extra keeps PyMySQL below 1.2.1, because aiomysql 0.3.2, its
 latest release, imports a PyMySQL function that 1.2.1 removed. With PyMySQL

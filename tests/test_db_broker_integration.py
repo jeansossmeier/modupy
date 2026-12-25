@@ -262,6 +262,177 @@ async def _until(predicate: Any, *, timeout: float = 10.0, interval: float = 0.0
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+async def mysql_broker(mysql_url: str) -> Any:
+    """A broker on the engine modupy builds from a MySQL URL."""
+    broker = DatabaseBroker(url=mysql_url)
+    try:
+        yield broker
+    finally:
+        async with broker._engine.begin() as conn:
+            await conn.run_sync(broker_schema()[0].drop_all)
+        await broker.close()
+
+
+async def _isolation(engine: Any) -> str:
+    from sqlalchemy import text
+
+    async with engine.connect() as conn:
+        return str((await conn.execute(text("SELECT @@transaction_isolation"))).scalar_one())
+
+
+async def test_mysql_engines_modupy_builds_run_at_read_committed(
+    mysql_broker: DatabaseBroker, mysql_url: str
+) -> None:
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    injected = DatabaseBroker(engine=create_async_engine(mysql_url))
+    try:
+        assert await _isolation(mysql_broker._engine) == "READ-COMMITTED"
+        assert await _isolation(injected._engine) == "REPEATABLE-READ"
+    finally:
+        await injected.close()
+        await injected._engine.dispose()
+
+
+async def test_mysql_publishes_claims_and_acks_do_not_deadlock(
+    mysql_broker: DatabaseBroker,
+) -> None:
+    """At MySQL's default REPEATABLE READ, publishers next to competing
+    consumers got error 1213 from publish(), and consumers from claims and acks."""
+    groups = ["orders", "billing"]
+    for group in groups:
+        await mysql_broker.subscribe([_TARGET], group)
+    publishing = True
+    handled = 0
+
+    async def publish() -> None:
+        for index in range(60):
+            await mysql_broker.publish(_TARGET, b"x", {"event_type": str(index)})
+
+    async def consume(group: str, name: str) -> None:
+        nonlocal handled
+        while True:
+            last_round = not publishing
+            rows = await mysql_broker.claim_batch(group, batch_size=20, consumer_name=name)
+            for row in rows:
+                await mysql_broker.ack(row["id"], consumer_name=name)
+            handled += len(rows)
+            if last_round and not rows:
+                return
+
+    consumers = [
+        asyncio.create_task(consume(group, f"{group}-{n}")) for group in groups for n in range(3)
+    ]
+    await asyncio.gather(*(publish() for _ in range(6)))
+    publishing = False
+    await asyncio.gather(*consumers)
+
+    assert handled == 6 * 60 * len(groups)
+
+
+@pytest.mark.parametrize("path", ["plain", "target-locked"])
+@pytest.mark.parametrize("conflict", ["deadlock", "lock wait timeout"])
+@pytest.mark.parametrize("engine", ["built", "injected"])
+async def test_a_mysql_lock_conflict_runs_the_brokers_transaction_again(
+    mysql_broker: DatabaseBroker, mysql_url: str, engine: str, conflict: str, path: str
+) -> None:
+    """The server ends the broker's transaction over a lock another one holds."""
+    from sqlalchemy import insert, text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    _, subscription, _ = broker_schema()
+    peer = create_async_engine(mysql_url)
+    broker = mysql_broker if engine == "built" else DatabaseBroker(engine=peer)
+    for group in ("a", "b"):
+        await mysql_broker.subscribe([_TARGET], group)
+    lock = text(
+        f"SELECT 1 FROM {subscription.name} "
+        f"WHERE target = '{_TARGET}' AND consumer_group = :g FOR UPDATE"
+    )
+    b_is_mine = asyncio.Event()
+    attempts = 0
+
+    async def operation(conn: Any) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await conn.execute(text("SET SESSION innodb_lock_wait_timeout = 1"))
+            if conflict == "deadlock":
+                await conn.execute(lock, {"g": "b"})
+            b_is_mine.set()
+        else:
+            await release_a()
+        await conn.execute(lock, {"g": "a"})
+        return attempts
+
+    async with peer.connect() as conn:
+
+        async def release_a() -> None:
+            if conn.in_transaction():
+                await conn.rollback()
+
+        await conn.begin()
+        # InnoDB ends the transaction that changed fewer rows: make that the broker's.
+        now = datetime.now(UTC)
+        await conn.execute(
+            insert(subscription),
+            [
+                {"target": f"t{index}", "consumer_group": "z", "updated_at": now}
+                for index in range(20)
+            ],
+        )
+        await conn.execute(lock, {"g": "a"})
+        write = (
+            broker._write(operation)
+            if path == "plain"
+            else broker._write_target_locked([_TARGET], operation)
+        )
+        writing = asyncio.create_task(write)
+        await asyncio.wait_for(b_is_mine.wait(), 5)
+        if conflict == "deadlock":
+            await conn.execute(lock, {"g": "b"})  # granted once the broker's is ended
+        assert await asyncio.wait_for(writing, 10) == 2
+    await peer.dispose()
+
+
+@pytest.mark.parametrize("backend", ["postgres", "mysql"])
+async def test_processes_starting_together_on_an_empty_database_all_start(
+    request: pytest.FixtureRequest, backend: str
+) -> None:
+    """The peers whose CREATE TABLE met another's still running failed to start:
+    PostgreSQL reports a unique violation in its catalog, MySQL error 1684."""
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    url = make_url(request.getfixturevalue(f"{backend}_url"))
+    admin = create_async_engine(url, isolation_level="AUTOCOMMIT")
+
+    async def start(name: str, group: str) -> None:
+        broker = DatabaseBroker(url=url.set(database=name).render_as_string(hide_password=False))
+        try:
+            await broker.subscribe([_TARGET], group)
+        finally:
+            await broker.close()
+
+    try:
+        for _ in range(5):
+            name = f"modupy_test_{uuid4().hex}"
+            async with admin.connect() as conn:
+                await conn.execute(text(f"CREATE DATABASE {name}"))
+            try:
+                results = await asyncio.gather(
+                    *(start(name, f"group-{i}") for i in range(4)), return_exceptions=True
+                )
+            finally:
+                async with admin.connect() as conn:
+                    await conn.execute(text(f"DROP DATABASE {name}"))
+            assert results == [None] * 4
+    finally:
+        await admin.dispose()
+
+
 async def test_roundtrip_publish_claim_dispatch_ack(broker_engine: Any) -> None:
     delivered: list[str] = []
 
