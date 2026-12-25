@@ -8,33 +8,49 @@ event (the headline feature of ``topology='processes'``).
 
 Each worker hosts one module. ``BrokerConsumer`` subscribes to the broker
 streams for exactly the event types that module's local listeners consume
-(``InMemoryEventBus.registered_event_types``), then for each stream:
+(``InMemoryEventBus.registered_event_types``). ``ensure_group`` creates the
+per-module consumer group (idempotent) at startup and again whenever the broker
+reports the group is gone (NOGROUP, e.g. Redis restarted without a snapshot).
+Then every stream has its own poll loop, which starts the pending entries that
+are due (``pending_entries`` / ``claim_pending``), reads new ones (``read``)
+and hands both to the shared dispatch (``adapters/_stream_dispatch.py``).
 
-  * ``ensure_group`` — create the per-module consumer group (idempotent) at
-    startup; re-issued from the poll loop whenever the broker reports the
-    group is gone (NOGROUP — e.g. Redis restarted without a snapshot),
-  * ``reclaim`` — runs at startup AND periodically on every poll cycle:
-    XAUTOCLAIM redelivers messages left pending (claimed but never ACK'd)
-    longer than ``reclaim_min_idle_ms``, whether the claiming peer crashed or
-    is merely slow. A broker offering ``pending_entries`` and
-    ``claim_pending`` (Redis Streams) has each entry claimed just before it
-    is dispatched, once it has also sat out the failure backoff for its
-    delivery count (see ``_reclaim``). Reclaim is purely idle-time based — it has NO
-    crash/liveness detection — so a healthy peer whose single listener call
-    takes longer than ``reclaim_min_idle_ms`` has its in-flight message claimed
-    away and double-dispatched. Keep ``reclaim_min_idle_ms`` (default 60s)
-    above the worst-case latency of ONE listener call; listeners must be
-    idempotent regardless (at-least-once delivery). A batch's total time does
-    not matter: a broker with ``renew_claim`` (Redis Streams) is asked to
-    confirm ownership, restarting the idle clock, just before each entry it
-    read and each reclaimed entry after the first, and an entry a peer took in
-    the meantime is skipped. The remaining windows are the first entry of a
-    reclaim (as fresh as the claim that returned it) and the gap between that
-    check and the dispatch's first await.
-  * a background loop ``read`` → deserialize (via the ``event_type`` header) →
-    dispatch to local listeners → ``ack`` on success, ``dead_letter`` on poison
-    or repeated failure. Broker failures retry with capped exponential backoff
-    rather than busy-spinning.
+Up to ``dispatch_concurrency`` listeners run at once in one worker, so a slow
+or stuck one holds only its own slot. What follows from that:
+
+  * **Order.** Listeners overlap, so a later entry can finish, and with several
+    streams or replicas start, before an earlier one.
+  * **Acknowledgement.** Each entry is acknowledged on its own as its listener
+    returns, in any order; Redis's pending list needs no order.
+  * **Claims.** Reclaim is purely idle-time based and has no liveness
+    detection. While an entry waits for a slot or its listener runs,
+    ``keep_claims`` restarts its idle time every third of
+    ``reclaim_min_idle_ms``, so a peer takes it only once this consumer has
+    died or its event loop is blocked. The renewal ends ten times
+    ``reclaim_min_idle_ms`` after the listener started: the listener then
+    counts as stuck, health is degraded, a peer may run the entry again, and
+    this consumer does not reclaim it from itself. Just before an entry that
+    was read starts, ``renew_claim`` confirms that it is still owned, and one a
+    peer took is skipped. Listeners must be idempotent regardless
+    (at-least-once delivery).
+  * **Delivery counts.** An entry is charged when its listener starts, not when
+    it is read or waits. A failed listener's entry is handed back (``release``)
+    with its charge and becomes due after ``reclaim_min_idle_ms`` plus the
+    failure backoff for its count.
+  * **Poison.** An entry that kills the worker stays owned by the dead
+    consumer, along with up to ``dispatch_concurrency`` - 1 entries that ran
+    beside it, and all of them are charged. Whoever reclaims an entry that was
+    not handed back runs it alone: a repeat crash then charges only the entry
+    that causes it, and that one is dead-lettered after
+    ``max_delivery_attempts`` deliveries.
+  * **Stop.** Reading ends at once and running listeners get
+    ``_stop_drain_grace_s`` to finish. What is still pending is handed back
+    uncharged and due at once, except an entry whose listener was already
+    stuck, which stays charged so that one hanging every time is still
+    dead-lettered. A crash hands nothing back.
+
+Broker failures retry with capped exponential backoff rather than
+busy-spinning, and ``_OutageLog`` keeps an outage from flooding the log.
 
 Consumer groups are **per consuming module** (``modulith-<module>``) so that an
 event consumed by several modules reaches all of them — a single shared group
@@ -55,7 +71,9 @@ import logging
 import math
 import sys
 import time
+from collections import Counter, defaultdict, deque
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from ._health_failures import HealthFailures
@@ -78,6 +96,9 @@ logger = logging.getLogger("modulith.consumer")
 # redelivered forever. Deserialize failures / malformed messages are poison and
 # dead-lettered immediately (retrying can never succeed).
 _MAX_DELIVERY_ATTEMPTS = 5
+_DISPATCH_CONCURRENCY = 10
+# Most due pending entries queued per poll of a stream, as many as one read returns.
+_MAX_DUE_STARTED = 10
 
 # Capped exponential backoff for consecutive broker read()/reclaim() failures.
 # Without it, a downed Redis would trigger an unbounded busy-retry loop that —
@@ -92,9 +113,12 @@ _BACKOFF_MAX_EXPONENT = 7
 # Health turns degraded when a read round stays pending this many block
 # intervals (plus one second of slack for round-trip time).
 _READ_STALL_POLL_INTERVALS = 5
-# 2.0**1024 overflows a float.
-# Redis cannot tell whether a pending entry's listener raised, crashed the
-# worker or never started, so the reclaim logs name every possibility.
+# How often an outage that goes on is logged again.
+_OUTAGE_REPEAT_S = 30.0
+# The operations the poll loops keep repeating, so that they show when the broker is back.
+_POLL_OPERATIONS = frozenset({"read", "reclaim"})
+# A failed listener's entry stays with its consumer when it could not be handed
+# back, so the reclaim logs name both possibilities.
 _RECLAIMED = (
     "reclaimed without completing "
     "(its listener failed, or its consumer crashed or wedged mid-dispatch)"
@@ -151,6 +175,99 @@ def is_foreign_event_type(event_type: object, bus: Any) -> bool:
     return _loaded_class(event_type) is not None
 
 
+@dataclass(eq=False)
+class StreamEntry:
+    """One stream entry on its way to its listener.
+
+    ``fields`` is None while the entry is only listed as pending: it is claimed
+    when its turn comes, and only if it has then been idle ``claim_idle_ms``.
+    ``confirm`` asks for an ownership check first, for an entry that may have
+    waited since it was read. ``released`` marks one its last consumer handed
+    back, ``suspect`` one whose last consumer died or wedged while running it.
+    """
+
+    target: str
+    message_id: str
+    fields: dict[bytes, bytes] | None = None
+    claim_idle_ms: int = 0
+    confirm: bool = False
+    reclaimed: bool = False
+    released: bool = False
+    suspect: bool = False
+
+
+@dataclass
+class _Failing:
+    error: str
+    last_at: float
+
+
+class _OutageLog:
+    """Logs a broker outage once in full and then briefly.
+
+    Every stream polls on its own, so an outage fails many calls again and
+    again. The first failure is an ERROR with its traceback. Until the broker
+    works again, a call that starts failing for another reason gets one line,
+    and one line every ``_OUTAGE_REPEAT_S`` counts the failures. One line says
+    that it is over.
+    """
+
+    def __init__(self) -> None:
+        self._failing: dict[tuple[str, str], _Failing] = {}
+        self._started_at = self._logged_at = 0.0
+        self._failures = 0
+
+    def failed(self, operation: str, target: str, message: str, exc: BaseException) -> None:
+        now = time.monotonic()
+        error = f"{type(exc).__name__}: {exc}"
+        self._drop_quiet(now)
+        known = any(failing.error == error for failing in self._failing.values())
+        key = (operation, target)
+        started, new = not self._failing, key not in self._failing and not known
+        self._failing[key] = _Failing(error, now)
+        if started:
+            self._started_at = self._logged_at = now
+            self._failures = 1
+            logger.error("%s", message, exc_info=exc)
+            return
+        self._failures += 1
+        if new:
+            logger.warning("%s: %s", message, error)
+        elif now - self._logged_at >= _OUTAGE_REPEAT_S:
+            self._logged_at = now
+            logger.warning(
+                "%s: %s (%d broker calls failed in the last %.0fs)",
+                message,
+                error,
+                self._failures,
+                now - self._started_at,
+            )
+
+    def recovered(self, operation: str, target: str) -> None:
+        now = time.monotonic()
+        if self._failing.pop((operation, target), None) is None:
+            return
+        self._drop_quiet(now)
+        if operation in _POLL_OPERATIONS and not any(
+            failing in _POLL_OPERATIONS for failing, _target in self._failing
+        ):
+            # A completion that failed is not tried again under its key: its
+            # message is redelivered, so its key would never recover.
+            self._failing.clear()
+        if not self._failing:
+            logger.warning(
+                "the broker answers again after %.0fs (%d calls failed)",
+                now - self._started_at,
+                self._failures,
+            )
+
+    def _drop_quiet(self, now: float) -> None:
+        """Forget completions that have not failed again for a while."""
+        for key, failing in list(self._failing.items()):
+            if key[0] not in _POLL_OPERATIONS and now - failing.last_at > 2 * _OUTAGE_REPEAT_S:
+                del self._failing[key]
+
+
 class BrokerConsumer:
     """Drives one worker's subscribed broker streams into its local bus."""
 
@@ -168,7 +285,11 @@ class BrokerConsumer:
         max_delivery_attempts: int = _MAX_DELIVERY_ATTEMPTS,
         retry_backoff_base_seconds: float = DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
         retry_backoff_cap_seconds: float = DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
+        dispatch_concurrency: int = _DISPATCH_CONCURRENCY,
     ) -> None:
+        # Imported here because it imports this module.
+        from .adapters._stream_dispatch import StreamDispatch
+
         self._broker = broker
         self._bus = bus
         self._serializer = serializer
@@ -192,21 +313,35 @@ class BrokerConsumer:
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
         self._health = ConsumerHealth(ready=False, status="stopped")
-        self._read_started_at: float | None = None
+        self._read_started_at: dict[str, float] = {}
         self._read_stall_logged_for: float | None = None
         self._read_stall_s = _READ_STALL_POLL_INTERVALS * poll_block_ms / 1000 + 1.0
         # The redelivery window: past it, reclaim retries the message.
         self._health_failures = HealthFailures(completion_expiry_s=reclaim_min_idle_ms / 1000)
-        # Consecutive broker read()/reclaim() failures — drives the capped
-        # exponential backoff. Reset on any broker success.
-        self._consecutive_failures = 0
+        self._outages = _OutageLog()
+        # Consecutive broker read()/reclaim() failures per target — drives the
+        # capped exponential backoff. Reset on any success for the target.
+        self._consecutive_failures: Counter[str] = Counter()
         # Fallback for third-party brokers without durable delivery metadata.
         # Redis Streams provides the authoritative count in its PEL, which
         # survives restarts and XAUTOCLAIM ownership handoffs.
         self._attempts: dict[tuple[str, str], int] = {}
+        # Trimmed from the stream while pending, not yet reported, per target.
+        self._lost: defaultdict[str, list[str]] = defaultdict(list)
+        # Listed as due and not yet queued, per target.
+        self._due: defaultdict[str, deque[StreamEntry]] = defaultdict(deque)
+        self._dispatch = StreamDispatch(
+            self,
+            consumer_name=consumer_name,
+            group=group,
+            concurrency=dispatch_concurrency,
+            reclaim_min_idle_ms=reclaim_min_idle_ms,
+            logger=logger,
+        )
 
     async def start(self) -> None:
-        """Create consumer groups, recover pending messages, start the loop.
+        """Create consumer groups and start the loop, which also recovers
+        pending messages: the worker serves requests while it works them off.
 
         No-op (no background task) when the worker consumes nothing — a leaf
         module with no @listener has no streams to read.
@@ -220,12 +355,12 @@ class BrokerConsumer:
             )
             return
         self._stopping = False
+        self._dispatch.hung.clear()
         self._health_failures.clear()
         self._health = ConsumerHealth(ready=False, status="starting")
         try:
             for target in self._targets:
                 await self._broker.ensure_group(target, self._group)
-                await self._reclaim(target)
             self._task = asyncio.create_task(self._run())
             self._task.add_done_callback(self._on_task_done)
         except Exception as exc:
@@ -241,21 +376,24 @@ class BrokerConsumer:
         )
 
     _stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S
+    _stop_drain_grace_s: float = 1.0
 
     async def stop(self) -> None:
         """Cancel the loop and wait for it to unwind, never longer than twice
-        ``_stop_timeout_s``.
+        ``_stop_timeout_s``. Running listeners get ``_stop_drain_grace_s`` of
+        that to finish before they are cancelled.
 
         Never raises for the task's own outcome: a task that already died with
         a real exception is logged, and one that ignores cancellation is
         abandoned rather than wedging shutdown.
 
-        A broker offering ``remove_consumer`` (Redis Streams) is then asked to
-        drop this consumer's identity from the group, so the worker names that
-        every restart mints do not pile up. It runs within the same
-        ``2 * _stop_timeout_s`` budget, only once the task has ended (a
-        running one could read again and recreate the identity), and a failure
-        is logged without failing the stop.
+        A broker offering ``release`` and ``remove_consumer`` (Redis Streams)
+        is then asked to take back what this consumer still owns, uncharged and
+        due at once for a peer or the next worker, and to drop its identity
+        from the group, so the worker names that every restart mints do not
+        pile up. Both run within the same ``2 * _stop_timeout_s`` budget, only
+        once the task has ended (a running one could read again and recreate
+        the identity), and a failure is logged without failing the stop.
         """
         self._stopping = True
         if self._task is not None:
@@ -269,20 +407,17 @@ class BrokerConsumer:
             )
             self._task = None
             if task.done():
-                await self._remove_identity(deadline - asyncio.get_running_loop().time())
+                await self._leave_groups(deadline - asyncio.get_running_loop().time())
         self._health = ConsumerHealth(ready=False, status="stopped")
 
-    async def _remove_identity(self, budget_s: float) -> None:
-        remove_consumer = getattr(self._broker, "remove_consumer", None)
-        if not callable(remove_consumer) or budget_s <= 0:
+    async def _leave_groups(self, budget_s: float) -> None:
+        if budget_s <= 0:
             return
         try:
             async with asyncio.timeout(budget_s):
                 for target in self._targets:
                     try:
-                        await remove_consumer(
-                            target, consumer=self._consumer_name, group=self._group
-                        )
+                        await self._leave_group(target)
                     except Exception as exc:
                         logger.warning(
                             "could not remove consumer %r from group %r on %s: %s",
@@ -299,6 +434,24 @@ class BrokerConsumer:
                 budget_s,
             )
 
+    async def _leave_group(self, target: str) -> None:
+        release = getattr(self._broker, "release", None)
+        if callable(release):
+            lost = await release(
+                target,
+                consumer=self._consumer_name,
+                group=self._group,
+                # Past any backoff, so the next poll of whoever consumes it finds it due.
+                idle_ms=self._reclaim_min_idle_ms + math.ceil(self._retry_backoff_cap_s * 1000),
+                uncharge=True,
+                keep=[mid for hung_on, mid in self._dispatch.hung if hung_on == target],
+            )
+            if lost:
+                self._report_lost(target, lost)
+        remove_consumer = getattr(self._broker, "remove_consumer", None)
+        if callable(remove_consumer):
+            await remove_consumer(target, consumer=self._consumer_name, group=self._group)
+
     def health(self) -> ConsumerHealth:
         """Return an immutable snapshot of the consumer's readiness."""
         if self._health.status != "ready":
@@ -309,7 +462,7 @@ class BrokerConsumer:
                 status="failed",
                 detail="poll loop is not running",
             )
-        started = self._read_started_at
+        started = min(self._read_started_at.values(), default=None)
         if started is not None and time.monotonic() - started >= self._read_stall_s:
             detail = f"no broker read completed in {self._read_stall_s:g}s"
             if self._read_stall_logged_for != started:
@@ -319,9 +472,12 @@ class BrokerConsumer:
                     "health is degraded until a read completes",
                     self._consumer_name,
                     detail,
-                    self._targets,
+                    [target for target, at in self._read_started_at.items() if at == started],
                 )
             return ConsumerHealth(ready=False, status="degraded", detail=detail)
+        stuck = self._dispatch.stuck_detail()
+        if stuck is not None:
+            return ConsumerHealth(ready=False, status="degraded", detail=stuck)
         return self._health_failures.degraded() or self._health
 
     def _on_task_done(self, task: asyncio.Task[None]) -> None:
@@ -354,12 +510,31 @@ class BrokerConsumer:
     def _mark_broker_recovered(self, operation: str, target: str) -> None:
         self._health_failures.recover(operation, target)
 
-    async def _drop_resolved_completion_failures(self) -> None:
-        """Clear completion failures whose message left the group's pending list."""
+    def _broker_call_failed(
+        self,
+        operation: str,
+        target: str,
+        message: str,
+        exc: Exception,
+        message_id: str | None = None,
+        *,
+        started_at: float | None = None,
+    ) -> None:
+        self._mark_broker_failure(operation, target, exc, message_id, started_at=started_at)
+        self._outages.failed(operation, target, message, exc)
+
+    def _broker_call_worked(self, operation: str, target: str) -> None:
+        self._mark_broker_recovered(operation, target)
+        self._outages.recovered(operation, target)
+
+    async def _drop_resolved_completion_failures(self, polled: str) -> None:
+        """Clear ``polled``'s completion failures whose message left the group's pending list."""
         delivery_attempts = getattr(self._broker, "delivery_attempts", None)
         if not callable(delivery_attempts):
             return
         for operation, target, message_id in self._health_failures.pending_messages():
+            if target != polled:
+                continue
             try:
                 attempts = await delivery_attempts(target, message_id, self._group)
             except asyncio.CancelledError:
@@ -370,52 +545,43 @@ class BrokerConsumer:
                 self._health_failures.resolve_message(operation, target, message_id)
 
     async def _run(self) -> None:
-        """Read → dispatch each subscribed stream until stopped.
+        """Poll every subscribed stream until stopped, then end the listeners.
 
-        ``while True`` rather than ``while not self._stopping`` because the flag
-        is flipped concurrently by ``stop()`` from another task — the explicit
-        in-loop checks below are the real exit (plus task cancellation at the
-        next ``await``); a ``while not self._stopping`` condition would let a
-        type-checker wrongly prove those checks unreachable.
+        Each stream has its own loop, so a blocking read of an idle stream
+        delays no other, at the cost of one broker connection per stream.
         """
-        while True:
-            if self._stopping:
-                return
-            # No per-target _stopping check: stop() also cancels this task, so
-            # the in-flight reads below raise CancelledError and unwind
-            # immediately — the top-of-loop check handles the rest.
-            await self._drop_resolved_completion_failures()
-            for target in self._targets:
-                await self._reclaim(target)
-            # Read every subscribed stream CONCURRENTLY. Each read blocks
-            # server-side for up to poll_block_ms, so awaiting them one after
-            # another would make an idle worker's delivery latency scale with
-            # its stream count — an event landing just after its own stream was
-            # polled would wait (N-1) * poll_block_ms for the cycle to come back
-            # around (~9s for a module listening to 10 event types on the 1s
-            # default). Concurrently, idle latency is one poll_block_ms no
-            # matter how many streams there are, at the cost of holding one
-            # broker connection per stream for the duration of the block.
-            self._read_started_at = time.monotonic()
+        polls = [asyncio.create_task(self._poll(target)) for target in self._targets]
+        try:
+            await asyncio.gather(*polls)
+        finally:
+            for poll in polls:
+                poll.cancel()
+            await self._dispatch.finish(self._stop_drain_grace_s if self._stopping else 0.0)
+
+    async def _poll(self, target: str) -> None:
+        """Start what is due on one stream, then read new entries, until stopped.
+
+        Entries are claimed or read only while a dispatch slot is free, so what
+        this worker has no room for stays available to its peers.
+        """
+        while not self._stopping:
             try:
-                batches = await asyncio.gather(*(self._read(target) for target in self._targets))
-            finally:
-                self._read_started_at = None
-            # Dispatch stays sequential: only the *waiting* is parallel, so a
-            # slow listener on one stream still cannot interleave with another.
-            for target, messages in zip(self._targets, batches, strict=True):
-                if messages is None:
-                    continue
-                try:
-                    await self._handle(target, messages)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    # Safety net: _dispatch_one guards its own
-                    # broker calls, but ANY escaped per-batch exception would
-                    # otherwise kill this task permanently and silently. The
-                    # unacked remainder stays pending and is retried via reclaim.
-                    logger.exception("message handling failed for %s — loop continues", target)
+                self._flush_lost(target)
+                await self._drop_resolved_completion_failures(target)
+                await self._dispatch.wait_for_room()
+                await self._reclaim(target)
+                await self._dispatch.wait_for_room()
+                self._handle(target, await self._read(target))
+                # A broker that answers without suspending must not starve the event loop.
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Safety net: the broker calls above are guarded, but ANY
+                # escaped exception would otherwise end this task and with it
+                # the consumer.
+                logger.exception("polling %s failed — loop continues", target)
+                await self._recover_after_broker_failure(target, exc)
 
     async def _read(self, target: str) -> Any:
         """One blocking read, or None when the broker failed (already handled).
@@ -424,49 +590,45 @@ class BrokerConsumer:
         recorded against health, and followed by the capped backoff — the same
         recovery ``_reclaim`` uses.
         """
+        self._read_started_at[target] = time.monotonic()
         try:
-            messages = await self._broker.read(
-                target,
-                consumer=self._consumer_name,
-                group=self._group,
-                block_ms=self._poll_block_ms,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._mark_broker_failure("read", target, exc)
-            logger.exception("broker read failed for %s", target)
-            await self._recover_after_broker_failure(target, exc)
-            return None
-        self._consecutive_failures = 0
-        self._mark_broker_recovered("read", target)
-        return messages
-
-    async def _reclaim(self, target: str) -> None:
-        """Recover and re-dispatch pending messages idle past the threshold.
-
-        A broker offering ``pending_entries`` (Redis Streams) lists the idle
-        entries without claiming them. Each is claimed with ``claim_pending``
-        just before its dispatch, and only once it has been idle for
-        ``reclaim_min_idle_ms`` plus the failure backoff for its delivery
-        count. A claim raises that count, so when an entry's listener kills
-        the worker, the entries listed after it keep theirs, and each later
-        crash charges only the entry that causes it. A broker with only
-        ``reclaim`` hands over its whole idle backlog, and charges it, at once.
-        """
-        claims: list[Callable[[], Awaitable[Any]]] = []
-        pending_entries = getattr(self._broker, "pending_entries", None)
-        if not callable(pending_entries):
-            claims.append(
-                functools.partial(
-                    self._broker.reclaim,
+            try:
+                messages = await self._broker.read(
                     target,
                     consumer=self._consumer_name,
                     group=self._group,
-                    min_idle_ms=self._reclaim_min_idle_ms,
+                    block_ms=1 if self._due[target] else self._poll_block_ms,
                 )
-            )
-        else:
+            finally:
+                del self._read_started_at[target]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._broker_call_failed("read", target, f"broker read failed for {target}", exc)
+            await self._recover_after_broker_failure(target, exc)
+            return None
+        self._consecutive_failures[target] = 0
+        self._broker_call_worked("read", target)
+        return messages
+
+    async def _reclaim(self, target: str) -> None:
+        """Queue pending entries that are due for redelivery.
+
+        A broker offering ``pending_entries`` (Redis Streams) lists the idle
+        entries without claiming them. Each is claimed with ``claim_pending``
+        when its turn to run comes, and only once it has been idle for
+        ``reclaim_min_idle_ms`` plus the failure backoff for its delivery
+        count. A claim raises that count, so when an entry's listener kills
+        the worker, the entries still waiting keep theirs. Longer backlogs are
+        queued ``_MAX_DUE_STARTED`` a call. A broker with only ``reclaim`` hands
+        over its whole idle backlog, and charges it, at once.
+        """
+        pending_entries = getattr(self._broker, "pending_entries", None)
+        if not callable(pending_entries):
+            await self._reclaim_all(target)
+            return
+        due = self._due[target]
+        if not due:
             listed = await self._reclaim_call(
                 target,
                 functools.partial(
@@ -476,56 +638,83 @@ class BrokerConsumer:
                     min_idle_ms=self._reclaim_min_idle_ms,
                 ),
             )
-            for message_id, idle_ms, deliveries in listed or ():
+            for message_id, idle_ms, deliveries, released in listed or ():
                 min_idle_ms = self._reclaim_min_idle_ms + self._retry_backoff_ms(deliveries)
-                if idle_ms >= min_idle_ms:
-                    claims.append(
-                        functools.partial(
-                            self._broker.claim_pending,
-                            target,
-                            message_id,
-                            consumer=self._consumer_name,
-                            group=self._group,
-                            min_idle_ms=min_idle_ms,
-                        )
+                # A listener past its renew deadline holds a lapsed claim;
+                # claiming it here would run it a second time beside itself.
+                if idle_ms < min_idle_ms or self._dispatch.is_running(target, message_id):
+                    continue
+                due.append(
+                    StreamEntry(
+                        target,
+                        message_id,
+                        claim_idle_ms=min_idle_ms,
+                        reclaimed=True,
+                        released=released,
+                        suspect=not released and 1 <= deliveries < self._max_delivery_attempts,
                     )
-        lost: list[str] = []
-        nil_entries = 0
-        try:
-            for claim in claims:
-                if self._stopping:
-                    break
-                result = await self._reclaim_call(target, claim)
-                if result is None:
-                    break
-                # XAUTOCLAIM returns (cursor, [(id, fields), ...], deleted_ids).
-                # ``deleted_ids`` are messages that were still pending (delivered
-                # but never ACK'd) yet no longer exist in the stream — MAXLEN
-                # trimmed them out from under the PEL. They are PERMANENTLY LOST
-                # (at-least-once is violated for them), so surface the loss loudly
-                # instead of silently discarding the tuple element.
-                claimed = result[1] if len(result) > 1 else []
-                lost.extend(_as_str(d) for d in (result[2] if len(result) > 2 else []))
-                nil_entries += await self._dispatch_claimed(target, claimed)
-        finally:
-            # Redis 7 has already dropped a deleted id from the pending list, so
-            # it is reported even when a dispatch takes the worker down.
-            if lost:
-                self._report_lost(target, lost)
-        if nil_entries:
-            await self._purge_trimmed_pending(target, nil_entries)
+                )
+        batch = [due.popleft() for _ in range(min(len(due), _MAX_DUE_STARTED))]
+        if batch:
+            self._start(target, batch)
+
+    async def _reclaim_all(self, target: str) -> None:
+        """Claim a broker's whole idle backlog with ``reclaim`` and queue it."""
+        result = await self._reclaim_call(
+            target,
+            functools.partial(
+                self._broker.reclaim,
+                target,
+                consumer=self._consumer_name,
+                group=self._group,
+                min_idle_ms=self._reclaim_min_idle_ms,
+            ),
+        )
+        if result is None:
+            return
+        # XAUTOCLAIM returns (cursor, [(id, fields), ...], deleted_ids).
+        # ``deleted_ids`` are messages that were still pending (delivered
+        # but never ACK'd) yet no longer exist in the stream — MAXLEN
+        # trimmed them out from under the PEL. They are PERMANENTLY LOST
+        # (at-least-once is violated for them), so surface the loss loudly
+        # instead of silently discarding the tuple element.
+        claimed = result[1] if len(result) > 1 else []
+        if len(result) > 2 and result[2]:
+            self._report_lost(target, [_as_str(mid) for mid in result[2]])
+        # XAUTOCLAIM on Redis < 7.0 returns nil, without the id, for a pending
+        # entry that was deleted from the stream and leaves it pending (7.0+
+        # moves these to the ``deleted`` reply element and drops them). There
+        # is nothing to dispatch for a nil row, so the broker is asked to
+        # acknowledge whatever pending entry it can confirm is gone, which is
+        # then reported like a Redis 7 deleted id.
+        rows = [row for row in claimed if row is not None and row[1] is not None]
+        if len(rows) < len(claimed):
+            await self._purge_trimmed_pending(target, len(claimed) - len(rows))
+        if rows:
+            self._start(
+                target,
+                [
+                    # The first is as fresh as the claim that returned it.
+                    StreamEntry(target, _as_str(mid), fields, confirm=i > 0, reclaimed=True)
+                    for i, (mid, fields) in enumerate(rows)
+                ],
+            )
+
+    def _start(self, target: str, entries: list[StreamEntry]) -> None:
+        batch = self._dispatch.start(entries)
+        if batch is not None:
+            batch.add_done_callback(lambda _: self._flush_lost(target))
 
     async def _reclaim_call(self, target: str, call: Callable[[], Awaitable[Any]]) -> Any:
         """One broker call of a reclaim, or None when it failed (already handled)."""
         try:
             result = await call()
         except Exception as exc:
-            self._mark_broker_failure("reclaim", target, exc)
-            logger.exception("reclaim failed for %s", target)
+            self._broker_call_failed("reclaim", target, f"reclaim failed for {target}", exc)
             await self._recover_after_broker_failure(target, exc)
             return None
-        self._consecutive_failures = 0
-        self._mark_broker_recovered("reclaim", target)
+        self._consecutive_failures[target] = 0
+        self._broker_call_worked("reclaim", target)
         return result
 
     def _retry_backoff_ms(self, deliveries: int) -> int:
@@ -558,32 +747,11 @@ class BrokerConsumer:
         for lost in lost_ids:
             self._attempts.pop((target, lost), None)
 
-    async def _dispatch_claimed(self, target: str, claimed: Any) -> int:
-        """Dispatch reclaimed entries, skipping nil rows; return how many were nil.
-
-        XAUTOCLAIM on Redis < 7.0 returns nil, without the id, for a pending
-        entry that was deleted from the stream and leaves it pending (7.0+
-        moves these to the ``deleted`` reply element and drops them). There is
-        nothing to dispatch for a nil row, and it must not kill the consumer
-        task, so it is skipped; once the reclaim is done, the broker is asked
-        to acknowledge whatever pending entry it can confirm is gone, which is
-        then reported like a Redis 7 deleted id.
-        """
-        nil_entries = 0
-        first = True
-        for entry in claimed:
-            if entry is None:
-                nil_entries += 1
-                continue
-            message_id, fields = entry
-            if fields is None:
-                nil_entries += 1
-                continue
-            await self._dispatch_if_owned(
-                target, message_id, fields, renew=not first, reclaimed=True
-            )
-            first = False
-        return nil_entries
+    def _flush_lost(self, target: str) -> None:
+        """Report the entries found trimmed since the last report, all in one line."""
+        lost = self._lost.pop(target, None)
+        if lost:
+            self._report_lost(target, lost)
 
     async def _purge_trimmed_pending(self, target: str, nil_entries: int) -> None:
         purge = getattr(self._broker, "purge_trimmed_pending", None)
@@ -597,8 +765,12 @@ class BrokerConsumer:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._mark_broker_failure("reclaim", target, exc)
-                logger.exception("could not acknowledge trimmed pending entries on %s", target)
+                self._broker_call_failed(
+                    "reclaim",
+                    target,
+                    f"could not acknowledge trimmed pending entries on {target}",
+                    exc,
+                )
         if lost_ids:
             self._report_lost(target, lost_ids)
         else:
@@ -623,7 +795,7 @@ class BrokerConsumer:
           sleep also guarantees the loop yields control even when the broker
           raises synchronously, so this task can never starve the event loop.
         """
-        self._consecutive_failures += 1
+        self._consecutive_failures[target] += 1
         if "NOGROUP" in str(exc):
             try:
                 await self._broker.ensure_group(target, self._group)
@@ -635,46 +807,42 @@ class BrokerConsumer:
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("re-creating consumer group for %s failed — will retry", target)
-        exponent = min(self._consecutive_failures - 1, _BACKOFF_MAX_EXPONENT)
+            except Exception as failure:
+                self._outages.failed(
+                    "read",
+                    target,
+                    f"re-creating consumer group for {target} failed — will retry",
+                    failure,
+                )
+        exponent = min(self._consecutive_failures[target] - 1, _BACKOFF_MAX_EXPONENT)
         delay = min(_BACKOFF_BASE_S * (2**exponent), _BACKOFF_CAP_S)
         await asyncio.sleep(delay)
 
-    async def _handle(self, target: str, messages: Any) -> None:
-        """Process an XREADGROUP result: [(stream, [(id, fields), ...]), ...].
+    def _handle(self, target: str, messages: Any) -> None:
+        """Queue an XREADGROUP result: [(stream, [(id, fields), ...]), ...].
 
-        Every entry is renewed, the first included: ``_run`` reads all streams
-        at once, so a stream's first entry can wait behind another stream's
-        batch, and the renewal is what marks it started.
+        A group re-created after NOGROUP hands out the whole stream again,
+        including entries whose listener is still running: those are left to it.
         """
-        if not messages:
-            return
-        for _stream, entries in messages:
-            for message_id, fields in entries:
-                if self._stopping:
-                    return
-                await self._dispatch_if_owned(target, message_id, fields, renew=True)
+        entries = [
+            StreamEntry(target, mid, fields, confirm=True)
+            for _stream, read in messages or ()
+            for mid, fields in ((_as_str(raw_id), fields) for raw_id, fields in read)
+            if not self._dispatch.is_running(target, mid)
+        ]
+        if entries:
+            self._start(target, entries)
 
-    async def _dispatch_if_owned(
-        self,
-        target: str,
-        message_id: Any,
-        fields: dict[bytes, bytes],
-        *,
-        renew: bool,
-        reclaimed: bool = False,
-    ) -> None:
-        """Dispatch one entry of a batch unless a peer has taken it meanwhile.
+    async def _start_entry(self, entry: StreamEntry) -> bool:
+        """Claim or confirm one entry as its turn comes; False when it must not run.
 
-        Entries are dispatched one after another, so one that waits behind
-        slower siblings can idle past ``reclaim_min_idle_ms`` and be claimed by
-        a peer replica, which then dispatches it as well. Before every entry
-        it read, and every reclaimed entry after the first, a broker offering ``renew_claim`` confirms this
-        consumer still owns it and restarts its idle clock; an entry it no
-        longer owns is skipped, not acknowledged, since the peer now
-        owns its outcome. A broker without ``renew_claim`` is trusted unchecked.
-        If the check itself fails the entry stays pending for a later reclaim.
+        An entry listed as pending is claimed now. One that was read may have
+        waited while this consumer could not renew it, so a broker offering
+        ``renew_claim`` confirms that this consumer still owns it, restarts its
+        idle clock and marks it started; an entry it no longer owns is skipped,
+        not acknowledged, since the peer now owns its outcome. A broker without
+        ``renew_claim`` is trusted unchecked. If the call fails the entry stays
+        pending for a later reclaim.
 
         A reclaimed entry that has already had ``max_delivery_attempts``
         deliveries (its durable count, which includes this reclaim, is above
@@ -682,33 +850,79 @@ class BrokerConsumer:
         kills the worker never reports a failure, so the count of deliveries is
         the only record that it keeps doing so.
         """
-        renew_claim = getattr(self._broker, "renew_claim", None)
-        if renew and callable(renew_claim):
-            mid = _as_str(message_id)
-            try:
-                owned = await renew_claim(
+        target, mid = entry.target, entry.message_id
+        try:
+            if entry.fields is None:
+                entry.fields = await self._claim(entry)
+                if entry.fields is None:
+                    return False
+            elif entry.confirm and callable(getattr(self._broker, "renew_claim", None)):
+                if not await self._broker.renew_claim(
                     target, mid, consumer=self._consumer_name, group=self._group
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception(
-                    "could not confirm ownership of %s on %s — leaving it pending", mid, target
-                )
-                return
-            if not owned:
-                logger.info(
-                    "message %s on %s was claimed by another consumer while waiting — skipping",
-                    mid,
-                    target,
-                )
-                return
-        if reclaimed and await self._settled_at_delivery_cap(target, message_id, fields):
-            return
-        await self._dispatch_one(target, message_id, fields)
+                ):
+                    logger.info(
+                        "message %s on %s was claimed by another consumer while waiting — skipping",
+                        mid,
+                        target,
+                    )
+                    return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._broker_call_failed(
+                "reclaim",
+                target,
+                f"could not confirm ownership of {mid} on {target} — leaving it pending",
+                exc,
+            )
+            self._due[target].clear()
+            return False
+        return not (entry.reclaimed and await self._settled_at_delivery_cap(entry, entry.fields))
+
+    async def _claim(self, entry: StreamEntry) -> dict[bytes, bytes] | None:
+        """Claim a listed entry; None when a peer has it or it is gone from the stream."""
+        target, mid = entry.target, entry.message_id
+        _cursor, claimed, deleted = await self._broker.claim_pending(
+            target,
+            mid,
+            consumer=self._consumer_name,
+            group=self._group,
+            min_idle_ms=entry.claim_idle_ms,
+        )
+        if claimed and claimed[0] is not None:
+            fields: dict[bytes, bytes] = claimed[0][1]
+            return fields
+        if claimed:
+            # Redis < 7.0 keeps a trimmed entry in the pending list for good.
+            await self._broker.ack(target, mid, self._group)
+        if claimed or deleted:
+            self._lost[target].append(mid)
+        return None
+
+    async def _keep_claims(self, entries: list[StreamEntry]) -> int:
+        """Restart the idle time of one target's queued and running entries;
+        return how many are still this consumer's or were not claimed yet."""
+        keep_claims = getattr(self._broker, "keep_claims", None)
+        claimed = [entry.message_id for entry in entries if entry.fields is not None]
+        if not claimed or not callable(keep_claims):
+            return len(entries)
+        target = entries[0].target
+        try:
+            kept = await keep_claims(
+                target, claimed, consumer=self._consumer_name, group=self._group
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._broker_call_failed(
+                "renew", target, f"claim renewal failed for {target} — retrying", exc
+            )
+            return len(entries)
+        self._broker_call_worked("renew", target)
+        return int(kept) + len(entries) - len(claimed)
 
     async def _settled_at_delivery_cap(
-        self, target: str, message_id: Any, fields: dict[bytes, bytes]
+        self, entry: StreamEntry, fields: dict[bytes, bytes]
     ) -> bool:
         """Dead-letter a reclaimed entry past the delivery cap; True when it needs no dispatch.
 
@@ -716,9 +930,10 @@ class BrokerConsumer:
         now, so a count above the cap means the listener has had
         ``max_delivery_attempts`` deliveries and this one would be an extra.
         A count of 1 is an entry its consumer read but never started, now on
-        its first delivery, which logs nothing. Any other redelivery logs a
-        WARNING and a dead letter an ERROR, worded like the polling brokers'
-        charged reclaims (``log_charged_reclaim`` in
+        its first delivery, which logs nothing, and nor does one handed back
+        after its listener failed, which was logged then. Any other redelivery
+        logs a WARNING and a dead letter an ERROR, worded like the polling
+        brokers' charged reclaims (``log_charged_reclaim`` in
         ``adapters/_consumer_protocol.py``).
 
         Also True when the durable count cannot be read or the entry has left
@@ -727,23 +942,23 @@ class BrokerConsumer:
         """
         if not callable(getattr(self._broker, "delivery_attempts", None)):
             return False
-        mid = _as_str(message_id)
+        target, mid = entry.target, entry.message_id
         attempts = await self._failed_delivery_attempts(target, mid, (target, mid))
         if attempts is None:
             return True
-        if attempts == 1:
-            return False
         if attempts <= self._max_delivery_attempts:
-            logger.warning(
-                "delivery %s of %s on %s for group %s %s; redelivered alone as delivery %d of %d",
-                mid,
-                _event_type_label(fields),
-                target,
-                self._group,
-                _RECLAIMED,
-                attempts,
-                self._max_delivery_attempts,
-            )
+            if attempts > 1 and not entry.released:
+                logger.warning(
+                    "delivery %s of %s on %s for group %s %s; redelivered%s as delivery %d of %d",
+                    mid,
+                    _event_type_label(fields),
+                    target,
+                    self._group,
+                    _RECLAIMED,
+                    " alone" if entry.suspect else "",
+                    attempts,
+                    self._max_delivery_attempts,
+                )
             return False
         log_dead_letter(
             logger,
@@ -763,8 +978,8 @@ class BrokerConsumer:
         ACKs on success. A message whose event type the module has no listener
         for (``is_foreign_event_type``) is ACK'd unread. Malformed/undeserializable
         messages are poison → dead-lettered immediately. Dispatch failures are NOT
-        ACK'd (so they stay pending for reclaim/redelivery) until they exceed the
-        attempt cap, then dead-lettered.
+        ACK'd: they are handed back and stay pending for reclaim/redelivery until
+        they reach the attempt cap, then dead-lettered.
         """
         mid = _as_str(message_id)
         key = (target, mid)
@@ -813,7 +1028,12 @@ class BrokerConsumer:
                     fields.get(b"h:" + _PUBLISHER_MODULE_HEADER.encode())
                 ),
             )
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
+            task = asyncio.current_task()
+            if isinstance(exc, asyncio.CancelledError) and (
+                self._stopping or (task is not None and task.cancelling() > 0)
+            ):
+                raise
             attempts = await self._failed_delivery_attempts(target, mid, key)
             if attempts is None:
                 return
@@ -834,9 +1054,35 @@ class BrokerConsumer:
                     attempts,
                     self._max_delivery_attempts,
                 )
+                await self._hand_back(target, mid)
             return
 
         await self._ack(target, mid, key)
+
+    async def _hand_back(self, target: str, mid: str) -> None:
+        """Give up the claim on a failed delivery, so that whoever reclaims it can
+        tell it from one whose consumer died."""
+        release = getattr(self._broker, "release", None)
+        if not callable(release):
+            return
+        started_at = time.monotonic()
+        try:
+            lost = await release(target, mid, consumer=self._consumer_name, group=self._group)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._broker_call_failed(
+                "fail",
+                target,
+                f"could not hand back {mid} on {target} — it is redelivered all the same",
+                exc,
+                mid,
+                started_at=started_at,
+            )
+            return
+        self._broker_call_worked("fail", target)
+        if lost:
+            self._report_lost(target, lost)
 
     async def _ack(self, target: str, mid: str, key: tuple[str, str]) -> None:
         started_at = time.monotonic()
@@ -848,14 +1094,16 @@ class BrokerConsumer:
             # Broker-side blip must not kill the loop. The
             # un-ACK'd message stays pending → redelivered via reclaim; the
             # listener side must be idempotent anyway (at-least-once contract).
-            self._mark_broker_failure("ack", target, exc, mid, started_at=started_at)
-            logger.exception(
-                "ack failed for %s on %s — message stays pending and will be redelivered",
-                mid,
+            self._broker_call_failed(
+                "ack",
                 target,
+                f"ack failed for {mid} on {target} — message stays pending and will be redelivered",
+                exc,
+                mid,
+                started_at=started_at,
             )
         else:
-            self._mark_broker_recovered("ack", target)
+            self._broker_call_worked("ack", target)
         self._attempts.pop(key, None)
 
     async def _failed_delivery_attempts(
@@ -869,17 +1117,21 @@ class BrokerConsumer:
             return attempts
         try:
             attempts = await delivery_attempts(target, message_id, self._group)
-        except Exception:
-            logger.exception(
-                "could not read durable delivery attempts for %s on %s — leaving pending",
-                message_id,
+        except Exception as exc:
+            self._broker_call_failed(
+                "fail",
                 target,
+                f"could not read durable delivery attempts for {message_id} on {target} "
+                "— leaving pending",
+                exc,
+                message_id,
             )
             return None
         if attempts is None:
             logger.warning(
                 "message %s on %s is no longer in the group's pending list "
-                "(acknowledged or dead-lettered) — nothing left to retry",
+                "(acknowledged or dead-lettered by a peer, or trimmed from the stream) "
+                "— nothing left to retry",
                 message_id,
                 target,
             )
@@ -902,14 +1154,16 @@ class BrokerConsumer:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._mark_broker_failure("dead_letter", target, exc, mid, started_at=started_at)
-            logger.exception(
-                "dead-letter failed for %s on %s — message stays pending for retry",
-                mid,
+            self._broker_call_failed(
+                "dead_letter",
                 target,
+                f"dead-letter failed for {mid} on {target} — message stays pending for retry",
+                exc,
+                mid,
+                started_at=started_at,
             )
             return
-        self._mark_broker_recovered("dead_letter", target)
+        self._broker_call_worked("dead_letter", target)
         self._attempts.pop((target, mid), None)
 
 

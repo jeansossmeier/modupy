@@ -154,7 +154,7 @@ Read only by the broker that `broker` selects. **Keys are not validated as names
 Environment overrides:
 
 - `shm` and `database`: every key below also reads `MODULITH_BROKER_<KEY>` (the key in capitals: `MODULITH_BROKER_STATE_DIR`, `MODULITH_BROKER_URL`), which wins over the table.
-- `redis-streams`: `url` reads `REDIS_URL`, `stream_prefix` reads `MODULITH_STREAM_PREFIX`, `max_stream_len` reads `MODULITH_STREAM_MAXLEN` (each falls back to its `MODULITH_BROKER_<KEY>`); `dlq_max_stream_len`, `max_payload_bytes` and the two `retry_backoff_*` keys read `MODULITH_BROKER_<KEY>`; `poll_block_ms`, `reclaim_min_idle_ms` and `max_delivery_attempts` come from the table only.
+- `redis-streams`: `url` reads `REDIS_URL`, `stream_prefix` reads `MODULITH_STREAM_PREFIX`, `max_stream_len` reads `MODULITH_STREAM_MAXLEN` (each falls back to its `MODULITH_BROKER_<KEY>`); `dlq_max_stream_len`, `max_payload_bytes`, `dispatch_concurrency` and the two `retry_backoff_*` keys read `MODULITH_BROKER_<KEY>`; `poll_block_ms`, `reclaim_min_idle_ms` and `max_delivery_attempts` come from the table only.
 
 **`shm` and `database`:**
 
@@ -187,7 +187,7 @@ Environment overrides:
 | `orphan_replay_policy` | `"ttl_all_groups"` | for `"store"`: also `"first_groups"`, `"expected_groups"` |
 | `expected_consumer_groups` | unset | table of target to list of groups, for `"expected_groups"` |
 
-**`redis-streams`:** `url` (`redis://localhost:6379`), `stream_prefix` (`"modulith.events"`), `max_stream_len` (`10000`; every stream is trimmed to it, consumed or not), `dlq_max_stream_len` (ten times `max_stream_len`), `max_payload_bytes` (`16777216`), `poll_block_ms` (`1000`), `reclaim_min_idle_ms` (`60000`), `max_delivery_attempts` (`5`), `retry_backoff_base_seconds` and `retry_backoff_cap_seconds` (`0.05`, `5`).
+**`redis-streams`:** `url` (`redis://localhost:6379`), `stream_prefix` (`"modulith.events"`), `max_stream_len` (`10000`; every stream is trimmed to it, consumed or not), `dlq_max_stream_len` (ten times `max_stream_len`), `max_payload_bytes` (`16777216`), `dispatch_concurrency` (`10`, listeners one worker runs at once), `poll_block_ms` (`1000`), `reclaim_min_idle_ms` (`60000`), `max_delivery_attempts` (`5`), `retry_backoff_base_seconds` and `retry_backoff_cap_seconds` (`0.05`, `5`).
 
 ## Other environment variables
 

@@ -177,7 +177,7 @@ What it does not contain:
 Other things to know:
 
 - A worker never runs `main.py`. Create the model client in the module (on first use, or at import), not in the lifespan.
-- One worker runs at most `dispatch_concurrency` deliveries at once (default 10, under `[tool.modulith.broker_options]`, for `shm` and `database`). That caps concurrent model calls per process; `[tool.modulith.workers]` multiplies it.
+- One worker runs at most `dispatch_concurrency` deliveries at once (default 10, under `[tool.modulith.broker_options]`). That caps concurrent model calls per process; `[tool.modulith.workers]` multiplies it.
 - Synchronous or CPU-bound local inference (a `def` listener, a sync SDK) cannot take a timeout. Give its module `own_process` and set `worker_liveness_timeout_seconds`, so a stuck call costs one restart instead of the API.
 
 ## Retries call the model again

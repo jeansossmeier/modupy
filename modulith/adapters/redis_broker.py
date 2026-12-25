@@ -25,8 +25,8 @@ Configuration resolves env > [tool.modulith.broker] subtable > default:
                                             also sets the client's socket_timeout to
                                             poll_block_ms/1000 + 5 s (with socket_keepalive)
                                             unless the URL's query string sets them
-  reclaim_min_idle_ms                      consumer XAUTOCLAIM min-idle threshold, ms
-                                            (default 60000)
+  reclaim_min_idle_ms                      how long an entry stays pending before another
+                                            consumer may claim it, ms (default 60000)
   max_delivery_attempts                    consumer delivery attempts before dead-lettering
                                             (default 5)
   MODULITH_BROKER_RETRY_BACKOFF_BASE_SECONDS /
@@ -34,6 +34,9 @@ Configuration resolves env > [tool.modulith.broker] subtable > default:
   MODULITH_BROKER_RETRY_BACKOFF_CAP_SECONDS /
   retry_backoff_cap_seconds                base * 2^(n-1) after n deliveries, capped
                                             (defaults 0.05 s and 5 s)
+  MODULITH_BROKER_DISPATCH_CONCURRENCY /
+  dispatch_concurrency                     deliveries one worker dispatches at once
+                                            (default 10)
 
 An environment variable that is empty or whitespace-only counts as unset.
 MODULITH_BROKER_URL, MODULITH_BROKER_STREAM_PREFIX and
@@ -66,21 +69,18 @@ Production hardening over the bare example (examples/redis_streams_broker.py):
     alone — it is blind to consumer-group PEL state, so an undersized
     ``max_stream_len`` lets a publish burst push out entries that are still
     pending (delivered but never ACK'd) or not yet delivered at all. Both
-    are PERMANENTLY LOST (at-least-once is violated for them), but only a
-    trimmed pending entry is reported: the consumer finds it via
-    XAUTOCLAIM's deleted-ids element (Redis 7) or, for Redis 6.2's id-less nil
-    row, via the pending list and XRANGE (``purge_trimmed_pending``), and logs
-    it at ERROR. An entry trimmed
-    before a group read it is not in that group's PEL, so the consumer
-    cannot see the loss and logs nothing. Size ``max_stream_len`` well above
-    the worst-case backlog: publish rate x (consumer downtime + processing
-    latency + reclaim_min_idle_ms).
-  - Pending-entry recovery via XAUTOCLAIM, run at startup and periodically
-    from the consumer poll loop (reclaims messages a crashed or stalled
-    worker never ACK'd) — subject to the retention caveat above. The
-    consumer claims one entry at a time, just before dispatching it, and
-    only after the failure backoff for its delivery count
-    (``pending_entries`` / ``claim_pending``).
+    are PERMANENTLY LOST (at-least-once is violated for them) and logged at
+    ERROR: a trimmed pending entry by id, when the consumer claims it, and
+    entries trimmed before a group read them by their number, when it reads
+    past them (``read``). Redis 6.2 keeps no count of the entries a group
+    read, so there the second kind is not reported. Size ``max_stream_len``
+    well above the worst-case backlog: publish rate x (consumer downtime +
+    processing latency + reclaim_min_idle_ms).
+  - Pending-entry recovery from the consumer poll loop (messages a crashed or
+    stalled worker never ACK'd, and failed deliveries) — subject to the
+    retention caveat above. The consumer claims one entry at a time, just
+    before dispatching it, and only after the failure backoff for its delivery
+    count (``pending_entries`` / ``claim_pending``).
   - Explicit dead-letter routing to a ``<stream>.dead`` stream for poison
     messages (itself MAXLEN-bounded — see ``dead_letter``).
   - Structured logging on every operation.
@@ -88,9 +88,15 @@ Production hardening over the bare example (examples/redis_streams_broker.py):
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import os
 import re
+import sys
+import time
+from collections import Counter
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -109,6 +115,7 @@ from ..config import (
     DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     MAX_PAYLOAD_BYTES,
     MAX_REDIS_STREAM_LEN,
+    _redact_broker_url,
     _validate_retry_backoff,
 )
 from ._dead_letter import DeadLetter, DeadLetterRetryRefused
@@ -120,13 +127,106 @@ _DEFAULT_URL = "redis://localhost:6379"
 _DEFAULT_PREFIX = "modulith.events"
 _DEFAULT_GROUP = "modulith"
 _DEFAULT_MAXLEN = 10000
+_DEFAULT_DISPATCH_CONCURRENCY = 10
 _DLQ_DEDUP_TTL_SECONDS = 7 * 24 * 60 * 60
 _DEAD_SUFFIX = ".dead"
-_DEAD_ONLY_FIELDS = frozenset({b"h:source_message_id", b"h:source_group", b"h:attempts"})
+_DEAD_PREFIX_FIELD = b"h:stream_prefix"
+_DEAD_ONLY_FIELDS = frozenset(
+    {b"h:source_message_id", b"h:source_group", b"h:attempts", _DEAD_PREFIX_FIELD}
+)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SOCKET_TIMEOUT_MARGIN_S = 5.0
+# Connections one client opens before a call waits for a free one. redis-py 8's
+# own default pool raises MaxConnectionsError there instead; redis-py 7 and
+# earlier have no limit.
+_MAX_CONNECTIONS = 100
+_CONNECTION_WAIT_S = 20
 # Most of one consumer's pending entries examined per purge_trimmed_pending call.
 _PURGE_SCAN_LIMIT = 1000
+# Owns the pending entries consumers handed back (see ``release``). No worker
+# reads under this name, so an entry another consumer owns past its idle time
+# means that consumer died or wedged while its listener ran.
+_RELEASED_CONSUMER = "modulith:released"
+# Least time between two reports of entries trimmed from one stream unread.
+_UNREAD_LOSS_LOG_INTERVAL_S = 10.0
+
+# Counts from the first entry the stream still holds, so what was trimmed before
+# the group existed is not a loss. Only a group that has read nothing is
+# touched: SETID on one a peer already reads would rewind it.
+_COUNT_READS_SCRIPT = """
+for _, reply in ipairs(redis.call('XINFO', 'GROUPS', KEYS[1])) do
+    local group = {}
+    for i = 1, #reply, 2 do group[reply[i]] = reply[i + 1] end
+    if group['name'] == ARGV[1] and group['last-delivered-id'] == '0-0' then
+        local stream = {}
+        reply = redis.call('XINFO', 'STREAM', KEYS[1])
+        for i = 1, #reply, 2 do stream[reply[i]] = reply[i + 1] end
+        if stream['entries-added'] then
+            redis.call('XGROUP', 'SETID', KEYS[1], ARGV[1], '0', 'ENTRIESREAD',
+                       stream['entries-added'] - stream['length'])
+        end
+    end
+end
+return 0
+"""
+
+# Returns how many entries were trimmed before the group read them. Redis 7
+# counts the entries ever added to a stream and those a group read, so entries
+# gone from the front beyond the group's count are lost to it. That needs a lag
+# as long as the whole stream, which spares the busy case XINFO STREAM's copy of
+# two entries. The count is then corrected, so each loss is returned once.
+_UNREAD_LOSS_SCRIPT = """
+for _, reply in ipairs(redis.pcall('XINFO', 'GROUPS', KEYS[1])) do
+    local group = {}
+    for i = 1, #reply, 2 do group[reply[i]] = reply[i + 1] end
+    if group['name'] == ARGV[1] then
+        local lag = group['entries-read'] and group['lag'] or 0
+        if lag == 0 or lag < redis.call('XLEN', KEYS[1]) then return 0 end
+        local stream = {}
+        reply = redis.call('XINFO', 'STREAM', KEYS[1])
+        for i = 1, #reply, 2 do stream[reply[i]] = reply[i + 1] end
+        local gone = stream['entries-added'] - stream['length']
+        if gone <= group['entries-read'] then return 0 end
+        redis.call('XGROUP', 'SETID', KEYS[1], ARGV[1], group['last-delivered-id'],
+                   'ENTRIESREAD', gone)
+        return gone - group['entries-read']
+    end
+end
+return 0
+"""
+
+_KEEP_CLAIMS_SCRIPT = """
+local kept = 0
+for i = 3, #ARGV do
+    if #redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[i], ARGV[i], 1, ARGV[2]) > 0 then
+        redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[i], 'JUSTID')
+        kept = kept + 1
+    end
+end
+return kept
+"""
+
+# ARGV: group, consumer, released name, idle ms, deliveries taken back, first
+# id, last id, ids to keep. Returns the ids Redis 7 dropped because their entry
+# was trimmed from the stream.
+_RELEASE_SCRIPT = """
+local keep = {}
+for i = 8, #ARGV do keep[ARGV[i]] = true end
+local first, dropped = ARGV[6], {}
+repeat
+    local page = redis.call('XPENDING', KEYS[1], ARGV[1], first, ARGV[7], 100, ARGV[2])
+    for _, entry in ipairs(page) do
+        if not keep[entry[1]] then
+            local claimed = redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[3], 0, entry[1],
+                                       'IDLE', ARGV[4], 'RETRYCOUNT',
+                                       math.max(entry[4] - ARGV[5], 0), 'JUSTID')
+            if #claimed == 0 then table.insert(dropped, entry[1]) end
+        end
+        first = '(' .. entry[1]
+    end
+until #page < 100
+return dropped
+"""
 
 
 def _env(name: str) -> str | None:
@@ -181,6 +281,88 @@ def _retry_backoff(opts: dict[str, Any]) -> tuple[float, float]:
     )
 
 
+def _dispatch_concurrency(opts: dict[str, Any]) -> int:
+    """Deliveries one consumer dispatches at once: env > broker_options > default."""
+    return _positive_int(
+        _env("MODULITH_BROKER_DISPATCH_CONCURRENCY")
+        or opts.get("dispatch_concurrency", _DEFAULT_DISPATCH_CONCURRENCY),
+        "dispatch_concurrency (MODULITH_BROKER_DISPATCH_CONCURRENCY)",
+        _DEFAULT_DISPATCH_CONCURRENCY,
+    )
+
+
+def _waiting_pool() -> Any:
+    """redis-py's pool whose callers wait for a free connection."""
+    from redis.asyncio import BlockingConnectionPool, ConnectionPool
+
+    plain_pool: Any = ConnectionPool
+    if hasattr(plain_pool, "get_available_connection"):
+        return BlockingConnectionPool
+
+    # redis-py 5.0.1 connects while it holds the lock that returning a
+    # connection needs, so a refused connect hangs the pool until its timeout.
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    class WaitingPool(BlockingConnectionPool):
+        async def get_connection(self, *args: Any, **options: Any) -> Any:
+            try:
+                async with asyncio.timeout(self.timeout), self._condition:
+                    await self._condition.wait_for(self.can_get_connection)
+            except TimeoutError:
+                raise RedisConnectionError("No connection available.") from None
+            # Takes its connection before the first await, so nobody gets in between.
+            return await plain_pool.get_connection(self, *args, **options)
+
+    return WaitingPool
+
+
+def _connect(
+    url: str,
+    poll_block_ms: int,
+    *,
+    setting: str = "url",
+    max_connections: int = _MAX_CONNECTIONS,
+) -> Any:
+    """A client for ``url``, which came from ``setting``. Connects on first use.
+
+    A call that finds ``max_connections`` busy waits for one. XREADGROUP BLOCK is
+    a server-side timeout: without a socket timeout, a hung server or half-open
+    connection stalls a read forever. Options in the URL's query string win
+    over all of these.
+    """
+    # Lazy import keeps redis a soft dependency.
+    try:
+        from redis.asyncio import Redis
+    except ImportError as exc:
+        # A bare ModuleNotFoundError('No module named redis') surfaces
+        # from whichever call first touched the broker and names neither
+        # the broker that needs it nor the extra that installs it.
+        raise ConfigurationError(
+            "The 'redis-streams' broker requires redis-py (async). "
+            "Install the extra: pip install 'modupy[redis]'"
+        ) from exc
+    try:
+        pool = _waiting_pool().from_url(
+            url,
+            max_connections=max_connections,
+            timeout=_CONNECTION_WAIT_S,
+            socket_timeout=max(poll_block_ms, 1) / 1000 + _SOCKET_TIMEOUT_MARGIN_S,
+            socket_keepalive=True,
+        )
+        # Opens nothing; an unknown option in the query string fails only here.
+        pool.connection_class(**pool.connection_kwargs)
+    except Exception:
+        # redis-py's text can quote a piece of the password (an unescaped "#" or
+        # "/" in it ends the host part early), so it is neither shown nor chained.
+        raise ConfigurationError(
+            f"{setting} is not a valid Redis URL: {_redact_broker_url(url)}. Expected "
+            "redis://[user:password@]host[:port][/db] (rediss:// for TLS, unix:///path for a "
+            "socket), with special characters in the password percent-encoded and only "
+            "options redis-py knows after the '?'"
+        ) from None
+    return Redis.from_pool(pool)
+
+
 def _glob_escape(text: str) -> str:
     """Escape SCAN MATCH glob metacharacters so ``text`` matches literally."""
     return re.sub(r"([\\*?\[\]])", r"\\\1", text)
@@ -196,8 +378,8 @@ class RedisStreamsBroker:
 
     Conforms structurally to ``modulith.Broker`` (publish + close); the extra
     consumer-side methods (``ensure_group``, ``read``, ``ack``,
-    ``pending_entries``, ``claim_pending``, ``dead_letter``) are what the
-    process-per-module worker drives. Duck-typed — no inheritance.
+    ``pending_entries``, ``claim_pending``, ``release``, ``dead_letter``) are
+    what the process-per-module worker drives. Duck-typed — no inheritance.
 
     A pre-built ``client`` may be injected (tests, or callers that manage their
     own connection pool); otherwise one is created lazily from ``url`` so redis
@@ -217,28 +399,19 @@ class RedisStreamsBroker:
         poll_block_ms: int = 1000,
     ) -> None:
         if client is not None:
-            self._client = client
+            self._client = self._read_client = client
         else:
-            # Lazy import keeps redis a soft dependency.
-            try:
-                from redis.asyncio import Redis
-            except ImportError as exc:
-                # A bare ModuleNotFoundError('No module named redis') surfaces
-                # from whichever call first touched the broker and names neither
-                # the broker that needs it nor the extra that installs it.
-                raise ConfigurationError(
-                    "The 'redis-streams' broker requires redis-py (async). "
-                    "Install the extra: pip install 'modupy[redis]'"
-                ) from exc
-
-            # XREADGROUP BLOCK is a server-side timeout: without a socket
-            # timeout, a hung server or half-open connection stalls a read
-            # forever. redis-py lets query options in the URL override these.
-            self._client = Redis.from_url(
-                url or _DEFAULT_URL,
-                socket_timeout=max(poll_block_ms, 1) / 1000 + _SOCKET_TIMEOUT_MARGIN_S,
-                socket_keepalive=True,
+            self._client = _connect(url or _DEFAULT_URL, poll_block_ms)
+            # A blocking read holds its connection for the whole block, so reads
+            # have their own, one per stream, and never starve publishes and acks.
+            self._read_client = _connect(
+                url or _DEFAULT_URL, poll_block_ms, max_connections=sys.maxsize
             )
+        # Set when no setting named a URL, for the error of a failed connection.
+        self._url_is_default = False
+        # (stream, group) -> entries trimmed unread and not yet logged / last log.
+        self._unread_lost: Counter[tuple[str, str]] = Counter()
+        self._unread_lost_logged_at: dict[tuple[str, str], float] = {}
         self._stream_prefix = stream_prefix
         self._consumer_group = consumer_group or _DEFAULT_GROUP
         self._max_stream_len = _positive_int(
@@ -309,7 +482,10 @@ class RedisStreamsBroker:
         """Create the consumer group (and stream) if absent — idempotent.
 
         XGROUP CREATE raises ``BUSYGROUP`` when the group already exists; that
-        is the success-on-restart case, so it's swallowed.
+        is the success-on-restart case, so it's swallowed. A new group starts at
+        the oldest entry the stream holds, so events published before the
+        module's first start still reach it. To start a module at the stream's
+        end instead, create its group with id ``$`` before that first start.
         """
         stream = self._stream_name(target)
         group_name = group or self._consumer_group
@@ -317,9 +493,26 @@ class RedisStreamsBroker:
             await self._client.xgroup_create(stream, group_name, id="0", mkstream=True)
             logger.info("created consumer group %r on stream %s", group_name, stream)
         except Exception as exc:  # redis.exceptions.ResponseError on BUSYGROUP
+            if self._url_is_default and type(exc).__name__ == "ConnectionError":
+                raise ConfigurationError(
+                    f"no Redis answers at {_DEFAULT_URL}, the default used because no URL is "
+                    "set. Set REDIS_URL or [tool.modulith.broker] url to your Redis, or start "
+                    f"one there ({exc})"
+                ) from None
             if "BUSYGROUP" not in str(exc):
                 raise
             logger.debug("consumer group %r already exists on %s", group_name, stream)
+            return
+        try:
+            await self._client.eval(_COUNT_READS_SCRIPT, 1, stream, group_name)
+        except Exception as exc:
+            logger.warning(
+                "could not start counting the entries group %r reads from %s; entries trimmed "
+                "before its first read will not be reported: %s",
+                group_name,
+                stream,
+                exc,
+            )
 
     async def read(
         self,
@@ -332,17 +525,27 @@ class RedisStreamsBroker:
     ) -> Any:
         """XREADGROUP new (never-delivered) messages for this consumer.
 
-        XREADGROUP counts a delivery for every entry it returns, but the
-        consumer reads all its streams at once and runs their entries one at a
-        time, so every entry has its delivery count set back to 0 until
-        ``renew_claim`` marks it started. A worker killed by one entry then
-        leaves the entries it never reached uncharged: the reclaim that hands
-        one over is its first delivery. A crash between the two calls, or a
-        reset that fails (logged), leaves them charged one delivery each.
+        XREADGROUP counts a delivery for every entry it returns, but an entry
+        may wait for a dispatch slot, so every entry has its delivery count set
+        back to 0 until ``renew_claim`` marks it started. A worker killed by one
+        entry then leaves the entries it never reached uncharged: the reclaim
+        that hands one over is its first delivery. A crash between the two
+        calls, or a reset that fails (logged), leaves them charged one delivery
+        each.
+
+        Entries trimmed from the stream before the group could read them are
+        looked for first (Redis 7) and logged at ERROR.
         """
         stream = self._stream_name(target)
         group_name = group or self._consumer_group
-        messages = await self._client.xreadgroup(
+        try:
+            lost = await self._client.eval(_UNREAD_LOSS_SCRIPT, 1, stream, group_name)
+            self._unread_lost[(stream, group_name)] += int(lost)
+        except Exception as exc:
+            # A broker that is down fails the read below as well, which reports it.
+            logger.debug("could not look for entries trimmed unread on %s: %s", stream, exc)
+        self._log_unread_lost(stream, group_name)
+        messages = await self._read_client.xreadgroup(
             group_name, consumer, {stream: ">"}, count=count, block=block_ms
         )
         for _stream, entries in messages or ():
@@ -367,15 +570,34 @@ class RedisStreamsBroker:
                     consumer,
                     *(message_id for message_id, _fields in entries),
                 )
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "could not mark %d entries read from %s as not started; a crash "
-                    "before they run charges each one delivery",
+                    "before they run charges each one delivery: %s",
                     len(entries),
                     stream,
-                    exc_info=True,
+                    exc,
                 )
         return messages
+
+    def _log_unread_lost(self, stream: str, group: str) -> None:
+        """Report entries trimmed unread, summed up while they keep being lost."""
+        key = (stream, group)
+        now = time.monotonic()
+        due_at = self._unread_lost_logged_at.get(key, -math.inf) + _UNREAD_LOSS_LOG_INTERVAL_S
+        if self._unread_lost[key] <= 0 or now < due_at:
+            return
+        self._unread_lost_logged_at[key] = now
+        logger.error(
+            "at least %d event(s) on %s were trimmed from the stream before group %r read them "
+            "and are permanently lost (more than max_stream_len=%d were published while its "
+            "workers were down or behind; raise max_stream_len or MODULITH_STREAM_MAXLEN above "
+            "the longest backlog, or run more workers)",
+            self._unread_lost.pop(key),
+            stream,
+            group,
+            self._max_stream_len,
+        )
 
     async def ack(self, target: str, message_id: str, group: str | None = None) -> None:
         """XACK a successfully-processed message so it stops being redelivered."""
@@ -446,8 +668,10 @@ class RedisStreamsBroker:
         min_idle_ms: int,
         group: str | None = None,
         count: int = 100,
-    ) -> list[tuple[str, int, int]]:
-        """``(id, idle ms, delivery count)`` of each entry pending at least ``min_idle_ms``.
+    ) -> list[tuple[str, int, int, bool]]:
+        """``(id, idle ms, delivery count, released)`` of each entry pending at
+        least ``min_idle_ms``. ``released`` is False for an entry its consumer
+        still owns, True for one it handed back (see ``release``).
 
         Oldest first, across every consumer of the group, claiming nothing.
         XPENDING ... IDLE returns at most ``count`` entries a call; this
@@ -456,7 +680,7 @@ class RedisStreamsBroker:
         """
         stream = self._stream_name(target)
         group_name = group or self._consumer_group
-        listed: list[tuple[str, int, int]] = []
+        listed: list[tuple[str, int, int, bool]] = []
         start = "-"
         while True:
             page = await self._client.xpending_range(
@@ -467,6 +691,7 @@ class RedisStreamsBroker:
                     _cursor_str(entry["message_id"]),
                     int(entry["time_since_delivered"]),
                     int(entry["times_delivered"]),
+                    _cursor_str(entry["consumer"]) == _RELEASED_CONSUMER,
                 )
                 for entry in page
             )
@@ -519,6 +744,61 @@ class RedisStreamsBroker:
             for row in rows
         ]
         return (cursor, claimed, deleted[0] if deleted else [])
+
+    async def keep_claims(
+        self, target: str, message_ids: list[str], *, consumer: str, group: str | None = None
+    ) -> int:
+        """Restart the idle time of the entries ``consumer`` still owns; return how many.
+
+        The consumer calls it while listeners run or entries wait for a slot, so
+        a peer does not reclaim them. Delivery counts stay as they are.
+        """
+        return int(
+            await self._client.eval(
+                _KEEP_CLAIMS_SCRIPT,
+                1,
+                self._stream_name(target),
+                group or self._consumer_group,
+                consumer,
+                *message_ids,
+            )
+        )
+
+    async def release(
+        self,
+        target: str,
+        message_id: str | None = None,
+        *,
+        consumer: str,
+        group: str | None = None,
+        idle_ms: int = 0,
+        uncharge: bool = False,
+        keep: Collection[str] = (),
+    ) -> list[str]:
+        """Hand back pending entries ``consumer`` owns: ``message_id``, or all but ``keep``.
+
+        They stay pending with ``idle_ms`` of idle time, under a name no worker
+        reads with. An entry still owned by a worker past its idle time then
+        means that the worker died or wedged running it, and ``pending_entries``
+        tells the two apart. ``uncharge`` takes back the delivery that did not
+        complete. One Lua script checks the ownership, so an entry a peer took
+        stays the peer's. Returns the ids of entries that were trimmed from the
+        stream and so are lost (Redis 7; 6.2 reports them at the next claim).
+        """
+        dropped = await self._client.eval(
+            _RELEASE_SCRIPT,
+            1,
+            self._stream_name(target),
+            group or self._consumer_group,
+            consumer,
+            _RELEASED_CONSUMER,
+            idle_ms,
+            int(uncharge),
+            message_id or "-",
+            message_id or "+",
+            *keep,
+        )
+        return [_cursor_str(entry_id) for entry_id in dropped]
 
     async def renew_claim(
         self, target: str, message_id: str, *, consumer: str, group: str | None = None
@@ -665,6 +945,8 @@ class RedisStreamsBroker:
             message_id,
             "h:source_group",
             group_name,
+            _DEAD_PREFIX_FIELD,
+            self._stream_prefix,
         ]
         for key, value in fields.items():
             arguments.extend((key, value))
@@ -694,14 +976,22 @@ class RedisStreamsBroker:
     # ----- dead-letter inspection and retry ---------------------------------
 
     async def _dead_streams(self) -> list[str]:
-        """Every ``<prefix>.<target>.dead`` stream, found with SCAN (never KEYS)."""
+        """Every ``<prefix>.<target>.dead`` stream that holds a dead letter of
+        this prefix, found with SCAN (never KEYS).
+
+        One prefix may extend another (``shop`` and ``shop.staging``), and the
+        pattern of the shorter one matches the streams of both, so the prefix
+        recorded in a stream's newest dead letter decides. A dead letter
+        written before the prefix was recorded counts as this prefix's.
+        """
         pattern = f"{_glob_escape(self._stream_prefix)}.*{_DEAD_SUFFIX}"
-        return sorted(
-            [
-                _cursor_str(key)
-                async for key in self._client.scan_iter(match=pattern, _type="stream")
-            ]
-        )
+        streams: list[str] = []
+        async for key in self._client.scan_iter(match=pattern, _type="stream"):
+            newest = await self._client.xrevrange(key, count=1)
+            prefix = newest[0][1].get(_DEAD_PREFIX_FIELD) if newest else b""
+            if prefix is None or prefix == self._stream_prefix.encode():
+                streams.append(_cursor_str(key))
+        return sorted(streams)
 
     def _dead_target(self, dead_stream: str) -> str:
         return dead_stream.removeprefix(f"{self._stream_prefix}.").removesuffix(_DEAD_SUFFIX)
@@ -815,6 +1105,8 @@ class RedisStreamsBroker:
     async def close(self) -> None:
         """Disconnect from Redis. Idempotent-friendly (close-after-close ok)."""
         await self._client.aclose()
+        if self._read_client is not self._client:
+            await self._read_client.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -853,18 +1145,26 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
         _positive_int(forwarded_maxlen, "MODULITH_BROKER_MAX_STREAM_LEN", _DEFAULT_MAXLEN)
     maxlen_env = as_worker_sees("MODULITH_STREAM_MAXLEN", "MODULITH_BROKER_MAX_STREAM_LEN")
     dlq_maxlen = _env("MODULITH_BROKER_DLQ_MAX_STREAM_LEN") or opts.get("dlq_max_stream_len")
-    # Only the workers' consumers use it; checked here so a bad value stops the parent.
+    # Only the workers' consumers use these; checked here so a bad value stops the parent.
     _retry_backoff(opts)
+    _dispatch_concurrency(opts)
+    poll_block_ms = opts.get("poll_block_ms", 1000)
+    env_url = as_worker_sees("REDIS_URL", "MODULITH_BROKER_URL")
+    url = env_url or opts.get("url") or _DEFAULT_URL
+    env_name = "REDIS_URL" if "REDIS_URL" in os.environ else "MODULITH_BROKER_URL"
+    # Raises under the name of the setting the URL came from.
+    _connect(url, poll_block_ms, setting=env_name if env_url else "[tool.modulith.broker] url")
     broker = RedisStreamsBroker(
-        url=as_worker_sees("REDIS_URL", "MODULITH_BROKER_URL") or opts.get("url") or _DEFAULT_URL,
+        url=url,
         stream_prefix=as_worker_sees("MODULITH_STREAM_PREFIX", "MODULITH_BROKER_STREAM_PREFIX")
         or opts.get("stream_prefix")
         or _DEFAULT_PREFIX,
         max_stream_len=maxlen_env or opts.get("max_stream_len", _DEFAULT_MAXLEN),
         dlq_max_stream_len=dlq_maxlen,
         max_payload_bytes=_resolve_max_payload_bytes(opts),
-        poll_block_ms=opts.get("poll_block_ms", 1000),
+        poll_block_ms=poll_block_ms,
     )
+    broker._url_is_default = not (env_url or opts.get("url"))
     registry.register(_REDIS_SCHEME, broker)
     logger.info("registered redis-streams broker (prefix=%s)", broker._stream_prefix)
 
@@ -880,9 +1180,8 @@ def _make_redis_consumer(spec: ConsumerSpec) -> Consumer:
     Wraps the generic ``BrokerConsumer`` poll/claim/ack loop around the
     ``RedisStreamsBroker`` already registered on the producer side (pulled from
     ``spec.broker_registry`` by scheme), whose consumer-side methods
-    (ensure_group / read / ack / pending_entries / claim_pending / dead_letter)
-    the loop drives. One
-    Redis client serves both halves — no second connection is opened here.
+    (ensure_group / read / ack / pending_entries / claim_pending / release /
+    dead_letter) the loop drives. No Redis client is opened here.
     """
     from .._consumer import BrokerConsumer
     from ..runtime import _runtime
@@ -902,6 +1201,7 @@ def _make_redis_consumer(spec: ConsumerSpec) -> Consumer:
         max_delivery_attempts=options.get("max_delivery_attempts", 5),
         retry_backoff_base_seconds=retry_backoff_base_s,
         retry_backoff_cap_seconds=retry_backoff_cap_s,
+        dispatch_concurrency=_dispatch_concurrency(options),
     )
 
 

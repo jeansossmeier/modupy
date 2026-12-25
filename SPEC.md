@@ -999,7 +999,8 @@ url = "redis://localhost:6379"
 ```
 
 Each option also has an environment variable that takes precedence at deploy
-time: `REDIS_URL`, `MODULITH_STREAM_PREFIX`, `MODULITH_STREAM_MAXLEN`. An empty
+time: `REDIS_URL`, `MODULITH_STREAM_PREFIX`, `MODULITH_STREAM_MAXLEN`,
+`MODULITH_BROKER_DISPATCH_CONCURRENCY`. An empty
 or whitespace-only value counts as unset, so the TOML option or the default
 applies. (Values are literal — there is no `${VAR}` interpolation inside the
 TOML.)
@@ -1008,17 +1009,23 @@ Retention caveat: `max_stream_len` / `MODULITH_STREAM_MAXLEN` is enforced via
 `XADD MAXLEN ~`, which trims by stream length alone and is blind to
 consumer-group pending state — an undersized cap lets a publish burst silently
 trim entries that were delivered but never ACK'd (permanently losing them
-despite the XAUTOCLAIM recovery path) or never delivered at all. Only a trimmed
-pending entry is reported: the consumer logs it at ERROR level (via
+despite the XAUTOCLAIM recovery path) or never delivered at all. Both losses are
+logged at ERROR level. The consumer reports a trimmed pending entry by its id (via
 XAUTOCLAIM's deleted-ids element on Redis 7; on Redis 6.2, which answers with a
 nil row and no id, it finds the entry through the pending list, confirms with
 XRANGE that it is gone, and acknowledges it before logging). An entry trimmed
-before a consumer group read it is not in that group's pending list, so its
-loss is not reported.
+before a consumer group read it is not in that group's pending list; the broker
+reports how many there were when the group next reads. That needs Redis 7, which
+counts the entries a group has read: on Redis 6.2 this loss is not reported.
 Size `max_stream_len` well above the worst-case backlog (publish rate ×
 consumer downtime/latency). The dead-letter stream is likewise bounded
 (`dlq_max_stream_len`, default 10× `max_stream_len`) and best-effort, not a
 durable audit log — size it to the forensic retention window you need.
+
+A worker runs up to `dispatch_concurrency` (default 10) listeners at once, with
+the claim-renewal, stuck-listener and stop rules of the database and SHM
+consumers. On no broker do events have an order
+([Architecture §6](docs/ARCHITECTURE.md#event-order)).
 
 ### 10.2a Durable Local SHM Broker
 
@@ -1443,6 +1450,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `__main__.py` | ✅ | `python -m modulith`, the same entry point as the `modulith` command |
 | `_claims.py` | ✅ | Claim strategies (`lease`, `advisory_lock`, `none`) and the store capabilities the outbox sweep checks for |
 | `_health_failures.py` | ✅ | Broker-operation failures that hold a consumer's health at `degraded` |
+| `_error_text.py` | ✅ | Listener and store errors as one line: safe to store in any database, without secrets |
 | `_shutdown.py` | ✅ | Bounded cancellation for consumer shutdown |
 | `_starter.py` | ✅ | `modulith init`: the starter project, the quickstart example file for file; `modulith add module`: a new module |
 | `_skill.py` | ✅ | `modulith skill install`: copy the packaged skill into a skills directory |
@@ -1476,6 +1484,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `_polling_consumer.py` | ✅ | Shared lifecycle of the durable polling consumers behind the SHM and database brokers |
 | `_consumer_protocol.py` | ✅ | `PollingBroker`: the store operations a polling consumer needs |
 | `_delivery_dispatch.py` | ✅ | Concurrent delivery and fenced completion for polling consumers |
+| `_stream_dispatch.py` | ✅ | The same concurrent delivery for the Redis Streams consumer |
 | `_dead_letter.py` | ✅ | The dead-letter shape `modulith broker dead-letter` reads from any adapter |
 | `alembic.ini` | ✅ | Alembic configuration for the packaged migrations; its `sqlalchemy.url` is empty because `migrations/env.py` takes the URL from `-x url=` or `MODULITH_DB_URL` |
 | `migrations/` | ✅ | The packaged Alembic environment and revision chain for the outbox and broker schemas: `env.py`, `script.py.mako`, `version_table.py` (keeps the revision in `modulith_alembic_version`) and `versions/` |

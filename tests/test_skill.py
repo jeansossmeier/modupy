@@ -695,3 +695,46 @@ def test_skill_names_no_machine_local_paths() -> None:
     ]
 
     assert not problems, "\n".join(problems)
+
+
+async def test_the_receipt_recipe_holds_while_the_copy_of_an_earlier_event_is_still_written(
+    make_fake_app: Callable[..., str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recipe's modules run as printed, beside a listener that takes its time
+    to store the earlier event, in one process and with the in-memory path."""
+    from modulith import configure, publish
+
+    recipe = {
+        block.body.splitlines()[0].removeprefix("# myapp/"): block.body + "\n"
+        for block in _blocks(SKILL / "references" / "recipes.md")
+        if "customer_id" in block.body and block.body.startswith("# myapp/")
+    }
+    assert set(recipe) >= {"contracts/events.py", "payments/__init__.py", "receipts/__init__.py"}
+    recipe["receipts/__init__.py"] += (
+        "\n\nimport asyncio\n"
+        "from myapp.contracts.events import OrderCreated\n\n"
+        "copied: list[str] = []\n\n\n"
+        "@listener\n"
+        "async def copy_order(event: OrderCreated) -> None:\n"
+        "    copied.append(f'before {len(_sent)}')\n"
+        "    await asyncio.sleep(0.05)\n"
+        "    copied.append(f'after {len(_sent)}')\n"
+    )
+    make_fake_app(
+        {
+            "contracts": "",
+            "payments": recipe["payments/__init__.py"],
+            "receipts": recipe["receipts/__init__.py"],
+        },
+        package_name="myapp",
+        extra_files={"contracts/events.py": recipe["contracts/events.py"]},
+    )
+    configure(package="myapp")
+    receipts = importlib.import_module("myapp.receipts")
+    events = importlib.import_module("myapp.contracts.events")
+
+    await publish(events.OrderCreated("ord-1", "alice"))
+
+    assert receipts.sent_receipts() == ["receipt for ord-1 to alice"]
+    # The receipt went out before the copy was written, so it cannot have used it.
+    assert receipts.copied == ["before 0", "after 1"]

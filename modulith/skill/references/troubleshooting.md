@@ -161,7 +161,7 @@ modulith outbox status   # with the outbox on: does "completed" grow as you publ
 | `outbox sweep failed: the outbox tables in ... are missing or from an older version` | the tables were never created in the database `outbox_url` names, or `modupy` was upgraded without migrating it | run `modulith migrate` against that database; the saved events are delivered afterwards |
 | process topology, `shm` broker, events gone after a redeploy | the store sat in the default directory, which depends on the install path (`SHM broker state_dir is not set: ...` at startup) | set `state_dir` under `[tool.modulith.broker_options]` |
 | process topology, no outbox | the send to the broker happens inside `publish()`, separately from your commit | turn the outbox on, with `outbox_url`, so the send is saved with your data |
-| `redis-streams` broker | streams are trimmed to `max_stream_len`, and Redis without AOF forgets on restart | raise `max_stream_len`; enable Redis persistence |
+| `redis-streams` broker | streams are trimmed to `max_stream_len` (`... were trimmed from the stream ...` at ERROR), Redis without AOF forgets on restart, and a cache with an `allkeys-*` eviction policy deletes streams | raise `max_stream_len`; enable Redis persistence; set `maxmemory-policy noeviction` |
 
 ## A 404 through the proxy
 

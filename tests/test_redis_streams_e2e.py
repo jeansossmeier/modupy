@@ -215,7 +215,8 @@ async def test_stopped_consumer_with_a_pending_entry_keeps_its_identity(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
     """XGROUP DELCONSUMER discards the consumer's pending entries on real Redis,
-    so a consumer stopped mid-listener stays listed and a peer still reclaims."""
+    so a consumer stopped while its listener is stuck (it ran past ten times
+    ``reclaim_min_idle_ms``, 0 here) stays listed and a peer still reclaims."""
     broker = _broker(redis_url, redis_key_prefix)
     group = "modulith-mod"
     entered = asyncio.Event()

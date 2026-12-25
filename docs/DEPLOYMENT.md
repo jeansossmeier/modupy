@@ -747,9 +747,13 @@ The Redis image sets no password, so the command above requires one and publishe
 
 **⚠️ Redis Durability Caveat:** XADD MAXLEN `~` (approximate trimming) is blind to consumer-group PEL state. An undersized `max_stream_len` can permanently drop unacked entries, violating at-least-once delivery. Size `max_stream_len` well above worst-case backlog: **publish_rate × (consumer_downtime + processing_latency + reclaim_min_idle_ms)**. Default SHM and database brokers are NOT affected.
 
+A worker logs what the cap cost at `ERROR`: a trimmed pending entry by its id, and entries trimmed before the module read them by their number (`at least N event(s) on <stream> were trimmed from the stream before group modulith-<module> read them and are permanently lost`), at most once per stream every 10 s. The second line needs Redis 7: Redis 6.2 does not count what a group has read, so there such a loss stays silent.
+
 **Supported Redis versions:** Redis 6.2 or newer, because the consumer recovers pending entries with `XAUTOCLAIM`. A pending entry that `MAXLEN` trimmed is acknowledged and logged at `ERROR` on both 6.2 and 7: Redis 7 reports its id in the `XAUTOCLAIM` reply, while 6.2 answers with a nil row and keeps the entry pending, so the consumer finds it in the group's pending list, confirms with `XRANGE` that it is gone, and acknowledges it. Avoid Redis 7.0.0 to 7.0.3: when the entry the consumer is about to claim was trimmed, their `XAUTOCLAIM` claims the next idle entry instead, which then runs without waiting out its failure backoff. Redis 6.2, and 7.0.4 and later, claim only the entry named.
 
 **Redis persistence:** the events live in Redis streams, so they are only as durable as the Redis behind them. Redis ships with the append-only file off (`appendonly no`) and takes periodic snapshots, which can lose the latest writes in a crash. For events to survive a crash or restart, set `appendonly yes`, choose an `appendfsync` policy, and keep Redis's data directory on a persistent volume, or use a managed Redis with AOF enabled. `everysec` (Redis's default policy) can lose about the last second of writes in a crash, `always` syncs every write at a large cost in speed, and `no` leaves flushing to the operating system. The Docker command above does none of this, so it suits a first try only. See [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/).
+
+**Redis must not evict the streams.** Do not point `REDIS_URL` at a cache with an `allkeys-*` `maxmemory-policy`: when its memory fills, Redis deletes whole streams with every event and consumer group in them, and nothing logs it. Use `noeviction`, where a publish into a full Redis fails instead, or a `volatile-*` policy, which only evicts keys that have an expiry (the streams have none).
 
 **Tuning:**
 
@@ -761,12 +765,16 @@ export MODULITH_STREAM_PREFIX=myapp            # stream key prefix (default modu
 export MODULITH_STREAM_MAXLEN=100000           # XADD MAXLEN ~ cap (see caveat above)
 export MODULITH_BROKER_DLQ_MAX_STREAM_LEN=1000000  # dead-letter stream cap (default: 10x the stream cap)
 export MODULITH_BROKER_MAX_PAYLOAD_BYTES=1048576   # producer-side payload cap (default 16 MiB)
+export MODULITH_BROKER_DISPATCH_CONCURRENCY=20     # listeners one worker runs at once (default 10)
 ```
 
-The consumer-loop settings have no environment variable — set them in `pyproject.toml`. The two backoff values are the exception: `MODULITH_BROKER_RETRY_BACKOFF_BASE_SECONDS` and `MODULITH_BROKER_RETRY_BACKOFF_CAP_SECONDS` override them, as on the `shm` and `database` brokers.
+A `REDIS_URL` that is not a valid Redis URL stops every command and worker with a `ConfigurationError` that names the setting it came from and never shows the password. With no URL set, modupy uses `redis://localhost:6379`, and a worker that finds no Redis there says so.
+
+The other consumer-loop settings have no environment variable — set them in `pyproject.toml`. The two backoff values are the exception: `MODULITH_BROKER_RETRY_BACKOFF_BASE_SECONDS` and `MODULITH_BROKER_RETRY_BACKOFF_CAP_SECONDS` override them, as on the `shm` and `database` brokers.
 
 ```toml
 [tool.modulith.broker_options]
+dispatch_concurrency = 10          # listeners one worker runs at once
 poll_block_ms = 1000               # XREADGROUP block timeout
 reclaim_min_idle_ms = 60000        # idle threshold before a pending entry is claimed
 max_delivery_attempts = 5          # attempts before dead-lettering
@@ -776,7 +784,9 @@ retry_backoff_cap_seconds = 5      # longest extra wait
 
 The Redis client gets `socket_timeout = poll_block_ms / 1000 + 5` seconds (6 s by default) and `socket_keepalive = true`. `XREADGROUP BLOCK` is only a server-side timeout, so without these a hung server or a half-open connection would stall reads forever. Query options in `REDIS_URL` win over these defaults, for example `redis://cache:6379?socket_timeout=30&socket_keepalive=false`. Keep any `socket_timeout` you set above the block time, or every idle poll times out. With the timeout, a slow direct `publish()` raises `TimeoutError` instead of hanging.
 
-Read batch size and listener concurrency are not tunable on the Redis path; scale out with more workers per module (`[tool.modulith.workers]`) instead.
+Each process opens up to 100 connections for publishes, acknowledgements and claims, and each worker one more per event type it consumes, for its blocking read. Past 100 calls in flight, a call waits up to 20 s for a free connection and then fails with `No connection available.` To change the 100, add `max_connections` to the URL (`redis://cache:6379?max_connections=300`; it then also caps the blocking reads, so keep it above the number of event types a worker consumes). Keep Redis's own `maxclients` above the sum over all processes.
+
+A worker runs up to `dispatch_concurrency` listeners at once and reads no more events while all its slots are taken, which leaves them to the module's other workers. Set it to 1 for listeners that must not overlap within one worker. To handle more events, raise it for listeners that wait on I/O, and add workers (`[tool.modulith.workers]`) for listeners that use the CPU. The read batch size is not tunable.
 
 ### C. Postgres Broker (Advanced)
 
@@ -1552,13 +1562,13 @@ In single-process topology there is no proxy and no actuator: modupy adds no HTT
 
 - On every consumer, the failure expires after the redelivery window: `reclaim_min_idle_ms` for Redis, `reclaim_stale_seconds` for the database and SHM brokers. By then the affected message is eligible for reclaim, here or on a peer replica, on Redis once it has also sat out the failure backoff. A write that fails again on the retry records a fresh failure, so a persistent failure shows up again, but `/health` can report ready between the expiry and that retry.
 - On Redis only, the failure clears as soon as its message is no longer pending in the consumer group, for example because a peer replica reclaimed and acknowledged it.
-- On every consumer, a write that fails after a later write of the same kind has succeeded for the same target is never recorded if it started first. The database and SHM consumers complete up to `dispatch_concurrency` rows at once, so a slow failure can arrive after the broker has already proved healthy again; the Redis consumer applies the same rule to its ack and dead-letter writes.
+- On every consumer, a write that fails after a later write of the same kind has succeeded for the same target is never recorded if it started first. A consumer completes up to `dispatch_concurrency` deliveries at once, so a slow failure can arrive after the broker has already proved healthy again.
 
 A failure on one target never clears because another target succeeded. The exceptions are the database and SHM consumers' claim and claim-renewal heartbeat, which are tracked per consumer group.
 
 **When a stalled consumer degrades `/health`.** A consumer that stops making progress reports `degraded` (503) even when no broker call has failed:
 
-- **A listener that never returns** (database and SHM brokers). The stuck listener holds one of the consumer's `dispatch_concurrency` slots, and the consumer keeps claiming and delivering other messages with the rest. A message's claim is renewed until `reclaim_stale_seconds * 10` (default 600 s) after its own listener started. Past that, health reports `degraded` with the detail `listener has not returned after Ns for <event type> on <target> (row <id>); its claim is no longer renewed and it holds a dispatch slot until it returns`, naming the first five stuck rows and then `and N more`. The consumer also logs an ERROR line starting `claim renewal for group ... stopped after` that names the same rows. Once the claim has been idle for `reclaim_stale_seconds`, a peer's next claim charges the message one attempt and delivers it again after the failure backoff while the first listener may still be running, and the first listener's result is discarded when it returns. This consumer's own claims leave the message to its listener, so without a peer it waits for the listener or a restart. Each reclaim, a peer's or a restarted consumer's, charges the message one attempt, so a listener that hangs on every delivery ends dead-lettered after `max_delivery_attempts` reclaims, each hung call holding its slot. Without restarts the reclaims stop once every consumer of the group runs a hung copy, so with one consumer the message stays with its first listener. A listener that is only slow is treated the same way, so keep `reclaim_stale_seconds * 10` above your slowest listener's run. While the worker runs, modupy never cancels a listener without a budget, so this one keeps running; a stop of the worker cancels it after a 1 s grace, unless it is a plain `def` listener (see [Graceful Shutdown](#graceful-shutdown)). The consumer's health recovers only when the listener returns. Give an async listener that calls something slow `@listener(timeout=seconds)`: past it the listener is cancelled, the delivery fails and is redelivered, and its slot is free again. Only an `async def` listener takes a timeout, and the cancellation lands at its next `await`. A plain `def` listener, or blocking work an async one hands to a thread, cannot be stopped, so give blocking code a worker process of its own (`own_process`) that can be restarted.
+- **A listener that never returns** (every broker; on Redis read `reclaim_min_idle_ms` for `reclaim_stale_seconds` below, and `<message id>@<target>` for the row id). The stuck listener holds one of the consumer's `dispatch_concurrency` slots, and the consumer keeps claiming and delivering other messages with the rest. A message's claim is renewed until `reclaim_stale_seconds * 10` (default 600 s) after its own listener started. Past that, health reports `degraded` with the detail `listener has not returned after Ns for <event type> on <target> (row <id>); its claim is no longer renewed and it holds a dispatch slot until it returns`, naming the first five stuck rows and then `and N more`. The consumer also logs an ERROR line starting `claim renewal for group ... stopped after` that names the same rows. Once the claim has been idle for `reclaim_stale_seconds`, a peer's next claim charges the message one attempt and delivers it again after the failure backoff while the first listener may still be running, and the first listener's result is discarded when it returns (on Redis its success acknowledges the message for both). This consumer's own claims leave the message to its listener, so without a peer it waits for the listener or a restart. Each reclaim, a peer's or a restarted consumer's, charges the message one attempt, so a listener that hangs on every delivery ends dead-lettered after `max_delivery_attempts` reclaims, each hung call holding its slot. Without restarts the reclaims stop once every consumer of the group runs a hung copy, so with one consumer the message stays with its first listener. A listener that is only slow is treated the same way, so keep `reclaim_stale_seconds * 10` above your slowest listener's run. While the worker runs, modupy never cancels a listener without a budget, so this one keeps running; a stop of the worker cancels it after a 1 s grace, unless it is a plain `def` listener (see [Graceful Shutdown](#graceful-shutdown)). The consumer's health recovers only when the listener returns. Give an async listener that calls something slow `@listener(timeout=seconds)`: past it the listener is cancelled, the delivery fails and is redelivered, and its slot is free again. Only an `async def` listener takes a timeout, and the cancellation lands at its next `await`. A plain `def` listener, or blocking work an async one hands to a thread, cannot be stopped, so give blocking code a worker process of its own (`own_process`) that can be restarted.
 - **A Postgres or MySQL server that stops answering.** Health reports `degraded` with the detail `no database broker claim completed in 30s` once a claim has waited that long. The claim itself fails only after ten times the call limit (600 s by default), so that a slow claim on a very large table is not cut off. Health recovers with the next claim that completes.
 - **A Redis server that stops answering.** Health reports `degraded` with the detail `no broker read completed in Ns` once a read has waited `5 * poll_block_ms + 1 s`. The consumer logs one WARNING per stall. The Redis client's socket timeout (see [Redis Streams Broker](#b-redis-streams-broker)) then fails the hung read. The consumer logs `broker read failed`, backs off and retries, and health stays `degraded` until a read succeeds.
 
@@ -1617,6 +1627,12 @@ modupy configures no exporter. Set up an OpenTelemetry tracer provider in your a
 1. Create the subpackage: `myapp/my_module/__init__.py`
 2. Optionally add a manifest: `myapp/my_module/_manifest.py`
 3. Restart: in single-process, restart the app; in topology mode, restart `modulith run`, because it derives its workers and proxy routes once at startup, so a module added later has no worker to restart (under Kubernetes, regenerate the manifests with `modulith k8s-manifest` and roll them out)
+
+With one process per module, the broker decides whether the new module's listeners also run for events published before its first start:
+
+- **`database`**: no. They get what is published once the module's worker has subscribed (`no_subscriber_policy = "store"` can keep older ones).
+- **`shm`**: yes, for the last hour (`orphan_retention_seconds`).
+- **`redis-streams`**: yes, for everything still in the stream, up to about `max_stream_len` events (10,000) per event type, however old. A new `notifications` module could mail every customer again. To start with new events only, create the module's group at the end of each stream it consumes before its first start: `redis-cli XGROUP CREATE <stream_prefix>.<target> modulith-<module> '$' MKSTREAM`, for example `XGROUP CREATE modulith.events.myapp.contracts.events.OrderPlaced modulith-notifications '$' MKSTREAM`.
 
 ### Retiring a Module
 
@@ -1825,16 +1841,14 @@ message only when its listener had started. The charged message waits out the
 failure backoff, then runs alone: the consumer starts it only when no other
 listener of its own is running and starts nothing beside it. So when a message
 kills the worker, the healthy messages that were running beside it are charged
-once, and each later crash charges only the message that caused it. A Redis
-read counts a delivery for every entry it returns, but the consumer reads all
-its streams at once and runs one listener at a time, so it sets the count of
-every entry back to 0 and raises it to 1 just before running that entry. A reclaim raises the
-count by one, so it hands over an entry whose listener never started as that
-entry's first delivery. The consumer claims one entry at a time, just before
-running it, once a charged entry has also sat out the failure backoff. So when
-a message kills the worker, the entries read with it are not charged, and each
-crash charges only the message that caused it. A crash in the moment between
-a read and that reset still charges the batch once. A charge logs a WARNING,
+once, and each later crash charges only the message that caused it. The Redis
+consumer keeps the same rules with Redis's own count. A read counts a delivery
+for every entry it returns, so the consumer sets that count back to 0 and
+raises it to 1 just before the entry's listener starts; a crash in the moment
+between the read and that reset still charges the batch once. The consumer
+claims one entry at a time, just before running it, once a charged entry has
+also sat out the failure backoff, and it runs alone only an entry whose
+consumer died, not one whose listener raised. A charged reclaim logs a WARNING,
 and a dead letter, by reclaim or by a failed last attempt, logs an ERROR, both
 naming the message, event type, target and group.
 Messages of another module hosted in the
@@ -1867,7 +1881,12 @@ its next poll. A broker without dead-letter support, such as a custom one, exits
 On the Redis broker the command reads the `<stream_prefix>.<target>.dead`
 streams. Redis stores no error text for a dead letter, so `last_error` is
 `None`. `attempts` is how many times the consumer group delivered the message
-before it was dead-lettered. The creation time is the entry id's timestamp. `--retry-all` re-adds each entry to
+before it was dead-lettered. The creation time is the entry id's timestamp.
+Two deployments can share one Redis under different prefixes, even when one
+prefix extends the other (`shop` and `shop.staging`): each dead letter records
+its prefix, and the command leaves those of another prefix alone. Dead letters
+written before modupy recorded it do not say, so with such a pair, clear the
+longer prefix's dead letters first. `--retry-all` re-adds each entry to
 its target's stream and deletes it from the dead stream. Redis cannot address
 one consumer group, so a re-added message reaches every group on that stream:
 a target is resubmitted only when its stream has **one** consumer group. For a
@@ -1875,15 +1894,17 @@ target with several groups nothing is resubmitted; the command resubmits the
 other targets, then names the target and its groups in an error and exits 1.
 
 **Consuming (every broker):**
+- Events arrive in no fixed order, and listeners overlap: see [Event order](ARCHITECTURE.md#event-order)
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
 - A `database` or `shm` consumer logs an outage once in full: an ERROR with the traceback when the first call fails, one WARNING line for each other kind of call that fails with it, then one line a minute with the error and the number of failures, and one line when the call works again (`claim for modulith-inventory works again after 42s (failed 17x)`)
 - A `database` or `shm` worker that cannot reach its store when it starts exits with one line naming the store, and the supervisor restarts it as after a crash. Set `--log-level debug` to see the traceback
 - A message that a stopped or crashed consumer left claimed or pending is delivered again once it has sat idle for `reclaim_stale_seconds` (database and SHM) or `reclaim_min_idle_ms` plus the failure backoff (Redis). Consumers reclaim it themselves: the supervisor takes no part, and nothing rebalances
-- A database or SHM consumer that stops gracefully hands back the messages it claimed but never started delivering, uncharged, so a peer takes them on its next poll. If a listener is still running when the stop's 1 s grace ends, the stop cancels it (except a plain `def` listener; see [Graceful Shutdown](#graceful-shutdown)) and still hands back the messages queued behind it. A database or SHM consumer hands back the message whose listener the stop cancelled at once as well, without charging a delivery attempt, so restarts of a healthy worker never dead-letter it. That holds while the listener has run for less than `reclaim_stale_seconds * 10` (600 s by default), the point where `/health` reports it stuck. A listener past that keeps its message claimed, and the reclaim charges the message one attempt, so a listener that hangs on every delivery still ends dead-lettered after `max_delivery_attempts`
+- A consumer that stops gracefully hands back the messages it claimed but never started delivering, uncharged, so a peer takes them on its next poll. If a listener is still running when the stop's 1 s grace ends, the stop cancels it (except a plain `def` listener; see [Graceful Shutdown](#graceful-shutdown)) and still hands back the messages queued behind it. It hands back the message whose listener the stop cancelled at once as well, without charging a delivery attempt, so restarts of a healthy worker never dead-letter it. That holds while the listener has run for less than `reclaim_stale_seconds * 10` (`reclaim_min_idle_ms * 10` on Redis; 600 s by default), the point where `/health` reports it stuck. A listener past that keeps its message claimed, and the reclaim charges the message one attempt, so a listener that hangs on every delivery still ends dead-lettered after `max_delivery_attempts`
 
 **Redis broker:**
+- While Redis is down, a worker logs the first failure at ERROR with its traceback, then one WARNING line when another call starts failing for a different reason and one every 30 s, and `the broker answers again after Ns` at the end
 - A consumer creates its group when it starts, from the beginning of the stream, and creates it again if Redis reports `NOGROUP`. Entries published while every consumer is down wait in the stream, until the `MODULITH_STREAM_MAXLEN` cap (10000 by default) trims the oldest, unacknowledged ones included (see the Redis durability caveat above)
-- Every worker start names its consumer afresh, and Redis lists a consumer in `XINFO CONSUMERS` until it is deleted. A consumer that stops gracefully deletes itself from the group with `XGROUP DELCONSUMER`, but only when it has no pending entries, because that command also discards them; a failure to delete is logged and does not fail the stop. So a worker that was killed, or stopped while a listener was still running, stays listed with a `pending` count and an ever-growing `idle`. Peers reclaim its entries after `reclaim_min_idle_ms` as usual; once `XPENDING <stream> <group> - + 10 <consumer>` shows none, `XGROUP DELCONSUMER <stream> <group> <consumer>` removes the name
+- Every worker start names its consumer afresh, and Redis lists a consumer in `XINFO CONSUMERS` until it is deleted. The entries that failed listeners and stopped workers handed back belong to a consumer named `modulith:released`, which stands for no worker: leave it in place. A consumer that stops gracefully deletes itself from the group with `XGROUP DELCONSUMER`, but only when it has no pending entries, because that command also discards them; a failure to delete is logged and does not fail the stop. So a worker that was killed, or stopped while a listener was already reported stuck, stays listed with a `pending` count and an ever-growing `idle`. Peers reclaim its entries after `reclaim_min_idle_ms` as usual; once `XPENDING <stream> <group> - + 10 <consumer>` shows none, `XGROUP DELCONSUMER <stream> <group> <consumer>` removes the name
 
 ### Graceful Shutdown
 
@@ -1900,12 +1921,13 @@ Consumer shutdown is bounded: a poll task whose cancellation is absorbed (a
 driver that never finishes closing a cancelled connection) is cancelled again
 after 10 s and, if it still ignores that, abandoned with an error log after
 another 10 s, so a Redis consumer's `stop()` returns within 20 s in the worst
-case. The database and SHM consumers first give a claim or dispatch already
-under way up to 1 s to finish, then stop the poll task and then a prune task,
-each under that bound, so theirs can take up to 41 s. A consumer sleeping
-between polls skips that second. A database or SHM consumer whose stop cancels
-a running listener releases that message uncharged when the listener has run
-for less than `reclaim_stale_seconds * 10`, and leaves it to the reclaim, which
+case. Every consumer first gives a dispatch already under way (and on the
+database and SHM brokers a claim) up to 1 s to finish. The database and SHM
+consumers then stop the poll task and a prune task, each under that bound, so
+theirs can take up to 41 s. A consumer with nothing under way skips that
+second. A consumer whose stop cancels a running listener releases that message
+uncharged when the listener has run for less than `reclaim_stale_seconds * 10`
+(`reclaim_min_idle_ms * 10` on Redis), and leaves it to the reclaim, which
 charges an attempt, when it ran longer.
 
 On POSIX, `modulith run` shuts down in this order:
@@ -1928,7 +1950,7 @@ sequenceDiagram
 ```
 
 The proxy gives its in-flight requests 30 s to finish and then cancels the rest, so a request waiting on a worker that never answers cannot hold up the stop. The supervisor then sends SIGTERM to every worker at once, and SIGKILL to any still running 30 s later.
-Within that window, in-flight requests and after-commit outbox deliveries run to completion, but a listener that a broker consumer is running when its worker stops is cancelled, and its message is delivered again later. A plain `def` listener is the exception: it runs on an executor thread, so the stop cancels only the wait for it, the thread keeps running until the listener returns, and the worker does not exit before then unless SIGKILL ends it. Its message is delivered again later as well.
+Within that window, in-flight requests and after-commit outbox deliveries run to completion, but a listener that a broker consumer is still running 1 s after its worker began to stop is cancelled, and its message is delivered again later. A plain `def` listener is the exception: it runs on an executor thread, so the stop cancels only the wait for it, the thread keeps running until the listener returns, and the worker does not exit before then unless SIGKILL ends it. Its message is delivered again later as well.
 A pod from the generated Kubernetes manifests runs a worker alone, so it gets SIGTERM directly and skips the supervisor's steps.
 
 A database or SHM consumer's worst-case stop (41 s) is longer than that 30 s window, so SIGKILL can cut a slow stop short. The messages the consumer still held then come back through the reclaim described under [Recovering from Broker Failure](#recovering-from-broker-failure): after `reclaim_stale_seconds` on the database and SHM brokers, after `reclaim_min_idle_ms` on Redis.
@@ -2038,8 +2060,8 @@ A process a dead worker started (a fork-started pool child, say) can outlive it 
 ### High Latency
 
 1. Database broker — tune batch size: `MODULITH_BROKER_BATCH_SIZE=200` (default 100)
-2. Database broker — increase concurrency: `MODULITH_BROKER_DISPATCH_CONCURRENCY=20` (default 10)
-3. Redis broker — neither knob exists; add workers instead (`[tool.modulith.workers]`)
+2. Every broker — run more listeners at once in each worker, when they wait on I/O: `MODULITH_BROKER_DISPATCH_CONCURRENCY=20` (default 10)
+3. Every broker — add workers (`[tool.modulith.workers]`), when they use the CPU
 4. Profile with `modupy[otel]` and check span duration
 
 ---

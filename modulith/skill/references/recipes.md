@@ -321,6 +321,61 @@ async def on_shipped(event: OrderShipped) -> None:
 
 If the event does not carry the field yet, add it in contracts with a default (recipe 3). `orders` imports nothing from `shipping`, and a route in `orders` that returns `tracking_number_of(order_id)` answered the same in one process and with one process per module.
 
+The copy can be missing when another listener needs it. Events are not ordered: when `payments` answers `OrderCreated` with `PaymentReceived`, a `receipts` module can get `PaymentReceived` while its own `OrderCreated` listener is still writing, in one process as well as in several. If a listener needs the data to act, put it on the event that triggers it:
+
+```python
+# myapp/contracts/events.py
+from dataclasses import dataclass
+
+from modulith import event
+
+
+@event
+@dataclass(frozen=True)
+class OrderCreated:
+    order_id: str
+    customer_id: str = ""  # added to an existing event, so it has a default
+
+
+@event
+@dataclass(frozen=True)
+class PaymentReceived:
+    order_id: str
+    customer_id: str = ""
+```
+
+```python
+# myapp/payments/__init__.py
+from modulith import listener, publish
+
+from myapp.contracts.events import OrderCreated, PaymentReceived
+
+
+@listener
+async def charge(event: OrderCreated) -> None:
+    await publish(PaymentReceived(order_id=event.order_id, customer_id=event.customer_id))
+```
+
+```python
+# myapp/receipts/__init__.py
+from modulith import listener
+
+from myapp.contracts.events import PaymentReceived
+
+_sent: list[str] = []
+
+
+def sent_receipts() -> list[str]:
+    return list(_sent)
+
+
+@listener
+async def send_receipt(event: PaymentReceived) -> None:
+    _sent.append(f"receipt for {event.order_id} to {event.customer_id}")
+```
+
+When the event cannot carry the data, raise while the copy is missing (`raise LookupError(f"no customer yet for {event.order_id}")`), so the outbox or the broker delivers again. With neither (one process, `outbox = "memory"`) nothing delivers a second time, and the data has to be on the event.
+
 **Way 2: call the other module's public function**, `from myapp.shipping import tracking_for`. Use it when the caller needs the answer during the request and the function reads shared storage. `modulith verify` accepts it. Know what it costs: with that import over the in-memory dict above, `GET /orders/ord-1/tracking` answered 200 in one process and 404 with one process per module, because each process holds its own copy of `shipping`'s state. `modulith doctor` then reports `⚠ process-split readiness — 75% of cross-module interactions via events` and `orders: 1 direct cross-module import(s)`. If the caller has a manifest, add `"shipping"` to its `declared_dependencies`. If `shipping` already imports `orders`, it is a cycle: use way 1.
 
 **Way 3: both need the same type.** Move the class into `myapp/contracts/` and import it from there in both modules.

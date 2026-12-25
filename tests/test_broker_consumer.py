@@ -24,6 +24,7 @@ from modulith.adapters.shm_broker import ShmBroker, ShmConsumer
 from modulith.brokers import BrokerRegistry
 from modulith.event_bus import InMemoryEventBus
 from modulith.serializers import JsonEventSerializer
+from tests.test_redis_broker import reclaim
 
 
 @event
@@ -176,7 +177,7 @@ async def test_reclaim_surfaces_deleted_pending_messages(caplog) -> None:
     consumer = _make_consumer(broker, targets=["t"])
 
     with caplog.at_level(logging.ERROR, logger="modulith.consumer"):
-        await consumer._reclaim("t")
+        await reclaim(consumer, "t")
 
     loss_records = [
         r
