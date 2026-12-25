@@ -91,9 +91,12 @@ _ASYNC_DRIVERS = {
 }
 
 
-def _create_outbox_engine(url: str, pool: dict[str, Any]) -> Any:
+def _create_outbox_engine(url: str, pool: dict[str, Any], *, pooled: bool = True) -> Any:
     """``create_async_engine(url)``, every misconfiguration as one that names
     the setting and the fix.
+
+    Without ``pooled``, each connection is closed after use, except the one that
+    holds an in-memory SQLite database.
 
     The driver's own error is dropped, and only the URL's scheme is repeated:
     some of those errors quote the part of the URL that holds the password.
@@ -113,12 +116,16 @@ def _create_outbox_engine(url: str, pool: dict[str, Any]) -> Any:
     try:
         from sqlalchemy.exc import ArgumentError, InvalidRequestError, NoSuchModuleError
         from sqlalchemy.ext.asyncio import create_async_engine
+        from sqlalchemy.pool import NullPool, QueuePool
     except ImportError:
         raise ConfigurationError(
             f"the outbox needs SQLAlchemy with asyncio support, which is not installed. Run: {install}"
         ) from None
     try:
-        return create_async_engine(url, **pool)
+        engine = create_async_engine(url, **pool)
+        if not pooled and isinstance(engine.pool, QueuePool):
+            engine = create_async_engine(url, poolclass=NullPool)
+        return engine
     except ModuleNotFoundError as exc:
         raise ConfigurationError(
             f"{setting} uses {scheme}://, whose driver {exc.name!r} is not installed. {fix}"
@@ -398,6 +405,9 @@ class Runtime:
         # at bootstrap. Embedding contexts — most notably the pytest plugin's
         # event-capturing spy — append here before triggering bootstrap.
         self._extra_plugins: list[Any] = []
+        # False in tests: a pooled connection can only be closed on the event loop
+        # that opened it, and a test's loop is closed before its fixtures end.
+        self._pool_outbox = True
 
         # Plugin names to skip at bootstrap — forwarded to
         # create_plugin_manager(disable=...). Set via
@@ -778,7 +788,7 @@ class Runtime:
                     ", ".join(sorted({**tuning, **pool})),
                 )
             return
-        engine = _create_outbox_engine(cfg.outbox_url, pool)
+        engine = _create_outbox_engine(cfg.outbox_url, pool, pooled=self._pool_outbox)
         from sqlalchemy import event
 
         from .adapters.postgres_outbox import PostgresPublicationStore
@@ -2028,6 +2038,7 @@ class Runtime:
             postgres_outbox._reset_for_testing()
             self._owned_outbox = self._outbox_serializer = None
         self._extra_plugins = []
+        self._pool_outbox = True
         self._disabled_plugins = []
         # The manifest registry is a separate module-global, populated by
         # declare_module at import time. Resetting the runtime without clearing

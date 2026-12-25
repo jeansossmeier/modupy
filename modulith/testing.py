@@ -196,6 +196,7 @@ def modulith_app(request: pytest.FixtureRequest) -> Iterator[ModulithTestApp]:
     with application_for(request, test_files, imports):
         test_app = ModulithTestApp()
         _runtime._extra_plugins.append(_SpyPlugin(test_app))
+        _runtime._pool_outbox = False
         yield test_app
 
 

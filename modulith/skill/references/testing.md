@@ -280,6 +280,7 @@ def test_payment_logic_without_the_outbox(scenario: Scenario) -> None:
 - `scenario.call(create_order, "alice")...within(seconds=5)` also works with the `database` fixture; give it a few seconds.
 - Pointed at a database that was never migrated, an outbox test fails with `sqlite3.OperationalError: no such table: event_publications`. Without the fixture, it uses `outbox_url` from `pyproject.toml`, which may be your development database.
 - `from modulith.cli import app` needs `modupy[cli]`.
+- In a `modulith_app` or `scenario` test, modupy closes each connection it opens to `outbox_url` after use, so none outlives the test. `pool_size` and `max_overflow` have no effect there.
 
 ## One module as a worker
 

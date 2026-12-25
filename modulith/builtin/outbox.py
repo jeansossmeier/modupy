@@ -1905,7 +1905,10 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
     charged as an interrupted delivery.
     """
     token = publication.claim_token
-    if not token or not hasattr(_store, "renew_claim"):
+    # ClaimingStore capability -- not on the base PublicationStore Protocol. Kept
+    # for the whole delivery, which a test's reset of the module can interrupt.
+    store: Any = _store
+    if not token or not hasattr(store, "renew_claim"):
         await _dispatch_publication(publication)
         return
 
@@ -1913,9 +1916,6 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
     renew_interval = _claim_lease_seconds / 3.0
 
     async def _renew_loop() -> None:
-        assert _store is not None and token is not None
-        # ClaimingStore capability — not on the base PublicationStore Protocol.
-        store_any: Any = _store
         loop = asyncio.get_running_loop()
         lease_deadline = loop.time() + _claim_lease_seconds
         renew_until = loop.time() + _claim_lease_seconds * _MAX_LEASE_RENEWAL_FACTOR
@@ -1937,7 +1937,7 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
                 )
                 return
             try:
-                ok = await store_any.renew_claim(publication.id, token, _claim_lease_seconds)
+                ok = await store.renew_claim(publication.id, token, _claim_lease_seconds)
             except Exception:
                 expired = loop.time() >= lease_deadline
                 logger.warning(
@@ -1971,9 +1971,8 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
             # stop as an interrupted delivery (PostgresPublicationStore.claim_batch).
             stop.set()
             renew_task.cancel()
-            store_any: Any = _store
             try:
-                await store_any.renew_claim(publication.id, token, 0.0)
+                await store.renew_claim(publication.id, token, 0.0)
             except Exception:
                 logger.warning(
                     "could not release publication %s after its delivery was "
