@@ -6,10 +6,12 @@
 
 This guide assumes you have a FastAPI app of moderate size (50k-200k
 lines), structured as folders without enforced boundaries, with at
-least some database access via SQLAlchemy. Django projects and sync-only
-codebases that won't go async are outside the audience modupy is built
-for (SPEC.md, "Who This Is Not For"); [When modupy is the wrong
-choice](#when-modupy-is-the-wrong-choice) lists the other reasons to skip it.
+least some database access via SQLAlchemy. Synchronous SQLAlchemy sessions and
+`def` routes are fine: `publish_sync()` publishes from them, and the outbox
+saves the event in the sync session's own transaction. Django projects are
+outside the audience modupy is built for (SPEC.md, "Who This Is Not For");
+[When modupy is the wrong choice](#when-modupy-is-the-wrong-choice) lists the
+other reasons to skip it.
 
 The migration has seven steps. Steps 1-3 are mandatory for any
 modupy adoption. Steps 4-5 are optional but recommended — they are
@@ -38,19 +40,41 @@ modulith audit                 # writes MIGRATION.md (--output to change, --forc
 ```
 
 (The `cli` extra installs the `modulith` command's dependencies; the bare
+<<<<<<< HEAD
 `modupy` package is import-only. Don't shell-redirect stdout onto
 `MIGRATION.md` — the command already writes the full report there and
 echoes a short summary to stdout, so a redirect onto the same file
 corrupts the report it just wrote.)
+||||||| 4145127
+`modulith` package is import-only. Don't shell-redirect stdout onto
+`MIGRATION.md` — the command already writes the full report there and
+echoes a short summary to stdout, so a redirect onto the same file
+corrupts the report it just wrote.)
+=======
+`modulith` package is import-only. The command writes the report to the
+file itself and prints a short summary; `--output -` prints the report
+instead.)
+>>>>>>> 26ac8f8
 
 `modulith audit` reads your codebase non-destructively and produces a
 Markdown report. It never replaces a file that already exists: when
 `MIGRATION.md` (or the `--output` file) is there, it exits with code 1
 naming the file and leaves it unchanged, and `--force` replaces it. Run
+<<<<<<< HEAD
 from the project root without a path, it audits your
 application package: the one `[tool.modulith] package` names, else `src/`
 holding one package, otherwise the one top-level package (`app/`), and that
 package's subpackages are the module candidates.
+||||||| 4145127
+from the project root without a path, it audits your
+application package: `src/` holding one package, otherwise the one top-level
+package (`app/`), and that package's subpackages are the module candidates.
+=======
+without a path, it audits your application package: the one
+`[tool.modulith] package` names, else `src/` holding one package, else the
+one top-level package (`app/`). That package's subpackages are the module
+candidates.
+>>>>>>> 26ac8f8
 Loose-script directories without an `__init__.py` (`tools/`, `bin/`) beside
 the package don't count, and tests, docs, scripts, examples, migrations,
 virtualenvs, hidden, build and unreadable directories are ignored when it
@@ -66,7 +90,11 @@ too: `myapp/tests/` is test code, not a module, for discovery and
 names files relative to the audited directory, so it can be committed and
 diffed. The report holds:
 - A proposed module structure based on your folder layout
-- A list of cross-module imports that would become violations
+- A list of cross-module imports, and how many of them `modulith verify`
+  flags: private names, and types that live outside `contracts`. An import
+  of another module's public function is allowed; it is still a tie to cut
+  before the two can run apart. Files at the root of the package, such as
+  `main.py`, belong to no module and count for nothing
 - A list of database tables that multiple parts of the code touch (these
   are your future ownership decisions)
 - A "modupy-readiness score" (0-100) based on how much of your
@@ -144,8 +172,8 @@ modulith verify --mode=ratchet --update-baseline
 ```
 
 This generates `.modulith-baseline.json` containing every existing
-boundary violation. The verifier passes them as grandfathered. Add to
-your CI:
+boundary violation. The verifier passes them as grandfathered, also after
+you move the import, rename its file or reorder its names. Add to your CI:
 
 ```yaml
 # .github/workflows/ci.yml
@@ -208,8 +236,8 @@ class OrderCreated:
 ```
 
 Keep an empty `app/contracts/__init__.py` beside it, as the Step 2 tree shows.
-A folder without an `__init__.py` is not a module, so `modulith verify` would
-silently skip the contracts rules.
+A folder without an `__init__.py` is not a module, so the contracts rules would
+not apply to it; `modulith verify` warns about such a folder (`missing-init`).
 
 ```python
 # app/orders/_internal/service.py
@@ -241,6 +269,8 @@ from app.inventory import handlers  # noqa: F401 — registers the @listeners
 That last import matters: module discovery imports each module *package*
 (its `__init__.py`), not every submodule — a `@listener` in `handlers.py`
 only registers if the package imports it (or a `_manifest.py` declares it).
+`modulith verify` fails on a file with listeners that nothing imports, and
+`modulith events` shows which listeners each event reaches.
 
 Solid arrows are imports, dotted arrows are the event at runtime:
 
@@ -285,8 +315,7 @@ turn the outbox on:
 2. Set `outbox = "postgres"` and `outbox_url` (or `MODULITH_OUTBOX_URL`) under
    `[tool.modulith]`.
 3. Run `modulith migrate`.
-4. Publish inside a session bound with `bind_session`/`unbind_session` from
-   `modulith.builtin.outbox`.
+4. Publish inside a `transaction()` block from `modulith.builtin.outbox`.
 5. Call `outbox.start()` and `await outbox.shutdown()` in the app's lifespan,
    after `modulith.bootstrap()`.
 
@@ -316,12 +345,40 @@ modulith migrate
 ```
 
 Pass `--url <sqlalchemy url>` to migrate another database, and a revision
+<<<<<<< HEAD
 (`modulith migrate <revision>`) to stop short of `head`. It only upgrades: on a
 database already past that revision it changes nothing and says so. The chain
 creates the outbox tables and also the `broker_*` tables of the database
 broker. It records its revision in its own `modulith_alembic_version` table, so
 it can share a database with your application's Alembic history in
 `alembic_version`.
+||||||| 4145127
+(`modulith migrate <revision>`) to stop short of `head`. The chain creates the
+outbox tables and also the `broker_*` tables of the database broker. The chain
+records its revision in its own `modulith_alembic_version` table, so it can
+share a database with your application's Alembic history in `alembic_version`.
+=======
+(`modulith migrate <revision>`) to stop short of `head`; it only upgrades, so a
+database already past that revision is left as it is, with exit 1. The chain creates the
+outbox tables and also the `broker_*` tables of the database broker. The chain
+records its revision in its own `modulith_alembic_version` table, so it can
+share a database with your application's Alembic history in `alembic_version`.
+>>>>>>> 26ac8f8
+
+`alembic revision --autogenerate` proposes to drop every table your metadata
+does not list, and dropping modupy's tables destroys every undelivered event.
+modupy registers an Alembic plugin that takes those drops out of the revision
+and logs `Kept modupy's tables: ...`, so on Alembic 1.18 and newer your
+`env.py` needs nothing. Older versions load no plugins: add this line to your
+`env.py`, or upgrade Alembic.
+
+```python
+import modulith  # keeps modupy's tables out of --autogenerate
+```
+
+`modulith migrate` and `modulith doctor` warn when an Alembic environment in
+your project is not protected, and when one of its revisions already drops a
+modupy table.
 
 On MySQL and MariaDB, run `modulith migrate` again after upgrading modupy if
 you already have the outbox tables. Revision `0009` widens their timestamp
@@ -336,33 +393,33 @@ Going back to 0.13.2 after that takes one SQL statement if you run its
 `modulith migrate`; see **Rolling back to 0.13.2** in
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#durable-single-process-outbox-pattern).
 
-Bind your SQLAlchemy session to modupy around each transaction. The service
-function binds, publishes, commits and unbinds before the route returns:
+Run each transaction in a `transaction()` block, given your SQLAlchemy
+sessionmaker. The end of the block commits, before the route returns, and an
+exception rolls back the data and its events:
 
 ```python
 # app/orders/service.py
 from modulith import publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 
 from app.contracts.events import OrderCreated  # your event types
 
 
 async def place_order(order_id: str) -> None:
-    async with async_session_maker() as session:
-        token = bind_session(session)
-        try:
-            session.add(Order(id=order_id))
-            await publish(OrderCreated(order_id=order_id))
-            await session.commit()
-        finally:
-            # bind_session returned this token; reset it when the transaction ends.
-            unbind_session(token)
+    async with transaction(async_session_maker) as session:
+        session.add(Order(id=order_id))
+        await publish(OrderCreated(order_id=order_id))
 ```
 
-Commit inside the function, not in the teardown of a `yield` dependency:
-FastAPI runs that teardown after the response is sent, so a commit that fails
-there still answers 200. Wrap the same four steps in a `transaction()` helper
-if many routes need them.
+Put the block in the function, not in a `yield` dependency: FastAPI runs that
+teardown after the response is sent, so a commit that fails there still answers
+200. Sync SQLAlchemy works the same way, with `with transaction(session_maker)`
+and `publish_sync()`: your session writes the event, and it is delivered right
+after the commit. Only `outbox_url` names an async driver
+(`postgresql+asyncpg://`), which modupy reads the saved events with, beside the
+sync one your sessions use. Code that already owns its commit can bind its session
+itself with `bind_session`/`unbind_session`; see recipe 6 in
+[docs/COOKBOOK.md](docs/COOKBOOK.md).
 
 Call `modulith.bootstrap()` and then `outbox.start()` in your ASGI lifespan's
 startup half, and `await outbox.shutdown()` in its shutdown half: module-scope
@@ -388,18 +445,31 @@ have durable, at-least-once delivery.
 ### More outbox options
 
 The tuning knobs live in `[tool.modulith.outbox_options]`, and the runtime
-validates and forwards eight keys to `outbox.configure()` when it binds the
+validates these keys and forwards them to `outbox.configure()` when it binds the
 store from `outbox_url`: `claim_strategy`, `claim_lease_seconds`,
 `claim_batch_size`, `dead_letter_after_attempts`, `retry_interval_seconds`,
-`retry_stale_seconds`, `max_retry_backoff_seconds` and `completion_mode`
+`retry_stale_seconds`, `max_retry_backoff_seconds`, `completion_mode`
 (`"update"` keeps history visible; `"delete"` and `"archive"` are the
-alternatives). `sqlite_wal = true` switches a SQLite `outbox_url` database to
+alternatives) and `renamed_listeners`, which delivers the events saved for a
+listener you have since
+[renamed or moved](docs/DEPLOYMENT.md#renaming-or-moving-a-listener). `pool_size` and `max_overflow` size the connection pool of the
+engine it builds. `sqlite_wal = true` switches a SQLite `outbox_url` database to
 WAL journal mode, so readers no longer block a commit. It is off by default, is
 ignored for other databases, persists in the database file, and cannot be used
+<<<<<<< HEAD
 on network filesystems. Any other key in the table is rejected at startup with
 a `ConfigurationError` that lists the valid keys and suggests the closest one. An application that
 binds its own store, as the manual wiring below does, passes these settings to
 `outbox.configure()` as keyword arguments.
+||||||| 4145127
+on network filesystems. Any other key in the table is accepted and ignored. An
+application that binds its own store, as the manual wiring below does, passes
+these settings to `outbox.configure()` as keyword arguments.
+=======
+on network filesystems. Any other key in the table is rejected at startup. An
+application that binds its own store, as the manual wiring below does, passes
+the settings of the first list to `outbox.configure()` as keyword arguments.
+>>>>>>> 26ac8f8
 
 The raw Alembic command remains the alternative to `modulith migrate`. modupy
 ships its alembic config *inside* the installed package (your project needs no
@@ -496,15 +566,15 @@ SQLAlchemy/network URLs.
 
 The supervisor spawns workers. The reverse proxy routes requests by
 URL prefix. Cross-module events flow through the configured broker: an event
-whose consumer lives in another worker routes to the broker automatically. The
-one exception is fan-out: an event consumed *both* by a local listener *and* by
-a remote worker must be marked `@externalized` (from `modulith`), or
-`@externalized(target="scheme:destination")` to pin a destination:
+whose consumer lives in another worker routes to the broker automatically,
+whether or not the publishing module listens to it too. Mark an event
+`@externalized(target="scheme:destination")` (from `modulith`) to pin its
+destination, or plain `@externalized` to send it whoever listens:
 
 ```python
 from modulith import event, externalized
 
-@externalized          # local listeners still run; remote workers also consume
+@externalized(target="redis-streams:orders.placed")
 @event
 @dataclass(frozen=True)
 class OrderPlaced:
@@ -521,21 +591,23 @@ never your `main.py`:
   warning.
 - Declare each route without the `/<module>` prefix: the worker adds it.
 - `main.py` does not run in a worker, so its middleware, its lifespan and
-  anything else it sets up are absent there.
+  anything else it sets up are absent there. `modulith run` prints a warning at
+  startup for each difference it finds, including routes that become public and
+  URLs that stop answering; read them before you send traffic.
 
 A worker runs only the listeners owned by its own module package. Two
 listener shapes behave differently:
 
 - A listener registered outside any module import (a plugin or hook) is
-  local in every worker. A non-externalized event it handles is then never
-  routed to the broker, so a listener for that event in another worker
-  does not receive it.
+  local in every worker. It runs in the worker that publishes its event, and
+  not again in the others when that event also crosses the broker.
 - A listener in a plain, non-package file such as `myapp/shared.py`, or in
   a namespace folder without `__init__.py` such as `myapp/common/`, belongs
   to the module package whose import first loads that file in each process:
   the innermost module package on the import stack at that moment. Each
   worker decides this on its own, so if two modules each import the file
-  directly, both workers run the listener, once each per broker delivery.
+  directly, both workers run the listener, once each per broker delivery
+  (once in all when one of them published the event).
   If your module imports a sibling (`from myapp import orders`) whose import
   loads the file first, your module's own later import of the file does not
   make your worker run it. If your application package's `__init__.py` or
@@ -544,8 +616,7 @@ listener shapes behave differently:
   listener in exactly one module's worker, define it inside that module
   package.
 
-Keep listeners inside module packages, and mark an event `@externalized`
-when modules in other workers handle it.
+Keep listeners inside module packages.
 
 Direct cross-module function calls you have left still run, but not where
 they did. A worker imports the module it calls, so the callee runs inside the
@@ -684,7 +755,9 @@ loop's executor.
 
 **"Tests are flaky after adding modupy."** Request the `modulith_app` fixture
 in the flaky tests: it gives each test a fresh modupy runtime and resets it
-afterwards. Any install of modupy registers the pytest plugin, but a fixture
+afterwards. Import your application inside those tests to also give each one a
+fresh copy of its modules and their in-memory state; your existing tests can
+keep importing it at the top of the file or in `conftest.py`. Any install of modupy registers the pytest plugin, but a fixture
 only applies to a test that asks for it. `pip install 'modupy[test]'` adds
 pytest and pytest-asyncio.
 
@@ -701,7 +774,9 @@ Skip modupy if:
   structural pain for the abstraction to pay off
 - You're already on microservices — coming back to a monolith is rare
   and the migration cost would dwarf the benefit
-- Your team is fully sync — the outbox requires async DB integration
+- You cannot add an async database driver (`asyncpg`, `aiomysql`,
+  `aiosqlite`) — the outbox reads its table through one, though your own
+  sessions and routes may stay sync
 - You have no events anywhere yet and aren't willing to introduce them
   — modupy is fundamentally event-driven; without that, you're just
   using folders and getting almost no benefit

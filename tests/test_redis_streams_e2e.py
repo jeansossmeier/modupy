@@ -131,6 +131,7 @@ async def test_running_consumer_receives_event_published_after_start(
         await broker.close()
 
 
+<<<<<<< HEAD
 async def test_an_idle_stream_does_not_throttle_a_busy_one_on_real_redis(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
@@ -361,6 +362,26 @@ async def test_running_consumer_receives_events_over_resp3(
         await broker.close()
 
 
+||||||| 4145127
+=======
+async def test_subscriber_groups_names_every_group_of_each_target(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    broker = _broker(redis_url, redis_key_prefix)
+    try:
+        await broker.ensure_group("t.Shared", "modulith-orders")
+        await broker.ensure_group("t.Shared", "warehouse")
+        await broker.ensure_group("t.Unasked", "warehouse")
+        await broker.publish("t.Sent", b"{}")  # a stream no group reads
+
+        assert await broker.subscriber_groups(["t.Shared", "t.Sent", "t.Nobody"]) == {
+            "t.Shared": {"modulith-orders", "warehouse"}
+        }
+    finally:
+        await broker.close()
+
+
+>>>>>>> 26ac8f8
 # ---------------------------------------------------------------------------
 # Backlog: a message published before the group exists is still delivered
 # ---------------------------------------------------------------------------
@@ -434,12 +455,19 @@ async def test_restarting_a_worker_consumer_does_not_accumulate_identities(
     broker = _broker(redis_url, redis_key_prefix)
     group = "modulith-mod"
     received: list[int] = []
+
+    async def acknowledged() -> bool:
+        pending = await redis_client.xpending(_stream(redis_key_prefix), group)
+        return pending["pending"] == 0
+
     try:
         for run in range(3):
             consumer = _consumer(broker, group=group, name=f"mod:{run}", sink=received)
             await consumer.start()
             await _publish(broker, run)
             await _until(lambda run=run: run in received)
+            # A stop waits one second for an ack under way, then leaves the entry to the next run.
+            await _until_async(acknowledged)
             await consumer.stop()
 
         assert received == [0, 1, 2]
@@ -452,7 +480,8 @@ async def test_stopped_consumer_with_a_pending_entry_keeps_its_identity(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
     """XGROUP DELCONSUMER discards the consumer's pending entries on real Redis,
-    so a consumer stopped mid-listener stays listed and a peer still reclaims."""
+    so a consumer stopped while its listener is stuck (it ran past ten times
+    ``reclaim_min_idle_ms``, 0 here) stays listed and a peer still reclaims."""
     broker = _broker(redis_url, redis_key_prefix)
     group = "modulith-mod"
     entered = asyncio.Event()

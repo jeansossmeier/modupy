@@ -190,6 +190,7 @@ def test_reinstall_leaves_exactly_what_this_version_ships(
     assert runner.invoke(app, ["skill", "install"]).exit_code == 0
     _write(tmp_path / ".claude/skills/modupy", {"SKILL.md": SHIPPED["SKILL.md"] + "edited\n"})
     # The next version drops one reference file and adds another.
+    monkeypatch.setattr(_skill, "_RETIRED", {"references/outbox.md"})
     (shipped / "references" / "outbox.md").unlink()
     _write(shipped, {"references/recipes.md": "# Recipes\n"})
 
@@ -300,25 +301,94 @@ def test_install_refuses_a_skills_directory_it_cannot_create_and_writes_nothing(
     assert _snapshot(tmp_path) == before
 
 
-def test_reinstall_removes_a_symlink_inside_the_skill_without_following_it(
+def test_reinstall_keeps_and_names_the_files_the_skill_did_not_bring(
     shipped: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     assert runner.invoke(app, ["skill", "install", "--dir", "skills"]).exit_code == 0
     _write(tmp_path, {"keep/notes.md": "mine\n"})
-    (tmp_path / "skills/modupy/linked").symlink_to(tmp_path / "keep", target_is_directory=True)
+    skill = tmp_path / "skills" / "modupy"
+    _write(skill, {"references/team.md": "ours\n", "notes/deep/more.md": "ours too\n"})
+    (skill / "linked").symlink_to(tmp_path / "keep", target_is_directory=True)
+    before = _snapshot(tmp_path)
 
     result = runner.invoke(app, ["skill", "install", "--dir", "skills"])
 
     assert result.exit_code == 0, result.output
-    assert _snapshot(tmp_path) == {
-        "keep": "<dir>",
-        "keep/notes.md": "mine\n",
-        "skills": "<dir>",
-        "skills/modupy": "<dir>",
-        "skills/modupy/references": "<dir>",
-        **_skill_in("skills"),
+    assert result.stdout.splitlines() == [
+        "updated skills/modupy",
+        "  kept linked, which is not part of the skill",
+        "  kept notes/deep/more.md, which is not part of the skill",
+        "  kept references/team.md, which is not part of the skill",
+    ]
+    assert _snapshot(tmp_path) == before
+
+
+def test_reinstall_refuses_a_kept_file_where_the_new_version_needs_a_directory(
+    shipped: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["skill", "install", "--dir", "skills"]).exit_code == 0
+    _write(tmp_path, {"skills/modupy/recipes": "mine\n"})
+    _write(shipped, {"recipes/one.md": "# One\n"})
+    before = _snapshot(tmp_path)
+
+    result = runner.invoke(app, ["skill", "install", "--dir", "skills"])
+
+    assert result.exit_code == 1
+    assert "error: skills/modupy/recipes is not part of the modupy skill and is in its way" in (
+        result.stderr
+    )
+    assert _snapshot(tmp_path) == before
+
+
+def test_an_update_that_fails_leaves_the_old_install_and_can_run_again(
+    shipped: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such as on Windows, where a file another program holds open blocks the rename."""
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["skill", "install", "--dir", "skills"]).exit_code == 0
+    _write(tmp_path, {"skills/modupy/notes.md": "mine\n"})
+    before = _snapshot(tmp_path)
+    _write(shipped, {"references/cli.md": "# CLI, second edition\n"})
+    rename = Path.rename
+
+    def blocked(self: Path, target: Path) -> Path:
+        if target == Path("skills/modupy") and self.name == "new":
+            raise PermissionError(13, "Permission denied", str(target))
+        return rename(self, target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "rename", blocked)
+        failed = runner.invoke(app, ["skill", "install", "--dir", "skills"])
+
+    assert failed.exit_code == 1
+    assert "error: cannot write skills/modupy: Permission denied" in failed.stderr
+    assert _snapshot(tmp_path) == before
+
+    again = runner.invoke(app, ["skill", "install", "--dir", "skills"])
+
+    assert again.exit_code == 0, again.output
+    assert _files(tmp_path) == {
+        **_skill_in("skills", files=_files(shipped)),
+        "skills/modupy/notes.md": "mine\n",
     }
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a file mode the user cannot write through"
+)
+def test_an_update_replaces_a_read_only_directory_of_the_skill(
+    shipped: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["skill", "install", "--dir", "skills"]).exit_code == 0
+    (tmp_path / "skills" / "modupy" / "references").chmod(0o555)
+
+    result = runner.invoke(app, ["skill", "install", "--dir", "skills"])
+
+    assert result.exit_code == 0, result.output
+    assert _files(tmp_path) == _skill_in("skills")
 
 
 def test_user_and_dir_together_are_refused(
@@ -589,25 +659,41 @@ def test_skill_invocations_name_real_commands_and_options() -> None:
     assert not problems, "\n".join(problems)
 
 
-def test_skill_toml_blocks_show_only_real_settings() -> None:
-    """Keys are held to what ``modulith/config.py`` accepts.
+def test_skill_shows_what_init_and_add_module_print(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each transcript is the whole output of its command, so an assistant that
+    compares the two sees no difference."""
+    monkeypatch.setenv("PATH", "")  # no uv
+    shown = {
+        command: [
+            block.body.removeprefix(f"$ {command}\n")
+            for doc in _documents()
+            for block in _blocks(doc)
+            if block.body.startswith(f"$ {command}\n")
+        ]
+        for command in ("modulith init myapp", "modulith add module shipping")
+    }
+    assert [len(transcripts) for transcripts in shown.values()] == [2, 2]
+    monkeypatch.chdir(tmp_path)
 
-    Broker options have no list there, since each broker reads its own, so a
-    broker option only has to be a name the configuration or an adapter uses.
-    """
+    for command, transcripts in shown.items():
+        result = runner.invoke(app, command.split()[1:])
+
+        assert result.exit_code == 0, result.output
+        for transcript in transcripts:
+            assert transcript == result.stdout.rstrip("\n")
+        monkeypatch.chdir(tmp_path / "myapp")
+
+
+def test_skill_toml_blocks_show_only_real_settings() -> None:
+    """Keys are held to what ``modulith/config.py`` accepts."""
     scalars = {f.name for f in fields(config.Configuration)} - config._DICT_FIELDS
     scalars.discard("explicit_keys")
-    package = Path(config.__file__).parent
-    sources = [package / "config.py", *sorted((package / "adapters").glob("*.py"))]
-    broker_words = {
-        word
-        for source in sources
-        for word in re.findall(r"[A-Za-z_]\w*", source.read_text(encoding="utf-8"))
-    }
     # None: the keys are the application's own names (modules, event types).
     known: dict[str, set[str] | frozenset[str] | None] = {
         "outbox_options": config._OUTBOX_OPTION_KEYS,
-        "broker_options": broker_words,
+        "broker_options": frozenset[str]().union(*config._BROKER_OPTION_KEYS.values()),
         "workers": None,
         "subscriptions": None,
         "verify": {"disabled_rules"},  # the one key _read_pyproject reads from that table
@@ -695,3 +781,46 @@ def test_skill_names_no_machine_local_paths() -> None:
     ]
 
     assert not problems, "\n".join(problems)
+
+
+async def test_the_receipt_recipe_holds_while_the_copy_of_an_earlier_event_is_still_written(
+    make_fake_app: Callable[..., str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recipe's modules run as printed, beside a listener that takes its time
+    to store the earlier event, in one process and with the in-memory path."""
+    from modulith import configure, publish
+
+    recipe = {
+        block.body.splitlines()[0].removeprefix("# myapp/"): block.body + "\n"
+        for block in _blocks(SKILL / "references" / "recipes.md")
+        if "customer_id" in block.body and block.body.startswith("# myapp/")
+    }
+    assert set(recipe) >= {"contracts/events.py", "payments/__init__.py", "receipts/__init__.py"}
+    recipe["receipts/__init__.py"] += (
+        "\n\nimport asyncio\n"
+        "from myapp.contracts.events import OrderCreated\n\n"
+        "copied: list[str] = []\n\n\n"
+        "@listener\n"
+        "async def copy_order(event: OrderCreated) -> None:\n"
+        "    copied.append(f'before {len(_sent)}')\n"
+        "    await asyncio.sleep(0.05)\n"
+        "    copied.append(f'after {len(_sent)}')\n"
+    )
+    make_fake_app(
+        {
+            "contracts": "",
+            "payments": recipe["payments/__init__.py"],
+            "receipts": recipe["receipts/__init__.py"],
+        },
+        package_name="myapp",
+        extra_files={"contracts/events.py": recipe["contracts/events.py"]},
+    )
+    configure(package="myapp")
+    receipts = importlib.import_module("myapp.receipts")
+    events = importlib.import_module("myapp.contracts.events")
+
+    await publish(events.OrderCreated("ord-1", "alice"))
+
+    assert receipts.sent_receipts() == ["receipt for ord-1 to alice"]
+    # The receipt went out before the copy was written, so it cannot have used it.
+    assert receipts.copied == ["before 0", "after 1"]

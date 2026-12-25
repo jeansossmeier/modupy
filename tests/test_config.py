@@ -1274,6 +1274,16 @@ def test_retry_backoff_options_are_validated_at_load(
         load_configuration(topology="processes", broker=broker, broker_options=options)
 
 
+@pytest.mark.parametrize("value", [0, -1, True, "4", 2.5])
+def test_redis_dispatch_concurrency_is_validated_at_load(value: object) -> None:
+    with pytest.raises(ConfigurationError, match="dispatch_concurrency must be a positive integer"):
+        load_configuration(
+            topology="processes",
+            broker="redis-streams",
+            broker_options={"dispatch_concurrency": value},
+        )
+
+
 @pytest.mark.parametrize("broker", ["shm", "database", "redis-streams"])
 def test_retry_backoff_options_leave_the_base_and_cap_comparison_to_the_broker(
     broker: str,
@@ -1286,15 +1296,46 @@ def test_retry_backoff_options_leave_the_base_and_cap_comparison_to_the_broker(
     assert cfg.broker_options == options
 
 
+<<<<<<< HEAD
 def test_shm_slot_size_is_rejected_like_any_unknown_option() -> None:
     """No release ever read shm_slot_size, so it is an unknown key like any other."""
     with pytest.raises(ConfigurationError, match="shm_slot_size"):
         load_configuration(
+||||||| 4145127
+def test_shm_slot_size_is_silently_ignored_as_unknown_option(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """shm_slot_size is no longer recognized and is silently ignored like any other unknown option."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        cfg = load_configuration(
+=======
+def test_shm_slot_size_is_reported_as_unread_and_the_app_starts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """shm_slot_size is no longer recognized: like any other unknown option, it changes nothing."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        cfg = load_configuration(
+>>>>>>> 26ac8f8
             topology="processes",
             broker="shm",
             broker_options={"shm_slot_size": "any-value"},
         )
 
+<<<<<<< HEAD
+||||||| 4145127
+    assert not any("shm_slot_size" in record.getMessage() for record in caplog.records)
+    assert cfg.broker == "shm"
+
+=======
+    (record,) = caplog.records
+    assert "broker_options.shm_slot_size in configure() is ignored" in record.getMessage()
+    assert cfg.broker == "shm"
+
+>>>>>>> 26ac8f8
 
 def test_local_broker_artifacts_are_excluded_generically() -> None:
     root = Path(__file__).parents[1]
@@ -2423,7 +2464,14 @@ _ALL_OUTBOX_OPTIONS = {
     "max_retry_backoff_seconds": 4,
     "completion_mode": "delete",
     "sqlite_wal": True,
+<<<<<<< HEAD
     "pool_pre_ping": False,
+||||||| 4145127
+=======
+    "pool_size": 2,
+    "max_overflow": 0,
+    "renamed_listeners": {"shop.payments.charge": "shop.payments.charge_card"},
+>>>>>>> 26ac8f8
 }
 
 
@@ -2454,6 +2502,18 @@ def test_outbox_options_keyword_rejects_an_unknown_key_without_a_suggestion() ->
     assert "Unknown outbox_options keys: ['zzz_obsolete_key']." in message
     assert f"Valid keys: {sorted(_ALL_OUTBOX_OPTIONS)}." in message
     assert "Did you mean" not in message
+
+
+def test_an_unquoted_listener_name_is_refused_with_the_form_that_works(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.modulith.outbox_options.renamed_listeners]\n"
+        'shop.payments.charge = "shop.payments.charge_card"\n'
+    )
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+    message = str(excinfo.value)
+    assert '"shop.old.listener" = "shop.new.listener"' in message
+    assert "nested tables. Got {'shop': {'payments': {'charge'" in message
 
 
 # ----- outbox_options sqlite_wal validation -----------------------------------

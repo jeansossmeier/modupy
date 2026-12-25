@@ -11,6 +11,7 @@ result and the rendered Markdown report.
 from __future__ import annotations
 
 import os
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from textwrap import dedent
@@ -340,6 +341,21 @@ def test_render_report_contains_key_sections(tmp_path: Path) -> None:
     assert "orders" in report and "inventory" in report
     assert "customers" in report  # shared table surfaced
     assert "Next Steps" in report
+
+
+def test_next_steps_advise_converting_imports_only_when_there_are_some(tmp_path: Path) -> None:
+    coupled = _make_codebase(tmp_path)
+    _write(tmp_path, "tidy/orders/service.py", "def create(): ...\n")
+    _write(tmp_path, "tidy/inventory/stock.py", "def reserve(): ...\n")
+
+    with_imports = render_report(audit_codebase(coupled))
+    without = render_report(audit_codebase(tmp_path / "tidy"))
+
+    assert "2. Convert the top cross-module import patterns above into events." in with_imports
+    assert "3. Add a `_manifest.py` to each module" in with_imports
+    assert "None — no cross-module imports detected." in without
+    assert "Convert the top" not in without
+    assert "2. Add a `_manifest.py` to each module" in without
 
 
 # ---------------------------------------------------------------------------
@@ -1040,3 +1056,183 @@ def test_audit_output_to_a_device_needs_no_force(tmp_path: Path) -> None:
 
     assert result.exit_code == 0, result.output
     assert "readiness score" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Applications already on modupy
+# ---------------------------------------------------------------------------
+
+_EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
+
+
+@pytest.mark.parametrize("package", ["quickstart/myapp", "demo_app/shop"])
+def test_a_finished_application_scores_100(package: str) -> None:
+    """``main.py`` wires every module's router: it is the application root, not
+    a module, so its imports are no coupling."""
+    root = _EXAMPLES / package
+
+    result = audit_codebase(root)
+
+    assert result.readiness_score == 100
+    assert result.cross_module_imports == []
+    assert root.name not in result.proposed_modules
+    assert "Application root, not a module: `__init__.py`" in render_report(result)
+
+
+def test_audit_without_a_path_audits_the_configured_package(monkeypatch, tmp_path: Path) -> None:
+    """The project holds a second top-level package, so the layout alone does
+    not tell which one is the application."""
+    shutil.copytree(_EXAMPLES / "marketplace", tmp_path / "marketplace")
+    monkeypatch.chdir(tmp_path / "marketplace")
+
+    result = runner.invoke(app, ["audit", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    proposed = result.stdout.partition("## Proposed Module Structure")[2].partition("\n## ")[0]
+    assert proposed.count("\n- `") == 8, proposed
+    assert "- `orders`" in proposed
+    assert "marketplace_platform" not in proposed
+
+
+def test_audit_finds_the_configured_package_from_a_subdirectory(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _write(tmp_path, "pyproject.toml", '[tool.modulith]\npackage = "shop"\n')
+    _write_coupled_app(tmp_path / "src/shop", "shop")
+    monkeypatch.chdir(tmp_path / "src/shop/views")
+
+    result = runner.invoke(app, ["audit", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert "Audited root: `shop`" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# The audited tree is the only source of answers
+# ---------------------------------------------------------------------------
+
+
+def test_modules_imported_from_the_package_are_counted_without_being_importable(
+    tmp_path: Path,
+) -> None:
+    """``from shop import billing`` names a module when the audited tree holds
+    one, whether or not ``shop`` is on ``sys.path``."""
+    root = tmp_path / "shop"
+    _write(root, "__init__.py", "")
+    for module, source in {
+        "orders": "from shop import billing, stock\n",
+        "billing": "from shop import orders\nfrom .. import stock\n",
+        "stock": "from shop import orders\n",
+    }.items():
+        _write(root, f"{module}/__init__.py", source)
+
+    result = audit_codebase(root)
+
+    assert sum(count for _src, _tgt, count, _file in result.cross_module_imports) == 5
+    assert result.readiness_score == 0
+
+
+def test_a_virtual_environment_under_any_name_is_not_a_module(tmp_path: Path) -> None:
+    root = _make_codebase(tmp_path)
+    _write(root, "env/pyvenv.cfg", "")
+    _write(root, "env/lib/python3.13/site-packages/pkg/__init__.py", "import myapp.orders\n")
+
+    assert set(audit_codebase(root).proposed_modules) == {"orders", "inventory"}
+
+
+def test_files_nobody_can_read_or_walk_do_not_stop_the_audit(tmp_path: Path) -> None:
+    root = _make_codebase(tmp_path)
+    _write(root, "orders/generated.py", f"x = {' + '.join(['1'] * 700)}\n")
+    try:
+        (root / "orders/gone.py").symlink_to("nowhere.py")
+        (root / "orders/.#service.py").symlink_to("user@host.4711")
+    except OSError:
+        pytest.skip("symbolic links are not available")
+
+    result = audit_codebase(root)
+
+    assert result.parse_failures == [root / "orders/gone.py"]
+    assert root / "orders/generated.py" in result.proposed_modules["orders"]
+
+
+def test_same_table_name_in_two_schemas_is_not_a_shared_table(tmp_path: Path) -> None:
+    root = tmp_path / "shop"
+    _write(root, "__init__.py", "")
+    table = "from sqlalchemy import MetaData, Table\nt = Table('items', MetaData(), schema='{}')\n"
+    for module in ("orders", "stock"):
+        _write(root, f"{module}/__init__.py", table.format(module))
+
+    assert audit_codebase(root).shared_tables == []
+
+    _write(root, "billing/__init__.py", table.format("stock"))
+    assert audit_codebase(root).shared_tables == ["items"]
+
+
+# ---------------------------------------------------------------------------
+# What the report claims
+# ---------------------------------------------------------------------------
+
+
+def test_report_counts_the_imports_verify_would_flag(tmp_path: Path) -> None:
+    root = tmp_path / "shop"
+    _write(root, "__init__.py", "")
+    _write(root, "orders/__init__.py", "_rows = {}\n\n\nclass Order: ...\n\n\ndef total(): ...\n")
+    _write(root, "stock/__init__.py", "from shop.orders import total\nprint(total())\n")
+    _write(
+        root,
+        "billing/__init__.py",
+        "from shop.orders import total\nfrom shop.orders import _rows\n"
+        "from shop.orders import Order\n\n\ndef bill(order: Order): ...\n",
+    )
+
+    report = render_report(audit_codebase(root))
+
+    assert "| `stock` | `orders` | 1 | 0 | `stock/__init__.py` |" in report
+    assert "| `billing` | `orders` | 3 | 2 | `billing/__init__.py` |" in report
+    assert "would become violations" not in report
+
+
+def test_layered_package_without_initializers_keeps_its_score(tmp_path: Path) -> None:
+    """Directories of an application package are module candidates even when
+    each holds nothing but loose files."""
+    root = tmp_path / "shop"
+    _write(root, "__init__.py", "")
+    _write(root, "models/order.py", "class Order: ...\n")
+    _write(root, "services/orders.py", "from shop.models.order import Order\n")
+    _write(root, "views/orders.py", "from shop.services.orders import Order\n")
+
+    result = audit_codebase(root)
+
+    assert result.score_applicable
+    assert len(result.cross_module_imports) == 2
+
+
+# ---------------------------------------------------------------------------
+# --output and empty paths
+# ---------------------------------------------------------------------------
+
+
+def test_audit_output_dash_prints_the_report_alone(monkeypatch, tmp_path: Path) -> None:
+    root = _make_codebase(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["audit", str(root), "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == render_report(audit_codebase(root))
+    assert "readiness score: 50/100" in result.stderr
+    assert not (tmp_path / "-").exists()
+
+
+@pytest.mark.parametrize("path", [[], ["."]], ids=["no path", "path"])
+def test_audit_of_a_directory_without_python_writes_nothing(
+    monkeypatch, tmp_path: Path, path: list[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["audit", *path])
+
+    assert result.exit_code == 1, result.output
+    assert f"error: no Python packages under {tmp_path}" in result.stderr
+    assert "modulith audit <dir>" in result.stderr
+    assert not (tmp_path / "MIGRATION.md").exists()

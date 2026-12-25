@@ -24,7 +24,9 @@ import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .config import _configured_broker_url, _find_pyproject, _read_pyproject_bytes
+from ._uvicorn import CONTAINER_ENV
+from .config import _configured_broker_url, _find_pyproject
+from .k8s import single_host_broker
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -33,7 +35,7 @@ if TYPE_CHECKING:
     from .runtime import Runtime
     from .types import Violation
 
-_OLDEST_PYTHON = (3, 11)  # modupy's own requires-python
+_PY_VERSION = "3.11"
 _CONFIG_TABLE_KEYS = (
     "contracts_module",
     "outbox",
@@ -57,13 +59,13 @@ def extraction_blockers(rt: Runtime, module: str, violations: list[Violation]) -
     ``--force`` never overrides them.
     """
     from .audit import audit_codebase
-    from .builtin.verifier import _collect_table_refs, _package_dir
+    from .builtin.verifier import _collect_table_refs, _package_dir, refuses_start
 
     blockers = [
         f"[{v.severity.value.upper()}] {v.rule}: {v.message}"
         + (f" ({v.location})" if v.location else "")
         for v in violations
-        if v.module == module
+        if v.module == module and refuses_start(v)
     ]
 
     _helpers, siblings = _closure(rt, module)
@@ -143,13 +145,8 @@ def _closure(rt: Runtime, module: str) -> tuple[list[str], dict[str, str]]:
     ``target_module`` alone names only ``pkg``. Type-only imports of another
     module are not reported: they never execute.
     """
-    from .builtin.verifier import (
-        _file_package,
-        _ImportCollector,
-        _owning_module,
-        _package_dir,
-        _parse_source,
-    )
+    from .builtin._source import SourceReader, _file_package, source_files
+    from .builtin.verifier import _owning_module, _package_dir
 
     cfg = rt.config
     target = next((m for m in rt.modules if m.name == module), None)
@@ -162,6 +159,7 @@ def _closure(rt: Runtime, module: str) -> tuple[list[str], dict[str, str]]:
     contracts = f"{package}.{cfg.contracts_module}"
     source_root = package_dir.parents[len(package.split(".")) - 1]
 
+    reader = SourceReader()
     helpers: set[str] = set()
     siblings: dict[str, tuple[str, int]] = {}
     pending = [target.package, contracts]
@@ -177,16 +175,13 @@ def _closure(rt: Runtime, module: str) -> tuple[list[str], dict[str, str]]:
             source = _source_path(package_dir, package, name)
         if source is None:
             continue
-        for path in sorted(source.rglob("*.py")) if source.is_dir() else [source]:
-            if path.suffix != ".py" or path.is_dir():
-                continue  # a compiled module, or a directory named like one
-            try:
-                tree = _parse_source(path)
-                collector = _ImportCollector(path, _file_package(package_dir, package, path))
-                collector.visit(tree)
-            except (OSError, SyntaxError, RecursionError):
-                continue  # the shared-table scan reports it as a blocker
-            for record in collector.records:
+        # The copy takes the module's tests along, so what they import counts.
+        for path in source_files(source, tests=True).files if source.is_dir() else [source]:
+            if path.suffix != ".py":
+                continue  # a compiled module has no source to scan
+            location = path.relative_to(source_root).as_posix()
+            file = reader.file(path, _file_package(package_dir, package, path), location)
+            for record in file.imports:
                 submodules = [
                     f"{record.target_module}.{imported}" for imported in record.imported_names
                 ]
@@ -201,7 +196,7 @@ def _closure(rt: Runtime, module: str) -> tuple[list[str], dict[str, str]]:
                     owner = _owning_module(candidate, rt.modules)
                     if owner is not None:
                         if owner.name != module and not record.type_only:
-                            where = (path.relative_to(source_root).as_posix(), record.line)
+                            where = (location, record.line)
                             siblings[owner.name] = min(siblings.get(owner.name, where), where)
                         continue
                     # Importing a.b.c runs a/__init__.py and a/b/__init__.py too, so
@@ -581,25 +576,7 @@ def _dependencies(cfg: Configuration, source_deps: list[str]) -> list[str]:
     return dependencies
 
 
-def _image_python(requires_python: str | None) -> str:
-    """The ``X.Y`` the service's image runs: the source's lower bound, else the
-    version of this interpreter, which has just imported the extracted copy."""
-    floors = re.findall(r"(?:>=?|~=|===?)\s*(\d+)\.(\d+)", requires_python or "")
-    major, minor = (
-        max(_OLDEST_PYTHON, *((int(major), int(minor)) for major, minor in floors))
-        if floors
-        else sys.version_info[:2]
-    )
-    return f"{major}.{minor}"
-
-
-def _render_pyproject(
-    *,
-    cfg: Configuration,
-    module: str,
-    source_deps: list[str],
-    requires_python: str | None = None,
-) -> str:
+def _render_pyproject(*, cfg: Configuration, module: str, source_deps: list[str]) -> str:
     dependencies = _dependencies(cfg, source_deps)
     assert cfg.package is not None
     root_package = cfg.package.split(".", 1)[0]
@@ -611,7 +588,7 @@ def _render_pyproject(
         "[project]",
         f"name = {_toml_scalar(f'{module}-service')}",
         'version = "0.1.0"',
-        f"requires-python = {_toml_scalar(requires_python or f'>={_image_python(None)}')}",
+        f'requires-python = ">={_PY_VERSION}"',
         f"dependencies = {_toml_scalar(dependencies)}",
         "",
         "[tool.hatch.build.targets.wheel]",
@@ -621,7 +598,7 @@ def _render_pyproject(
         f"package = {_toml_scalar(cfg.package)}",
     ]
     for key in _CONFIG_TABLE_KEYS:
-        value = _service_broker(cfg) if key == "broker" else getattr(cfg, key)
+        value = getattr(cfg, key)
         if cfg.is_explicit(key) and value is not None:
             lines.append(f"{json.dumps(key)} = {_toml_scalar(value)}")
 
@@ -654,33 +631,34 @@ def _render_pyproject(
     return "\n".join(lines) + "\n"
 
 
-def _render_dockerfile(*, module: str, package: str, requires_python: str | None) -> str:
+def _render_dockerfile(*, module: str, package: str) -> str:
     root_package = package.split(".", 1)[0]
     return (
-        f"FROM python:{_image_python(requires_python)}-slim\n"
+        f"FROM python:{_PY_VERSION}-slim\n"
         "WORKDIR /app\n"
         "COPY pyproject.toml ./\n"
         f"COPY {root_package}/ ./{root_package}/\n"
         "RUN pip install --no-cache-dir .\n"
         f"ENV MODULITH_MODULE={module}\n"
         f"ENV MODULITH_APP_PACKAGE={package}\n"
-        "EXPOSE 8000\n"
+        + "".join(f"ENV {name}={value}\n" for name, value in CONTAINER_ENV.items())
+        + "EXPOSE 8000\n"
         'CMD ["uvicorn", "modulith._worker:create_app", "--factory", '
         '"--host", "0.0.0.0", "--port", "8000"]\n'
     )
 
 
-def _service_broker(cfg: Configuration) -> str | None:
-    """The broker to write for the service, or None for the in-memory one, which
-    a worker refuses."""
-    return None if cfg.broker == "memory" else cfg.broker
-
-
 def _render_env_example(*, cfg: Configuration, module: str, package: str) -> str:
-    lines = [
-        f"MODULITH_MODULE={module}",
-        f"MODULITH_APP_PACKAGE={package}",
-        f"MODULITH_BROKER={_service_broker(cfg) or ''}",
+    broker = single_host_broker(cfg)
+    lines = [f"MODULITH_MODULE={module}", f"MODULITH_APP_PACKAGE={package}"]
+    if broker is not None:
+        lines += [
+            f"# The application was extracted with {broker}, which connects processes on",
+            "# one host only. Give both sides the same networked broker: database or",
+            "# redis-streams, and its URL.",
+        ]
+    lines += [
+        f"MODULITH_BROKER={cfg.broker if broker is None or cfg.broker == 'database' else ''}",
         "MODULITH_BROKER_URL=",
     ]
     if cfg.broker == "redis-streams":
@@ -689,9 +667,6 @@ def _render_env_example(*, cfg: Configuration, module: str, package: str) -> str
         "MODULITH_BROKER_SCHEMA=",
         "MODULITH_OUTBOX=",
         "MODULITH_OUTBOX_URL=",
-        "# Alembic migrations only; the runtime outbox reads MODULITH_OUTBOX_URL.",
-        "MODULITH_DB_URL=",
-        "MODULITH_DB_SCHEMA=",
         "UVICORN_LOG_LEVEL=info",
     ]
     return "\n".join(lines) + "\n"
@@ -699,20 +674,14 @@ def _render_env_example(*, cfg: Configuration, module: str, package: str) -> str
 
 def _unresolved_dynamic_imports(output: Path, dest_pkg: Path, package: str) -> list[str]:
     """README bullets for each dynamic import in the copied sources the scan could not resolve."""
-    from .builtin.verifier import _file_package, _ImportCollector, _parse_source
+    from .builtin._source import SourceReader, _file_package, source_files
 
+    reader = SourceReader()
     entries: list[str] = []
-    for path in sorted(dest_pkg.rglob("*.py")):
-        if path.is_dir():
-            continue
-        try:
-            tree = _parse_source(path)
-            collector = _ImportCollector(path, _file_package(dest_pkg, package, path))
-            collector.visit(tree)
-        except (OSError, SyntaxError, RecursionError):
-            continue
+    for path in source_files(dest_pkg, tests=True).files:
         where = path.relative_to(output).as_posix()
-        entries += [f"`{where}:{line}` `{call}`" for line, call in collector.unresolved]
+        file = reader.file(path, _file_package(dest_pkg, package, path), where)
+        entries += [f"`{where}:{line}` `{call}`" for line, call in file.unresolved]
     return entries
 
 
@@ -731,6 +700,23 @@ _DEPENDENCIES_OUTSIDE_PROJECT_NOTE = (
 )
 
 
+_PLUGINS_NOTE = (
+    "These modupy plugins are active in the source project, and the generated dependencies "
+    "do not install them, so their hooks (event routing, tracing, boundary rules) do not run "
+    "in this service. Add each plugin's distribution to `dependencies`, or copy the plugin "
+    'here and register it under `[project.entry-points."modulith"]`:'
+)
+
+
+def _uncovered_plugins(covered: set[str]) -> list[str]:
+    """README entries for the entry-point plugins that *covered* does not install."""
+    plugins = []
+    for plugin in importlib.metadata.entry_points(group="modulith"):
+        if plugin.dist is not None and _canonical_name(plugin.dist.name) not in covered:
+            plugins.append(f"`{plugin.name}` = `{plugin.value}`, from `{plugin.dist.name}`")
+    return sorted(set(plugins))
+
+
 def _render_readme(
     *,
     cfg: Configuration,
@@ -741,12 +727,26 @@ def _render_readme(
     dynamic_imports: Sequence[str] = (),
     undeclared: Sequence[str] = (),
     dependencies_outside_project: bool = False,
+    plugins: Sequence[str] = (),
 ) -> str:
     lines = [
         f"# {module}-service",
         "",
         f"Standalone service extracted from the `{module}` module of `{pkg_name}`.",
         "",
+    ]
+    if (broker := single_host_broker(cfg)) is not None:
+        lines += [
+            "## Choose a broker first",
+            "",
+            f"The application was extracted with {broker}, which connects processes on one host "
+            "only: until that changes, no event of the application reaches this service, and none "
+            "of its own gets out. Give both sides `MODULITH_BROKER=database` or "
+            "`MODULITH_BROKER=redis-streams` with the same `MODULITH_BROKER_URL`, and add "
+            "`modupy[database]` or `modupy[redis]` to the `dependencies` in `pyproject.toml`.",
+            "",
+        ]
+    lines += [
         "## Run locally",
         "",
         "```",
@@ -779,9 +779,12 @@ def _render_readme(
         "| `MODULITH_BROKER_SCHEMA` | Broker-side schema/prefix |",
         "| `MODULITH_OUTBOX` | Outbox adapter (`memory`, or a durable adapter such as `postgres`) |",
         "| `MODULITH_OUTBOX_URL` | Async SQLAlchemy URL of the database the outbox store binds to |",
-        "| `MODULITH_DB_URL` | Connection string the Alembic migrations read |",
-        "| `MODULITH_DB_SCHEMA` | Database schema for this module |",
         "| `UVICORN_LOG_LEVEL` | uvicorn log level |",
+        "| `UVICORN_TIMEOUT_KEEP_ALIVE` | Seconds an idle connection stays open; must be longer "
+        "than the idle timeout of the load balancer in front, or some requests get a 502 "
+        "(the image sets 620) |",
+        "| `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` | Seconds open requests get to finish when the "
+        "service stops (the image sets 20) |",
         "",
         "## Routes",
         "",
@@ -801,14 +804,16 @@ def _render_readme(
         "## Database migrations",
         "",
         "```",
-        "MODULITH_DB_URL=... alembic -c "
-        "\"$(python -c 'import modulith.adapters, pathlib; "
-        'print(pathlib.Path(modulith.adapters.__file__).parent / "alembic.ini")\')" '
-        f"-x schema={module} upgrade head",
+        "MODULITH_OUTBOX_URL=... modulith migrate",
         "```",
         "",
-        "PostgreSQL requires `psycopg[binary]`; it is included when the "
-        "configured database-broker URL uses PostgreSQL.",
+        "Run it before the first start with a durable outbox, and again after upgrading "
+        "modupy. It creates the outbox tables, and the `database` broker's, in the database "
+        "`MODULITH_OUTBOX_URL` names. A broker on another database needs "
+        "`modulith migrate --url <broker URL>` as well, unless the application already ran it "
+        "there. The command needs `modupy[postgres]`, or `modupy[database]` for MySQL and "
+        "SQLite, among the `dependencies` in `pyproject.toml`. PostgreSQL requires "
+        "`psycopg[binary]`, which `modupy[postgres]` installs.",
         "",
         "## Next steps",
         "",
@@ -830,7 +835,7 @@ def _render_readme(
         ]
         lines += [f"- `{helper}`" for helper in helpers]
 
-    if notes or dynamic_imports or undeclared or dependencies_outside_project:
+    if notes or dynamic_imports or undeclared or dependencies_outside_project or plugins:
         lines += ["", "## Extraction notes"]
     if dependencies_outside_project:
         lines += ["", _DEPENDENCIES_OUTSIDE_PROJECT_NOTE]
@@ -852,6 +857,9 @@ def _render_readme(
     if undeclared:
         lines += ["", _UNDECLARED_NOTE, ""]
         lines += [f"- `{name}`" for name in undeclared]
+    if plugins:
+        lines += ["", _PLUGINS_NOTE, ""]
+        lines += [f"- {plugin}" for plugin in plugins]
 
     return "\n".join(lines) + "\n"
 
@@ -907,18 +915,17 @@ def _validate_package_initializers(package_dir: Path, package: str) -> None:
     _validate_initializers(_required_package_initializers(package_dir, package))
 
 
-def _source_dependencies() -> tuple[list[str], bool, str | None]:
-    """The source's ``[project].dependencies``, whether it declares others
-    elsewhere, and its ``requires-python``."""
+def _source_dependencies() -> tuple[list[str], bool]:
+    """The source's ``[project].dependencies`` and whether it declares others elsewhere."""
     pyproject_path = _find_pyproject()
     if pyproject_path is None:
-        return [], False, None
-    data = tomllib.loads(_read_pyproject_bytes(pyproject_path).decode())
+        return [], False
+    with pyproject_path.open("rb") as file:
+        data = tomllib.load(file)
     project = data.get("project", {})
     dependencies = [dep for dep in project.get("dependencies", []) if isinstance(dep, str)]
     outside = "dependencies" in project.get("dynamic", []) or "poetry" in data.get("tool", {})
-    requires_python = project.get("requires-python")
-    return dependencies, outside, requires_python if isinstance(requires_python, str) else None
+    return dependencies, outside
 
 
 def _write_generated_files(
@@ -930,18 +937,14 @@ def _write_generated_files(
     notes: list[str],
     dynamic_imports: list[str],
     source_deps: list[str],
-    requires_python: str | None,
     undeclared: list[str],
     dependencies_outside_project: bool,
+    plugins: list[str],
 ) -> list[str]:
     assert cfg.package is not None
     generated = {
-        "pyproject.toml": _render_pyproject(
-            cfg=cfg, module=module, source_deps=source_deps, requires_python=requires_python
-        ),
-        "Dockerfile": _render_dockerfile(
-            module=module, package=cfg.package, requires_python=requires_python
-        ),
+        "pyproject.toml": _render_pyproject(cfg=cfg, module=module, source_deps=source_deps),
+        "Dockerfile": _render_dockerfile(module=module, package=cfg.package),
         ".env.example": _render_env_example(cfg=cfg, module=module, package=cfg.package),
         "README.md": _render_readme(
             cfg=cfg,
@@ -952,6 +955,7 @@ def _write_generated_files(
             dynamic_imports=dynamic_imports,
             undeclared=undeclared,
             dependencies_outside_project=dependencies_outside_project,
+            plugins=plugins,
         ),
     }
     for name, content in generated.items():
@@ -961,7 +965,7 @@ def _write_generated_files(
 
 def refuse_split_package(package: str) -> None:
     """Raise ``ValueError`` naming every directory when *package* spans more than one."""
-    from .builtin.verifier import _package_portions
+    from .builtin._source import _package_portions
 
     portions = _package_portions(package)
     if len(portions) > 1:
@@ -1036,7 +1040,7 @@ def write_extraction(
             output=staging,
             helpers=helpers,
         )
-        source_deps, dependencies_outside_project, requires_python = _source_dependencies()
+        source_deps, dependencies_outside_project = _source_dependencies()
         covered = _declared_distributions(_dependencies(cfg, source_deps))
         loaded = _check_imports(
             staging,
@@ -1054,6 +1058,21 @@ def write_extraction(
                 "in the README",
                 file=sys.stderr,
             )
+        plugins = _uncovered_plugins(covered)
+        if plugins:
+            print(
+                "warning: the generated dependencies do not install these modupy plugins, so "
+                f"the service runs without them: {'; '.join(plugins).replace('`', '')}; see "
+                "Extraction notes in the README",
+                file=sys.stderr,
+            )
+        if (broker := single_host_broker(cfg)) is not None:
+            print(
+                f"warning: {broker} connects processes on one host only, so no event passes "
+                "between the application and this service until both use a networked broker "
+                "(database or redis-streams); see the README",
+                file=sys.stderr,
+            )
         written += _write_generated_files(
             output=staging,
             cfg=cfg,
@@ -1064,9 +1083,9 @@ def write_extraction(
                 staging, staging.joinpath(*cfg.package.split(".")), cfg.package
             ),
             source_deps=source_deps,
-            requires_python=requires_python,
             undeclared=undeclared,
             dependencies_outside_project=dependencies_outside_project,
+            plugins=plugins,
         )
         if output.is_symlink():
             raise FileExistsError(f"--output {output} appeared during extraction")

@@ -23,7 +23,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
-from ._errors import exception_summary
+from ._error_text import error_text
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,45 @@ def _require_async_handler(event_type: type, handler: Callable[..., Any]) -> Non
         f"type {event_type.__name__!r} must be async (an `async def` function). "
         f"Wrap sync callables with modulith.sync.wrap_sync_listener, or use the "
         f"@listener decorator, which wraps them automatically."
+    )
+
+
+def _listener_name(handler: Callable[..., Any]) -> str:
+    qualname = getattr(handler, "__qualname__", None)
+    return f"{handler.__module__}.{qualname}" if qualname else repr(handler)
+
+
+async def invoke_listener(handler: Callable[..., Any], event: Any) -> None:
+    """Await one listener, keeping whatever it raises one listener's failure.
+
+    asyncio lets ``SystemExit`` out of the event loop, so a ``sys.exit()`` in a
+    listener, or in a command-line parser it calls, would end the thread or the
+    process that also runs every other listener.
+    """
+    try:
+        await handler(event)
+    except SystemExit as exc:
+        raise RuntimeError(
+            f"listener {_listener_name(handler)} raised SystemExit({exc.code!r}): a listener "
+            "cannot end the process that runs it, so this counts as its failure"
+        ) from exc
+
+
+def log_listener_failure(
+    log: logging.Logger,
+    handler: Callable[..., Any],
+    event: Any,
+    exc: BaseException,
+    *,
+    traceback: bool = True,
+) -> None:
+    """Log one failed listener with the type and traceback ``str(exc)`` leaves out."""
+    log.error(
+        "listener %s failed for %s: %s",
+        _listener_name(handler),
+        type(event).__name__,
+        error_text(exc),
+        exc_info=exc if traceback else None,
     )
 
 
@@ -117,7 +156,7 @@ class InMemoryEventBus:
             # that slipped past register()) into a normal per-listener
             # failure captured by return_exceptions, instead of aborting the
             # whole dispatch before any sibling listener runs.
-            await handler(event)
+            await invoke_listener(handler, event)
 
         # gather() with return_exceptions captures errors without
         # cancelling sibling listeners. Each handler runs to completion
@@ -132,12 +171,7 @@ class InMemoryEventBus:
         first_error: BaseException | None = None
         for handler, result in zip(handlers, results, strict=False):
             if isinstance(result, BaseException):
-                logger.error(
-                    "listener %s failed for %s: %s",
-                    getattr(handler, "__qualname__", repr(handler)),
-                    type(event).__name__,
-                    exception_summary(result),
-                )
+                log_listener_failure(logger, handler, event, result)
                 if first_error is None:
                     first_error = result
 

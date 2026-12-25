@@ -17,12 +17,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
+import os
 import sqlite3
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -2928,21 +2932,179 @@ async def test_shared_worker_without_the_supervisors_list_sends_every_event(
     assert broker.attempts == ["fakeapp.contracts.Triaged"]
 
 
+def _set_event_consumers(monkeypatch, consumers: dict[str, list[str]]) -> None:
+    """What ``modulith run`` tells every worker about ``_SHARED_WORKER_APP``."""
+    known = {"modules": ["agent", "billing", "orders"], "consumers": consumers}
+    monkeypatch.setenv("MODULITH_EVENT_CONSUMERS", json.dumps(known))
+
+
+_CONSUMERS = {
+    "fakeapp.contracts.OrderPlaced": ["agent", "billing"],
+    "fakeapp.contracts.Triaged": ["orders"],
+}
+
+
 @pytest.mark.parametrize(
-    ("remote", "missing"),
+    ("hosted", "sent"),
+    [("billing,orders", ["OrderPlaced"]), ("agent,billing", []), ("billing", ["OrderPlaced"])],
+)
+async def test_a_worker_sends_only_the_events_a_module_elsewhere_consumes(
+    make_fake_app, monkeypatch, hosted: str, sent: list[str]
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    _set_worker_env(monkeypatch, hosted)
+    _set_event_consumers(monkeypatch, _CONSUMERS)
+    create_app()
+    broker = _RecordingBroker()
+    assert _runtime.broker_registry is not None
+    _runtime.broker_registry.register("test-noop-broker", broker)
+    from fakeapp.contracts import OrderPlaced, Triaged
+
+    await publish(OrderPlaced(order_id="o-1"))
+    if "orders" in hosted:
+        await publish(Triaged(order_id="o-1"))
+
+    assert broker.sent == [f"fakeapp.contracts.{name}" for name in sent]
+
+
+class _RecordingBroker(_NoopBroker):
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def publish(
+        self, target: str, payload: bytes, headers: dict[str, str] | None = None
+    ) -> None:
+        self.sent.append(target)
+
+
+class _LedgerBroker(_RecordingBroker):
+    """A broker that can name the groups subscribed to a target."""
+
+    def __init__(self, groups: set[str] | Exception) -> None:
+        super().__init__()
+        self.groups = groups
+
+    async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+        if isinstance(self.groups, Exception):
+            raise self.groups
+        return dict.fromkeys(targets, self.groups)
+
+
+async def _publish_triaged_from_a_served_worker(
+    monkeypatch, broker: _RecordingBroker, rounds: int = 1
+) -> None:
+    """Serve ``orders``, the only module here that listens to ``Triaged``, and publish it."""
+    _set_worker_env(monkeypatch, "orders")
+    _set_event_consumers(monkeypatch, _CONSUMERS)
+    app = create_app()
+    _register_noop_transport()
+    assert _runtime.broker_registry is not None
+    _runtime.broker_registry.unregister("test-noop-broker")
+    _runtime.broker_registry.register("test-noop-broker", broker)
+    from fakeapp.contracts import Triaged
+
+    async with app.router.lifespan_context(app):
+        for n in range(rounds):
+            await publish(Triaged(order_id=f"o-{n}"))
+            if n + 1 < rounds:
+                await asyncio.sleep(0.2)
+
+
+@pytest.mark.parametrize(
+    ("groups", "sent"),
     [
-        ("fakeapp.contracts.Triaged", True),
-        ("fakeapp.contracts.OrderPlaced,fakeapp.contracts.Triaged", False),
+        ({"modulith-orders"}, 0),
+        ({"modulith-orders", "modulith-agent"}, 0),  # its plugin listener, which ran here
+        ({"modulith-orders", "modulith-notifications"}, 1),
+        ({"warehouse"}, 1),
     ],
 )
-def test_a_worker_of_its_own_reports_a_listener_the_supervisors_list_misses(
-    make_fake_app, monkeypatch, caplog, remote: str, missing: bool
+async def test_an_event_a_service_outside_the_application_subscribes_to_is_sent(
+    make_fake_app, monkeypatch, groups: set[str], sent: int
 ) -> None:
-    """A worker restarted with new code can listen to an event that the shared
-    worker, given the list when ``modulith run`` started, keeps in memory."""
+    """``modulith run`` cannot see the listeners of an extracted service, only the
+    broker can, so without this the service would never hear of the event."""
     make_fake_app(_SHARED_WORKER_APP)
-    _set_worker_env(monkeypatch, "agent")
-    monkeypatch.setenv("MODULITH_REMOTE_EVENT_TYPES", remote)
+    broker = _LedgerBroker(groups)
+
+    await _publish_triaged_from_a_served_worker(monkeypatch, broker)
+
+    from fakeapp import orders
+
+    assert orders.triaged == ["o-0"]
+    assert broker.sent == ["fakeapp.contracts.Triaged"] * sent
+
+
+async def test_a_service_that_subscribes_while_the_worker_runs_receives_the_next_events(
+    make_fake_app, monkeypatch
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    monkeypatch.setattr(worker_module, "_SUBSCRIBER_POLL_SECONDS", 0.05)
+
+    class _LateSubscriber(_LedgerBroker):
+        async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+            answer = await super().subscriber_groups(targets)
+            self.groups = {"modulith-orders", "warehouse"}
+            return answer
+
+    broker = _LateSubscriber({"modulith-orders"})
+
+    await _publish_triaged_from_a_served_worker(monkeypatch, broker, rounds=2)
+
+    assert broker.sent == ["fakeapp.contracts.Triaged"]
+
+
+async def test_a_worker_keeps_its_events_in_memory_while_the_broker_does_not_answer(
+    make_fake_app, monkeypatch, caplog
+) -> None:
+    """A broker outage must not start failing events that only this worker consumes."""
+    make_fake_app(_SHARED_WORKER_APP)
+    monkeypatch.setattr(worker_module, "_SUBSCRIBER_POLL_SECONDS", 0.02)
+
+    class _Outage(_LedgerBroker):
+        async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+            answer = await super().subscriber_groups(targets)
+            self.groups = ConnectionError("connection refused")
+            return answer
+
+    broker = _Outage({"modulith-orders"})
+
+    await _publish_triaged_from_a_served_worker(monkeypatch, broker, rounds=3)
+
+    assert broker.sent == []
+    assert caplog.text.count("cannot read who subscribes to this worker's events") == 1
+
+
+@pytest.mark.parametrize("ledger", ["none", "denied"])
+async def test_a_worker_sends_every_event_when_the_broker_cannot_name_its_subscribers(
+    make_fake_app, monkeypatch, caplog, ledger: str
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    denied = PermissionError("no permission to run XINFO")
+    broker = _RecordingBroker() if ledger == "none" else _LedgerBroker(denied)
+
+    await _publish_triaged_from_a_served_worker(monkeypatch, broker)
+
+    assert broker.sent == ["fakeapp.contracts.Triaged"]
+    assert ("no permission to run XINFO" in caplog.text) is (ledger == "denied")
+
+
+@pytest.mark.parametrize(
+    ("hosted", "listed", "missing"),
+    [
+        ("agent", ["billing"], True),
+        ("agent", ["agent", "billing"], False),
+        ("billing,orders", ["agent"], True),
+    ],
+)
+def test_a_worker_reports_a_listener_modulith_run_did_not_know(
+    make_fake_app, monkeypatch, caplog, hosted: str, listed: list[str], missing: bool
+) -> None:
+    """A worker restarted with new code can listen to an event that another
+    worker, told who consumes it when ``modulith run`` started, keeps in memory."""
+    make_fake_app(_SHARED_WORKER_APP)
+    _set_worker_env(monkeypatch, hosted)
+    _set_event_consumers(monkeypatch, {**_CONSUMERS, "fakeapp.contracts.OrderPlaced": listed})
 
     with caplog.at_level(logging.ERROR, logger="modulith.worker"):
         create_app()
@@ -2963,3 +3125,110 @@ def test_worker_refuses_an_empty_module_name(make_fake_app, monkeypatch, value: 
 
     with pytest.raises(RuntimeError, match="names an empty module"):
         create_app()
+
+
+@pytest.fixture
+def server_log() -> Iterator[_Lines]:
+    yield from _capturing("uvicorn.error")
+
+
+async def _fail_to_start() -> None:
+    """Run the worker's startup as uvicorn does, which logs why it failed."""
+    import uvicorn
+    from uvicorn.lifespan.on import LifespanOn
+
+    config = uvicorn.Config(create_app(), log_config=None)
+    config.load()
+    lifespan = LifespanOn(config)
+    await lifespan.startup()
+    assert lifespan.should_exit
+
+
+async def test_worker_names_a_broker_it_cannot_reach_in_one_line(
+    make_fake_app, monkeypatch, server_log: _Lines
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    _set_worker_env(monkeypatch, "agent")
+    where = f"127.0.0.1:{_free_port()}/shop"
+    monkeypatch.setenv("MODULITH_BROKER", "database")
+    monkeypatch.setenv("MODULITH_BROKER_URL", f"postgresql+asyncpg://app:s3cret@{where}")
+
+    await _fail_to_start()
+
+    text = "\n".join(server_log.lines)
+    assert "Traceback" not in text
+    assert "s3cret" not in text
+    named = [line for line in text.splitlines() if "database broker" in line]
+    assert len(named) == 1
+    assert named[0].startswith(
+        f"cannot use the database broker at postgresql+asyncpg://app:***@{where}: "
+    )
+
+
+async def test_worker_reports_a_missing_broker_adapter_in_one_line(
+    make_fake_app, monkeypatch, server_log: _Lines
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    _set_worker_env(monkeypatch, "agent")
+
+    await _fail_to_start()
+
+    text = "\n".join(server_log.lines)
+    assert "Traceback" not in text
+    assert "no broker adapter is registered for scheme 'test-noop-broker'" in text
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"MODULITH_OUTBOX": "postgres"}, "outbox is 'postgres' but no outbox store is bound"),
+        ({"MODULITH_MODULE": ""}, "process-per-module worker requires the MODULITH_MODULE and"),
+        ({"MODULITH_MODULE": "ordrs"}, "MODULITH_MODULE='ordrs': there is no module"),
+        ({"MODULITH_APP_PACKAGE": "shopp"}, "MODULITH_APP_PACKAGE='shopp': there is no module"),
+    ],
+    ids=["outbox", "unset", "module", "package"],
+)
+def test_uvicorn_ends_with_one_line_for_a_mistake_in_the_settings(
+    make_fake_app, monkeypatch, tmp_path: Path, settings: dict[str, str], error: str
+) -> None:
+    make_fake_app({"orders": ""})
+    _set_worker_env(monkeypatch, "orders")
+    serve = ["uvicorn", "modulith._worker:create_app", "--factory", "--port", str(_free_port())]
+
+    done = subprocess.run(
+        [sys.executable, "-m", *serve],
+        env={**os.environ, "PYTHONPATH": str(tmp_path), **settings},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.returncode == 1
+    [line] = [line for line in done.stderr.splitlines() if "ERROR" in line or "Traceback" in line]
+    assert line.startswith(f"ERROR:    {error}")
+
+
+def test_worker_keeps_the_error_of_an_import_inside_its_module(make_fake_app, monkeypatch) -> None:
+    make_fake_app({"orders": "import not_installed_here"})
+    _set_worker_env(monkeypatch, "orders")
+
+    with pytest.raises(ModuleNotFoundError, match="not_installed_here"):
+        create_app()
+
+
+async def test_worker_keeps_the_traceback_of_a_bug_at_start(
+    make_fake_app, monkeypatch, server_log: _Lines
+) -> None:
+    class BuggyConsumer(_NoopConsumer):
+        async def start(self) -> None:
+            raise KeyError("targets")
+
+    make_fake_app(_SHARED_WORKER_APP)
+    _set_worker_env(monkeypatch, "agent")
+    monkeypatch.setattr(worker_module, "_build_consumer", lambda *_: BuggyConsumer())
+
+    await _fail_to_start()
+
+    text = "\n".join(server_log.lines)
+    assert "Traceback" in text
+    assert "KeyError: 'targets'" in text

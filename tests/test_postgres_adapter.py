@@ -277,7 +277,7 @@ async def test_rollback_does_not_leak_pending_ids_into_the_next_commit(engine, c
     SQLAlchemy does not reset ``Session.info`` on rollback, and reusing a
     Session across transactions is ordinary. Without an explicit discard the
     rolled-back id survives in the queue and the *next* commit dispatches it,
-    finding no row and logging the "deleted before delivery?" warning that is
+    finding no row and logging the "found no row" warning that is
     supposed to mean a committed row went missing.
     """
     store = PostgresPublicationStore(engine=engine)
@@ -299,7 +299,7 @@ async def test_rollback_does_not_leak_pending_ids_into_the_next_commit(engine, c
             outbox._current_session.reset(token)
 
     assert received == [7]
-    assert "deleted before delivery" not in caplog.text
+    assert "found no row" not in caplog.text
 
 
 def test_after_commit_without_running_loop_defers_to_retry_sweep(tmp_path, caplog) -> None:

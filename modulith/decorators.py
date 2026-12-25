@@ -25,8 +25,19 @@ import inspect
 import logging
 import math
 import sys
+import types
 from collections.abc import Callable
-from typing import Any, TypeVar, cast, overload
+from typing import (
+    Any,
+    ForwardRef,
+    TypedDict,
+    TypeVar,
+    Union,
+    Unpack,
+    cast,
+    get_origin,
+    overload,
+)
 
 from .brokers import _split_broker_target
 from .config import ConfigurationError
@@ -65,27 +76,38 @@ class ListenerTimeoutError(TimeoutError):
     """
 
 
-def event(cls: type[T]) -> type[T]:
+@overload
+def event(cls: type[T]) -> type[T]: ...
+
+
+@overload
+def event() -> Callable[[type[T]], type[T]]: ...
+
+
+def event(cls: type[T] | None = None) -> Any:
     """Mark a class as a domain event.
 
     Sets a marker attribute used by verifier plugins, serializers, and
     observability tooling to identify event types. Beyond the marker,
     an event is a regular Python class — typically a frozen dataclass.
 
-    Example:
+    Example::
+
         @event
         @dataclass(frozen=True)
         class OrderCreated:
             order_id: str
     """
+    if cls is None:
+        return event
     cls.__modulith_event__ = True  # type: ignore[attr-defined]
     return cls
 
 
-# A type checker that applies a class decorator's return type (pyright) would
-# turn the event class into ``Any`` from the implementation signature alone.
+# Overloaded because pyright takes a decorated class's type from the decorator's
+# return type: with ``-> Any`` every externalized event would lose its fields.
 @overload
-def externalized(cls: type[T], *, target: str | None = None) -> type[T]: ...
+def externalized(cls: type[T]) -> type[T]: ...
 
 
 @overload
@@ -118,7 +140,13 @@ def externalized(cls: type[T] | None = None, *, target: str | None = None) -> An
     An explicit ``target`` is stored with the whitespace around its scheme and
     destination stripped. One that is not a ``str``, or whose scheme or
     destination is empty, raises ``ConfigurationError`` here, at decoration time.
+    A subclass inherits its parent's explicit ``target``, bare ``@externalized``
+    or none; give it a ``target`` of its own to send it elsewhere.
     """
+    if isinstance(cls, str):
+        raise ConfigurationError(
+            f"@externalized takes its target by keyword: write @externalized(target={cls!r})"
+        )
     if target is not None:
         if not isinstance(target, str):
             raise ConfigurationError(
@@ -171,25 +199,7 @@ def _signature(target: Callable[..., Any], *, follow_wrapped: bool = True) -> in
             follow_wrapped=follow_wrapped,
             annotation_format=annotationlib.Format.FORWARDREF,
         )
-    else:
-        return inspect.signature(target, follow_wrapped=follow_wrapped)
-
-
-def _refuse_extra_parameters(handler: Callable[..., Any]) -> None:
-    """Raise TypeError for a handler the event alone cannot call."""
-    if hasattr(handler, "__wrapped__"):
-        return  # a wrapper may supply the parameters it hides
-    extra = [
-        p.name
-        for p in list(_signature(handler, follow_wrapped=False).parameters.values())[1:]
-        if p.default is p.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
-    ]
-    if extra:
-        raise TypeError(
-            f"@listener {getattr(handler, '__qualname__', repr(handler))!r} requires "
-            f"{', '.join(extra)} besides its first parameter, but modulith calls a listener "
-            "with the event alone. Give the rest defaults, or create them inside the listener."
-        )
+    return inspect.signature(target, follow_wrapped=follow_wrapped)
 
 
 def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) -> type:
@@ -202,7 +212,7 @@ def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) ->
       * Stringized (PEP 563, the modern default used across this project and
         the SPEC/README examples): the annotation is a *string* like
         ``'OrderCreated'``. It is evaluated against the function's own module
-        globals.
+        globals, twice when the source also quotes it (``'"OrderCreated"'``).
 
     ``func`` is used only for error messages; ``target`` is the object whose
     signature and ``__globals__`` we read (the unwrapped function for sync
@@ -216,46 +226,68 @@ def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) ->
     first = params[0]
     annotation = first.annotation
     if annotation is inspect.Parameter.empty:
+        owner, _, method = name.rpartition(".")
+        if owner and not owner.endswith("<locals>") and first.name in ("self", "cls"):
+            owner = owner.rpartition(".")[2]
+            raise TypeError(
+                f"@listener {name!r} decorates a method, whose first parameter is "
+                f"{first.name!r} and not the event: the class has no instance yet. Remove "
+                f"the decorator and, once an instance exists, register its method with "
+                f"'listener({owner}().{method})', or make the listener a module-level function."
+            )
         raise TypeError(
             f"@listener {name!r} must annotate its event "
             f"parameter so modulith knows which event type to route. "
             f"Example: 'async def handler(event: OrderCreated)'"
         )
 
-    if sys.version_info >= (3, 14) and isinstance(annotation, annotationlib.ForwardRef):
-        annotation = annotation.__forward_arg__
+    # PEP 563 stored the annotation as a string. Un-stringize it against the
+    # function's module globals. Names defined only in local scope (e.g. an
+    # event class nested in a function) are invisible here — that is an inherent
+    # PEP 563 limitation, surfaced as a clear TypeError rather than a downstream
+    # ``str has no attribute __name__`` crash.
+    #
+    # Evaluate ONLY this annotation. inspect.get_annotations(eval_str=True)
+    # evaluates the whole dict — return type and every other parameter — so
+    # a TYPE_CHECKING-only import on a second parameter (the sanctioned way
+    # to break a runtime import cycle; see builtin.verifier) would raise
+    # NameError and be reported as an unresolvable *event* annotation,
+    # blaming the wrong parameter and rejecting a listener the bus can call
+    # (it invokes handlers with the event alone).
+    unresolved: Exception | None = None
+    try:
+        for _ in range(2):
+            if isinstance(annotation, str):
+                annotation = eval(annotation, _annotation_globals(target))
+    except (NameError, AttributeError, SyntaxError) as exc:
+        unresolved = exc
+    if unresolved is not None or isinstance(annotation, ForwardRef):
+        written = getattr(first.annotation, "__forward_arg__", first.annotation)
+        raise TypeError(
+            f"@listener {name!r} annotates its event parameter as {written!r}, but "
+            f"modulith could not resolve that name to a class. Check its spelling, and that "
+            f"the event type is imported at runtime, not under 'if TYPE_CHECKING:' (a linter "
+            f"may have moved the import there), and defined at module level: under 'from "
+            f"__future__ import annotations' a class local to a function is invisible."
+        ) from unresolved
 
-    if isinstance(annotation, str):
-        written = annotation
-        # PEP 563 stored the annotation as a string. Un-stringize it against
-        # the function's module globals. Names defined only in local scope
-        # (e.g. an event class nested in a function) are invisible here — that
-        # is an inherent PEP 563 limitation, surfaced as a clear TypeError
-        # rather than a downstream ``str has no attribute __name__`` crash.
-        #
-        # Evaluate ONLY this annotation. inspect.get_annotations(eval_str=True)
-        # evaluates the whole dict — return type and every other parameter — so
-        # a TYPE_CHECKING-only import on a second parameter (the sanctioned way
-        # to break a runtime import cycle; see builtin.verifier) would raise
-        # NameError and be reported as an unresolvable *event* annotation,
-        # blaming the wrong parameter and rejecting a listener the bus can call
-        # (it invokes handlers with the event alone).
-        try:
-            annotation = eval(annotation, _annotation_globals(target))
-        except (NameError, AttributeError, SyntaxError) as exc:
-            raise TypeError(
-                f"@listener {name!r} annotates its event parameter "
-                f"as {written!r}, but modulith could not resolve that "
-                f"name to a class. Import the event at module scope and outside "
-                f"'if TYPE_CHECKING:', which leaves the name undefined at run time; "
-                f"a class defined inside a function is not found either."
-            ) from exc
-
+    # The bus keys on ``type(event)``, so anything but an event's own class can
+    # never be a routing key — fail fast with a clear message instead of a dead
+    # listener that silently never fires.
+    if annotation is Any or annotation is object:
+        raise TypeError(
+            f"@listener {name!r} annotates its event parameter as "
+            f"{getattr(annotation, '__name__', annotation)}, so it would never run: a listener "
+            f"receives the events of exactly the class it names. Annotate that class. To "
+            f"see every event, implement the modulith_after_event_published hook in a plugin."
+        )
+    if get_origin(annotation) in (Union, types.UnionType):
+        raise TypeError(
+            f"@listener {name!r} annotates its event parameter as {annotation}, but a "
+            f"listener receives the events of exactly the class it names. Write one listener "
+            f"per event type; they can call the same function."
+        )
     if not isinstance(annotation, type):
-        # Either an eager non-class annotation, or a string that resolved to a
-        # non-class. The bus keys on ``type(event)``, so a non-class can never
-        # be a routing key — fail fast with a clear message instead of a dead
-        # listener that silently never fires.
         raise TypeError(
             f"@listener {name!r} could not resolve its event "
             f"annotation to a class (got {annotation!r})."
@@ -263,22 +295,48 @@ def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) ->
     return annotation
 
 
-def _refuse_generator(handler: Callable[..., Any]) -> None:
-    """Raise TypeError for a handler whose call only builds a generator.
+def _check_handler_class(handler: type) -> None:
+    """Raise TypeError unless the class runs by being constructed from the event."""
+    try:
+        takes_event = not hasattr(handler, "__modulith_event__") and hasattr(
+            _resolve_event_type(handler, handler), "__modulith_event__"
+        )
+    except (TypeError, ValueError):
+        takes_event = False
+    if not takes_event:
+        raise TypeError(
+            f"@listener got the class {handler.__qualname__!r}, not a function. To listen for "
+            f"its events, write '@listener' alone and annotate the parameter: "
+            f"'async def handler(event: {handler.__name__})'. To register a callable class, "
+            f"pass an instance: 'listener({handler.__name__}())'."
+        )
 
-    Nothing iterates it, so its body would never run while every dispatch
-    path counted the event as handled.
-    """
-    named = handler
-    while isinstance(named, functools.partial):
-        named = named.func
-    for function in (named, getattr(named, "__call__", None)):  # noqa: B004
-        if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
-            raise TypeError(
-                f"@listener {getattr(named, '__qualname__', repr(named))!r} contains a 'yield', "
-                "which makes it a generator function: calling it runs none of its body, so "
-                "it would never handle an event. Remove the 'yield'."
-            )
+
+def _check_handler_call(handler: Callable[..., Any]) -> None:
+    """Raise TypeError when calling ``handler`` with the event cannot run its body."""
+    name = getattr(handler, "__qualname__", repr(handler))
+    # A proxy object can pass for the function it wraps in every isinstance
+    # check, so only the exact types say what the call itself accepts.
+    if type(handler) not in (types.FunctionType, types.MethodType, functools.partial, type):
+        handler = getattr(handler, "__call__", handler)  # noqa: B004
+    if inspect.isgeneratorfunction(handler) or inspect.isasyncgenfunction(handler):
+        raise TypeError(
+            f"@listener {name!r} uses 'yield', so calling it runs none of its body and the "
+            f"event would be lost. Remove the yield; to emit another event, call "
+            f"'await publish()', or publish_sync() in a plain def."
+        )
+    try:
+        signature = _signature(handler, follow_wrapped=False)
+    except (TypeError, ValueError):  # no introspectable signature
+        return
+    try:
+        signature.bind(object())
+    except TypeError as exc:
+        raise TypeError(
+            f"@listener {name!r} cannot be called with the event and nothing else, which is "
+            f"how modulith calls it: {exc}. Make the event the first parameter and give every "
+            f"other one a default, or obtain it inside the function."
+        ) from exc
 
 
 def _normalize_listener_targets(targets: object) -> tuple[str, ...]:
@@ -378,7 +436,8 @@ def listener(
     ``modulith.sync.wrap_sync_listener`` for the sharp edges around shared
     sessions/resources.
 
-    Example:
+    Example::
+
         @listener
         async def reserve_stock(event: OrderCreated) -> None:
             await stock_service.reserve(event.order_id)
@@ -398,22 +457,17 @@ def listener(
     listener rejects a timeout: its thread cannot be stopped, so the retried
     delivery would run alongside the call still running.
 
-    Errors in registration (missing annotation, a required parameter besides
-    the event, a timeout on a sync listener, etc.) raise TypeError with a
-    message explaining what to fix; an out-of-range timeout raises ValueError.
+    A handler that no publish could run (no event annotation, one naming ``Any``
+    or a union, a required second parameter, a ``yield``, an undecorated class)
+    and a timeout on a sync listener raise TypeError with a message explaining
+    what to fix; an out-of-range timeout raises ValueError.
     """
     normalized_targets = _normalize_listener_targets(broker_targets)
     seconds = _validate_listener_timeout(timeout)
 
     def register(handler: F) -> F:
-        if isinstance(handler, type) or not callable(handler):
-            event_name = handler.__name__ if isinstance(handler, type) else "OrderCreated"
-            raise TypeError(
-                f"@listener got {handler!r}, not a function. It takes the event type from "
-                "the function's annotation: write a bare '@listener' above "
-                f"'async def handler(event: {event_name})'"
-            )
-        _refuse_generator(handler)
+        if isinstance(handler, type):
+            _check_handler_class(handler)
         # functools.wraps chains can hide an async target behind a sync wrapper.
         # The reverse holds too: an async wrapper over a sync function returns a
         # coroutine that the sync path would discard unawaited.
@@ -430,7 +484,7 @@ def listener(
                 target_is_async = True
                 resolve_target = call
         event_type = _resolve_event_type(handler, resolve_target)
-        _refuse_extra_parameters(handler)
+        _check_handler_call(handler)
         if seconds is not None and not target_is_async:
             raise TypeError(
                 f"listener {getattr(handler, '__qualname__', repr(handler))} is a plain "
@@ -528,7 +582,8 @@ def bootstrap() -> None:
     calls are a no-op fast path (same guarantee as ``publish()``'s implicit
     bootstrap).
 
-    Example:
+    Example::
+
         from contextlib import asynccontextmanager
 
         from modulith import bootstrap
@@ -551,9 +606,9 @@ async def publish(event: Any) -> None:
     store is configured and a session is bound.
 
     With a configured outbox store (bound from ``outbox_url``, or passed to
-    ``modulith.builtin.outbox.configure()``) and a session bound with
-    ``modulith.builtin.outbox.bind_session()``, publish() writes one
-    publication row per listener in this process into that session. The
+    ``modulith.builtin.outbox.configure()``) and a bound session, publish()
+    writes one publication row per listener in this process into that session.
+    ``modulith.builtin.outbox.transaction()`` opens, binds and commits one. The
     business transaction commits the rows, and the listeners run
     asynchronously after the commit.
 
@@ -565,23 +620,61 @@ async def publish(event: Any) -> None:
     topology) follows the same rule. With a store and a bound session its
     route is saved as a row and sent after the commit. Otherwise it is sent
     inline, and a broker failure propagates to the caller.
+
+    A class, ``None``, or a value of a builtin type that no listener takes, such
+    as a dict, raises ``TypeError`` in place of an event instance. An event that
+    is saved or sent to a broker is read back from JSON by importing its class,
+    so a field without a JSON form and a class defined inside a function raise
+    ``TypeError`` too.
+
+    Example::
+
+        await publish(OrderCreated(order_id="o-1"))
     """
     await _runtime.publish(event)
 
 
-def configure(**overrides: Any) -> None:
+class _ConfigOverrides(TypedDict, total=False):
+    """The keywords of ``configure()``, so an editor completes them and a type
+    checker flags a misspelled one. ``Configuration`` documents each field."""
+
+    package: str | None
+    contracts_module: str
+    outbox: str
+    outbox_url: str | None
+    topology: str
+    broker: str
+    subscription_source: str
+    actuator_mode: str
+    worker_port_base: int
+    own_process: list[str] | tuple[str, ...]
+    worker_liveness_timeout_seconds: float | None
+    auto_discover: bool
+    production: bool
+    outbox_options: dict[str, Any]
+    broker_options: dict[str, Any]
+    workers: dict[str, int]
+    subscriptions: dict[str, list[str]]
+    observability: bool | None
+    verify_manifests: bool
+    strict_boundaries: bool
+    verify_disabled_rules: list[str] | tuple[str, ...]
+    disable_plugins: list[str] | tuple[str, ...]
+
+
+def configure(**overrides: Unpack[_ConfigOverrides]) -> None:
     """Override default configuration before modulith bootstraps.
 
     Call this once at application startup, before any @listener
     decoration or publish() call. After bootstrap, configuration is
-    locked and configure() raises ConfigurationError. It raises the same
-    for a key it does not know.
+    locked and configure() raises ConfigurationError.
 
     Most projects don't need this — pyproject.toml and env vars cover
     the typical cases. Use configure() for runtime-computed values
     (e.g. flags derived from your deploy environment at startup).
 
-    Example:
+    Example::
+
         from modulith import configure
 
         configure(
@@ -595,12 +688,12 @@ def configure(**overrides: Any) -> None:
     ``claim_lease_seconds``, ``claim_batch_size``,
     ``dead_letter_after_attempts``, ``retry_interval_seconds``,
     ``retry_stale_seconds``, ``max_retry_backoff_seconds`` and
-    ``completion_mode``), ``sqlite_wal`` and ``pool_pre_ping`` are validated,
-    and the runtime applies them only when it binds the outbox store from
-    ``outbox_url``. Any other key in ``outbox_options`` is rejected with a
-    ``ConfigurationError`` that lists the valid keys and suggests the closest one. An
+    ``completion_mode``) and ``sqlite_wal`` are validated, and the runtime
+    applies them only when it binds the outbox store from ``outbox_url``.
+    Any other key in ``outbox_options`` is rejected with a
+    ``ConfigurationError`` that suggests the closest valid key. An
     application that binds its own store passes the outbox settings to
     ``modulith.builtin.outbox.configure()`` as keyword arguments, and sets
-    the journal mode and connection test on its own engine.
+    the journal mode on its own engine.
     """
     _runtime.configure(**overrides)

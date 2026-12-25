@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -33,11 +35,11 @@ def _emitter(stream: str, text: str) -> list[str]:
     return [sys.executable, "-c", _EMIT.format(stream=stream, text=text)]
 
 
-async def _run_until_logged(sup: Supervisor, needle: str, caplog) -> None:
+async def _run_until_logged(sup: Supervisor, needle: str, caplog, *, seconds: float = 5.0) -> None:
     """Start ``sup``, wait until ``needle`` shows up in the captured log, stop."""
     try:
         await sup.start()
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             if any(needle in record.getMessage() for record in caplog.records):
                 break
@@ -79,15 +81,17 @@ async def test_worker_warning_survives_a_warning_level_supervisor(caplog) -> Non
 @pytest.mark.real_process
 async def test_worker_error_line_is_forwarded_as_an_error(caplog) -> None:
     """uvicorn tags its records with a level name, and that tag is authoritative."""
-    line = "ERROR:    [Errno 98] error while attempting to bind on address"
+    message = "[Errno 98] error while attempting to bind on address"
     sup = Supervisor(
         [WorkerSpec("billing", "fakeapp", 9001)],
-        command_builder=lambda spec, port: _emitter("stderr", line),
+        command_builder=lambda spec, port: _emitter("stderr", f"ERROR:    {message}"),
     )
     with caplog.at_level(logging.WARNING, logger="modulith.supervisor"):
-        await _run_until_logged(sup, line, caplog)
+        await _run_until_logged(sup, message, caplog)
 
-    assert _levels_for(caplog, line) == {logging.ERROR}
+    assert _levels_for(caplog, message) == {logging.ERROR}
+    # The record names the level, so the line does not repeat it.
+    assert f"[billing] {message}" in [r.getMessage() for r in caplog.records]
 
 
 @pytest.mark.real_process
@@ -99,15 +103,40 @@ async def test_uvicorn_startup_chatter_is_not_promoted_to_a_warning(caplog) -> N
     warnings on every boot — an operator watching for real problems would be
     trained to ignore the level within one restart.
     """
-    line = "INFO:     Started server process [4242]"
+    message = "Started server process [4242]"
     sup = Supervisor(
         [WorkerSpec("orders", "fakeapp", 9001)],
-        command_builder=lambda spec, port: _emitter("stderr", line),
+        command_builder=lambda spec, port: _emitter("stderr", f"INFO:     {message}"),
     )
     with caplog.at_level(logging.INFO, logger="modulith.supervisor"):
-        await _run_until_logged(sup, line, caplog)
+        await _run_until_logged(sup, message, caplog)
 
-    assert _levels_for(caplog, line) == {logging.INFO}
+    assert _levels_for(caplog, message) == {logging.INFO}
+
+
+@pytest.mark.real_process
+async def test_a_worker_says_nothing_twice_and_keeps_the_level_of_an_error(
+    make_fake_app, tmp_path: Path, caplog
+) -> None:
+    """The command has named the default broker and the modules without routes, and
+    an application that sets up no logging still gets its errors shown as errors."""
+    make_fake_app(
+        {"orders": "import logging\nlogging.getLogger(__name__).error('stock is negative')\n"}
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env = {"PYTHONPATH": str(tmp_path), "XDG_STATE_HOME": str(tmp_path / "state")}
+    sup = Supervisor([WorkerSpec("orders", "fakeapp", port, env=env)])
+    with caplog.at_level(logging.INFO, logger="modulith.supervisor"):
+        await _run_until_logged(sup, "Application startup complete", caplog, seconds=60.0)
+
+    relayed = [r for r in caplog.records if r.getMessage().startswith("[orders]")]
+    assert ("[orders] stock is negative", logging.ERROR) in [
+        (r.getMessage(), r.levelno) for r in relayed
+    ]
+    assert "[orders] Application startup complete." in [r.getMessage() for r in relayed]
+    assert [r.getMessage() for r in relayed if r.levelno == logging.WARNING] == []
 
 
 @pytest.mark.real_process

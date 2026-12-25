@@ -37,9 +37,11 @@ from typing import Any
 
 import pytest
 
+from modulith.runtime import _runtime
 from modulith.sync import PublishSyncTimeout, _run_nested_dispatch, publish_sync
 
 
+<<<<<<< HEAD
 @pytest.fixture(autouse=True)
 def _reset_runtime() -> Iterator[None]:
     """Each test gets a clean runtime + manifest registry."""
@@ -53,6 +55,15 @@ def _reset_runtime() -> Iterator[None]:
     manifest_module._reset_for_testing()
 
 
+||||||| 4145127
+=======
+@pytest.fixture(autouse=True)
+def _reset_runtime() -> Iterator[None]:
+    yield
+    _runtime._reset_for_testing()  # publish_sync() bootstraps on the calling thread
+
+
+>>>>>>> 26ac8f8
 class _Ping:
     """Plain event stand-in; the faked dispatch never actually publishes it."""
 

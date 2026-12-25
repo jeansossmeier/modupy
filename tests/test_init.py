@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -272,6 +274,26 @@ _ROUTER = "from fastapi import APIRouter\n\nrouter = APIRouter()\n"
             '    prefix="/a_module_name_long_enough_to_wrap",\n)\n',
             id="long-name",
         ),
+        pytest.param(
+            "from fastapi import FastAPI\n\nfrom bakery import settings\n\n"
+            "# Everything about orders.\nfrom bakery.orders import router\n\n"
+            'app = FastAPI(title=settings.TITLE)\napp.include_router(router, prefix="/orders")\n',
+            "billing",
+            "from fastapi import FastAPI\n\nfrom bakery import settings\n"
+            "from bakery.billing import router as billing_router\n\n"
+            "# Everything about orders.\nfrom bakery.orders import router\n\n"
+            'app = FastAPI(title=settings.TITLE)\napp.include_router(router, prefix="/orders")\n'
+            'app.include_router(billing_router, prefix="/billing")\n',
+            id="comment-of-the-next-import",
+        ),
+        pytest.param(
+            "from fastapi import FastAPI\n\nfrom bakery.billing import router\n\n"
+            'app = FastAPI()\napp.include_router(router, prefix="/billing")\n',
+            "billing",
+            "from fastapi import FastAPI\n\nfrom bakery.billing import router\n\n"
+            'app = FastAPI()\napp.include_router(router, prefix="/billing")\n',
+            id="mounted-before-the-module-was-written",
+        ),
     ],
 )
 def test_add_module_mounts_the_router_in_each_shape_of_main_py(
@@ -294,34 +316,256 @@ def test_add_module_mounts_the_router_in_each_shape_of_main_py(
     assert f"mounted its router at /{module} in bakery/main.py" in result.stdout
     assert (package / "main.py").read_bytes().decode("utf-8") == after
     _lint(tmp_path, "bakery/main.py")
+    assert _statuses(tmp_path, f"/{module}") == [200]
+
+
+def _statuses(project: Path, *urls: str) -> list[int]:
+    """What ``bakery.main``'s app answers to a GET of each URL."""
     served = subprocess.run(
         [
             sys.executable,
             "-c",
-            "from fastapi.testclient import TestClient; from bakery.main import app; "
-            f"print(TestClient(app).get('/{module}').status_code)",
+            "import sys; from fastapi.testclient import TestClient; from bakery.main import app; "
+            "print(*(TestClient(app).get(url).status_code for url in sys.argv[1:]))",
+            *urls,
         ],
-        cwd=tmp_path,
+        cwd=project,
         env=ENV,
         capture_output=True,
         text=True,
         timeout=60,
     )
-    assert served.stdout == "200\n", served.stdout + served.stderr
+    assert served.returncode == 0, served.stderr
+    return [int(status) for status in served.stdout.split()]
 
 
-def test_a_long_module_name_keeps_the_project_lint_clean(
+_INVOICES = """\
+from fastapi import APIRouter
+
+billing_router = APIRouter()
+
+
+@billing_router.get("/invoices")
+async def invoices() -> list[str]:
+    return ["inv-1"]
+"""
+
+
+def _bakery_with_invoices(root: Path, main: str) -> None:
+    (root / "pyproject.toml").write_text(
+        _SHAPES_PYPROJECT.replace('["E", "I"]', '["E", "F", "I"]'), encoding="utf-8"
+    )
+    (root / "bakery").mkdir()
+    (root / "bakery" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "bakery" / "api.py").write_text(_INVOICES, encoding="utf-8")
+    (root / "bakery" / "main.py").write_text(main, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "main",
+    [
+        pytest.param(
+            "from fastapi import FastAPI\n\nfrom bakery.api import billing_router\n\n"
+            'app = FastAPI()\napp.include_router(billing_router, prefix="/v1/billing")\n',
+            id="imported",
+        ),
+        pytest.param(
+            _INVOICES.replace("import APIRouter", "import APIRouter, FastAPI")
+            + '\n\napp = FastAPI()\napp.include_router(billing_router, prefix="/v1/billing")\n',
+            id="defined",
+        ),
+        pytest.param(
+            "from fastapi import FastAPI\n\nfrom bakery.api import *  # noqa: F403\n\n"
+            "app = FastAPI()\n"
+            'app.include_router(billing_router, prefix="/v1/billing")  # noqa: F405\n',
+            id="star-imported",
+        ),
+    ],
+)
+def test_add_module_leaves_a_router_of_the_same_name_serving_its_routes(
+    main: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _bakery_with_invoices(tmp_path, main)
+    assert _statuses(tmp_path, "/v1/billing/invoices", "/billing") == [200, 404]
+
+    result = runner.invoke(app, ["add", "module", "billing"])
+
+    assert result.exit_code == 0, result.output
+    assert "mounted its router at /billing in bakery/main.py" in result.stdout
+    assert _statuses(tmp_path, "/v1/billing/invoices", "/billing") == [200, 200]
+    _lint(tmp_path, "bakery", "tests")
+    tests = _run("pytest", "-q", cwd=tmp_path)
+    assert "1 passed" in tests.stdout, tests.stdout + tests.stderr
+
+
+def test_add_module_leaves_main_py_alone_when_it_uses_the_modules_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mounting there too would hide the module's routes behind the old ones."""
+    monkeypatch.chdir(tmp_path)
+    main = (
+        "from fastapi import FastAPI\n\nfrom bakery.api import billing_router\n\n"
+        'app = FastAPI()\napp.include_router(billing_router, prefix="/billing")\n'
+    )
+    _bakery_with_invoices(tmp_path, main)
+
+    result = runner.invoke(app, ["add", "module", "billing"])
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "bakery" / "main.py").read_text(encoding="utf-8") == main
+    assert "warning: bakery/main.py uses the path /billing already (line 6)" in result.stderr
+    # A name of its own, so pasting the lines does not unbind the old router.
+    assert "  from bakery.billing import router as billing_module_router\n" in result.stderr
+    assert _statuses(tmp_path, "/billing/invoices") == [200]
+    tests = _run("pytest", "-q", cwd=tmp_path)
+    assert "1 passed" in tests.stdout, tests.stdout + tests.stderr
+
+
+@pytest.mark.parametrize(
+    ("main", "reason"),
+    [
+        (b"from fastapi import FastAPI\n\napp = FastAPI(\n", "(line 3: "),
+        (b"from fastapi import FastAPI\n\n# caf\xe9\napp = FastAPI()\n", "decode byte 0xe9"),
+    ],
+    ids=["unclosed-parenthesis", "undeclared-encoding"],
+)
+def test_add_module_names_the_error_in_a_main_py_that_does_not_parse_and_writes_nothing(
+    main: bytes, reason: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     assert runner.invoke(app, ["init", "bakery", ".", "--empty", "--no-skill"]).exit_code == 0
+    (tmp_path / "bakery" / "main.py").write_bytes(main)
+    before = sorted(tmp_path.rglob("*"))
 
-    result = runner.invoke(app, ["add", "module", "a_module_name_long_enough_to_wrap"])
+    result = runner.invoke(app, ["add", "module", "billing"])
+
+    assert result.exit_code == 1
+    assert "error: bakery/main.py does not parse" in result.stderr
+    assert reason in result.stderr
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize(
+    "head",
+    [b"\xef\xbb\xbf# caf\xc3\xa9\n", b"# -*- coding: latin-1 -*-\n# caf\xe9\n"],
+    ids=["byte-order-mark", "coding-comment"],
+)
+def test_add_module_mounts_in_any_encoding_python_reads_and_keeps_it(
+    head: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["init", "bakery", ".", "--empty", "--no-skill"]).exit_code == 0
+    main = tmp_path / "bakery" / "main.py"
+    main.write_bytes(head + b"from fastapi import FastAPI\n\napp = FastAPI()\n")
+
+    result = runner.invoke(app, ["add", "module", "billing"])
+
+    assert result.exit_code == 0, result.output
+    assert "mounted its router at /billing in bakery/main.py" in result.stdout
+    assert main.read_bytes().startswith(head + b"from fastapi")
+    assert _statuses(tmp_path, "/billing") == [200]
+
+
+@pytest.mark.parametrize("factory", [False, True], ids=["mounted", "own-app"])
+@pytest.mark.parametrize(
+    ("package", "module"),
+    [
+        ("bakery", "a_module_name_long_enough_to_wrap"),
+        ("a_really_long_company_product_name", "customer_notification_preferences"),
+    ],
+)
+def test_long_names_keep_the_project_lint_clean(
+    package: str, module: str, factory: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["init", package, ".", "--empty", "--no-skill"]).exit_code == 0
+    if factory:
+        (tmp_path / package / "main.py").write_text(
+            "from fastapi import FastAPI\n\n\ndef create_app() -> FastAPI:\n"
+            "    return FastAPI()\n\n\napp = create_app()\n",
+            encoding="utf-8",
+        )
+
+    result = runner.invoke(app, ["add", "module", module])
 
     assert result.exit_code == 0, result.output
     tests = _run("pytest", "-q", cwd=tmp_path)
     assert "2 passed" in tests.stdout, tests.stdout + tests.stderr
-    _lint(tmp_path, "bakery", "tests")
+    _lint(tmp_path, package, "tests")
+
+
+def test_add_module_finds_a_dotted_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "company-bakery"\n\n[tool.modulith]\npackage = "company.bakery"\n\n'
+        '[tool.pytest.ini_options]\npythonpath = ["."]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "company" / "bakery").mkdir(parents=True)
+    (tmp_path / "company" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "company" / "bakery" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "company" / "bakery" / "main.py").write_text(
+        "from fastapi import FastAPI\n\napp = FastAPI()\n", encoding="utf-8"
+    )
+
+    result = runner.invoke(app, ["add", "module", "billing"])
+
+    assert result.exit_code == 0, result.output
+    assert "mounted its router at /billing in company/bakery/main.py" in result.stdout
+    tests = _run("pytest", "-q", cwd=tmp_path)
+    assert "1 passed" in tests.stdout, tests.stdout + tests.stderr
+    verify = _run("modulith", "verify", cwd=tmp_path)
+    assert "no boundary violations (1 module," in verify.stdout, verify.stdout + verify.stderr
+
+
+@pytest.mark.parametrize(
+    ("directory", "message"),
+    [
+        (None, "there is no package 'bakery' in"),
+        ("bakery", "error: bakery has no __init__.py, so it is not a package; add an empty one"),
+        ("src/bakery", "error: src/bakery has no __init__.py, so it is not a package"),
+    ],
+)
+def test_add_module_says_what_the_missing_package_needs(
+    directory: str | None, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "bakery"\n', encoding="utf-8")
+    if directory is not None:
+        (tmp_path / directory).mkdir(parents=True)
+
+    result = runner.invoke(app, ["add", "module", "billing"])
+
+    assert result.exit_code == 1
+    assert message in result.stderr.replace("\\", "/")
+    assert "bakery/__init__.py" in result.stderr.replace("\\", "/") or directory is not None
+    assert not (tmp_path / "tests").exists()
+
+
+def test_add_module_in_the_package_directory_says_where_its_next_steps_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """From below the project root, pytest ignores `testpaths` and finds no test."""
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["init", "bakery", ".", "--empty", "--no-skill"]).exit_code == 0
+    monkeypatch.chdir(tmp_path / "bakery")
+
+    result = runner.invoke(app, ["add", "module", "billing"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.endswith("next:\n  cd ..\n  pytest\n  modulith verify\n")
+
+
+def test_add_without_module_shows_the_whole_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["add", "billing"])
+
+    assert result.exit_code == 2
+    assert "`modulith add module billing`" in re.sub(r"[\s│]+", " ", result.stderr)
 
 
 def test_add_module_leaves_an_app_from_a_factory_to_its_author(
@@ -465,8 +709,16 @@ def test_add_module_refuses_a_file_where_the_tests_folder_goes(
         (["add", "module", "Billing"], "error: 'Billing' is not a lowercase Python module name"),
         (["add", "module", "contracts"], "error: 'contracts' is the contracts package"),
         (["add", "module", "orders"], "error: bakery/orders already exists; add never"),
+<<<<<<< HEAD
         (["add", "module", "test"], "error: 'test' is a name modupy takes for test code, not a"),
         (["add", "module", "tests"], "error: 'tests' is a name modupy takes for test code, not a"),
+||||||| 4145127
+=======
+        (["add", "module", "gift-cards"], "module name, such as 'gift_cards'"),
+        (["add", "module", "docs"], "error: 'docs' cannot be a module: FastAPI serves its API"),
+        (["add", "module", "redoc"], "error: 'redoc' cannot be a module: FastAPI serves its API"),
+        (["add", "module", "health"], "error: 'health' cannot be a module: a worker process"),
+>>>>>>> 26ac8f8
     ],
 )
 def test_add_module_refuses_and_writes_nothing(
@@ -524,15 +776,50 @@ def test_init_ci_github_writes_a_workflow_that_checks_the_project(
     )
     runs = [step["run"] for step in workflow["jobs"]["check"]["steps"] if "run" in step]
     assert runs == [
-        "uv sync --extra test",
+        "uv sync",
         "uv run modulith verify",
         "uv run pytest",
         "uvx ruff check bakery tests",
         "uvx ruff format --check bakery tests",
     ]
-    # `uv sync --extra test` installs what the starter's pyproject names.
+    # `uv sync` installs the `dev` group unasked, and an extra only by name.
     pyproject = tomllib.loads((tmp_path / "bakery" / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "test" in pyproject["project"]["optional-dependencies"]
+    assert pyproject["dependency-groups"]["dev"] == ["pytest", "httpx2"]
+
+
+@pytest.mark.parametrize("git", ["directory", "file"])
+def test_init_ci_in_a_directory_of_a_repository_writes_the_workflow_github_runs(
+    git: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the top of the repository, with its steps in the project. `.git` is a
+    file in a worktree and in a submodule."""
+    if git == "directory":
+        (tmp_path / ".git").mkdir()
+    else:
+        (tmp_path / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    (tmp_path / "back end").mkdir()
+    monkeypatch.chdir(tmp_path / "back end")
+
+    result = runner.invoke(app, ["init", "bakery", "--ci", "github", "--no-skill"])
+
+    assert result.exit_code == 0, result.output
+    project = tmp_path / "back end" / "bakery"
+    assert not (project / ".github").exists()
+    workflow = Path("..", ".github", "workflows", "bakery.yml")
+    assert f"created {workflow}, at the top of the repository" in result.stdout
+    loaded: dict[Any, Any] = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    assert loaded["name"] == "bakery"
+    job = loaded["jobs"]["check"]
+    assert job["defaults"] == {"run": {"working-directory": "back end/bakery"}}
+    assert "uv run modulith verify" in [step.get("run") for step in job["steps"]]
+
+    shutil.rmtree(project)
+    again = runner.invoke(app, ["init", "bakery", "--ci", "github", "--no-skill"])
+
+    assert again.exit_code == 1
+    assert f"error: {workflow} already exists; init never overwrites it" in again.stderr
+    assert "To keep it, leave out `--ci`" in again.stderr
+    assert not project.exists()
 
 
 def test_init_ci_refuses_an_existing_workflow_and_an_unknown_provider(
@@ -598,8 +885,8 @@ def test_init_install_runs_uv_sync_and_points_the_next_steps_at_uv_run(
     result = runner.invoke(app, ["init", "bakery", "--install", "--no-skill"])
 
     assert result.exit_code == 0, result.output
-    assert record.read_text(encoding="utf-8") == f"{tmp_path / 'bakery'} sync --extra test\n"
-    assert "next:\n  cd bakery\n  uv run pytest\n  uv run modulith dev bakery.main:app\n" in (
+    assert record.read_text(encoding="utf-8") == f"{tmp_path / 'bakery'} sync\n"
+    assert "next:\n  cd bakery\n  uv run pytest\n  uv run modulith dev bakery.main:app  #" in (
         result.stdout
     )
     assert "pip install" not in result.stdout
@@ -616,14 +903,18 @@ def test_init_install_failure_exits_1_and_keeps_the_project(
 
     assert result.exit_code == 1
     assert (
-        "the project is written, so install its dependencies yourself:\n"
-        "  cd bakery\n  uv sync --extra test\n"
+        "the project is written, so install its dependencies yourself:\n  cd bakery\n  uv sync\n"
     ) in result.stderr
     assert (tmp_path / "bakery" / "bakery" / "main.py").is_file()
 
 
+@pytest.mark.parametrize(
+    ("directory", "cd"),
+    [([], "  cd bakery\n"), (["."], ""), (["proj"], "  cd proj\n"), (["a/b"], "  cd a/b\n")],
+    ids=["default", "dot", "relative", "nested"],
+)
 def test_init_install_without_uv_makes_a_venv_and_pip_installs_the_dependencies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    directory: list[str], cd: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls: list[tuple[list[str], Path]] = []
 
@@ -634,20 +925,20 @@ def test_init_install_without_uv_makes_a_venv_and_pip_installs_the_dependencies(
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.chdir(tmp_path)
 
-    result = runner.invoke(app, ["init", "bakery", "--install", "--no-skill"])
+    result = runner.invoke(app, ["init", "bakery", *directory, "--install", "--no-skill"])
 
     assert result.exit_code == 0, result.output
     scripts = "Scripts" if os.name == "nt" else "bin"
-    root = tmp_path / "bakery"
-    assert calls == [
-        ([sys.executable, "-m", "venv", ".venv"], root),
-        (
-            [str(root / ".venv" / scripts / "python"), "-m", "pip", "install", *REQUIREMENTS],
-            root,
-        ),
+    root = tmp_path / (directory[0] if directory else "bakery")
+    # Absolute, since the command runs in the project and not where `init` was called.
+    python = str(root / ".venv" / scripts / "python")
+    assert [command for command, _ in calls] == [
+        [sys.executable, "-m", "venv", ".venv"],
+        [python, "-m", "pip", "install", *REQUIREMENTS],
     ]
+    assert [cwd.resolve() for _, cwd in calls] == [root.resolve()] * 2
     activate = r".venv\Scripts\activate" if os.name == "nt" else "source .venv/bin/activate"
-    assert f"next:\n  cd bakery\n  {activate}\n  pytest\n" in result.stdout
+    assert f"next:\n{cd}  {activate}\n  pytest\n" in result.stdout
 
 
 def test_the_starter_passes_its_own_tests(tmp_path: Path) -> None:
@@ -684,6 +975,184 @@ def test_the_starter_passes_its_own_tests(tmp_path: Path) -> None:
     assert "6 passed" in tests.stdout, tests.stdout
 
 
+def test_init_install_interrupted_prints_the_commands_left_to_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setenv("PATH", "")  # no uv
+    monkeypatch.setattr(subprocess, "run", interrupted)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["init", "bakery", "--install", "--no-skill"])
+
+    assert result.exit_code == 130
+    left = result.stderr.partition("so install its dependencies yourself:\n")[2].splitlines()
+    assert left[0] == "  cd bakery"
+    assert left[1].endswith("-m venv .venv")
+    assert left[2].endswith("-m pip install 'modupy[fastapi,cli]' pytest httpx2")
+
+
+@pytest.mark.parametrize(
+    ("uv", "pip", "steps"),
+    [
+        (False, True, "  pip install 'modupy[fastapi,cli]' pytest httpx2\n  pytest\n"),
+        (True, True, "  pip install 'modupy[fastapi,cli]' pytest httpx2\n  pytest\n"),
+        (True, False, "  uv sync\n  uv run pytest\n  uv run modulith dev bakery.main:app"),
+    ],
+    ids=["pip", "pip-and-uv", "uv"],
+)
+def test_init_names_an_installer_that_is_there(
+    uv: bool, pip: bool, steps: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under `uvx`, and in an environment uv made, there is no pip."""
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: "/bin/uv" if uv else None)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args: (object() if pip else None) if name == "pip" else find_spec(name),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["init", "bakery", "--no-skill"])
+
+    assert result.exit_code == 0, result.output
+    assert f"next:\n  cd bakery\n{steps}" in result.stdout
+
+
+def _in_a_process_that_cannot_write_more_than(
+    size: int, *argv: str, cwd: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run modulith where a write past ``size`` bytes of a file fails, as on a full disk."""
+    import resource
+
+    return subprocess.run(
+        [sys.executable, "-m", "modulith", *argv],
+        cwd=cwd,
+        env={**ENV, "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (size, size)),
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a limit on the size of a file")
+def test_init_that_cannot_write_a_file_names_it_and_leaves_nothing(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    full = _in_a_process_that_cannot_write_more_than(
+        700, "init", "bakery", "apps/bakery", "--ci", "github", cwd=tmp_path
+    )
+
+    assert full.returncode == 1
+    assert re.search(r"error: cannot write \S*\.py: File too large; no part", full.stderr), (
+        full.stderr
+    )
+    assert [path.name for path in tmp_path.rglob("*")] == [".git"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a limit on the size of a file")
+def test_add_module_that_cannot_change_main_py_leaves_the_project_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["init", "bakery", ".", "--empty", "--no-skill"]).exit_code == 0
+    with (tmp_path / "bakery" / "main.py").open("a", encoding="utf-8") as main:
+        main.write("# more\n" * 1000)
+    before = _files(tmp_path)
+
+    full = _in_a_process_that_cannot_write_more_than(5000, "add", "module", "billing", cwd=tmp_path)
+
+    assert full.returncode == 1
+    assert "bakery/main.py: File too large; the project is as it was" in full.stderr
+    assert _files(tmp_path) == before
+    assert not (tmp_path / "bakery" / "billing").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a limit on the size of a file")
+def test_init_keeps_the_project_when_only_the_skill_cannot_be_written(tmp_path: Path) -> None:
+    full = _in_a_process_that_cannot_write_more_than(3500, "init", "bakery", cwd=tmp_path)
+
+    assert full.returncode == 1
+    assert "File too large; the project is written, without this skill" in full.stderr
+    assert "modulith skill install  #" in full.stdout
+    assert not (tmp_path / "bakery" / ".claude").exists()
+    assert "5 passed" in _run("pytest", "-q", cwd=tmp_path / "bakery").stdout
+
+
+@pytest.mark.parametrize("command", [["bakery"], ["bakery", "bakery"]], ids=["name", "directory"])
+def test_init_uses_an_empty_directory_of_the_projects_name(
+    command: list[str], tmp_path: Path
+) -> None:
+    """`python -m` puts the working directory on sys.path, where ./bakery then
+    imports as a namespace package; it is still not a module to protect."""
+    (tmp_path / "bakery").mkdir()
+
+    created = _run("modulith", "init", *command, "--empty", "--no-skill", cwd=tmp_path)
+
+    assert created.returncode == 0, created.stderr
+    assert (tmp_path / "bakery" / "bakery" / "main.py").is_file()
+
+
+def test_init_shows_how_to_start_in_a_directory_that_holds_other_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bakery").mkdir()
+    (tmp_path / "bakery" / "README.md").write_text("mine", encoding="utf-8")
+
+    refused = runner.invoke(app, ["init", "bakery"])
+
+    assert refused.exit_code == 1
+    assert "bakery already exists; init never overwrites it. To start the project in it: " in (
+        refused.stderr
+    )
+    command = refused.stderr.split("`")[1]
+    assert command == "modulith init bakery bakery"
+    assert runner.invoke(app, command.split()[1:]).exit_code == 0
+    assert (tmp_path / "bakery" / "README.md").read_text(encoding="utf-8") == "mine"
+
+
+@pytest.mark.parametrize("held", ["__init__.py", "pyproject.toml", "tests"])
+def test_init_never_suggests_starting_inside_existing_code(
+    held: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bakery").mkdir()
+    (tmp_path / "bakery" / held).write_text("", encoding="utf-8")
+
+    result = runner.invoke(app, ["init", "bakery"])
+
+    assert result.exit_code == 1
+    assert "To start a new project in another directory: `modulith init bakery DIRECTORY`" in (
+        result.stderr
+    )
+    assert ("go on in it: `cd bakery`" in result.stderr) == (held == "pyproject.toml")
+
+
+@pytest.mark.parametrize(
+    ("name", "hint"),
+    [
+        ("my-app", "such as 'my_app'\n"),
+        ("MyApp", "such as 'myapp'\n"),
+        (".", "such as 'myapp'; the directory comes after the name: `modulith init myapp .`\n"),
+        ("apps/shop", "the directory comes after the name: `modulith init shop apps/shop`\n"),
+        ("shop/", "the directory comes after the name: `modulith init shop shop/`\n"),
+    ],
+)
+def test_init_suggests_a_name_that_works(
+    name: str, hint: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["init", name])
+
+    assert result.exit_code == 1
+    assert result.stderr.endswith(hint)
+
+
 @pytest.mark.parametrize("cwd_importable", [False, True], ids=["console-script", "python-m"])
 def test_init_never_writes_into_an_existing_path(
     cwd_importable: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -708,6 +1177,7 @@ def test_init_dot_starts_the_project_in_the_current_directory(
 ) -> None:
     """A fresh repository keeps what it holds and becomes the project root."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "")  # no uv
     (tmp_path / ".git").mkdir()
     (tmp_path / "README.md").write_text("mine", encoding="utf-8")
 
@@ -840,13 +1310,13 @@ def test_init_keeps_an_earlier_install_of_the_skill(
     assert f"installed the modupy skill in {Path('.agents/skills/modupy')}\n" in result.stdout
 
 
-@pytest.mark.parametrize("taken", ["pyproject.toml", "bakery", "tests"])
+@pytest.mark.parametrize("taken", ["pyproject.toml", "bakery", "bakery.py", "tests"])
 def test_init_into_a_directory_refuses_one_that_holds_the_project_paths(
     taken: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "README.md").write_text("mine", encoding="utf-8")
-    if taken == "pyproject.toml":
+    if taken.endswith((".toml", ".py")):
         (tmp_path / taken).write_text("[project]\n", encoding="utf-8")
     else:
         (tmp_path / taken).mkdir()

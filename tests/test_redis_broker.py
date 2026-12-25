@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import socket
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -29,7 +30,14 @@ import pytest
 
 from modulith import ConfigurationError, event, externalized
 from modulith._consumer import BrokerConsumer, consumer_targets
-from modulith.adapters.redis_broker import RedisStreamsBroker, modulith_register_brokers
+from modulith.adapters.redis_broker import (
+    _COUNT_READS_SCRIPT,
+    _KEEP_CLAIMS_SCRIPT,
+    _RELEASE_SCRIPT,
+    _UNREAD_LOSS_SCRIPT,
+    RedisStreamsBroker,
+    modulith_register_brokers,
+)
 from modulith.brokers import BrokerRegistry
 from modulith.event_bus import InMemoryEventBus
 from modulith.serializers import JsonEventSerializer
@@ -143,7 +151,7 @@ class FakeRedis:
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> int:
         self.eval_calls.append((script, numkeys, keys_and_args))
-        return 1
+        return 0 if script == _UNREAD_LOSS_SCRIPT else 1
 
     async def aclose(self) -> None:
         self.closed = True
@@ -824,7 +832,8 @@ class StatefulFakeRedis:
         return len(owned)
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
-        """Run the ownership-renewal, the read's reset or the single-entry claim script.
+        """Run the ownership-renewal, the read's reset, the keep, the release or the
+        single-entry claim script.
 
         Renewal returns 1, resets the idle clock and raises a delivery count of
         0 to 1 when the entry is pending for the named consumer, else 0
@@ -833,17 +842,24 @@ class StatefulFakeRedis:
         """
         if "XAUTOCLAIM" in script:
             return await self._claim_one(*keys_and_args)
+        if script in (_COUNT_READS_SCRIPT, _UNREAD_LOSS_SCRIPT):
+            return 0  # the fake keeps no count of the entries a group read
         assert "XCLAIM" in script and "XPENDING" in script, "fake only models renew_claim"
         args = [a.decode() if isinstance(a, bytes) else str(a) for a in keys_and_args]
+        if script == _RELEASE_SCRIPT:
+            return self._release(*args)
         if "for i" in script:
             stream, group, consumer, *mids = args
             pel = self.groups[(stream, group)]["pel"]
+            kept = 0
             for mid in mids:
                 entry = pel.get(mid.encode())
                 if entry is not None and entry["consumer"] == consumer:
                     entry["delivered_ms"] = self.now_ms
-                    self.times_delivered[(stream, group, mid.encode())] = 0
-            return 1
+                    kept += 1
+                    if script != _KEEP_CLAIMS_SCRIPT:
+                        self.times_delivered[(stream, group, mid.encode())] = 0
+            return kept
         stream, group, mid, consumer = args
         entry = self.groups[(stream, group)]["pel"].get(mid.encode())
         if entry is None or entry["consumer"] != consumer:
@@ -852,6 +868,37 @@ class StatefulFakeRedis:
         key = (stream, group, mid.encode())
         self.times_delivered[key] = max(self.times_delivered.get(key, 1), 1)
         return 1
+
+    def _release(
+        self,
+        stream: str,
+        group: str,
+        consumer: str,
+        released: str,
+        idle_ms: str,
+        taken_back: str,
+        first: str,
+        last: str,
+        *keep: str,
+    ) -> list[bytes]:
+        """XCLAIM each entry ``consumer`` owns to ``released``; ids gone from the stream."""
+        pel = self.groups[(stream, group)]["pel"]
+        present = {mid for mid, _fields in self.streams.get(stream, [])}
+        dropped = []
+        for mid, entry in list(pel.items()):
+            if entry["consumer"] != consumer or mid.decode() in keep:
+                continue
+            if first != "-" and mid.decode() != first:
+                continue
+            if mid not in present:
+                del pel[mid]
+                dropped.append(mid)
+                continue
+            entry.update(consumer=released, delivered_ms=self.now_ms - int(idle_ms))
+            self.consumers.setdefault((stream, group), set()).add(released)
+            key = (stream, group, mid)
+            self.times_delivered[key] = max(self.times_delivered.get(key, 1) - int(taken_back), 0)
+        return dropped
 
     async def _claim_one(self, *keys_and_args: Any) -> list[Any]:
         """XPENDING IDLE on one id, then XAUTOCLAIM COUNT 1 from it, as raw Lua lists."""
@@ -870,6 +917,27 @@ class StatefulFakeRedis:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+async def worked_off(consumer: BrokerConsumer) -> None:
+    """Wait until every queued entry is through; raise what took a listener down."""
+    while batches := set(consumer._dispatch._batches):
+        try:
+            await asyncio.gather(*batches)
+        except BaseExceptionGroup as group:
+            raise group.exceptions[0] from None
+
+
+async def reclaim(consumer: BrokerConsumer, target: str) -> None:
+    """One reclaim of ``target``, until every listener it started has returned."""
+    await consumer._reclaim(target)
+    await worked_off(consumer)
+
+
+async def handle(consumer: BrokerConsumer, target: str, messages: Any) -> None:
+    """Hand a read's ``messages`` to the consumer and wait for their listeners."""
+    consumer._handle(target, messages)
+    await worked_off(consumer)
 
 
 @pytest.fixture
@@ -1152,7 +1220,7 @@ async def test_pending_entries_lists_every_idle_entry_page_by_page(
     listed = await stateful_broker.pending_entries("t", min_idle_ms=500, count=2)
 
     # The read counts no delivery: none of these entries started.
-    assert listed == [(f"{n}-0", 500, 0) for n in range(1, 5)]
+    assert listed == [(f"{n}-0", 500, 0, False) for n in range(1, 5)]
 
 
 async def test_read_returns_its_batch_when_marking_it_not_started_fails(caplog) -> None:
@@ -1273,6 +1341,7 @@ def _replica(
         targets=["t"],
         poll_block_ms=1,
         reclaim_min_idle_ms=min_idle_ms,
+        dispatch_concurrency=1,
     )
 
 
@@ -1301,7 +1370,7 @@ async def test_peer_reclaim_mid_batch_does_not_double_dispatch(
         calls.append(("a", evt.n))
         stateful_fake.advance(600)
         if evt.n == 2:
-            await replica_b._reclaim("t")
+            await reclaim(replica_b, "t")
 
     async def on_b(evt: ReplicaWork) -> None:
         calls.append(("b", evt.n))
@@ -1312,13 +1381,13 @@ async def test_peer_reclaim_mid_batch_does_not_double_dispatch(
     await _publish_work(stateful_broker, serializer, 3)
 
     if how == "read":
-        await replica_a._handle(
-            "t", await stateful_broker.read("t", consumer="a", count=10, block_ms=1)
+        await handle(
+            replica_a, "t", await stateful_broker.read("t", consumer="a", count=10, block_ms=1)
         )
     else:
         await stateful_broker.read("t", consumer="crashed", count=10, block_ms=1)
         stateful_fake.advance(1050)  # the threshold plus the 50 ms failure backoff
-        await replica_a._reclaim("t")
+        await reclaim(replica_a, "t")
 
     assert sorted(n for _who, n in calls) == [1, 2, 3]
     assert ("b", 3) in calls
@@ -1543,7 +1612,7 @@ async def test_register_hook_default_group_ignores_consumer_group_settings(
         "_config",
         Configuration(package="fakeapp", broker="redis-streams", broker_options=options),
     )
-    monkeypatch.setattr(Redis, "from_url", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(Redis, "from_pool", lambda pool: fake)
 
     registry = BrokerRegistry()
     modulith_register_brokers(registry=registry)
@@ -1696,6 +1765,120 @@ def test_consumer_factory_reads_the_retry_backoff_from_options_and_environment(
 
     assert isinstance(consumer, BrokerConsumer)
     assert (consumer._retry_backoff_base_s, consumer._retry_backoff_cap_s) == (2.5, 40.0)
+
+
+@pytest.mark.parametrize(
+    ("env", "options", "expected"),
+    [(" ", {}, 10), (" ", {"dispatch_concurrency": 4}, 4), ("7", {"dispatch_concurrency": 4}, 7)],
+)
+def test_consumer_factory_reads_dispatch_concurrency_from_options_and_environment(
+    make_fake_app, monkeypatch, env: str, options: dict[str, Any], expected: int
+) -> None:
+    make_fake_app({"orders": ""})
+    from modulith import ConsumerSpec, configure
+    from modulith.adapters.redis_broker import _make_redis_consumer
+    from modulith.runtime import _runtime
+
+    monkeypatch.setenv("MODULITH_BROKER_DISPATCH_CONCURRENCY", env)
+    configure(package="fakeapp", broker="redis-streams", broker_options=options)
+    _runtime.ensure_bootstrapped()
+    registry = BrokerRegistry()
+    registry.register("redis-streams", object())  # type: ignore[arg-type]
+
+    consumer = _make_redis_consumer(
+        ConsumerSpec(
+            scheme="redis-streams",
+            module_name="orders",
+            group="modulith-orders",
+            consumer_name="orders:1",
+            targets=("t",),
+            bus=object(),
+            serializer=object(),
+            broker_registry=registry,
+        )
+    )
+
+    assert consumer._dispatch._dispatch_concurrency == expected
+
+
+def test_register_hook_rejects_an_invalid_dispatch_concurrency_env(
+    make_fake_app, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    from modulith import configure
+    from modulith.runtime import _runtime
+
+    monkeypatch.setenv("MODULITH_BROKER_DISPATCH_CONCURRENCY", "0")
+    configure(package="fakeapp", broker="redis-streams")
+
+    with pytest.raises(
+        ConfigurationError, match=r"MODULITH_BROKER_DISPATCH_CONCURRENCY.*positive integer"
+    ):
+        _runtime.ensure_bootstrapped()
+
+
+@pytest.mark.parametrize(
+    "source", ["MODULITH_BROKER_URL", "REDIS_URL", "[tool.modulith.broker] url"]
+)
+@pytest.mark.parametrize(
+    "url",
+    [
+        "localhost:6379",
+        "postgres//app:s3cret@h/d",
+        "redis://app:s3cret@h:port/0",
+        "redis://app:s3cret#1@h/0",
+        "redis://app:s3cret@h/0?no_such_option=1",
+    ],
+)
+def test_a_malformed_url_is_one_error_line_naming_its_setting_without_the_password(
+    make_fake_app, monkeypatch, source: str, url: str
+) -> None:
+    from typer.testing import CliRunner
+
+    from modulith import configure
+    from modulith.cli import app
+
+    make_fake_app({"orders": ""})
+    monkeypatch.delenv("MODULITH_BROKER_URL", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    if source.endswith("_URL"):
+        monkeypatch.setenv(source, url)
+        configure(package="fakeapp", broker="redis-streams")
+    else:
+        configure(package="fakeapp", broker="redis-streams", broker_options={"url": url})
+
+    result = CliRunner().invoke(app, ["info"])
+
+    assert result.exit_code == 1, result.output
+    assert f"{source} is not a valid Redis URL" in " ".join(result.output.split())
+    assert "Traceback" not in result.output
+    assert "s3cret" not in result.output
+
+
+@pytest.mark.parametrize("url_set", [False, True])
+async def test_a_worker_that_cannot_reach_the_default_url_names_the_unset_setting(
+    make_fake_app, monkeypatch, url_set: bool
+) -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from modulith import configure
+    from modulith.runtime import _runtime
+
+    make_fake_app({"orders": ""})
+    monkeypatch.delenv("MODULITH_BROKER_URL", raising=False)
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379" if url_set else " ")
+    configure(package="fakeapp", broker="redis-streams")
+    _runtime.ensure_bootstrapped()
+    broker = _runtime.broker_registry.get("redis-streams")
+
+    async def refused(*args: Any, **kwargs: Any) -> None:
+        raise RedisConnectionError("Error 111 connecting to localhost:6379.")
+
+    monkeypatch.setattr(broker._client, "xgroup_create", refused)
+    with pytest.raises(RedisConnectionError if url_set else ConfigurationError) as raised:
+        await broker.ensure_group("t", "g")
+    assert ("Set REDIS_URL or [tool.modulith.broker] url" in str(raised.value)) is not url_set
+    assert "Error 111 connecting to localhost:6379." in str(raised.value)
 
 
 def test_register_hook_rejects_a_retry_backoff_base_above_its_cap(
@@ -1904,19 +2087,19 @@ def test_register_hook_whitespace_only_env_counts_as_unset(
         "_config",
         Configuration(package="fakeapp", broker="redis-streams", broker_options=options),
     )
-    urls: list[str] = []
+    servers: list[tuple[str, int]] = []
 
-    def from_url(url: str, **kwargs: object) -> FakeRedis:
-        urls.append(url)
+    def from_pool(pool: Any) -> FakeRedis:
+        servers.append((pool.connection_kwargs["host"], pool.connection_kwargs["port"]))
         return fake
 
-    monkeypatch.setattr(Redis, "from_url", from_url)
+    monkeypatch.setattr(Redis, "from_pool", from_pool)
 
     registry = BrokerRegistry()
     modulith_register_brokers(registry=registry)
     broker = registry.get("redis-streams")
 
-    assert urls == ["redis://from-options:6380"]
+    assert set(servers) == {("from-options", 6380)}
     assert (broker._stream_prefix, broker._max_stream_len, broker._dlq_max_stream_len) == (
         "from-options",
         500,
@@ -2026,6 +2209,20 @@ async def test_socket_options_in_the_url_win_over_defaults() -> None:
         await broker.close()
 
 
+async def test_a_refused_connection_fails_instead_of_holding_the_pool() -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    with socket.socket() as not_listening:
+        not_listening.bind(("127.0.0.1", 0))
+        broker = RedisStreamsBroker(url=f"redis://127.0.0.1:{not_listening.getsockname()[1]}")
+        try:
+            async with asyncio.timeout(15):
+                with pytest.raises(RedisConnectionError, match="connecting to"):
+                    await broker.publish("orders.Placed", b"{}")
+        finally:
+            await broker.close()
+
+
 @event
 @dataclass(frozen=True)
 class TrimmedPending:
@@ -2096,7 +2293,7 @@ async def test_integration_redis_6_2_trimmed_pending_entries_are_acked_and_repor
         await asyncio.sleep(0.1)  # past reclaim_min_idle_ms plus the 50 ms failure backoff
 
         with caplog.at_level("INFO", logger="modulith.consumer"):
-            await consumer._reclaim("t")
+            await reclaim(consumer, "t")
 
         assert (await broker._client.xpending(stream, "g"))["pending"] == 0
         assert received == [2]
@@ -2198,7 +2395,7 @@ async def test_integration_replicas_do_not_double_dispatch_while_one_works_a_bat
 
     async def reclaim_forever() -> None:
         while True:
-            await replica_b._reclaim("t")
+            await reclaim(replica_b, "t")
             await asyncio.sleep(0.05)
 
     try:
@@ -2206,8 +2403,8 @@ async def test_integration_replicas_do_not_double_dispatch_while_one_works_a_bat
         await _publish_work(broker, serializer, 5)
         peer = asyncio.create_task(reclaim_forever())
         try:
-            await replica_a._handle(
-                "t", await broker.read("t", consumer="a", count=10, block_ms=1000)
+            await handle(
+                replica_a, "t", await broker.read("t", consumer="a", count=10, block_ms=1000)
             )
             await asyncio.sleep(0.2)
         finally:
@@ -2247,5 +2444,129 @@ async def test_integration_a_large_max_stream_len_still_dead_letters(
         assert [f[b"data"] for _id, f in dead] == [b'{"n": 1}']
         pending = await redis_client.xpending(f"{redis_key_prefix}.{stream}", "itest")
         assert pending["pending"] == 0
+    finally:
+        await broker.close()
+
+
+@event
+@dataclass(frozen=True)
+class Backlogged:
+    n: int
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("group_existed", [True, False])
+async def test_integration_events_trimmed_before_the_module_read_them_are_reported(
+    redis_url, redis_key_prefix, caplog, group_existed: bool
+) -> None:
+    """1000 events for a stream capped near 100 while the module is down. What a
+    module's first start finds already gone was never meant for it."""
+    broker = RedisStreamsBroker(url=redis_url, stream_prefix=redis_key_prefix, max_stream_len=100)
+    target = f"{__name__}.Backlogged"
+    serializer = JsonEventSerializer(allowed_event_types=[Backlogged])
+    received: list[int] = []
+
+    async def handler(evt: Backlogged) -> None:
+        received.append(evt.n)
+
+    bus = InMemoryEventBus()
+    bus.register(Backlogged, handler)
+    consumer = BrokerConsumer(
+        broker=broker,
+        bus=bus,
+        serializer=serializer,
+        consumer_name="c1",
+        group="g",
+        targets=[target],
+        poll_block_ms=50,
+    )
+    try:
+        if group_existed:
+            await broker.ensure_group(target, "g")
+        for n in range(1000):
+            await broker.publish(
+                target, serializer.serialize(Backlogged(n)), {"event_type": target}
+            )
+        with caplog.at_level("ERROR"):
+            await consumer.start()
+            async with asyncio.timeout(20):
+                while 999 not in received:
+                    await asyncio.sleep(0.02)
+            await consumer.stop()
+
+        errors = [r.getMessage() for r in caplog.records]
+        if not group_existed:
+            assert errors == []
+            return
+        [error] = errors
+        lost = re.match(r"at least (\d+) event\(s\) on \S+ were trimmed from the stream", error)
+        assert lost is not None, error
+        assert int(lost[1]) + len(received) == 1000
+        assert "permanently lost" in error and "max_stream_len=100" in error
+    finally:
+        await broker.close()
+
+
+@pytest.mark.integration
+async def test_integration_a_burst_larger_than_the_connection_pool_waits(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    # poll_block_ms sets the socket timeout too: a busy machine can need longer than
+    # the default 6 s to open 100 connections at once.
+    broker = RedisStreamsBroker(url=redis_url, stream_prefix=redis_key_prefix, poll_block_ms=60_000)
+    try:
+        await asyncio.gather(*(broker.publish("burst", b"{}") for _ in range(150)))
+        assert await redis_client.xlen(f"{redis_key_prefix}.burst") == 150
+    finally:
+        await broker.close()
+
+
+async def _dead_letter_one(broker: RedisStreamsBroker, target: str) -> None:
+    await broker.ensure_group(target)
+    await broker.publish(target, b"{}", {"event_type": target})
+    [(_stream, [(message_id, fields)])] = await broker.read(target, consumer="c1", block_ms=1000)
+    await broker.dead_letter(target, message_id.decode(), fields)
+
+
+@pytest.mark.integration
+async def test_integration_a_prefix_extending_another_keeps_its_dead_letters(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    shop, staging = (
+        RedisStreamsBroker(url=redis_url, stream_prefix=prefix, consumer_group="g")
+        for prefix in (redis_key_prefix, f"{redis_key_prefix}.staging")
+    )
+    try:
+        await _dead_letter_one(staging, "orders.Placed")
+        assert await shop.list_dead_letters() == []
+        assert await shop.retry_dead_letters() == 0
+        assert [dead.target for dead in await staging.list_dead_letters()] == ["orders.Placed"]
+
+        await _dead_letter_one(shop, "orders.Placed")
+        assert [dead.target for dead in await shop.list_dead_letters()] == ["orders.Placed"]
+        assert await shop.retry_dead_letters() == 1
+        assert await staging.retry_dead_letters() == 1
+        # The resubmitted entry is the one first published, without the bookkeeping fields.
+        [_first, (_id, again)] = await redis_client.xrange(f"{redis_key_prefix}.orders.Placed")
+        assert again == {b"data": b"{}", b"h:event_type": b"orders.Placed"}
+    finally:
+        await shop.close()
+        await staging.close()
+
+
+@pytest.mark.integration
+async def test_integration_a_dead_letter_without_a_recorded_prefix_is_still_retried(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Dead letters written before the prefix was recorded."""
+    broker = RedisStreamsBroker(url=redis_url, stream_prefix=redis_key_prefix, consumer_group="g")
+    try:
+        await broker.ensure_group("orders.Placed")
+        await redis_client.xadd(
+            f"{redis_key_prefix}.orders.Placed.dead",
+            {"data": "{}", "h:source_message_id": "1-0", "h:source_group": "g"},
+        )
+        assert [dead.target for dead in await broker.list_dead_letters()] == ["orders.Placed"]
+        assert await broker.retry_dead_letters() == 1
     finally:
         await broker.close()

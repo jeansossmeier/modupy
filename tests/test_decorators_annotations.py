@@ -305,3 +305,43 @@ async def test_lazily_annotated_listener_with_type_checking_only_parameter_regis
 
     await ping(7)
     assert seen == [7]
+
+
+@pytest.mark.parametrize(
+    "future",
+    [
+        "from __future__ import annotations",
+        pytest.param(
+            "",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 14), reason="deferred annotations (PEP 649) need 3.14"
+            ),
+        ),
+    ],
+    ids=["stringized", "deferred"],
+)
+def test_an_event_imported_only_for_type_checkers_is_named_in_the_error(
+    make_fake_app, future: str
+) -> None:
+    """The import a linter moves under ``if TYPE_CHECKING:`` leaves nothing to route by."""
+    pkg = make_fake_app(
+        {
+            "contracts": "class OrderShipped: ...",
+            "billing": f"""
+                {future}
+
+                from typing import TYPE_CHECKING
+
+                from modulith import listener
+
+                if TYPE_CHECKING:
+                    from fakeapp.contracts import OrderShipped
+
+                @listener
+                async def on_shipped(event: OrderShipped) -> None: ...
+            """,
+        }
+    )
+
+    with pytest.raises(TypeError, match=r"'OrderShipped'.*if TYPE_CHECKING:"):
+        importlib.import_module(f"{pkg}.billing")

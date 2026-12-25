@@ -80,7 +80,7 @@ notice naming it.
 
 ```bash
 $ modulith verify
-✓ no boundary violations
+✓ no boundary violations (8 modules, 37 files)
 ```
 
 `verify` applies modupy's own boundary rules, and one of the team's:
@@ -89,6 +89,17 @@ $ modulith verify
 rule runs each time the app starts, because `pyproject.toml` sets
 `strict_boundaries = true`. A violation stops the process instead of reaching
 production.
+
+```bash
+$ modulith events StockRejected
+StockRejected  marketplace/contracts/__init__.py:36
+  from  inventory  on_order_placed    marketplace/inventory/handlers.py:90
+  to    orders     on_stock_rejected  marketplace/orders/handlers.py:65
+1 of 12 events, all connected
+```
+
+`events` answers who publishes an event and who listens to it. Without a name
+it prints all 12, and what is not connected.
 
 ```bash
 $ modulith docs --output-dir build/docs
@@ -168,17 +179,15 @@ migrated postgresql+psycopg://***@localhost:55432/marketplace to head
 $ python -m marketplace.schema
 $ python -m marketplace.catalog SKU-MUG "Stoneware mug" 1200 10
 $ modulith doctor
-modulith doctor
+modulith doctor — marketplace (topology single, broker database, outbox postgres)
+✓ modules — 8 found: catalog, contracts, inventory, notifications, orders, payments, reporting, shipping
+✓ broker connection — database answers at postgresql+asyncpg://marketplace:***@localhost:55432/marketplace (unused while topology is 'single')
+✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
 ✓ boundary health — 0 violation(s)
+✓ listener registration — 17 declared listener(s), all registered
 ✓ process-split readiness — 93% of cross-module interactions via events — process-split ready
     orders: 1 direct cross-module import(s)
-✓ schema drift — recorded 12 event schema(s)
-✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
-✓ listener registration — 17 declared listener(s), all registered
-✓ shm notifier — no shm broker registered
-✓ actuator token — single-process topology, no actuator proxy
-✓ single-host broker — single-process topology
-✓ redis retention — broker is not redis-streams
+✓ schema drift — not tracked; `modulith events --update-schemas` starts a record of the event schemas
 overall: ok
 ```
 
@@ -192,13 +201,13 @@ microservice-ready.
 $ modulith run marketplace.main:app --topology processes
 INFO:  discovered 8 module(s): catalog, contracts, inventory, notifications, orders, payments, reporting, shipping
 INFO:  outbox=postgres, broker=database, topology=processes
-modulith → process topology: 7 worker(s) [catalog:9001, inventory:9002, notifications:9003, orders:9004, payments:9005, reporting:9006, shipping:9008], reverse proxy on http://0.0.0.0:8000
+modulith → process topology: 8 worker(s) [catalog:9001, inventory:9002, notifications:9003, orders:9004, payments:9005, reporting:9006-9007, shipping:9008], reverse proxy on http://0.0.0.0:8000
 INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
 ```
 
 Every module runs in its own process behind a reverse proxy on port 8000, and
-`[tool.modulith.workers]` gives `reporting` a second process (`9007`, which the
-banner leaves out). The application code is the code you tested: `main.py` never
+`[tool.modulith.workers]` gives `reporting` a second process (`9007`). The
+application code is the code you tested: `main.py` never
 runs in a worker, so the plugin and the configured outbox wire each worker
 themselves.
 
@@ -372,8 +381,10 @@ extracted 'notifications' to build/notifications-service (12 file(s)):
 ```
 
 Serve the extracted service beside the platform. Its ports differ, because the
-platform holds 8000 and 9001 to 9008. It has no `main.py` either, yet it traces:
-the plugin installs a tracer provider named `marketplace-<module>` in every
+platform holds 8000 and 9001 to 9008. It has no `main.py` either, yet it traces,
+because it runs in the platform's environment, where the plugin is installed.
+`extract` warns that the service's own dependencies do not include that plugin:
+in an environment of its own you would add it to them first. The plugin installs a tracer provider named `marketplace-<module>` in every
 process, and `OTEL_TRACES_EXPORTER=console` prints each span. The worker's lines
 carry its name in brackets; the spans themselves also hold ids and times, which
 are left out. The two lines below appear once an event reaches the service, in

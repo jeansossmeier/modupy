@@ -36,7 +36,7 @@ from uuid import uuid4
 
 import pytest
 
-from modulith.config import _announced_broker_defaults
+from modulith.config import _announced
 
 FENCE = re.compile(r"^```(\S*)\s*$")
 
@@ -96,19 +96,30 @@ def fenced_blocks(path: Path) -> list[Block]:
 def _fresh_broker_announcements() -> Iterator[None]:
     """Give each test the clean slate a freshly-started process would have.
 
-    ``load_configuration`` announces an auto-selected broker once per process
-    and remembers the decision in module-global state. Without this, the first
-    test anywhere in the suite that defaults a broker silences the warning for
-    every test that runs after it, so whether a test asserting on the
-    announcement passes depends on which files ran before it.
+    ``load_configuration`` warns about an auto-selected broker, and about a
+    setting nothing reads, once per process and remembers it in module-global
+    state. Without this, the first test anywhere in the suite that triggers one
+    of these warnings silences it for every test that runs after it, so whether
+    a test asserting on the warning passes depends on which files ran before it.
     """
-    _announced_broker_defaults.clear()
+    _announced.clear()
     yield
-    _announced_broker_defaults.clear()
+    _announced.clear()
 
 
 @pytest.fixture(autouse=True)
-def _private_state_home(
+def _fresh_runtime() -> Iterator[None]:
+    """Leave no runtime and no outbox store behind for the next test to get."""
+    yield
+    from modulith.runtime import _runtime
+
+    _runtime._reset_for_testing()
+    if (sql_outbox := sys.modules.get("modulith.adapters.postgres_outbox")) is not None:
+        sql_outbox._reset_for_testing()
+
+
+@pytest.fixture(autouse=True)
+def _private_home(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Keep the broker state a test or its workers create out of the real home.
@@ -116,12 +127,13 @@ def _private_state_home(
     The default state directory is named after the package's path, so every
     test's fresh ``tmp_path`` app would otherwise leave a new directory under
     ``~/.local/state/modulith`` for good. macOS resolves the state home from
-    HOME alone (``modulith.adapters._state_path._default_state_home``), which
-    cannot be redirected here without breaking git in tests.
+    HOME alone (``modulith.adapters._state_path._default_state_home``).
     """
-    state_home = str(tmp_path_factory.mktemp("state-home"))
-    monkeypatch.setenv("XDG_STATE_HOME", state_home)
-    monkeypatch.setenv("LOCALAPPDATA", state_home)
+    home = str(tmp_path_factory.mktemp("home"))
+    git_config = os.environ.get("GIT_CONFIG_GLOBAL") or os.path.expanduser("~/.gitconfig")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", git_config)
+    for name in ("HOME", "XDG_STATE_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, home)
 
 
 def _free_port() -> int:
@@ -381,11 +393,11 @@ def _testcontainer_class(module: str, name: str) -> Any:
 
 
 @pytest.fixture(scope="session")
-def postgres_url() -> Iterator[str]:
-    """Yield an isolated disposable PostgreSQL URL using the asyncpg driver."""
+def postgres_server_url() -> Iterator[str]:
+    """Yield the URL of the PostgreSQL server the tests create their databases on."""
     env_url = os.environ.get("MODULITH_TEST_POSTGRES_URL")
     if env_url:
-        yield from _disposable_postgres_database(env_url)
+        yield env_url
         return
     try:
         PostgresContainer = _testcontainer_class("postgres", "PostgresContainer")
@@ -394,7 +406,13 @@ def postgres_url() -> Iterator[str]:
     if not _docker_available():
         pytest.skip("Docker unavailable and MODULITH_TEST_POSTGRES_URL unset")
     with PostgresContainer(_PG_IMAGE, driver="asyncpg") as pg:
-        yield from _disposable_postgres_database(pg.get_connection_url())
+        yield pg.get_connection_url()
+
+
+@pytest.fixture
+def postgres_url(postgres_server_url: str) -> Iterator[str]:
+    """Yield the asyncpg URL of a disposable database of this test's own."""
+    yield from _disposable_postgres_database(postgres_server_url)
 
 
 def _disposable_postgres_database(base_url: str) -> Iterator[str]:

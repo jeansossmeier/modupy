@@ -25,6 +25,8 @@ try:
 except _PackageNotFoundError:  # running from a source checkout that isn't installed
     __version__ = "0.13.2"
 
+from ._alembic import register_without_plugins as _register_without_plugins
+
 # ----- Application-facing API (what most users need) -----------------------
 # ----- Broker dispatch registry --------------------------------------------
 from .brokers import (
@@ -76,6 +78,8 @@ from .types import (
     Violation,
     ViolationSeverity,
 )
+
+_register_without_plugins()
 
 __all__ = [
     # Driver protocols

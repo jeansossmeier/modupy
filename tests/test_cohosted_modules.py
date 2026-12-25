@@ -19,7 +19,12 @@ import logging
 import sys
 import weakref
 from dataclasses import dataclass
+<<<<<<< HEAD
 from typing import NoReturn
+||||||| 4145127
+=======
+from typing import Any
+>>>>>>> 26ac8f8
 
 import pytest
 
@@ -497,6 +502,7 @@ async def test_a_cohosted_listener_that_fails_at_publish_is_retried_from_the_bro
     assert billing.attempts == ["o-1", "o-1"]
 
 
+<<<<<<< HEAD
 class _CountingRouter:
     """Counts route resolutions; routes nothing itself."""
 
@@ -871,6 +877,34 @@ async def test_a_publish_frees_its_event_at_once_when_its_retry_copy_failed_to_e
         gc.enable()
 
 
+||||||| 4145127
+=======
+async def test_a_failed_listener_no_module_owns_is_retried_alone_from_the_broker_copy(
+    make_fake_app,
+) -> None:
+    orders, billing = _host_orders_and_billing(make_fake_app)
+    attempts: list[str] = []
+
+    async def audit(evt: Any) -> None:
+        attempts.append(evt.order_id)
+        if len(attempts) == 1:
+            raise RuntimeError("audit log down")
+
+    _runtime.register_listener(orders.OrderPlaced, audit)
+    fake = _register_fake_broker("testbroker")
+
+    with pytest.raises(RuntimeError, match="audit log down"):
+        await orders.place("o-1")
+    ((target, payload, headers),) = fake.published
+    assert headers is not None
+    assert headers[_PUBLISHER_MODULE_HEADER] == "fakeapp.orders,fakeapp.billing"
+
+    await _deliver("polling", "fakeapp.orders", target, payload, headers)
+
+    assert (attempts, billing.seen) == (["o-1", "o-1"], ["o-1"])
+
+
+>>>>>>> 26ac8f8
 def test_only_a_shared_worker_leaves_a_failed_module_out_of_the_header() -> None:
     _runtime.host_module("fakeapp.orders")
     assert _runtime.publisher_modules({"fakeapp.orders"}) == "fakeapp.orders"

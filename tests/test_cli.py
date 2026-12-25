@@ -33,6 +33,7 @@ from uuid import UUID, uuid4
 
 import click
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from modulith import EventPublication, Violation, hookimpl
@@ -40,11 +41,17 @@ from modulith.builtin import outbox
 from modulith.cli import _parse_duration, app
 from modulith.serializers import JsonEventSerializer
 
+<<<<<<< HEAD
 from conftest import (
     _disposable_mysql_database,
     _disposable_postgres_database,
     replace_current_event_loop,
 )
+||||||| 4145127
+from conftest import replace_current_event_loop
+=======
+from conftest import _free_port, replace_current_event_loop
+>>>>>>> 26ac8f8
 
 runner = CliRunner()
 
@@ -956,6 +963,8 @@ def test_run_processes_topology_runs_supervisor(make_fake_app, monkeypatch):
     by_name = {s.module_name: s for s in captured["specs"]}
     assert set(by_name) == {"orders", "inventory"}
     assert by_name["orders"].worker_count == 2
+    # The banner names every process, the second worker of a module too.
+    assert "process topology: 3 worker(s) [inventory:9001, orders:9002-9003]" in result.output
 
 
 def test_run_processes_topology_uses_pyproject_worker_counts(make_fake_app, monkeypatch, tmp_path):
@@ -1087,15 +1096,18 @@ def test_run_tells_the_shared_worker_which_events_a_module_elsewhere_consumes(
     result = runner.invoke(app, ["run", "fakeapp:app", "--topology", "processes"])
 
     assert result.exit_code == 0, result.output
-    envs = {s.module_name: s.env or {} for s in captured["specs"]}
-    assert envs["billing,orders"]["MODULITH_REMOTE_EVENT_TYPES"] == (
-        "fakeapp.contracts.Noted,fakeapp.contracts.ShipmentBooked"
-    )
-    # agent gets the same list, to check that it covers agent's listeners.
-    assert (
-        envs["agent"]["MODULITH_REMOTE_EVENT_TYPES"]
-        == (envs["billing,orders"]["MODULITH_REMOTE_EVENT_TYPES"])
-    )
+    known = {
+        s.module_name: json.loads(s.env["MODULITH_EVENT_CONSUMERS"]) for s in captured["specs"]
+    }
+    assert known["billing,orders"] == {
+        "modules": ["agent", "billing", "orders"],
+        "consumers": {
+            "fakeapp.contracts.Noted": ["agent", "billing", "orders"],
+            "fakeapp.contracts.OrderPlaced": ["billing", "orders"],
+            "fakeapp.contracts.ShipmentBooked": ["agent"],
+        },
+    }
+    assert known["agent"] == known["billing,orders"]
 
 
 def test_run_processes_topology_passes_the_worker_liveness_timeout(
@@ -1242,8 +1254,16 @@ def index():
 """
 
 
-def _run_processes_with_main(make_fake_app, monkeypatch, tmp_path, main: str) -> Any:
-    make_fake_app({"orders": _GUARDED_ORDERS}, extra_files={"main.py": main})
+def _run_processes_with_main(
+    make_fake_app,
+    monkeypatch,
+    tmp_path,
+    main: str,
+    *,
+    target: str = "fakeapp.main:app",
+    **modules: str,
+) -> Any:
+    make_fake_app({"orders": _GUARDED_ORDERS, **modules}, extra_files={"main.py": main})
     (tmp_path / "pyproject.toml").write_text(
         '[tool.modulith]\npackage = "fakeapp"\nbroker = "testbroker"\n'
     )
@@ -1253,7 +1273,7 @@ def _run_processes_with_main(make_fake_app, monkeypatch, tmp_path, main: str) ->
         pass
 
     monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
-    return runner.invoke(app, ["run", "fakeapp.main:app", "--topology", "processes"])
+    return runner.invoke(app, ["run", target, "--topology", "processes"])
 
 
 @pytest.mark.parametrize(
@@ -1323,6 +1343,189 @@ def test_run_processes_warns_about_what_the_app_adds_that_no_worker_runs(
     assert "github.com/jeansossmeier/modupy#lay-out-your-project" in result.stderr
 
 
+_LOGIN_IN_MAIN = """\
+from fastapi import Depends, FastAPI
+from fakeapp.orders import router
+def require_login():
+    pass
+"""
+
+
+@pytest.mark.parametrize(
+    ("main", "target", "also_reported"),
+    [
+        pytest.param(
+            "from modulith import configure\n"
+            "configure(outbox='postgres', production=False)\n"
+            "app = FastAPI(dependencies=[Depends(require_login)])\n"
+            "app.include_router(router, prefix='/orders')\n",
+            "fakeapp.main:app",
+            "or a configure() call in fakeapp/__init__.py only: outbox\n",
+            id="configure-call",
+        ),
+        pytest.param(
+            "def create_app():\n"
+            "    app = FastAPI(dependencies=[Depends(require_login)])\n"
+            "    app.include_router(router, prefix='/orders')\n"
+            "    return app\n",
+            "fakeapp.main:create_app",
+            "",
+            id="factory",
+        ),
+        pytest.param(
+            "from starlette.middleware.gzip import GZipMiddleware\n"
+            "app = FastAPI(dependencies=[Depends(require_login)])\n"
+            "app.include_router(router, prefix='/orders')\n"
+            "app = GZipMiddleware(app)\n",
+            "fakeapp.main:app",
+            "middleware: GZipMiddleware",
+            id="wrapped-in-middleware",
+        ),
+        pytest.param(
+            "api = FastAPI(dependencies=[Depends(require_login)])\n"
+            "api.include_router(router, prefix='/orders')\n"
+            "app = FastAPI()\n"
+            "app.mount('', api)\n",
+            "fakeapp.main:app",
+            "",
+            id="mounted-app",
+        ),
+    ],
+)
+def test_run_processes_finds_the_login_check_however_main_builds_the_app(
+    make_fake_app, monkeypatch, tmp_path, main, target, also_reported
+):
+    result = _run_processes_with_main(
+        make_fake_app, monkeypatch, tmp_path, _LOGIN_IN_MAIN + main, target=target
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "app dependencies: require_login" in result.stderr
+    assert also_reported in result.stderr
+    assert "skipped" not in result.stderr
+    assert "404" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("main", "target", "reason"),
+    [
+        pytest.param("", "fakeapp.main:app", '"app" not found in module', id="no-such-name"),
+        pytest.param(
+            "",
+            "fakeapp.web:app",
+            "there is no module 'fakeapp.web': check the name for a typo",
+            id="no-such-module",
+        ),
+        pytest.param(
+            "import sys\nsys.exit('set DATABASE_URL')\n",
+            "fakeapp.main:app",
+            "SystemExit: set DATABASE_URL",
+            id="exits",
+        ),
+        pytest.param(
+            _LOGIN_IN_MAIN + "api = FastAPI(dependencies=[Depends(require_login)])\n"
+            "async def app(scope, receive, send):\n"
+            "    await api(scope, receive, send)\n",
+            "fakeapp.main:app",
+            "it is a function, not a FastAPI app",
+            id="plain-asgi-function",
+        ),
+    ],
+)
+def test_run_processes_says_what_to_check_by_hand_when_it_cannot_read_the_app(
+    make_fake_app, monkeypatch, tmp_path, main, target, reason
+):
+    """Silence would read as "nothing on the app guards a route"."""
+    result = _run_processes_with_main(make_fake_app, monkeypatch, tmp_path, main, target=target)
+
+    assert result.exit_code == 0, result.output
+    assert f"check of {target} skipped (" in result.stderr
+    assert reason in result.stderr
+    assert "no route relies on a login check" in result.stderr
+    assert "every route on a module's `router` may be public" in result.stderr
+    assert "Traceback" not in result.output
+
+
+def test_run_processes_names_the_routes_only_the_workers_make_public(
+    make_fake_app, monkeypatch, tmp_path
+):
+    """A module whose router the app leaves out, and a route it registers under
+    no URL at all, answer to anyone once a worker serves the module."""
+    result = _run_processes_with_main(
+        make_fake_app,
+        monkeypatch,
+        tmp_path,
+        "from fastapi import FastAPI\n"
+        "from fakeapp.orders import router\n"
+        "app = FastAPI(openapi_url=None)\n"
+        "app.include_router(router, prefix='/orders')\n",
+        debugtools="from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        "@router.get('/env')\n"
+        "def env(): ...\n"
+        "@router.post('/reset')\n"
+        "def reset(): ...\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "fakeapp.main:app does not serve these routes, but workers do, so the process "
+        "topology makes them public:\n"
+        "  debugtools: GET /debugtools/env, POST /debugtools/reset\n"
+        "  API docs, which fakeapp.main turns off: /<module>/openapi.json, /<module>/docs, "
+        "/<module>/redoc"
+    ) in result.stderr
+    assert "404" not in result.stderr
+
+
+def test_run_processes_names_the_urls_that_stop_answering(make_fake_app, monkeypatch, tmp_path):
+    result = _run_processes_with_main(
+        make_fake_app,
+        monkeypatch,
+        tmp_path,
+        "from fastapi import FastAPI\n"
+        "from starlette.staticfiles import StaticFiles\n"
+        "from fakeapp.orders import router\n"
+        "app = FastAPI()\n"
+        "app.include_router(router, prefix='/api/v1/orders')\n"
+        "app.mount('/static', StaticFiles(directory='.'))\n"
+        "@app.get('/healthz')\n"
+        "def healthz(): ...\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "fakeapp.main:app serves URLs that answer 404 under the process topology" in (
+        result.stderr
+    )
+    assert "  moved: GET /api/v1/orders/ -> /orders/\n" in result.stderr
+    assert "  not served: /static/*, GET /healthz\n" in result.stderr
+    assert "makes them public" not in result.stderr
+
+
+def test_run_processes_warns_that_the_proxy_forwards_no_websocket(
+    make_fake_app, monkeypatch, tmp_path
+):
+    result = _run_processes_with_main(
+        make_fake_app,
+        monkeypatch,
+        tmp_path,
+        "from fastapi import FastAPI\n"
+        "from fakeapp import chat, orders\n"
+        "app = FastAPI()\n"
+        "app.include_router(orders.router, prefix='/orders')\n"
+        "app.include_router(chat.router, prefix='/chat')\n",
+        chat="from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        "@router.websocket('/ws')\n"
+        "async def ws(websocket): ...\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "WebSocket routes answer 403 under the process topology" in result.stderr
+    assert "  chat: /chat/ws\n" in result.stderr
+    assert "404" not in result.stderr
+
+
 def test_run_processes_inspects_a_plain_app_without_a_warning(make_fake_app, monkeypatch, tmp_path):
     """Mounting the module routers, with a lifespan that bootstraps as every
     example's does, adds nothing a worker lacks."""
@@ -1352,6 +1555,7 @@ def test_run_processes_inspects_a_plain_app_without_a_warning(make_fake_app, mon
     assert (tmp_path / "main-imported").exists()
     assert "no worker runs" not in result.stderr
     assert "skipped" not in result.stderr
+    assert "process topology" not in result.stderr
 
 
 def test_run_processes_still_starts_when_the_app_fails_to_import(
@@ -1964,6 +2168,22 @@ def test_outbox_failing_exits_1_for_a_store_without_find_failing(make_fake_app, 
 
     assert result.exit_code == 1
     assert "find_failing" in result.output
+
+
+@pytest.mark.parametrize(
+    ("argv", "method"),
+    [(["log"], "find_recent"), (["purge", "--dry-run"], "count_purgeable")],
+    ids=["log", "purge-dry-run"],
+)
+def test_outbox_command_names_the_method_its_store_lacks(make_fake_app, monkeypatch, argv, method):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+    outbox.configure(store=StubStore(), serializer=JsonEventSerializer(), start_loop=False)
+
+    result = runner.invoke(app, ["outbox", *argv])
+
+    assert result.exit_code == 1
+    assert f"StubStore does not implement {method}" in result.stderr
 
 
 def test_outbox_failing_without_store_errors(make_fake_app, monkeypatch):
@@ -3574,6 +3794,7 @@ def _outbox_url_engine_state() -> tuple[object, int]:
         pytest.param(["dead-letter"], 0, id="dead-letter"),
         pytest.param(["dead-letter", "--retry-all"], 0, id="dead-letter-retry-all"),
         pytest.param(["failing"], 0, id="failing"),
+        pytest.param(["log"], 0, id="log"),
     ],
 )
 def test_outbox_command_closes_the_engine_built_from_outbox_url(outbox_url_app, argv, exit_code):
@@ -3638,6 +3859,315 @@ def test_processes_topology_warns_on_app_module_package_mismatch(
     assert "fakeapp" in result.stderr
 
 
+@pytest.fixture
+def supervised(monkeypatch) -> dict[str, Any]:
+    """Run the process topology without starting it; holds the specs it derived."""
+    captured: dict[str, Any] = {}
+
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        captured["specs"] = specs
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+    monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    return captured
+
+
+def test_processes_topology_accepts_an_app_module_inside_a_dotted_package(
+    supervised, monkeypatch, tmp_path
+) -> None:
+    shop = tmp_path / "company" / "shop"
+    (shop / "orders").mkdir(parents=True)
+    for package in (shop, shop / "orders"):
+        (package / "__init__.py").write_text("")
+    (shop / "main.py").write_text("")
+    (tmp_path / "pyproject.toml").write_text('[tool.modulith]\npackage = "company.shop"\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    argv = ["run", "company.shop.main:app", "--topology", "processes"]
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, result.output
+    assert [s.module_name for s in supervised["specs"]] == ["orders"]
+    assert "warning" not in result.stderr
+
+
+def test_processes_topology_names_an_app_module_that_does_not_exist(
+    make_fake_app, supervised, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+
+    result = runner.invoke(app, ["run", "fakeapp.mian:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert supervised["specs"]
+    [warning] = [line for line in result.stderr.splitlines() if "fakeapp.mian'" in line]
+    assert "there is no module 'fakeapp.mian'" in warning
+    assert "typo" in warning
+    assert result.stderr.count("fakeapp.mian:app") == 1
+
+
+def test_processes_topology_says_once_that_it_ignores_an_app_of_another_package(
+    make_fake_app, supervised, monkeypatch
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+
+    result = runner.invoke(app, ["run", "elsewhere.main:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert supervised["specs"]
+    [line] = [line for line in result.stderr.splitlines() if "elsewhere" in line]
+    assert "ignores the app-module argument" in line
+
+
+def _write_starter(root: Path) -> None:
+    """The layout ``modulith init shop`` writes: a project directory holding its package."""
+    (root / "shop" / "orders").mkdir(parents=True)
+    for package in (root / "shop", root / "shop" / "orders"):
+        (package / "__init__.py").write_text("")
+    (root / "shop" / "main.py").write_text("")
+    (root / "pyproject.toml").write_text('[project]\nname = "shop"\n')
+
+
+@pytest.mark.parametrize("topology", ["single", "processes"])
+@pytest.mark.parametrize("command", ["dev", "run"])
+def test_started_above_the_project_directory_exits_1_and_names_it(
+    supervised, monkeypatch, tmp_path, command, topology
+) -> None:
+    _write_starter(tmp_path / "shop")
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, [command, "shop.main:app", "--topology", topology])
+
+    assert result.exit_code == 1, result.output
+    assert "no pyproject.toml here or above" in result.stderr
+    assert f"{tmp_path / 'shop'} is a project directory" in result.stderr
+    assert not supervised
+
+
+def test_a_package_without_init_py_or_a_pyproject_above_it_still_starts(
+    supervised, monkeypatch, tmp_path
+) -> None:
+    (tmp_path / "flat" / "orders").mkdir(parents=True)
+    (tmp_path / "flat" / "orders" / "__init__.py").write_text("")
+    (tmp_path / "flat" / "main.py").write_text("")
+    (tmp_path / "flat" / "pyproject.toml").write_text("")
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["run", "flat.main:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert [s.module_name for s in supervised["specs"]] == ["orders"]
+
+
+@pytest.mark.parametrize("command", ["verify", "info", "docs", "doctor", "k8s-manifest"])
+def test_a_command_started_outside_any_project_says_so(monkeypatch, tmp_path, command) -> None:
+    monkeypatch.delenv("MODULITH_PACKAGE", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, [command])
+
+    assert result.exit_code == 1, result.output
+    assert "no pyproject.toml here or above" in result.stderr
+    assert "your project's directory" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["dev", "run"])
+def test_the_app_is_importable_from_a_directory_inside_the_project(tmp_path, command) -> None:
+    """uvicorn is a new interpreter, so it needs the project root handed over."""
+    _write_starter(tmp_path)
+    (tmp_path / "shop" / "main.py").write_text(
+        "import os\nprint('imported from', os.getcwd(), flush=True)\nos._exit(7)\n"
+    )
+    argv = [command, "shop.main:app", *(["--no-reload"] if command == "dev" else [])]
+
+    done = subprocess.run(
+        [sys.executable, "-m", "modulith", *argv],
+        cwd=tmp_path / "shop",
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "MODULITH_AUTO_DISCOVER": "false"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert f"imported from {tmp_path / 'shop'}" in done.stdout, done.stderr
+    assert done.returncode == 7
+
+
+def test_dev_inside_the_project_watches_the_whole_project(monkeypatch, tmp_path) -> None:
+    _write_starter(tmp_path)
+    captured: list[list[str]] = []
+    monkeypatch.setattr(os, "execvp", lambda file, args: captured.append(args))
+    monkeypatch.setenv("PYTHONPATH", "elsewhere")
+
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["dev", "shop.main:app"]).exit_code == 0
+    assert os.environ["PYTHONPATH"] == "elsewhere"
+    monkeypatch.chdir(tmp_path / "shop" / "orders")
+    assert runner.invoke(app, ["dev", "shop.main:app"]).exit_code == 0
+
+    at_root, inside = captured
+    assert "--reload-dir" not in at_root
+    assert inside[-2:] == ["--reload-dir", str(tmp_path)]
+    assert os.environ["PYTHONPATH"] == f"{tmp_path}{os.pathsep}elsewhere"
+
+
+@pytest.mark.parametrize(
+    "argv,named",
+    [
+        (["run", "myapp.main:app", "--workers", "4"], "--workers"),
+        (["run", "myapp.main:app", "--workers", '{"nope": 3'], "--workers"),
+        (["run", "myapp.main:app", "--worker-port-base", "9100"], "--worker-port-base"),
+        (["dev", "myapp.main:app", "--worker-port-base", "9100"], "--worker-port-base"),
+    ],
+)
+def test_an_option_the_single_topology_ignores_is_reported(monkeypatch, argv, named) -> None:
+    started: list[str] = []
+    monkeypatch.setattr(os, "execvp", lambda file, args: started.append(file))
+
+    result = runner.invoke(app, argv)
+
+    assert (result.exit_code, started) == (0, ["uvicorn"]), result.output
+    assert f"warning: {named} applies to --topology processes only and is ignored" in result.stderr
+    if named == "--workers":
+        assert "uvicorn myapp.main:app --workers 4" in result.stderr
+
+
+def test_dev_processes_topology_starts_again_when_a_source_file_changes(
+    make_fake_app, monkeypatch, tmp_path
+) -> None:
+    from modulith import cli
+
+    make_fake_app({"orders": ""})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    billing = tmp_path / "fakeapp" / "billing" / "__init__.py"
+    rounds: list[list[str]] = []
+
+    async def fake_run_supervised(specs, host, port, *, restart, **kwargs):
+        rounds.append([s.module_name for s in specs])
+        if len(rounds) == 1:
+            billing.parent.mkdir()
+            billing.write_text("def (")
+            await asyncio.wait_for(restart.wait(), 60.0)
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+    monkeypatch.setattr(cli, "_RELOAD_POLL_SECONDS", 0.05)
+    # Runs only while a version that does not start waits for the next edit.
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: billing.write_text(""))
+
+    result = runner.invoke(app, ["dev", "fakeapp:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert rounds == [["orders"], ["billing", "orders"]]
+    assert f"a change to a Python file under {tmp_path} restarts the workers" in result.stdout
+    changed = os.path.join("fakeapp", "billing", "__init__.py")
+    assert result.stdout.count(f"modulith dev: {changed} changed; restarting the workers") == 2
+    assert "not started; waiting for the next change" in result.stderr
+    assert "the configure() values changed" not in result.stderr
+
+
+def test_dev_processes_topology_says_when_a_reload_cannot_apply_new_configure_values(
+    make_fake_app, monkeypatch, tmp_path
+) -> None:
+    from modulith import cli
+
+    make_fake_app({"orders": ""})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    package = tmp_path / "fakeapp" / "__init__.py"
+    rounds: list[object] = []
+
+    async def fake_run_supervised(specs, host, port, *, restart, **kwargs):
+        rounds.append(specs)
+        if len(rounds) == 1:
+            package.write_text("import modulith\nmodulith.configure(worker_port_base=9500)\n")
+            await asyncio.wait_for(restart.wait(), 60.0)
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+    monkeypatch.setattr(cli, "_RELOAD_POLL_SECONDS", 0.05)
+    # Runs only when the edited version does not start: fail instead of waiting.
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: pytest.fail("did not start again"))
+
+    result = runner.invoke(app, ["dev", "fakeapp:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert len(rounds) == 2
+    assert "the configure() values changed" in result.stderr
+    assert "stop `modulith dev` and start it again" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "argv", [["dev", "fakeapp:app", "--no-reload"], ["run", "fakeapp:app"]], ids=["dev", "run"]
+)
+def test_processes_topology_without_reload_asks_for_no_restart(
+    make_fake_app, monkeypatch, argv
+) -> None:
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "testbroker")
+    asked: list[object] = []
+
+    async def fake_run_supervised(specs, host, port, *, restart, **kwargs):
+        asked.append(restart)
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+
+    result = runner.invoke(app, [*argv, "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert asked == [None]
+    assert "restarts the workers" not in result.output
+
+
+def test_reload_watches_the_projects_own_python_files(monkeypatch, tmp_path) -> None:
+    from modulith.cli import _SourceFiles
+
+    (tmp_path / "pyproject.toml").write_text("")
+    for directory in ("shop/orders", ".venv/lib", "env/lib", "node_modules/x"):
+        (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / "env" / "pyvenv.cfg").write_text("")
+    module = tmp_path / "shop" / "orders" / "__init__.py"
+    module.write_text("")
+    monkeypatch.chdir(tmp_path / "shop")
+    sources = _SourceFiles()
+
+    for ignored in (".venv/lib/a.py", "env/lib/a.py", "node_modules/x/a.py", "shop/notes.txt"):
+        (tmp_path / ignored).write_text("")
+    assert not sources.changed()
+
+    (tmp_path / "shop" / "added.py").write_text("")
+    assert sources.changed()
+    assert sources.last_change == f"{os.path.join('shop', 'added.py')} changed"
+    sources.accept()
+    assert not sources.changed()
+    module.unlink()
+    assert sources.changed()
+
+
+def test_dev_isolate_contradicts_an_explicit_single_topology(supervised) -> None:
+    argv = ["dev", "myapp.main:app", "--topology", "single", "--isolate", "orders"]
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 1, result.output
+    assert "--isolate" in result.stderr
+    assert "--topology processes" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["dev", "run", "extract", "k8s-manifest", "openapi"])
+def test_every_parameter_of_a_command_is_described(command) -> None:
+    group: Any = typer.main.get_command(app)
+    parameters = group.commands[command].params
+    assert parameters
+    assert [p.name for p in parameters if not getattr(p, "help", None)] == []
+
+
 def test_verify_uses_pyproject_project_name_not_cli_frame(
     make_fake_app, monkeypatch, tmp_path
 ) -> None:
@@ -3670,6 +4200,22 @@ def test_info_without_any_package_config_errors_cleanly(make_fake_app, monkeypat
     assert result.exit_code == 1
     assert "package" in result.stderr
     assert "typer" not in result.stdout
+
+
+@pytest.mark.parametrize("command", ["dev", "run"])
+@pytest.mark.parametrize(
+    ("app_module", "example"),
+    [("fakeapp", "fakeapp.main:app"), ("fakeapp.server", "fakeapp.server:app")],
+)
+def test_an_app_module_without_its_attribute_is_refused_before_the_server_starts(
+    monkeypatch, command, app_module, example
+) -> None:
+    monkeypatch.setattr(os, "execvp", lambda file, args: pytest.fail("the server started"))
+
+    result = runner.invoke(app, [command, app_module])
+
+    assert result.exit_code == 1
+    assert f"such as {example}" in result.stderr
 
 
 def test_dev_echoes_boundary_warnings_at_startup(make_fake_app, monkeypatch) -> None:
@@ -5268,6 +5814,40 @@ def test_broker_commands_do_not_create_the_embedded_database_file(
     assert result.exit_code == 1, result.output
     assert not state_home.exists()
     assert f"error: no database broker store at {db_file}; {outcome}." in result.stderr
+    assert "The first start with --topology processes makes it." in result.stderr
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a directory the user cannot enter"
+)
+@pytest.mark.parametrize("broker", ["shm", "database"])
+@pytest.mark.parametrize(
+    ("args", "outcome"),
+    [
+        (["drop-group", "modulith-retired", "--yes"], "nothing was removed"),
+        (["dead-letter"], "nothing was listed or resubmitted"),
+    ],
+    ids=["drop-group", "dead-letter"],
+)
+def test_broker_commands_report_a_state_directory_they_may_not_enter(
+    make_fake_app, monkeypatch, tmp_path, broker, args, outcome
+):
+    """The service runs as its own user, whose state directory is private."""
+    make_fake_app({"orders": ""})
+    _embedded_database_project(monkeypatch, tmp_path)
+    monkeypatch.setenv("MODULITH_BROKER", broker)
+    state_dir = tmp_path / "service-state"
+    monkeypatch.setenv("MODULITH_BROKER_STATE_DIR", str(state_dir))
+    state_dir.mkdir(mode=0o000)
+    try:
+        result = runner.invoke(app, ["broker", *args])
+    finally:
+        state_dir.chmod(0o700)
+
+    assert result.exit_code == 1, result.output
+    assert result.stderr.startswith(f"error: cannot read the {broker} broker store at {state_dir}")
+    assert f"Permission denied; {outcome}. Run this as the user" in result.stderr
+    assert len(result.stderr.splitlines()) == 1
 
 
 @pytest.mark.parametrize(
@@ -5601,6 +6181,108 @@ def test_broker_dead_letter_does_not_create_a_missing_database_store(
     assert result.exit_code == 1, result.output
     assert "no database broker tables" in result.stderr
     assert not db_file.exists()
+
+
+def test_broker_dead_letter_prints_a_multi_line_error_on_one_line(
+    make_fake_app, monkeypatch, tmp_path
+):
+    from modulith.adapters.db_broker import DatabaseBroker
+
+    make_fake_app({"orders": ""})
+    url = _database_project(tmp_path, monkeypatch, tmp_path / "broker.db")
+
+    async def seed() -> None:
+        broker = DatabaseBroker(url=url)
+        try:
+            await broker.subscribe(["t.Order"], "modulith-orders")
+            await broker.publish("t.Order", b"{}", {"event_type": "t.Order"})
+            [row] = await broker.claim_batch("modulith-orders", batch_size=1, consumer_name="o1")
+            await broker.fail(
+                row["id"], "ValueError: bad\nsecond line", consumer_name="o1", max_attempts=1
+            )
+        finally:
+            await broker.close()
+
+    asyncio.run(seed())
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 0, result.output
+    header, entry = result.output.splitlines()
+    assert header == "1 dead-lettered message(s):"
+    assert entry.endswith(r"last_error=ValueError: bad\nsecond line")
+
+
+_BROKER_COMMANDS = pytest.mark.parametrize(
+    "args",
+    [["dead-letter"], ["dead-letter", "--retry-all"], ["drop-group", "modulith-old", "--yes"]],
+    ids=["list", "retry-all", "drop-group"],
+)
+
+
+@_BROKER_COMMANDS
+def test_broker_commands_report_an_unreachable_database_in_one_line(
+    make_fake_app, monkeypatch, args
+):
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "database")
+    where = f"127.0.0.1:{_free_port()}/shop"
+    monkeypatch.setenv("MODULITH_BROKER_URL", f"postgresql+asyncpg://app:s3cret@{where}")
+
+    result = runner.invoke(app, ["broker", *args])
+
+    assert result.exit_code == 1, result.output
+    [error] = result.stderr.splitlines()
+    assert error.startswith(
+        f"error: cannot use the database broker at postgresql+asyncpg://app:***@{where}: "
+        "ConnectionRefusedError: "
+    )
+
+
+def test_broker_dead_letter_reports_an_unreachable_redis_in_one_line(make_fake_app, monkeypatch):
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+    address = f"127.0.0.1:{_free_port()}"
+    monkeypatch.setenv("REDIS_URL", f"redis://:s3cret@{address}/0")
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 1, result.output
+    [error] = result.stderr.splitlines()
+    assert error.startswith(
+        f"error: cannot use the redis-streams broker at redis://***@{address}/0: ConnectionError: "
+    )
+    assert "s3cret" not in result.output
+
+
+@_BROKER_COMMANDS
+def test_broker_commands_name_an_unknown_package_before_looking_for_its_store(
+    monkeypatch, tmp_path, args
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MODULITH_PACKAGE", raising=False)
+
+    result = runner.invoke(app, ["broker", *args])
+
+    assert result.exit_code == 1, result.output
+    assert "could not determine the application package" in result.stderr
+    assert "broker store" not in result.output
+
+
+@pytest.mark.parametrize("args", [["broker", "dead-letter"], ["k8s-manifest"]])
+def test_a_command_does_not_warn_about_the_topology_it_chose_itself(
+    make_fake_app, monkeypatch, tmp_path, caplog, args
+):
+    make_fake_app({"orders": ""})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert "topology='processes'" not in caplog.text
 
 
 @pytest.fixture
@@ -6075,6 +6757,7 @@ def test_migrate_revision_argument_stops_at_that_revision(tmp_path, monkeypatch)
     assert "broker_message" not in _sqlite_tables(db_file)
 
 
+<<<<<<< HEAD
 def test_migrate_to_a_revision_the_database_is_past_says_where_it_is(tmp_path, monkeypatch) -> None:
     """Alembic's upgrade to an older revision changes nothing and raises
     nothing, so the command printed that it had migrated the database there."""
@@ -6105,6 +6788,71 @@ def test_migrate_by_steps_prints_the_revision_it_reached(tmp_path, monkeypatch) 
     assert abbreviated.output == f"migrated {url} to 0002_broker_message\n"
 
 
+||||||| 4145127
+=======
+def test_migrate_to_an_older_revision_says_that_nothing_changed(tmp_path, monkeypatch) -> None:
+    db_file = tmp_path / "head.db"
+    _migrate_project(tmp_path, monkeypatch)
+    url = f"sqlite:///{db_file}"
+    assert runner.invoke(app, ["migrate", "--url", url]).exit_code == 0
+
+    for older in ("0001_initial", "0001", "base"):
+        result = runner.invoke(app, ["migrate", older, "--url", url])
+
+        assert result.exit_code == 1, result.output
+        assert "migrated" not in result.output
+        assert result.output.count("\n") == 1
+        assert f"{url} is at {_packaged_head()}, which is newer than {older}" in result.output
+        assert "only upgrades. Nothing was changed" in result.output
+    assert _sqlite_revision(db_file) == _packaged_head()
+
+
+def test_migrate_names_the_revision_reached_by_a_partial_id_or_a_step(
+    tmp_path, monkeypatch
+) -> None:
+    db_file = tmp_path / "stepwise.db"
+    _migrate_project(tmp_path, monkeypatch)
+    url = f"sqlite:///{db_file}"
+
+    first = runner.invoke(app, ["migrate", "0001", "--url", url])
+    second = runner.invoke(app, ["migrate", "+1", "--url", url])
+
+    assert (first.exit_code, second.exit_code) == (0, 0), first.output + second.output
+    assert f"migrated {url} to 0001_initial" in first.output
+    reached = _sqlite_revision(db_file)
+    assert reached.startswith("0002")
+    assert f"migrated {url} to {reached}" in second.output
+
+
+@pytest.mark.parametrize(
+    ("url", "says"),
+    [
+        ("not-a-url", "is not a valid database URL"),
+        ("postgresql+asyncpg://app:s3cret@db.example:port/app", "is not a valid database URL"),
+        ("nosuchdb://app:s3cret@db.example/app", "nosuchdb://"),
+    ],
+)
+@pytest.mark.parametrize("given_as", ["--url", "MODULITH_OUTBOX_URL", "[tool.modulith].outbox_url"])
+def test_migrate_names_the_setting_that_holds_an_unusable_url(
+    tmp_path, monkeypatch, url: str, says: str, given_as: str
+) -> None:
+    configured = given_as.startswith("[")
+    _migrate_project(
+        tmp_path, monkeypatch, tool_modulith=f'outbox_url = "{url}"\n' if configured else ""
+    )
+    if given_as.startswith("MODULITH"):
+        monkeypatch.setenv(given_as, url)
+
+    result = runner.invoke(app, ["migrate", *(["--url", url] if given_as == "--url" else [])])
+
+    assert result.exit_code == 1, result.output
+    assert result.output.startswith(f"error: {given_as} ")
+    assert says in result.output
+    assert result.output.count("\n") == 1
+    assert "s3cret" not in result.output
+
+
+>>>>>>> 26ac8f8
 def test_migrate_without_a_url_names_both_accepted_forms(tmp_path, monkeypatch) -> None:
     _migrate_project(tmp_path, monkeypatch)
 
@@ -6273,6 +7021,7 @@ def test_migrate_failure_reports_an_error_without_leaking_the_password(
 
     assert result.exit_code == 1, result.output
     assert result.output.startswith("error: migration failed")
+    assert result.output.count("\n") == 1
     assert "s3cret" not in result.output
 
 
@@ -6404,6 +7153,7 @@ def _collect_all_commands(
         ["outbox", "purge"],
         ["outbox", "dead-letter"],
         ["outbox", "failing"],
+        ["outbox", "log"],
         ["broker", "drop-group"],
         ["broker", "dead-letter"],
     ],

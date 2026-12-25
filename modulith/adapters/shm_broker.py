@@ -439,6 +439,11 @@ class ShmBroker:
         by_target = await self._cold.get_subscriptions()
         return {group for groups in by_target.values() for group in groups}
 
+    async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+        """The groups subscribed to each of ``targets`` that has any."""
+        by_target = await self._cold.get_subscriptions()
+        return {target: set(by_target[target]) for target in targets if target in by_target}
+
     @property
     def store_location(self) -> str:
         """The SQLite file holding this broker's subscriptions and deliveries."""
@@ -643,6 +648,8 @@ class ShmBroker:
 
 class ShmConsumer(PollingConsumer):
     """Compatibility wrapper over the shared durable polling lifecycle."""
+
+    _prune_batch_limit = _PRUNE_BATCH_LIMIT
 
     def __init__(
         self,

@@ -3,8 +3,7 @@
 Every direct subpackage that doesn't start with an underscore becomes a
 module. Single-file modules (.py files at the top level) are not modules
 in the modulith sense — modules are packages with their own internal
-structure. A ``tests`` or ``test`` package is test code, not a module, and
-is never imported; one that looks like a module is reported in the log.
+structure.
 
 This implementation is registered as a built-in plugin. Users who want
 custom discovery (namespace packages, multi-root projects, manifest
@@ -14,18 +13,14 @@ hook implementation.
 
 from __future__ import annotations
 
-import ast
 import importlib
 import importlib.util
 import logging
 import pkgutil
-import traceback
-from collections.abc import Iterable
-from pathlib import Path
-from types import TracebackType
+from types import ModuleType, TracebackType
 
 from modulith import ConfigurationError, ModuleInfo, hookimpl
-from modulith.discovery import _TEST_PACKAGES, _project_package_dir
+from modulith.config import _find_pyproject
 
 logger = logging.getLogger("modulith.discovery")
 
@@ -43,79 +38,83 @@ logger = logging.getLogger("modulith.discovery")
 _import_failures: dict[str, str] = {}
 
 
-def _application_frames(exc: BaseException, app_package: str) -> list[TracebackType]:
-    """The frames of ``exc``'s traceback that ran the application's own code."""
-    tb, frames = exc.__traceback__, []
-    while tb is not None:
-        if f"{tb.tb_frame.f_globals.get('__name__', '')}.".startswith(f"{app_package}."):
-            frames.append(tb)
-        tb = tb.tb_next
-    return frames
+def _reason(exc: BaseException) -> str:
+    if isinstance(exc, SystemExit):
+        return f"{exc!r}: it calls sys.exit() when it is imported"
+    return f"{type(exc).__name__}: {exc}"
 
 
-def _describe_import_error(exc: BaseException, app_package: str) -> str:
-    """``Type: message (file:line)``, the line being the application's innermost one."""
-    if isinstance(exc, SyntaxError) and exc.filename:
-        return f"{type(exc).__name__}: {exc.msg} ({exc.filename}:{exc.lineno})"
-    frames = _application_frames(exc, app_package)
-    where = f" ({frames[-1].tb_frame.f_code.co_filename}:{frames[-1].tb_lineno})" if frames else ""
-    return f"{type(exc).__name__}: {exc}".removesuffix(": ") + where
+def _from_the_application(
+    exc: BaseException,
+) -> tuple[type[BaseException], BaseException, TracebackType | None]:
+    """``exc`` for ``exc_info``, without the lines of modulith and importlib that come first."""
+    trace = exc.__traceback__
+    while trace is not None and trace.tb_frame.f_code.co_filename.startswith(
+        (__file__, importlib.__file__, "<frozen importlib")
+    ):
+        trace = trace.tb_next
+    return type(exc), exc, trace
 
 
-def _log_import_error(what: str, exc: Exception, app_package: str) -> None:
-    """Log ``exc`` from the application's first frame on: the ones before it are
-    this file's and the import system's."""
-    frames = _application_frames(exc, app_package)
-    start = frames[0] if frames else None
-    if start is None and not isinstance(exc, SyntaxError | ModuleNotFoundError):
-        start = exc.__traceback__  # nothing in these frames is the application's; hide none
-    lines = "".join(traceback.format_exception(type(exc), exc, start)).rstrip()
-    logger.error("%s\n%s", what, lines)
+def import_application_package(app_package: str) -> ModuleType:
+    """Import the application package, or raise a ConfigurationError saying why it failed.
 
-
-def _looks_like_a_module(directory: Path) -> bool:
-    """Whether a skipped test package holds what a module has: a manifest, or
-    outside pytest's own files a ``@listener`` or an ``APIRouter``."""
-    from modulith.audit import _iter_py_files
-    from modulith.builtin.docs import _defines_listener
-    from modulith.builtin.verifier import _parse_source
-
-    def has_router(body: Iterable[ast.stmt]) -> bool:
-        values = (node.value for node in body if isinstance(node, ast.Assign | ast.AnnAssign))
-        return any(
-            isinstance(value, ast.Call)
-            and ast.unparse(value.func).rpartition(".")[2] == "APIRouter"
-            for value in values
+    ``SystemExit`` counts as a failure here and for every module: passed on, it
+    would end the command or server that imports the application, with exit code 0
+    after a bare ``sys.exit()``.
+    """
+    try:
+        return importlib.import_module(app_package)
+    except (Exception, SystemExit) as exc:
+        named = all(part.isidentifier() for part in app_package.split("."))
+        if not named or (
+            isinstance(exc, ModuleNotFoundError) and f"{app_package}.".startswith(f"{exc.name}.")
+        ):
+            # The package is not there, so the traceback would show no line of it.
+            reason = _reason(exc) if named else "that is not the name of a Python package"
+            raise ConfigurationError(
+                f"the application package {app_package!r} failed to import ({reason}). Set "
+                "[tool.modulith].package or MODULITH_PACKAGE to the name your code is imported "
+                f"by.{_packages_here()}"
+            ) from exc
+        # Deliberately broad: a NameError inside the app's __init__ must fail
+        # exactly like a missing package (ImportError) — but LOUDLY.
+        # Returning [] here would make `modulith verify`
+        # print "✓ no boundary violations" and exit 0 on an unimportable
+        # application package.
+        logger.error(
+            "could not import application package %r: %s",
+            app_package,
+            _reason(exc),
+            exc_info=_from_the_application(exc),
         )
-
-    if (directory / "_manifest.py").is_file():
-        return True
-    for path in _iter_py_files(directory):
-        if _is_pytest_file(path):
-            continue
-        try:
-            source = path.read_bytes()
-            if b"listener" not in source and b"APIRouter" not in source:
-                continue
-            tree = _parse_source(path)
-        except (OSError, SyntaxError):
-            continue
-        if _defines_listener(tree) or has_router(tree.body):
-            return True
-    return False
+        raise ConfigurationError(
+            f"the application package {app_package!r} failed to import "
+            f"({_reason(exc)}). Nothing can be discovered or "
+            "verified until it imports — fix the error above (full traceback "
+            "logged) or correct [tool.modulith].package / MODULITH_PACKAGE."
+        ) from exc
 
 
-def _is_pytest_file(path: Path) -> bool:
-    return path.name == "conftest.py" or path.match("test_*.py") or path.match("*_test.py")
+def _packages_here() -> str:
+    """The packages beside the project's pyproject.toml, for someone who named another."""
+    pyproject = _find_pyproject()
+    if pyproject is None:
+        return ""
+    found = sorted(
+        path.parent.name
+        for pattern in ("*/__init__.py", "src/*/__init__.py")
+        for path in pyproject.parent.glob(pattern)
+        if path.parent.name not in {"tests", "test"}
+    )
+    return f" Packages in {pyproject.parent}: {', '.join(found)}." if found else ""
 
 
 @hookimpl
 def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
     """Discover modules as direct subpackages of `app_package`.
 
-    Subpackages starting with underscore are private and skipped, as is
-    a ``tests`` or ``test`` package: test code, not a module. One that holds a
-    manifest, a listener or a router is skipped too, with a warning.
+    Subpackages starting with underscore are private and skipped.
     Each surviving subpackage is imported eagerly so any @listener
     decorators it contains register against the event bus.
 
@@ -137,33 +136,7 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
     # fixed and re-discovered since.
     _import_failures.clear()
 
-    try:
-        root = importlib.import_module(app_package)
-    except Exception as exc:
-        # Deliberately broad: a NameError inside the app's __init__ must fail
-        # exactly like a missing package (ImportError) — but LOUDLY.
-        # Returning [] here would make `modulith verify`
-        # print "✓ no boundary violations" and exit 0 on an unimportable
-        # application package.
-        _log_import_error(f"could not import application package {app_package!r}", exc, app_package)
-        raise ConfigurationError(
-            f"the application package {app_package!r} failed to import "
-            f"({_describe_import_error(exc, app_package)}). Nothing can be discovered or "
-            "verified until it imports — fix the error or correct "
-            "[tool.modulith].package / MODULITH_PACKAGE."
-        ) from exc
-
-    # A folder without __init__.py imports too, as a namespace package, so from
-    # the folder above a project named like its package, the project itself
-    # would be taken for the package, and the package for its one module.
-    if getattr(root, "__file__", None) is None:
-        for folder in map(Path, getattr(root, "__path__", ())):
-            name = app_package.rpartition(".")[2]
-            if (folder / "pyproject.toml").is_file() and _project_package_dir(folder, name):
-                raise ConfigurationError(
-                    f"{app_package!r} here is the project folder {folder}, not the package "
-                    f"inside it. Run this from {folder}."
-                )
+    root = import_application_package(app_package)
 
     # Single-file modules (no __path__) have no subpackages to discover.
     if not hasattr(root, "__path__"):
@@ -175,19 +148,8 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
     # the "direct subpackages are modules" convention.
     for _finder, name, is_pkg in pkgutil.iter_modules(root.__path__):
         # Skip private subpackages. The underscore convention is the
-        # Python-native way to mark something as internal. Test code is
-        # not a module either, and importing it could run test fixtures.
+        # Python-native way to mark something as internal.
         if name.startswith("_"):
-            continue
-        if name in _TEST_PACKAGES:
-            if is_pkg and any(_looks_like_a_module(Path(entry, name)) for entry in root.__path__):
-                logger.warning(
-                    "%s.%s is skipped as test code, but it holds a manifest, a listener or a "
-                    "router: if it is a module of the application, give it another name; as "
-                    "it is, its listeners never run and `modulith verify` does not check it",
-                    app_package,
-                    name,
-                )
             continue
         # Skip single-file submodules — modules are packages.
         if not is_pkg:
@@ -205,12 +167,16 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
         imported_ok = True
         try:
             importlib.import_module(package_name)
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             imported_ok = False
-            _log_import_error(f"module {package_name!r} failed to import", exc, app_package)
+            logger.error(
+                "module %r failed to import: %s",
+                package_name,
+                _reason(exc),
+                exc_info=_from_the_application(exc),
+            )
             _import_failures[package_name] = (
-                f"module {package_name!r} failed to import: "
-                f"{_describe_import_error(exc, app_package)}"
+                f"module {package_name!r} failed to import: {_reason(exc)}"
             )
 
         # Auto-import _manifest.py if present. Only probe when the parent
@@ -228,16 +194,17 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
             if spec is not None:
                 try:
                     importlib.import_module(manifest_name)
-                except Exception as exc:
-                    _log_import_error(
-                        f"manifest {manifest_name!r} failed to import", exc, app_package
+                except (Exception, SystemExit) as exc:
+                    logger.error(
+                        "module %r failed to import its manifest",
+                        package_name,
+                        exc_info=_from_the_application(exc),
                     )
                     # A broken _manifest.py never reaches declare_module(),
                     # so the module would be silently exempt from manifest
                     # verification — record it for bootstrap instead.
                     _import_failures[package_name] = (
-                        f"manifest {manifest_name!r} failed to import: "
-                        f"{_describe_import_error(exc, app_package)}"
+                        f"manifest {manifest_name!r} failed to import: {_reason(exc)}"
                     )
 
     return modules
@@ -266,5 +233,5 @@ def modulith_after_module_load(module: ModuleInfo) -> None:
         + details
         + "\nA module that fails to import cannot register its listeners or "
         "manifest, so its events would be silently dropped. Fix the import "
-        "error(s) above."
+        "error(s) above — full tracebacks were logged during discovery."
     )

@@ -392,8 +392,10 @@ def test_merge_openapi_rejects_incompatible_non_schema_components() -> None:
         "components": {"securitySchemes": {"apiKey": {"type": "http", "scheme": "bearer"}}},
     }
 
-    with pytest.raises(OpenAPIMergeError, match=r"components\.securitySchemes\.'apiKey'"):
+    with pytest.raises(OpenAPIMergeError, match=r"components\.securitySchemes\.'apiKey'") as raised:
         merge_openapi({"a": doc_a, "b": doc_b}, title="t", version="1")
+    assert "'a' and 'b'" in str(raised.value)
+    assert "scheme_name=" in str(raised.value)
 
 
 def test_merge_openapi_rejects_duplicate_operation_ids() -> None:
@@ -595,6 +597,64 @@ def test_cli_openapi_reports_skipped_module_without_router(
     assert result.exit_code == 0, result.output
     assert "wrote OpenAPI for 1 module(s)" in result.output
     assert "skipped (no router): notifications" in result.output
+
+
+def test_cli_openapi_to_stdout_is_nothing_but_the_document(
+    make_fake_app, monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.chdir(tmp_path)
+    make_fake_app({"orders": _ORDERS_SOURCE, "notifications": ""})
+
+    result = runner.invoke(cli_app, ["openapi", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert "/orders/items" in json.loads(result.stdout)["paths"]
+    assert "skipped (no router): notifications" in result.stderr
+    assert not (tmp_path / "-").exists()
+
+
+_ROUTER_MODULE = {
+    "modules": {"orders": "from .router import create_item\n", "inventory": _INVENTORY_SOURCE},
+    "extra_files": {"orders/router.py": _ORDERS_SOURCE},
+}
+_ROUTER_MODULE_HINT = (
+    "fakeapp.orders.router is a submodule, not an APIRouter: add "
+    "'from fakeapp.orders.router import router as router' to fakeapp/orders/__init__.py"
+)
+
+
+def test_cli_openapi_names_a_router_module_the_package_does_not_re_export(
+    make_fake_app, monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app(**_ROUTER_MODULE)
+
+    result = runner.invoke(cli_app, ["openapi", "--output", str(tmp_path / "openapi.json")])
+
+    assert result.exit_code == 0, result.output
+    assert "skipped (no router): orders" in result.stdout
+    assert _ROUTER_MODULE_HINT in result.stderr
+
+
+def test_a_worker_starts_with_a_router_module_the_package_does_not_re_export(
+    make_fake_app, monkeypatch, caplog
+) -> None:
+    from modulith._worker import create_app
+    from modulith.supervisor import _log_http_surface
+
+    make_fake_app(**_ROUTER_MODULE)
+    _set_worker_env(monkeypatch, "orders", package="fakeapp")
+
+    assert set(create_app().openapi()["paths"]) == {"/health"}
+    assert _ROUTER_MODULE_HINT in caplog.text
+
+    caplog.clear()
+    importlib.import_module("fakeapp.inventory")
+    _log_http_surface("fakeapp", ["inventory", "orders"])
+    assert [r.levelname for r in caplog.records if _ROUTER_MODULE_HINT in r.getMessage()] == [
+        "WARNING"
+    ]
 
 
 def test_cli_openapi_exits_1_when_no_module_has_a_router(

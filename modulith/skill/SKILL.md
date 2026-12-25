@@ -17,11 +17,26 @@ modupy (distribution `modupy`; import package, command and `[tool.modulith]` tab
    - A modupy project: go on.
 3. **Make the change the modupy way.** Obey the [hard rules](#hard-rules). Take the files, code and checks of a routine change from [recipes.md](references/recipes.md). Before touching the outbox, the topology, brokers or deployment, open the reference the [router](#which-reference-to-open) names. One module, event, listener or route per step, each with its test.
 4. **Pass the done-gate**, from the project root, after the last edit:
+<<<<<<< HEAD
    1. `modulith verify`: the output must say `✓ no boundary violations`. Exit 1 is an `[ERROR]` violation, a module that does not import, or a bad option value or baseline file; exit 2 is a wrong command line or a crash with a traceback. Exit 0 can still print `[WARNING]` lines: read and fix them.
    2. `pytest`: read the summary line. It needs a passed count above 0 and no failure or error. `no tests ran` exits 5 and is not a pass. Every new listener needs a test that proves it fires: `modulith verify` passes when a listener never registers, and only `modulith doctor` names a listener file that nothing imports.
    3. `modulith doctor`, after any change to `[tool.modulith]`, the outbox, the topology, a broker, a manifest, a listener or an event's fields: exit 0, and read every `⚠` line (warnings pass, but each one names a real gap). It writes a `.modulith-schemas.json` cache in the project root: keep that file out of git.
    4. After an HTTP change: start `modulith dev myapp.main:app` in the background (it serves until stopped), wait for `http://127.0.0.1:8000`, send real requests to every changed route, check status and body, then stop the server.
    5. When the project configures ruff, as the starter does: `ruff check --fix myapp tests` and `ruff format myapp tests` (`pip install ruff` if it is missing), then rerun the steps above if they changed files. Name the code: with ruff's preview mode on, `ruff format .` also rewrites the code blocks of the installed skill under `.claude/` and `.agents/`.
+||||||| 4145127
+   1. `modulith verify`: the output must say `✓ no boundary violations`. Exit 1 is an `[ERROR]` violation, a module that does not import, or a bad option value or baseline file; exit 2 is a wrong command line or a crash with a traceback. Exit 0 can still print `[WARNING]` lines: read and fix them.
+   2. `pytest`: read the summary line. It needs a passed count above 0 and no failure or error. `no tests ran` exits 5 and is not a pass. Every new listener needs a test that proves it fires: `modulith verify` passes when a listener never registers.
+   3. `modulith doctor`, after any change to `[tool.modulith]`, the outbox, the topology, a broker, a manifest or an event's fields: exit 0, and read every `⚠` line (warnings pass, but each one names a real gap). It writes a `.modulith-schemas.json` cache in the project root: keep that file out of git.
+   4. After an HTTP change: start `modulith dev myapp.main:app` in the background (it serves until stopped), wait for `http://127.0.0.1:8000`, send real requests to every changed route, check status and body, then stop the server.
+   5. When the project configures ruff, as the starter does: `ruff check --fix myapp tests` and `ruff format myapp tests` (`pip install ruff` if it is missing), then rerun the steps above if they changed files. Name the code: with ruff's preview mode on, `ruff format .` also rewrites the code blocks of the installed skill under `.claude/` and `.agents/`.
+=======
+   1. `modulith verify`: the output must say `✓ no boundary violations`, and the counts after it must match the project: `(4 modules, 12 files)`. Exit 1 is an `[ERROR]` violation, a module that does not import, a package without modules, or a bad option value or baseline file; exit 2 is a wrong command line or a crash with a traceback. Exit 0 can still print `[WARNING]` lines: read and fix them.
+   2. `pytest`: read the summary line. It needs a passed count above 0 and no failure or error. `no tests ran` exits 5 and is not a pass. Every new listener needs a test that proves it fires: `modulith verify` fails when nothing imports the listener's file, but it cannot tell whether the listener does its work.
+   3. `modulith doctor`, after any change to `[tool.modulith]`, the outbox, the topology, a broker, a manifest or an event's fields: exit 0, and read every `⚠` line (warnings pass, but each one names a real gap).
+   4. `modulith events`, after adding or removing an event, a publisher or a listener: the last line must say `all connected`; each line under `Not connected` is an event nobody listens to or publishes, or a listener that never runs, and says so when there is a fix.
+   5. After an HTTP change: start `modulith dev myapp.main:app` in the background (it serves until stopped), wait for `http://127.0.0.1:8000`, send real requests to every changed route, check status and body, then stop the server.
+   6. When the project configures ruff, as the starter does: `ruff check --fix myapp tests` and `ruff format myapp tests` (`pip install ruff` if it is missing), then rerun the steps above if they changed files. Name the code: with ruff's preview mode on, `ruff format .` also rewrites the code blocks of the installed skill under `.claude/` and `.agents/`.
+>>>>>>> 26ac8f8
 
    The work is not done until every step is green on the final code. When one is red, fix the code and run the whole gate again; never fix the check.
 
@@ -29,12 +44,13 @@ modupy (distribution `modupy`; import package, command and `[tool.modulith]` tab
 
 Never:
 
-- **Import another module's private names or internals** (`from myapp.orders import _orders`, `myapp.orders._internal`): they are the part the owner may change without telling anyone, and `verify` reports `no-internal-imports`. Reaching them through `orders._orders`, `importlib` or a helper in `main.py` breaks the same way, unseen.
+- **Import another module's private names or internals** (`from myapp.orders import _orders`, `myapp.orders._internal`): they are the part the owner may change without telling anyone, and `verify` reports `no-internal-imports`, for `orders._orders` after `from myapp import orders` too. Reaching them through a computed `importlib` target, `getattr` or a helper in `main.py` breaks the same way, unseen.
 - **Share tables or in-memory state between modules** (module-level dicts, caches, singletons, locks; foreign keys, joins or writes into another module's tables): each process imports its own copy, so a write in one is invisible in another, and a module split into its own service takes its tables with it.
 - **Call another module to make it react** (`orders` calling `payments.charge()`): publish an event and let the other module listen; the publisher imports no other module and works unchanged in every topology.
 - **Put a live object on an event** (a session, an ORM row, a client): with the outbox or a broker the event travels as JSON, and `publish()` raises `TypeError: cannot JSON-serialize ...`.
-- **Remove or rename a field of an existing event, or add one without a default**: a stored event that no longer fits its class fails to load with `TypeError`.
-- **Silence `modulith verify`**: no rule in `[tool.modulith.verify] disabled_rules`, no `modulith verify --update-baseline` or baseline edit to accept a violation you introduced, no `if TYPE_CHECKING:` around the import, no renaming `_orders` to `orders_store`, no copying private code into your module or logic into contracts. Each makes the report green and leaves the coupling; apply the fix for that rule from [modules-and-contracts.md](references/modules-and-contracts.md).
+- **Remove or rename a field of an existing event, change its type, or add one without a default**: an event stored by the other version then fails to load, or loads as something else. In a project with a `.modulith-schemas.json`, `verify` reports it as `event-schema` with the safe way; do not run `modulith events --update-schemas` to silence that error, only to record a change that is safe or that the user accepted.
+- **Import the type of an event field under `if TYPE_CHECKING:`** (`datetime`, `Decimal`, `UUID`, a nested dataclass): the annotation is what the stored value is read back as, so listeners then receive a plain `str` or `dict`. Import it normally, and exempt the contracts from ruff's `TC` rules if they move it.
+- **Silence `modulith verify`**: no rule in `[tool.modulith.verify] disabled_rules`, no `modulith verify --update-baseline` or baseline edit to accept a violation you introduced, no `# modulith: ignore[...]` comment the user did not ask for, no `if TYPE_CHECKING:` around the import, no renaming `_orders` to `orders_store`, no copying private code into your module or logic into contracts. Each makes the report green and leaves the coupling; apply the fix for that rule from [modules-and-contracts.md](references/modules-and-contracts.md).
 - **Run `modulith init` inside existing code**: it writes the sample starter project, into `./NAME` or, with `.`, among your files; it does not add modupy to the code you have.
 - **Put a check that every route of a module needs in `main.py`** (a login or rate limit as middleware, `FastAPI(dependencies=...)` or `include_router(..., dependencies=...)`): a module in its own process never runs `main.py`, so there its routes are open. Put it on the module's router: `APIRouter(dependencies=[Depends(require_user)])`.
 - **Turn on the outbox, the process topology or a networked broker** (`outbox = "postgres"`, `topology = "processes"`, `broker = "database"` or `"redis-streams"`) unless the user asks for it or the reference for the situation says it is required: each needs more infrastructure and makes delivery asynchronous and at-least-once.
@@ -45,18 +61,24 @@ Never:
 Always:
 
 - **Define an event that a second module uses in `myapp/contracts/`, and import it from there on both sides**: dispatch is by exact class, and contracts imports no module.
-- **Move data between modules on events first.** Put ids and plain values on the event (`str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, enums, nested dataclasses, lists of those) and let the consumer keep its own copy in a listener; that works in every topology.
+- **Move data between modules on events first.** Put ids and plain values on the event (`str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, enums, nested dataclasses, lists of those) and let the consumer keep its own copy in a listener. Events are not ordered, in any topology: if a listener needs the copy to act, put the data on the event that triggers it; otherwise raise when the copy is missing, so the outbox or the broker delivers again ([recipe 8](references/recipes.md)).
 - **Call another module's public function** (`from myapp.orders import is_fulfilled`) **only when the caller needs the answer during the request and that function reads shared storage such as a database**: the call runs on the caller's own copy of the other module, so over an in-memory dict it answered 200 in one process and 404 with one process per module.
+<<<<<<< HEAD
 - **Import every file that defines a `@listener` from its module's `__init__.py`** (`from myapp.payments import handlers as handlers  # noqa: E402`, at the bottom when that file imports from its own package): modupy imports only `__init__.py` and `_manifest.py`, so otherwise the listener never runs. `modulith verify` passes; `modulith doctor` names the file.
+||||||| 4145127
+- **Import every file that defines a `@listener` from its module's `__init__.py`** (`from myapp.payments import handlers as handlers  # noqa: E402`, at the bottom when that file imports from its own package): modupy imports only `__init__.py` and `_manifest.py`, so otherwise the listener never runs and nothing reports it.
+=======
+- **Import every file that defines a `@listener` from its module's `__init__.py`** (`from myapp.payments import handlers as handlers  # noqa: E402`, at the bottom when that file imports from its own package): modupy imports only `__init__.py` and `_manifest.py`, so otherwise the listener never runs. `modulith verify` reports it as `listener-not-imported`, with the import to add.
+>>>>>>> 26ac8f8
 - **Re-export `router` from the module's `__init__.py`, declare its paths without the module prefix, and mount it in `main.py` at `/<module>`**: a module's own process serves exactly `myapp.<module>.router` under `/<module>`, so the URLs stay the same in every topology.
 - **Set `package` under `[tool.modulith]`**: without it the running app takes the package of the code that first calls `publish()`, which in a test can be the test file.
 - **Write listeners that are safe to run twice**: the outbox and the brokers deliver at least once.
-- **In tests, request `scenario` or `modulith_app` and import application code inside the test function**: the fixtures reset the runtime and re-import your modules, and a top-level import registers listeners the reset then drops.
+- **In tests, request `scenario` or `modulith_app` and import application code inside the test function**: the test then gets a fresh runtime and fresh modules (`ord-1` every time). Existing tests that import the app at the top of the file keep working beside it; they share one copy, in-memory state included.
 - **Keep shared infrastructure that is not business logic** (database engine, settings, an auth dependency) **in a plain file at the package root**, such as `myapp/db.py`: it is not a module, every module may import it, and each process builds its own.
 
 ## Start a new project
 
-`modulith init NAME [DIR]` writes the quickstart: modules `orders`, `payments` and `inventory`, events `OrderCreated` and `PaymentReceived`, a FastAPI app and 5 tests, with no database or broker to set up. `--empty` leaves the sample out: an app with no modules and 1 test. The project root gets `pyproject.toml`, the package `NAME/`, `tests/`, a `.gitignore` and this skill in `.claude/skills/modupy` and `.agents/skills/modupy` (an existing `.gitignore` or skill install is kept), so the skill travels with the project. It never overwrites: it exits 1 with `error: <path> already exists; init never overwrites it` when `./NAME` exists, or when `DIR` already holds a `pyproject.toml`, a `NAME` or a `tests`. Something is already there: go back to step 2 of the loop, and never delete it to make room.
+`modulith init NAME [DIR]` writes the quickstart: modules `orders`, `payments` and `inventory`, events `OrderCreated` and `PaymentReceived`, a FastAPI app and 5 tests, with no database or broker to set up. `--empty` leaves the sample out: an app with no modules and 1 test. The project root gets `pyproject.toml`, the package `NAME/`, `tests/`, a `.gitignore` and this skill in `.claude/skills/modupy` and `.agents/skills/modupy` (an existing `.gitignore` or skill install is kept), so the skill travels with the project. It never overwrites: it exits 1 with `error: <path> already exists; init never overwrites it. ...` when `./NAME` exists and is not empty, or when `DIR` already holds a `pyproject.toml`, a `NAME` or a `tests`. Something is already there: go back to step 2 of the loop, and never delete it to make room.
 
 1. Pick `NAME`, the import package: it matches `[a-z][a-z0-9_]*`, is not `tests`, and is not already importable (`json`, an installed package).
 2. Create the project where the user wants it, with `--empty` when the user's domain is not orders and payments.
@@ -65,9 +87,9 @@ Always:
 
    Every later command runs in the project root, the directory with the new `pyproject.toml`. Add `--ci github` when the user wants CI.
 3. Keep `package = "NAME"` under `[tool.modulith]`, which `init` writes: rename it with the package, never delete it.
-4. Install the dependencies: `--install` on the `init` line creates `.venv` (with uv, run every later command as `uv run ...`), or install into the environment that runs `modulith`: `pip install 'modupy[fastapi,cli]' pytest httpx2`.
+4. Install the dependencies: `--install` on the `init` line creates `.venv` (with uv, run every later command as `uv run ...`), or run the install command under `next:` in `init`'s output: `pip install 'modupy[fastapi,cli]' pytest httpx2`, or `uv sync`. With uv and no modupy installed yet, `uvx --from 'modupy[cli]' modulith init NAME --install` does steps 2 and 4.
 5. Add each module with `modulith add module NAME`: it writes the module with a router, its test, and the mount in `main.py`. Then add each event, listener and route with [recipes.md](references/recipes.md), each with its test.
-6. Pass the done-gate. The untouched starter gives `5 passed` and `✓ no boundary violations`; the `--empty` one gives `1 passed`, and each `add module` adds one test.
+6. Pass the done-gate. The untouched starter gives `5 passed` and `✓ no boundary violations (4 modules, 6 files)`; the `--empty` one gives `1 passed`, and each `add module` adds one test.
 
 ## Code shapes
 
@@ -205,7 +227,7 @@ def test_posting_an_order(modulith_app: ModulithTestApp) -> None:
     assert client.get("/orders/ord-1/fulfilment").status_code == 200
 ```
 
-`.call(fn, *args)` runs your function, `.publish(event)` publishes from the test (needs `package` set), `.matching(predicate)` filters, and a miss raises `AssertionError: expected event PaymentReceived not seen within 2s`.
+`.call(fn, *args)` runs your function, `.publish(event)` publishes from the test, `.matching(predicate)` filters, and a miss raises `AssertionError: expected event PaymentReceived not seen within 2s` with the likely cause, every event published and what became of it in each listener.
 
 ## Which reference to open
 

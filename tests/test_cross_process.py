@@ -582,6 +582,160 @@ async def test_listeners_of_other_modules_still_run_from_the_broker_copy(
     assert (orders.seen, billing.seen) == ([], ["o-1"])
 
 
+_LISTENING_PUBLISHER_APP = {
+    name: source.replace("@externalized\n        ", "").replace("event, externalized,", "event,")
+    for name, source in _TWO_LISTENER_APP.items()
+}
+
+
+@pytest.mark.parametrize(
+    ("remote", "sent"),
+    [(None, 1), (("fakeapp.orders.OrderPlaced",), 1), ((), 0), (("fakeapp.orders.Other",), 0)],
+)
+async def test_a_worker_sends_an_event_it_listens_to_unless_told_nobody_else_does(
+    make_fake_app, remote: tuple[str, ...] | None, sent: int
+) -> None:
+    """``billing`` runs in another process and listens too, so its copy must leave
+    this one. Only the list of what other processes consume can rule that out."""
+    make_fake_app(_LISTENING_PUBLISHER_APP)
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("fakeapp.orders", remote_event_types=remote)
+    fake = _register_fake_broker("testbroker")
+
+    import fakeapp.billing as billing
+    import fakeapp.orders as orders
+
+    await orders.place("o-1")
+
+    assert orders.seen == ["o-1"]
+    assert len(fake.published) == sent
+    for target, payload, headers in fake.published:
+        assert headers is not None
+        await _deliver("polling-json-headers", target, payload, headers)
+        _runtime.host_module("fakeapp.billing")
+        await _deliver("polling-json-headers", target, payload, headers)
+        assert (orders.seen, billing.seen) == (["o-1"], ["o-1"])
+
+
+async def test_a_transactional_publish_sends_an_event_its_module_also_listens_to(
+    make_fake_app,
+) -> None:
+    make_fake_app(_LISTENING_PUBLISHER_APP)
+    store = Store()
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("fakeapp.orders")
+    _register_fake_broker("testbroker")
+
+    import fakeapp.orders as orders
+
+    route = await _publish_in_transaction(orders, store)
+
+    assert route.listener == (
+        f"{outbox._BROKER_ROUTE_LISTENER_PREFIX}testbroker:fakeapp.orders.OrderPlaced"
+    )
+    assert route.trace_context is not None
+    assert route.trace_context[_PUBLISHER_MODULE_HEADER] == "fakeapp.orders"
+
+
+@pytest.mark.parametrize("transactional", [False, True])
+async def test_a_listener_no_module_owns_runs_once_for_an_event_that_crosses_processes(
+    make_fake_app, transactional: bool
+) -> None:
+    """A plugin's listener is registered in every worker, and the publisher's ran it."""
+    make_fake_app(_LISTENING_PUBLISHER_APP)
+    store = Store()
+    if transactional:
+        outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    configure(package="fakeapp", topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    fake = _register_fake_broker("testbroker")
+
+    import fakeapp.billing as billing
+    import fakeapp.orders as orders
+
+    audited: list[str] = []
+
+    async def audit(evt: orders.OrderPlaced) -> None:
+        audited.append(evt.order_id)
+
+    _runtime.register_listener(orders.OrderPlaced, audit)
+    _runtime.host_module("fakeapp.orders")
+    if transactional:
+        route = await _publish_in_transaction(orders, store)
+        for row in store.saved:
+            await outbox._dispatch_publication(row)
+        assert route in store.saved
+    else:
+        await orders.place("o-tx")
+    assert (orders.seen, audited) == (["o-tx"], ["o-tx"])
+    ((target, payload, headers),) = fake.published
+    assert headers is not None
+
+    _runtime.host_module("fakeapp.billing")  # the other worker, which has the plugin too
+    await _deliver("polling-json-headers", target, payload, headers)
+
+    assert (billing.seen, audited) == (["o-tx"], ["o-tx"])
+
+
+async def test_a_listener_in_a_shared_file_runs_once_for_an_event_that_crosses_processes(
+    make_fake_app,
+) -> None:
+    """Every worker whose module imports the file has the listener as its own."""
+    import importlib
+    import sys
+
+    shared = """
+        from modulith import listener
+        from fakeapp.orders import OrderPlaced
+
+        seen = []
+
+        @listener
+        async def note(evt: OrderPlaced) -> None:
+            seen.append(evt.order_id)
+    """
+    orders_source = """
+        from dataclasses import dataclass
+        from modulith import event, publish
+
+        @event
+        @dataclass(frozen=True)
+        class OrderPlaced:
+            order_id: str
+
+        async def place(order_id: str) -> None:
+            await publish(OrderPlaced(order_id=order_id))
+
+        import fakeapp.shared
+    """
+    billing_source = _LISTENING_PUBLISHER_APP["billing"] + "\n        import fakeapp.shared"
+    make_fake_app(
+        {"orders": orders_source, "billing": billing_source},
+        extra_files={"shared.py": shared},
+    )
+    configure(package="fakeapp", topology="processes", broker="testbroker", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("fakeapp.orders")
+    fake = _register_fake_broker("testbroker")
+    orders = importlib.import_module("fakeapp.orders")
+    shared_file = sys.modules["fakeapp.shared"]
+    await orders.place("o-1")
+    assert shared_file.seen == ["o-1"]
+    ((target, payload, headers),) = fake.published
+    assert headers is not None
+
+    # The other worker, where billing's import was the first to load the file.
+    billing = importlib.import_module("fakeapp.billing")
+    _runtime._listener_owners[shared_file.note] = "fakeapp.billing"
+    _runtime.host_module("fakeapp.billing")
+    await _deliver("polling-json-headers", target, payload, headers)
+
+    assert (billing.seen, shared_file.seen) == (["o-1"], ["o-1"])
+
+
 async def test_externalized_explicit_target_overrides_default(make_fake_app) -> None:
     """@externalized(target="scheme:dest") routes to that exact destination (#22)."""
     make_fake_app(

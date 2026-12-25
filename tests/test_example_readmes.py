@@ -404,6 +404,7 @@ RUNBOOKS: dict[str, tuple[Section, ...]] = {
                 Step('pip install -e ".[test]"'),
                 Step("pytest"),
                 Step("modulith verify"),
+                Step("modulith events StockRejected"),
                 Step("modulith docs --output-dir build/docs"),
                 Step("modulith openapi --output build/openapi.json"),
                 Step("modulith k8s-manifest --image marketplace:1.0.0 --output build/k8s.yaml"),
@@ -640,10 +641,12 @@ def requirements_problem(readme: Path, pyproject: Path) -> str:
     extras. An install of the project itself (``.`` or ``.[extra]``) stands for
     its ``[project].dependencies`` and the named extras' groups.
     """
-    project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+    document = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    project = document["project"]
     groups: dict[str, list[str]] = project.get("optional-dependencies", {})
     dependencies: list[str] = project.get("dependencies", [])
-    declared = {_normalized(r) for r in [*dependencies, *chain.from_iterable(groups.values())]}
+    optional = [*groups.values(), *document.get("dependency-groups", {}).values()]
+    declared = {_normalized(r) for r in [*dependencies, *chain.from_iterable(optional)]}
     installed: set[str] = set()
     for command in readme_commands(readme):
         words = shlex.split(command.text, comments=True)
@@ -1101,7 +1104,7 @@ class Runbook:
         banner = WORKER_BANNER.search(serve.text())
         if banner is None:
             return ""
-        for port in re.findall(r":(\d+)", banner.group(1)):
+        for port in re.findall(r"[:-](\d+)", banner.group(1)):
             if _http_status(int(port), "/health") != 200:
                 return f"GET /health on worker port {port} did not answer 200"
         return ""
@@ -1118,6 +1121,14 @@ class Runbook:
 
     def _stop_serve(self, serve: _Serve, *, check: bool) -> None:
         documented = self._ports()
+        if check:
+            # The section's last command can answer before the server logs its effect.
+            deadline = time.monotonic() + self.eventually_timeout
+            while (
+                _missing_line(serve.command.output, _map_back(serve.text(), documented)) is not None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(self.eventually_interval)
         self._serves.remove(serve)
         # A line can come a while after a later step's request (a worker that
         # crashes on the event it publishes): wait for it as an eventual step does.

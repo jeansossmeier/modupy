@@ -16,6 +16,7 @@ import pytest
 
 from modulith.brokers import BrokerRegistry, DuplicateBrokerError
 from modulith.event_bus import InMemoryEventBus
+from modulith.runtime import Runtime
 
 
 @dataclass(frozen=True)
@@ -398,6 +399,7 @@ async def test_publish_logs_every_failing_listener_and_reraises_the_first(caplog
     failures = [r.getMessage() for r in caplog.records if "failed for BusEvent" in r.getMessage()]
     assert any("fails_first" in message for message in failures)
     assert any("fails_second" in message for message in failures)
+<<<<<<< HEAD
 
 
 async def test_publish_logs_a_listener_failure_whose_text_cannot_be_produced(caplog) -> None:
@@ -421,3 +423,42 @@ async def test_publish_logs_a_listener_failure_whose_text_cannot_be_produced(cap
     failures = [r.getMessage() for r in caplog.records if "failed for BusEvent" in r.getMessage()]
     assert len(failures) == 1
     assert failures[0].endswith(": UnprintableError()")
+||||||| 4145127
+=======
+
+
+@pytest.mark.parametrize("through", ["bus", "runtime"])
+async def test_the_log_of_a_failed_listener_says_what_failed_and_where(
+    through: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``str()`` of a KeyError is a bare key and of an assert is empty."""
+
+    async def looks_up(event: BusEvent) -> None:
+        dict[str, str]()["order_id"]
+
+    async def asserts(event: BusEvent) -> None:
+        raise AssertionError
+
+    if through == "bus":
+        bus = InMemoryEventBus()
+        bus.register(BusEvent, looks_up)
+        bus.register(BusEvent, asserts)
+        publish = bus.publish
+    else:
+        runtime = Runtime()
+        runtime.configure(package="modulith", auto_discover=False)
+        runtime.register_listener(BusEvent, looks_up)
+        runtime.register_listener(BusEvent, asserts)
+        publish = runtime.publish
+
+    with caplog.at_level(logging.ERROR), pytest.raises(KeyError):
+        await publish(BusEvent(n=1))
+
+    failures = [r for r in caplog.records if "failed for BusEvent" in r.getMessage()]
+    assert [r.getMessage() for r in failures] == [
+        f"listener {__name__}.{looks_up.__qualname__} failed for BusEvent: KeyError: 'order_id'",
+        f"listener {__name__}.{asserts.__qualname__} failed for BusEvent: AssertionError",
+    ]
+    for record, function in zip(failures, ("looks_up", "asserts"), strict=True):
+        assert f"in {function}" in logging.Formatter().format(record)
+>>>>>>> 26ac8f8

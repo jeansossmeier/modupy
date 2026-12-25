@@ -40,7 +40,14 @@ module importing the other.
 
 An event is a plain class marked with `@event` — a frozen dataclass is the
 recommended shape because its value semantics (equality, hashing) make it safe
-to share and give the outbox reliable round-trip fidelity. A listener is a
+to share and give the outbox reliable round-trip fidelity. Its fields may hold
+`str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`,
+enums, other dataclasses, and lists, tuples, sets or dicts of these (annotated
+as such, or as `Sequence`, `Mapping` and the like): the outbox and the brokers
+store an event as JSON and read each field back by its annotation. Define the
+class at the top level of a module: they find it again by its import path, so
+`publish()` raises `TypeError` when a class defined inside a function has to be
+stored or sent. A listener is a
 function whose first parameter is annotated with the event type it consumes.
 
 ```python
@@ -60,10 +67,21 @@ async def reserve_stock(evt: OrderPlaced) -> None:
 ```
 
 The event type is inferred from the annotation, so `@listener` needs no
+<<<<<<< HEAD
 arguments. The listener is called with the event alone: a required second
 parameter is a `TypeError` at import. Listeners may be `async def` (preferred)
 or plain `def` (recipe 4). Multiple listeners can subscribe to the same event;
 they run concurrently and one failing does not block the others. Once they have all finished, `publish()`
+||||||| 4145127
+arguments. Listeners may be `async def` (preferred) or plain `def` (recipe 4).
+Multiple listeners can subscribe to the same event; they run concurrently and
+one failing does not block the others. Once they have all finished, `publish()`
+=======
+arguments. modupy calls a listener with the event and nothing else, so any other
+parameter needs a default. Listeners may be `async def` (preferred) or plain `def` (recipe 4).
+Multiple listeners can subscribe to the same event; they run concurrently and
+one failing does not block the others. Once they have all finished, `publish()`
+>>>>>>> 26ac8f8
 re-raises the first failure, in registration order, to the publisher. That
 holds for the in-memory path; under the durable outbox (recipe 6) listeners run
 after commit, so a failure is retried and never reaches the publisher.
@@ -120,8 +138,16 @@ subclasses' events, so give each event type its own listener.
 
 > **Registration timing.** Discovery imports each module *package*, so keep
 > `@listener` functions reachable from the module's `__init__.py` (e.g.
+<<<<<<< HEAD
 > `from . import handlers`). A listener that never imports never registers;
 > `modulith doctor` names its file.
+||||||| 4145127
+> `from . import handlers`). A listener that never imports never registers.
+=======
+> `from . import handlers`). A listener that never imports never registers:
+> `modulith verify` fails and prints the import to add (`listener-not-imported`),
+> and `modulith events` marks it `✗`.
+>>>>>>> 26ac8f8
 
 ---
 
@@ -146,7 +172,7 @@ myapp/
 
 Every module directory needs an `__init__.py`, `contracts/` included —
 discovery walks subpackages, so a directory without one is a namespace package
-and is skipped silently.
+and no module. `modulith verify` warns about it (`missing-init`).
 
 ```python
 # myapp/contracts/events.py
@@ -170,6 +196,12 @@ The boundary verifier (recipe 10) treats the contracts module as a *sink* —
 every module may import from it, and it imports from no module. The default
 contracts module name is `contracts`; override it with
 `[tool.modulith].contracts_module` if your app names it differently.
+
+Events outlive a release: a row in the outbox or a message in a broker is read
+by the next version. Once you use either, run `modulith events --update-schemas`
+and commit `.modulith-schemas.json`; `modulith verify` then fails when a change
+to an event class would make stored events unreadable
+([Changing an event](DEPLOYMENT.md#changing-an-event)).
 
 ---
 
@@ -209,6 +241,22 @@ re-raises that failure to you.
 So publish before you flush. `place_order` in the
 [demo app](../examples/demo_app/shop/orders/__init__.py) publishes `OrderPlaced`
 first, then adds the order row, and commits once.
+
+**See what happens to each event.** `modulith dev myapp.main:app` prints one line
+per event when its last listener is done, with the events published meanwhile
+indented below it:
+
+```text
+event:    OrderPlaced from orders → inventory.reserve 2 ms, payments.charge FAILED after 14 ms: KeyError at myapp/payments/__init__.py:18
+event:      StockReserved from inventory → nobody listens
+```
+
+With the outbox on, the event is `saved in the outbox for payments.charge`, and
+each delivery after the commit has a line of its own:
+`OrderPlaced from the outbox → payments.charge 14 ms (attempt 2)`. In separate
+processes it is `sent to the shm broker`, and the worker that receives it prints
+the rest. The lines name events, listeners and exception types, never the content
+of an event. `--no-events` turns them off, and `modulith run` never prints them.
 
 ---
 
@@ -264,6 +312,7 @@ Three sharp edges (the first two from `wrap_sync_listener`'s contract):
   threads**, each with a copy of the caller's context. Share only thread-safe
   resources; give each listener its own session/lock.
 - `publish_sync()` runs on its own persistent daemon-thread loop.
+<<<<<<< HEAD
   - **Outbox:** if the outbox is also driven with `await publish()` on the
     app's own loop, the same `AsyncEngine` is shared across two loops. With
     asyncpg, aiomysql or asyncmy, the pool never hands a call a connection
@@ -277,6 +326,28 @@ Three sharp edges (the first two from `wrap_sync_listener`'s contract):
     different event loop`. The outbox store, unlike the database broker, does
     not hand calls to its engine's loop, and a larger pool only delays the
     SQLite failure. Keep publishes for one outbox engine on one loop.
+||||||| 4145127
+  - **Outbox:** if the outbox is also driven with `await publish()` on the
+    app's own loop, the same `AsyncEngine` is shared across two loops. On
+    Postgres and MySQL the first query one loop runs on a pooled connection the
+    other loop opened raises `RuntimeError: ... attached to a different loop`;
+    no pool exhaustion is needed. On SQLite, connections work from any loop,
+    but once every pooled connection is checked out, a loop that waits for one
+    after another loop already has raises `RuntimeError: <Queue> is bound to a
+    different event loop`. The outbox store, unlike the database broker, does
+    not hand calls to its engine's loop, and a larger pool only delays the
+    SQLite failure. Keep publishes for one outbox engine on one loop.
+=======
+  - **Outbox:** a publish inside `with transaction(sessionmaker):` (recipe 6)
+    is saved through your own sync session. Right after the commit it is
+    delivered on the event loop the retry loop runs on, so start that one on
+    the server's loop: call `outbox.start()` in the lifespan. Without the call
+    the first such publish starts it: on the server's loop from a `def` route,
+    on the daemon-thread loop from a thread of your own. In the second case, if
+    async routes use the outbox too, its engine serves two loops, which fails
+    on Postgres and MySQL
+    ([One event loop per engine](DEPLOYMENT.md#reference-outbox-details)).
+>>>>>>> 26ac8f8
   - **Database broker:** the broker submits the call to the loop that first
     used it, which in a worker is the app loop, and runs it there. That loop
     must stay running and unblocked, or the `publish_sync()` call waits for it
@@ -300,7 +371,7 @@ a bound session.
 
 ## 5. Declare a manifest and let bootstrap verify it
 
-**Goal:** turn silent drift (a module that failed to import, a renamed event)
+**Goal:** turn silent drift (a listener that lost its decorator, a renamed event)
 into a loud startup failure.
 
 Add a `_manifest.py` at module scope declaring the module's contract. modupy
@@ -322,7 +393,7 @@ bus, and every `publishes` name is defined in the package namespace, so a
 module's `__init__.py` must import each event it publishes. A mismatch aborts
 boot, naming the file (and the line, for a listener), instead of silently
 dropping events. Declaring `listeners` is the highest-value check — it catches a
-module that failed to import:
+function that is no longer registered:
 
 ```python
 # myapp/inventory/_manifest.py
@@ -355,11 +426,12 @@ empty list** means "depends on nothing" (deny-all, contracts excepted).
 
 **Per-module DB schema ownership.** Every table a module defines belongs in
 its `owns_tables` list. The table's name then carries the module as either a
-prefix (`inventory_stock_levels`) or a DB schema (`inventory.stock_levels`) —
-`owns_tables` holds the name the module passes to `Table("...")` or sets as
-`__tablename__`: `inventory_stock_levels` under the prefix convention above,
-the bare `stock_levels` under a DB schema, which is where the table lives, not
-part of its name. If a module
+prefix (`inventory_stock_levels`) or a DB schema (`inventory.stock_levels`).
+Under the prefix convention `owns_tables` holds the name the module passes to
+`Table("...")` or sets as `__tablename__`: `inventory_stock_levels`. Under a DB
+schema, stated by `schema="inventory"` or `__table_args__`, it holds either
+`stock_levels` or `inventory.stock_levels`; two modules may then each own an
+`items` table in a schema of their own. If a module
 declares a non-empty `owns_tables`, the verifier's `data-ownership` rule warns
 on any table the module defines (`Table("x")` or `__tablename__`) but doesn't
 list — the manifest is meant to stay a complete inventory of the module's
@@ -408,6 +480,11 @@ modulith migrate --schema orders          # Postgres only; see the per-module sc
 The chain also creates the `broker_*` tables of the database broker (recipe 8)
 in that database. They stay unused unless you select that broker.
 
+Your own Alembic history can live in the same database: `alembic revision
+--autogenerate` leaves modupy's tables alone. Before Alembic 1.18, add
+`import modulith` to your `env.py`; without it the revision drops them, and
+every undelivered event with them.
+
 Alembic's own command works as the alternative. modupy ships its alembic
 config inside the installed package, and `MODULITH_DB_URL` (a sync-driver URL)
 is the variable it reads:
@@ -418,59 +495,85 @@ MODULITH_DB_URL='postgresql+psycopg://user:pass@localhost/mydb' \
   upgrade head
 ```
 
-The store is only half of the wiring. Bind a SQLAlchemy session around each
-business transaction so the `publish()` calls inside it are captured by the
-outbox. The service function binds, publishes, commits and unbinds before the
-route returns:
+The store is only half of the wiring. Run each business transaction in a
+`transaction()` block, so the `publish()` calls inside it are captured by the
+outbox. Give it your sessionmaker; the end of the block commits, and an
+exception rolls back:
 
 ```python
 # myapp/orders/__init__.py
 from modulith import publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 from myapp.contracts.events import OrderPlaced
 from myapp.db import async_session_maker, Order   # your engine, sessionmaker and model
 
 async def place_order(order_id: str, customer_id: str, total: float) -> None:
-    async with async_session_maker() as session:
-        token = bind_session(session)
-        try:
-            session.add(Order(id=order_id, customer_id=customer_id, total=total))
-            await publish(OrderPlaced(order_id=order_id, customer_id=customer_id, total=total))
-            await session.commit()   # the order row and the event commit together
-        finally:
-            unbind_session(token)
+    async with transaction(async_session_maker) as session:
+        session.add(Order(id=order_id, customer_id=customer_id, total=total))
+        await publish(OrderPlaced(order_id=order_id, customer_id=customer_id, total=total))
+    # the order row and the event are committed together, before the route returns
 ```
 
-Put the commit in the service function, or in a `transaction()` helper you own
-that wraps this bind-publish-commit-unbind sequence. Do not put it in a `yield`
-dependency's teardown: FastAPI runs that teardown after the response is sent,
-so a commit that fails there still answers 200.
+`transaction()` also takes a session that is already open, such as the one a
+FastAPI dependency yields: `async with transaction(session):`. It then commits
+or rolls back that session and leaves closing it to its owner. With a sync
+sessionmaker or session, write `with transaction(...)` and call
+`publish_sync()`; delivery follows the commit there too, on the loop that
+`outbox.start()` ran on.
 
-Now a `publish()` inside a bound transaction is persisted atomically with your
+Put the block in the route or in the service function. Do not put it in a
+`yield` dependency: FastAPI runs that teardown after the response is sent, so a
+commit that fails there still answers 200.
+
+Now a `publish()` inside the block is persisted atomically with your
 data: a rollback discards the event (no ghosts), and a commit stores it, to be
 retried until it is delivered or set aside as a dead letter. Because delivery is
 at-least-once, **listeners must be idempotent**.
 
+**When something else owns the commit.** `transaction()` is built on
+`bind_session` and `unbind_session`, which you can call yourself when the commit
+belongs to other code, such as a unit of work you already have:
+
+```python
+from modulith.builtin.outbox import bind_session, unbind_session
+
+token = bind_session(session)
+try:
+    ...                      # publish(), then whatever commits the session
+finally:
+    unbind_session(token)
+```
+
 A publish joins whatever transaction the bound session has open, and only a
 later `commit()` delivers it. A transaction that ends uncommitted (a rollback,
 or the session closing) discards its publications, and the adapter logs a
-WARNING naming their event types. A publish made after `unbind_session` is not
-transactional: it dispatches directly, with no outbox row, exactly like a
-publish outside any bound scope.
+WARNING naming their event types. The same goes for a session that was closed
+before the publish: its WARNING comes when the session object is dropped. A
+publish made after `unbind_session` is not transactional: it dispatches
+directly, with no outbox row, exactly like a publish outside any bound scope.
+While a store is bound, the first such publish of each event type logs a
+WARNING, unless a listener made it.
+
+Call `bind_session` where the publishing code runs. FastAPI runs a `def`
+dependency with `yield` in another context than the route, so `bind_session`
+raises `ConfigurationError` there: declare that dependency `async def` (a sync
+session works in it too), or use `with transaction(session):` in the route.
 
 A task started with `asyncio.create_task` inside the bound scope inherits the
-binding only until `unbind_session`. Its publishes before then join the
-session's open transaction, under the same rule: they are delivered only if a
-later commit covers them. Its publishes after then are not transactional. For
-a durable publish from such a task, open and bind a session in the task itself.
-Inspect the queue with `modulith outbox status`; a persistently-failing
+binding only until `unbind_session` or the end of the `transaction()` block. Its
+publishes before then join the session's open transaction, under the same rule:
+they are delivered only if a later commit covers them. Its publishes after then
+are not transactional. For a durable publish from such a task, open a
+`transaction()` in the task itself.
+Inspect the queue with `modulith outbox status`, and follow one order through
+every listener with `modulith outbox log <order id>`; a persistently-failing
 publication is dead-lettered after 10 attempts. `modulith outbox failing` lists
 the ones still being retried, with their attempts, last error and next retry
 time (it needs a store with `find_failing`, which the built-in SQL store has).
 
-`bind_session` and `unbind_session` live in `modulith.builtin.outbox`. The
-older `modulith.adapters.postgres_outbox` import path still works, as aliases
-of the same functions.
+`transaction`, `bind_session` and `unbind_session` live in
+`modulith.builtin.outbox`. The older `modulith.adapters.postgres_outbox` import
+path still works for the last two, as aliases of the same functions.
 
 Bootstrap runs lazily, at the first `publish()`, and every sweep skips its rows
 until the runtime is bootstrapped. Call `modulith.bootstrap()` and then
@@ -599,7 +702,8 @@ reached, leased until the lease expires. Rows it had already delivered,
 failed or released are not leased. A graceful stop (`outbox.shutdown()`)
 lets the delivery in flight finish and releases the rest of the claimed
 batch at once, uncharged. Only a stop that outlasts the 10 s shutdown
-grace period cancels the sweep: the row being delivered is then released
+grace period cancels the sweep, and a delivery right after a commit the same
+way: the row being delivered is then released
 at once, and only the rows not yet reached stay leased until the lease
 expires.
 
@@ -686,6 +790,12 @@ async_engine = create_async_engine(db_url).execution_options(
 store = PostgresPublicationStore(engine=async_engine)
 ```
 
+One process has one outbox table: the store's. Give every module in the process
+a session that finds that same table, so with several modules sharing a process
+only one schema can hold the outbox. An event saved in another schema is not
+delivered, and an ERROR names both places. Under process-per-module, each worker
+can have its own.
+
 Run the migration against the same schema with `modulith migrate --schema
 <name>`, or with Alembic's `-x schema=<name>` or `MODULITH_DB_SCHEMA`:
 
@@ -735,7 +845,9 @@ outbox.configure(store=store, serializer=serializer, completion_mode="archive")
 ```
 
 With `"archive"`, trim old archive rows past their retention with
-`modulith outbox purge`. When the runtime binds the store from `outbox_url`,
+`modulith outbox purge` (`--dry-run` counts them first). `modulith outbox log`
+shows archived events too; `"delete"` leaves it only the undelivered ones.
+When the runtime binds the store from `outbox_url`,
 set the mode in pyproject instead: `[tool.modulith.outbox_options]` validates
 `completion_mode` and forwards it to `outbox.configure()`.
 
@@ -745,8 +857,8 @@ completion_mode = "archive"
 ```
 
 The same table carries the other outbox tuning, and only when the runtime binds
-the store from `outbox_url`. It validates these eight keys and forwards them as
-the matching `outbox.configure()` keyword arguments:
+the store from `outbox_url`. It validates these keys and forwards them as the
+matching `outbox.configure()` keyword arguments:
 
 | Key | Value |
 |---|---|
@@ -758,9 +870,13 @@ the matching `outbox.configure()` keyword arguments:
 | `retry_stale_seconds` | positive finite number |
 | `max_retry_backoff_seconds` | positive finite number |
 | `completion_mode` | `"update"`, `"delete"` or `"archive"` |
+| `renamed_listeners` | table of old listener id to new one, for [a renamed listener](DEPLOYMENT.md#renaming-or-moving-a-listener) |
 
-`sqlite_wal` is the one key that is not a `configure()` setting: it applies to
-the engine the runtime builds from a SQLite `outbox_url`. `true` runs
+Three more keys are not `configure()` settings: they apply to the engine the
+runtime builds from `outbox_url`. `pool_size` (positive integer) and
+`max_overflow` (integer of 0 or more) size its connection pool, 5 and 10 unless
+set; [Database connections per process](DEPLOYMENT.md#database-connections-per-process)
+helps to choose them. `sqlite_wal` is for a SQLite `outbox_url`: `true` runs
 `PRAGMA journal_mode=WAL` on every connection; it is off by default, and modupy
 never changes a database file's journal mode unless asked. WAL persists in the
 database file, adds `-wal` and `-shm` files and cannot be used on network
@@ -783,6 +899,7 @@ def enable_wal(dbapi_connection, _record):
     cursor.close()
 ```
 
+<<<<<<< HEAD
 `pool_pre_ping` is not a `configure()` setting either: on a PostgreSQL or
 MySQL `outbox_url`, the engine the runtime builds tests a pooled connection
 each time it takes one and replaces one the server has closed. `false` turns
@@ -792,6 +909,16 @@ A key outside these eight, `sqlite_wal` and `pool_pre_ping` is rejected with a
 `ConfigurationError` that lists the valid keys and suggests the closest one. A store you
 bind yourself with `outbox.configure()` takes the eight settings as keyword
 arguments instead.
+||||||| 4145127
+A key outside these eight and `sqlite_wal` is rejected with a
+`ConfigurationError` that suggests the closest valid key. A store you
+bind yourself with `outbox.configure()` takes the eight settings as keyword
+arguments instead.
+=======
+Any other key is rejected with a `ConfigurationError` that suggests the closest
+valid one. A store you bind yourself with `outbox.configure()` takes the
+settings of the table as keyword arguments instead.
+>>>>>>> 26ac8f8
 
 ---
 
@@ -816,12 +943,12 @@ reports = 4            # the reports module gets 4 worker processes
 ```
 
 Cross-module events now have to leave the process, and they need no marker to
-do it. An event with no listener in the publishing process routes to the broker
-under the default target `{broker}:{event-fqn}`: the `OrderPlaced` that `orders`
-publishes and only `inventory` consumes reaches the `inventory` worker as is.
-`@externalized` covers the two cases that rule misses. Marked events go to the
-broker **in addition to** any local listeners (fan-out across processes), and
-`target=` pins the destination. The publishing module's own listeners run once,
+do it. The `OrderPlaced` that `orders` publishes and `inventory` consumes goes
+to the broker under the default target `{broker}:{event-fqn}` and reaches the
+`inventory` worker as is, whether or not `orders` listens to it too. An event
+that only the publishing module listens to stays in memory. `@externalized`
+sends an event to the broker whoever listens, and `target=` pins the
+destination. The publishing module's own listeners run once,
 in the publishing worker; the broker copy carries a `publisher_module` header so
 that module's workers (including other replicas) skip it, and only other
 modules' workers run their listeners from it:
@@ -830,7 +957,7 @@ modules' workers run their listeners from it:
 from dataclasses import dataclass
 from modulith import event, externalized
 
-@externalized                                  # local listeners AND remote workers; target {broker}:{event-fqn}
+@externalized                                  # always sent; target {broker}:{event-fqn}
 @event
 @dataclass(frozen=True)
 class OrderPlaced:
@@ -851,7 +978,7 @@ flowchart LR
     P["publish(event)"] --> L{"Listener in the<br>publishing process?"}
     L -->|"yes"| R["Run the local<br>listeners"]
     L -->|"no"| B["Send to the broker"]
-    R --> X{"Marked @externalized<br>or plugin-routed?"}
+    R --> X{"Another process listens,<br>or marked @externalized,<br>or plugin-routed?"}
     X -->|"yes"| B
     X -->|"no"| D["Stays in<br>this process"]
     B --> W["Listeners in<br>other workers"]
@@ -942,6 +1069,7 @@ crashes.
 Each module keeps its own consumer group, `modulith-<module>`, wherever it runs,
 so moving a module in or out of `own_process` does not orphan its undelivered
 messages. The shared worker runs one consumer per module and reports ready only
+<<<<<<< HEAD
 while all of them are. It cannot tell which of its modules published an event,
 so before starting the workers `modulith run` works out which event types a
 module in another process listens to, and the shared worker sends those to the
@@ -951,9 +1079,27 @@ JSON-serialized fails its publish with a `TypeError` naming the event type and
 field, before any listener runs, rather than missing that module), and
 the shared worker's consumers skip the copy, because its `publisher_module`
 header names every module the worker hosts. An event only its own modules
+||||||| 4145127
+while all of them are. It cannot tell which of its modules published an event,
+so before starting the workers `modulith run` works out which event types a
+module in another process listens to, and the shared worker sends those to the
+broker as well, whether or not one of its own modules listens: a module in
+another process receives them without `@externalized` (one that cannot be
+JSON-serialized stays with the shared worker's listeners, with a WARNING), and
+the shared worker's consumers skip the copy, because its `publisher_module`
+header names every module the worker hosts. An event only its own modules
+=======
+while all of them are. Like any worker it sends the events a module in another
+process listens to to the broker as well, whether or not one of its own modules
+listens (one that cannot be JSON-serialized stays with the shared worker's
+listeners, with a WARNING), and its consumers skip the copy, because its
+`publisher_module` header names every module the worker hosts. An event only its
+own modules
+>>>>>>> 26ac8f8
 listen to stays in memory, as in a single process, so a broker that is down,
 or an event over its `max_payload_bytes`, does not fail its publish. The
 exception is a `publish()` outside a transaction during which one of its
+<<<<<<< HEAD
 modules' listeners fails: the shared worker then sends a copy of the event as
 published, before any listener ran, that leaves that module out of the
 header, so that module's consumer retries the listener from
@@ -965,9 +1111,27 @@ included, fails that publish, after its listeners ran, and never a publish whose
 listeners all succeed; only a `KeyboardInterrupt` or `SystemExit` raised while
 encoding it stops the publish at once. A transactional publish needs no such
 retry, since the outbox retries each listener's own row. A shared worker you
+||||||| 4145127
+modules' listeners fails: the shared worker then sends a copy that leaves that
+module out of the header, so that module's consumer retries the listener from
+it, as it would in a worker of its own; a transactional publish needs no such
+retry, since the outbox retries each listener's own row. A shared worker you
+=======
+modules' listeners fails: the shared worker then sends a copy that leaves that
+module out of the header, so that module's consumer retries the listener from
+it, as it would in a worker of its own; a transactional publish needs no such
+retry, since the outbox retries each listener's own row. A worker you
+>>>>>>> 26ac8f8
 start yourself, without `modulith run`, sends every event it publishes to the
+<<<<<<< HEAD
 broker, since it cannot know that no module elsewhere listens; one that cannot
 be JSON-serialized then stays with its own listeners, with a WARNING. The shared
+||||||| 4145127
+broker, since it cannot know that no module elsewhere listens. The shared
+=======
+broker, since it cannot know that no module elsewhere listens
+([ARCHITECTURE.md](ARCHITECTURE.md) §8.1 names the setting that tells it). The shared
+>>>>>>> 26ac8f8
 worker serves one OpenAPI schema for all its modules, under the first module's
 prefix (`/billing/docs` for `billing` and `orders`). It runs as many replicas as
 the largest `[tool.modulith.workers]` count among its modules.
@@ -1217,8 +1381,15 @@ no:modulith`.
 `pip install 'modupy[test]'` brings `pytest` and `pytest-asyncio`. Three settings
 finish the setup: `pythonpath = ["."]` lets your tests import your package,
 `asyncio_mode = "auto"` lets pytest-asyncio run the `async def` test below
+<<<<<<< HEAD
 without a marker, and `package` names your application. Without it, a test that
 publishes an event itself is taken for the application, and no listener runs:
+||||||| 4145127
+without a marker:
+=======
+without a marker, and `asyncio_default_fixture_loop_scope` silences the warning it
+prints when that is unset:
+>>>>>>> 26ac8f8
 
 ```toml
 # pyproject.toml
@@ -1228,7 +1399,11 @@ package = "myapp"
 [tool.pytest.ini_options]
 pythonpath = ["."]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 ```
+
+You can start pytest above the project too, as an editor does in a monorepo: the
+tests read `[tool.modulith]` from the `pyproject.toml` of the project they are in.
 
 Capture and assert directly with the `modulith_app` fixture:
 
@@ -1258,14 +1433,17 @@ def test_order_flow(scenario):
     )
 ```
 
-The imports sit inside the tests because each test gets a fresh copy of your
-modules. A module-scope import of a module with `@listener` functions registers
-them before the fixture resets the runtime, so the test runs without them; if
-its manifest declares them, boot fails with "not registered against the event
-bus — module may have failed to import", although the import succeeded.
+The imports sit inside the tests so that each test gets a fresh copy of your
+modules, with empty in-memory state. Importing the application at the top of a
+test file or in `conftest.py`, as in FastAPI's own docs, works beside such tests
+in any order: the tests that do share the loaded copy, listeners included, so
+module-level state carries over from one to the next. The `configure()` values
+that copy set at import do not apply under `modulith_app` and `scenario`, which
+start every test with an unconfigured runtime.
 
 `.within()` is the terminal step: it fires the trigger, then polls the captured
 events for a match, raising `AssertionError` on a miss (never a bare
+<<<<<<< HEAD
 `TimeoutError`). The error lists what was published instead, and names the
 modules that were imported too early for their listeners to run.
 
@@ -1298,6 +1476,33 @@ has a fixture that points it at a throwaway database.
 For tests that need full process isolation (import-time state,
 module reloading), mark them `@pytest.mark.modulith_isolated` to run in a
 subprocess.
+||||||| 4145127
+`TimeoutError`). For tests that need full process isolation (import-time state,
+module reloading), mark them `@pytest.mark.modulith_isolated` to run in a
+subprocess.
+=======
+`TimeoutError`). The time modulith needs to start is not counted. The failure
+says what happened instead:
+
+```text
+AssertionError: expected event StockReserved not seen within 2s
+likely cause: myapp.inventory.reserve_stock failed on OrderPlaced(order_id='o-1') with KeyError: 'sku'
+events published:
+  OrderPlaced(order_id='o-1')
+    -> myapp.inventory.reserve_stock: failed with KeyError: 'sku'
+```
+
+One `scenario` runs as many steps as you need, each ending in `.within()` and
+none taking over the trigger or the filter of the one before. A step without a
+trigger, `scenario.expect_event(ReceiptSent).within(2)`, looks at what the last
+trigger published. A test that leaves out `.within()` fails.
+
+For tests that need full process isolation (import-time state, module
+reloading), mark them `@pytest.mark.modulith_isolated` to run in a subprocess,
+with the same pytest options as the rest. To stop at a `breakpoint()` in one, run
+pytest with `-s`. pytest-cov does not measure these tests, so code that only they
+reach counts as not covered.
+>>>>>>> 26ac8f8
 
 ---
 
@@ -1328,10 +1533,20 @@ git add .modulith-baseline.json && git commit -m "Record the boundary baseline"
 modulith verify --mode=ratchet        # fail only on violations not in the baseline
 ```
 
-The baseline is count-aware: it records existing violations by a stable hash, so
-you can enforce "no new violations" while paying down the old ones over time.
-Rerun `--update-baseline` after paying some down, to lower what is
-grandfathered. Add
+The baseline records what is coupled to what, by which rule and in how many
+files, so moving or reordering an accepted import, renaming its file or fixing
+half of it stays green, and any new coupling fails. Rerun `--update-baseline`
+after paying some down, to lower what is grandfathered; the command says when
+entries no longer occur.
+
+For a single import you decide to keep, name the rule on its line instead:
+
+```python
+from myapp.orders import _orders  # modulith: ignore[no-internal-imports]
+```
+
+It covers that rule on that line and nothing else, `strict_boundaries` honors it
+too, and `verify` warns once it silences nothing. Add
 the check to CI (exit code `0` = clean, `1` = violations or a bad flag *value*,
 `2` = an internal error or a CLI usage error such as an unknown option — click's
 convention). `--fail-on-warnings` makes the gate cover every new violation, not
@@ -1344,10 +1559,25 @@ just the ERROR-severity ones:
 ```
 
 `verify` imports every module package, so a job that lacks your app's own
-dependencies exits 1 with a module import failure.
+dependencies exits 1 with a module import failure. Its last line says how much it
+read, such as `✓ no boundary violations (4 modules, 12 files)`; a package with no
+modules at all is an error, so a wrong `package` setting cannot pass.
+
+`--json` prints one document a script can read instead. This step of a GitHub
+workflow marks each violation on the line that causes it, and still fails:
+
+```yaml
+- run: |
+    set -o pipefail
+    modulith verify --json |
+      jq -r '.violations[] | "::\(.severity) file=\(.file),line=\(.line)::\(.message)"'
+```
 
 `modulith doctor` complements this with operational + architectural health
-checks (outbox health, boundary health, split-readiness) for a running app.
+checks: whether `modulith run` can start with the configuration, whether the
+broker and the outbox database answer, outbox and boundary health, and
+split-readiness. Run it with the variables of the deployment it is about; it
+exits 1 on an error, and `modulith doctor --json` prints the same for a script.
 Table-only cross-module coupling is a split-readiness warning even without
 imports or event interactions; `actuator_mode="token"` without
 `MODULITH_ACTUATOR_TOKEN` is an error because process topology will not start.
@@ -1413,7 +1643,11 @@ topology `@externalized` is an inert marker and nothing is sent. Registering a
 `Broker` covers only the sending side: for the workers to receive these events,
 set `broker = "my-scheme"` and register a consumer factory for the same scheme
 through `modulith_register_consumers`; it turns a `ConsumerSpec` into a
-`Consumer`. A worked example of the sending side ships in
+`Consumer`. Give the broker an
+`async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]`,
+the consumer groups subscribed to each target, when it can tell: a worker uses
+it to keep an event that nobody outside the application listens to in memory,
+and sends every event to a broker without it. A worked example of the sending side ships in
 [`examples/redis_streams_broker.py`](../examples/redis_streams_broker.py).
 The complete extension contract — all 13 hookspecs and 5 protocols — is in
 [ARCHITECTURE.md §5](ARCHITECTURE.md#5-the-plugin-contract) and

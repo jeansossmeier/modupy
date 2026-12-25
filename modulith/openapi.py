@@ -15,6 +15,8 @@ from __future__ import annotations
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
+from ._worker import module_router
+
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
@@ -49,7 +51,7 @@ def build_module_openapi(module_name: str, module: Any) -> dict[str, Any] | None
     doc-serving routes. Returns None when ``module`` exposes no ``router``
     attribute — a listener-only module has nothing to document.
     """
-    router = getattr(module, "router", None)
+    router = module_router(module)
     if router is None:
         return None
 
@@ -129,11 +131,29 @@ def _rewrite_schema_refs(node: Any, module_name: str) -> Any:
     return node
 
 
-def _merge_mapping(target: dict[str, Any], source: dict[str, Any], label: str) -> None:
+def _merge_mapping(
+    target: dict[str, Any],
+    source: dict[str, Any],
+    label: str,
+    module_name: str,
+    origins: dict[str, str],
+) -> None:
     for key, value in source.items():
+        name = f"{label}.{key!r}"
         if key in target and target[key] != value:
-            raise OpenAPIMergeError(f"incompatible {label}.{key!r} collision")
-        target.setdefault(key, value)
+            remedy = ""
+            if label == "components.securitySchemes":
+                remedy = (
+                    "; give one of them a name of its own, such as "
+                    f'HTTPBearer(scheme_name="{module_name}")'
+                )
+            raise OpenAPIMergeError(
+                f"incompatible {name} collision: {origins[name]!r} and {module_name!r} "
+                f"define it differently{remedy}"
+            )
+        if key not in target:
+            target[key] = value
+            origins[name] = module_name
 
 
 def _merge_tags(target: list[Any], source: Any) -> None:
@@ -206,7 +226,7 @@ def _merge_top_level_metadata(
         module_webhooks = doc["webhooks"]
         if not isinstance(module_webhooks, dict):
             raise OpenAPIMergeError("invalid top-level 'webhooks': expected an object")
-        _merge_mapping(webhooks, module_webhooks, "top-level webhooks")
+        _merge_mapping(webhooks, module_webhooks, "top-level webhooks", module_name, origins)
 
     for field, value in doc.items():
         if not field.startswith("x-"):
@@ -283,7 +303,13 @@ def merge_openapi(docs: dict[str, dict[str, Any]], *, title: str, version: str) 
                         raise OpenAPIMergeError(f"schema key collision on {final_key!r}")
                     merged_section[final_key] = value
                 continue
-            _merge_mapping(merged_section, section, f"components.{section_name}")
+            _merge_mapping(
+                merged_section,
+                section,
+                f"components.{section_name}",
+                module_name,
+                top_level_origins,
+            )
 
     merged = {
         "openapi": top_level.pop("openapi", "3.1.0"),

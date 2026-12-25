@@ -63,7 +63,7 @@ The everyday surface — the names most applications import.
 ### `event`
 
 ```python
-def event(cls: type[T]) -> type[T]:
+def event(cls: type[T] | None = None) -> Any:
 ```
 
 Mark a class as a domain event.
@@ -72,7 +72,8 @@ Sets a marker attribute used by verifier plugins, serializers, and
 observability tooling to identify event types. Beyond the marker,
 an event is a regular Python class — typically a frozen dataclass.
 
-Example:
+Example::
+
     @event
     @dataclass(frozen=True)
     class OrderCreated:
@@ -94,7 +95,8 @@ event run concurrently on separate executor threads — see
 ``modulith.sync.wrap_sync_listener`` for the sharp edges around shared
 sessions/resources.
 
-Example:
+Example::
+
     @listener
     async def reserve_stock(event: OrderCreated) -> None:
         await stock_service.reserve(event.order_id)
@@ -114,9 +116,20 @@ see that class for what cancellation can and cannot stop. A plain ``def``
 listener rejects a timeout: its thread cannot be stopped, so the retried
 delivery would run alongside the call still running.
 
+<<<<<<< HEAD
 Errors in registration (missing annotation, a required parameter besides
 the event, a timeout on a sync listener, etc.) raise TypeError with a
 message explaining what to fix; an out-of-range timeout raises ValueError.
+||||||| 4145127
+Errors in registration (missing annotation, a timeout on a sync listener,
+etc.) raise TypeError with a message explaining what to fix; an
+out-of-range timeout raises ValueError.
+=======
+A handler that no publish could run (no event annotation, one naming ``Any``
+or a union, a required second parameter, a ``yield``, an undecorated class)
+and a timeout on a sync listener raise TypeError with a message explaining
+what to fix; an out-of-range timeout raises ValueError.
+>>>>>>> 26ac8f8
 
 ### `publish`
 
@@ -130,9 +143,9 @@ The call is the same on every path. What differs is whether a durable
 store is configured and a session is bound.
 
 With a configured outbox store (bound from ``outbox_url``, or passed to
-``modulith.builtin.outbox.configure()``) and a session bound with
-``modulith.builtin.outbox.bind_session()``, publish() writes one
-publication row per listener in this process into that session. The
+``modulith.builtin.outbox.configure()``) and a bound session, publish()
+writes one publication row per listener in this process into that session.
+``modulith.builtin.outbox.transaction()`` opens, binds and commits one. The
 business transaction commits the rows, and the listeners run
 asynchronously after the commit.
 
@@ -144,6 +157,16 @@ An event that routes to a cross-process broker (the process-per-module
 topology) follows the same rule. With a store and a bound session its
 route is saved as a row and sent after the commit. Otherwise it is sent
 inline, and a broker failure propagates to the caller.
+
+A class, ``None``, or a value of a builtin type that no listener takes, such
+as a dict, raises ``TypeError`` in place of an event instance. An event that
+is saved or sent to a broker is read back from JSON by importing its class,
+so a field without a JSON form and a class defined inside a function raise
+``TypeError`` too.
+
+Example::
+
+    await publish(OrderCreated(order_id="o-1"))
 
 ### `publish_sync`
 
@@ -161,8 +184,9 @@ Detection strategy:
      a different thread (e.g. FastAPI's main-thread loop while a sync view
      runs in Starlette's threadpool) is invisible here and falls through
      to case 2 — exactly what those callers need.
-  2. Called from inside a *sync listener* (itself running in the daemon
-     loop's executor): dispatch on a fresh short-lived thread + loop.
+  2. Called from inside a dispatch — a *sync listener* (itself running in
+     the daemon loop's executor), or sync code an async listener runs with
+     ``asyncio.to_thread``: dispatch on a fresh short-lived thread + loop.
      Nested dispatches must not compete for the same bounded executor
      that is running their caller — with a shared pool, N concurrent
      outer listeners each blocking on a nested publish_sync() exhaust the
@@ -193,12 +217,18 @@ already bootstrapped and skips it. Called from sync code, bootstrap
 starts no outbox retry loop, because no event loop is running on that
 thread: with a durable outbox bound from ``outbox_url``, the retry loop
 and its crash-recovery sweep start at the first publish made inside a
-bound session.
+bound session. They run on the server's loop when that publish comes from
+a ``def`` route, and on the daemon-thread loop otherwise.
 
 Calling publish_sync() while modulith is bootstrapping on this same
 thread (module code imported by discovery) raises RuntimeError
 immediately instead of deadlocking against the bootstrap lock until the
-timeout expires.
+timeout expires. What ``publish()`` refuses with a TypeError, such as a class
+in place of an event instance, raises it here too.
+
+Example::
+
+    publish_sync(OrderCreated(order_id="o-1"))
 
 From an ``atexit`` handler, only async listeners run. Python shuts its
 thread pools down before atexit handlers run, so a plain-def listener,
@@ -248,7 +278,7 @@ raises itself propagates unchanged.
 ### `configure`
 
 ```python
-def configure(**overrides: Any) -> None:
+def configure(**overrides: Unpack[_ConfigOverrides]) -> None:
 ```
 
 Override default configuration before modulith bootstraps.
@@ -262,7 +292,8 @@ Most projects don't need this — pyproject.toml and env vars cover
 the typical cases. Use configure() for runtime-computed values
 (e.g. flags derived from your deploy environment at startup).
 
-Example:
+Example::
+
     from modulith import configure
 
     configure(
@@ -316,7 +347,8 @@ Safe to call any number of times — after the first call, subsequent
 calls are a no-op fast path (same guarantee as ``publish()``'s implicit
 bootstrap).
 
-Example:
+Example::
+
     from contextlib import asynccontextmanager
 
     from modulith import bootstrap
@@ -360,6 +392,8 @@ The runtime resolves an event's broker target in priority order:
 An explicit ``target`` is stored with the whitespace around its scheme and
 destination stripped. One that is not a ``str``, or whose scheme or
 destination is empty, raises ``ConfigurationError`` here, at decoration time.
+A subclass inherits its parent's explicit ``target``, bare ``@externalized``
+or none; give it a ``target`` of its own to send it elsewhere.
 
 ## Manifests
 
@@ -378,6 +412,17 @@ auto-detected from the calling frame.
 
 ``declared_dependencies=None`` leaves dependency enforcement off. An
 explicit empty sequence means "this module depends on nothing".
+
+Example::
+
+    # shop/orders/_manifest.py
+    from modulith import declare_module
+
+    declare_module(
+        publishes=["OrderCreated"],
+        owns_tables=["orders"],
+        declared_dependencies=["payments"],
+    )
 
 ### `get_manifest`
 
@@ -488,6 +533,7 @@ transformations) don't need to know them upfront.
 - `last_attempt_at: datetime | None` = `None`
 - `claim_token: str | None` = `None`
 - `trace_context: dict[str, str] | None` = `None`
+- `is_dead_lettered: bool` = `False`
 
 ### `ModuleInfo`
 
@@ -790,7 +836,8 @@ Args:
         Useful for tests and for plugins that shouldn't be discovered
         via entry points.
     disable: Plugin names to skip during loading. Matches both
-        built-in module paths and entry-point names.
+        built-in module paths and entry-point names; a name that matches
+        neither is logged as a WARNING.
     load_entrypoints: When False, skip entry-point discovery entirely.
         Tests use this for full control over registered plugins.
     load_builtins: When False, skip loading built-in plugins. Lets

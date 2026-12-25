@@ -21,7 +21,13 @@ over a module's globals) cannot see them — real annotations keep these tests
 focused on sync behavior rather than annotation resolution.
 """
 
+<<<<<<< HEAD
 import asyncio
+||||||| 4145127
+=======
+import argparse
+import asyncio
+>>>>>>> 26ac8f8
 import contextvars
 import json
 import os
@@ -564,6 +570,7 @@ async def test_sync_listener_runs_on_publish() -> None:
     await publish(E(n=3))
 
     assert calls == [3]
+<<<<<<< HEAD
 
 
 async def test_plain_def_listener_returning_a_coroutine_has_it_awaited() -> None:
@@ -621,3 +628,215 @@ async def test_sync_listener_stopiteration_fails_publish_instead_of_hanging() ->
     with pytest.raises(RuntimeError, match="pick_gift raised StopIteration") as excinfo:
         await asyncio.wait_for(publish(OrderPlaced(skus=("A-1",))), timeout=5)
     assert isinstance(excinfo.value.__cause__, StopIteration)
+||||||| 4145127
+=======
+
+
+@pytest.mark.asyncio
+async def test_a_class_whose_constructor_takes_the_event_is_a_listener() -> None:
+    @event
+    @dataclass(frozen=True)
+    class Shipped:
+        order_id: str
+
+    seen: list[Shipped] = []
+
+    @listener
+    class Handle:
+        def __init__(self, evt: Shipped) -> None:
+            seen.append(evt)
+
+    await publish(Shipped("o-1"))
+
+    assert seen == [Shipped("o-1")]
+
+
+# ---------------------------------------------------------------------------
+# What a listener raises stays that listener's failure
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_plain_def_listener_whose_next_finds_nothing_fails_the_publish() -> None:
+    """On Python 3.11 asyncio cannot store a StopIteration, so publish() never returned."""
+
+    @event
+    @dataclass(frozen=True)
+    class Looked:
+        rows: tuple[int, ...]
+
+    @listener
+    def pick(evt: Looked) -> None:
+        next(row for row in evt.rows if row > 10)
+
+    configure(package="modulith", auto_discover=False)
+
+    with pytest.raises(RuntimeError, match=r"listener .*pick raised StopIteration"):
+        await asyncio.wait_for(publish(Looked((1, 2))), timeout=10)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["def", "async def"])
+def test_a_listener_that_exits_fails_its_publish_and_no_later_one(is_async: bool) -> None:
+    @event
+    @dataclass(frozen=True)
+    class ExportAsked:
+        format: str
+
+    @event
+    @dataclass(frozen=True)
+    class Placed:
+        order_id: str
+
+    def parse(evt: ExportAsked) -> None:
+        parser = argparse.ArgumentParser(prog="export")
+        parser.add_argument("--format", choices=["csv"])
+        parser.parse_args(["--format", evt.format])
+
+    seen: list[str] = []
+
+    if is_async:
+
+        @listener
+        async def export(evt: ExportAsked) -> None:
+            parse(evt)
+    else:
+
+        @listener
+        def export(evt: ExportAsked) -> None:
+            parse(evt)
+
+    @listener
+    async def reserve(evt: Placed) -> None:
+        seen.append(evt.order_id)
+
+    configure(package="modulith", auto_discover=False)
+
+    with pytest.raises(RuntimeError, match=r"listener .*export raised SystemExit\(2\)"):
+        publish_sync(ExportAsked("xml"), timeout=10)
+    publish_sync(Placed("o-1"), timeout=10)
+
+    assert seen == ["o-1"]
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_publish_sync_survives_a_background_task_that_exits() -> None:
+    """asyncio lets a task's SystemExit out of the loop, which ended the thread running it."""
+
+    @event
+    @dataclass(frozen=True)
+    class Placed:
+        order_id: str
+
+    seen: list[str] = []
+    tasks: list[asyncio.Task[None]] = []
+
+    async def leave() -> None:
+        sys.exit(3)
+
+    @listener
+    async def reserve(evt: Placed) -> None:
+        tasks.append(asyncio.create_task(leave()))
+        await asyncio.sleep(0.01)
+        seen.append(evt.order_id)
+
+    configure(package="modulith", auto_discover=False)
+
+    publish_sync(Placed("o-1"), timeout=10)
+    publish_sync(Placed("o-2"), timeout=10)
+
+    assert seen == ["o-1", "o-2"]
+    assert [type(task.exception()) for task in tasks] == [SystemExit, SystemExit]
+
+
+# ---------------------------------------------------------------------------
+# Publishing from inside a dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_publishing_through_to_thread_does_not_starve_the_shared_executor() -> None:
+    """Each dispatch holds an executor thread while the event it publishes needs another."""
+
+    @event
+    @dataclass(frozen=True)
+    class Asked:
+        number: int
+
+    @event
+    @dataclass(frozen=True)
+    class Done:
+        number: int
+
+    done: list[int] = []
+    executor_threads = min(32, (os.cpu_count() or 1) + 4)
+    calls = executor_threads + 4
+    all_inside = threading.Barrier(executor_threads)
+
+    def legacy(number: int) -> None:
+        try:
+            all_inside.wait(timeout=2)  # every executor thread is taken
+        except threading.BrokenBarrierError:
+            pass
+        publish_sync(Done(number), timeout=20)
+
+    @listener
+    async def on_asked(evt: Asked) -> None:
+        await asyncio.to_thread(legacy, evt.number)
+
+    @listener
+    def on_done(evt: Done) -> None:
+        done.append(evt.number)
+
+    configure(package="modulith", auto_discover=False)
+    failures: list[BaseException] = []
+
+    def view(number: int) -> None:
+        try:
+            publish_sync(Asked(number), timeout=30)
+        except BaseException as exc:
+            failures.append(exc)
+
+    views = [threading.Thread(target=view, args=(number,)) for number in range(calls)]
+    for thread in views:
+        thread.start()
+    for thread in views:
+        thread.join()
+
+    assert failures == []
+    assert sorted(done) == list(range(calls))
+
+
+def test_background_work_started_under_a_nested_publish_finishes() -> None:
+    @event
+    @dataclass(frozen=True)
+    class Placed:
+        order_id: str
+
+    @event
+    @dataclass(frozen=True)
+    class Reserved:
+        order_id: str
+
+    finished = threading.Event()
+    returned = threading.Event()
+    tasks: list[asyncio.Task[None]] = []
+
+    async def index() -> None:
+        while not returned.is_set():  # the publish does not wait for this work
+            await asyncio.sleep(0.01)
+        finished.set()
+
+    @listener
+    async def on_reserved(evt: Reserved) -> None:
+        tasks.append(asyncio.create_task(index()))
+
+    @listener
+    def on_placed(evt: Placed) -> None:
+        publish_sync(Reserved(evt.order_id), timeout=10)
+        returned.set()
+
+    configure(package="modulith", auto_discover=False)
+
+    publish_sync(Placed("o-1"), timeout=20)
+
+    assert finished.wait(10), "the task died with the loop of the nested publish"
+>>>>>>> 26ac8f8

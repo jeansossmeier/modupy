@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Protocol
+
+from .._error_text import error_text, is_store_error
 
 # The last_error a claim records on a delivery it charged because the claim
 # that last ran it lapsed mid-dispatch: the consumer died or wedged in the
@@ -24,7 +27,8 @@ def log_dead_letter(
 ) -> None:
     """Report a dead-lettered delivery in the one wording every broker logs."""
     logger.error(
-        "delivery %s of %s on %s for group %s dead-lettered after %d attempt(s): %s",
+        "delivery %s of %s on %s for group %s dead-lettered after %d attempt(s): %s. "
+        "Fix the cause, then run `modulith broker dead-letter --retry-all`.",
         row_id,
         event_type,
         target,
@@ -70,6 +74,90 @@ def log_charged_reclaim(
         attempts,
         retry_in_s,
     )
+
+
+# How often an outage that goes on is logged again.
+_OUTAGE_REPEAT_S = 60.0
+# The operations a consumer repeats until they work, so that they show when the broker is back.
+_POLL_OPERATIONS = frozenset({"read", "reclaim", "claim"})
+
+
+class OutageLog:
+    """Logs a broker outage once in full, then as short lines.
+
+    Every call fails alike while the broker is down, so the first failure is an
+    ERROR with its traceback. Until the broker works again, a call that starts
+    to fail for another reason gets one line, and a line every
+    ``_OUTAGE_REPEAT_S`` counts the failures. One line says that it is over. An
+    exception that no store raised is a bug: the first of each type and
+    operation keeps its own traceback.
+    """
+
+    def __init__(self, logger: logging.Logger) -> None:
+        self._logger = logger
+        # (operation, target) -> its error and when it last failed.
+        self._failing: dict[tuple[str, str], tuple[str, float]] = {}
+        self._traced: set[object] = set()
+        self._started_at = self._logged_at = 0.0
+        self._failures = 0
+
+    def failed(self, operation: str, target: str, message: str, exc: BaseException) -> None:
+        now = time.monotonic()
+        self._drop_quiet(now)
+        if not self._failing:
+            self._started_at, self._failures = now, 0
+            self._traced.clear()
+        error = error_text(exc).splitlines()[0]
+        key = (operation, target)
+        new = key not in self._failing and all(
+            error != known for known, _ in self._failing.values()
+        )
+        self._failing[key] = (error, now)
+        self._failures += 1
+        cause = "store" if is_store_error(exc) else (operation, type(exc))
+        if cause not in self._traced:
+            self._traced.add(cause)
+            self._logger.error("%s", message, exc_info=exc)
+        elif new:
+            self._logger.warning("%s: %s", message, error)
+        elif now - self._logged_at >= _OUTAGE_REPEAT_S:
+            self._logger.warning(
+                "%s: %s (%d calls failed in the last %.0fs)",
+                message,
+                error,
+                self._failures,
+                now - self._started_at,
+            )
+        else:
+            return
+        self._logged_at = now
+
+    def recovered(self, operation: str, target: str) -> None:
+        now = time.monotonic()
+        self._drop_quiet(now)
+        if self._failing.pop((operation, target), None) is None:
+            return
+        if operation in _POLL_OPERATIONS and not any(
+            failing in _POLL_OPERATIONS for failing, _ in self._failing
+        ):
+            # A completion that failed is not tried again under its key: its
+            # message is redelivered, so its key would never recover.
+            self._failing.clear()
+        if not self._failing:
+            self._logger.warning(
+                "the broker answers again after %.0fs (%d calls failed)",
+                now - self._started_at,
+                self._failures,
+            )
+
+    def _drop_quiet(self, now: float) -> None:
+        """Forget completions that have not failed again for a while."""
+        for key, (_, failed_at) in list(self._failing.items()):
+            if key[0] not in _POLL_OPERATIONS and now - failed_at > 2 * _OUTAGE_REPEAT_S:
+                del self._failing[key]
+
+    def clear(self) -> None:
+        self._failing.clear()
 
 
 class PollingBroker(Protocol):

@@ -8,20 +8,22 @@ import logging
 import math
 import time
 from collections import deque
-from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
-from .._consumer import is_foreign_event_type, listened_event_type_name
-from .._errors import exception_text
+from .._consumer import is_foreign_event_type
+from .._error_text import error_text, storable_text
 from ..runtime import _PUBLISHER_MODULE_HEADER, _runtime
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, PollingBroker
+from ._consumer_protocol import (
+    RECLAIMED_MID_DISPATCH,
+    OutageLog,
+    PollingBroker,
+    log_dead_letter,
+)
 
 _MAX_LEASE_EXTENSION_FACTOR = 10.0
 _MAX_MALFORMED_ROW_LOGS = 10
 _MAX_STUCK_ROWS_NAMED = 5
-# Same cap as the outbox's publication.last_error (modulith/builtin/outbox.py).
-_MAX_STORED_ERROR_CHARS = 500
 
 
 def _describe_rows(rows: list[dict[str, Any]]) -> str:
@@ -172,6 +174,7 @@ class DeliveryDispatch:
     _logger: logging.Logger
     _gate: _DispatchGate
     _batches: set[asyncio.Task[None]]
+    _outages: OutageLog
 
     def _renew_deadline_s(self) -> float:
         return self._reclaim_stale_seconds * _MAX_LEASE_EXTENSION_FACTOR
@@ -204,6 +207,21 @@ class DeliveryDispatch:
 
     def _mark_broker_recovered(self, operation: str, target: str) -> None:
         raise NotImplementedError
+
+    def _store_call_failed(
+        self,
+        operation: str,
+        target: str,
+        exc: Exception,
+        message: str,
+        started_at: float | None = None,
+    ) -> None:
+        self._mark_broker_failure(operation, target, exc, started_at)
+        self._outages.failed(operation, target, message, exc)
+
+    def _store_call_worked(self, operation: str, target: str) -> None:
+        self._mark_broker_recovered(operation, target)
+        self._outages.recovered(operation, target)
 
     async def _dispatch_batch(self, rows: list[dict[str, Any]]) -> None:
         """Dispatch a claimed batch and wait until every row of it is done."""
@@ -337,8 +355,6 @@ class DeliveryDispatch:
                     start_dispatch=True,
                 )
             except asyncio.CancelledError:
-                # The listener never ran, whether or not the mark was written.
-                await self._release_interrupted(row_id, 0.0)
                 raise
             except Exception as exc:
                 self._mark_broker_failure("renew", target, exc, started_at)
@@ -352,12 +368,15 @@ class DeliveryDispatch:
                 )
                 return
             await self._dispatch_one(row)
+            self._outages.recovered("dispatch", target)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             # One malformed row or transient completion write must not kill the
             # long-running poll loop.
-            self._logger.exception("dispatch crashed for row %s -- loop continues", row_id)
+            self._outages.failed(
+                "dispatch", target, f"dispatch crashed for row {row_id} -- loop continues", exc
+            )
         finally:
             self._gate.leave(admission)
             in_flight.pop(row_id, None)
@@ -412,13 +431,14 @@ class DeliveryDispatch:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._mark_broker_failure("renew", self._group, exc)
-                self._logger.exception(
-                    "claim renewal failed for group %s -- retrying next tick",
+                self._store_call_failed(
+                    "renew",
                     self._group,
+                    exc,
+                    f"claim renewal failed for group {self._group} -- retrying next tick",
                 )
                 continue
-            self._mark_broker_recovered("renew", self._group)
+            self._store_call_worked("renew", self._group)
             still_ours = sum(row_id in in_flight for row_id in row_ids)
             if renewed < still_ours:
                 self._logger.warning(
@@ -436,27 +456,21 @@ class DeliveryDispatch:
         payload = cast(bytes, row["payload"])
         if not event_type:
             self._logger.warning("message %s missing event_type -- dead-lettering", row_id)
-            await self._settle(row_id, self._dead_letter(row_id, "missing event_type", target))
+            await self._dead_letter(row_id, "missing event_type", target)
             return
-        own_name = (
-            listened_event_type_name(event_type, self._bus) if isinstance(event_type, str) else None
-        )
-        if own_name is None and is_foreign_event_type(event_type, self._bus):
+        if is_foreign_event_type(event_type, self._bus):
             self._logger.debug(
                 "message %s has event type %s, which this module has no listener for -- completing",
                 row_id,
                 event_type,
             )
-            await self._settle(row_id, self._ack(row_id, target))
+            await self._ack(row_id, target)
             return
         try:
-            # The worker's serializer allows each class by its own name only;
-            # a row under an old path that re-exports it is decoded under that.
-            event = self._serializer.deserialize(payload, own_name or event_type)
+            event = self._serializer.deserialize(payload, event_type)
         except Exception as exc:
             self._logger.exception("undeserializable message %s -- dead-lettering", row_id)
-            error = f"deserialize failed: {exception_text(exc)}"
-            await self._settle(row_id, self._dead_letter(row_id, error, target))
+            await self._dead_letter(row_id, f"deserialize failed: {error_text(exc)}", target)
             return
         dispatched_at = time.monotonic()
         try:
@@ -483,33 +497,45 @@ class DeliveryDispatch:
                 await self._release_interrupted(row_id, time.monotonic() - dispatched_at)
                 raise
             self._logger.warning("listener cancelled delivery for %s", row_id)
-            await self._fail(row_id, "listener cancelled", target)
+            if await self._fail(row_id, "listener cancelled", target):
+                self._log_if_last_attempt(row, event_type, target, "listener cancelled")
             return
         except Exception as exc:
             attempts = cast(int, row.get("attempts", 0))
-            error = exception_text(exc)
+            error = error_text(exc)
             self._logger.warning(
-                "dispatch failed for %s (attempt %d) -- %s",
+                "dispatch failed for %s (attempt %d of %d) -- %s",
                 row_id,
                 attempts + 1,
+                self._max_attempts,
                 error,
+                # A retry fails at the same place; its line is enough.
+                exc_info=exc if attempts == 0 else None,
             )
-            await self._fail(row_id, error, target)
+            if await self._fail(row_id, error, target):
+                self._log_if_last_attempt(row, event_type, target, error)
             return
-        await self._settle(row_id, self._ack(row_id, target))
+        await self._ack(row_id, target)
 
-    async def _settle(self, row_id: str, completion: Awaitable[None]) -> None:
-        """Await the ack or dead-letter of a row whose listener did not fail.
+    def _log_if_last_attempt(
+        self, row: dict[str, Any], event_type: str, target: str, error: str
+    ) -> None:
+        """Log at ERROR when the failure just recorded used the delivery's last attempt.
 
-        A stop that cancels it hands the row back uncharged, as it does a
-        cancelled listener: left claimed and marked started, the row would
-        be charged by the next reclaim and run alone as a crash suspect.
+        The broker's ``fail`` dead-letters a delivery once its attempts reach
+        ``max_attempts``, counted from the same ``attempts`` the claim returned.
         """
-        try:
-            await completion
-        except asyncio.CancelledError:
-            await self._release_interrupted(row_id, 0.0)
-            raise
+        attempts = cast(int, row.get("attempts", 0)) + 1
+        if attempts >= self._max_attempts:
+            log_dead_letter(
+                self._logger,
+                row_id=row["id"],
+                event_type=event_type,
+                target=target,
+                group=self._group,
+                attempts=attempts,
+                reason=error,
+            )
 
     async def _ack(self, row_id: str, target: str) -> None:
         started_at = time.monotonic()
@@ -518,18 +544,23 @@ class DeliveryDispatch:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._mark_broker_failure("ack", target, exc, started_at)
-            self._logger.exception("ack failed for %s -- message stays claimed", row_id)
+            self._store_call_failed(
+                "ack",
+                target,
+                exc,
+                f"ack failed for {row_id} -- message stays claimed",
+                started_at,
+            )
         else:
-            self._mark_broker_recovered("ack", target)
+            self._store_call_worked("ack", target)
 
-    async def _fail(self, row_id: str, error: str, target: str) -> None:
-        """Record a failed delivery; the broker logs a dead letter it writes."""
+    async def _fail(self, row_id: str, error: str, target: str) -> bool:
+        """Record a failed delivery; False when the claim was lost and nothing was written."""
         started_at = time.monotonic()
         try:
-            await self._broker.fail(
+            recorded = await self._broker.fail(
                 row_id,
-                error[:_MAX_STORED_ERROR_CHARS],
+                storable_text(error),
                 consumer_name=self._consumer_name,
                 max_attempts=self._max_attempts,
             )
@@ -539,13 +570,14 @@ class DeliveryDispatch:
             self._mark_broker_failure("fail", target, exc, started_at)
             raise
         self._mark_broker_recovered("fail", target)
+        return recorded
 
     async def _dead_letter(self, row_id: str, reason: str, target: str) -> None:
         started_at = time.monotonic()
         try:
             await self._broker.dead_letter(
                 row_id,
-                reason[:_MAX_STORED_ERROR_CHARS],
+                storable_text(reason),
                 consumer_name=self._consumer_name,
             )
         except asyncio.CancelledError:

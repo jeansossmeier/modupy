@@ -362,6 +362,75 @@ async def test_bootstrap_retry_does_not_duplicate_the_failed_modules_listeners(
     assert sorted(contracts.received) == [("billing", "o-1"), ("orders", "o-1")]
 
 
+async def test_bootstrap_retry_registers_a_bound_method_listener_once(
+    make_fake_app, monkeypatch
+) -> None:
+    """``listener(Service().method)`` in a module whose import fails: the method's
+    own ``__module__`` is the file defining the class, which stays imported, so the
+    queued listener is told apart by the module that registered it."""
+    make_fake_app(
+        {
+            "contracts": _RETRY_APP["contracts"],
+            "orders": """
+                import os
+                from modulith import listener
+                from fakeapp.orders.service import Service
+
+                listener(Service().on_created)
+                if os.environ.get("ORDERS_IMPORT_FAILS") == "1":
+                    raise RuntimeError("orders import fails after its listener registered")
+            """,
+        },
+        extra_files={
+            "orders/service.py": """
+                from fakeapp.contracts import OrderCreated, received
+
+                class Service:
+                    async def on_created(self, evt: OrderCreated) -> None:
+                        received.append(evt.order_id)
+            """
+        },
+    )
+    configure(package="fakeapp")
+    monkeypatch.setenv("ORDERS_IMPORT_FAILS", "1")
+    with pytest.raises(ConfigurationError, match=r"fakeapp\.orders"):
+        _runtime.ensure_bootstrapped()
+
+    monkeypatch.delenv("ORDERS_IMPORT_FAILS")
+    import fakeapp.contracts as contracts
+
+    from modulith import publish
+
+    await publish(contracts.OrderCreated(order_id="o-1"))
+    assert contracts.received == ["o-1"]
+
+
+def test_failed_package_import_forgets_what_the_package_configured(
+    make_fake_app, tmp_path, monkeypatch
+) -> None:
+    """Python forgets a package whose ``__init__`` raised, so the retry runs its
+    ``configure()`` again: the values of the failed run must not stay behind, where
+    they would count as this process's own and win over the new ones."""
+    make_fake_app({"orders": ""})
+    (tmp_path / "fakeapp" / "__init__.py").write_text(
+        "import os\n"
+        "from modulith import configure\n"
+        "configure(contracts_module=os.environ['CONTRACTS'])\n"
+        "if os.environ['CONTRACTS'] == 'first':\n"
+        "    raise RuntimeError('not ready')\n"
+    )
+    configure(package="fakeapp")
+    monkeypatch.setenv("CONTRACTS", "first")
+    with pytest.raises(ConfigurationError, match="RuntimeError: not ready"):
+        _runtime.ensure_bootstrapped()
+
+    monkeypatch.setenv("CONTRACTS", "second")
+    _runtime.ensure_bootstrapped()
+
+    assert _runtime.config is not None
+    assert _runtime.config.contracts_module == "second"
+
+
 def test_failed_bootstrap_forgets_the_listeners_of_a_module_that_left_sys_modules(
     make_fake_app, monkeypatch
 ) -> None:
@@ -512,7 +581,9 @@ async def test_unregistered_default_scheme_raises_config_error(make_fake_app, ca
         _runtime.ensure_bootstrapped()
 
     assert any(
-        "no broker adapter is registered" in record.getMessage() for record in caplog.records
+        "no broker adapter is registered" in record.getMessage()
+        and "Did you mean 'redis-streams'?" in record.getMessage()
+        for record in caplog.records
     )
 
     import fakeapp.orders as orders
@@ -1117,6 +1188,38 @@ async def test_listener_registered_from_after_module_load_hook_survives(make_fak
 # ---------------------------------------------------------------------------
 
 
+@event
+@externalized
+@dataclass(frozen=True)
+class FanOut:
+    n: int
+
+
+async def test_an_event_class_defined_in_a_function_is_not_sent_to_the_broker() -> None:
+    """No consumer could import the class, so the message would fail at every delivery."""
+
+    @event
+    @externalized
+    @dataclass(frozen=True)
+    class Held:
+        n: int
+
+    configure(package="localclass", auto_discover=False, topology="processes", broker="testbroker")
+    _runtime.ensure_bootstrapped()
+    registry = _runtime.broker_registry
+    assert registry is not None
+    broker = FakeBroker()
+    registry.register("testbroker", broker)
+
+    from modulith import publish
+
+    with pytest.raises(TypeError, match="Held: the class is defined inside a function"):
+        await publish(Held(n=1))
+    await publish(FanOut(n=2))
+
+    assert [payload for _, payload, _ in broker.published] == [b'{"n":2}']
+
+
 async def test_broker_route_failure_does_not_swallow_listener_failure(caplog) -> None:
     """The fan-out broker route is awaited between the listener gather and the
     per-listener error logging, and it re-raises. A broker outage therefore
@@ -1127,12 +1230,6 @@ async def test_broker_route_failure_does_not_swallow_listener_failure(caplog) ->
     class FailingBroker(FakeBroker):
         async def publish(self, target, payload, headers=None):
             raise ConnectionError("redis unreachable")
-
-    @event
-    @externalized
-    @dataclass(frozen=True)
-    class FanOut:
-        n: int
 
     configure(package="routefail", auto_discover=False, topology="processes", broker="testbroker")
     _runtime.ensure_bootstrapped()

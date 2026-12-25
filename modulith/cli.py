@@ -28,8 +28,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import difflib
+import functools
 import importlib
-import io
+import importlib.util
 import json
 import logging
 import os
@@ -37,23 +40,27 @@ import re
 import shlex
 import shutil
 import signal
-import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import traceback
 from collections import defaultdict
-from collections.abc import Coroutine, Iterator
-from contextlib import contextmanager, redirect_stdout
+from collections.abc import Callable, Coroutine
+from contextlib import suppress
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
-from typing import Any, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO, TypeVar
 from uuid import UUID
 
 # typer is an optional dependency — only loaded when the CLI is invoked.
 try:
     import typer
+    from typer.core import TyperGroup
 except ImportError:
     print(
         "modulith CLI requires the 'cli' extra. Install with:\n  pip install 'modupy[cli]'",
@@ -61,30 +68,44 @@ except ImportError:
     )
     sys.exit(1)
 
-from ._bootstrap_failure import (
-    _is_modulith_module,
-    _traceback_frames,
-    _with_sqlalchemy_errors,
-    bootstrap_failure,
+from . import _events, _schemas
+from ._error_text import masked_url as _masked_url
+from ._error_text import store_failure
+from ._outbox_cli import (
+    failing_line,
+    log_lines,
+    log_record,
+    named,
+    one_line,
+    one_line_error,
+    outbox_failure,
+    outcome_text,
+    publication_line,
+    publication_record,
+    retry_dead_letters,
+    retry_one,
+    store_location,
 )
+from ._terminal import make_printable
+from ._uvicorn import KEEP_ALIVE_S, timeout_options
 from .builtin import outbox, verifier
-from .builtin.discovery import _describe_import_error
+from .builtin._source import scan_module, shared_scan, source_files
+from .builtin.docs import remove_stale_pages
 from .config import (
+    Configuration,
     ConfigurationError,
-    _broker_url_in_secret,
     _find_pyproject,
-    _read_pyproject_bytes,
-    _redact_broker_url,
-    _redact_urls,
-    _refuse_misread_url,
-    _rendered_url,
+    _mute_broker_default_announcements,
+    broker_name_advice,
     load_configuration,
 )
-from .discovery import _detect_from_pyproject_name, _project_package_dir
-from .doctor import _is_access_denied, _is_missing_table, unimported_listeners
+from .discovery import _detect_from_pyproject_name
 from .manifest import get_manifest
-from .runtime import Runtime, _inspection_bootstrap, _runtime
+from .runtime import Runtime, _create_outbox_engine, _inspection_bootstrap, _runtime
 from .types import EventPublication, Violation, ViolationSeverity
+
+if TYPE_CHECKING:
+    from .supervisor import WorkerSpec
 
 app = typer.Typer(
     name="modulith",
@@ -139,15 +160,8 @@ def _add_project_root_to_syspath() -> None:
     Idempotent, and deliberately at the front: a root already on ``sys.path``
     is left where it is, so ``python -m modulith.cli`` and an application
     installed into site-packages both keep the resolution order they had.
-
-    An untrusted pyproject.toml above the working directory adds nothing:
-    each command that reads the configuration reports the refusal, and
-    ``--help`` or ``--version`` still work.
     """
-    try:
-        pyproject = _find_pyproject()
-    except ConfigurationError:
-        return
+    pyproject = _find_pyproject()
     if pyproject is None:
         return
     root = str(pyproject.parent)
@@ -155,8 +169,13 @@ def _add_project_root_to_syspath() -> None:
         sys.path.insert(0, root)
 
 
-def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
+def _bootstrap_or_exit(*, inspection: bool = False, list_modules: bool = False) -> Runtime:
     """Bootstrap the runtime, converting config errors into a clean exit.
+
+    ``list_modules=True`` is for the commands that report on the modules; the
+    inspecting ones below imply it. ``auto_discover = false`` keeps the
+    application from importing them at startup, and says nothing about a command
+    that is asked to look at them.
 
     ``inspection=True`` is for the commands that report boundary findings
     themselves (``verify``, ``docs``, ``doctor``, ``extract``): under
@@ -177,51 +196,108 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
     front instead: explicit configuration wins, then pyproject
     ``[project].name``, otherwise exit 1 with actionable guidance.
 
-    A package in the project's ``src/`` is found although the project is not
-    installed, as ``add module`` finds it. ``src/`` goes last on ``sys.path``,
-    so an installed copy still wins.
+    What the application prints while it is imported goes to stderr: stdout is
+    the command's own, and a script may be reading it.
     """
-    pkg = None
     if not _runtime._bootstrapped:
-        try:
-            resolved = load_configuration(**_runtime._config_overrides)
-            pkg = resolved.package or _detect_from_pyproject_name()
-            pyproject = _find_pyproject()
-        except ConfigurationError as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(code=1) from None
-        if resolved.package is None:
-            if pkg is None:
-                typer.echo(
-                    f"error: no pyproject.toml in {Path.cwd()} or above. Run this from your "
-                    "project folder, or start a project with `modulith init myapp`."
-                    if pyproject is None
-                    else "error: could not determine the application package. Set "
-                    "[tool.modulith].package or [project].name in pyproject.toml, "
-                    "or the MODULITH_PACKAGE environment variable.",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
-            _runtime.configure(package=pkg)
-        if pkg is not None and pyproject is not None:
-            src = pyproject.parent / "src"
-            found = _project_package_dir(pyproject.parent, pkg)
-            if found is not None and src in found.parents and str(src) not in sys.path:
-                sys.path.append(str(src))
+        _settle_package_or_exit()
+        if inspection or list_modules:
+            _runtime.configure(auto_discover=True)
     token = _inspection_bootstrap.set(inspection)
     try:
-        return _ensure_bootstrapped_or_exit()
-    except SystemExit as exc:
-        typer.echo(f"error: {_exited_on_import(exc, pkg)}", err=True)
-        raise typer.Exit(code=1) from None
+        with contextlib.redirect_stdout(sys.stderr):
+            rt = _ensure_bootstrapped_or_exit()
     finally:
         _inspection_bootstrap.reset(token)
+    if inspection:
+        _warn_about_stale_copy(rt)
+    return rt
 
 
-def _exited_on_import(exc: SystemExit, package: str | None) -> str:
-    """The message for a ``sys.exit()`` in the code bootstrap imported, which
-    would end the command with that call's code, 0 included, and no output."""
-    return f"a module called sys.exit() when imported: {_describe_import_error(exc, package or '')}"
+def _project_package_dir(package: str) -> Path | None:
+    """Where the project itself keeps *package*: beside pyproject.toml, or in ``src/``."""
+    pyproject = _find_pyproject()
+    project = pyproject.parent if pyproject is not None else Path.cwd()
+    for source_root in (project, project / "src"):
+        directory = source_root.joinpath(*package.split("."))
+        if directory.is_dir():
+            return directory
+    return None
+
+
+def _warn_about_stale_copy(rt: Runtime) -> None:
+    """Say so when the installed application differs from the project's source."""
+    from .extract import installed_copy_location
+
+    assert rt.config is not None and rt.config.package is not None
+    package = rt.config.package
+    installed, working = verifier._package_dir(package), _project_package_dir(package)
+    if installed is None or installed_copy_location(installed) is None:
+        return
+    if working is None:
+        pyproject = _find_pyproject()
+        if pyproject is not None:
+            typer.echo(
+                f"warning: this checks the installed package in {installed}; {pyproject.parent} "
+                f"holds no {package!r} package. If this is the wrong package, set "
+                "[tool.modulith] package in pyproject.toml.",
+                err=True,
+            )
+        return
+
+    def sources(root: Path) -> dict[Path, bytes]:
+        contents = {}
+        for path in source_files(root).files:
+            with suppress(OSError):
+                contents[path.relative_to(root)] = path.read_bytes()
+        return contents
+
+    if working.resolve() != installed.resolve() and sources(working) != sources(installed):
+        typer.echo(
+            f"warning: this checks the installed copy in {installed}, which differs from "
+            f"{working}. Run `pip install -e .` to check your working tree.",
+            err=True,
+        )
+
+
+def _settle_package_or_exit() -> str:
+    """The application package, from the settings or else from ``[project].name``."""
+    try:
+        package: str | None = _runtime.explicit_settings().get("package")
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    if package is None:
+        package = _detect_from_pyproject_name()
+        if package is None:
+            where = (
+                "There is no pyproject.toml here or above: run this in your project's "
+                "directory, or set the MODULITH_PACKAGE environment variable."
+                if _find_pyproject() is None
+                else "Set [tool.modulith].package or [project].name in pyproject.toml, "
+                "or the MODULITH_PACKAGE environment variable."
+            )
+            typer.echo(f"error: could not determine the application package. {where}", err=True)
+            raise typer.Exit(code=1)
+        _runtime.configure(package=package)
+    return package
+
+
+def _resolve_configuration_or_exit() -> Configuration:
+    """The configuration a bootstrap would use, with what the package configures."""
+    package = _settle_package_or_exit()
+    try:
+        _runtime.import_application_package(package)
+        return load_configuration(**_runtime._config_overrides)
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _use_process_topology() -> None:
+    """Resolve configuration as the workers do, whatever topology the app sets."""
+    _mute_broker_default_announcements()
+    _runtime.configure(topology="processes")
 
 
 def _ensure_bootstrapped_or_exit() -> Runtime:
@@ -236,145 +312,87 @@ def _ensure_bootstrapped_or_exit() -> Runtime:
     """
     try:
         _runtime.ensure_bootstrapped()
-    except Exception as exc:
-        message = bootstrap_failure(exc)
-        if message is None:
-            raise
-        typer.echo(f"error: {message}", err=True)
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
     return _runtime
-
-
-def _run_against_database(coro: Coroutine[Any, Any, _T]) -> _T:
-    """``asyncio.run`` for a command that reads or writes a broker or outbox
-    store, exiting 1 when that store's server cannot be reached."""
-    try:
-        return asyncio.run(coro)
-    except Exception as exc:
-        failure = _store_failure(exc)
-        if failure is None:
-            raise
-        typer.echo(f"error: {failure}", err=True)
-        raise typer.Exit(code=1) from None
-
-
-# Frames on the stack only while a connection is being opened: SQLAlchemy's
-# pool runs the driver's connect and the dialect's first queries in __connect.
-_CONNECTING_FRAMES = frozenset(
-    {
-        ("sqlalchemy.pool.base", "__connect"),
-        ("redis.asyncio.connection", "connect"),
-        ("redis.asyncio.connection", "make_connection"),
-    }
-)
-
-
-# The packages besides the standard library whose frames make up opening a
-# connection: SQLAlchemy, the database drivers the extras install, Redis and
-# modulith.
-_CONNECTING_PACKAGES = {
-    "sqlalchemy",
-    "asyncpg",
-    "aiomysql",
-    "asyncmy",
-    "pymysql",
-    "cryptography",
-    "aiosqlite",
-    "psycopg",
-    "redis",
-    "modulith",
-}
-
-
-def _runs_application_code(frames: list[tuple[str, str]]) -> bool:
-    """Whether the application's code ran: a listener SQLAlchemy dispatched
-    belongs to none of ``_CONNECTING_PACKAGES``, as when the application's
-    ``connect`` listener runs SQL that fails in the driver, or the innermost
-    frame outside the standard library does, as when its ``connect`` or
-    ``do_connect`` listener raises, however SQLAlchemy calls it. A refused
-    connection raises in the driver, even through a package that wraps the
-    driver's connect function, as instrumentation libraries do."""
-    dispatching = False
-    for module, _ in frames:
-        package = module.partition(".")[0]
-        if package in sys.stdlib_module_names:
-            continue
-        if module.startswith("sqlalchemy.event."):
-            dispatching = True
-        # SQLAlchemy may wrap a listener in a helper of its own (once=True).
-        elif not module.startswith("sqlalchemy.util."):
-            if dispatching and package not in _CONNECTING_PACKAGES:
-                return True
-            dispatching = False
-    for module, _ in reversed(frames):
-        package = module.partition(".")[0]
-        if package not in sys.stdlib_module_names:
-            return package not in _CONNECTING_PACKAGES
-    return False
-
-
-_SQLITE_LOCKED_HINT = (
-    "Another process holds its write lock past the busy wait; retry once it is done, "
-    "or stop that process."
-)
-
-
-def _store_failure(exc: Exception) -> str | None:
-    """One line for a store whose tables were never created, may not be read by
-    the configured user, or whose server could not be reached, or None for any
-    other error, such as a modulith bug, whose traceback stays.
-
-    Reaching the server means opening a connection, so only an error raised
-    by a library while one is being opened counts: a refused or failed
-    connect, a URL query option the driver rejects (asyncpg raises
-    TypeError), or a failure in the dialect's first queries. An error raised
-    in the application's own code, such as a ``connect`` or ``do_connect``
-    listener SQLAlchemy runs, is the application's.
-    A SQLite lock held past the busy wait is an operational condition too.
-    """
-    from .adapters.db_broker import _is_sqlite_locked
-
-    # SQLAlchemy appends the statement and a link on lines of their own.
-    message = _redact_urls(str(exc)).partition("\n")[0]
-    detail = f"{type(exc).__name__}: {message}"
-    if _is_missing_table(exc):
-        return (
-            f"the database is missing a table: {detail}. Create the tables with "
-            "`modulith migrate` (pass --url when this is not the outbox_url database)."
-        )
-    if _is_access_denied(exc):
-        return (
-            f"the database refused access: {detail}. Grant the configured user access "
-            "to the tables `modulith migrate` created."
-        )
-    # The SHM broker's store raises sqlite3's own error, the others SQLAlchemy's.
-    if (isinstance(exc, sqlite3.OperationalError) and "is locked" in str(exc)) or (
-        isinstance(exc, _with_sqlalchemy_errors()) and _is_sqlite_locked(exc)
-    ):
-        return f"the database is locked: {detail}. {_SQLITE_LOCKED_HINT}"
-    frames = _traceback_frames(exc)
-    connecting = next((i for i, frame in enumerate(frames) if frame in _CONNECTING_FRAMES), None)
-    if (
-        connecting is None
-        or _is_modulith_module(frames[-1][0])
-        or _runs_application_code(frames[connecting:])
-    ):
-        return None
-    modules = [module for module, _ in frames]
-    if (
-        isinstance(exc, TypeError)
-        and "'sslmode'" in str(exc)
-        and any("asyncpg" in m for m in modules)
-    ):
-        detail += " (asyncpg takes ssl=require in the URL, not sslmode=require)"
-    server = "Redis" if any(m.startswith("redis.") for m in modules) else "the database"
-    return f"could not reach {server}: {detail}"
 
 
 def _package_from_app_module(app_module: str) -> str:
     """Infer the root package from ``package.module:app`` CLI syntax."""
     module_path = app_module.partition(":")[0]
     return module_path.split(".", 1)[0]
+
+
+def _configured_topology(app_module: str) -> str:
+    """The configured topology, exiting 1 when the configuration cannot start the app.
+
+    Under the process topology ``_inspect_application`` checks the complete
+    configuration, in the child that imports the application.
+    """
+    try:
+        settings = _runtime.explicit_settings()
+        topology = settings.get("topology", "single")
+        if topology == "single":
+            try:
+                load_configuration()
+            except ConfigurationError:
+                # The application package may configure what is missing.
+                package = settings.get("package") or _package_from_app_module(app_module)
+                _runtime.import_application_package(package)
+                load_configuration(**_runtime._config_overrides)
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    return str(topology)
+
+
+def _find_module(dotted: str) -> ModuleSpec | None:
+    """The spec of ``dotted`` as a worker started here would resolve it.
+
+    ``importlib.util.find_spec`` would import every parent package, and this
+    process imports no application module (see ``modulith._inspect``).
+    """
+    top, *rest = dotted.split(".")
+    try:
+        # "" is the working directory, which `python -m` puts first and a
+        # console script leaves out. The second lookup covers an editable
+        # install, whose finder is not the path finder.
+        spec = PathFinder.find_spec(top, ["", *sys.path]) or importlib.util.find_spec(top)
+    except ValueError:  # already imported, without a spec
+        return None
+    for part in rest:
+        if spec is None or spec.submodule_search_locations is None:
+            return None
+        # The bare name: a dotted one needs its parent in sys.modules.
+        spec = PathFinder.find_spec(part, spec.submodule_search_locations)
+    return spec
+
+
+def _exit_if_above_the_project(app_module: str) -> None:
+    """Exit 1 when the command was started in the directory above the project.
+
+    A project directory that shares its package's name (``modulith init shop``
+    writes ``shop/shop``) imports from there as a namespace package whose only
+    module is the real package, so the process topology would serve a
+    deployment that answers 404 to everything.
+    """
+    module_path = app_module.partition(":")[0]
+    top = _package_from_app_module(app_module)
+    if not top or _find_pyproject() is not None or _find_module(module_path) is not None:
+        return
+    spec = _find_module(top)
+    if spec is None or spec.origin is not None:
+        return  # not found at all, or a package with an __init__.py
+    for location in spec.submodule_search_locations or ():
+        if Path(location, "pyproject.toml").is_file():
+            typer.echo(
+                f"error: there is no module {module_path!r}, and no pyproject.toml here or "
+                f"above: {location} is a project directory, not the package {top!r}. Run this "
+                "command in that directory",
+                err=True,
+            )
+            raise typer.Exit(code=1)
 
 
 def _configure_process_runtime(app_module: str) -> str:
@@ -386,95 +404,110 @@ def _configure_process_runtime(app_module: str) -> str:
     reads ``app_module`` again, so silence here would launch a different app's
     workers on a typo'd argument.
     """
+    _runtime.configure(topology="processes")
     try:
-        resolved = load_configuration(topology="processes")
+        configured = _runtime.explicit_settings().get("package")
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
+    module_path = app_module.partition(":")[0]
     implied = _package_from_app_module(app_module)
-    overrides: dict[str, Any] = {"topology": "processes"}
-    if resolved.package is None:
+    if configured is None:
         if not implied:
             typer.echo(
-                f"error: invalid app module {app_module!r}: expected 'package.module:app'",
+                f"invalid app module {app_module!r}: expected 'package.module:app'",
                 err=True,
             )
             raise typer.Exit(code=1)
-        overrides["package"] = implied
-    elif implied and implied != resolved.package:
+        _runtime.configure(package=implied)
+    elif implied and not f"{module_path}.".startswith(f"{configured}."):
         typer.echo(
             f"warning: app module {app_module!r} implies package {implied!r}, but the "
-            f"configured package is {resolved.package!r} — the process topology runs "
+            f"configured package is {configured!r} — the process topology runs "
             "the configured package's modules and ignores the app-module argument",
             err=True,
         )
-    _runtime.configure(**overrides)
-    return resolved.package or implied
+    return configured or implied
 
 
-@contextmanager
-def _unwinding_on_sigterm() -> Iterator[None]:
-    """Leave the ``with`` block, cleanup included, before SIGTERM ends this
-    process, which by default it does on the spot."""
-    received = False
+class _Inspection(NamedTuple):
+    """What ``modulith._inspect`` reports about an application."""
 
-    def unwind(signum: int, _frame: object) -> NoReturn:
-        nonlocal received
-        received = True
-        raise SystemExit(128 + signum)
+    modules: list[str]
+    # Event type name -> the modules that consume it; None when that is unknown.
+    consumers: dict[str, list[str]] | None
+    # The ``configure()`` values the application package ended up with.
+    configured: dict[str, Any]
 
-    previous = signal.signal(signal.SIGTERM, unwind)
+
+def _run_inspection(*arguments: str) -> int:
+    """Run ``modulith._inspect``, relaying its stderr, and return its exit code."""
+    child = subprocess.Popen(
+        [sys.executable, "-m", "modulith._inspect", *arguments],
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry),
+            "PYTHONIOENCODING": "utf-8",
+        },
+    )
     try:
-        yield
+        assert child.stderr is not None  # stderr=PIPE
+        for line in child.stderr:
+            typer.echo(line, err=True, nl=False)
+        return child.wait()
     finally:
-        signal.signal(signal.SIGTERM, previous)
-        if received:
-            signal.raise_signal(signal.SIGTERM)
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+def _find_app(package: str) -> str | None:
+    """The module that holds the app by the documented layout, or else beside pyproject.toml."""
+    for name in (f"{package}.main", f"{package}.app"):
+        if _find_module(name) is not None:
+            return name
+    pyproject = _find_pyproject()
+    root = pyproject.parent if pyproject is not None else Path.cwd()
+    return next((name for name in ("main", "app") if (root / f"{name}.py").is_file()), None)
+
+
+def _warn_about_app(package: str, module: str = "") -> None:
+    """Report what the workers of ``package``, or of one ``module``, lack of the app,
+    as ``modulith run --topology processes`` does for the app it is given."""
+    main = _find_app(package)
+    if main is not None:
+        _run_inspection("--app", package, module, f"{main}:app")
+        return
+    typer.echo(
+        f"note: there is no {package}.main:app to check. What the application sets up for its "
+        "modules elsewhere (a login check, middleware, exception handlers) runs in no worker",
+        err=True,
+    )
 
 
 def _inspect_application(
     package: str, *, app_module: str, log_level: str, verify_warn: bool, isolate: str | None
-) -> tuple[list[str], dict[str, list[str]]]:
-    """Bootstrap the application in a subprocess and return its module names,
-    with the modules that consume each event type (see ``modulith._inspect``).
+) -> _Inspection:
+    """Bootstrap the application in a subprocess and return what it found.
 
     The supervisor never imports an application module (see
     ``modulith._inspect``), so the import-time checks that used to fail its own
     bootstrap run in this child, before any worker starts. The child's stderr
     is relayed line by line as it arrives, so a slow import shows its progress
     and a failure keeps its message. It gets this process's ``sys.path``,
-    which is how it finds the package the CLI made importable. It ends with
-    this process, on SIGTERM too. A failed
-    bootstrap exits with the child's code, and a child that exits 0 without
-    its report, as after ``sys.exit()`` in a module's import code, with 1.
+    which is how it finds the package the CLI made importable. A failed
+    bootstrap exits with the child's code.
     """
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
-    with _unwinding_on_sigterm(), tempfile.TemporaryDirectory() as scratch:
+    with tempfile.TemporaryDirectory() as scratch:
         out = Path(scratch) / "modules.json"
-        command = [
-            sys.executable,
-            "-m",
-            "modulith._inspect",
-            package,
-            log_level,
-            "1" if verify_warn else "0",
-            isolate or "",
-            app_module,
-            str(out),
-        ]
-        child = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env
+        code = _run_inspection(
+            package, log_level, "1" if verify_warn else "0", isolate or "", app_module, str(out)
         )
-        try:
-            assert child.stderr is not None  # stderr=PIPE
-            for line in child.stderr:
-                typer.echo(line, err=True, nl=False)
-            code = child.wait()
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait()
         if code != 0:
             if code < 0:
                 typer.echo(
@@ -482,15 +515,15 @@ def _inspect_application(
                     err=True,
                 )
             raise typer.Exit(code=code if code > 0 else 1)
-        if not out.exists():
+        if not out.is_file():
             typer.echo(
-                f"error: inspecting package {package!r} exited 0 before it reported its "
-                "modules: does a module call sys.exit() when imported?",
+                f"error: inspecting package {package!r} ended without a report: something it "
+                "imports ends the process, for example with os._exit(0)",
                 err=True,
             )
             raise typer.Exit(code=1)
         report = json.loads(out.read_text(encoding="utf-8"))
-    return report["modules"], report["consumers"]
+    return _Inspection(**report)
 
 
 def _prefer_sibling_uvicorn() -> None:
@@ -514,6 +547,25 @@ def _prefer_sibling_uvicorn() -> None:
     # Scripts\uvicorn.exe is found by the same bare name as the POSIX script.
     if bindir and shutil.which("uvicorn", path=bindir):
         os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", os.defpath)
+
+
+def _export_project_root() -> list[str]:
+    """Make the project importable for uvicorn too, and watched by its reloader.
+
+    uvicorn is a new interpreter: it imports from the working directory, not
+    from this process's ``sys.path``, so an app started from a directory inside
+    the project would not be found. ``PYTHONPATH`` keeps the working directory
+    first, which ``--app-dir`` would replace. Returns the extra ``--reload``
+    arguments, empty when the working directory is the project's root.
+    """
+    pyproject = _find_pyproject()
+    if pyproject is None or pyproject.parent == Path.cwd():
+        return []
+    root = str(pyproject.parent)
+    inherited = os.environ.get("PYTHONPATH", "")
+    if root not in inherited.split(os.pathsep):
+        os.environ["PYTHONPATH"] = f"{root}{os.pathsep}{inherited}" if inherited else root
+    return ["--reload-dir", root]
 
 
 def _exec_uvicorn(argv: list[str]) -> None:
@@ -543,6 +595,12 @@ _TOPOLOGIES = ("single", "processes")
 _T = TypeVar("_T")
 
 
+def _echo_json(document: object) -> None:
+    """Print *document* as the one JSON document a ``--json`` command writes to stdout."""
+    # ASCII, so it survives a stdout that is not UTF-8.
+    typer.echo(json.dumps(document, indent=2, default=str))
+
+
 def _validate_topology(topology: str) -> None:
     """Reject anything outside the two supported topologies.
 
@@ -551,26 +609,10 @@ def _validate_topology(topology: str) -> None:
     """
     if topology not in _TOPOLOGIES:
         typer.echo(
-            f"error: invalid --topology {topology!r}: expected 'single' or 'processes'",
+            f"invalid --topology {topology!r}: expected 'single' or 'processes'",
             err=True,
         )
         raise typer.Exit(code=1)
-
-
-def _validate_ports(port: int, worker_port_base: int | None) -> None:
-    """Exit 1 unless ``--port`` is a TCP port or 0 (any free port, which
-    uvicorn logs) and ``--worker-port-base``, when given, a TCP port."""
-    for flag, value, lowest in (("--port", port, 0), ("--worker-port-base", worker_port_base, 1)):
-        if value is not None and not lowest <= value <= 65535:
-            typer.echo(f"error: {flag} must be from {lowest} to 65535, got {value}", err=True)
-            raise typer.Exit(code=1)
-
-
-def _warn_process_only_flags(flags: dict[str, object]) -> None:
-    """Warn about each flag set that only the process topology reads."""
-    for flag, value in flags.items():
-        if value is not None:
-            typer.echo(f"warning: {flag} is ignored outside --topology processes", err=True)
 
 
 _LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
@@ -593,7 +635,7 @@ def _configure_cli_logging(log_level: str) -> str:
     level = log_level.strip().lower()
     if level not in _LOG_LEVELS:
         typer.echo(
-            f"error: invalid --log-level {log_level!r}: expected one of {', '.join(_LOG_LEVELS)}",
+            f"invalid --log-level {log_level!r}: expected one of {', '.join(_LOG_LEVELS)}",
             err=True,
         )
         raise typer.Exit(code=1)
@@ -606,74 +648,31 @@ def _configure_cli_logging(log_level: str) -> str:
 
 
 def _validate_app_module(app_module: str) -> None:
-    """Reject empty app-module arguments with a clean CLI error."""
-    if not app_module.strip():
-        typer.echo(
-            f"error: invalid app module {app_module!r}: expected 'package.module:app'",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-
-
-@contextmanager
-def _modulith_errors_only() -> Iterator[None]:
-    """Keep modulith's lines below ERROR out of the log while this process
-    resolves the configuration: the one that runs the application resolves it
-    again, and logs them."""
-    modulith_logger = logging.getLogger("modulith")
-    previous_level = modulith_logger.level
-    modulith_logger.setLevel(logging.ERROR)
-    try:
-        yield
-    finally:
-        modulith_logger.setLevel(previous_level)
-
-
-def _configured_topology() -> str:
-    """The configured topology, exiting 1 on an invalid configuration."""
-    try:
-        with _modulith_errors_only():
-            return load_configuration().topology
-    except ConfigurationError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1) from None
-
-
-def _check_single_process_launch(app_module: str, host: str, port: int) -> None:
-    """Exit 1 for what uvicorn reports without a way out: an app argument with
-    no attribute, on which its reloader waits for ever, and a busy port."""
-    from .supervisor import _port_in_use_error, _proxy_port_in_use
-
-    module, _, attribute = app_module.partition(":")
-    if not module or not attribute:
-        example = f"{_package_from_app_module(app_module) or 'package'}.main:app"
-        typer.echo(
-            f"error: invalid app module {app_module!r}: expected 'package.module:app', "
-            f"such as {example!r}",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-    if _proxy_port_in_use(host, port):
-        typer.echo(f"error: {_port_in_use_error(port)}", err=True)
-        raise typer.Exit(code=1)
-
-
-def _app_dir_from_below(app_module: str) -> str | None:
-    """The folder of the pyproject.toml above when the app is there and not in
-    the working directory, the only place uvicorn looks."""
-    pyproject = _find_pyproject()
-    top = _package_from_app_module(app_module)
-
-    def holds_app(folder: Path) -> bool:
-        return (folder / top).is_dir() or (folder / f"{top}.py").is_file()
-
-    if pyproject is None or holds_app(Path.cwd()) or not holds_app(pyproject.parent):
-        return None
-    return str(pyproject.parent)
+    """Reject an app module uvicorn cannot import, before its reloader waits on it forever."""
+    module, _, attribute = app_module.strip().partition(":")
+    if module and attribute:
+        return
+    example = ""
+    if module:
+        example = f", such as {module if '.' in module else f'{module}.main'}:app"
+    typer.echo(
+        f"invalid app module {app_module!r}: expected 'package.module:app'{example}",
+        err=True,
+    )
+    raise typer.Exit(code=1)
 
 
 _DURATION_RE = re.compile(r"^(\d+)([dhms])$")
 _DURATION_UNIT = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
+
+
+def _warn_process_only_option(option: str, instead: str = "") -> None:
+    """Say that a given option has no effect under the single topology."""
+    typer.echo(
+        f"warning: {option} applies to --topology processes only and is ignored: the single "
+        f"topology runs the whole app in one process{instead}",
+        err=True,
+    )
 
 
 def _parse_duration(text: str) -> timedelta:
@@ -691,18 +690,67 @@ def _parse_duration(text: str) -> timedelta:
     amount = int(match.group(1))
     unit = _DURATION_UNIT[match.group(2)]
     try:
-        return timedelta(**{unit: amount})
+        duration = timedelta(**{unit: amount})
+        # Every caller subtracts it from the present, which has to be a date too.
+        datetime.now(UTC) - duration
     except OverflowError:
         # A syntactically-valid but astronomically-large count overflows the C
         # int backing timedelta. OverflowError is not a ValueError, so re-raise
         # as one to honor this function's clean-CLI-error contract.
         raise ValueError(f"duration {text!r} is too large") from None
+    return duration
 
 
-def _print_violations(violations: list[Violation]) -> None:
+def _from_cwd(rt: Runtime, text: str) -> str:
+    """*text* with the paths of source files as they open from the working directory.
+
+    Violations carry paths relative to the directory holding the application
+    package, which is ``src/`` in a ``src`` layout.
+    """
+    assert rt.config is not None and rt.config.package is not None
+    package_dir = verifier._package_dir(rt.config.package)
+    if package_dir is None:
+        return text
+    source_root = package_dir.resolve().parents[rt.config.package.count(".")]
+
+    def shown(match: re.Match[str]) -> str:
+        path = source_root / match[0]
+        if not path.exists():
+            return match[0]
+        cwd = Path.cwd()
+        return (path.relative_to(cwd) if path.is_relative_to(cwd) else path).as_posix()
+
+    return re.sub(r"\w+(?:/[\w.-]+)+", shown, text)
+
+
+def _violation_record(rt: Runtime, violation: Violation) -> dict[str, Any]:
+    """*violation* as ``verify --json`` prints it."""
+    location = _from_cwd(rt, violation.location or "")
+    file, _, line = location.rpartition(":")
+    has_line = bool(file) and line.isdigit()
+    return {
+        "rule": violation.rule,
+        "severity": violation.severity.value,
+        "module": violation.module,
+        "message": _from_cwd(rt, violation.message),
+        "file": (file if has_line else location) or None,
+        "line": int(line) if has_line else None,
+    }
+
+
+def _each_from_cwd(rt: Runtime, document: Any) -> Any:
+    """*document* with ``_from_cwd`` applied to every string in it."""
+    if isinstance(document, dict):
+        return {key: _each_from_cwd(rt, value) for key, value in document.items()}
+    if isinstance(document, list):
+        return [_each_from_cwd(rt, value) for value in document]
+    return _from_cwd(rt, document) if isinstance(document, str) else document
+
+
+def _print_violations(rt: Runtime, violations: list[Violation], coverage: str) -> None:
     """Print violations grouped by module, mirroring Spring Modulith's report."""
     if not violations:
-        typer.echo("✓ no boundary violations")
+        typer.echo(f"✓ no boundary violations {coverage}")
         return
 
     by_module: dict[str, list[Violation]] = defaultdict(list)
@@ -714,14 +762,70 @@ def _print_violations(violations: list[Violation]) -> None:
         for v in by_module[module]:
             severity = v.severity.value.upper()
             location = f"  ({v.location})" if v.location else ""
-            typer.echo(f"  [{severity}] {v.rule}: {v.message}{location}")
+            typer.echo(_from_cwd(rt, f"  [{severity}] {v.rule}: {v.message}{location}"))
 
     errors = sum(1 for v in violations if v.severity is ViolationSeverity.ERROR)
     warnings = len(violations) - errors
-    typer.echo(f"\n{errors} error(s), {warnings} warning(s)")
+    typer.echo(f"\n{errors} error(s), {warnings} warning(s) {coverage}")
 
 
-def _write_baseline_or_exit(baseline: Path, violations: list[Violation]) -> None:
+def _coverage(rt: Runtime) -> dict[str, Any]:
+    """What the boundary check read, and what it did not."""
+    scans = [scan_module(module) for module in rt.modules]
+    left_out = [name for scan in scans for name in scan.skipped]
+    left_out += [file.location for scan in scans for file in scan.unreadable]
+    return {
+        "modules": len(scans),
+        "files": sum(len(scan.files) for scan in scans),
+        "not_checked": [_from_cwd(rt, name) for name in left_out],
+    }
+
+
+def _coverage_text(coverage: dict[str, Any], baselined: int | None) -> str:
+    """``(4 modules, 12 files)``, and what was not read or is in the baseline."""
+    modules, files, left_out = coverage.values()
+    text = "1 module" if modules == 1 else f"{modules} modules"
+    text += ", 1 file" if files == 1 else f", {files} files"
+    if left_out:
+        more = f" and {len(left_out) - 5} more" if len(left_out) > 5 else ""
+        text += f"; not checked: {', '.join(left_out[:5])}{more}"
+    return (
+        f"({text})" if baselined is None else f"beyond the baseline ({text}; {baselined} baselined)"
+    )
+
+
+def _exit_without_modules(rt: Runtime) -> NoReturn:
+    """A check of zero modules is a misconfiguration, never a clean result."""
+    assert rt.config is not None and rt.config.package is not None
+    directory = verifier._package_dir(rt.config.package)
+    found = [] if directory is None else sorted(directory.iterdir())
+    names = [f"{path.name}/" for path in found if path.is_dir() and path.name[0] not in "._"]
+    names += [path.name for path in found if path.suffix == ".py" and path.name != "__init__.py"]
+    typer.echo(
+        f"error: package {rt.config.package!r} ({directory}) has no modules, so there is "
+        "nothing to check. A module is a directory with an __init__.py inside the package; "
+        f"found {', '.join(names) or 'none'}. If this is the wrong package, set "
+        "[tool.modulith] package in pyproject.toml.",
+        err=True,
+    )
+    raise typer.Exit(code=1)
+
+
+def _baseline_path(baseline: Path | None) -> Path:
+    """The ratchet baseline to use: *baseline*, else the default file name in the
+    working directory or, when it is not there, beside pyproject.toml."""
+    default = Path(".modulith-baseline.json")
+    if baseline is not None or default.exists():
+        return baseline or default
+    pyproject = _find_pyproject()
+    if pyproject is None or pyproject.parent == Path.cwd():
+        return default
+    return pyproject.parent / default
+
+
+def _write_baseline_or_exit(
+    baseline: Path, violations: list[Violation], *, to_stderr: bool
+) -> None:
     """Record the current violation set as the accepted ratchet baseline.
 
     A --baseline path in a nonexistent directory (or otherwise unwritable)
@@ -737,36 +841,14 @@ def _write_baseline_or_exit(baseline: Path, violations: list[Violation]) -> None
             err=True,
         )
         raise typer.Exit(code=1) from None
-    typer.echo(f"baseline updated: {len(violations)} violation(s) recorded in {baseline}")
+    typer.echo(
+        f"baseline updated: {len(violations)} violation(s) recorded in {baseline}", err=to_stderr
+    )
 
 
 def _collect_violations(rt: Runtime) -> list[Violation]:
     """Aggregate every boundary rule: plugin verify hooks + cycle detection."""
     return verifier.collect_violations(rt.modules, rt.plugin_manager)
-
-
-def _warn_if_no_modules(rt: Runtime) -> None:
-    """Warn on stderr that a check found no module to inspect.
-
-    Every rule passes vacuously over zero modules, so a clean verdict would
-    otherwise read as a real one.
-    """
-    if rt.modules:
-        return
-    cfg = rt.config
-    assert cfg is not None  # bootstrapped
-    if not cfg.auto_discover:
-        reason = (
-            "auto_discover is off; set [tool.modulith].auto_discover = true "
-            "or MODULITH_AUTO_DISCOVER=1"
-        )
-    else:
-        reason = "modules are its subpackages, not single-file or _private ones"
-    typer.echo(
-        f"warning: no modules discovered under {cfg.package!r} ({reason}) — "
-        "the boundary checks had nothing to inspect",
-        err=True,
-    )
 
 
 def _echo_violation_warnings(violations: list[Violation]) -> None:
@@ -780,10 +862,8 @@ def _echo_violation_warnings(violations: list[Violation]) -> None:
     )
     for v in violations:
         location = f" ({v.location})" if v.location else ""
-        typer.echo(
-            f"  [{v.severity.value.upper()}] {v.module}: {v.rule}: {v.message}{location}",
-            err=True,
-        )
+        line = f"  [{v.severity.value.upper()}] {v.module}: {v.rule}: {v.message}{location}"
+        typer.echo(_from_cwd(_runtime, line), err=True)
 
 
 def _echo_dev_verify_warnings(app_module: str) -> None:
@@ -792,38 +872,28 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
     Implements SPEC §3.2's "warnings in dev, hard checks via `modulith
     verify` in CI": bootstrap the runtime (deriving the package from
     ``app_module`` when nothing is configured), print the discovered module
-    list, and echo any boundary violations as warnings, with the listeners in
-    files nothing imports. Never fatal — a dev server must start even when
-    the project is half-configured, so every failure here downgrades to a note
-    on stderr. A module that fails to import is named with its error and line;
-    its traceback is left to the server, which imports it again.
+    list, and echo any boundary violations as warnings. Never fatal — a dev
+    server must start even when the project is half-configured, so every
+    failure here downgrades to a note on stderr.
     """
     added_package = False
-    discovery_logger = logging.getLogger("modulith.discovery")
-    previous_level = discovery_logger.level
-    discovery_logger.setLevel(logging.CRITICAL)
     try:
         added_package = _configure_dev_package(app_module)
+        if not _runtime._bootstrapped:
+            _runtime.configure(auto_discover=True)
         _runtime.ensure_bootstrapped()
         modules = _runtime.modules
         violations = _collect_violations(_runtime)
-        unimported = unimported_listeners(_runtime)
-    except (Exception, SystemExit) as exc:  # dev-time signal only — never block the server
-        reason = str(exc)
-        if isinstance(exc, SystemExit):
-            reason = _exited_on_import(exc, _package_from_app_module(app_module))
+    except Exception as exc:  # dev-time signal only — never block the server
         if added_package:
             # Leave the (un-bootstrapped) runtime as we found it.
             _runtime._config_overrides.pop("package", None)
-        typer.echo(f"modulith: boundary check skipped ({reason})", err=True)
+        _runtime._config_overrides.pop("auto_discover", None)
+        typer.echo(f"modulith: boundary check skipped ({exc})", err=True)
         return
-    finally:
-        discovery_logger.setLevel(previous_level)
     names = ", ".join(sorted(m.name for m in modules)) or "(none discovered)"
     typer.echo(f"modulith: discovered modules: {names}")
     _echo_violation_warnings(violations)
-    for line in unimported:
-        typer.echo(f"modulith: {line}", err=True)
 
 
 def _configure_dev_package(app_module: str) -> bool:
@@ -834,8 +904,7 @@ def _configure_dev_package(app_module: str) -> bool:
     """
     if _runtime._bootstrapped:
         return False
-    resolved = load_configuration(**_runtime._config_overrides)
-    if resolved.package is not None:
+    if _runtime.explicit_settings().get("package") is not None:
         return False
     pkg = _package_from_app_module(app_module)
     if not pkg:
@@ -899,7 +968,11 @@ def _require_outbox_store() -> None:
 
 def _run_outbox_command(coro: Coroutine[Any, Any, _T]) -> _T:
     """``asyncio.run`` for an outbox command, closing the engine built from
-    ``outbox_url`` on the same loop, where its pooled connections were opened."""
+    ``outbox_url`` on the same loop, where its pooled connections were opened.
+
+    A database it cannot use is reported in one line, exit 1.
+    """
+    store = outbox._store
 
     async def run() -> _T:
         try:
@@ -907,7 +980,37 @@ def _run_outbox_command(coro: Coroutine[Any, Any, _T]) -> _T:
         finally:
             await outbox.shutdown()
 
-    return _run_against_database(run())
+    try:
+        return asyncio.run(run())
+    except Exception as exc:
+        failure = outbox_failure(store, exc)
+        if failure is None:
+            raise
+        typer.echo(f"error: {failure}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _echo_outbox_database(as_json: bool = False) -> None:
+    """Name the database a command is about to change."""
+    typer.echo(f"outbox database: {store_location(outbox._store)}", err=as_json)
+
+
+def _echo_publications(
+    publications: list[EventPublication],
+    *,
+    kind: str,
+    as_json: bool,
+    line: Callable[[EventPublication], str] = publication_line,
+) -> None:
+    """Print a list command's result: a count and one line each, or one JSON document."""
+    if as_json:
+        _echo_json({"publications": [publication_record(p) for p in publications]})
+    elif not publications:
+        typer.echo(f"no {kind} publications")
+    else:
+        typer.echo(f"{len(publications)} {kind} publication(s):")
+        for publication in publications:
+            typer.echo(line(publication))
 
 
 def _parse_workers_json(workers_json: str) -> dict[str, Any]:
@@ -1057,6 +1160,55 @@ async def _warn_about_retired_groups(rt: Runtime, scheme: str, derived: set[str]
         )
 
 
+# How often `dev` looks for a changed source file under the process topology.
+_RELOAD_POLL_SECONDS = 1.0
+
+
+class _SourceFiles:
+    """The project's Python files as they were last accepted, to notice an edit.
+
+    The project is the directory of the nearest pyproject.toml, else the working
+    directory. Hidden directories, ``node_modules`` and virtual environments are
+    left out.
+    """
+
+    def __init__(self) -> None:
+        pyproject = _find_pyproject()
+        self.root = pyproject.parent if pyproject is not None else Path.cwd()
+        self._accepted = self._latest = self._modified()
+        self.last_change = ""
+
+    def _modified(self) -> dict[str, int]:
+        found: dict[str, int] = {}
+        for directory, subdirectories, files in os.walk(self.root):
+            subdirectories[:] = [
+                name
+                for name in subdirectories
+                if not name.startswith(".")
+                and name not in ("__pycache__", "node_modules")
+                and not os.path.exists(os.path.join(directory, name, "pyvenv.cfg"))
+            ]
+            for name in files:
+                if name.endswith(".py"):
+                    path = os.path.join(directory, name)
+                    with contextlib.suppress(OSError):  # deleted since it was listed
+                        found[path] = os.stat(path).st_mtime_ns
+        return found
+
+    def changed(self) -> bool:
+        """Whether a file was edited, added or removed since the last ``accept``."""
+        self._latest = self._modified()
+        difference = self._accepted.items() ^ self._latest.items()
+        if difference:
+            path = os.path.relpath(min(difference)[0], self.root)
+            self.last_change = f"{path} changed"
+        return bool(difference)
+
+    def accept(self) -> None:
+        """Take the files as they are now for the version that is about to start."""
+        self._accepted = self._modified()
+
+
 def _run_process_topology(
     *,
     app_module: str,
@@ -1068,6 +1220,8 @@ def _run_process_topology(
     verify_warn: bool = False,
     warn_default_state_dir: bool = False,
     worker_port_base: int | None = None,
+    reload: bool = False,
+    events: str | None = None,
 ) -> None:
     """Spin up the process topology: the workers + the supervisor and proxy.
 
@@ -1078,7 +1232,9 @@ def _run_process_topology(
     proxy on ``(host, port)``. This process itself imports no application
     module. Blocks until a shutdown signal arrives. With ``verify_warn``
     (``modulith dev``), the subprocess echoes boundary violations as non-fatal
-    warnings.
+    warnings. With ``reload``, a change to a Python file of the project stops
+    everything and starts again from the inspection. ``events`` is the
+    MODULITH_DEV_EVENTS of the workers, None for no event log.
 
     ``log_level`` is both this process's root log level (already installed by
     the caller) and the level forwarded to every worker subprocess, so one
@@ -1095,19 +1251,33 @@ def _run_process_topology(
     # guaranteed a package (explicit, or derived from app_module), so the
     # package-detection probe in _bootstrap_or_exit would re-read pyproject
     # and re-sweep the environment only to reach the same answer.
-    with _modulith_errors_only():
+    #
+    # The subprocess logs this configuration and its bootstrap, so below ERROR
+    # this process would only repeat those lines.
+    modulith_logger = logging.getLogger("modulith")
+    previous_level = modulith_logger.level
+    modulith_logger.setLevel(logging.ERROR)
+    sources = _SourceFiles() if reload else None
+    try:
         package = _configure_process_runtime(app_module)
-        names, consumers = _inspect_application(
+        inspect = functools.partial(
+            _inspect_application,
             package,
             app_module=app_module,
             log_level=log_level,
             verify_warn=verify_warn,
             isolate=isolate,
         )
+        found = inspect()
+        names = found.modules
+        # What the application package configured, which only the child imported.
+        _runtime.configure(**found.configured)
         # This process resolves configuration and brokers only: discovery
         # would import every module into the process that outlives them all.
         _runtime.configure(auto_discover=False)
         rt = _ensure_bootstrapped_or_exit()
+    finally:
+        modulith_logger.setLevel(previous_level)
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
 
@@ -1129,7 +1299,10 @@ def _run_process_topology(
     # one of its options from a UVICORN_-prefixed environment variable, so this
     # is how --log-level reaches them: filtered at the source in the worker
     # rather than in the supervisor after the bytes have already crossed a pipe.
-    worker_env: dict[str, str] = {"UVICORN_LOG_LEVEL": log_level}
+    # The supervisor reads a worker's output as UTF-8.
+    worker_env: dict[str, str] = {"UVICORN_LOG_LEVEL": log_level, "PYTHONIOENCODING": "utf-8"}
+    if events is not None:
+        worker_env["MODULITH_DEV_EVENTS"] = events
     if cfg.is_explicit("broker"):
         worker_env["MODULITH_BROKER"] = cfg.broker
     # Workers bind their outbox store from these; a value already in the
@@ -1197,7 +1370,7 @@ def _run_process_topology(
         "env": worker_env,
         "contracts_module": cfg.contracts_module,
         "own_process": list(cfg.own_process),
-        "consumers": consumers,
+        "consumers": found.consumers,
         "worker_port_base": (
             worker_port_base if worker_port_base is not None else cfg.worker_port_base
         ),
@@ -1210,46 +1383,96 @@ def _run_process_topology(
             err=True,
         )
 
-    try:
-        specs = derive_specs_from_config(config)
-    except ConfigurationError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1) from None
-    if not specs:
-        typer.echo("no modules discovered to run", err=True)
-        raise typer.Exit(code=1)
+    def specs_or_exit() -> list[WorkerSpec]:
+        try:
+            specs = derive_specs_from_config(config)
+        except ConfigurationError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=1) from None
+        if not specs:
+            typer.echo("no modules discovered to run", err=True)
+            raise typer.Exit(code=1)
+        return specs
 
-    layout = ", ".join(f"{s.module_name}:{s.port}" for s in specs)
-    typer.echo(
-        f"modulith → process topology: {len(specs)} worker(s) [{layout}], "
-        f"reverse proxy on http://{host}:{port}"
-    )
+    specs = specs_or_exit()
     from ._worker import consumer_group
 
     # Every discovered module counts, including ones --isolate leaves out of
     # this run (see _derived_consumer_groups).
-    derived = {consumer_group(name) for name in names}
+    derived: set[str] | None = {consumer_group(name) for name in names}
 
-    async def supervise() -> None:
-        await _warn_about_retired_groups(rt, cfg.broker, derived)
-        await run_supervised(
-            specs,
-            host,
-            port,
-            actuator_mode=cfg.actuator_mode,
-            production=cfg.production,
-            liveness_timeout=cfg.worker_liveness_timeout_seconds,
+    async def supervise() -> bool:
+        """Serve until a shutdown signal, or until a source file changes: then True."""
+        if derived is not None:
+            await _warn_about_retired_groups(rt, cfg.broker, derived)
+        changed = asyncio.Event() if sources is not None else None
+
+        async def watch(sources: _SourceFiles, changed: asyncio.Event) -> None:
+            while not await asyncio.to_thread(sources.changed):
+                await asyncio.sleep(_RELOAD_POLL_SECONDS)
+            changed.set()
+
+        watching = asyncio.create_task(watch(sources, changed)) if sources and changed else None
+        try:
+            await run_supervised(
+                specs,
+                host,
+                port,
+                actuator_mode=cfg.actuator_mode,
+                production=cfg.production,
+                liveness_timeout=cfg.worker_liveness_timeout_seconds,
+                restart=changed,
+            )
+        finally:
+            if watching is not None:
+                watching.cancel()
+        return changed is not None and changed.is_set()
+
+    if sources is not None:
+        typer.echo(
+            f"modulith dev: a change to a Python file under {sources.root} restarts the workers"
         )
-
-    try:
-        asyncio.run(supervise())
-    except ConfigurationError as exc:
-        # Configuration resolved inside run_supervised (actuator mode, proxy
-        # tunables) is user error like any other: the documented contract is a
-        # one-line message and exit 1, never the exit-2 traceback reserved for
-        # internal bugs.
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1) from None
+    while True:
+        layout = ", ".join(
+            f"{s.module_name}:{s.port}"
+            + (f"-{s.port + s.worker_count - 1}" if s.worker_count > 1 else "")
+            for s in specs
+        )
+        typer.echo(
+            f"modulith → process topology: {sum(max(1, s.worker_count) for s in specs)} "
+            f"worker(s) [{layout}], "
+            f"reverse proxy on http://{host}:{port}"
+        )
+        try:
+            if not asyncio.run(supervise()):
+                return
+        except ConfigurationError as exc:
+            # Configuration resolved inside run_supervised (actuator mode, proxy
+            # tunables) is user error like any other: the documented contract is a
+            # one-line message and exit 1, never the exit-2 traceback reserved for
+            # internal bugs.
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=1) from None
+        assert sources is not None  # nothing else asks for another round
+        derived = None  # the retired groups were reported on the first
+        while True:
+            typer.echo(f"modulith dev: {sources.last_change}; restarting the workers")
+            sources.accept()
+            try:
+                latest = inspect()
+                config["modules"], config["consumers"] = latest.modules, latest.consumers
+                specs = specs_or_exit()
+                break
+            except typer.Exit:
+                typer.echo("modulith dev: not started; waiting for the next change", err=True)
+                while not sources.changed():
+                    time.sleep(_RELOAD_POLL_SECONDS)
+        if latest.configured != found.configured:
+            typer.echo(
+                "warning: the configure() values changed, and the supervisor still runs with "
+                "the earlier ones: stop `modulith dev` and start it again to apply them",
+                err=True,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1263,7 +1486,7 @@ def init(
     directory: Path | None = typer.Argument(
         None,
         help="Project directory; may exist, as `.` does, but must not hold a "
-        "pyproject.toml, NAME or tests (default: a new ./NAME)",
+        "pyproject.toml, NAME or tests (default: ./NAME, new or empty)",
     ),
     empty: bool = typer.Option(
         False, "--empty", help="Leave out the sample orders, payments and inventory modules."
@@ -1277,10 +1500,13 @@ def init(
         help="Create .venv with the dependencies: `uv sync` when uv is on PATH, else pip.",
     ),
     ci: str | None = typer.Option(
-        None, "--ci", help="Write a CI workflow running verify, pytest and ruff: github."
+        None,
+        "--ci",
+        help="Write a CI workflow running verify, pytest and ruff: github. It goes to the top "
+        "of the repository, also when the project is a directory in it.",
     ),
 ) -> None:
-    """Write a runnable starter project into a new ./NAME, or into DIRECTORY.
+    """Write a runnable starter project into ./NAME, or into DIRECTORY.
 
     The project is the quickstart example under your package name: three
     modules that talk through two events, a FastAPI app and its tests, with no
@@ -1288,9 +1514,11 @@ def init(
     .gitignore and the modupy skill in .claude/skills and .agents/skills,
     each kept as it is when it exists already. `modulith init myapp .` starts
     it in the current directory, such as a fresh repository. Nothing is
-    overwritten.
+    overwritten, and a project that cannot be written completely is removed
+    again.
     Exit codes: 0 on success, 1 when NAME cannot be the package name, a path
-    the project needs already exists, or `--install` fails.
+    the project needs already exists or cannot be written, or, with the project
+    in place, when the skill or `--install` fails.
     """
     from ._skill import NAME as SKILL
     from ._skill import _is_installed, install_skill
@@ -1299,7 +1527,6 @@ def init(
     if ci not in (None, "github"):
         typer.echo(f"error: --ci {ci!r} is not supported; the only choice is 'github'", err=True)
         raise typer.Exit(code=1)
-    through_uv = "UV" in os.environ  # set by `uv run` and `uvx`
     root = Path.cwd() / name if directory is None else directory
     skills_dirs = [root / ".claude" / "skills", root / ".agents" / "skills"] if skill else []
     try:
@@ -1317,64 +1544,100 @@ def init(
             name, root, existing_ok=directory is not None, empty=empty, github_ci=ci == "github"
         )
     except FileExistsError as exc:
-        taken = Path(os.path.relpath(exc.filename or exc.args[0]))
-        typer.echo(f"error: {taken} already exists; init never overwrites it", err=True)
-        if taken.name == "pyproject.toml":
-            command = "uvx --from 'modupy[cli]' modulith" if through_uv else "modulith"
-            typer.echo(
-                "init starts a new project, and that folder already is one. Start the new "
-                f"one outside it: `{command} init NAME{' --install' if through_uv else ''}`. "
-                "Or use modupy in the project that is there: set package under "
-                "[tool.modulith] to its package, then run "
-                f"`{'uv run ' if through_uv else ''}modulith add module NAME`.",
-                err=True,
-            )
+        taken = Path(exc.filename or exc.args[0])
+        typer.echo(
+            f"error: {_shown(taken)} already exists; init never overwrites it. "
+            + _init_elsewhere(name, root, taken),
+            err=True,
+        )
         raise typer.Exit(code=1) from None
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        typer.echo(f"error: {_unwritten(exc)}; no part of the project was kept", err=True)
+        raise typer.Exit(code=1) from None
+    except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(f"created {name} ({len(written)} file(s)):")
-    for rel in written:
-        typer.echo(f"  {rel}")
-    if ".gitignore" not in written:
-        typer.echo("kept the existing .gitignore; have it ignore .venv/ and .modulith-schemas.json")
+    project = [path.relative_to(root) for path in written if path.is_relative_to(root)]
+    typer.echo(f"created {name} ({len(project)} file(s)):")
+    for rel in project:
+        typer.echo(f"  {rel.as_posix()}")
+    if len(project) < len(written):
+        typer.echo(
+            f"created {_shown(written[-1])}, at the top of the repository: GitHub runs workflows "
+            "from nowhere else"
+        )
+    if root / ".gitignore" not in written:
+        typer.echo("kept the existing .gitignore; have it ignore .venv/")
     for skills_dir in kept:
-        where = os.path.relpath(skills_dir / SKILL)
+        where = _shown(skills_dir / SKILL)
         typer.echo(
             f"kept the existing modupy skill in {where}; `modulith skill install` updates it"
         )
+    skill_failed = False
     try:
         new = [skills_dir for skills_dir in skills_dirs if skills_dir not in kept]
-        for target, _ in install_skill(new) if new else []:
-            typer.echo(f"installed the modupy skill in {os.path.relpath(target)}")
+        for installed in install_skill(new) if new else []:
+            typer.echo(f"installed the modupy skill in {_shown(installed.path)}")
     except OSError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1) from None
-    cd = (
-        []
-        if root.resolve() == Path.cwd().resolve()
-        else [shlex.join(["cd", os.path.relpath(root)])]
-    )
+        skill_failed = True
+        typer.echo(
+            f"error: {_unwritten(exc)}; the project is written, without this skill", err=True
+        )
+    cd = _cd(root)
     if install:
         run, steps = _install_starter(root, requirements(), cd)
-    elif through_uv:
-        run, steps = "uv run ", [_UV_SYNC]
+    elif shutil.which("uv") and importlib.util.find_spec("pip") is None:
+        # Run through uvx, or from an environment uv made: there is no pip to call.
+        run, steps = "uv run ", ["uv sync"]
     else:
         run, steps = "", [shlex.join(["pip", "install", *requirements()])]
     steps = [
         *cd,
         *steps,
         f"{run}pytest",
-        f"{run}modulith dev {name}.main:app",
-        "  then open http://127.0.0.1:8000/docs",
+        f"{run}modulith dev {name}.main:app  # then open http://127.0.0.1:8000/docs",
         f"{run}modulith add module NAME  # a new module with its routes and a test",
     ]
-    if not skill:
+    if not skill or skill_failed:
         steps.append(f"{run}modulith skill install  # teaches AI coding assistants modupy")
     typer.echo("next:\n" + "".join(f"  {step}\n" for step in steps), nl=False)
+    if skill_failed:
+        raise typer.Exit(code=1)
 
 
-_UV_SYNC = "uv sync --extra test"
+def _cd(root: Path) -> list[str]:
+    """The step into ``root``; none when it is the current directory."""
+    if root.resolve() == Path.cwd().resolve():
+        return []
+    return [shlex.join(["cd", _shown(root)])]
+
+
+def _shown(path: Path) -> str:
+    """``path`` from the working directory, or whole when that is another Windows drive."""
+    try:
+        return os.path.relpath(path)
+    except ValueError:
+        return str(path)
+
+
+def _unwritten(exc: OSError) -> str:
+    """What a failed write says: the file, then why."""
+    return f"cannot write {exc.filename}: {exc.strerror}" if exc.filename else str(exc)
+
+
+def _init_elsewhere(name: str, root: Path, taken: Path) -> str:
+    """How to start the project although ``taken`` is in the way of ``root``."""
+    if ".github" in taken.parts:
+        return "To keep it, leave out `--ci`"
+    in_the_way = ("pyproject.toml", "__init__.py", name, f"{name}.py", "tests")
+    if taken == root and root.is_dir() and not any((root / rel).exists() for rel in in_the_way):
+        return (
+            f"To start the project in it: `{shlex.join(['modulith', 'init', name, _shown(root)])}`"
+        )
+    elsewhere = f"To start a new project in another directory: `modulith init {name} DIRECTORY`"
+    if taken == root and (root / "pyproject.toml").is_file():
+        return f"It holds a project already, so go on in it: `{_cd(root)[0]}`. {elsewhere}"
+    return elsewhere
 
 
 def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tuple[str, list[str]]:
@@ -1382,14 +1645,15 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
 
     Uses ``uv sync`` when uv is on PATH, else the venv module and pip. Returns
     the prefix that runs a tool in the environment (``uv run ``) and the step
-    that activates it, for the printed next steps. A failing command exits 1
-    and prints ``cd``, the step into ``root``, and the commands left to run;
-    the project files stay.
+    that activates it, for the printed next steps. A failing command exits 1,
+    and Ctrl-C ends it as it does any command; both print ``cd``, the step into
+    ``root``, and the commands left to run. The project files stay.
     """
     if shutil.which("uv"):
-        commands, run, steps = [_UV_SYNC.split()], "uv run ", []
+        commands, run, steps = [["uv", "sync"]], "uv run ", []
     else:
-        scripts = root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+        # Absolute: the commands run in ``root``, not in this process's directory.
+        scripts = root.absolute() / ".venv" / ("Scripts" if os.name == "nt" else "bin")
         commands = [
             [sys.executable, "-m", "venv", ".venv"],
             [str(scripts / "python"), "-m", "pip", "install", *requirements],
@@ -1400,14 +1664,17 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
         typer.echo(f"running: {shlex.join(command)}")
         try:
             subprocess.run(command, cwd=root, check=True)
-        except (OSError, subprocess.CalledProcessError) as exc:
+        except (OSError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
             left = [*cd, *(shlex.join(rest) for rest in commands[index:])]
+            reason = str(exc).rstrip(".") or "interrupted"
             typer.echo(
-                f"error: {str(exc).rstrip('.')}; the project is written, so install its "
+                f"error: {reason}; the project is written, so install its "
                 "dependencies yourself:\n" + "".join(f"  {step}\n" for step in left),
                 err=True,
                 nl=False,
             )
+            if isinstance(exc, KeyboardInterrupt):
+                raise
             raise typer.Exit(code=1) from None
     return run, steps
 
@@ -1416,7 +1683,17 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
 # modulith add — add code to a project
 # ---------------------------------------------------------------------------
 
-add_app = typer.Typer(help="Add code to a modupy project.")
+
+class _AddGroup(TyperGroup):
+    def resolve_command(self, ctx: Any, args: list[str]) -> Any:
+        if args[0] not in self.commands:
+            ctx.fail(
+                f"No such command {args[0]!r}. To add a module: `modulith add module {args[0]}`"
+            )
+        return super().resolve_command(ctx, args)
+
+
+add_app = typer.Typer(cls=_AddGroup, help="Add code to a modupy project.")
 app.add_typer(add_app, name="add")
 
 
@@ -1426,13 +1703,14 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
 
     Writes NAME/__init__.py and NAME/api.py in the application package, and
     tests/test_NAME.py, then mounts the router at /NAME in the package's
-    main.py when it builds `app = FastAPI(...)`. Imports no application code,
-    and overwrites nothing. Exit codes:
-    0 on success, also when main.py could not be changed (the lines to add are
-    printed), 1 when there is no project or package, NAME cannot be a module
-    name, or a path the module needs already exists.
+    main.py when it builds `app = FastAPI(...)` and does not use that path
+    yet. Imports no application code, and overwrites nothing. Exit codes:
+    0 on success, also when main.py was left as it is (the reason and the lines
+    to add are printed), 1, with nothing changed, when there is no project or
+    package, NAME cannot be a module name, main.py does not parse, or a path the
+    module needs already exists or cannot be written.
     """
-    from ._starter import mount_lines, write_module
+    from ._starter import write_module
 
     pyproject = _find_pyproject()
     if pyproject is None:
@@ -1455,32 +1733,32 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
         )
         raise typer.Exit(code=1)
     try:
-        written, main = write_module(
-            pyproject.parent, package, name, contracts=resolved.contracts_module
-        )
+        added = write_module(pyproject.parent, package, name, contracts=resolved.contracts_module)
     except FileExistsError as exc:
-        taken = os.path.relpath(exc.filename or exc.args[0])
+        taken = _shown(Path(exc.filename or exc.args[0]))
         typer.echo(f"error: {taken} already exists; add never overwrites it", err=True)
         raise typer.Exit(code=1) from None
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        typer.echo(f"error: {_unwritten(exc)}; the project is as it was", err=True)
+        raise typer.Exit(code=1) from None
+    except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"created module {name}:")
-    for rel in written:
+    for rel in added.created:
         typer.echo(f"  {rel}")
-    if main is not None:
-        typer.echo(f"mounted its router at /{name} in {main}")
+    if added.main is not None:
+        typer.echo(f"mounted its router at /{name} in {added.main}")
     else:
+        lines = "\n".join(added.mount).splitlines()
         typer.echo(
-            "warning: no main.py in the package that could be changed builds "
-            "`app = FastAPI(...)` at top level, so the router is not mounted; add these "
-            "lines where your app is built:\n"
-            + "".join(f"  {line}\n" for line in mount_lines(package, name)),
+            f"warning: {added.not_mounted}:\n" + "".join(f"  {line}\n" for line in lines),
             err=True,
             nl=False,
         )
     run = "uv run " if (pyproject.parent / "uv.lock").is_file() else ""
-    typer.echo(f"next:\n  {run}pytest\n  {run}modulith verify")
+    steps = [*_cd(pyproject.parent), f"{run}pytest", f"{run}modulith verify"]
+    typer.echo("next:\n" + "".join(f"  {step}\n" for step in steps), nl=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1505,9 +1783,10 @@ def skill_install(
     Writes it as a `modupy` directory inside `.claude/skills` and
     `.agents/skills`, next to the nearest pyproject.toml (else in the current
     directory), or under your home directory with `--user`. Running it again
-    replaces the skill with this version's. Imports no application code. Exit
-    codes: 0 on success, 1 when a `modupy` that is not this skill is in the way;
-    nothing is written then.
+    replaces the skill's files with this version's and keeps any other file you
+    put beside them. Imports no application code. Exit codes: 0 on success, 1
+    when a `modupy` that is not this skill is in the way, and nothing is written
+    then, or when one cannot be written, which stays as it was.
     """
     from ._skill import install_skill
 
@@ -1519,12 +1798,13 @@ def skill_install(
         root = Path.home() if user else pyproject.parent if pyproject else Path.cwd()
         dirs = [root / ".claude" / "skills", root / ".agents" / "skills"]
     try:
-        written = install_skill(dirs)
+        for target, updated, kept in install_skill(dirs):
+            typer.echo(f"{'updated' if updated else 'installed'} {target}")
+            for rel in kept:
+                typer.echo(f"  kept {rel}, which is not part of the skill")
     except OSError as exc:
-        typer.echo(f"error: {exc}", err=True)
+        typer.echo(f"error: {_unwritten(exc)}", err=True)
         raise typer.Exit(code=1) from None
-    for target, updated in written:
-        typer.echo(f"{'updated' if updated else 'installed'} {target}")
 
 
 # ---------------------------------------------------------------------------
@@ -1544,15 +1824,22 @@ def dev(
         "must name a discovered module",
     ),
     reload: bool = typer.Option(True, help="Reload on file changes"),
-    host: str = typer.Option("127.0.0.1"),
-    port: int = typer.Option(8000),
+    host: str = typer.Option("127.0.0.1", help="Address to listen on"),
+    port: int = typer.Option(8000, help="Port to listen on"),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
     worker_port_base: int | None = typer.Option(
         None,
+        min=1,
+        max=65535,
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
+    ),
+    events: bool = typer.Option(
+        True,
+        help="Print one line per published event: which listeners ran, how long each took and "
+        "what failed (at --log-level info and debug). Never the event's content",
     ),
 ) -> None:
     """Run the application in development mode.
@@ -1564,32 +1851,40 @@ def dev(
     running uvicorn directly. The process-per-module path (`--topology
     processes`) runs the supervisor + reverse proxy: one worker subprocess
     per module behind a routing proxy on `(host, port)`. `--isolate
-    MODULE` also selects this path but restricts it to MODULE only — every
+    MODULE` also selects this path (so it contradicts an explicit
+    `--topology single`) but restricts it to MODULE only — every
     other discovered module is not started, and its routes 404 through the
-    proxy. The process topology does not reload: restart it to run your edits.
+    proxy. There, `--reload` restarts every worker and the proxy when a Python
+    file of the project changes.
 
     `--log-level` sets this process's root log level and is passed on to
     uvicorn (and, under the process topology, to every worker subprocess), so
     the whole deployment's verbosity comes from one flag.
 
+    Every published event prints one line, unless `--no-events`, a
+    `--log-level` above info or `production = true`.
+
     Exit codes: 0 on a clean launch (dev-time verifier warnings never fail
     the command), 1 on invalid arguments or configuration errors, 2 on
     unexpected internal errors.
     """
-    _validate_ports(port, worker_port_base)
+    if topology == "single" and isolate is not None:
+        typer.echo(
+            "error: --isolate starts one module's worker, which needs --topology processes; "
+            "drop --topology single or --isolate",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     if topology is None:
-        topology = _configured_topology()
+        topology = _configured_topology(app_module)
     _validate_topology(topology)
     _validate_app_module(app_module)
+    _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
+    os.environ.pop("MODULITH_DEV_EVENTS", None)
+    events = events and level in ("debug", "info")
     if topology == "processes" or isolate is not None:
         os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
-        if reload:
-            typer.echo(
-                "modulith dev: the process topology does not reload on file changes; "
-                "restart it to run your edits",
-                err=True,
-            )
         _run_process_topology(
             app_module=app_module,
             workers_json=None,
@@ -1599,29 +1894,34 @@ def dev(
             log_level=level,
             verify_warn=True,
             worker_port_base=worker_port_base,
+            reload=reload,
+            # The supervisor logs what the workers print.
+            events=_event_log_style(sys.stderr) if events else None,
         )
         return
 
-    _warn_process_only_flags({"--worker-port-base": worker_port_base})
-    _check_single_process_launch(app_module, host, port)
+    if worker_port_base is not None:
+        _warn_process_only_option("--worker-port-base")
     # Keep the marker across uvicorn's reload child for single-process dev.
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
-    # The exec'd app resolves its own configuration; without this a
-    # pyproject `topology = "processes"` would override the launcher's choice.
-    os.environ["MODULITH_TOPOLOGY"] = "single"
     _echo_dev_verify_warnings(app_module)
+    if events:
+        os.environ["MODULITH_DEV_EVENTS"] = _event_log_style(sys.stdout)
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
-    app_dir = _app_dir_from_below(app_module)
-    if app_dir is not None:
-        argv += ["--app-dir", app_dir]
+    # An open stream would otherwise hold up Ctrl-C, and every reload, until its client leaves.
+    argv += timeout_options(graceful_shutdown=3)
+    reload_dirs = _export_project_root()
     if reload:
-        argv.append("--reload")
-        if app_dir is not None:
-            argv += ["--reload-dir", app_dir]
+        argv += ["--reload", *reload_dirs]
     typer.echo(
         f"modulith dev → {app_module} on http://{host}:{port} (reload={'on' if reload else 'off'})"
     )
     _exec_uvicorn(argv)
+
+
+def _event_log_style(stream: TextIO) -> str:
+    """The value of MODULITH_DEV_EVENTS for a log read on *stream*."""
+    return "color" if stream.isatty() and not os.environ.get("NO_COLOR") else "plain"
 
 
 # ---------------------------------------------------------------------------
@@ -1644,13 +1944,15 @@ def run(
         help=r'JSON: {"reports": 4} (replaces the pyproject \[tool.modulith.workers] table entirely); '
         "each key must name a discovered module, or be `default`",
     ),
-    host: str = typer.Option("0.0.0.0"),
-    port: int = typer.Option(8000),
+    host: str = typer.Option("0.0.0.0", help="Address to listen on (0.0.0.0: every interface)"),
+    port: int = typer.Option(8000, help="Port to listen on"),
     log_level: str = typer.Option(
         "info", help="debug | info | warning | error | critical (applies to workers too)"
     ),
     worker_port_base: int | None = typer.Option(
         None,
+        min=1,
+        max=65535,
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
     ),
@@ -1664,9 +1966,7 @@ def run(
     \[tool.modulith.workers] table entirely — a full override, not a
     per-module patch. Each key must name a discovered module (or be
     `default`); an unknown name exits 1 listing the valid ones. The
-    single-process path execs a plain uvicorn; it still rejects invalid
-    `--workers` JSON, and warns that `--workers` and `--worker-port-base`
-    are ignored.
+    single-process path execs a plain uvicorn.
 
     `--log-level` sets this process's root log level and is passed on to
     uvicorn (and, under the process topology, to every worker subprocess), so
@@ -1675,13 +1975,14 @@ def run(
     Exit codes: 0 on a clean launch, 1 on invalid arguments or configuration
     errors, 2 on unexpected internal errors.
     """
-    _validate_ports(port, worker_port_base)
     if topology is None:
-        topology = _configured_topology()
+        topology = _configured_topology(app_module)
     _validate_topology(topology)
     _validate_app_module(app_module)
+    _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
     os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
+    os.environ.pop("MODULITH_DEV_EVENTS", None)
     if topology == "processes":
         _run_process_topology(
             app_module=app_module,
@@ -1695,16 +1996,16 @@ def run(
         )
         return
 
-    if workers:
-        _parse_workers_json(workers)
-    _warn_process_only_flags({"--workers": workers, "--worker-port-base": worker_port_base})
-    _check_single_process_launch(app_module, host, port)
-    # As in dev: the exec'd app must run the topology this launcher chose.
-    os.environ["MODULITH_TOPOLOGY"] = "single"
+    if workers is not None:
+        _warn_process_only_option(
+            "--workers",
+            f". For several copies of it, start `uvicorn {app_module} --workers 4` yourself",
+        )
+    if worker_port_base is not None:
+        _warn_process_only_option("--worker-port-base")
+    _export_project_root()
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
-    app_dir = _app_dir_from_below(app_module)
-    if app_dir is not None:
-        argv += ["--app-dir", app_dir]
+    argv += timeout_options(keep_alive=KEEP_ALIVE_S, graceful_shutdown=30)
     typer.echo(f"modulith run → {app_module} on http://{host}:{port}")
     _exec_uvicorn(argv)
 
@@ -1716,20 +2017,28 @@ def run(
 
 @app.command()
 def verify(
-    mode: str = typer.Option(
-        "strict", help="strict | ratchet (report only violations beyond the baseline)"
-    ),
-    baseline: Path = typer.Option(
-        Path(".modulith-baseline.json"),
-        help="File of accepted violations: read by ratchet, written by --update-baseline.",
+    mode: str = typer.Option("strict", help="strict | ratchet"),
+    baseline: Path | None = typer.Option(
+        None,
+        help="Baseline file for --mode=ratchet and --update-baseline (default: "
+        ".modulith-baseline.json, here or beside pyproject.toml)",
     ),
     update_baseline: bool = typer.Option(
-        False, "--update-baseline", help="Record every current violation as accepted and exit 0."
+        False,
+        "--update-baseline",
+        help="Accept every violation present now: write them to the baseline file and exit 0",
     ),
     fail_on_warnings: bool = typer.Option(
         False,
         "--fail-on-warnings",
         help="Also exit 1 when WARNING-severity violations are reported.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"status": "ok|warn|error", "modules", "files", "not_checked", "errors", '
+        '"warnings", "baselined", "violations": [{"rule", "severity", "module", "message", '
+        '"file", "line"}]}.',
     ),
 ) -> None:
     """Run boundary verification.
@@ -1738,44 +2047,213 @@ def verify(
     none are new relative to the baseline (ratchet) — WARNING-severity
     violations are printed but pass unless `--fail-on-warnings` is set.
     Exit code 1 on violations or invalid usage; 2 on unexpected internal
-    errors. Designed to drop into CI as a single line. `--update-baseline`
+    errors. A package without modules is an error, not a clean result.
+    Designed to drop into CI as a single line. `--update-baseline`
     records the current violation set as the accepted baseline and exits 0.
-    When no module is discovered it warns on stderr that nothing was inspected.
     """
     # Argument validation precedes bootstrap: a typo'd mode would otherwise
     # fall through to strict semantics, ignoring the baseline.
     if mode not in ("strict", "ratchet"):
-        typer.echo(f"error: invalid --mode {mode!r}: expected 'strict' or 'ratchet'", err=True)
+        typer.echo(f"invalid --mode {mode!r}: expected 'strict' or 'ratchet'", err=True)
         raise typer.Exit(code=1)
+
+    if baseline is not None and mode == "strict" and not update_baseline:
+        typer.echo(
+            "warning: --baseline has no effect in strict mode. Add --mode=ratchet to check "
+            "against that file, or --update-baseline to write it.",
+            err=True,
+        )
 
     rt = _bootstrap_or_exit(inspection=True)
-    _warn_if_no_modules(rt)
-    violations = _collect_violations(rt)
+    if not rt.modules:
+        _exit_without_modules(rt)
+    baseline = _baseline_path(baseline)
+    with shared_scan():
+        violations = _collect_violations(rt)
+        coverage = _coverage(rt)
+        for module in rt.modules:
+            for file in scan_module(module).files:
+                for line, call in file.unresolved:
+                    where = _from_cwd(rt, f"{file.location}:{line}")
+                    typer.echo(
+                        f"note: {where}: only a run can tell what `{call}` imports, so it is "
+                        "not checked",
+                        err=True,
+                    )
 
+    baselined: int | None = None
     if update_baseline:
-        _write_baseline_or_exit(baseline, violations)
-        return
+        _write_baseline_or_exit(baseline, violations, to_stderr=as_json)
+        if not as_json:
+            return
+        violations, baselined = [], len(violations)
+    elif mode == "ratchet":
+        violations, baselined = _against_baseline(baseline, violations)
 
-    if mode == "ratchet":
-        try:
-            grandfathered = verifier.load_baseline(baseline)
-        except ConfigurationError as exc:
-            # A corrupt/schema-mismatched baseline is a user error: surface
-            # load_baseline's actionable message (it names the path and the
-            # regeneration command) and exit 1 — never the raw traceback +
-            # exit 2 reserved for internal bugs.
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(code=1) from None
-        reported = verifier.filter_against_baseline(violations, grandfathered)
+    errors = sum(v.severity is ViolationSeverity.ERROR for v in violations)
+    if as_json:
+        _echo_json(
+            {
+                "status": "error" if errors else "warn" if violations else "ok",
+                **coverage,
+                "errors": errors,
+                "warnings": len(violations) - errors,
+                "baselined": baselined or 0,
+                "violations": [_violation_record(rt, v) for v in violations],
+            }
+        )
     else:
-        reported = violations
-
-    _print_violations(reported)
-
-    if any(v.severity is ViolationSeverity.ERROR for v in reported):
+        _print_violations(rt, violations, _coverage_text(coverage, baselined))
+    if errors or (fail_on_warnings and violations):
         raise typer.Exit(code=1)
-    if fail_on_warnings and reported:
+
+
+def _against_baseline(baseline: Path, violations: list[Violation]) -> tuple[list[Violation], int]:
+    """The violations *baseline* does not cover, and how many it does."""
+    try:
+        recorded = verifier.load_baseline(baseline)
+    except ConfigurationError as exc:
+        # A corrupt/schema-mismatched baseline is a user error: surface
+        # load_baseline's actionable message (it names the path and the
+        # regeneration command) and exit 1 — never the raw traceback +
+        # exit 2 reserved for internal bugs.
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    result = verifier.compare_with_baseline(violations, recorded)
+    rewrite = "modulith verify --update-baseline"
+    if baseline.name != ".modulith-baseline.json":
+        rewrite += f" --baseline {baseline}"
+    if not baseline.exists():
+        typer.echo(f"note: baseline {baseline} not found: nothing is grandfathered", err=True)
+    elif recorded.list_format:
+        unrecordable = (
+            f", which could not record {result.unrecordable} of the violations found now; "
+            "they are accepted"
+            if result.unrecordable
+            else ""
+        )
+        typer.echo(
+            f"note: {baseline} was written by an earlier version of modupy{unrecordable}. "
+            f"Once this command passes, run `{rewrite}` to rewrite it",
+            err=True,
+        )
+    elif result.gone and not result.new:
+        typer.echo(
+            f"note: {result.gone} entr{'y' if result.gone == 1 else 'ies'} of {baseline} no longer "
+            f"occur{'s' if result.gone == 1 else ''}. Run `{rewrite}` so that a fixed violation "
+            "cannot come back unnoticed",
+            err=True,
+        )
+    return result.new, result.grandfathered
+
+
+# ---------------------------------------------------------------------------
+# modulith events — who publishes what, and who listens
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def events(
+    name: str | None = typer.Argument(
+        None, help="Show only this event, or only the events this module publishes or receives"
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"events": [{name, type, location, externalized, publishers: [{module, '
+        'function, location, status}], listeners: [the same and note}]}], "not_connected": '
+        "[{problem, event, message, location, fix}]}",
+    ),
+    update_schemas: bool = typer.Option(
+        False,
+        "--update-schemas",
+        help="Record the fields of every event in .modulith-schemas.json, here or beside "
+        "pyproject.toml. Commit it, and `modulith verify` fails on a change that stored events "
+        "cannot survive",
+    ),
+) -> None:
+    """Show who publishes each event, who listens to it, and what is not connected.
+
+    A publisher is a place that builds the event. A listener is marked when it
+    never runs because nothing imports its file. Reads the source and the
+    listeners registered at startup; needs no manifest, database or broker.
+
+    Exit code 0, also with unconnected events; `modulith verify` is the check
+    for CI. Exit code 1 for a name that is no event and no module.
+    """
+    if update_schemas and (name is not None or as_json):
+        typer.echo(
+            "error: --update-schemas records every event and prints no list; use it alone",
+            err=True,
+        )
         raise typer.Exit(code=1)
+    _mute_broker_default_announcements()  # this command uses no broker
+    with suppress(ConfigurationError):  # _bootstrap_or_exit reports it
+        if not _runtime.explicit_settings().get("auto_discover", True):
+            typer.echo(
+                "note: this application sets auto_discover = false, so at startup only the "
+                "modules it imports itself register their listeners; here all are imported",
+                err=True,
+            )
+    rt = _bootstrap_or_exit(inspection=True)
+    if not rt.modules:
+        _exit_without_modules(rt)
+    if update_schemas:
+        _update_schemas_or_exit(rt)
+        return
+    assert rt.config is not None
+    flows = _events.event_flows(rt.modules, rt.config.contracts_module)
+    gaps = _events.not_connected(flows)
+    for module in rt.modules:
+        for file in scan_module(module).unreadable:
+            typer.echo(_from_cwd(rt, f"warning: {file.location} {file.error}; left out"), err=True)
+    summary = f"{len(flows)} event{'s' if len(flows) != 1 else ''}"
+    if name is not None:
+        modules = [module.name for module in rt.modules]
+        known = sorted({flow.name for flow in flows} | set(modules))
+        flows = [flow for flow in flows if flow.involves(name)]
+        if not flows and name not in modules:
+            close = difflib.get_close_matches(name, known, n=1)
+            hint = f"did you mean {close[0]}?" if close else "`modulith events` lists them"
+            typer.echo(f"error: no event and no module is named {name!r}; {hint}", err=True)
+            raise typer.Exit(code=1)
+        gaps = [gap for gap in gaps if gap.event in {flow.type for flow in flows}]
+        summary = f"{len(flows)} of {summary}"
+
+    if as_json:
+        document = {
+            "events": [flow.as_json() for flow in flows],
+            "not_connected": [asdict(gap) for gap in gaps],
+        }
+        _echo_json(_each_from_cwd(rt, document))
+        return
+    typer.echo(_from_cwd(rt, _events.render(flows, gaps, summary)))
+
+
+def _update_schemas_or_exit(rt: Runtime) -> None:
+    """Record every event class as it is now, naming the breaking changes this accepts."""
+    path = _schemas.record_path()
+    try:
+        recorded = _schemas.load_record(path) or {}
+        classes = _schemas.event_classes(rt.modules)
+        _schemas.write_record(path, classes)
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    except OSError as exc:
+        typer.echo(f"error: could not write {path} ({exc}).", err=True)
+        raise typer.Exit(code=1) from None
+    if recorded:
+        for change in _schemas.compare(recorded, classes):
+            if change.breaking:
+                typer.echo(f"accepted: {change.message}")
+    typer.echo(f"recorded {len(classes)} event schema(s) in {path}. Commit it.")
+    ignore = path.parent / ".gitignore"
+    if ignore.is_file() and path.name in ignore.read_text(encoding="utf-8").split():
+        typer.echo(
+            f"warning: {ignore} lists {path.name}, so git leaves it out. Remove that line.",
+            err=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1785,14 +2263,13 @@ def verify(
 
 @app.command()
 def docs(
-    output_dir: Path = typer.Option(
-        Path("docs/modulith"),
-        "--output-dir",
-        "--output",
-        help="Directory to write the diagrams and canvases into.",
-    ),
+    output_dir: Path = typer.Option(Path("docs/modulith")),
 ) -> None:
     """Generate Mermaid diagrams and module canvases.
+
+    The diagrams draw the events and imports found in the code, and what the
+    manifests declare. The page of a module that no longer exists is removed,
+    unless it was edited.
 
     Exit codes: 0 on success, 1 on configuration errors (e.g. a discovery
     hook produced duplicate or unsafe module names — see the built-in docs
@@ -1808,6 +2285,7 @@ def docs(
             modules=modules, output_dir=str(output_dir)
         ):
             produced.extend(result)
+        removed, unknown = remove_stale_pages(modules, output_dir)
     except ConfigurationError as exc:
         # The built-in generator validates module names (duplicates, unsafe
         # path segments) and raises ConfigurationError with an actionable
@@ -1834,6 +2312,15 @@ def docs(
     typer.echo(f"generated {len(produced)} file(s) in {output_dir}:")
     for name in produced:
         typer.echo(f"  {name}")
+    for name in removed:
+        typer.echo(f"removed {name}: its module is gone")
+    left = [name for name in unknown if name not in produced]
+    if left:
+        typer.echo(
+            f"note: left in place, not generated by this run: {', '.join(left)}. "
+            "Delete it if its module is gone.",
+            err=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1866,7 +2353,9 @@ def extract(
     the extracted module, its contracts module and its `_manifest` in a
     subprocess, so the service's third-party dependencies must be installed,
     and warns about third-party distributions that import loaded but the
-    generated dependencies do not cover. Exit codes: 0 on success, 1 on an
+    generated dependencies do not cover, and about what the app in
+    `<package>/main.py` sets up for the module that the service does not run,
+    such as a login check. Exit codes: 0 on success, 1 on an
     unknown module, boundary violations / shared tables / imports of other
     modules not overridden by --force, or (never overridable) an extracted
     module, contracts module or manifest that fails to import or loads code
@@ -1957,6 +2446,7 @@ def extract(
     typer.echo(f"extracted {module!r} to {output} ({len(written)} file(s)):")
     for name in written:
         typer.echo(f"  {name}")
+    _warn_about_app(cfg.package, module)
 
 
 # ---------------------------------------------------------------------------
@@ -1967,37 +2457,10 @@ def extract(
 def _exit_output_exists(output: Path) -> NoReturn:
     typer.echo(
         f"error: {output} already exists; pass --force to overwrite it or --output to "
-        "write it elsewhere.",
+        "write the report elsewhere.",
         err=True,
     )
     raise typer.Exit(code=1)
-
-
-def _write_output(output: Path, text: str, *, force: bool, what: str) -> None:
-    """Write a generated ``--output`` file, replacing an existing one only with ``force``.
-
-    Callers check ``output.is_file()`` before their slow work; the exclusive
-    create here closes the window between that check and the write. An
-    existing non-file (a device such as /dev/null) holds nothing to lose and
-    still opens for writing.
-    """
-    mode = "w" if force or (output.exists() and not output.is_file()) else "x"
-    try:
-        with output.open(mode, encoding="utf-8") as output_file:
-            output_file.write(text)
-    except FileExistsError:
-        _exit_output_exists(output)
-    except OSError as exc:
-        # An --output path in a nonexistent directory (or otherwise
-        # unwritable) is a user/filesystem error per the documented exit
-        # codes — exit 1 with guidance, never the raw traceback + exit 2
-        # reserved for internal bugs (mirrors _write_baseline_or_exit).
-        typer.echo(
-            f"error: could not write {what} to {output} ({exc}). "
-            "Create the directory or pass a writable --output path.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
 
 
 @app.command()
@@ -2005,20 +2468,21 @@ def audit(
     path: Path | None = typer.Argument(
         None,
         help="Directory whose subdirectories are the module candidates "
-        r"(default: the package \[tool.modulith] names, else the application package "
-        "under the current directory)",
+        "(default: the application package under the current directory)",
     ),
-    output: Path = typer.Option(Path("MIGRATION.md"), help="File to write the report to."),
+    output: Path = typer.Option(
+        Path("MIGRATION.md"), help="Where to write the report, or '-' for stdout"
+    ),
     force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
     """Analyze an existing codebase for modulith readiness.
 
     Non-destructive — only reads files (parsed via `ast`, never imported).
     Produces a Markdown report with the proposed module structure, the
-    cross-module imports that would become violations, shared tables that
-    need ownership decisions, and a 0-100 readiness score. Exits 1 without
-    writing when the --output file (default MIGRATION.md) already exists,
-    unless --force is passed.
+    cross-module imports and how many of them `modulith verify` flags, shared
+    tables that need ownership decisions, and a 0-100 readiness score. Exits 1
+    without writing when the --output file (default MIGRATION.md) already
+    exists, unless --force is passed, or when PATH holds no Python packages.
     """
     from .audit import audit_codebase, find_audit_root, render_report, single_module_warning
 
@@ -2030,42 +2494,66 @@ def audit(
         raise typer.Exit(code=1)
     # is_file, not exists: a directory is not overwritable and a device such as
     # /dev/null (a way to discard the report) holds nothing to lose.
-    if output.is_file() and not force:
+    to_stdout = str(output) == "-"
+    if output.is_file() and not force and not to_stdout:
         _exit_output_exists(output)
 
     try:
         cfg = load_configuration()
-        pyproject = _find_pyproject()
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    configured = (
-        _project_package_dir(pyproject.parent if pyproject else Path.cwd(), cfg.package)
-        if path is None and cfg.package
-        else None
-    )
-    root = configured or path or find_audit_root(Path("."))
-    result = audit_codebase(
-        root,
-        contracts_module=cfg.contracts_module,
-        package=cfg.package if configured else None,
-    )
+    configured = _project_package_dir(cfg.package) if cfg.package is not None else None
+    root = path or configured or find_audit_root(Path("."))
+    result = audit_codebase(root, contracts_module=cfg.contracts_module)
+    if not result.has_candidates:
+        typer.echo(
+            f"error: no Python packages under {result.audited_root}. Pass the directory whose "
+            "subdirectories are your modules: `modulith audit <dir>`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     report = render_report(result)
-    _write_output(output, report, force=force, what="audit report")
-    typer.echo(f"audited {result.audited_root}")
+    # Exclusive create closes the window between the is_file check above and
+    # the write; an existing non-file (a device) still opens for writing.
+    mode = "w" if force or (output.exists() and not output.is_file()) else "x"
+    try:
+        if to_stdout:
+            typer.echo(report, nl=False)
+        else:
+            with output.open(mode, encoding="utf-8") as report_file:
+                report_file.write(report)
+    except FileExistsError:
+        _exit_output_exists(output)
+    except OSError as exc:
+        # An --output path in a nonexistent directory (or otherwise
+        # unwritable) is a user/filesystem error per the documented exit
+        # codes — exit 1 with guidance, never the raw traceback + exit 2
+        # reserved for internal bugs (mirrors _write_baseline_or_exit).
+        typer.echo(
+            f"error: could not write audit report to {output} ({exc}). "
+            "Create the directory or pass a writable --output path.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+    typer.echo(f"audited {result.audited_root}", err=to_stdout)
     warning = single_module_warning(result)
     if warning is not None:
         typer.echo(f"warning: {warning}", err=True)
     if result.score_applicable:
-        typer.echo(f"readiness score: {result.readiness_score}/100")
+        typer.echo(f"readiness score: {result.readiness_score}/100", err=to_stdout)
     else:
-        typer.echo("readiness score: n/a (no module boundaries to score; see the warning)")
+        typer.echo(
+            "readiness score: n/a (no module boundaries to score; see the warning)", err=to_stdout
+        )
     typer.echo(
         f"{len(result.cross_module_imports)} cross-module import pattern(s), "
-        f"{len(result.shared_tables)} shared table(s)"
+        f"{len(result.shared_tables)} shared table(s)",
+        err=to_stdout,
     )
-    typer.echo(f"wrote audit report to {output}")
+    if not to_stdout:
+        typer.echo(f"wrote audit report to {output}")
 
 
 # ---------------------------------------------------------------------------
@@ -2080,55 +2568,43 @@ def k8s_manifest(
     namespace: str | None = typer.Option(None, help="Kubernetes namespace for every object"),
     port: int = typer.Option(8000, help="Container port every worker listens on"),
     host: str | None = typer.Option(None, help="Ingress host"),
-    force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
     """Generate Kubernetes Deployment/Service/Ingress manifests.
 
     One Deployment + Service per module discovered in the process-per-module
     topology, plus a single Ingress fanning out `/<module>` paths to each
     module's Service. The broker connection URL is never embedded in the
-    manifest, nor needed to generate it — see the generated header comment for
-    the `kubectl create secret` commands to run once per cluster/namespace.
-    Exits 1 without writing when the --output file already exists, unless
-    --force is passed.
+    manifest — see the generated header comment for the `kubectl create
+    secret` commands to run once per cluster/namespace. Warns about what the
+    app in `<package>/main.py` sets up that no pod runs, such as a login check.
     """
     from . import k8s
 
-    to_stdout = str(output) == "-"
-    if not to_stdout and output.is_file() and not force:
-        _exit_output_exists(output)
-    url_in_secret = _broker_url_in_secret.set(True)
+    _use_process_topology()
+    # Before bootstrapping, which creates a local broker's state directory.
     try:
-        load_configuration(topology="processes")
+        k8s.require_shared_broker(_resolve_configuration_or_exit())
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
-    finally:
-        _broker_url_in_secret.reset(url_in_secret)
-    # Off once checked: the database broker refuses production without a URL
-    # too, and the manifest does not carry the setting.
-    _runtime.configure(topology="processes", production=False)
-    # An import that prints must not land in the manifest on stdout.
-    with redirect_stdout(sys.stderr):
-        rt = _bootstrap_or_exit()
+    rt = _bootstrap_or_exit()
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
 
     from .supervisor import derive_specs_from_config
 
-    specs = derive_specs_from_config(
-        {
-            "package": cfg.package,
-            "workers": dict(cfg.workers),
-            "contracts_module": cfg.contracts_module,
-        }
-    )
-    if not specs:
-        typer.echo("no modules discovered", err=True)
-        raise typer.Exit(code=1)
-
-    resolved_image = image or f"{k8s.k8s_name(cfg.package or '')}:latest"
     try:
+        specs = derive_specs_from_config(
+            {
+                "package": cfg.package,
+                "workers": dict(cfg.workers),
+                "contracts_module": cfg.contracts_module,
+            }
+        )
+        if not specs:
+            typer.echo("no modules discovered", err=True)
+            raise typer.Exit(code=1)
+        resolved_image = image or f"{k8s.k8s_name(cfg.package or '')}:latest"
         manifest = k8s.render_manifests(
             cfg, specs, image=resolved_image, port=port, namespace=namespace, host=host
         )
@@ -2136,12 +2612,27 @@ def k8s_manifest(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    if to_stdout:
+    if left := k8s.settings_left_to_the_image(cfg):
+        typer.echo(
+            "note: these settings have no environment variable, so the manifest leaves them to "
+            f"the pyproject.toml in the image: {', '.join(left)}",
+            err=True,
+        )
+    if str(output) == "-":
         typer.echo(manifest, nl=False)
-        return
-
-    _write_output(output, manifest, force=force, what="manifest")
-    typer.echo(f"wrote {len(specs)} module manifest(s) to {output}")
+    else:
+        try:
+            output.write_text(manifest, encoding="utf-8")
+        except OSError as exc:
+            typer.echo(
+                f"error: could not write manifest to {output} ({exc}). "
+                "Create the directory or pass a writable --output path.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
+        typer.echo(f"wrote {len(specs)} module manifest(s) to {output}")
+    assert cfg.package is not None  # guaranteed by _bootstrap_or_exit
+    _warn_about_app(cfg.package)
 
 
 # ---------------------------------------------------------------------------
@@ -2151,33 +2642,49 @@ def k8s_manifest(
 
 @app.command()
 def doctor(
-    baseline: Path = typer.Option(
-        Path(".modulith-baseline.json"),
-        help="Ratchet baseline file that boundary health compares violations against.",
-    ),
-    log_level: str | None = typer.Option(
+    baseline: Path | None = typer.Option(
         None,
-        help="debug | info | warning | error | critical (debug logs a failing check's traceback)",
+        help="Ratchet baseline file that boundary health compares violations against "
+        "(default: .modulith-baseline.json, here or beside pyproject.toml)",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Print the report as JSON: {status, application, checks: [{name, status, summary, "
+        "details, fix, applies}]}",
     ),
 ) -> None:
-    """Report architectural and operational health.
+    """Say what is wrong with the application, and what to type about it.
 
-    Runs nine checks — boundary health, process-split readiness, schema
-    drift, outbox health, listener registration, the SHM notifier, actuator
-    token, single-host broker, and redis retention — and prints a report.
+    Checks the configuration, that `modulith run` could start with it, that
+    the broker and the outbox database answer (giving up after 5 seconds
+    each), and the health of the boundaries, the events and the deployment.
+    Reads pyproject.toml and the environment, not the options you give `run`:
+    MODULITH_TOPOLOGY=processes checks what `run --topology processes` needs.
     Boundary health reads the baseline file `verify --baseline` writes.
+
     Exits 1 if any check reports an error, so it doubles as a CI gate
     (warnings are reported but pass); 2 on unexpected internal errors.
-    A check that raises reports its error and where it was raised;
-    `--log-level debug` also logs its traceback.
     """
-    from .doctor import render_report, run_doctor
+    from .doctor import render_report, run_doctor, startup_warnings
 
-    if log_level is not None:
-        _configure_cli_logging(log_level)
-    _warn_if_no_modules(_bootstrap_or_exit(inspection=True))
-    report = run_doctor(baseline)
-    typer.echo(render_report(report))
+    with startup_warnings() as warnings:
+        rt = _bootstrap_or_exit(inspection=True)
+    report = run_doctor(_baseline_path(baseline), warnings)
+    for check in report.checks:
+        check.summary, check.fix = _from_cwd(rt, check.summary), _from_cwd(rt, check.fix)
+        check.details = [_from_cwd(rt, detail) for detail in check.details]
+    if as_json:
+        _echo_json(
+            {
+                "status": report.overall_status,
+                "application": report.application,
+                "checks": [asdict(check) for check in report.checks],
+            }
+        )
+    else:
+        width = shutil.get_terminal_size().columns if sys.stdout.isatty() else None
+        typer.echo(render_report(report, width=width))
     if report.overall_status == "error":
         raise typer.Exit(code=1)
 
@@ -2193,32 +2700,20 @@ def _project_version() -> str | None:
     if pyproject is None:
         return None
     try:
-        data = tomllib.loads(_read_pyproject_bytes(pyproject).decode())
+        with pyproject.open("rb") as f:
+            data = tomllib.load(f)
     except (OSError, tomllib.TOMLDecodeError):
         return None
     version = data.get("project", {}).get("version")
     return str(version) if version else None
 
 
-def _holds_openapi_document(path: Path) -> bool:
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        return False
-    return isinstance(document, dict) and "openapi" in document
-
-
 @app.command()
 def openapi(
-    output: Path = typer.Option(
-        Path("openapi.json"), help="Where to write the merged spec, or '-' for stdout"
-    ),
+    output: Path = typer.Option(Path("openapi.json"), help="Output path, or '-' for stdout"),
     title: str | None = typer.Option(None, help="Spec title (default: the app package name)"),
     api_version: str | None = typer.Option(
-        None, help=r"Spec version (default: \[project].version, else 0.0.0)"
-    ),
-    force: bool = typer.Option(
-        False, "--force", help="Overwrite an --output file that holds no OpenAPI document"
+        None, help="Spec version (default: [project].version, else 0.0.0)"
     ),
 ) -> None:
     """Aggregate every module's OpenAPI document into one build-time spec.
@@ -2229,17 +2724,10 @@ def openapi(
     offline: importing each module, generating its document in isolation,
     and merging them (schema names prefixed per module to avoid collisions)
     into one JSON file suitable for a gateway, an API portal, or
-    client-generation tooling. An --output file that holds an OpenAPI
-    document is replaced; for any other existing file it exits 1 without
-    writing, unless --force is passed.
+    client-generation tooling.
     """
     from . import openapi as openapi_module
-
-    to_stdout = str(output) == "-"
-    if not to_stdout and output.is_file() and not force:
-        force = _holds_openapi_document(output)
-        if not force:
-            _exit_output_exists(output)
+    from ._worker import unexported_router_hint
 
     try:
         from fastapi.openapi.models import OpenAPI as FastAPIOpenAPI
@@ -2252,22 +2740,23 @@ def openapi(
         )
         raise typer.Exit(code=1) from None
 
+    rt = _bootstrap_or_exit(list_modules=True)
+    cfg = rt.config
+    assert cfg is not None  # ensure_bootstrapped guarantees this
+
     docs: dict[str, dict[str, Any]] = {}
     skipped: list[str] = []
-    # An import that prints must not land in the document on stdout.
-    with redirect_stdout(sys.stderr):
-        rt = _bootstrap_or_exit()
-        cfg = rt.config
-        assert cfg is not None  # ensure_bootstrapped guarantees this
-        for info in sorted(rt.modules, key=lambda m: m.name):
-            if info.name == cfg.contracts_module:
-                continue
-            module = importlib.import_module(info.package)
-            doc = openapi_module.build_module_openapi(info.name, module)
-            if doc is None:
-                skipped.append(info.name)
-                continue
-            docs[info.name] = doc
+    for info in sorted(rt.modules, key=lambda m: m.name):
+        if info.name == cfg.contracts_module:
+            continue
+        module = importlib.import_module(info.package)
+        doc = openapi_module.build_module_openapi(info.name, module)
+        if doc is None:
+            skipped.append(info.name)
+            if hint := unexported_router_hint(module):
+                typer.echo(f"warning: {hint}", err=True)
+            continue
+        docs[info.name] = doc
 
     if not docs:
         typer.echo("error: no module exposes a router — nothing to document", err=True)
@@ -2289,11 +2778,20 @@ def openapi(
         typer.echo(f"error: could not merge OpenAPI documents: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    text = json.dumps(merged, indent=2) + "\n"
+    document = json.dumps(merged, indent=2) + "\n"
+    to_stdout = str(output) == "-"
     if to_stdout:
-        typer.echo(text, nl=False)
+        typer.echo(document, nl=False)
     else:
-        _write_output(output, text, force=force, what="OpenAPI document")
+        try:
+            output.write_text(document, encoding="utf-8")
+        except OSError as exc:
+            typer.echo(
+                f"error: could not write OpenAPI document to {output} ({exc}). "
+                "Create the directory or pass a writable --output path.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
         typer.echo(f"wrote OpenAPI for {len(docs)} module(s) to {output}")
     if skipped:
         typer.echo(f"skipped (no router): {', '.join(skipped)}", err=to_stdout)
@@ -2316,18 +2814,15 @@ app.add_typer(broker_app, name="broker")
 
 
 def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> None:
-    """Exit 1 when the SQLite file a broker command would act on does not exist.
+    """Exit 1 when the SQLite file a broker command would act on is missing or
+    in a directory this user may not enter.
 
     Bootstrapping the shm broker, or the database broker without a URL,
     creates its state directory and SQLite file, so the check has to run
     first, from configuration alone. A database broker with a URL is not
     checked here: its command reports a missing schema without creating one.
     """
-    try:
-        resolved = load_configuration(**_runtime._config_overrides)
-        package = resolved.package or _detect_from_pyproject_name()
-    except ConfigurationError:
-        return  # _bootstrap_or_exit reports it
+    resolved = _resolve_configuration_or_exit()
     if resolved.broker not in ("shm", "database"):
         return
     options = dict(resolved.broker_options or {})
@@ -2335,29 +2830,48 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
         if resolved.broker == "shm":
             from .adapters.shm_broker import shm_store_path
 
-            path: Path | None = shm_store_path(package, options)
+            path: Path | None = shm_store_path(resolved.package, options)
             hint = "state_dir or MODULITH_BROKER_STATE_DIR"
         else:
             from .adapters.db_broker import embedded_database_path
 
-            path = embedded_database_path(package, options)
+            path = embedded_database_path(resolved.package, options)
             hint = "url or MODULITH_BROKER_URL, or state_dir or MODULITH_BROKER_STATE_DIR"
     except ConfigurationError:
         return
-    if path is None or path.is_file():
+    if path is None:
         return
+    try:
+        if stat.S_ISREG(path.stat().st_mode):
+            return
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError as exc:
+        typer.echo(
+            f"error: cannot read the {resolved.broker} broker store at {path}: "
+            f"{exc.strerror}; {outcome}. Run this as the user the service runs as.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
     typer.echo(
-        f"error: no {resolved.broker} broker store at {path}; {outcome}. Run this with "
-        f"the service's broker configuration ({hint}).",
+        f"error: no {resolved.broker} broker store at {path}; {outcome}. The first start with "
+        "--topology processes makes it. If the service runs elsewhere, run this with its "
+        f"broker configuration ({hint}).",
         err=True,
     )
     raise typer.Exit(code=1)
 
 
-def _store_location(broker: Any, scheme: str) -> str:
-    """Where a broker command says its store is; a database URL has its secrets masked."""
-    location: str = broker.store_location
-    return _redact_broker_url(location) if scheme == "database" else location
+def _run_broker_command(broker: Any, scheme: str, command: Coroutine[Any, Any, _T]) -> _T:
+    """Run a broker command, reporting a store it cannot use in one line, exit 1."""
+    try:
+        return asyncio.run(command)
+    except Exception as exc:
+        failure = store_failure(scheme, broker, exc)
+        if failure is None:
+            raise
+        typer.echo(f"error: {failure}", err=True)
+        raise typer.Exit(code=1) from None
 
 
 def _plain_seconds(value: float) -> str:
@@ -2488,7 +3002,7 @@ def broker_drop_group(
     target reported at worker start is cleaned up; a current module's group
     then needs no `--force`.
     """
-    _runtime.configure(topology="processes")
+    _use_process_topology()
     _exit_unless_local_store_exists()
     rt = _bootstrap_or_exit()
     cfg = rt.config
@@ -2508,7 +3022,7 @@ def broker_drop_group(
     async def drop() -> tuple[int, int]:
         # One event loop for every call: the database broker binds its engine
         # to the loop that first used it.
-        store = _store_location(broker, cfg.broker)
+        store = broker.store_location
         typer.echo(f"{cfg.broker} broker store: {store}")
         if cfg.broker == "database" and not await broker.has_schema():
             typer.echo(
@@ -2575,7 +3089,7 @@ def broker_drop_group(
         removed: tuple[int, int] = await broker.drop_group(group, targets=targets)
         return removed
 
-    subscriptions, deliveries = _run_against_database(drop())
+    subscriptions, deliveries = _run_broker_command(broker, cfg.broker, drop())
     if not subscriptions and not deliveries:
         typer.echo(
             f"error: {scope} has no subscription or undelivered work in the "
@@ -2603,12 +3117,34 @@ def _dead_letter_broker(rt: Runtime, scheme: str) -> Any | None:
     return None
 
 
+def _dead_letter_record(entry: Any) -> dict[str, Any]:
+    # SQLite and MySQL hand back a UTC time without its offset.
+    created_at = entry.created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    return {
+        "id": entry.id,
+        "event_type": entry.event_type,
+        "target": entry.target,
+        "consumer_group": entry.consumer_group,
+        "attempts": entry.attempts,
+        "last_error": entry.last_error,
+        "created_at": created_at.isoformat(),
+    }
+
+
 @broker_app.command("dead-letter")
 def broker_dead_letter(
     retry_all: bool = typer.Option(
         False, "--retry-all", help="Resubmit every dead-lettered message."
     ),
     list_dead: bool = typer.Option(False, "--list", help="List dead-lettered messages (default)."),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"dead_letters": [{"id", "event_type", "target", "consumer_group", '
+        '"attempts", "last_error", "created_at"}]}, or {"resubmitted": N} with --retry-all.',
+    ),
 ) -> None:
     """List dead-lettered broker deliveries for inspection, or resubmit them all.
 
@@ -2616,22 +3152,14 @@ def broker_dead_letter(
     `--retry-all`. A resubmitted delivery reaches only the consumer group
     whose delivery died. Supported by the database, shm and redis-streams
     brokers. On redis-streams, `--retry-all` resubmits a target only when
-    its stream has one consumer group, and only while the entries its
-    consumers have not read and acknowledged, re-adds included, stay at most
-    half of max_stream_len, at most 1000 and, where Redis must copy them to
-    count them, at most 4 MiB. It exits 1 naming any target it
-    left entries of: run it again once the consumers have caught up. New events
-    fill the rest of the stream before a trim reaches those entries; a larger
-    burst still trims them, as for any backlog. Run it with the workers'
-    MODULITH_STREAM_MAXLEN. A broker that does not answer in time ends it with
-    exit 1.
+    its stream has one consumer group, and exits 1 naming any target it left.
     """
     # The flag conflict is an argument error: report it before any environment check.
     if retry_all and list_dead:
         typer.echo("--list and --retry-all are mutually exclusive", err=True)
         raise typer.Exit(code=1)
 
-    _runtime.configure(topology="processes")
+    _use_process_topology()
     _exit_unless_local_store_exists("nothing was listed or resubmitted")
     rt = _bootstrap_or_exit()
     cfg = rt.config
@@ -2648,7 +3176,7 @@ def broker_dead_letter(
         # to the loop that first used it.
         if cfg.broker == "database" and not await broker.has_schema():
             typer.echo(
-                f"error: no database broker tables at {_store_location(broker, cfg.broker)}; "
+                f"error: no database broker tables at {broker.store_location}; "
                 "nothing was listed or resubmitted. Run this with the service's "
                 "broker configuration.",
                 err=True,
@@ -2671,20 +3199,14 @@ def broker_dead_letter(
                 return dead
             after = page[-1].cursor
 
-    try:
-        outcome = _run_against_database(run())
-    except Exception as exc:
-        # Matched by name: redis.exceptions.TimeoutError is no builtin TimeoutError.
-        if type(exc).__name__ != "TimeoutError":
-            raise
-        done = (
-            " Some may have been resubmitted: list them to see what is left." if retry_all else ""
+    outcome = _run_broker_command(broker, cfg.broker, run())
+    if as_json:
+        _echo_json(
+            {"resubmitted": outcome}
+            if isinstance(outcome, int)
+            else {"dead_letters": [_dead_letter_record(entry) for entry in outcome]}
         )
-        typer.echo(
-            f"error: the broker did not answer in time ({_redact_urls(str(exc))}).{done}",
-            err=True,
-        )
-        raise typer.Exit(code=1) from exc
+        return
     if isinstance(outcome, int):
         typer.echo(f"resubmitted {outcome} dead-lettered message(s)")
         return
@@ -2693,44 +3215,33 @@ def broker_dead_letter(
         return
     typer.echo(f"{len(outcome)} dead-lettered message(s):")
     for entry in outcome:
+        # One line per delivery: an error message often spans several.
+        last_error = "\\n".join(str(entry.last_error).splitlines())
         typer.echo(
             f"  {entry.id}  {entry.event_type}  target={entry.target}  "
             f"group={entry.consumer_group}  attempts={entry.attempts}  "
-            f"last_error={entry.last_error}"
+            f"last_error={last_error}"
         )
 
 
 @outbox_app.command("status")
-def outbox_status() -> None:
-    """Show outbox counts: incomplete, completed, dead-lettered.
-
-    With the built-in store and auto_discover on, it also counts the
-    incomplete publications whose listener no module registers as it is
-    imported (renamed or removed), per listener: a process-per-module worker
-    never delivers, charges or dead-letters them. The command never runs the
-    app's lifespan, so a listener registered there is counted too, although
-    the app delivers its rows.
-    """
+def outbox_status(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Print one JSON object with the counts incomplete, completed and dead_lettered.",
+    ),
+) -> None:
+    """Show outbox counts: incomplete, completed, dead-lettered."""
     _bootstrap_or_exit()
     _require_outbox_store()
-
-    async def counts() -> tuple[dict[str, int], dict[str, int] | None]:
-        return await outbox.status(), await outbox.unknown_listeners()
-
-    totals, unknown = _run_outbox_command(counts())
-    typer.echo(f"incomplete:    {totals['incomplete']}")
-    typer.echo(f"completed:     {totals['completed']}")
-    typer.echo(f"dead-lettered: {totals['dead_lettered']}")
-    if unknown is not None:
-        typer.echo(f"no listener:   {sum(unknown.values())}")
-        for listener_id, count in sorted(unknown.items()):
-            typer.echo(f"  {listener_id}: {count}")
-        if unknown:
-            typer.echo(
-                "No module registers these listeners as it is imported. One registered "
-                "later, such as in the app's lifespan, is listed too: check that no running "
-                "process delivers a listener's rows before removing them."
-            )
+    counts = _run_outbox_command(outbox.status())
+    if as_json:
+        _echo_json(counts)
+        return
+    typer.echo(f"incomplete:    {counts['incomplete']}")
+    typer.echo(f"completed:     {counts['completed']}")
+    typer.echo(f"dead-lettered: {counts['dead_lettered']}")
 
 
 @outbox_app.command("retry")
@@ -2741,10 +3252,9 @@ def outbox_retry(publication_id: str) -> None:
     another dispatcher currently holds (a peer's claim or advisory lock) is
     left to that holder and not delivered here.
 
-    Exit code 1 when the attempt fails (the error is printed), or when the id
-    is not a UUID, names no retryable publication (unknown, or already
-    complete), or names one left to its holder — success is only reported for
-    ids that were actually delivered.
+    Exit code 1 when the listener failed again, or when the id is not a UUID,
+    names no retryable publication (unknown, or already complete), or names
+    one left to its holder.
     """
     # Argument validation precedes environment preconditions.
     try:
@@ -2754,8 +3264,9 @@ def outbox_retry(publication_id: str) -> None:
         raise typer.Exit(code=1) from None
     _bootstrap_or_exit()
     _require_outbox_store()
-    outcome, last_error = _run_outbox_command(outbox._force_retry(pub_id))
-    if outcome == "not_found":
+    _echo_outbox_database()
+    publication, outcome = _run_outbox_command(retry_one(pub_id))
+    if publication is None:
         typer.echo(
             f"publication {pub_id} not found (or already complete) — nothing was retried",
             err=True,
@@ -2763,13 +3274,17 @@ def outbox_retry(publication_id: str) -> None:
         raise typer.Exit(code=1)
     if outcome == "held":
         typer.echo(
-            f"publication {pub_id} is held by another dispatcher, or its broker's store is "
-            "full — left to its holder or the next sweep, nothing was retried",
+            f"publication {pub_id} is held by another dispatcher — left to its holder, "
+            "nothing was retried",
             err=True,
         )
         raise typer.Exit(code=1)
     if outcome == "failed":
-        typer.echo(f"publication {pub_id} was not delivered: {last_error}", err=True)
+        typer.echo(
+            f"error: publication {pub_id} {one_line(outcome_text(publication, outcome))}. "
+            f"Fix the cause, then retry; `modulith outbox log {pub_id}` shows its state",
+            err=True,
+        )
         raise typer.Exit(code=1)
     typer.echo(f"delivered publication {pub_id}")
 
@@ -2777,33 +3292,90 @@ def outbox_retry(publication_id: str) -> None:
 @outbox_app.command("purge")
 def outbox_purge(
     older_than: str = typer.Option("30d", help="e.g. 7d, 24h, 30m"),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Count the publications it would delete, and delete none."
+    ),
 ) -> None:
     """Delete completed publications older than threshold."""
-    # Argument validation precedes environment preconditions, as in verify.
+    _bootstrap_or_exit()
+    _require_outbox_store()
     try:
         threshold = _parse_duration(older_than)
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
-    # The store purges rows completed before now minus the threshold, a date
-    # that must exist.
-    if threshold > datetime.now(UTC) - datetime.min.replace(tzinfo=UTC):
-        typer.echo(f"duration {older_than!r} is too large", err=True)
-        raise typer.Exit(code=1)
-    _bootstrap_or_exit()
-    _require_outbox_store()
+    if dry_run:
+        counter = _outbox_capability("count_purgeable", "count what a purge would delete")
+        _echo_outbox_database()
+        count = _run_outbox_command(counter(threshold))
+        typer.echo(
+            f"would purge {count} completed publication(s) older than {older_than}; "
+            "nothing was deleted"
+        )
+        return
+    _echo_outbox_database()
     deleted = _run_outbox_command(outbox.purge_completed(threshold))
     typer.echo(f"purged {deleted} completed publication(s) older than {older_than}")
 
 
-async def _retry_all_and_drain() -> list[tuple[EventPublication, outbox.ForceRetryOutcome]]:
-    """Resubmit every dead letter, then wait for the after-commit dispatches
-    its listeners scheduled: they run on this loop, which ends with the command."""
-    attempts = await outbox._retry_dead_lettered()
-    waiter = getattr(outbox._store, "wait_for_dispatch", None)
-    if waiter is not None:
-        await waiter()
-    return attempts
+def _outbox_capability(method: str, purpose: str) -> Any:
+    """An optional method of the bound store; exit 1 when the store lacks it."""
+    found = getattr(outbox._store, method, None)
+    if found is None:
+        typer.echo(
+            f"error: {type(outbox._store).__name__} does not implement {method}: "
+            f"it cannot {purpose}",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    return found
+
+
+@outbox_app.command("log")
+def outbox_log(
+    text: str | None = typer.Argument(
+        None, help="Only events about this: an order id, an event, a listener, a publication id."
+    ),
+    since: str = typer.Option("24h", "--since", help="How far back to look, e.g. 5m, 24h, 7d"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Show the newest this many."),
+    payload: bool = typer.Option(
+        False, "--payload", help="Show each event's stored data, which may be personal."
+    ),
+    as_json: bool = typer.Option(False, "--json", help='Print {"publications": [...]}.'),
+) -> None:
+    """Show what happened to recent events: one line per event and listener.
+
+    `modulith outbox log o-123` follows one order through every module whose
+    events carry its id: delivered, pending, failing or dead-lettered, with the
+    attempts and the last error. It searches the stored data, the event names
+    and the listeners, and changes nothing. Events that a purge, or the
+    `delete` completion mode, removed are not there to show.
+    """
+    try:
+        start = datetime.now(UTC) - _parse_duration(since)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    _bootstrap_or_exit()
+    _require_outbox_store()
+    find = _outbox_capability("find_recent", "show past publications")
+    found = _run_outbox_command(find(start, text=text, limit=limit + 1))
+    publications = found[-limit:]
+    if len(found) > limit:
+        typer.echo(f"showing the newest {limit}; --limit shows more", err=True)
+    if as_json:
+        _echo_json({"publications": [log_record(p, payload=payload) for p in publications]})
+    elif publications:
+        for line in log_lines(publications, payload=payload):
+            typer.echo(line)
+    else:
+        about = f" about {text!r}" if text else ""
+        kept = (
+            '; completion_mode = "delete" keeps no delivered ones'
+            if outbox._completion_mode == "delete"
+            else ""
+        )
+        typer.echo(f"no publications{about} in the last {since}{kept}. --since looks further back")
 
 
 @outbox_app.command("dead-letter")
@@ -2814,14 +3386,26 @@ def outbox_dead_letter(
     list_dead: bool = typer.Option(
         False, "--list", help="List dead-lettered publications (default)."
     ),
+    event: str | None = typer.Option(
+        None, "--event", help="Only this event: its class name, or a longer dotted name."
+    ),
+    listener: str | None = typer.Option(
+        None, "--listener", help="Only this listener, or every listener of this module."
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"publications": [...]}; with --retry-all each has an "outcome": '
+        "delivered, failed or not_attempted.",
+    ),
 ) -> None:
-    """List dead-lettered events for manual inspection, or resubmit them all.
+    """List dead-lettered events for manual inspection, or resubmit them.
 
-    Listing is the default; `--list` makes it explicit. `--list` and
-    `--retry-all` are mutually exclusive — passing both is an error rather
-    than silently doing one. `--retry-all` counts the publications delivered
-    and those that failed again, lists the latter, and exits 1 if there are
-    any.
+    Listing is the default; `--list` makes it explicit and is refused with
+    `--retry-all`. `--event` and `--listener` narrow both. A resubmitted
+    event is delivered by this command, and its line says how that went;
+    exit code 1 when any delivery failed again. Run it where the listeners
+    have what they need: credentials, network, environment.
     """
     # Argument validation precedes environment preconditions: the flag
     # conflict must be reported even when no store is configured.
@@ -2832,39 +3416,40 @@ def outbox_dead_letter(
     _bootstrap_or_exit()
     _require_outbox_store()
 
-    if retry_all:
-        attempts = _run_outbox_command(_retry_all_and_drain())
-        typer.echo(f"resubmitted {len(attempts)} dead-lettered publication(s)")
-        if not attempts:
-            return
-        failed = [pub for pub, outcome in attempts if outcome == "failed"]
-        held = sum(outcome == "held" for _, outcome in attempts)
-        typer.echo(f"delivered: {len(attempts) - len(failed) - held}")
-        typer.echo(f"failed:    {len(failed)}")
-        for pub in failed:
-            typer.echo(
-                f"  {pub.id}  {pub.event_type}  listener={pub.listener}  last_error={pub.last_error}"
-            )
-        if held:
-            typer.echo(f"still pending, held by another dispatcher or a full broker store: {held}")
-        if failed:
-            raise typer.Exit(code=1)
+    if not retry_all:
+        dead = _run_outbox_command(outbox.list_dead_lettered())
+        _echo_publications(
+            named(dead, event=event, listener=listener),
+            kind="matching dead-lettered" if event or listener else "dead-lettered",
+            as_json=as_json,
+        )
         return
 
-    dead = _run_outbox_command(outbox.list_dead_lettered())
-    if not dead:
-        typer.echo("no dead-lettered publications")
-        return
-    typer.echo(f"{len(dead)} dead-lettered publication(s):")
-    for pub in dead:
-        typer.echo(
-            f"  {pub.id}  {pub.event_type}  listener={pub.listener}  "
-            f"attempts={pub.attempt_count}  last_error={pub.last_error}"
+    _echo_outbox_database(as_json)
+    results = _run_outbox_command(
+        retry_dead_letters(
+            event=event, listener=listener, echo=(lambda line: None) if as_json else typer.echo
         )
+    )
+    if as_json:
+        _echo_json({"publications": [{**publication_record(p), "outcome": o} for p, o in results]})
+    else:
+        typer.echo(f"resubmitted {len(results)} dead-lettered publication(s)")
+    failed = sum(outcome == "failed" for _, outcome in results)
+    if failed:
+        typer.echo(
+            f"error: {failed} of {len(results)} failed again. `modulith outbox failing` lists "
+            "those the application goes on retrying, `modulith outbox dead-letter` those it "
+            "gave up on",
+            err=True,
+        )
+        raise typer.Exit(code=1)
 
 
 @outbox_app.command("failing")
-def outbox_failing() -> None:
+def outbox_failing(
+    as_json: bool = typer.Option(False, "--json", help='Print {"publications": [...]}.'),
+) -> None:
     """List publications that are failing but not yet dead-lettered.
 
     One line per row with its attempts, last error and when the retry loop
@@ -2879,17 +3464,7 @@ def outbox_failing() -> None:
     except NotImplementedError as exc:
         typer.echo(f"{exc}: it cannot list failing publications", err=True)
         raise typer.Exit(code=1) from None
-    if not failing:
-        typer.echo("no failing publications")
-        return
-    typer.echo(f"{len(failing)} failing publication(s):")
-    for pub in failing:
-        due = outbox.next_retry_at(pub)
-        typer.echo(
-            f"  {pub.id}  {pub.event_type}  listener={pub.listener}  "
-            f"attempts={pub.attempt_count}  last_error={pub.last_error}  "
-            f"next_retry_at={due.isoformat(timespec='seconds') if due else 'now'}"
-        )
+    _echo_publications(failing, kind="failing", as_json=as_json, line=failing_line)
 
 
 # ---------------------------------------------------------------------------
@@ -2898,48 +3473,76 @@ def outbox_failing() -> None:
 
 
 @app.command()
-def info() -> None:
+def info(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"package", "modules": [{"name", "package", "manifest"}], "configuration": '
+        '{"outbox", "broker", "topology", "observability", "production"}, "plugins": [...], '
+        '"brokers": [...]}.',
+    ),
+) -> None:
     """Print detected configuration, modules, and active plugins.
 
     Useful for debugging "why isn't my plugin loading" / "what package
     did modulith detect" questions.
     """
-    rt = _bootstrap_or_exit()
+    rt = _bootstrap_or_exit(list_modules=True)
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
-    modules = rt.modules
-    pm = rt.plugin_manager
+    modules = [
+        {"name": m.name, "package": m.package, "manifest": get_manifest(m.package) is not None}
+        for m in sorted(rt.modules, key=lambda m: m.name)
+    ]
+    settings = ("outbox", "broker", "topology", "observability", "production")
+    configuration = {name: getattr(cfg, name) for name in settings}
+    plugins = sorted(name for name, _ in rt.plugin_manager.list_name_plugin())
     registry = rt.broker_registry
+    schemes = registry.schemes() if registry is not None else []
+    if as_json:
+        _echo_json(
+            {
+                "package": cfg.package,
+                "modules": modules,
+                "configuration": configuration,
+                "plugins": plugins,
+                "brokers": schemes,
+            }
+        )
+        return
 
     typer.echo("modulith")
     typer.echo(f"  package: {cfg.package}")
     typer.echo("")
 
     typer.echo(f"  modules ({len(modules)}):")
-    if modules:
-        for module in sorted(modules, key=lambda m: m.name):
-            manifest = "manifest" if get_manifest(module.package) else "no manifest"
-            typer.echo(f"    - {module.name}  ({module.package})  [{manifest}]")
-    else:
+    for module in modules:
+        manifest = "manifest" if module["manifest"] else "no manifest"
+        typer.echo(f"    - {module['name']}  ({module['package']})  [{manifest}]")
+    if not modules:
         typer.echo("    (none discovered)")
     typer.echo("")
 
+    if cfg.broker not in ("memory", *schemes):
+        configuration["broker"] += (
+            f"  (no adapter is registered for it: {broker_name_advice(cfg.broker)})"
+        )
+    if cfg.observability is None:
+        configuration["observability"] = "auto"
     typer.echo("  configuration:")
-    typer.echo(f"    outbox:        {cfg.outbox}")
-    typer.echo(f"    broker:        {cfg.broker}")
-    typer.echo(f"    topology:      {cfg.topology}")
-    typer.echo(f"    observability: {cfg.observability}")
-    typer.echo(f"    production:    {cfg.production}")
+    for name, value in configuration.items():
+        typer.echo(f"    {name + ':':<14} {value}")
     typer.echo("")
 
-    plugins = sorted(name for name, _ in pm.list_name_plugin())
     typer.echo(f"  plugins ({len(plugins)}):")
     for name in plugins:
         typer.echo(f"    - {name}")
     typer.echo("")
 
-    schemes = registry.schemes() if registry is not None else []
-    typer.echo(f"  brokers: {', '.join(schemes) if schemes else '(none registered)'}")
+    none = "(none registered)"
+    if cfg.broker == "memory":
+        none = "(none needed: events stay in this process)"
+    typer.echo(f"  brokers: {', '.join(schemes) or none}")
 
 
 # ---------------------------------------------------------------------------
@@ -2947,21 +3550,7 @@ def info() -> None:
 # ---------------------------------------------------------------------------
 
 
-_SYNC_DRIVER_SUFFIXES = (
-    ("+asyncpg", "+psycopg"),
-    ("+aiosqlite", ""),
-    ("+aiomysql", "+pymysql"),
-    ("+asyncmy", "+pymysql"),
-)
-
-
-# The sync drivers SQLAlchemy may import to migrate, and how to get a working one.
-_MIGRATION_DRIVER_REMEDIES = {
-    "psycopg": "Install 'modupy[postgres]'.",
-    "psycopg2": "Write the URL as postgresql+psycopg:// and install 'modupy[postgres]'.",
-    "pymysql": "Install 'modupy[database]'.",
-    "MySQLdb": "Write the URL as mysql+pymysql:// and install 'modupy[database]'.",
-}
+_SYNC_DRIVER_SUFFIXES = (("+asyncpg", "+psycopg"), ("+aiosqlite", ""), ("+aiomysql", "+pymysql"))
 
 
 def _migration_url(url: str) -> str:
@@ -2973,9 +3562,20 @@ def _migration_url(url: str) -> str:
     return f"{scheme}{separator}{rest}"
 
 
+def _configured_outbox_url() -> str | None:
+    """``outbox_url``, importing the application package only when nothing else sets it."""
+    settings = _runtime.explicit_settings()
+    if settings.get("outbox_url") is None:
+        package = settings.get("package") or _detect_from_pyproject_name()
+        if package is not None:
+            _runtime.import_application_package(package)
+        settings = _runtime.explicit_settings()
+    return settings.get("outbox_url")
+
+
 @app.command()
 def migrate(
-    revision: str = typer.Argument("head", help="Target revision"),
+    revision: str = typer.Argument("head", help="Target revision (default: head)"),
     url: str | None = typer.Option(
         None,
         "--url",
@@ -2987,14 +3587,20 @@ def migrate(
 
     Reads configuration only and never bootstraps the application, so it runs
     before any table exists and under `strict_boundaries`. Without `--url`
-    it migrates `\[tool.modulith] outbox_url` (env `MODULITH_OUTBOX_URL`),
-    swapping its async driver for the sync one the migrations use. The chain
-    creates the outbox tables and the `broker_` tables of the database broker.
+    it migrates `\[tool.modulith] outbox_url` (env `MODULITH_OUTBOX_URL`), or
+    else the one the application package sets with `configure()`, swapping its
+    async driver for the sync one the migrations use. The chain creates the
+    outbox tables and the `broker_` tables of the database broker. It only
+    upgrades: a database already past `REVISION` is left as it is, exit code 1.
     """
+    from ._alembic import application_findings
+
     try:
         from alembic import command
         from alembic.config import Config
+        from alembic.script import ScriptDirectory
         from alembic.util import CommandError
+        from sqlalchemy import create_engine
         from sqlalchemy.exc import SQLAlchemyError
     except ImportError:
         typer.echo(
@@ -3005,55 +3611,47 @@ def migrate(
         raise typer.Exit(code=1) from None
 
     try:
-        _refuse_misread_url("--url", url)
-        target = _migration_url(url or load_configuration().outbox_url or "")
+        given = url or _configured_outbox_url()
+        if not given:
+            typer.echo(
+                "error: no database URL to migrate. Pass --url <sqlalchemy url>, or set "
+                "[tool.modulith] outbox_url (env MODULITH_OUTBOX_URL).",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        target = _migration_url(given)
+        _create_outbox_engine(
+            given, {}, setting="--url" if url else None, create=lambda _: create_engine(target)
+        )
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
-    if not target:
-        typer.echo(
-            "error: no database URL to migrate. Pass --url <sqlalchemy url>, or set "
-            "[tool.modulith] outbox_url (env MODULITH_OUTBOX_URL).",
-            err=True,
-        )
-        raise typer.Exit(code=1)
 
     x_args = [f"url={target}"] + ([f"schema={schema}"] if schema else [])
     ini = Path(__file__).parent / "adapters" / "alembic.ini"
-    printed = io.StringIO()
-    config = Config(str(ini), stdout=printed, cmd_opts=argparse.Namespace(x=x_args))
+    config = Config(str(ini), cmd_opts=argparse.Namespace(x=x_args))
+    database = _masked_url(target)
+    scripts = ScriptDirectory.from_config(config)
     try:
         command.upgrade(config, revision)
-        if revision not in ("head", "heads"):
-            command.current(config)  # prints the revision the database is at
-    # ImportError: the URL names a driver that is not installed; ValueError:
-    # SQLAlchemy could not parse its port.
-    except (CommandError, SQLAlchemyError, ConfigurationError, ImportError, ValueError) as exc:
-        from .adapters.db_broker import _is_sqlite_locked
-
-        # SQLAlchemy appends the statement and a link on lines of their own.
-        detail = _redact_urls(str(exc)).partition("\n")[0]
-        if _is_sqlite_locked(exc):
-            detail = (
-                f"the database is locked: {type(exc).__name__}: {detail}. {_SQLITE_LOCKED_HINT}"
-            )
-        remedy = _MIGRATION_DRIVER_REMEDIES.get(getattr(exc, "name", None) or "")
-        if remedy:
-            detail = f"{detail}. {remedy}"
-        typer.echo(f"error: migration failed: {detail}", err=True)
+        reached = config.attributes["revision"]
+        # An id may be given in part; "+1" and "head-1" name no revision of their own.
+        relative = re.search(r"[+-]\d+$", revision) is not None
+        wanted = reached if relative else getattr(scripts.get_revision(revision), "revision", None)
+    except (CommandError, SQLAlchemyError, ConfigurationError, OSError) as exc:
+        typer.echo(f"error: migration failed on {database}: {one_line_error(exc)}", err=True)
         raise typer.Exit(code=1) from None
-    # As the store line does: SQLAlchemy's own rendering percent-encodes the
-    # user name, which the refusal above made it read as written.
-    shown = _redact_broker_url(_rendered_url(target))
-    reached = " ".join(printed.getvalue().split()[:1]) or revision
-    # "+1" and "head-1" count steps, so only a name says where the database should be.
-    if re.search("[+-]", revision) or reached.startswith(revision):
-        typer.echo(f"migrated {shown} to {reached}")
-    else:
+    if reached != wanted:
         typer.echo(
-            f"{shown} is at {reached}, past {revision}: nothing changed, because "
-            "modulith migrate only upgrades"
+            f"error: {database} is at {reached}, which is newer than {revision}: "
+            "`modulith migrate` only upgrades. Nothing was changed",
+            err=True,
         )
+        raise typer.Exit(code=1)
+    typer.echo(f"migrated {database} to {'head' if revision == 'head' else reached or revision}")
+    pyproject = _find_pyproject()
+    for finding in application_findings(pyproject.parent if pyproject else Path.cwd()):
+        typer.echo(f"warning: {finding}", err=True)
 
 
 # ---------------------------------------------------------------------------
@@ -3071,16 +3669,11 @@ def main() -> None:
     option exits 2 per click's convention, which the CLI deliberately
     follows.
     """
-    # A pipe or a file gets the locale's encoding, cp1252 on Windows, which has
-    # no check mark or arrow. stderr replaces such characters by itself.
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        make_printable(stream)
     try:
         _add_project_root_to_syspath()
         app()
-    except ConfigurationError as exc:  # e.g. an untrusted ancestor pyproject.toml
-        typer.echo(f"error: {exc}", err=True)
-        sys.exit(1)
     except Exception:  # final safety net: internal bugs exit 2, distinctly
         traceback.print_exc()
         sys.exit(2)

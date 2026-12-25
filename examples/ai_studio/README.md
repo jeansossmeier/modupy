@@ -86,10 +86,10 @@ modulith
     outbox:        postgres
     broker:        memory
     topology:      single
-    observability: None
+    observability: auto
     production:    False
 $ modulith verify
-✓ no boundary violations
+✓ no boundary violations (5 modules, 11 files)
 ```
 
 ## Run its tests
@@ -225,7 +225,7 @@ export STUDIO_MODERATION_FAULT=crash
 ```bash
 $ modulith run studio.main:app --topology processes --host 127.0.0.1
 modulith → process topology: 2 worker(s) [moderation:9001, replies,reviews,summaries:9002], reverse proxy on http://127.0.0.1:8000
-WARNING:  worker moderation exited with code -9; restarting in 1.0s
+WARNING:  worker moderation exited with code -9; restarting in 1.0s (SIGKILL)
 ```
 
 The review is stored, the agent drafts its reply and the summary answers. Only

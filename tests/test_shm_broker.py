@@ -1126,6 +1126,13 @@ async def test_runtime_registration_honors_shm_options_and_environment(
         await instance.publish("events", b"12345")
         with pytest.raises(ConfigurationError, match="max_payload_bytes"):
             await instance.publish("events", b"123456")
+<<<<<<< HEAD
+||||||| 4145127
+        assert not any("shm_slot_size" in record.getMessage() for record in caplog.records)
+=======
+        unread = [r.getMessage() for r in caplog.records if "shm_slot_size" in r.getMessage()]
+        assert len(unread) == 1 and "is ignored" in unread[0]
+>>>>>>> 26ac8f8
         assert all("slot_size=" not in record.getMessage() for record in caplog.records)
     finally:
         await instance.close()
@@ -1545,6 +1552,16 @@ def test_opening_a_store_adds_the_subscription_refresh_column(tmp_path: Path) ->
     conn.close()
     assert "updated_at" in columns
     assert rows == [("t.A", "g")]
+
+
+async def test_subscriber_groups_names_every_group_of_each_target(broker: ShmBroker) -> None:
+    await broker.subscribe(["t.Only", "t.Shared", "t.Unasked"], "modulith-orders")
+    await broker.subscribe(["t.Shared"], "warehouse")
+
+    assert await broker.subscriber_groups(["t.Only", "t.Shared", "t.Nobody"]) == {
+        "t.Only": {"modulith-orders"},
+        "t.Shared": {"modulith-orders", "warehouse"},
+    }
 
 
 async def test_sole_subscriber_targets_lists_targets_no_other_group_holds(

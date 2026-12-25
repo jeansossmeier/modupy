@@ -3066,6 +3066,77 @@ async def test_force_retry_gives_a_dead_lettered_row_a_fresh_budget_and_delivers
     assert (row.attempt_count, row.last_error, row.completed_at is not None) == (0, None, True)
 
 
+@pytest.mark.parametrize("claim_strategy", ["lease", "none"])
+async def test_force_retry_reopens_a_row_that_died_under_a_lower_attempt_limit(
+    engine: Any, claim_strategy: str
+) -> None:
+    """The row is dead because the store flagged it, not because its attempts
+    reach the limit configured today."""
+    old_limit = PostgresPublicationStore(engine=engine, dead_letter_after_attempts=2)
+    pub = _pub(1, attempt_count=2, last_error="boom")
+    await old_limit.save(pub)
+    store = PostgresPublicationStore(engine=engine, dead_letter_after_attempts=10)
+    outbox.configure(
+        store,
+        JsonEventSerializer(),
+        dead_letter_after_attempts=10,
+        claim_strategy=claim_strategy,
+        start_loop=False,
+    )
+    _bootstrap_with_listener(record)
+
+    outcome = await outbox.force_retry(pub.id)
+
+    row = await _stored_row(engine, pub.id)
+    assert outcome == "retried"
+    assert received == [1]
+    assert (row.attempt_count, row.is_dead_lettered, row.completed_at is not None) == (
+        0,
+        False,
+        True,
+    )
+
+
+@pytest.mark.parametrize("claim_strategy", ["lease", "none"])
+async def test_force_retry_reports_a_listener_that_failed_again(
+    engine: Any, claim_strategy: str
+) -> None:
+    store = PostgresPublicationStore(engine=engine)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy=claim_strategy, start_loop=False)
+
+    async def declines(event: G04Event) -> None:
+        raise RuntimeError("card declined")
+
+    _bootstrap_with_listener(declines)
+    pub = _pub(1, declines, attempt_count=10, last_error="boom")
+    await store.save(pub)
+
+    outcome = await outbox.force_retry(pub.id)
+
+    row = await _stored_row(engine, pub.id)
+    assert outcome == "failed"
+    assert (row.attempt_count, row.last_error) == (1, "RuntimeError: card declined")
+
+
+async def test_force_retry_under_advisory_lock_reports_a_listener_that_failed_again(
+    tmp_path: Path,
+) -> None:
+    eng, store = await _advisory_store_with_one_lock_connection(tmp_path)
+    outbox.configure(store, JsonEventSerializer(), claim_strategy="advisory_lock", start_loop=False)
+
+    async def declines(event: G04Event) -> None:
+        raise RuntimeError("card declined")
+
+    _bootstrap_with_listener(declines)
+    pub = _pub(1, declines)
+    await store.save(pub)
+    try:
+        assert await outbox.force_retry(pub.id) == "failed"
+    finally:
+        await store.dispose()
+        await eng.dispose()
+
+
 async def test_force_retry_delivers_an_unclaimed_failed_row_inside_its_backoff(
     engine: Any,
 ) -> None:
@@ -3933,6 +4004,7 @@ async def test_a_cancelled_delivery_whose_release_fails_still_stops(
     assert held == []
 
 
+<<<<<<< HEAD
 async def test_a_cancelled_error_nothing_aimed_at_the_sweep_leaves_the_row_to_its_lease(
     engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -3962,12 +4034,27 @@ async def test_a_cancelled_error_nothing_aimed_at_the_sweep_leaves_the_row_to_it
 
 
 async def test_a_listener_raising_cancelled_error_is_charged_like_a_listener_failure(
+||||||| 4145127
+async def test_a_listener_raising_cancelled_error_is_charged_like_an_interrupted_delivery(
+=======
+async def test_a_listener_raising_cancelled_error_is_charged_like_any_failure(
+>>>>>>> 26ac8f8
     engine: Any,
 ) -> None:
     """A listener can raise CancelledError while nothing is stopping the
+<<<<<<< HEAD
     outbox, for instance by awaiting a task another component cancelled. The
     sweep records it as a failed attempt and releases the claim, so a listener
     that always does this dead-letters, and the sweep itself carries on."""
+||||||| 4145127
+    outbox, for instance by awaiting a task another component cancelled. Only
+    a stop releases the claim, so this row is charged when its lease lapses
+    and a listener that always does this dead-letters."""
+=======
+    outbox, for instance by awaiting a task another component cancelled. Only
+    a stop leaves the row uncharged, so a listener that always does this
+    dead-letters."""
+>>>>>>> 26ac8f8
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
 
@@ -3983,7 +4070,7 @@ async def test_a_listener_raising_cancelled_error_is_charged_like_a_listener_fai
     [again] = await store.claim_batch(
         owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
     )
-    assert again.attempt_count == 1
+    assert (again.attempt_count, again.last_error) == (1, "CancelledError")
 
 
 async def test_a_sweep_skipping_a_row_this_process_is_delivering_charges_nothing(
@@ -4016,7 +4103,7 @@ async def test_a_sweep_skipping_a_row_this_process_is_delivering_charges_nothing
     [again] = await store.claim_batch(
         owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
     )
-    assert (again.attempt_count, again.last_error) == (1, "boom")
+    assert (again.attempt_count, again.last_error) == (1, "RuntimeError: boom")
 
 
 async def test_a_sweep_leaves_a_delivery_that_outlived_its_lease_alone(engine: Any) -> None:

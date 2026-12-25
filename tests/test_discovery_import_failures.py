@@ -15,6 +15,10 @@ Covers three failure modes of modulith/builtin/discovery.py:
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -192,3 +196,138 @@ def test_broken_manifest_file_fails_bootstrap(make_fake_app) -> None:
 
     with pytest.raises(ConfigurationError, match="_manifest"):
         _run(publish(object()))
+
+
+# ---------------------------------------------------------------------------
+# sys.exit() on import is a failure of the module, not an order to the command
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("file", ["__init__.py", "payments/__init__.py", "payments/_manifest.py"])
+def test_sys_exit_on_import_is_an_import_failure(make_fake_app, file: str) -> None:
+    """A leftover ``main(); sys.exit()`` used to end `modulith verify` with exit
+    code 0 and no output, which a CI gate reads as a clean project."""
+    from typer.testing import CliRunner
+
+    from modulith import cli, configure
+
+    pkg = make_fake_app({"payments": "", "orders": ""}, extra_files={file: "raise SystemExit"})
+    configure(package=pkg)
+
+    result = CliRunner().invoke(cli.app, ["verify"])
+
+    assert result.exit_code == 1, result.output
+    broken = f"{pkg}.payments" if "payments" in file else pkg
+    assert f"{broken}" in result.stderr
+    assert "calls sys.exit() when it is imported" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("source", "first_line"),
+    [
+        ("import missing_library\n", ", line 1, in <module>\n    import missing_library"),
+        ("def broken(:\n", ", line 1\n    def broken(:"),
+    ],
+)
+@pytest.mark.parametrize("file", ["__init__.py", "_manifest.py"])
+def test_the_traceback_of_a_module_starts_in_the_application(
+    make_fake_app, caplog, source: str, first_line: str, file: str
+) -> None:
+    from modulith import configure, publish
+
+    configure(package=make_fake_app({"broken": ""}, extra_files={f"broken/{file}": source}))
+
+    with pytest.raises(ConfigurationError):
+        _run(publish(object()))
+
+    traceback = caplog.text.split("failed to import", 1)[1]
+    assert first_line in traceback
+    assert traceback.count('  File "') == 1, traceback
+
+
+def test_inspection_that_ends_early_is_an_error(make_fake_app, capsys) -> None:
+    """The child that inspects the application for `modulith run` can end with code
+    0 and no report, which reached the user as a FileNotFoundError traceback."""
+    import typer
+
+    from modulith import cli
+
+    pkg = make_fake_app({"payments": "import os\nos._exit(0)\n"})
+
+    with pytest.raises(typer.Exit) as stopped:
+        cli._inspect_application(
+            pkg, app_module=f"{pkg}.main:app", log_level="error", verify_warn=False, isolate=None
+        )
+
+    assert stopped.value.exit_code == 1
+    assert "error: inspecting package 'fakeapp' ended without a report" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Commands that report on the modules see them with auto_discover off
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "exit_code", "expected"),
+    [
+        (["verify"], 1, "no-internal-imports"),
+        (["doctor"], 1, "1 violation(s)"),
+        (["info"], 0, "- orders"),
+        (["docs", "--output-dir", "out"], 0, "modules/orders.md"),
+        (["extract", "orders", "--output", "svc"], 1, "extraction blocked"),
+        (["openapi"], 0, "wrote OpenAPI for 1 module(s)"),
+    ],
+    ids=lambda value: value[0] if isinstance(value, list) else "",
+)
+def test_commands_see_the_modules_with_auto_discover_off(
+    make_fake_app, monkeypatch, command: list[str], exit_code: int, expected: str
+) -> None:
+    """``auto_discover = false`` is about the application's startup. `verify` used to
+    check nothing under it and report a clean project."""
+    from typer.testing import CliRunner
+
+    from modulith import cli, configure
+
+    pkg = make_fake_app(
+        {
+            "orders": "from fastapi import APIRouter\nrouter = APIRouter()\n",
+            "inventory": "",
+        },
+        extra_files={
+            "orders/bad.py": "from fakeapp.inventory import _x\n",
+            "inventory/_x.py": "",
+        },
+    )
+    monkeypatch.setenv("MODULITH_AUTO_DISCOVER", "false")
+    configure(package=pkg)
+
+    result = CliRunner().invoke(cli.app, command)
+
+    assert expected in result.output, result.output
+    assert result.exit_code == exit_code, result.output
+
+
+@pytest.mark.parametrize("wrong", ["shopp", "shop.api", "my-shop", "./shop", ""])
+def test_a_wrong_package_name_is_one_line_that_lists_the_packages_there_are(
+    tmp_path: Path, wrong: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(f'[tool.modulith]\npackage = "{wrong}"\n')
+    for package in ("shop", "tests"):
+        (tmp_path / package).mkdir()
+        (tmp_path / package / "__init__.py").write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MODULITH_")}
+
+    result = subprocess.run(
+        [sys.executable, "-m", "modulith", "info"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 1
+    (line,) = result.stderr.splitlines()
+    assert line.startswith(f"error: the application package {wrong!r} failed to import (")
+    assert line.endswith(f"Packages in {tmp_path}: shop.")

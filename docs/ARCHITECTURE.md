@@ -85,7 +85,10 @@ Bootstrap assembles the whole system in one shot:
 bootstrap the runtime queues the listener and flushes it when the bus is
 created; after bootstrap it registers directly. In a single process the
 listener is wired correctly either way — the decorator never has to care
-whether bootstrap has happened yet.
+whether bootstrap has happened yet. The outbox bound from `outbox_url` delivers
+to it as well. After a restart, though, a publication saved for it fails its
+attempts until the listener's file is imported again, so import that file with
+its module.
 
 A process-per-module worker is stricter. It builds its broker consumer once at
 startup, and that subscription list and the serializer's allowed event types
@@ -94,10 +97,14 @@ runs locally but is **local-only**: it receives only events published in its
 own process, never broker deliveries, and the worker logs a WARNING naming it.
 Register such a listener while its module is imported.
 
-`configure()`, by contrast, is only legal **before** bootstrap. Once the
-runtime is bootstrapped its configuration is frozen (the `Configuration`
-dataclass is `frozen=True`) and `configure()` raises `ConfigurationError` —
-mutating config after start would create inconsistent state.
+`configure()`, by contrast, is only legal **before** the configuration is
+resolved. Bootstrap imports the application package first and resolves the
+configuration after it, so a `configure()` call at the top of the package's
+`__init__.py` counts in every process that starts modupy: the app, a CLI
+command, a worker. What the process configured itself before wins over it. The
+modules are imported later; a call in one of them, or after bootstrap, raises
+`ConfigurationError`, because the `Configuration` is frozen (`frozen=True`) and
+mutating it after start would create inconsistent state.
 
 ---
 
@@ -116,6 +123,7 @@ env vars runs. The design bias is *fail loud on misconfiguration* rather than
 silently guess:
 
 - **Unknown scalar keys raise**, listing the valid keys — a typo can't silently
+<<<<<<< HEAD
   no-op. So does a `broker_options` key the built-in broker it was written for
   does not read: the broker `pyproject.toml` or `configure()` names, not one an
   environment variable switches to at deploy time. With no broker named there,
@@ -125,6 +133,30 @@ silently guess:
   (`outbox_options`, `broker_options`, `workers`) come from
   `[tool.modulith.*]` subtables only. An empty-string env var is treated as
   *unset* (templated deploys commonly render `MODULITH_X=""`), and booleans are
+||||||| 4145127
+  no-op.
+- **Only scalar fields have env vars.** The table-valued fields
+  (`outbox_options`, `broker_options`, `workers`) come from
+  `[tool.modulith.*]` subtables only. An empty-string env var is treated as
+  *unset* (templated deploys commonly render `MODULITH_X=""`), and booleans are
+=======
+  no-op. Every refusal ends with the place the value came from: the path of the
+  `pyproject.toml`, the variable, or `configure()`.
+- **A name nothing reads warns.** A misspelled `broker_options` key, an option
+  that belongs to another built-in broker, another key of
+  `[tool.modulith.verify]`, or a `MODULITH_*` variable one typo away from a real
+  one (or named after a setting that has no variable) logs one WARNING per
+  process with the nearest valid name, and `modulith doctor` lists it. It does
+  not raise: an application with such a name runs today, on the default.
+  The options of a broker modupy does not ship are the plugin's own and are
+  never reported, and `doctor` alone mentions a table or variable that resembles
+  nothing modupy reads.
+- **Only single-value fields have env vars.** The list and table-valued fields
+  (`own_process`, `outbox_options`, `broker_options`, `workers`,
+  `subscriptions`) come from `pyproject.toml` only. An empty-string env var is treated as
+  *unset* (templated deploys commonly render `MODULITH_X=""`), whitespace around
+  a value is dropped, and booleans are
+>>>>>>> 26ac8f8
   parsed strictly (`1/true/yes` · `0/false/no`) — any other value raises rather
   than coercing garbage to `False`. Broker adapters additionally layer their
   own `MODULITH_BROKER_<KEY>` environment contract over `broker_options`.
@@ -138,15 +170,15 @@ silently guess:
   `broker`/`broker_options` are aliases but colliding subtables raise; a typo of
   a real subtable raises with a "did you mean" hint. `[tool.modulith.verify]`
   supports `disabled_rules`, a list of boundary-rule names to turn off (a
-  malformed value raises), and ignores any other key; genuinely-unknown
-  subtables are dropped silently for forward-compatibility.
+  malformed value raises); genuinely-unknown subtables are dropped, since a
+  plugin or a later version may own them.
 - **A `pyproject.toml` that fails to parse raises** — including the
   duplicate-key collision TOML throws when a key is written as both a scalar and
   a table. Silently skipping it would revert every setting (including
   `production = true`) to defaults with no warning.
 
-**`[tool.modulith.outbox_options]`.** Config load validates these eight keys
-whenever they are present. When the store is bound from `outbox_url` (a
+**`[tool.modulith.outbox_options]`.** Config load validates these keys whenever
+they are present. When the store is bound from `outbox_url` (a
 durable outbox and no store bound yet), `Runtime.bind_configured_outbox`
 forwards them to `outbox.configure()` in the same call that binds the store.
 Bootstrap makes that call only while `auto_discover` is on (the default);
@@ -164,9 +196,13 @@ check:
 | `retry_stale_seconds` | `30` | finite number > 0 |
 | `max_retry_backoff_seconds` | `300` | finite number > 0 |
 | `completion_mode` | `"update"` | `"update"`, `"delete"`, `"archive"` (§7.3) |
+| `renamed_listeners` | none | table of old listener id to new listener id (§7.2) |
 
-A ninth key, `sqlite_wal`, is validated too but is not a `configure()`
-setting: `bind_configured_outbox` applies it to the engine it builds, running
+Three more keys are validated too but are not `configure()` settings:
+`bind_configured_outbox` applies them to the engine it builds. `pool_size`
+(integer > 0) and `max_overflow` (integer of 0 or more) are SQLAlchemy's
+settings of the same names and default to its 5 and 10; DEPLOYMENT.md does the
+arithmetic for a whole deployment. `sqlite_wal` runs
 `PRAGMA journal_mode=WAL` on every new connection. It accepts `true` or `false`
 (off by default, so a database file's journal mode is never changed unless
 asked). It applies to SQLite only and is ignored for other databases, so one
@@ -182,7 +218,14 @@ the valid keys and suggests the closest one, so a misspelled or obsolete key
 fails at startup instead of being dropped silently. An application that calls
 `outbox.configure()` before bootstrap keeps its own store and settings:
 `outbox_url` and these keys are then not applied, and bootstrap logs a WARNING
-naming the tuning keys it ignored.
+naming the keys it ignored.
+
+A URL the engine cannot be built from is a `ConfigurationError` that names the
+setting and the fix (the URL to use, or the extra to install) and repeats the
+URL's scheme only, never its password. Two incomplete setups log a WARNING
+instead, because the application may still complete them: `outbox_url` without
+`outbox` at bootstrap, and a durable `outbox` without a store at
+`outbox.start()` or the first publish with a session bound.
 
 Two cross-field safety checks run in `_validate()`:
 
@@ -206,7 +249,8 @@ different from "explicitly chose memory").
 the `modulith_discover_modules` hook (`firstresult=True`: the first plugin to
 return a non-`None` list wins). The built-in implementation:
 
-- detects the application package from the call stack / config,
+- takes the application package the runtime resolved from the configuration, or
+  detected (SPEC §6.4),
 - walks its immediate subpackages, treating each **non-underscore-prefixed**
   subpackage as a module (`_internal/` and friends are private), except a
   `tests` or `test` package, which is test code and is never imported (the
@@ -216,7 +260,8 @@ return a non-`None` list wins). The built-in implementation:
 
 Because discovery *imports* module packages, `@listener` functions must be
 reachable from the module's `__init__.py` (e.g. `from . import handlers`) to be
-registered at startup. Override the hook for custom layouts — namespace
+registered at startup. `modulith verify` reports a file with listeners that
+nothing imports. Override the hook for custom layouts — namespace
 packages, multi-root projects, filesystem manifests.
 
 ---
@@ -270,8 +315,9 @@ serializers are "one wins" drivers: exactly one is active per app, wired
 
 Either way a server calls `outbox.start()` from its ASGI startup, after
 `modulith.bootstrap()`, because `configure()` at import time runs before the
-event loop exists and the retry loop and crash sweep need it; it binds a
-session around the transaction that publishes with `outbox.bind_session()` and
+event loop exists and the retry loop and crash sweep need it; it publishes
+inside `outbox.transaction()`, which binds the session with
+`outbox.bind_session()`, commits, and ends the bind with
 `outbox.unbind_session()`; and it calls `outbox.shutdown()` on the way out.
 All of those, and `PostgresPublicationStore`, are the documented wiring surface
 in [STABILITY.md](STABILITY.md), even though the module holding the store is
@@ -324,7 +370,7 @@ flowchart TD
     A["await publish(event)"] --> R["Runtime.publish()"]
     S["publish_sync(event)"] --> Q{"loop running<br>on this thread?"}
     Q -->|yes| E["RuntimeError:<br>use await publish()"]
-    Q -->|no| N{"called from a<br>sync listener?"}
+    Q -->|no| N{"called from inside<br>a dispatch?"}
     N -->|no| D["block on the persistent<br>daemon-thread loop"]
     N -->|yes| F["block on a fresh<br>short-lived loop"]
     D --> R
@@ -372,14 +418,35 @@ fails with `database is locked`, and `publish()` re-raises the failure. Publish
 before you flush, as `place_order` in the
 [demo app](../examples/demo_app/shop/orders/__init__.py) does.
 
+### Event order
+
+Events have no order, in any topology and on any broker:
+
+- The listeners of one event run concurrently, and so do those of different
+  events. A listener that publishes a second event starts that event's
+  listeners before the first event's other listeners have finished.
+- A worker runs up to `dispatch_concurrency` deliveries at once, and replicas
+  of a module share its deliveries.
+- A failed delivery runs again after later ones.
+
+So a listener for `PaymentReceived` can run while the same module's listener
+for `OrderCreated` is still writing its copy of that order. If a listener needs
+data from an earlier event, put the data on the event that triggers it.
+Otherwise raise while the data is missing, so that the outbox or the broker
+delivers the event again; the in-memory path has no second delivery.
+`dispatch_concurrency = 1` with one worker makes a module start one broker
+delivery at a time, which keeps listeners from overlapping but still reorders
+retries.
+
 ### The four contexts, one API
 
 - **Async, no transaction** → in-memory concurrent dispatch.
 - **Async, inside a bound session** → durable outbox path.
 - **Sync code** → `publish_sync()` detects its context (SPEC §5.2): it refuses
   to run on a thread that already has a running loop (use `await publish`), runs
-  nested sync-listener publishes on a fresh short-lived loop to avoid exhausting
-  the shared executor, and otherwise dispatches on a persistent daemon-thread
+  a publish made from inside a dispatch (by a sync listener, or by sync code an
+  async one runs with `asyncio.to_thread`) on a fresh short-lived loop to avoid
+  exhausting the shared executor, and otherwise dispatches on a persistent daemon-thread
   loop and blocks. A budget timeout (default 30s) protects against listener
   deadlocks and raises `PublishSyncTimeout` — a subclass of `TimeoutError` that
   is deliberately distinct from a `TimeoutError` raised *by* a listener, so the
@@ -391,7 +458,9 @@ before you flush, as `place_order` in the
     bootstrap raises from the call. Sync code has no running loop to start the
     durable outbox's retry loop on: with an outbox bound from `outbox_url`, the
     retry loop and its crash sweep start at the first publish made inside a
-    bound session, as after `modulith.bootstrap()` from sync code.
+    bound session, as after `modulith.bootstrap()` from sync code. They start on
+    the server's loop when that publish comes from a `def` route, whose thread
+    can reach it, and on the daemon-thread loop otherwise.
   - **Outbox:** an outbox `AsyncEngine` also driven by `await publish()` on the
     app loop is shared across both loops. With asyncpg, aiomysql or asyncmy,
     the pool never hands a call a connection that another event loop opened:
@@ -470,7 +539,11 @@ sequenceDiagram
   events).
 - Dispatch happens **after commit**. The Postgres adapter registers a single
   SQLAlchemy `after_commit` listener that schedules delivery of the rows queued
-  during that transaction. Broker routing is **commit-gated** for the same
+  during that transaction, `pool_size` of them at a time. The deliveries run on
+  the committing event loop; a sync session that commits in a thread without one
+  hands them to the retry loop's. The listener also notes a session whose
+  database or schema is named differently from the store's: when a row is then
+  not found where the store reads, one ERROR names both places. Broker routing is **commit-gated** for the same
   reason: inside a transaction `publish()` must not touch the broker, because a
   rollback can't un-send a message.
 - An event loop runs at most two thirds as many after-commit deliveries at
@@ -513,11 +586,24 @@ A background retry loop drives redelivery:
   (recover everything a crash left behind); steady-state it runs every
   `retry_interval_seconds` (30) and takes only rows at least
   `retry_stale_seconds` (30) old, so it doesn't thrash on freshly-published
+<<<<<<< HEAD
   events. Each sweep takes up to `claim_batch_size` rows, and one that took a
   full batch and delivered at least one of its rows is followed at once by the
   next, so a backlog drains without waiting an interval per batch. A batch
   whose rows all failed, or still wait on their backoff or a full broker store,
   waits for the interval, so failing rows are not retried in a tight loop.
+||||||| 4145127
+  events.
+=======
+  events.
+- A full batch means that more rows are probably waiting, so the loop does not
+  wait for the interval then: it sweeps again at once, until a batch comes back
+  short or a whole batch moves nothing on. A row counts as moved on when it was
+  delivered, dead-lettered or tried for the first time, so a table full of rows
+  that only fail is still retried at the interval's pace. One sweep delivers
+  its rows one after the other, so a backlog uses at most a few connections of
+  the pool while live events are delivered beside it.
+>>>>>>> 26ac8f8
 - Start-up recovery is immediate: no grace period holds fresh rows back, so a
   new publication can wait behind a crashed process's backlog. Under the
   default `"lease"` strategy, `claim_batch` takes up to `claim_batch_size`
@@ -545,6 +631,16 @@ A background retry loop drives redelivery:
   cancels a sweep releases the row being delivered at once, and leaves only
   the unreached rows leased. Rows the sweep had already delivered, failed or
   released are not leased.
+- A row belongs to the process that registers its listener, under the id the
+  row carries or the one `renamed_listeners` replaces it with. What happens to
+  a row nobody registers depends on what the process can know. A single process
+  has every listener, so it charges the row and dead-letters it, and the
+  message lists the event's listeners and the setting to write. A
+  process-per-module worker cannot see what its siblings register: it leaves
+  the row untouched, and logs one WARNING per listener once the row has waited
+  for `max_retry_backoff_seconds` plus ten intervals (600 s) and no process
+  has claimed any row of that listener meanwhile. The row is delivered once
+  the setting names its new listener.
 - A delivery cut off mid-listener counts as a failed attempt. The claim
   marks a row's dispatch as started (`dispatch_started`, migration `0007`)
   just before its listener runs, and the next claim of a lapsed row with
@@ -595,8 +691,14 @@ A background retry loop drives redelivery:
   `modulith outbox status` and the doctor command) instead of retrying forever.
   Rows already over a lowered `dead_letter_after_attempts` are dead-lettered at
   the next sweep.
+- Each failed attempt logs a WARNING naming the listener, the event, the
+  attempt and the error, with the traceback on the first one. `last_error` keeps
+  the error's type and message, with characters a text column cannot store
+  written as escapes, so any failure can be recorded and counts.
 - The retry loop is exception-shielded end to end: an ack/observe/error-hook
-  failure is logged, never allowed to kill the loop.
+  failure is logged, never allowed to kill the loop. A listener that raises
+  `asyncio.CancelledError` while nothing is stopping the outbox has failed like
+  any other.
 
 **Postgres session settings for `"advisory_lock"`.** Shortening the wait after a
 host loss or a partition takes server keepalive settings, and running behind
@@ -638,9 +740,12 @@ bound-session path enlists a row naming those columns in the caller's own
 session, and the caller's business `commit()` — not just the sweep — fails
 outright on the missing column. The sweep's own claim query fails the same
 way and is exception-shielded (a transient store error must cost one sweep,
-not the whole retry loop), so a process that only reads the outbox degrades
-to "nothing is ever delivered" plus a repeating `outbox sweep failed`
-traceback; but any publish inside a bound transaction aborts that write.
+not the whole retry loop), so a process that only reads the outbox delivers
+nothing and logs one ERROR, `outbox sweep failed: the outbox tables in ... are
+missing or from an older version`, with the `modulith migrate` command to run;
+but any publish inside a bound transaction aborts that write. The error the
+application gets then carries the same line as a note, which Python prints
+under it in the traceback.
 
 Timestamps are normalized to UTC-aware on write because SQLite (used by the
 fast test suite against the same code path) loses tz. The default suite runs
@@ -713,6 +818,23 @@ class. The allowlist names event types only; a nested subclass tag builds only
 a class `@dataclass` decorated itself or one marked `@event`, with the
 allowlist or without.
 
+The annotations of an event class are its schema: they say what each JSON value
+is read back as. `JsonEventSerializer.serialize` reads its own bytes back before
+it returns them, and refuses a class defined inside a function, which no import
+can find again, so an event no listener could ever receive raises `TypeError`
+in the publisher, inside the transaction that would have stored it, instead of
+becoming a dead letter. An event that reads back as something else (a `datetime`
+under `Any` comes back as a `str`) is published, with one WARNING per field. In
+one process without the outbox nothing is serialized, so neither check runs
+there; a test that calls `serialize` runs both.
+
+The writer and the reader of an event can be different versions of the
+application, during a rolling deploy or after a rollback. A stored field the
+event class does not declare is therefore left out with a WARNING, and a missing
+one takes its default. SPEC §4.2 has the complete rules. `modulith verify`
+compares the classes with a committed record of their fields and fails on a
+change this cannot absorb (SPEC §8.6).
+
 ---
 
 ## 8. Cross-process delivery
@@ -730,7 +852,10 @@ module worker stamps its module package in a `publisher_module` broker header
 (also on an outbox-routed send), or every package it hosts, comma-separated,
 when several modules share it, less any whose listener failed during a
 `publish()` outside a transaction, so that module's consumer retries it from
-the copy. A consumer skips the listeners those modules
+the copy. The header also names, by id, each listener that ran there and that
+other workers may hold as well: a plugin's, which no module owns, or one from a
+file outside its owner's package. A consumer skips the listeners the header
+names and those its modules
 own, so the broker copy reaching the publisher's own worker, or a second
 replica of it, does not run them again. Listeners of other modules run from the
 broker copy, as do all listeners for a message without the header (a publisher
@@ -738,9 +863,56 @@ that hosts no module, or one sent before the header existed). So a process that
 hosts no module stamps nothing, and a listener registered both in its own bus
 and in a worker runs in each; listeners must be idempotent under at-least-once
 delivery anyway.
+<<<<<<< HEAD
 In process topology an event with no local listener is routed too, without `@externalized`, because its listeners live in other workers.
 An unmarked event that its publisher also listens to stays in the publisher's worker, and `modulith run` warns before it starts any worker, naming the event and the modules that miss it. It finds the publishers in the manifests and by reading each module's `publish(...)` calls, as `modulith docs` does, so it can miss one.
 A worker that several modules share (`own_process`, §10) cannot tell which of its modules published an event, so a local listener may belong to another module, and the publisher's peers in other workers would miss the event. `modulith run` therefore reads, in the subprocess that inspects the application before any worker starts, which modules consume each event type, and hands every worker the types a module outside that shared worker consumes (`MODULITH_REMOTE_EVENT_TYPES`). The shared worker routes those, local listener or not; any other event with a local listener stays in memory, as in a single process, so the broker plays no part in its publish. A listener registered outside any module import counts for no module, since it runs wherever its event is published; one in a file outside its owner's package, such as `app/shared.py`, counts for every module, since its owner can differ between workers. The worker also routes an event whose own listener failed during a `publish()` outside a transaction, for that module's consumer to retry, and, started without the list (by hand, or from a manifest you wrote), it routes every event it publishes. An event that cannot be JSON-serialized fails the publish with the serializer's `TypeError`, which names the event type and field, when a module in another process consumes it, when it is `@externalized`, or when it has no local listener; that publish, like one whose payload exceeds the configured `max_payload_bytes`, fails before any local listener runs, in a transaction or not, so a retried publish repeats no listener's side effects. The event is encoded once, before its listeners run, so every copy the worker sends, the retry of a failed listener included, is the event as published. That retry copy is checked only once a listener has failed: its target, its size and any other error encoding it raised (an unset `field(init=False)`, nesting past the recursion limit, a `BaseException` such as `CancelledError` that code run while encoding raises) then fail the publish after the listeners, never one whose listeners all succeed; only a `KeyboardInterrupt` or `SystemExit` raised while encoding it stops the publish at once, before any listener runs. One the worker routes only because it was started without the list, or to retry a failed listener, stays with the worker's own listeners instead, with a WARNING once per event type, as it would in a worker hosting only its publisher. The JSON serializer refuses a value no consumer of this release could decode, including a few 0.13.2 sent and delivered (MIGRATION_GUIDE.md lists them, to find before upgrading), so such an event fails its publish after the upgrade rather than reaching consumers that would dead-letter it. The list is built once, when `modulith run` starts, so a worker hosting one module that restarts with code listening to an event the list lacks logs an ERROR naming it: the shared worker may keep that event in memory until `modulith run` restarts.
+||||||| 4145127
+In process topology an event with no local listener is routed too, without `@externalized`, because its listeners live in other workers.
+A worker that several modules share (`own_process`, §10) cannot tell which of its modules published an event, so a local listener may belong to another module, and the publisher's peers in other workers would miss the event. `modulith run` therefore reads, in the subprocess that inspects the application before any worker starts, which modules consume each event type, and hands every worker the types a module outside that shared worker consumes (`MODULITH_REMOTE_EVENT_TYPES`). The shared worker routes those, local listener or not; any other event with a local listener stays in memory, as in a single process, so the broker plays no part in its publish. A listener registered outside any module import counts for no module, since it runs wherever its event is published; one in a file outside its owner's package, such as `app/shared.py`, counts for every module, since its owner can differ between workers. The worker also routes an event whose own listener failed during a `publish()` outside a transaction, for that module's consumer to retry, and, started without the list (by hand, or from a manifest you wrote), it routes every event it publishes. An event it routes despite a local listener that cannot be JSON-serialized stays with the worker's own listeners, with a WARNING once per event type, as it would in a worker hosting only its publisher; an `@externalized` event, or one with no local listener, still fails the publish. The list is built once, when `modulith run` starts, so a worker hosting one module that restarts with code listening to an event the list lacks logs an ERROR naming it: the shared worker may keep that event in memory until `modulith run` restarts.
+=======
+
+In process topology an event needs no `@externalized` to reach the other
+workers. One with no local listener always goes to the broker. One with a local
+listener goes there too, so that a module elsewhere that listens to it as well
+receives it, unless the worker knows that nothing outside it does:
+
+- `modulith run` reads, in the subprocess that inspects the application before
+  any worker starts, which modules consume each event type, and hands every
+  worker the answer (`MODULITH_EVENT_CONSUMERS`). An event consumed only by
+  modules the worker hosts stays in memory, as in a single process, so the
+  broker plays no part in its publish. A listener registered outside any module
+  import counts for no module, since it runs wherever its event is published;
+  one in a file outside its owner's package, such as `app/shared.py`, counts for
+  every module, since its owner can differ between workers.
+- That list covers the modules `modulith run` can see. A service extracted from
+  the application, or one written apart from it, shows only in the broker, so
+  before it serves and every 5 seconds after that, the worker asks the broker
+  who subscribes to the events it keeps in memory. Once a consumer group that
+  belongs to no module of the application does, the worker sends that event
+  too, and logs it at INFO. The built-in brokers answer through
+  `subscriber_groups(targets)`; with a broker that has no such method, or that
+  refuses the first look (a WARNING), the worker sends every event.
+- A worker started any other way, by hand, from a Kubernetes manifest or in an
+  extracted service, has no such list and sends every event it publishes. Its
+  own consumer skips the copy, so an event nobody else listens to costs one
+  message on the broker, and its publish fails when the broker is down. When
+  you do know what is consumed elsewhere, set `MODULITH_REMOTE_EVENT_TYPES` on
+  that worker to those event types, fully qualified and comma-separated, or to
+  an empty string when there are none: every other event it listens to then
+  stays in memory.
+
+The list is built once, when `modulith run` starts, so a worker that restarts
+with code listening to an event it did not listen to then logs an ERROR naming
+it: another worker may keep that event in memory until `modulith run` restarts.
+A worker that several modules share (`own_process`, §10) also routes an event
+whose own listener failed during a `publish()` outside a transaction, for that
+module's consumer to retry. An event routed despite a local listener that
+cannot be JSON-serialized stays with the worker's own listeners, with a WARNING
+once per event type; an `@externalized` event, or one with no local listener,
+still fails the publish.
+
+>>>>>>> 26ac8f8
 The runtime resolves an event's broker target in
 priority order:
 
@@ -753,7 +925,7 @@ In process topology the whole decision runs on every publish, and a bound sessio
 ```mermaid
 flowchart TD
     P["publish(event)"] --> H{"hook or explicit<br>target found?"}
-    H -->|no| X{"bare externalized, or<br>no local listener?"}
+    H -->|no| X{"bare externalized, no local<br>listener, or consumers<br>elsewhere not ruled out?"}
     X -->|no| N["no broker send"]
     X -->|yes| D["default target<br>{broker}:<br>{module}.{qualname}"]
     H -->|yes| G["broker target"]
@@ -790,6 +962,7 @@ has an entry (when that read fails, say because one key is no longer a stream,
 the round reads each stream on its own, so only the broken one stops),
 `XACK`s on success, and reclaims messages a crashed consumer
 left pending via `XAUTOCLAIM` past an idle threshold — the at-least-once
+<<<<<<< HEAD
 recovery path. A reclaim lists the idle entries with `XPENDING ... IDLE` and
 claims them one at a time, each just before its dispatch, with one Lua script
 that checks that entry's idle time and runs `XAUTOCLAIM ... COUNT 1` from its
@@ -825,6 +998,94 @@ mode an undersized `max_stream_len` produces). And a `NOGROUP` error — a Redis
 that restarted without its snapshot — re-issues `ensure_group` instead of
 stalling consumption forever, since the group is otherwise created exactly once
 at `start()`.
+||||||| 4145127
+recovery path. A reclaim lists the idle entries with `XPENDING ... IDLE` and
+claims them one at a time, each just before its dispatch, with one Lua script
+that checks that entry's idle time and runs `XAUTOCLAIM ... COUNT 1` from its
+id. An entry is claimed only once it has been idle for `reclaim_min_idle_ms`
+plus the failure backoff for its delivery count (`retry_backoff_base_seconds`
+× 2^(n-1), capped by `retry_backoff_cap_seconds`, as on the polling brokers).
+A claim raises only the claimed entry's count. `XREADGROUP` counts a delivery
+for every entry it returns, but the consumer reads all its streams at once and
+runs one listener at a time, so `read` sets the count of every entry back to 0 (`XCLAIM ...
+RETRYCOUNT 0 JUSTID`, in a Lua script that skips an entry a peer has claimed),
+and `renew_claim`, just before the entry runs, raises a 0 to 1. So when an
+entry kills the worker, the entries read with it are reclaimed as their first
+delivery, uncharged and unlogged, and each crash charges only the entry that
+caused it. Each charged claim logs a WARNING and a dead letter by reclaim
+an ERROR, worded like the polling brokers' `log_charged_reclaim`. As there,
+this holds per consumer: another module's consumer in the same worker is
+still charged by its crashes. Messages lacking an `event_type` header, or that exhaust
+handling, go to a bounded dead-letter stream. Exhaustion is counted on Redis's
+own delivery count for the entry (`XPENDING`'s times-delivered: 1 once the
+consumer starts the entry, raised by each `XAUTOCLAIM`). The consumer checks it before it
+dispatches a reclaimed entry and dead-letters one that has already had
+`max_delivery_attempts` deliveries (a count above the cap, since it includes
+the reclaim in hand) without running its listener, since a listener that
+kills the worker never reports a failure. A listener that raises is still
+judged by the failure path after its `max_delivery_attempts`-th run. The ownership renewal before each
+later entry of a read batch (`XCLAIM ... JUSTID`) leaves the count alone, so
+waiting behind slower siblings spends none of the budget. Three details carry the
+at-least-once guarantee here. A message is never `XACK`ed without a successful
+dispatch. `XAUTOCLAIM`'s third reply element lists pending ids a `MAXLEN` trim
+removed from under the PEL — those *are* permanently lost, so the consumer logs
+them at ERROR rather than discarding the element silently (this is the failure
+mode an undersized `max_stream_len` produces). And a `NOGROUP` error — a Redis
+that restarted without its snapshot — re-issues `ensure_group` instead of
+stalling consumption forever, since the group is otherwise created exactly once
+at `start()`.
+=======
+recovery path. Every stream has its own poll loop and blocking read. The loops
+hand their entries to the polling brokers' dispatch
+(`adapters/_delivery_dispatch.py`, through `adapters/_stream_dispatch.py`), so
+Redis shares their rules: up to `dispatch_concurrency` listeners at once, claims
+renewed while a listener runs (`XCLAIM ... JUSTID` every third of
+`reclaim_min_idle_ms`) for at most ten times that window, `degraded` health once
+one is stuck, and an entry whose consumer died running alone. A stop gives
+running listeners 1 s, then hands what is pending back uncharged and due at
+once; a crash hands nothing back.
+
+A reclaim lists the idle entries with `XPENDING ... IDLE` and claims them one at
+a time, each just before its dispatch, with one Lua script that checks that
+entry's idle time and runs `XAUTOCLAIM ... COUNT 1` from its id. An entry is
+claimed only once it has been idle for `reclaim_min_idle_ms` plus the failure
+backoff for its delivery count (`retry_backoff_base_seconds` × 2^(n-1), capped
+by `retry_backoff_cap_seconds`, as on the polling brokers). A claim raises only
+the claimed entry's count. `XREADGROUP` counts a delivery for every entry it
+returns, but an entry can wait for a dispatch slot, so `read` sets the count of
+every entry back to 0 (`XCLAIM ... RETRYCOUNT 0 JUSTID`, in a Lua script that
+skips an entry a peer has claimed), and `renew_claim`, just before the entry
+runs, raises a 0 to 1. So when an entry kills the worker, the entries that never
+started are reclaimed as their first delivery, uncharged and unlogged. The ones
+that ran beside it are charged once, and then run alone, so each later crash
+charges only the entry that caused it. A listener that raised is not a crash:
+the consumer hands its entry over to a consumer named `modulith:released`, which
+no worker reads as, so an idle entry with any other owner is one whose consumer
+died. Each charged claim of such an entry logs a WARNING and a dead letter by
+reclaim an ERROR, worded like the polling brokers' `log_charged_reclaim`. As
+there, this holds per consumer: another module's consumer in the same worker is
+still charged by its crashes. Messages lacking an `event_type` header, or that
+exhaust handling, go to a bounded dead-letter stream. Exhaustion is counted on
+Redis's own delivery count for the entry (`XPENDING`'s times-delivered: 1 once
+the consumer starts the entry, raised by each `XAUTOCLAIM`). The consumer checks
+it before it dispatches a reclaimed entry and dead-letters one that has already
+had `max_delivery_attempts` deliveries (a count above the cap, since it includes
+the reclaim in hand) without running its listener, since a listener that kills
+the worker never reports a failure. A listener that raises is still judged by
+the failure path after its `max_delivery_attempts`-th run. The claim renewals
+leave the count alone, so waiting behind slower siblings spends none of the
+budget. Four details carry the at-least-once guarantee here. A message is never
+`XACK`ed without a successful dispatch. `XAUTOCLAIM`'s third reply element lists
+pending ids a `MAXLEN` trim removed from under the PEL — those *are* permanently
+lost, so the consumer logs them at ERROR rather than discarding the element
+silently (this is the failure mode an undersized `max_stream_len` produces).
+Entries trimmed before the group read them never enter the PEL, so before each
+read the broker compares how many entries left the stream with how many the
+group has read (`XINFO`, Redis 7 only) and logs the difference at ERROR. And a
+`NOGROUP` error — a Redis that restarted without its snapshot — re-issues
+`ensure_group` instead of stalling consumption forever, since the group is
+otherwise created exactly once at `start()`.
+>>>>>>> 26ac8f8
 
 ### 8.4 The database broker and consumer
 
@@ -868,7 +1129,13 @@ with `FOR UPDATE SKIP LOCKED` (Postgres / MySQL 8.0.1+ / MariaDB 10.6+) so
 concurrent workers of a replicated module partition the backlog instead of
 blocking or double-claiming. An older MySQL or MariaDB server is rejected with a
 `ConfigurationError` when a consumer subscribes. It gets no unlocked claim,
+<<<<<<< HEAD
 because without the clause two consumers would claim the same rows.
+||||||| 4145127
+because InnoDB's REPEATABLE READ would let two consumers claim the same rows.
+=======
+because two consumers' plain reads would return, and claim, the same rows.
+>>>>>>> 26ac8f8
 It deserializes each row by its `event_type` header, dispatches to the local
 listeners, then removes the row (`completion_mode="delete"`, the default) or
 marks it `done` (`"mark"`, leaving it for the prune job). Poison rows (missing
@@ -881,6 +1148,29 @@ dispatch failures increment `attempts` with capped backoff
 `max_delivery_attempts` (default 5). Idle polling backoff never narrows below
 the configured `poll_interval_ms`: it grows exponentially while the queue is
 empty but is capped at `max(poll_interval, 0.5s)`.
+
+*Isolation, deadlocks and lost connections.* An engine the broker builds from a
+URL runs in READ COMMITTED on Postgres and MySQL. Under InnoDB's default
+REPEATABLE READ, a claim or an ack also locks the index gaps that publishes
+insert into, so ordinary concurrent traffic deadlocks. READ COMMITTED does not
+end every deadlock: a prune, a dead-letter replay or a group drop locks many
+rows, in another order than the claims do. Every broker transaction that the
+server rolls back for a deadlock or a serialization failure is therefore run
+again (`DatabaseBroker._retry_rolled_back`, up to 8 attempts), as is one whose
+connection was lost before its last statement finished, which is what a pooled
+connection the server closed while it was idle looks like. A connection lost
+during COMMIT is not retried, because the commit may have happened: a direct
+`publish()` raises, and an outbox row is sent again under the same id. A MySQL
+server with `binlog_format=STATEMENT` refuses writes under READ COMMITTED, so
+there the broker stays on REPEATABLE READ, logs one WARNING and relies on the
+retry.
+
+*A server that does not answer.* Neither driver limits how long it waits, so the
+broker does: a publish or a completion write fails with `TimeoutError` after 60 s
+(`reclaim_stale_seconds` when that is longer), a claim after ten times that, and
+a prune after 6 h, since the last two may have large tables to scan. The
+consumer's health does not wait for the claim's limit: it reports `degraded` once
+a claim has gone unanswered for 30 s.
 
 *Crash recovery.* A worker that crashes between claim and ack leaves its row
 `claimed`; the next claim reclaims it once `claimed_at` is older than
@@ -977,11 +1267,14 @@ cost of a query per timestamp.
 
 *Retention.* Terminal rows (`done`/`dead`) accumulate, so the consumer runs a
 background prune. By default it deletes terminal rows, `done` and
-dead-lettered, older than 3 days: `retention_age_seconds` defaults to 259200
-and is measured from `created_at`. `prune_interval_seconds` (default 300) sets
+dead-lettered, 3 days after they became terminal: `retention_age_seconds`
+defaults to 259200 and is measured from the row's last claim or renewal
+(`claimed_at`, or `available_at` where the write that ended the row cleared
+it), so a dead letter is kept that long however old its event was.
+`prune_interval_seconds` (default 300) sets
 how often it runs, and `prune_interval_seconds = 0` disables pruning. Raise
 `retention_age_seconds` to keep terminal rows longer. `retention_count`
-(newest-N per `(target, consumer_group)`) adds a count cap on top of the age
+(the last N per `(target, consumer_group)`) adds a count cap on top of the age
 cutoff, which stays in force when only the count is set. Pending/claimed rows
 are never touched, so prune can't drop undelivered work. A permanently-defunct
 consumer group's pending rows are, by that same rule, never pruned — remove the
@@ -1012,7 +1305,10 @@ reads. Two consumers of one group on one file never claim the same row, but
 their claims run one after another instead of partitioning the backlog in
 parallel as on Postgres/MySQL. Every connection uses WAL journaling and
 `busy_timeout`, plus a bounded application-level retry on a transient
-"database is locked". Postgres `LISTEN`/`NOTIFY` (a low-latency alternative to polling) is a
+"database is locked". The writes of one process take turns: each waits up to
+30 s for the ones before it, so a burst of publishes is slowed down rather than
+refused, and only a longer queue fails, with a `TimeoutError` that says so.
+Postgres `LISTEN`/`NOTIFY` (a low-latency alternative to polling) is a
 planned opt-in; today the transport polls on every dialect.
 
 ### 8.5 The durable local SHM broker
@@ -1123,32 +1419,42 @@ surfaces by cost (`modulith/manifest.py` module docstring):
 
 - **Bootstrap manifest verification** (`verify_manifest`, every startup when
   `verify_manifests` is on — cheap, in-process, no AST): every declared
-  `listeners` name actually registered (catches "module silently failed to
-  import" — the worst kind of bug, since it drops events silently), and every
+  function in `listeners` actually registered (catches one that lost its
+  `@listener`, which drops events silently), and every
   declared `publishes` name is defined in the package namespace (catches dead
   code and renamed events). A failure aborts boot with a `file:line`.
 - **The AST boundary verifier** (`modulith/builtin/verifier.py`, run via
   `modulith verify` in CI / pre-commit, and at bootstrap when
   `strict_boundaries = true`): the rules that need static analysis — no
-  cross-module imports of internals, no dependency cycles, cross-module imports
+  cross-module use of internals, no dependency cycles, cross-module imports
   match `declared_dependencies`, the contracts module is a sink, best-effort
-  data-ownership (`owns_tables`), and a warning when a module imports an
-  `own_process` module. It supports a **ratcheting baseline**
-  (count-aware): grandfather existing violations by a stable hash so you can
-  adopt modupy on a messy codebase and enforce "no new violations" while paying
-  down the old ones. `strict_boundaries` is off by default, because the scan
-  parses every source file under every module. With it on, bootstrap runs the
-  same checks after manifest verification and raises `ConfigurationError` on any
-  violation, warnings included, so a violating app cannot start; the baseline
-  does not apply to this check, and single-process `modulith dev` only warns.
+  data-ownership (`owns_tables`), a warning when a module imports an
+  `own_process` module, a file with listeners that nothing imports, and event
+  classes that no longer match the committed record of their fields. One scan
+  feeds them all (`modulith/builtin/_source.py`):
+  `scan_module()` picks a module's files, parses each once and records its
+  imports, uses of a module object, tables and ignore comments, and a file it
+  cannot read is a finding. `shared_scan()` makes several checks share the
+  result; `parsed_sources()` yields the trees for a check that needs more.
+  It supports a **ratcheting baseline**: grandfather existing violations by what
+  they couple, so you can adopt modupy on a messy codebase and enforce "no new
+  violations" while paying down the old ones. `strict_boundaries` is off by
+  default, because the scan parses every source file under every module. With it
+  on, bootstrap runs the same checks after manifest verification and raises
+  `ConfigurationError` on any violation, warnings included, so a violating app
+  cannot start; findings that 0.13.2 did not make are logged instead, so that an
+  upgrade does not stop an app. The baseline does not apply to this check, and
+  single-process `modulith dev` only warns.
 
 `consumes` is descriptive only (drives docs/audit) — no single process knows
 every publisher, so it isn't cross-validated at bootstrap.
 
 The `modulith audit` and `modulith doctor` commands read the same model:
 `audit` analyzes an existing codebase for migration readiness; `doctor` runs
-operational + architectural health checks (outbox health, boundary health,
-split-readiness) with 80%/95% thresholds.
+operational + architectural health checks: whether `modulith run` could start with
+the resolved configuration (through the supervisor's and the consumers' own code),
+whether the broker and the outbox database answer, outbox and boundary health, and
+split-readiness with 80%/95% thresholds.
 
 ---
 
@@ -1171,18 +1477,34 @@ split-readiness) with 80%/95% thresholds.
   `modulith run` discovers the names in a short-lived subprocess
   (`modulith._inspect`), so the supervisor itself imports no application
   module. The subprocess bootstraps the application, runs the boundary checks,
+<<<<<<< HEAD
   reports which modules serve HTTP and warns about the middleware,
   dependencies and exception handlers the named app adds, which no worker runs,
   and about events that stay in their publisher's worker (§8.1).
   It imports that app for the warning, skips the warning when the import takes
   over 5 seconds, and exits without waiting for threads the import started.
+||||||| 4145127
+  reports which modules serve HTTP and warns about the middleware,
+  dependencies and exception handlers the named app adds, which no worker runs.
+  It imports that app for the warning, skips the warning when the import takes
+  over 5 seconds, and exits without waiting for threads the import started.
+=======
+  reports which modules serve HTTP and what the package set with `configure()`,
+  and warns about what changes for the named app: what it sets up that no worker runs, the routes only workers make public,
+  the URLs that stop answering and the WebSocket routes the proxy does not
+  forward. It imports that app for the warnings and exits without waiting for
+  threads the import started. When it cannot read the app, or the import takes
+  over 5 seconds, it says so and names what to check by hand.
+>>>>>>> 26ac8f8
   With `own_process`, only the named modules get a spec each; the others share
   one spec named by their modules joined with commas, whose proxy rules route
   each module's prefix to it and check its identity under that joined name.
   The supervisor spawns one uvicorn subprocess per worker spec, forwards each
   worker's logs, and monitors them. Crash recovery restarts a dead worker with
   **exponential backoff (1 s doubling to 16 s)** plus a crash-loop breaker that
-  gives up after six consecutive crashes. On shutdown: POSIX `SIGTERM`s all
+  gives up after six consecutive crashes. On POSIX each worker leads a process
+  group of its own, so a terminal's Ctrl-C reaches the supervisor only and the
+  workers outlive the proxy's drain. On shutdown: POSIX `SIGTERM`s all
   workers, waits, then `SIGKILL`s stragglers; Windows has no signal delivery on
   `subprocess.Popen` — `terminate()`/`kill()` both call `TerminateProcess`, an
   immediate, unmaskable hard kill with no graceful pass, so the SIGKILL step
@@ -1190,15 +1512,16 @@ split-readiness) with 80%/95% thresholds.
   workers die with a SIGKILL'd/crashed supervisor) is Linux-only; on any other
   platform a hard-killed supervisor can orphan workers holding their
   statically-assigned ports, and the supervisor logs a warning once at startup
-  when that protection is unavailable. A worker whose supervisor has been gone
-  for 30 s exits on its own wherever orphans are reparented (not Windows),
-  which also covers a Linux worker whose blocked event loop cannot act on the
-  parent-death signal. With `worker_liveness_timeout_seconds` set, the
+  when that protection is unavailable. Wherever orphans are reparented (Linux
+  and macOS, not Windows) a worker whose supervisor is gone sends itself
+  `SIGTERM`, and exits without a shutdown if it still runs 30 s later, which
+  covers one whose blocked event loop cannot act on a signal. With `worker_liveness_timeout_seconds` set, the
   supervisor polls each worker's `/health` and kills a worker that stops
   answering, which the crash recovery then restarts.
 - **The reverse proxy** (`modulith/proxy.py`): a FastAPI ASGI app that routes
   each request to the right worker by **URL prefix** (longest prefix wins),
-  strips hop-by-hop headers before forwarding, keeps query strings out of its
+  strips hop-by-hop headers before forwarding, passes the `Host` it received on
+  so a module builds public URLs, keeps query strings out of its
   own logger, of uvicorn's access and WebSocket handshake lines and of httpx's
   request lines (each worker filters its uvicorn lines the same way) so
   credentials aren't persisted, bounds request bodies
@@ -1255,10 +1578,11 @@ prefixing each schema name with its module and failing on a conflict; see
   shielded — a failing exporter can't affect delivery.
 - **Testing** (`modulith/testing.py`, SPEC Part XI): a pytest plugin whose
   fixtures are opt-in, so a test gets one only by naming it as an argument.
-  `modulith_app` resets the runtime singleton around the test, drops the
-  application package's modules first imported during it, and hands back a
-  capture handle for asserting
-  published events. `modulith_module("myapp.orders", mock_modules=[...])`
+  `modulith_app` resets the runtime singleton around the test and hands back a
+  capture handle for asserting published events. A test that imports the
+  application itself gets a fresh copy of its modules
+  (`modulith/_test_modules.py`); one whose file already imported it keeps the
+  loaded copy, whose listeners the fixture registers again. `modulith_module("myapp.orders", mock_modules=[...])`
   isolates one module from its siblings, with dotted module names. A
   `modulith_isolated` marker runs a test in its own subprocess, and a fluent
   `Scenario` API publishes a trigger and polls for the expected downstream
@@ -1281,10 +1605,10 @@ for the full contract.
 | Outbox | `builtin/outbox.py`, `adapters/postgres_outbox.py`, `_claims.py`, `serializers.py` |
 | Schema migrations | `adapters/migrations/` and `adapters/alembic.ini` (the packaged Alembic revisions for the outbox and broker tables, applied by `modulith migrate`) |
 | Brokers | `brokers.py`, `adapters/redis_broker.py`, `adapters/db_broker.py`, `adapters/shm_broker.py`, `adapters/_shm_*.py`, `_consumer.py`, `adapters/_state_path.py` (private per-user paths for local broker state), `adapters/_dead_letter.py` (the shape `modulith broker dead-letter` reads) |
-| Consumer internals | `adapters/_polling_consumer.py`, `adapters/_delivery_dispatch.py` and `adapters/_consumer_protocol.py` (the lifecycle, delivery and contract the database and SHM consumers share), `_health_failures.py` and `_shutdown.py` (consumer health and bounded shutdown, shared with the Redis consumer) |
+| Consumer internals | `adapters/_polling_consumer.py`, `adapters/_delivery_dispatch.py` and `adapters/_consumer_protocol.py` (the lifecycle, delivery and contract the database and SHM consumers share), `adapters/_stream_dispatch.py` (the same delivery for the Redis consumer), `_health_failures.py` and `_shutdown.py` (consumer health and bounded shutdown, shared with the Redis consumer) |
 | Process topology | `_worker.py`, `supervisor.py`, `proxy.py` |
-| Verification & tooling | `builtin/verifier.py`, `builtin/docs.py`, `audit.py`, `doctor.py`, `cli.py`, `__main__.py` (`python -m modulith`) |
+| Verification & tooling | `builtin/verifier.py`, `builtin/_source.py`, `builtin/docs.py`, `audit.py`, `doctor.py`, `cli.py`, `__main__.py` (`python -m modulith`) |
 | Extraction & deployment output | `extract.py` (`modulith extract`), `k8s.py` (`modulith k8s-manifest`), `openapi.py` (`modulith openapi`) |
-| Observability & testing | `builtin/observability.py`, `testing.py` |
+| Observability & testing | `builtin/observability.py`, `testing.py`, `_test_modules.py` |
 
 For the design rationale behind any of these, see the corresponding SPEC part.

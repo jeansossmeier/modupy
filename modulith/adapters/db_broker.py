@@ -47,16 +47,19 @@ Configuration resolves ``MODULITH_BROKER_<KEY>`` env var (blank == unset) >
                                (default 10; 1 = sequential)
   reclaim_stale_seconds       a row claimed but not ack'd/failed within this many
                                seconds is treated as orphaned (crashed consumer)
-                               and reclaimed by the next claim (default 60)
+                               and reclaimed by the next claim (default 60);
+                               a value above 60 is also how long a call waits for
+                               a server that does not answer
   max_delivery_attempts       a message that fails to dispatch this many times is
                                dead-lettered instead of retried forever (default 5)
   retry_backoff_base_seconds  failure backoff before redelivery: base * 2^(n-1),
   retry_backoff_cap_seconds    capped (defaults 0.05s and 5s)
-  retention_age_seconds       prune deletes terminal ('done'/'dead') rows older
-                               than this many seconds (default 259200 = 3 days,
-                               so dead letters cannot grow unboundedly)
-  retention_count             prune keeps only the newest N terminal rows per
-                               (target, consumer_group)
+  retention_age_seconds       prune deletes rows that became terminal
+                               ('done'/'dead') more than this many seconds ago
+                               (default 259200 = 3 days, so dead letters cannot
+                               grow unboundedly)
+  retention_count             prune keeps only the N rows per
+                               (target, consumer_group) that became terminal last
   prune_interval_seconds      how often the consumer's background prune runs
                                (default 300s; set to 0 to disable pruning)
 
@@ -98,7 +101,7 @@ lock, as a deferred transaction's first write does).
 Retention: terminal rows ('done' left by ``completion_mode='mark'``, and
 'dead' letters) accumulate unless pruned. ``DatabaseBroker.prune()`` deletes
 them by age (``retention_age_seconds``) and/or by count (``retention_count``,
-newest-N per ``(target, consumer_group)``); pending/claimed rows are never
+the last N per ``(target, consumer_group)``); pending/claimed rows are never
 touched, so prune can never drop an undelivered message. ``DatabaseConsumer``
 runs it on a background interval when either retention knob is configured.
 The same prune path always removes expired retained sources and their replay
@@ -112,7 +115,9 @@ removes its subscription rows and undelivered messages when decommissioning
 a module.
 
 Resilience posture mirrors ``modulith._consumer.BrokerConsumer``: a
-background poll loop with capped exponential backoff on backend errors,
+background poll loop with capped exponential backoff on backend errors, a time
+limit on every call to a server (``_answer_within``), a retry of transactions
+the server rolled back (``_retry_rolled_back``),
 ``stop()`` that never raises, poison messages (undeserializable payload or
 missing ``event_type``) dead-lettered immediately, and dispatch failures
 retried with backoff up to an attempt cap before being dead-lettered. A
@@ -141,15 +146,18 @@ import math
 import os
 import random
 import re
-import socket
 import threading
-import traceback
 import weakref
-from collections.abc import Awaitable, Callable, Coroutine
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    nullcontext,
+)
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Concatenate, NoReturn, ParamSpec, TypeVar, cast
+from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from modulith import (
@@ -161,24 +169,19 @@ from modulith import (
     hookimpl,
 )
 
+from .._error_text import masked_url
 from ..config import (
-    _ENV_FALSE,
-    _ENV_TRUE,
     DEFAULT_BROKER_DB_FILENAME,
     DEFAULT_MAX_PAYLOAD_BYTES,
     DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
     DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     MAX_PAYLOAD_BYTES,
     _expected_groups_target,
-    _redact_broker_url,
-    _refuse_misread_url,
-    _rendered_url,
-    _sqlalchemy_url,
     _validate_retry_backoff,
     _validate_sql_schema,
     retry_backoff_s,
 )
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, log_charged_reclaim, log_dead_letter
+from ._consumer_protocol import RECLAIMED_MID_DISPATCH, log_charged_reclaim
 from ._dead_letter import DeadLetter
 from ._polling_consumer import PollingConsumer
 from ._state_path import default_state_directory, resolve_state_file
@@ -270,13 +273,25 @@ _DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 250
 # contended fleet cannot stall a single write for 8 x busy_timeout.
 _SQLITE_BUSY_MAX_RETRIES = 8
 _SQLITE_BUSY_TOTAL_BUDGET_S = 2.0
-# Longest a SQLite write waits for a connection from the broker's pool, kept
-# apart from the lock budget above (see _write); SQLAlchemy's own pool_timeout.
-_SQLITE_CONNECTION_WAIT_S = 30.0
+# How long a SQLite write waits for the broker's own earlier writes to finish
+# before it fails, the same as SQLAlchemy's default wait for a pooled connection.
+_SQLITE_TURN_TIMEOUT_S = 30.0
 # Schema create is startup-only and may wait on a peer's create_all; allow a
 # longer wall budget / retry count than the hot-path write retries.
 _SQLITE_SCHEMA_BUSY_BUDGET_S = 15.0
 _SQLITE_SCHEMA_BUSY_MAX_RETRIES = 32
+
+# How long a call to a Postgres / MySQL server may go unanswered before it fails
+# with TimeoutError; ``reclaim_stale_seconds`` raises it when larger. Neither
+# driver has a limit of its own, so without one a frozen server or a dropped
+# network flow blocks a publish forever. Longer than any wait the server ends by
+# itself, such as MySQL's 50s innodb_lock_wait_timeout.
+_SERVER_CALL_TIMEOUT_S = 60.0
+# A claim or prune scans tables of any size, so its limit is far above the time
+# a slow one needs; health reports an unanswered claim long before.
+_CLAIM_TIMEOUT_FACTOR = 10.0
+_PRUNE_TIMEOUT_S = 6 * 3600.0
+_CLOSE_TIMEOUT_S = 5.0
 
 # MySQL named locks are connection-scoped, so the implementation holds them
 # until the replay transaction commits and then releases them explicitly.
@@ -453,32 +468,6 @@ def _is_sqlite_locked(exc: BaseException) -> bool:
     return "database is locked" in message or "database table is locked" in message
 
 
-def _is_sqlite_table_locked(exc: BaseException) -> bool:
-    """True for a shared-cache table lock ('database table is locked',
-    SQLITE_LOCKED), which SQLite reports at once instead of waiting out
-    ``busy_timeout`` as it does for SQLITE_BUSY."""
-    orig = getattr(exc, "orig", None)
-    message = (str(orig) if orig is not None else str(exc)).lower()
-    return _is_sqlite_locked(exc) and "database table is locked" in message
-
-
-# "Table ... was skipped since its definition is being modified by concurrent DDL".
-_MYSQL_CONCURRENT_DDL_ERROR = 1684
-
-
-# "Lock wait timeout exceeded" and "Deadlock found": another transaction was in
-# the way, and the same one, rolled back and run again, can succeed.
-_MYSQL_LOCK_CONFLICTS = frozenset({1205, 1213})
-_MYSQL_LOCK_CONFLICT_ATTEMPTS = 3
-
-
-def _is_mysql_lock_conflict(exc: BaseException) -> bool:
-    from sqlalchemy.exc import DBAPIError
-
-    args: tuple[Any, ...] = getattr(exc.orig, "args", ()) if isinstance(exc, DBAPIError) else ()
-    return bool(args) and args[0] in _MYSQL_LOCK_CONFLICTS
-
-
 def _is_already_exists(exc: BaseException) -> bool:
     """True for a 'relation/table already exists' DDL error across the three
     supported dialects — the benign loser of a cross-process CREATE TABLE race.
@@ -487,20 +476,14 @@ def _is_already_exists(exc: BaseException) -> bool:
     so two workers bootstrapping the same fresh DB can both pass the existence
     check and both issue CREATE; the loser gets Postgres 'already exists',
     MySQL 1050 'Table ... already exists', or SQLite 'table ... already
-    exists' — all of which carry the 'already exists' substring. PostgreSQL
-    reports a peer still creating the table as a unique violation in its
-    catalog (``_is_pg_catalog_unique_race``), and MySQL as error 1684. The
+    exists' — all of which carry the 'already exists' substring. The
     column backfill in ``_add_missing_message_columns`` races the same way;
     its loser gets 'duplicate column name' on MySQL and SQLite."""
     from sqlalchemy.exc import OperationalError, ProgrammingError
 
-    if _is_pg_catalog_unique_race(exc):
-        return True
     if not isinstance(exc, OperationalError | ProgrammingError):
         return False
     orig = getattr(exc, "orig", None)
-    if getattr(orig, "args", ())[:1] == (_MYSQL_CONCURRENT_DDL_ERROR,):
-        return True
     message = (str(orig) if orig is not None else str(exc)).lower()
     return "already exists" in message or "duplicate column name" in message
 
@@ -558,20 +541,8 @@ def _is_privilege_error(exc: BaseException) -> bool:
     )
 
 
-# The unique indexes of PostgreSQL's catalog that two concurrent CREATE SCHEMA
-# or CREATE TABLE statements for the same name meet in.
-_PG_CATALOG_NAME_INDEXES = frozenset(
-    {"pg_namespace_nspname_index", "pg_type_typname_nsp_index", "pg_class_relname_nsp_index"}
-)
-
-
-def _is_pg_catalog_unique_race(exc: BaseException) -> bool:
-    """True only for the loser of PostgreSQL's concurrent CREATE SCHEMA or
-    CREATE TABLE race."""
-    from sqlalchemy.exc import IntegrityError
-
-    if not isinstance(exc, IntegrityError):
-        return False
+def _pg_error(exc: BaseException) -> tuple[str | None, str | None]:
+    """The SQLSTATE and constraint name of a wrapped PostgreSQL error, if any."""
     orig = getattr(exc, "orig", None)
     cause = getattr(orig, "__cause__", None)
     sqlstate = (
@@ -587,7 +558,63 @@ def _is_pg_catalog_unique_race(exc: BaseException) -> bool:
         or getattr(cause, "constraint_name", None)
         or getattr(cause_diag, "constraint_name", None)
     )
-    return sqlstate == "23505" and constraint in _PG_CATALOG_NAME_INDEXES
+    return sqlstate, constraint
+
+
+def _mysql_errno(exc: BaseException) -> int | None:
+    args = getattr(getattr(exc, "orig", None), "args", ())
+    return args[0] if args and type(args[0]) is int else None
+
+
+# Unique indexes on the PostgreSQL catalog that a CREATE SCHEMA or CREATE TABLE
+# trips over when a peer commits the same one between its check and its insert.
+_PG_CATALOG_INDEXES = frozenset(
+    {"pg_namespace_nspname_index", "pg_type_typname_nsp_index", "pg_class_relname_nsp_index"}
+)
+# ER_WARN_I_S_SKIPPED_TABLE: the existence check met a table a peer is creating.
+_MYSQL_CONCURRENT_DDL = 1684
+
+
+def _is_pg_catalog_unique_race(exc: BaseException) -> bool:
+    """True only for PostgreSQL's concurrent CREATE SCHEMA / CREATE TABLE unique race."""
+    from sqlalchemy.exc import IntegrityError
+
+    if not isinstance(exc, IntegrityError):
+        return False
+    sqlstate, constraint = _pg_error(exc)
+    return sqlstate == "23505" and constraint in _PG_CATALOG_INDEXES
+
+
+def _is_schema_race(exc: BaseException) -> bool:
+    """True when a peer creating the same tables made this schema create fail."""
+    return (
+        _is_already_exists(exc)
+        or _is_pg_catalog_unique_race(exc)
+        or _mysql_errno(exc) == _MYSQL_CONCURRENT_DDL
+    )
+
+
+# ER_LOCK_DEADLOCK. Not 1205 (lock wait timeout): that call already waited 50s,
+# and InnoDB rolls back only its last statement.
+_MYSQL_DEADLOCK = 1213
+# serialization_failure, deadlock_detected
+_PG_CONFLICTS = frozenset({"40001", "40P01"})
+
+
+def _is_rolled_back_conflict(exc: BaseException) -> bool:
+    """True when the server rolled the whole transaction back to settle a conflict
+    with another one, so running it again is safe even if COMMIT reported it."""
+    from sqlalchemy.exc import DBAPIError
+
+    return isinstance(exc, DBAPIError) and (
+        _mysql_errno(exc) == _MYSQL_DEADLOCK or _pg_error(exc)[0] in _PG_CONFLICTS
+    )
+
+
+def _is_lost_connection(exc: BaseException) -> bool:
+    from sqlalchemy.exc import DBAPIError
+
+    return isinstance(exc, DBAPIError) and exc.connection_invalidated
 
 
 _VERSION_SEPARATOR = re.compile(r"[.\-+]")
@@ -648,8 +675,8 @@ def _supports_skip_locked(engine: Any, reported: str | None) -> bool:
 def _require_skip_locked(engine: Any, reported: str | None) -> None:
     """Reject a MySQL-family server that cannot run the locked claim.
 
-    The plain claim is not a fallback there: without the clause two
-    consumers' consistent reads return the same pending rows and both claim them.
+    The plain claim is not a fallback there: two consumers' consistent reads
+    return the same pending rows and both claim them.
     """
     dialect = engine.dialect
     if dialect.name not in _MYSQL_FAMILY_DIALECTS or _supports_skip_locked(engine, reported):
@@ -680,11 +707,9 @@ def _on_owning_loop(
 
     The owning loop must stay running and unblocked: a submitted call waits on
     it. An owner that stops before serving the call fails the caller with a
-    ``RuntimeError``; an owner that stays running but does not start it within
+    ``RuntimeError``; an owner that stays running but does not serve it within
     ``_CROSS_LOOP_WAIT_SECONDS`` fails it with a ``TimeoutError``. Either way
-    the submitted call is cancelled. A started call is not timed: it runs as
-    long as it would on the owning loop, such as a publish under the ``wait``
-    no-subscriber policy.
+    the submitted call is cancelled.
     """
 
     @functools.wraps(method)
@@ -697,8 +722,8 @@ def _on_owning_loop(
     return run
 
 
-# Longest a call waits for the loop that owns the engine to start it before
-# failing; far above any legitimate delay, since a stopped owner never resumes.
+# Longest a call waits for the loop that owns the engine before failing; far
+# above any legitimate call, since a stopped owner never resumes.
 _CROSS_LOOP_WAIT_SECONDS = 30.0
 # How often a waiting call re-checks that the owning loop still runs.
 _OWNER_POLL_SECONDS = 0.1
@@ -711,10 +736,7 @@ async def _run_on_loop(
     stopped = RuntimeError(
         f"The event loop that owns the DatabaseBroker engine stopped before it served {name}."
     )
-    # Queued ahead of the call, so it is set once the owner gets to the call.
-    picked_up = threading.Event()
     try:
-        owner.call_soon_threadsafe(picked_up.set)
         future = asyncio.run_coroutine_threadsafe(coro, owner)
     except RuntimeError:
         coro.close()
@@ -724,8 +746,7 @@ async def _run_on_loop(
     deadline = clock.time() + _CROSS_LOOP_WAIT_SECONDS
     try:
         while True:
-            # A call the owner has started runs as long as it would there.
-            remaining = math.inf if picked_up.is_set() else deadline - clock.time()
+            remaining = deadline - clock.time()
             done, _ = await asyncio.wait(
                 {wrapped}, timeout=max(0.0, min(_OWNER_POLL_SECONDS, remaining))
             )
@@ -747,82 +768,52 @@ async def _run_on_loop(
             future.cancel()
 
 
-def _socket_of(dbapi_connection: Any) -> Any:
-    """The socket under a driver connection's asyncio transport, or None:
-    aiomysql and asyncmy keep their stream writer as ``_writer``, asyncpg its
-    transport as ``_transport``."""
-    driver_connection = getattr(dbapi_connection, "driver_connection", None)
-    transport = getattr(getattr(driver_connection, "_writer", None), "transport", None)
-    if transport is None:
-        transport = getattr(driver_connection, "_transport", None)
-    get_extra_info = getattr(transport, "get_extra_info", None)
-    return None if get_extra_info is None else get_extra_info("socket")
+_MISSING_EXTRA = (
+    "The 'database' broker requires SQLAlchemy (async) plus a DB driver. "
+    "Install the extra: pip install 'modupy[database]'"
+)
+_URL_SETTING = "the database broker url ([tool.modulith.broker_options].url or MODULITH_BROKER_URL)"
+_ASYNC_DRIVERS = {
+    "postgres": "postgresql+asyncpg",
+    "postgresql": "postgresql+asyncpg",
+    "mysql": "mysql+aiomysql",
+    "mariadb": "mariadb+aiomysql",
+    "sqlite": "sqlite+aiosqlite",
+}
 
 
-def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
-    """Free what the idle connections of a pool whose event loop has stopped
-    hold, at once rather than when the garbage collector next finds them.
+def _parse_url(url: Any) -> Any:
+    """``url`` as a SQLAlchemy ``URL``. A rejection never repeats the value: a
+    url that does not parse may show its password anywhere."""
+    try:
+        from sqlalchemy.engine import make_url
+        from sqlalchemy.exc import ArgumentError
+    except ImportError as exc:
+        raise ConfigurationError(_MISSING_EXTRA) from exc
 
-    This is the call SQLAlchemy makes on an async connection the collector
-    finds, ``do_terminate`` outside a greenlet, which needs no running loop.
-    aiosqlite stops the connection's thread and closes its database. asyncpg
-    tells the server to end the session, but closes its socket through the
-    stopped loop. aiomysql closes only through that loop, so the socket is
-    shut down here, which ends its session. Each socket's file descriptor
-    still waits for the collector.
-    """
-    from sqlalchemy.util.queue import Empty
-
-    idle = getattr(pool, "_pool", None)  # a QueuePool's idle connection records
-    while idle is not None:
-        try:
-            record = idle.get(False)
-        except Empty:
-            return
-        if record.dbapi_connection is not None:
-            sock = _socket_of(record.dbapi_connection)
-            # The driver may then raise on the closed loop; nothing is left to undo.
-            with suppress(Exception):
-                dialect.do_terminate(record.dbapi_connection)
-            if sock is not None:
-                with suppress(OSError):  # such as one the server already closed
-                    sock.shutdown(socket.SHUT_RDWR)
-            record.dbapi_connection = None
+    try:
+        return make_url(url)
+    except (ArgumentError, ValueError):
+        raise ConfigurationError(
+            f"{_URL_SETTING} is not a database URL. Expected a form such as "
+            "postgresql+asyncpg://user:password@host:5432/dbname, with special "
+            "characters in the password percent-encoded."
+        ) from None
 
 
-# What a forked child copied of its parent's pools, kept unused while it runs:
-# using, ending or closing one of their connections there takes over or ends the
-# parent's session, and so can freeing one (asyncpg's and aiomysql's finalizers
-# end or close it through the parent's loop).
-_parents_pools: list[Any] = []
-
-
-def _keep_parents_pools(sync_engine: Any, *kept: Any) -> None:
-    """In a forked child, give ``sync_engine`` a pool of its own, and keep its
-    copy of the parent's pool, and ``kept``, untouched until the child exits."""
-    _parents_pools.extend((sync_engine.pool, *kept))
-    sync_engine.dispose(close=False)
-
-
-_live_brokers: weakref.WeakSet[DatabaseBroker] = weakref.WeakSet()
-
-
-def _forget_owner_in_child() -> None:
-    """Give each live broker in a forked child a new lock, no owning loop and a
-    pool of its own, as in a new process.
-
-    A copied lock stays locked for good when another parent thread held it
-    at fork time, because no child thread exists to release it. The parent's
-    loops never run in the child: a call would wait for one copied running,
-    and taking over one copied stopped would end the parent's connections."""
-    for broker in _live_brokers:
-        broker._owner_lock = threading.Lock()
-        broker._used_loop_ref = None
-        _keep_parents_pools(broker._engine.sync_engine)
-
-
-if hasattr(os, "register_at_fork"):  # absent on Windows
-    os.register_at_fork(after_in_child=_forget_owner_in_child)
+def _unusable_driver(url: Any, exc: Exception) -> ConfigurationError:
+    """The configuration error for a url whose driver SQLAlchemy cannot use."""
+    scheme = _ASYNC_DRIVERS.get(url.get_backend_name())
+    if scheme is None:
+        advice = f"Use one of {', '.join(sorted(set(_ASYNC_DRIVERS.values())))}."
+    elif scheme == url.drivername:
+        advice = "Install its driver: pip install 'modupy[database]'"
+    else:
+        advice = f"Use {scheme}:// instead (driver: pip install 'modupy[database]')."
+    reason = str(exc).splitlines()[0].rstrip(".")
+    return ConfigurationError(
+        f"{_URL_SETTING} {masked_url(url)} cannot be used: {reason}. {advice}"
+    )
 
 
 def _is_sqlite_url(url: Any) -> bool:
@@ -831,27 +822,9 @@ def _is_sqlite_url(url: Any) -> bool:
     bare ``sqlite://`` both classify correctly. Accepts a SQLAlchemy ``URL``
     object too — callers must not ``str()`` a URL whose path contains ``?``.
     """
-    backend: str = _parse_url(url).get_backend_name()
-    return backend == "sqlite"
+    from sqlalchemy.engine import make_url
 
-
-def _parse_url(url: Any) -> Any:
-    """``make_url``, raising ConfigurationError for a URL it cannot parse."""
-    return _use_url(url, _sqlalchemy_url)
-
-
-def _use_url(url: Any, attempt: Callable[[Any], _R]) -> _R:
-    """``attempt(url)``, raising ConfigurationError for a URL it cannot use."""
-    import sqlite3
-
-    from sqlalchemy.exc import SQLAlchemyError
-
-    try:
-        return attempt(url)
-    except (ImportError, TypeError, ValueError, SQLAlchemyError, sqlite3.Error) as exc:
-        failure = exc
-    # Raised outside the handler, so the error's __context__ is not ``failure``.
-    _raise_unusable_url(url, failure, attempt)
+    return make_url(url).get_backend_name() == "sqlite"
 
 
 def _is_sqlite_memory_url(url: Any) -> bool:
@@ -862,27 +835,20 @@ def _is_sqlite_memory_url(url: Any) -> bool:
     SQLAlchemy exposes those URI controls in the parsed query mapping.
     Accepts a SQLAlchemy ``URL`` object (same reason as ``_is_sqlite_url``).
     """
-    parsed = _parse_url(url)
+    from sqlalchemy.engine import make_url
+
+    parsed = make_url(url)
     if parsed.get_backend_name() != "sqlite":
         return False
     if parsed.database in (None, "", ":memory:"):
         return True
-    if not _sqlite_uri_mode(parsed):
+
+    uri_enabled = str(parsed.query.get("uri", "")).lower() == "true"
+    if not uri_enabled:
         return False
     return (
         parsed.database == "file::memory:" or str(parsed.query.get("mode", "")).lower() == "memory"
     )
-
-
-def _sqlite_uri_mode(parsed: Any) -> bool:
-    """Whether SQLAlchemy opens this parsed SQLite URL as a SQLite URI: it reads
-    the ``uri`` query value as a boolean, so ``1`` and ``yes`` count too."""
-    from sqlalchemy.util import asbool
-
-    try:
-        return bool(asbool(parsed.query.get("uri", False)))
-    except ValueError:
-        return False  # SQLAlchemy refuses the value when it builds the engine
 
 
 _SQLITE_SYNCHRONOUS_MODES = frozenset({"OFF", "NORMAL", "FULL", "EXTRA"})
@@ -943,166 +909,37 @@ def _install_sqlite_pragmas(engine: Any, busy_timeout_ms: int, synchronous: str)
         cursor.close()
 
 
-def _missing_pool_internal() -> str | None:
-    """What this release lacks, or has with other parameters, of the SQLAlchemy
-    internals ``_checkin_safe_pool``'s records use, as words that follow
-    "SQLAlchemy X has", or None: every release from 2.0.0 to 2.1.8 has them all."""
-    import inspect
+def _install_mysql_isolation_fallback(engine: Any) -> None:
+    """Keep the server's REPEATABLE READ where READ COMMITTED writes are refused.
 
-    from sqlalchemy.pool import AsyncAdaptedQueuePool, base
+    A MySQL-family server that logs its binary log as statements rejects every
+    InnoDB write under READ COMMITTED (error 1665).
+    """
+    from sqlalchemy import event
 
-    record = getattr(base, "_ConnectionRecord", None)
-    if record is None:
-        return "no sqlalchemy.pool.base._ConnectionRecord"
-    if not hasattr(AsyncAdaptedQueuePool, "_create_connection"):
-        return "no Pool._create_connection"
-    fairy = getattr(base, "_ConnectionFairy", None)
-    if fairy is None:
-        return "no sqlalchemy.pool.base._ConnectionFairy"
-    for cls, attribute in (
-        (record, "fairy_ref"),
-        (record, "dbapi_connection"),
-        (fairy, "dbapi_connection"),
-        (fairy, "_connection_record"),
-    ):
-        if not hasattr(cls, attribute):
-            return f"no {cls.__name__}.{attribute}"
-    empty, positional = inspect.Parameter.empty, inspect.Parameter.POSITIONAL_OR_KEYWORD
-    for method, defaults in (
-        ("__init__", {"pool": empty, "connect": True}),
-        ("invalidate", {"e": None, "soft": False}),
-        ("checkin", {"_fairy_was_created": True}),
-        ("_checkin_failed", {"err": empty, "_fairy_was_created": True}),
-    ):
-        function = getattr(record, method, None)
-        if function is None:
-            return f"no _ConnectionRecord.{method}"
-        needed = inspect.Signature(
-            [
-                inspect.Parameter(name, positional, default=default)
-                for name, default in {"self": empty, **defaults}.items()
-            ]
-        )
-        found = [
-            p.replace(annotation=empty) for p in inspect.signature(function).parameters.values()
-        ]
-        # Exactly these, as the overrides take and pass them: one more parameter
-        # SQLAlchemy passes would raise TypeError in an override.
-        if found != list(needed.parameters.values()):
-            return (
-                f"_ConnectionRecord.{method}{inspect.Signature(found)}, "
-                f"where modupy's pool needs {needed}"
+    warned = False
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _check_binlog_format(dbapi_connection: Any, _record: Any) -> None:
+        nonlocal warned
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("SHOW VARIABLES WHERE Variable_name IN ('log_bin', 'binlog_format')")
+            settings = {str(name): str(value).upper() for name, value in cursor.fetchall()}
+            if settings.get("log_bin") != "ON" or settings.get("binlog_format") != "STATEMENT":
+                return
+            cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("COMMIT")
+        finally:
+            cursor.close()
+        if not warned:
+            warned = True
+            logger.warning(
+                "the MySQL server runs with binlog_format=STATEMENT, which refuses the "
+                "READ COMMITTED isolation the database broker uses; under REPEATABLE READ "
+                "publishes, claims and acks deadlock under load and are retried. Set "
+                "binlog_format=ROW on the server to avoid that."
             )
-    return None
-
-
-@functools.cache
-def _checkin_safe_pool() -> Any:
-    """The pool class of the PostgreSQL and MySQL engines modupy builds.
-
-    A cancel can reach a call while the pool closes one of its connections
-    (an anyio cancel scope delivers it again inside the asyncpg or aiomysql
-    close). SQLAlchemy then can leave that connection's slot checked out until
-    the garbage collector frees it, so a full pool makes the next call wait
-    ``pool_timeout`` and fail: before 2.0.55 and 2.1.2 when the connection
-    check was interrupted, before 2.0.55 and 2.1.5 when the close of a
-    connection the call dropped was, and on every release up to 2.1.8 at
-    least when the check found the connection closed. This pool's records
-    return the slot in each case. Without the SQLAlchemy internals this needs,
-    it is SQLAlchemy's own pool, with a WARNING.
-    """
-    import sqlalchemy
-    from sqlalchemy.pool import AsyncAdaptedQueuePool, ConnectionPoolEntry
-
-    missing = _missing_pool_internal()
-    if missing is not None:
-        logger.warning(
-            "SQLAlchemy %s has %s, so the database broker and outbox engines use "
-            "SQLAlchemy's own pool: a call cancelled while that pool closes a "
-            "connection can keep the connection's pool slot until garbage collection",
-            sqlalchemy.__version__,
-            missing,
-        )
-        return AsyncAdaptedQueuePool
-    from sqlalchemy.pool.base import _ConnectionRecord
-
-    class Record(_ConnectionRecord):
-        def invalidate(self, e: BaseException | None = None, soft: bool = False) -> None:
-            try:
-                super().invalidate(e, soft)
-            except BaseException:
-                if soft:
-                    raise
-                # The close closed the connection before raising the cancel.
-                self.dbapi_connection = None
-                fairy: Any = None if self.fairy_ref is None else self.fairy_ref()
-                if fairy is not None:
-                    # A call still holds the slot. Detach its connection
-                    # wrapper, so the call cannot act on this record once
-                    # another call has it, and return the slot.
-                    fairy.dbapi_connection = None
-                    fairy._connection_record = None
-                    self.checkin()
-                raise
-
-        def _checkin_failed(self, err: BaseException, _fairy_was_created: bool = True) -> None:
-            try:
-                self.invalidate(e=err)
-            finally:
-                if self.fairy_ref is not None or not _fairy_was_created:
-                    self.checkin(_fairy_was_created=_fairy_was_created)
-
-    class Pool(AsyncAdaptedQueuePool):
-        def _create_connection(self) -> ConnectionPoolEntry:
-            return Record(self)
-
-    return Pool
-
-
-def _create_server_engine(url: Any, pre_ping: bool, **kwargs: Any) -> Any:
-    """``create_async_engine`` for a PostgreSQL or MySQL engine modupy builds.
-
-    With ``pre_ping``, the pool tests a connection each time a call takes it
-    and replaces one the server has closed. On asyncpg the test is one round
-    trip, ``SELECT 1`` as a simple query outside a transaction, where
-    SQLAlchemy's opens and rolls back a transaction around its query (three);
-    when it fails, SQLAlchemy's own test runs and tells a closed connection
-    from any other error. On aiomysql and asyncmy the test is the driver's
-    ping, called with ``reconnect=False`` as every SQLAlchemy 2 release
-    accepts: SQLAlchemy before 2.0.50 calls it with no argument once PyMySQL
-    1.2 is installed, which its own adapters refuse with ``TypeError``.
-
-    MySQL and MariaDB run at READ COMMITTED, as PostgreSQL does by default:
-    their own default, REPEATABLE READ, locks the gaps between rows, and the
-    inserts and deletes of ordinary publishers and consumers deadlocked there.
-    """
-    from sqlalchemy.ext.asyncio import create_async_engine
-
-    if _parse_url(url).get_backend_name() in _MYSQL_FAMILY_DIALECTS:
-        kwargs["isolation_level"] = "READ COMMITTED"
-    engine = create_async_engine(
-        url, poolclass=_checkin_safe_pool(), pool_pre_ping=pre_ping, **kwargs
-    )
-    dialect: Any = engine.dialect
-    if pre_ping and dialect.driver == "asyncpg":
-        sqlalchemy_ping = dialect.do_ping
-
-        def do_ping(dbapi_connection: Any) -> bool:
-            try:
-                dbapi_connection.run_async(lambda connection: connection.execute("SELECT 1"))
-            except Exception:
-                return bool(sqlalchemy_ping(dbapi_connection))
-            return True
-
-        dialect.do_ping = do_ping
-    elif pre_ping and dialect.driver in ("aiomysql", "asyncmy"):
-
-        def mysql_ping(dbapi_connection: Any) -> bool:
-            dbapi_connection.ping(False)
-            return True
-
-        dialect.do_ping = mysql_ping
-    return engine
 
 
 def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
@@ -1113,32 +950,23 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
     environment without editing pyproject.
 
     - Postgres / MySQL: ``pool_size`` / ``max_overflow`` size the connection
-      pool (both optional; omitted -> SQLAlchemy's QueuePool defaults);
-      ``pool_pre_ping`` (default true) tests a connection at checkout, see
-      ``_create_server_engine``.
+      pool (both optional; omitted -> SQLAlchemy's QueuePool defaults).
+      Transactions run in READ COMMITTED: under InnoDB's default REPEATABLE
+      READ a claim or an ack also locks the index gaps new rows go into, so
+      concurrent publishes, claims and acks deadlock.
     - File-backed SQLite: defaults to ``pool_size=1, max_overflow=0`` (one
       writer); WAL + ``busy_timeout`` are installed per connection. Pass a
       SQLAlchemy ``URL`` object (not ``str(URL)``) when the path may contain
       ``?`` / ``#`` — stringifying and reparsing truncates at ``?``.
-    - In-memory SQLite: a one-connection queue pool, so callers use its one
-      connection in turn; ``pool_size`` / ``max_overflow`` do not apply. The
-      database lives as long as the engine, even when the pool replaces its
-      connection, as it does after a cancelled call: see
-      ``_hold_memory_database``.
+    - In-memory SQLite: ``StaticPool``, one shared connection, so the database
+      lives as long as the engine.
     """
-    try:
-        from sqlalchemy.ext.asyncio import create_async_engine
-        from sqlalchemy.pool import AsyncAdaptedQueuePool
-    except ImportError as exc:  # pragma: no cover — exercised via an import shim
-        # The adapter is a BUILTIN plugin (lazy imports, module docstring), so a
-        # missing extra only surfaces here — when an app actually selects
-        # ``broker='database'`` and builds an engine from a URL. Replace the
-        # opaque bare ``ModuleNotFoundError: No module named 'sqlalchemy'`` with
-        # an actionable ConfigurationError the CLI maps to exit 1.
-        raise ConfigurationError(
-            "The 'database' broker requires SQLAlchemy (async) plus a DB driver. "
-            "Install the extra: pip install 'modupy[database]'"
-        ) from exc
+    # A missing extra surfaces here, when an app selects the broker, because the
+    # adapter is a BUILTIN plugin with lazy imports (module docstring).
+    url = _parse_url(url)
+    from sqlalchemy.exc import ArgumentError, InvalidRequestError
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import AsyncAdaptedQueuePool, StaticPool
 
     sqlite = _is_sqlite_url(url)
     busy_timeout_ms: int | None = None
@@ -1163,51 +991,37 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
             )
             busy_timeout_ms = maximum_timeout_ms
 
-    def build(candidate: Any) -> Any:
-        candidate = _sqlalchemy_url(candidate)
-        kwargs: dict[str, Any] = {}
-        memory = sqlite and _is_sqlite_memory_url(candidate)
-        if sqlite and not memory:
-            # File-backed SQLite has one writer. SQLAlchemy's default QueuePool
-            # (5+10) only multiplies SQLITE_BUSY under concurrent dispatch.
-            pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
-            kwargs["pool_size"] = 1 if pool_size is None else pool_size
-            max_overflow = _opt_int(
-                _broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow"
-            )
-            kwargs["max_overflow"] = 0 if max_overflow is None else max_overflow
-        elif not sqlite:
-            pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
-            if pool_size is not None:
-                kwargs["pool_size"] = pool_size
-            max_overflow = _opt_int(
-                _broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow"
-            )
-            if max_overflow is not None:
-                kwargs["max_overflow"] = max_overflow
-            pre_ping = _opt_bool(
-                _broker_opt(opts, "pool_pre_ping", "POOL_PRE_PING"), "pool_pre_ping"
-            )
-            return _create_server_engine(candidate, pre_ping is not False, **kwargs)
-        else:
-            # One connection holds the whole database, so it must never be handed
-            # to two callers at once (StaticPool does: a claim's BEGIN IMMEDIATE
-            # then fails mid-publish and its rollback discards the publish). A
-            # one-slot queue pool makes callers take turns, as file SQLite does.
-            # The explicit pool class also avoids SQLAlchemy 2.1's deprecated
-            # inference from a mode=memory URL.
+    kwargs: dict[str, Any] = {}
+    if sqlite and not _is_sqlite_memory_url(url):
+        # File-backed SQLite has one writer. SQLAlchemy's default QueuePool
+        # (5+10) only multiplies SQLITE_BUSY under concurrent dispatch.
+        pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
+        kwargs["pool_size"] = 1 if pool_size is None else pool_size
+        max_overflow = _opt_int(_broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow")
+        kwargs["max_overflow"] = 0 if max_overflow is None else max_overflow
+        if url.get_driver_name() == "aiosqlite":
+            # Its default on current SQLAlchemy; older 2.0 releases use NullPool,
+            # which refuses the two sizes above.
             kwargs["poolclass"] = AsyncAdaptedQueuePool
-            kwargs["pool_size"] = 1
-            kwargs["max_overflow"] = 0
-            candidate = _shared_memory_url(candidate)
-        built = create_async_engine(candidate, **kwargs)
-        if memory:
-            _hold_memory_database(built)
-        return built
-
-    # Refused: an unknown dialect, a driver that is not installed or not async,
-    # or a query value the driver or SQLite cannot use.
-    engine = _use_url(url, build)
+    elif not sqlite:
+        kwargs["isolation_level"] = "READ COMMITTED"
+        pool_size = _opt_int(_broker_opt(opts, "pool_size", "POOL_SIZE"), "pool_size")
+        if pool_size is not None:
+            kwargs["pool_size"] = pool_size
+        max_overflow = _opt_int(_broker_opt(opts, "max_overflow", "MAX_OVERFLOW"), "max_overflow")
+        if max_overflow is not None:
+            kwargs["max_overflow"] = max_overflow
+    else:
+        # SQLAlchemy 2.1 deprecates inferring StaticPool from a mode=memory URL;
+        # a later release would hand out separate connections, each seeing an
+        # empty database.
+        kwargs["poolclass"] = StaticPool
+    try:
+        engine = create_async_engine(url, **kwargs)
+    except (ArgumentError, ImportError, InvalidRequestError) as exc:
+        raise _unusable_driver(url, exc) from None
+    if engine.dialect.name in _MYSQL_FAMILY_DIALECTS:
+        _install_mysql_isolation_fallback(engine)
     if sqlite:
         assert busy_timeout_ms is not None
         synchronous = _option_or_default(
@@ -1216,100 +1030,6 @@ def _create_engine(url: Any, opts: dict[str, Any]) -> Any:
         )
         _install_sqlite_pragmas(engine, busy_timeout_ms, str(synchronous))
     return engine
-
-
-def _raise_unusable_url(url: Any, exc: Exception, attempt: Callable[[Any], object]) -> NoReturn:
-    """Report ``url``, which ``attempt`` failed on with ``exc``, as a
-    ConfigurationError, credentials and query values masked.
-
-    A driver can repeat a query value in its error, lowercased or escaped past
-    any search for it, so nothing raised with the query in the URL reaches the
-    error or its chain. When the URL fails without its query too, that failure
-    is the one reported and chained. Otherwise the query is at fault, and the
-    error names a parameter only when the query has no other. A URL SQLAlchemy
-    cannot parse is reported with its own error, which quotes none of it: where
-    its query starts is unknown, since a "?" may lie in its password.
-    """
-    from sqlalchemy.engine import URL
-
-    def rendered(value: Any) -> Any:
-        return value.render_as_string(hide_password=True) if isinstance(value, URL) else value
-
-    try:
-        parsed = _sqlalchemy_url(url)
-    except Exception:  # unparsable: a "?" may be in its password, not start its query
-        bare: Any = url
-        keys: list[str] = []
-    else:
-        bare = parsed.set(query={})
-        keys = list(parsed.query)
-    cause: Exception | None = exc
-    if keys:
-        try:
-            attempt(bare)
-        except Exception as without_query:
-            cause = without_query
-        else:
-            cause = None
-    if cause is None:
-        failed = type(exc).__name__
-        if len(set(keys)) == 1:
-            detail = f"query parameter {keys[0]} has a value it cannot use"
-        else:
-            detail = "a value in its query string cannot be used"
-    else:
-        failed = type(cause).__name__
-        raw = rendered(bare if keys else url)
-        detail = str(cause).replace(raw, _redact_broker_url(raw)) if raw else str(cause)
-    raise ConfigurationError(
-        f"broker URL {_redact_broker_url(rendered(url))} cannot be used ({failed}: {detail}). "
-        "Set an async SQLAlchemy URL such as postgresql+asyncpg://... (broker_options url / "
-        "MODULITH_BROKER_URL) and install its driver."
-    ) from cause
-
-
-def _shared_memory_url(url: Any) -> Any:
-    """Name a private in-memory SQLite database, unique to this engine, so every
-    connection the pool opens reaches the same one. A shared-cache URI keeps the
-    database it names; outside URI mode SQLite ignores ``cache=shared``. One whose
-    path does not start with ``file:`` is refused: in a URI SQLite opens any other
-    path as a file, ``:memory:`` as one named ``:memory:?cache=shared`` and an
-    empty path as one named ``?cache=shared``."""
-    from sqlalchemy.engine import make_url
-
-    parsed = make_url(url)
-    if _sqlite_uri_mode(parsed) and str(parsed.query.get("cache", "")).lower() == "shared":
-        if not str(parsed.database or "").startswith("file:"):
-            raise ConfigurationError(
-                "an in-memory SQLite database is shared only through a URI whose path "
-                "starts with file:, such as "
-                "sqlite+aiosqlite:///file:<name>?mode=memory&cache=shared&uri=true; "
-                "in a URI SQLite opens any other path, :memory: and an empty one included, "
-                "as a file (broker_options url / MODULITH_BROKER_URL)"
-            )
-        return parsed
-    return parsed.set(database=f"file:modulith-broker-{uuid4().hex}").update_query_dict(
-        {"mode": "memory", "cache": "shared", "uri": "true"}
-    )
-
-
-def _hold_memory_database(engine: Any) -> None:
-    """Keep the engine's shared in-memory database open as long as the engine.
-
-    SQLite frees an in-memory database when its last connection closes, and
-    SQLAlchemy closes the pool's one connection whenever it invalidates it, as
-    it does when a call is cancelled mid-statement. The pool's next connection
-    would then open an empty database, losing every queued row and
-    subscription. This idle connection outside the pool keeps the database, so
-    a cancelled call only rolls back its own transaction, as on a file, and
-    ``DatabaseBroker._write`` makes that rollback, and the table locks it held,
-    end before the cancellation propagates.
-    """
-    import sqlite3
-
-    args, connect_kwargs = engine.dialect.create_connect_args(engine.url)
-    holder = sqlite3.connect(*args, **{**connect_kwargs, "check_same_thread": False})
-    weakref.finalize(engine.sync_engine, holder.close)
 
 
 # ---------------------------------------------------------------------------
@@ -1543,8 +1263,6 @@ class DatabaseBroker:
                     "(or broker_options={'url': ...} / MODULITH_BROKER_URL) "
                     "or inject a pre-built engine=... for tests."
                 )
-            # Configuration refuses such a URL at load; a broker built in code must too.
-            _refuse_misread_url("DatabaseBroker url", url)
             # Lazy engine build (SQLAlchemy stays a soft dependency): applies
             # pooling / SQLite hardening from broker_options — see _create_engine.
             # Prefer a SQLAlchemy URL object over str(URL) when the path may
@@ -1620,6 +1338,15 @@ class DatabaseBroker:
                 )
             self._schema = None
         self._schema_ready = False
+        try:
+            slowest_call_s = _consumer_option(
+                engine_options or {}, "reclaim_stale_seconds", _positive_finite_float
+            )
+        except ConfigurationError:
+            # The consumer factory rejects it; a process that only publishes
+            # does not use the option otherwise.
+            slowest_call_s = None
+        self._call_timeout_s = max(_SERVER_CALL_TIMEOUT_S, slowest_call_s or 0.0)
         # Keyed per running loop, same rationale and weak-key eviction as
         # SerialStoreExecutor._locks in _shm_executor.py: _ensure_schema is
         # reachable from more than one event loop (publish/subscribe called
@@ -1629,6 +1356,9 @@ class DatabaseBroker:
         self._schema_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
             weakref.WeakKeyDictionary()
         )
+        self._sqlite_turns: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
         # The loop that owns the engine's pool (see _on_owning_loop): a
         # weakref.ref to the first loop seen, same eviction rationale as
         # _schema_locks above.
@@ -1637,7 +1367,6 @@ class DatabaseBroker:
         self._owner_lock = threading.Lock()
         self._cross_loop_warned = False
         self._server_version: str | None = None
-        _live_brokers.add(self)
 
     @property
     def engine(self) -> Any:
@@ -1649,7 +1378,7 @@ class DatabaseBroker:
         if self._engine.dialect.name not in _MYSQL_FAMILY_DIALECTS:
             return None
         if self._server_version is None:
-            async with self._engine.connect() as conn:
+            async with self._answer_within(self._call_timeout_s), self._engine.connect() as conn:
                 result = await conn.exec_driver_sql("SELECT VERSION()")
                 self._server_version = str(result.scalar_one())
         return self._server_version
@@ -1662,13 +1391,48 @@ class DatabaseBroker:
         narrowed across the ``async with`` the second check sits inside)."""
         return self._schema_ready
 
-    def _schema_lock_for_running_loop(self) -> asyncio.Lock:
+    def _sqlite_turn(self) -> AbstractAsyncContextManager[Any]:
+        """One turn per connection the pool keeps, so that a write that has its
+        turn never waits for a connection."""
+        from sqlalchemy.pool import NullPool, QueuePool
+
+        pool = getattr(getattr(self._engine, "sync_engine", None), "pool", None)
+        turns = pool.size() if isinstance(pool, QueuePool) else 1
+        if turns < 1 or isinstance(pool, NullPool):
+            return nullcontext()  # the pool opens a connection for every caller
+        return self._sqlite_turns.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(turns))
+
+    @asynccontextmanager
+    async def _answer_within(self, seconds: float) -> AsyncIterator[None]:
+        """Fail with ``TimeoutError`` when the database server leaves the block
+        unanswered for ``seconds``. SQLite is a local file with lock budgets of
+        its own, so it is not limited here."""
+        if self._is_sqlite:
+            yield
+            return
         loop = asyncio.get_running_loop()
-        lock = self._schema_locks.get(loop)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._schema_locks[loop] = lock
-        return lock
+        started_at = loop.time()
+        limit = asyncio.timeout(seconds)
+        try:
+            async with limit:
+                yield
+        except TimeoutError as exc:
+            if str(exc):
+                raise
+            # Without a message it is this limit's, or asyncpg's own on connecting.
+            waited = seconds if limit.expired() else round(loop.time() - started_at)
+            raise TimeoutError(
+                f"the database at {self.store_location} did not answer within {waited:g}s"
+            ) from exc
+
+    @asynccontextmanager
+    async def _opened(self, connection: AbstractAsyncContextManager[Any]) -> AsyncIterator[Any]:
+        """Enter ``engine.connect()`` or ``engine.begin()`` within the call limit.
+        The block is not limited: a statement on a large table may take longer."""
+        async with AsyncExitStack() as stack:
+            async with self._answer_within(self._call_timeout_s):
+                conn = await stack.enter_async_context(connection)
+            yield conn
 
     def _check_cross_loop_usage(self) -> asyncio.AbstractEventLoop | None:
         """Return the loop a call from the running loop must run on, or ``None``
@@ -1678,10 +1442,8 @@ class DatabaseBroker:
         another loop goes to the owner while the owner is running, and warns
         once. When the owner has stopped or closed, the running loop takes
         ownership instead: nothing is left to run the call, and the pool is
-        replaced. Its connections are bound to the old loop and cannot be
-        reused or closed on this one, so its idle ones are terminated, see
-        ``_terminate_idle_connections``. A forked child starts with no owner
-        and a pool of its own, see ``_forget_owner_in_child``.
+        dropped without touching its connections, which are bound to the old
+        loop and cannot be reused or closed from this one.
         """
         loop = asyncio.get_running_loop()
         with self._owner_lock:
@@ -1689,19 +1451,7 @@ class DatabaseBroker:
             owner = None if ref is None else ref()
             if owner is None or owner is loop or owner.is_closed() or not owner.is_running():
                 if ref is not None and owner is not loop:
-                    sync_engine = self._engine.sync_engine
-                    abandoned = sync_engine.pool
-                    sync_engine.dispose(close=False)
-                    # On a thread with no event loop, aiosqlite's stop() answers
-                    # on no loop; on this one, which may close first, its
-                    # worker thread would fail with "Event loop is closed".
-                    terminator = threading.Thread(
-                        target=_terminate_idle_connections,
-                        args=(abandoned, sync_engine.dialect),
-                        name="modulith-db-broker-takeover",
-                    )
-                    terminator.start()
-                    terminator.join()
+                    self._engine.sync_engine.dispose(close=False)
                 self._used_loop_ref = weakref.ref(loop)
                 return None
         if not self._cross_loop_warned:
@@ -1720,7 +1470,7 @@ class DatabaseBroker:
 
         async def probe() -> bool:
             metadata, _, _ = broker_schema()
-            async with self._engine.connect() as conn:
+            async with self._opened(self._engine.connect()) as conn:
                 for table in metadata.sorted_tables:
                     await conn.execute(select(1).select_from(table).limit(0))
             return True
@@ -1744,21 +1494,24 @@ class DatabaseBroker:
 
         ``create_all`` does a SELECT-then-CREATE per table, so two workers
         bootstrapping the same fresh DB at once can race: both see a table
-        missing, both CREATE it, and the loser fails with 'already exists'
-        (see ``_is_already_exists``) or SQLITE_BUSY. Retries both; on a second
-        'already exists' the peer finished the schema and we mark ready
-        (partial creates are reconciled by the first successful create_all
-        after the race). A SQLite file still locked when the schema deadline
-        passes raises ``TimeoutError``, as ``_write`` does.
+        missing, both CREATE it, and the loser fails with 'already exists',
+        a catalog unique violation or a concurrent-DDL error (see
+        ``_is_schema_race``) or SQLITE_BUSY. Retries both; when the retry loses
+        the race too but every table is there, the peer finished the schema and
+        we mark ready (partial creates are reconciled by the first successful
+        create_all after the race). A SQLite file still
+        locked when the schema deadline passes raises ``TimeoutError``, as
+        ``_write`` does.
         """
         if self._schema_is_ready():
             return
-        async with self._schema_lock_for_running_loop():
+        async with self._schema_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
             if self._schema_is_ready():
                 return
             metadata, _, _ = broker_schema()
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + _SQLITE_SCHEMA_BUSY_BUDGET_S if self._is_sqlite else None
+            race_deadline = loop.time() + _SQLITE_SCHEMA_BUSY_BUDGET_S
+            deadline = race_deadline if self._is_sqlite else None
             attempt = 0
             schema = self._schema
 
@@ -1768,7 +1521,7 @@ class DatabaseBroker:
 
             async def create_schema() -> None:
                 async def create() -> None:
-                    async with self._engine.begin() as conn:
+                    async with self._opened(self._engine.begin()) as conn:
                         if self._schema:
                             from sqlalchemy.schema import CreateSchema
 
@@ -1798,19 +1551,19 @@ class DatabaseBroker:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    if _is_already_exists(exc):
+                    if _is_schema_race(exc):
                         logger.debug("broker schema create raced with a peer — reconciling")
                         try:
                             await create_schema()
                         except Exception as exc2:
-                            if _is_already_exists(exc2):
+                            if _is_schema_race(exc2):
                                 # Peer likely finished. Verify before marking
                                 # ready — a persistent DDL error must still raise.
                                 if await self._broker_tables_present(deadline=deadline):
                                     self._schema_ready = True
                                     return
-                                if attempt >= _SQLITE_SCHEMA_BUSY_MAX_RETRIES or (
-                                    deadline is not None and loop.time() >= deadline
+                                if loop.time() >= race_deadline or (
+                                    self._is_sqlite and attempt >= _SQLITE_SCHEMA_BUSY_MAX_RETRIES
                                 ):
                                     raise
                                 await retry_delay()
@@ -1837,37 +1590,74 @@ class DatabaseBroker:
                     )
                     await retry_delay()
 
-    async def _write(
+    async def _write(self, operation: Callable[[Any], Awaitable[Any]]) -> Any:
+        """Run ``operation(conn)`` inside one transaction, retrying an attempt that
+        is known to have been rolled back.
+
+        Each attempt is a fresh transaction, so a retry re-runs the whole
+        operation from a clean state: safe for the SELECT-then-write claim path.
+        """
+        if self._is_sqlite:
+            return await self._write_sqlite(operation)
+        return await self._retry_rolled_back(self._transact, operation)
+
+    async def _transact(self, operation: Callable[[Any], Awaitable[Any]]) -> Any:
+        async with self._opened(self._engine.begin()) as conn:
+            return await operation(conn)
+
+    async def _retry_rolled_back(
         self,
+        transact: Callable[[Callable[[Any], Awaitable[Any]]], Awaitable[Any]],
         operation: Callable[[Any], Awaitable[Any]],
-        *,
-        on_commit: Callable[[], None] | None = None,
     ) -> Any:
+        """Run ``transact(operation)`` again when the server rolled it back.
+
+        Two errors say so. A deadlock or serialization failure is one: bulk
+        statements such as prune, a dead-letter replay or ``drop_group`` lock
+        rows in another order than claims do, whatever the isolation level. The
+        other is a connection lost before ``operation`` finished, typically a
+        pooled one the server or a firewall closed while it sat idle. A
+        connection lost later may have committed, so that error propagates, as
+        does every other error, ``CancelledError`` included.
+        """
+        finished = False
+
+        async def tracked(conn: Any) -> Any:
+            nonlocal finished
+            result = await operation(conn)
+            finished = True
+            return result
+
+        for attempt in range(1, _SQLITE_BUSY_MAX_RETRIES):
+            finished = False
+            try:
+                return await transact(tracked)
+            except Exception as exc:
+                lost = not finished and _is_lost_connection(exc)
+                if not lost and not _is_rolled_back_conflict(exc):
+                    raise
+                logger.debug(
+                    "broker transaction rolled back (attempt %d/%d) — retrying: %s",
+                    attempt,
+                    _SQLITE_BUSY_MAX_RETRIES,
+                    exc,
+                )
+            await asyncio.sleep(_sqlite_busy_delay(attempt))
+        return await transact(operation)
+
+    async def _write_sqlite(self, operation: Callable[[Any], Awaitable[Any]]) -> Any:
         """Run ``operation(conn)`` inside one transaction, retrying a transient
         SQLite lock up to ``_SQLITE_BUSY_MAX_RETRIES`` times with backoff,
         bounded by ``_SQLITE_BUSY_TOTAL_BUDGET_S`` wall time.
 
-        Each attempt is a fresh transaction (``engine.begin()`` rolls back on
-        the raised lock error), so a retry re-runs the whole operation from a
-        clean state — safe for the SELECT-then-write claim path. Non-lock
-        errors propagate immediately; ``CancelledError`` is never swallowed, and
-        a cancelled attempt's transaction rolls back, releasing the SQLite lock,
-        before it propagates.
-        On Postgres and MySQL one attempt is one plain transaction; MySQL gets a
-        few more after a lock conflict, see ``_retry_lock_conflicts``.
+        The broker's own writes take turns on its pooled connections, of which a
+        broker built from a url has one. Waiting for a turn is not contention
+        with another process, so it does not count against that budget and has
+        ``_SQLITE_TURN_TIMEOUT_S`` instead.
 
-        ``on_commit`` runs once the transaction has committed. It also runs when
-        a cancel lands after ``operation`` returned, during the commit or the
-        connection's return to the pool: the commit was already sent, and the
-        cancel cannot take it back.
-
-        The wall budget covers waiting for the lock — on the transaction or a
-        statement inside it — and the geometric backoff sleeps, but NOT the
-        wait for a connection from the pool, nor ``operation`` itself. Callers
-        queue for the pool's connections (an in-memory database has one), so a
-        burst of concurrent writes would spend the budget before reaching the
-        database; that wait has its own bound, ``_SQLITE_CONNECTION_WAIT_S``.
-        An attempt that has started doing work runs to completion: capping the
+        The wall budget covers waiting — acquiring the connection/transaction
+        and the geometric backoff sleeps — but NOT ``operation`` itself. An
+        attempt that has started doing work runs to completion: capping the
         work would abort legitimately long writes (a bulk ``prune`` delete over
         a few hundred thousand rows) with a ``TimeoutError`` that
         ``_is_sqlite_locked`` cannot match, so it would never retry, and could
@@ -1878,103 +1668,49 @@ class DatabaseBroker:
         which of the two happens depends on when the driver defers ``BEGIN``,
         and the caller should not see the outcome change with it. Exhausting
         ``_SQLITE_BUSY_MAX_RETRIES`` first keeps raising the driver's own error.
-        A shared-cache table lock never reaches that cap: SQLite reports it
-        without waiting ``busy_timeout``, so its retries would spend the cap in
-        milliseconds, and only the wall budget ends them.
         """
-        if not self._is_sqlite:
+        async with AsyncExitStack() as turn:
+            try:
+                async with asyncio.timeout(_SQLITE_TURN_TIMEOUT_S):
+                    await turn.enter_async_context(self._sqlite_turn())
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    "the SQLite database broker is still busy with earlier writes after "
+                    f"{_SQLITE_TURN_TIMEOUT_S:g}s; it writes one at a time, so use "
+                    'broker = "shm" or a Postgres/MySQL url for this load'
+                ) from exc
+            return await self._retry_sqlite_busy(operation)
 
-            async def transaction() -> Any:
-                committing = False
-                try:
-                    async with self._engine.begin() as conn:
-                        result = await operation(conn)
-                        committing = True
-                except asyncio.CancelledError:
-                    if committing and on_commit is not None:
-                        on_commit()
-                    raise
-                if on_commit is not None:
-                    on_commit()
-                return result
-
-            return await self._retry_lock_conflicts(transaction)
-
-        from sqlalchemy.exc import TimeoutError as PoolTimeoutError
-
+    async def _retry_sqlite_busy(self, operation: Callable[[Any], Awaitable[Any]]) -> Any:
         attempt = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _SQLITE_BUSY_TOTAL_BUDGET_S
-        lock_timeout = (
-            f"SQLite write did not get its lock within {_SQLITE_BUSY_TOTAL_BUDGET_S:g}s, a "
-            "fixed budget (busy_timeout_ms sets how long each attempt waits within it)"
-        )
+        out_of_time = f"SQLite write did not get its lock within {_SQLITE_BUSY_TOTAL_BUDGET_S}s"
         while True:
             attempt += 1
-            committing = False
             try:
                 async with AsyncExitStack() as stack:
-                    queued_at = loop.time()
                     try:
-                        async with asyncio.timeout(_SQLITE_CONNECTION_WAIT_S):
+                        async with asyncio.timeout_at(deadline):
                             conn = await stack.enter_async_context(self._engine.begin())
-                    except (TimeoutError, PoolTimeoutError) as exc:
-                        raise TimeoutError(
-                            "SQLite write got no connection from the broker's pool within "
-                            f"{_SQLITE_CONNECTION_WAIT_S:g}s, a fixed wait: every connection "
-                            "stayed in use (pool_size / max_overflow size the pool of a "
-                            "SQLite file; an in-memory database has exactly one)"
-                        ) from exc
-                    deadline += loop.time() - queued_at
-                    result = await operation(conn)
-                    committing = True
-            except asyncio.CancelledError as exc:
-                # A statement cut mid-run keeps its driver cursor, and with it the
-                # transaction and the SQLite lock, referenced from the traceback's
-                # frames, in a cycle only the garbage collector would free.
-                traceback.clear_frames(exc.__traceback__)
-                if committing and on_commit is not None:
-                    on_commit()
+                    except TimeoutError as exc:
+                        raise TimeoutError(out_of_time) from exc
+                    return await operation(conn)
+            except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 if not _is_sqlite_locked(exc):
                     raise
                 if loop.time() >= deadline:
-                    raise TimeoutError(lock_timeout) from exc
-                if attempt < _SQLITE_BUSY_MAX_RETRIES:
-                    logger.warning(
-                        "SQLite busy on write (attempt %d/%d) — retrying",
-                        attempt,
-                        _SQLITE_BUSY_MAX_RETRIES,
-                    )
-                elif not _is_sqlite_table_locked(exc):
+                    raise TimeoutError(out_of_time) from exc
+                if attempt >= _SQLITE_BUSY_MAX_RETRIES:
                     raise
-                try:
-                    async with asyncio.timeout_at(deadline):
-                        await asyncio.sleep(_sqlite_busy_delay(attempt))
-                except TimeoutError:
-                    raise TimeoutError(lock_timeout) from exc
-            else:
-                if on_commit is not None:
-                    on_commit()
-                return result
-
-    async def _retry_lock_conflicts(self, transaction: Callable[[], Awaitable[_R]]) -> _R:
-        """Run ``transaction``, again after a MySQL deadlock or lock wait timeout.
-
-        Either rolls the whole transaction back, and it is the broker's own, so
-        nothing of a caller's is lost or repeated. An injected engine at
-        REPEATABLE READ, MySQL's default, deadlocks under ordinary load.
-        """
-        for attempt in range(1, _MYSQL_LOCK_CONFLICT_ATTEMPTS):
-            try:
-                return await transaction()
-            except Exception as exc:
-                if not _is_mysql_lock_conflict(exc):
-                    raise
-                logger.debug("MySQL lock conflict (attempt %d); retrying: %s", attempt, exc)
-            await asyncio.sleep(random.uniform(0, 0.05 * attempt))
-        return await transaction()
+                logger.warning(
+                    "SQLite busy on write (attempt %d/%d) — retrying",
+                    attempt,
+                    _SQLITE_BUSY_MAX_RETRIES,
+                )
+                await asyncio.sleep(_sqlite_busy_delay(attempt))
 
     async def _write_target_locked(
         self,
@@ -1992,7 +1728,9 @@ class DatabaseBroker:
         # AttributeError on this path alone.
         dialect = getattr(getattr(self._engine, "dialect", None), "name", "sqlite")
         if dialect in {"mysql", "mariadb"}:
-            return await self._write_mysql_target_locked(ordered_targets, operation)
+            return await self._retry_rolled_back(
+                functools.partial(self._write_mysql_target_locked, ordered_targets), operation
+            )
 
         async def locked_operation(conn: Any) -> Any:
             if dialect == "postgresql":
@@ -2025,9 +1763,7 @@ class DatabaseBroker:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _TARGET_LOCK_TIMEOUT_S
         while True:
-            blocked, value = await self._retry_lock_conflicts(
-                lambda: self._attempt_mysql_target_locked(targets, operation)
-            )
+            blocked, value = await self._attempt_mysql_target_locked(targets, operation)
             if blocked is None:
                 return value
             if loop.time() >= deadline:
@@ -2049,7 +1785,7 @@ class DatabaseBroker:
         """
         from sqlalchemy import text
 
-        async with self._engine.connect() as conn:
+        async with self._opened(self._engine.connect()) as conn:
             transaction = await conn.begin()
             acquired: list[str] = []
             blocked: str | None = None
@@ -2077,7 +1813,9 @@ class DatabaseBroker:
                 # Named locks survive commit and connection-pool return. Always
                 # release them explicitly so a pooled connection cannot retain
                 # ownership after this operation.
-                for lock_name in reversed(acquired):
+                # A lost connection has released them already; using it again
+                # would open a new one.
+                for lock_name in reversed(acquired) if not conn.invalidated else ():
                     await conn.execute(
                         text("SELECT RELEASE_LOCK(:name)"),
                         {"name": lock_name},
@@ -2147,11 +1885,13 @@ class DatabaseBroker:
         conn: Any,
         now: datetime,
         target: str | None = None,
+        *,
+        limit: int | None = None,
     ) -> int:
         from sqlalchemy import select
 
         retained, _ = _retained_tables()
-        expired = select(retained.c.id).where(retained.c.expires_at <= now)
+        expired = select(retained.c.id).where(retained.c.expires_at <= now).limit(limit)
         if target is not None:
             expired = expired.where(retained.c.target == target)
         ids = [row[0] for row in await conn.execute(expired)]
@@ -2253,7 +1993,9 @@ class DatabaseBroker:
 
         async def op(conn: Any) -> int:
             now = await self._now(conn)
-            await self._prune_expired_retained(conn, now, target)
+            # Every publish removes more than the one source it adds, so the rest
+            # follows without one publish paying for a whole expired backlog.
+            await self._prune_expired_retained(conn, now, target, limit=_RETAINED_ID_CHUNK)
             source = {
                 "id": str(uuid4()),
                 "target": target,
@@ -2279,7 +2021,8 @@ class DatabaseBroker:
                 await self._delete_retained(conn, [cast(str, source["id"])])
             return delivered
 
-        delivered: int = await self._write_target_locked([target], op)
+        async with self._answer_within(self._call_timeout_s):
+            delivered: int = await self._write_target_locked([target], op)
         logger.debug(
             "stored publish target=%s fanned out to %d current group(s)",
             target,
@@ -2350,7 +2093,8 @@ class DatabaseBroker:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._no_subscriber_wait_timeout_s
         while True:
-            count = await self._write(op)
+            async with self._answer_within(self._call_timeout_s):
+                count = await self._write(op)
             if count:
                 logger.debug("publish target=%s fanned out to %d group(s)", target, count)
                 return
@@ -2365,8 +2109,13 @@ class DatabaseBroker:
     async def close(self) -> None:
         """Dispose the engine (and its connection pool). Idempotent-friendly
         (close-after-close does not raise — ``AsyncEngine.dispose`` itself
-        tolerates repeated calls)."""
-        await self._engine.dispose()
+        tolerates repeated calls). A server that does not answer cannot hold up
+        a shutdown: nothing is in flight here, so its connections are dropped."""
+        try:
+            async with self._answer_within(_CLOSE_TIMEOUT_S):
+                await self._engine.dispose()
+        except TimeoutError as exc:
+            logger.warning("closed the database broker by dropping its connections: %s", exc)
 
     # ----- consumer side -------------------------------------------------
 
@@ -2391,7 +2140,7 @@ class DatabaseBroker:
         await self._ensure_schema()
         _require_skip_locked(self._engine, await self._mysql_server_version())
         _, subscription, _ = broker_schema()
-        retained, delivery = _retained_tables()
+        retained, _ = _retained_tables()
         ordered_targets = sorted(set(targets))
 
         async def register(conn: Any) -> dict[str, list[str]]:
@@ -2411,7 +2160,7 @@ class DatabaseBroker:
                 await self._prune_expired_retained(conn, now, target)
                 if self._orphan_replay_policy not in {"ttl_all_groups", "first_groups"}:
                     continue
-                ids = (
+                id_result = await conn.execute(
                     select(retained.c.id)
                     .where(
                         retained.c.target == target,
@@ -2419,18 +2168,7 @@ class DatabaseBroker:
                     )
                     .order_by(retained.c.created_at, retained.c.id)
                 )
-                if self._orphan_replay_policy == "ttl_all_groups":
-                    # The replay fans out to this group alone, so a source it
-                    # already received would only be re-read for nothing.
-                    ids = ids.where(
-                        ~select(delivery.c.retained_message_id)
-                        .where(
-                            delivery.c.retained_message_id == retained.c.id,
-                            delivery.c.consumer_group == group,
-                        )
-                        .exists()
-                    )
-                backlog[target] = [row[0] for row in await conn.execute(ids)]
+                backlog[target] = [row[0] for row in id_result]
             return backlog
 
         # The registration commits first: a publish after it fans out to this
@@ -2453,7 +2191,7 @@ class DatabaseBroker:
         Paging by id keeps the backlog's payload volume from being resident at
         once (SQLAlchemy's async ``execute()`` prebuffers a whole result): under
         ``ttl_all_groups`` the retained table holds every publish of the
-        retention window, and a group new to it replays all of it.
+        retention window and this runs on every consumer start.
         """
         from sqlalchemy import select
 
@@ -2534,10 +2272,8 @@ class DatabaseBroker:
         latter are orphans left by a consumer that crashed between claim and
         ack, so reclaiming them is what preserves at-least-once delivery across
         a consumer crash (the DB analogue of the Redis adapter's XAUTOCLAIM
-        reclaim). A row in ``exclude_ids`` is never claimed, stale or
-        ``pending``: the caller is still running its listener, and a peer's
-        charged reclaim may have put the row back to ``pending`` meanwhile.
-        The order is dialect-specific. Postgres and SQLite run one
+        reclaim). A stale claim of a row in ``exclude_ids`` is left alone: the
+        caller is still running its listener. The order is dialect-specific. Postgres and SQLite run one
         select over both kinds, ordered by ``available_at``, so an orphaned
         claim is reclaimed ahead of newer pending rows. MySQL and MariaDB claim
         pending rows first and let stale claims fill only what is left of
@@ -2599,13 +2335,13 @@ class DatabaseBroker:
                 )
                 if targets is not None:
                     stmt = stmt.where(message.c.target.in_(list(targets)))
-                if exclude_ids:
-                    stmt = stmt.where(message.c.id.not_in(exclude_ids))
                 if _supports_skip_locked(self._engine, server_version):
                     stmt = stmt.with_for_update(skip_locked=True)
                 return [dict(row._mapping) for row in await conn.execute(stmt)]
 
             stale = and_(message.c.status == "claimed", message.c.claimed_at <= stale_cutoff)
+            if exclude_ids:
+                stale = and_(stale, message.c.id.not_in(exclude_ids))
             dialect = getattr(getattr(self._engine, "dialect", None), "name", "sqlite")
             if dialect in _MYSQL_FAMILY_DIALECTS:
                 # Two selects rather than one OR: InnoDB locks every row an
@@ -2686,19 +2422,20 @@ class DatabaseBroker:
                 row["dispatch_started"] = False
             return claimed_rows
 
-        def log_charges() -> None:
-            for row, attempts, retry_in_s in charges:
-                log_charged_reclaim(
-                    logger,
-                    group=group,
-                    row_id=str(row["id"]),
-                    event_type=str(row["event_type"]),
-                    target=str(row["target"]),
-                    attempts=attempts,
-                    retry_in_s=retry_in_s,
-                )
-
-        rows: list[dict[str, Any]] = await self._write(op, on_commit=log_charges)
+        async with self._answer_within(
+            max(self._call_timeout_s, reclaim_stale_seconds) * _CLAIM_TIMEOUT_FACTOR
+        ):
+            rows: list[dict[str, Any]] = await self._write(op)
+        for row, attempts, retry_in_s in charges:
+            log_charged_reclaim(
+                logger,
+                group=group,
+                row_id=str(row["id"]),
+                event_type=str(row["event_type"]),
+                target=str(row["target"]),
+                attempts=attempts,
+                retry_in_s=retry_in_s,
+            )
         return rows
 
     @_on_owning_loop
@@ -2747,7 +2484,8 @@ class DatabaseBroker:
             )
             return int(result.rowcount or 0)
 
-        count: int = await self._write(op)
+        async with self._answer_within(self._call_timeout_s):
+            count: int = await self._write(op)
         return count
 
     @_on_owning_loop
@@ -2781,7 +2519,8 @@ class DatabaseBroker:
             )
             return int(result.rowcount or 0)
 
-        count: int = await self._write(op)
+        async with self._answer_within(self._call_timeout_s):
+            count: int = await self._write(op)
         return count
 
     @_on_owning_loop
@@ -2813,7 +2552,8 @@ class DatabaseBroker:
             )
             return int(result.rowcount or 0)
 
-        count: int = await self._write(op)
+        async with self._answer_within(self._call_timeout_s):
+            count: int = await self._write(op)
         return count
 
     @_on_owning_loop
@@ -2841,7 +2581,8 @@ class DatabaseBroker:
                     .values(status="done")
                 )
 
-        await self._write(op)
+        async with self._answer_within(self._call_timeout_s):
+            await self._write(op)
 
     def _retry_delay(self, attempts: int) -> float:
         return retry_backoff_s(attempts, self._retry_backoff_base_s, self._retry_backoff_cap_s)
@@ -2858,39 +2599,28 @@ class DatabaseBroker:
         already reclaimed by a peer — or already moved to a terminal state — is
         a no-op instead of resurrecting a dead row or writing a stale attempt
         count.
-
-        A dead letter is logged at ERROR once its transaction commits, also
-        when a cancel lands after the commit was sent.
         """
         from sqlalchemy import select, update
 
         _, _, message = broker_schema()
-        dead: list[Any] = []
 
         async def op(conn: Any) -> bool:
-            dead.clear()
             current = (
                 await conn.execute(
-                    select(
-                        message.c.attempts,
-                        message.c.event_type,
-                        message.c.target,
-                        message.c.consumer_group,
-                    ).where(*_owned(message, row_id, consumer_name))
+                    select(message.c.attempts).where(*_owned(message, row_id, consumer_name))
                 )
-            ).one_or_none()
+            ).scalar_one_or_none()
             if current is None:
                 return False  # reclaimed by a peer or already terminal — late write is a no-op
-            new_attempts = current.attempts + 1
+            new_attempts = current + 1
             now = await self._now(conn)
             if new_attempts >= max_attempts:
                 status = "dead"
                 available_at = now
-                dead.append(current)
             else:
                 status = "pending"
                 available_at = now + timedelta(seconds=self._retry_delay(new_attempts))
-            result = await conn.execute(
+            await conn.execute(
                 update(message)
                 .where(*_owned(message, row_id, consumer_name))
                 .values(
@@ -2902,26 +2632,10 @@ class DatabaseBroker:
                     claimed_by=None,
                 )
             )
-            if _rowcount(result) != 1:
-                # Under READ COMMITTED a peer's reclaim can commit between the
-                # read and this write, which then re-checks the owner and skips.
-                dead.clear()
-                return False
             return True
 
-        def log_dead_letters() -> None:
-            for row in dead:
-                log_dead_letter(
-                    logger,
-                    row_id=row_id,
-                    event_type=str(row.event_type),
-                    target=str(row.target),
-                    group=str(row.consumer_group),
-                    attempts=row.attempts + 1,
-                    reason=error,
-                )
-
-        return bool(await self._write(op, on_commit=log_dead_letters))
+        async with self._answer_within(self._call_timeout_s):
+            return bool(await self._write(op))
 
     @_on_owning_loop
     async def dead_letter(self, row_id: str, error: str, *, consumer_name: str) -> None:
@@ -2944,7 +2658,8 @@ class DatabaseBroker:
                 .values(status="dead", last_error=error)
             )
 
-        await self._write(op)
+        async with self._answer_within(self._call_timeout_s):
+            await self._write(op)
 
     @_on_owning_loop
     async def prune(
@@ -2955,10 +2670,10 @@ class DatabaseBroker:
     ) -> int:
         """Delete terminal ('done'/'dead') rows by age and/or by count.
 
-        - ``retention_age_seconds``: delete terminal rows whose ``created_at``
-          is older than ``now - retention_age_seconds``.
-        - ``retention_count``: keep only the newest ``retention_count`` terminal
-          rows per ``(target, consumer_group)``; delete the rest.
+        - ``retention_age_seconds``: delete rows that became terminal more than
+          ``retention_age_seconds`` ago.
+        - ``retention_count``: keep only the ``retention_count`` rows per
+          ``(target, consumer_group)`` that became terminal last; delete the rest.
 
         Both terminal-row settings are optional. Expired retained sources are
         always pruned, including when neither setting is supplied. When both
@@ -2967,19 +2682,17 @@ class DatabaseBroker:
         rows are undelivered work and are never touched. Returns the total
         number of terminal rows and retained sources deleted.
 
-        Note: the age prune measures from ``created_at`` (publish time), not
-        from when the row became terminal. A message that only dead-lettered
-        after exhausting its retries is aged from when it was first published,
-        so a slow-to-die message can be eligible for age-prune shortly after it
-        turns terminal. This is intentional (``created_at`` is the stable,
-        indexed column) and harmless — terminal rows are, by definition, no
-        longer deliverable.
+        No column records when a row became terminal, but every write that ends
+        a delivery leaves the time behind: ``claimed_at`` holds the finished
+        dispatch's last claim or renewal, and a write that clears it stamps
+        ``available_at`` instead.
         """
         await self._ensure_schema()
         from sqlalchemy import delete, func, select
 
         _, _, message = broker_schema()
         terminal = message.c.status.in_(_TERMINAL_STATUSES)
+        finished_at = func.coalesce(message.c.claimed_at, message.c.available_at)
 
         async def op(conn: Any) -> int:
             now = await self._now(conn)
@@ -2987,7 +2700,12 @@ class DatabaseBroker:
             if retention_age_seconds is not None:
                 cutoff = now - timedelta(seconds=retention_age_seconds)
                 result = await conn.execute(
-                    delete(message).where(terminal, message.c.created_at < cutoff)
+                    delete(message).where(
+                        terminal,
+                        # Implied by the next condition, and indexed.
+                        message.c.created_at < cutoff,
+                        finished_at < cutoff,
+                    )
                 )
                 deleted_local += _rowcount(result)
             if retention_count is not None:
@@ -3002,7 +2720,7 @@ class DatabaseBroker:
                     func.row_number()
                     .over(
                         partition_by=(message.c.target, message.c.consumer_group),
-                        order_by=message.c.created_at.desc(),
+                        order_by=finished_at.desc(),
                     )
                     .label("rn")
                 )
@@ -3019,7 +2737,8 @@ class DatabaseBroker:
                 deleted_local += _rowcount(result)
             return deleted_local
 
-        deleted: int = await self._write(op)
+        async with self._answer_within(_PRUNE_TIMEOUT_S):
+            deleted: int = await self._write(op)
         if deleted:
             logger.debug("prune deleted %d terminal row(s)", deleted)
         return deleted
@@ -3073,6 +2792,27 @@ class DatabaseBroker:
             return {str(row[0]) for row in rows}
 
         result: set[str] = await self._write(op)
+        return result
+
+    @_on_owning_loop
+    async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+        """The groups subscribed to each of ``targets`` that has any."""
+        await self._ensure_schema()
+        from sqlalchemy import select
+
+        _, subscription, _ = broker_schema()
+
+        async def op(conn: Any) -> dict[str, set[str]]:
+            groups: dict[str, set[str]] = {}
+            for target, group in await conn.execute(
+                select(subscription.c.target, subscription.c.consumer_group).where(
+                    subscription.c.target.in_(targets)
+                )
+            ):
+                groups.setdefault(str(target), set()).add(str(group))
+            return groups
+
+        result: dict[str, set[str]] = await self._write(op)
         return result
 
     @_on_owning_loop
@@ -3136,7 +2876,8 @@ class DatabaseBroker:
                 update(subscription).where(*match).values(updated_at=await self._now(conn))
             )
 
-        await self._write(op)
+        async with self._answer_within(self._call_timeout_s):
+            await self._write(op)
 
     @_on_owning_loop
     async def sole_subscriber_targets(self, group: str) -> list[str]:
@@ -3161,8 +2902,8 @@ class DatabaseBroker:
 
     @property
     def store_location(self) -> str:
-        """The database URL this broker uses, with any password masked."""
-        return _rendered_url(self._engine.url)
+        """The database URL this broker uses, with any secret masked."""
+        return masked_url(self._engine.url)
 
     @property
     def no_subscriber_policy(self) -> str:
@@ -3230,14 +2971,8 @@ class DatabaseBroker:
             inspector = inspect(connection)
             return all(inspector.has_table(name, schema=schema) for name in names)
 
-        try:
-            async with self._engine.connect() as conn:
-                exists: bool = await conn.run_sync(tables_exist)
-        except asyncio.CancelledError as exc:
-            # As in _write: the traceback's frames hold the cut statement's
-            # cursor, and with it a shared cache's table lock, until gc.
-            traceback.clear_frames(exc.__traceback__)
-            raise
+        async with self._opened(self._engine.connect()) as conn:
+            exists: bool = await conn.run_sync(tables_exist)
         return exists
 
     @_on_owning_loop
@@ -3485,7 +3220,9 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
 
     opts = cfg.broker_options or {}
     url: Any = _broker_opt(opts, "url", "URL") or _broker_opt(opts, "dsn", "DSN")
-    if not url:
+    if url:
+        url = _parse_url(url)
+    else:
         # Production must never invent a per-host SQLite file — cross-host
         # delivery would silently split. Dev/test get an embedded file.
         if cfg.production:
@@ -3497,10 +3234,7 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
         try:
             from sqlalchemy.engine import URL
         except ImportError as exc:
-            raise ConfigurationError(
-                "The 'database' broker requires SQLAlchemy (async) plus a DB "
-                "driver. Install the extra: pip install 'modupy[database]'"
-            ) from exc
+            raise ConfigurationError(_MISSING_EXTRA) from exc
 
         # Keep the URL object (do NOT str() it): reparsing str(URL) truncates a
         # filesystem path that contains '?'.
@@ -3509,12 +3243,6 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
             filename=DEFAULT_BROKER_DB_FILENAME,
             state_dir=_broker_opt(opts, "state_dir", "STATE_DIR"),
             label="database broker SQLite file",
-            move=(
-                "move the state below a directory this user or root owns with "
-                "[tool.modulith.broker_options].state_dir or MODULITH_BROKER_STATE_DIR, "
-                "or give the broker a database with [tool.modulith.broker_options].url "
-                "or MODULITH_BROKER_URL"
-            ),
         )
         url = URL.create("sqlite+aiosqlite", database=str(db_path))
         logger.warning(
@@ -3661,17 +3389,6 @@ def _opt_int(value: Any, key: str) -> int | None:
         return int(value)
     except ValueError as exc:
         raise ConfigurationError(f"{_option_label(key)} must be an integer, got {value!r}") from exc
-
-
-def _opt_bool(value: Any, key: str) -> bool | None:
-    """The broker option ``key``'s value as a bool, or None when absent: a
-    boolean, or a string spelled as a boolean environment variable is
-    (``true``/``false``, ``1``/``0``, ``yes``/``no``, any case)."""
-    if value is None or type(value) is bool:
-        return value
-    if type(value) is str and value.strip().lower() in _ENV_TRUE + _ENV_FALSE:
-        return value.strip().lower() in _ENV_TRUE
-    raise ConfigurationError(f"{_option_label(key)} must be true or false, got {value!r}")
 
 
 def _consumer_option(

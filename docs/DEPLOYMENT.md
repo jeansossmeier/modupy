@@ -32,7 +32,7 @@ This guide covers scaling modupy from a single-process monolith to a distributed
 **Contents**
 
 - [Single-Process Monolith (Default)](#single-process-monolith-default)
-- [Durable Single-Process (Outbox Pattern)](#durable-single-process-outbox-pattern), with [Reference: outbox details](#reference-outbox-details) and [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock)
+- [Durable Single-Process (Outbox Pattern)](#durable-single-process-outbox-pattern), with [Renaming or moving a listener](#renaming-or-moving-a-listener), [Changing an event](#changing-an-event), [Reference: outbox details](#reference-outbox-details) and [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock)
 - [Process-Per-Module Topology](#process-per-module-topology)
   - [Behind nginx or a load balancer](#behind-nginx-or-a-load-balancer)
   - [Default Broker: `shm`](#default-broker-shm)
@@ -83,15 +83,17 @@ Add persistence without splitting processes: publish events atomically with your
 Three steps make it durable. Set `outbox_url` so modupy binds the store in
 every process, the `modulith outbox` CLI included (see **Binding the store from
 configuration** and **Outbox operations**). Create the outbox tables with
-`modulith migrate`. Then wrap each business transaction in a bound session, as
-`bind_session` below shows. `myapp/main.py` needs only a lifespan that starts
+`modulith migrate`. Then run each business transaction in a `transaction()`
+block, as shown below. `myapp/main.py` needs only a lifespan that starts
 and stops the retry loop. Module-scope code runs before the server's event loop
 exists, so a module-scope `outbox.configure()` cannot start the retry loop:
 call `modulith.bootstrap()` and then `outbox.start()` in the lifespan's
 startup half. Every sweep skips its rows until the runtime is bootstrapped,
-and bootstrap otherwise first runs at the first `publish()`, so without both
+and the second one to do so logs a WARNING (`saved event(s) wait for modulith
+to start`). Bootstrap otherwise first runs at the first `publish()`, so without both
 calls rows a crashed process left undelivered can wait until this process's
-first transactional publish. A bare module-scope `outbox.configure()` with no
+first transactional publish, which then logs one WARNING that starts
+`the outbox retry loop starts only now`. A bare module-scope `outbox.configure()` with no
 matching `outbox.shutdown()` leaves the retry loop and the DB engine's
 connection pool running until the process is killed instead of draining
 gracefully. The outbox table must live in the same database as your business
@@ -178,9 +180,13 @@ null byte that no SQLite driver accepts in a file name, is refused naming
 - The settings in `[tool.modulith.outbox_options]` apply to that store:
   `claim_strategy`, `claim_lease_seconds`, `claim_batch_size`,
   `dead_letter_after_attempts`, `retry_interval_seconds`,
-  `retry_stale_seconds`, `max_retry_backoff_seconds` and `completion_mode`
-  (`update`, `delete` or `archive`). For `claim_strategy = "advisory_lock"`, see
+  `retry_stale_seconds`, `max_retry_backoff_seconds`, `completion_mode`
+  (`update`, `delete` or `archive`) and `renamed_listeners` (see
+  [Renaming or moving a listener](#renaming-or-moving-a-listener)). For `claim_strategy = "advisory_lock"`, see
   [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock).
+- `pool_size` and `max_overflow` in the same table size that engine's
+  connection pool; see
+  [Database connections per process](#database-connections-per-process).
 - `sqlite_wal = true` in the same table switches a SQLite `outbox_url` to WAL
   journal mode on every connection of that engine. It is off by default:
   modupy never changes a database file's journal mode unless asked. In the
@@ -216,7 +222,8 @@ null byte that no SQLite driver accepts in a file name, is refused naming
   process.
 - The outbox table must already exist; the URL must name the database holding
   your business tables. `modulith migrate` creates it. It migrates `outbox_url`
-  by default, swapping the async driver for the sync one Alembic runs on
+  by default, also when the package's `__init__.py` sets it with `configure()`,
+  swapping the async driver for the sync one Alembic runs on
   (`+asyncpg` becomes `+psycopg`, `+aiosqlite` plain `sqlite`, `+aiomysql`
   and `+asyncmy` `+pymysql`), and prints the target with its user name,
   password and query masked. A driver that is not installed, with the extra
@@ -240,6 +247,7 @@ null byte that no SQLite driver accepts in a file name, is refused naming
 
   The chain records its revision in its own table, `modulith_alembic_version`
   (in the migration schema when one is set), so it can share a database with
+<<<<<<< HEAD
   your application's Alembic history in `alembic_version`. Before that table
   existed, modupy kept its revision in `alembic_version`; the next migration
   run moves it over and leaves your revisions there. A revision of yours named
@@ -276,19 +284,49 @@ null byte that no SQLite driver accepts in a file name, is refused naming
   it made before this release gets them from `modulith migrate`, and without
   them every page of `outbox failing` and `outbox dead-letter` reads the
   completed rows too, and the last page the whole table.
+||||||| 4145127
+  your application's Alembic history in `alembic_version`. After upgrading
+  modupy, run `modulith migrate` again before the new version starts: the
+  store maps each of its columns on every save, so against a table that lacks
+  one each publish fails, and with a bound session that takes the business
+  transaction down with it.
+=======
+  your application's Alembic history in `alembic_version`. Your own
+  `alembic revision --autogenerate` leaves modupy's tables alone: modupy
+  registers the Alembic plugin `alembic.autogenerate.modupy`, which takes their
+  drops out of the revision and logs `Kept modupy's tables: ...`. Two setups
+  need a line in your `env.py`: Alembic before 1.18 loads no plugins, so add
+  `import modulith`; and an `autogenerate_plugins` list passed to
+  `context.configure()` must keep `alembic.autogenerate.*` or name the plugin.
+  Without the plugin, autogenerate proposes `op.drop_table('event_publications')`,
+  which destroys every undelivered event; `modulith migrate` and
+  `modulith doctor` warn about both setups, and about a revision that already
+  drops one of the tables. To remove the tables on purpose, write the drops by
+  hand.
+
+  After upgrading modupy, run `modulith migrate` again before the new version
+  starts: the store maps each of its columns on every save, so against a table
+  that lacks one each publish fails, and with a bound session that takes the
+  business transaction down with it.
+>>>>>>> 26ac8f8
 - In a single-process app, call `modulith.bootstrap()` and then
   `outbox.start()` in the lifespan's startup half. Bootstrap binds the store,
   and it is lazy: without the explicit call it first runs at the first
-  `publish()`. `outbox.start()` is a no-op while no store is bound, so a
+  `publish()`. `outbox.start()` starts nothing while no store is bound, so a
   lifespan that calls only `start()` runs no crash sweep and no retry loop
-  until something publishes.
+  until something publishes. After bootstrap it logs a WARNING when `outbox`
+  names a store and none is bound, and says which setting is missing.
 - In a single-process app, call `outbox.shutdown()` in the lifespan's
   teardown. It stops the retry loop, then drains in-flight after-commit
   deliveries and closes the connection pool of the engine modulith created
-  from `outbox_url`. The runtime's own shutdown does the same in
+  from `outbox_url`. A delivery still running 10 s after the call is
+  cancelled, with a WARNING; its row is released uncharged and delivered
+  again. Give the platform's stop timeout a few seconds more than that. The
+  runtime's own shutdown does the same in
   process-topology workers. `outbox.shutdown()` never disposes a store you
   bound with `outbox.configure()`, or its engine: dispose those yourself, in
-  the teardown order of the lifespan below. An after-commit delivery still
+  the teardown order of the lifespan below. `store.dispose(timeout=10.0)` puts
+  the same limit on its deliveries. An after-commit delivery still
   running when the process exits without it is cancelled and delivered again
   later: under `"lease"` once its lease expires, under `"advisory_lock"` by a
   later sweep once its lock is released, at the latest when the dead
@@ -381,46 +419,80 @@ no `--url`.
 **Listeners and durability:**
 - The outbox persists only the **first hop** of events (e.g., `orders` → `inventory`).
 - If `inventory` publishes a downstream event (e.g., `StockReserved` → `notifications`), that hop is **not durable by default**—it rides the in-memory bus.
-- A listener takes exactly one argument — the event. No session is injected, and `publish()` takes no `session=` keyword. For a durable cascade, the listener opens its own session and binds it, so `publish()` finds it and enlists the outbox row in that transaction:
+- A listener takes exactly one argument — the event. No session is injected, and `publish()` takes no `session=` keyword. For a durable cascade, the listener opens its own `transaction()`, so `publish()` finds the session and enlists the outbox row in that transaction:
   ```python
-  from modulith.builtin.outbox import bind_session, unbind_session
+  from modulith.builtin.outbox import transaction
 
   @listener
   async def on_order_placed(event: OrderPlaced) -> None:
-      async with async_session_maker() as session:
-          token = bind_session(session)
-          try:
-              await session.execute(insert(Reservation).values(...))
-              # Bound session ⇒ publish() persists StockReserved into this
-              # transaction instead of dispatching it in-memory.
-              await publish(StockReserved(...))
-              await session.commit()
-          finally:
-              unbind_session(token)
+      async with transaction(async_session_maker) as session:
+          await session.execute(insert(Reservation).values(...))
+          # Inside the block, publish() persists StockReserved into this
+          # transaction instead of dispatching it in-memory.
+          await publish(StockReserved(...))
   ```
-  A route handler follows the same pattern: it calls a service function (or a
-  `transaction()` helper you own) that binds, publishes, commits and unbinds
-  before the route returns. Do not commit in a `yield` dependency's teardown:
-  FastAPI runs it after the response is sent, so a commit that fails there
-  still answers 200. `examples/demo_app` does this in
+  A route handler follows the same pattern: it calls a service function whose
+  `transaction()` block commits before the route returns. Do not commit in a
+  `yield` dependency's teardown: FastAPI runs it after the response is sent, so
+  a commit that fails there still answers 200. `examples/demo_app` does this in
   `shop/orders/__init__.py::place_order` (called by the route in
   `shop/orders/api.py`) and in the `reserve_stock` listener of
-  `shop/inventory/__init__.py`, which binds its own session for the durable
+  `shop/inventory/__init__.py`, which opens its own transaction for the durable
   cascade.
-  `bind_session` and `unbind_session` live in `modulith.builtin.outbox`; the
-  `modulith.adapters.postgres_outbox` import path still works as aliases.
+  `transaction` is built on `bind_session` and `unbind_session`, which live
+  beside it in `modulith.builtin.outbox` for code whose commit happens
+  elsewhere; the `modulith.adapters.postgres_outbox` import path of those two
+  still works as aliases.
 
 **Outbox operations:**
 
 ```bash
+<<<<<<< HEAD
 modulith outbox status              # pending events
 modulith outbox retry <publication-id>  # retry a failed event, by the id `failing` prints
 modulith outbox purge               # remove events delivered over 30 days ago (--older-than)
 modulith outbox failing             # events still being retried: attempts, last error, next retry
 modulith outbox dead-letter         # inspect stuck events
+||||||| 4145127
+modulith outbox status              # pending events
+modulith outbox retry <event-id>    # retry a failed event
+modulith outbox purge               # remove delivered events
+modulith outbox failing             # events still being retried: attempts, last error, next retry
+modulith outbox dead-letter         # inspect stuck events
+=======
+modulith outbox status                  # incomplete, completed and dead-lettered counts
+modulith outbox log ord-1               # what happened to one order, listener by listener
+modulith outbox failing                 # events still being retried: attempts, last error, next retry
+modulith outbox dead-letter             # events whose listeners gave up
+modulith outbox retry <publication-id>  # deliver one event now
+modulith outbox dead-letter --retry-all --listener payments  # deliver a module's dead letters
+modulith outbox purge --dry-run         # count the delivered events older than 30 days
+modulith outbox purge                   # delete them
+>>>>>>> 26ac8f8
 ```
 
+`log` answers "what happened to this order?", as long as your events carry its
+id. It searches the stored events, their names and the listeners in the
+database, over the last 24 hours unless `--since 7d` says otherwise, and shows
+the newest 100 unless `--limit` does:
+
+```text
+$ modulith outbox log ord-1
+2026-11-14T02:56:32+00:00  2h ago  OrderCreated  myapp.payments.charge    delivered in 0.045s
+2026-11-14T02:56:32+00:00  2h ago  OrderCreated  myapp.inventory.reserve  dead-lettered  attempts=10  id=e0dfa129-c145-4d62-b14b-7334612e192f  last_error=KeyError: 'sku'
+2 publication(s): 1 delivered, 1 dead-lettered
+`modulith outbox retry <id>` delivers one again
+```
+
+The time in `delivered in` runs from the publish to the listener's end, so it
+includes the wait for a commit and any retries. The stored data is searched and
+not shown, since it may be personal; `--payload` shows it. Delivered events are
+there until a purge deletes them, and never under `completion_mode = "delete"`.
+Under the process topology a row for the broker says `sent`: what the
+listeners in the other workers made of it is in `modulith broker dead-letter`.
+
 `retry` delivers the row at once, ignoring its backoff, under the same claim or
+<<<<<<< HEAD
 advisory lock the sweep takes. When the listener fails again it prints the
 error and exits 1. A dead-lettered row first gets a fresh attempt
 budget, also one the SQL store dead-lettered before `dead_letter_after_attempts`
@@ -488,6 +560,31 @@ deploy a worker still on the old code reports a new listener's rows this way
 until the new worker delivers them. Rows of a listener that is gone stay until
 removed by hand: before removing a listener's rows, check that no running
 process delivers them, since nothing dead-letters them for you.
+||||||| 4145127
+advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
+budget. A row another dispatcher holds is left to its holder: the command
+prints that and exits 1, like an unknown id, and a row whose lease has lapsed
+is left to the next sweep. Run it again once the holder has finished or the
+sweep has taken the row.
+=======
+advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
+budget. When the listener fails again, the command prints its error and exits 1.
+A row another dispatcher holds is left to its holder: the command
+prints that and exits 1, like an unknown id, and a row whose lease has lapsed
+is left to the next sweep. Run it again once the holder has finished or the
+sweep has taken the row.
+>>>>>>> 26ac8f8
+
+`dead-letter --retry-all` does the same for every dead letter, or for those
+`--event OrderCreated` and `--listener myapp.payments.charge` select (a module's
+name selects all its listeners). It prints one line per event, `delivered`,
+`failed again` with the error, or `not attempted` for a row another process
+holds, and exits 1 when any failed again. Run both where the listeners have
+their credentials and network: they run inside the command. Both, and `purge`,
+begin with the name of the database they change.
+
+For a script, `status`, `log`, `failing` and `dead-letter` take `--json`:
+`status` prints its counts as one object, the others `{"publications": [...]}`.
 
 `failing` lists undelivered rows that have failed at least once and are not yet
 dead-lettered. Its next-retry time is the last attempt plus the retry backoff
@@ -507,6 +604,67 @@ imports via `[tool.modulith]` — calls `outbox.configure()` at import time. An
 app that wires the outbox only inside a FastAPI lifespan gets "no outbox store"
 from the CLI even while the server is up, and the message names the remedy;
 inspect that outbox through the running app, or set `outbox_url`.
+
+### Renaming or moving a listener
+
+An outbox row names its listener by its Python path. After a deploy that
+renames a listener, or moves it to another module, the rows saved before it
+still carry the old path, and so do the ones that old processes save during a
+rolling deploy. Ship the new name together with a line that maps the old one to
+it, both in quotes:
+
+```toml
+[tool.modulith.outbox_options.renamed_listeners]
+"myapp.payments.charge" = "myapp.payments.charge_card"
+```
+
+Remove the line once no row carries the old name any more. If you deployed
+without it, nothing is lost:
+
+- **One process:** the rows fail with `no registered listener
+  'myapp.payments.charge'` and become dead letters after ten attempts. Add the
+  line, deploy, and run `modulith outbox dead-letter --retry-all`.
+- **`topology = "processes"`:** a worker cannot tell such a row from one that a
+  sibling owns, so none touches it. After ten minutes each worker logs one
+  WARNING, `N saved event(s) for listener myapp.payments.charge have waited
+  ...`. Add the line and deploy: the rows are delivered at the next start.
+
+If you removed a listener on purpose, its rows stay in `event_publications`, as
+dead letters or, with several processes, as incomplete rows, until you delete
+them.
+
+### Changing an event
+
+Rows in the outbox and messages in a broker were written by the version before
+the deploy, and during a rolling deploy both versions read each other's events.
+Let CI check that they still can. Record the events once, and commit the file:
+
+```bash
+modulith events --update-schemas    # writes .modulith-schemas.json
+```
+
+`modulith verify` then fails on a change that stored events cannot survive, and
+names the field and the safe way:
+
+```text
+[ERROR] event-schema: OrderCreated gained `currency` without a default: events stored before it cannot be read. Give `currency` a default. ...
+```
+
+- **Add a field:** give it a default. A new field of a dataclass nested in an
+  event, a new enum value and a new union member are read by the new version
+  only, so replace every process that receives the event before one publishes
+  the new form; `verify` warns about it.
+- **Rename a field:** add the new name with a default, keep the old one, and
+  fill both. Read the new one, and fall back to the old.
+- **Remove a field, or change its type:** a new type is a new field. Keep the
+  old field until no row or message written by the old version is left, dead
+  letters included (`modulith outbox status`, `modulith outbox dead-letter`,
+  `modulith broker dead-letter`).
+- **Move or rename an event class:** its dotted name is what a stored event is
+  looked up by, so keep the old class, and a listener for it, just as long.
+
+Then accept the change with `modulith events --update-schemas` and commit the
+file with it. The command prints each breaking change it accepts.
 
 ### Reference: outbox details
 
@@ -539,6 +697,7 @@ COMMITTED`, also on an engine set to `SERIALIZABLE` or `REPEATABLE READ`. Your
 own sessions, and the publications they save, keep the engine's level.
 
 **One event loop per engine.** Drive one `PostgresPublicationStore`/outbox
+<<<<<<< HEAD
 `AsyncEngine` from a single event loop. `await publish()` on the app loop and
 `publish_sync()` (which runs on a daemon-thread loop — see below) share the
 same engine across two loops. asyncpg, aiomysql and asyncmy connections only
@@ -620,6 +779,46 @@ with asyncpg, aiomysql or asyncmy each connection, `publish_sync()`'s
 included, is closed on its own loop; for a store you bind yourself, dispose
 the engine before the store, as the lifespan under **Wiring the store
 yourself** does. Unlike the outbox store,
+||||||| 4145127
+`AsyncEngine` from a single event loop. `await publish()` on the app loop and
+`publish_sync()` (which runs on a daemon-thread loop — see below) share the
+same engine across two loops. asyncpg and aiomysql connections only work on
+the loop that opened them, so on Postgres and MySQL the first query a loop
+runs on a pooled connection the other loop opened raises `RuntimeError: ...
+attached to a different loop`, even when the pool has idle connections; an
+asyncpg connection is then also unusable from its own loop (`InterfaceError:
+cannot perform operation: another operation is in progress`). On SQLite,
+connections work from any loop, but the pool's wait queue belongs to the first
+loop that ever waited for a free connection. Another loop that later has to
+wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
+waiting happens only once every pooled and overflow connection is checked
+out, so the SQLite failure depends on load. modupy logs one warning the
+first time a second loop uses the engine. Keep every publish for one outbox
+engine on one loop; a larger pool only delays the SQLite failure and does not
+help on Postgres or MySQL. Unlike the outbox store,
+=======
+`AsyncEngine` from a single event loop. The sweeps use it on the loop that
+`outbox.start()` ran on, and a delivery uses it on the loop of the commit, or on
+the sweeps' loop when the commit was made in a thread without one (a `def`
+route with a sync session). Call `outbox.start()` in the server's lifespan and
+all of them share the server's loop. Without the call, the first publish starts
+the retry loop: on the server's loop when it comes from a route, `def` or
+`async def`, and on `publish_sync()`'s daemon-thread loop when it comes from a
+thread of your own. In the last case, async routes then use the same engine from
+a second loop. asyncpg and aiomysql connections only work on the loop that
+opened them, so on Postgres and MySQL the first query a loop runs on a pooled
+connection the other loop opened raises `RuntimeError: ... attached to a
+different loop`, even when the pool has idle connections; an
+asyncpg connection is then also unusable from its own loop (`InterfaceError:
+cannot perform operation: another operation is in progress`). On SQLite,
+connections work from any loop, but the pool's wait queue belongs to the first
+loop that ever waited for a free connection. Another loop that later has to
+wait raises `RuntimeError: <Queue> is bound to a different event loop`, and
+waiting happens only once every pooled and overflow connection is checked
+out, so the SQLite failure depends on load. modupy logs one warning the
+first time a second loop uses the engine. A larger pool only delays the SQLite
+failure and does not help on Postgres or MySQL. Unlike the outbox store,
+>>>>>>> 26ac8f8
 the database broker hands a call from another loop to the loop that owns its
 engine; see [A. SQLite Database Broker](#a-sqlite-database-broker-zero-infrastructure).
 This also applies to the store bound from `outbox_url`. A forked child gets
@@ -848,10 +1047,10 @@ only from the local proxy at 127.0.0.1.
 never the one a `Host` header names (the scheme's default, 80 or 443, when the
 proxy listens on a Unix socket), and `X-Forwarded-Host` is the `Host` header as
 received. Behind an ingress, `X-Forwarded-Port` is therefore the proxy's own
-port, not the public one the client used; build public URLs from
-`X-Forwarded-Proto` and `X-Forwarded-Host`. A `Host` header whose port is not a number from 0 to 65535 gets `400`
+port, not the public one the client used. A `Host` header whose port is not a number from 0 to 65535 gets `400`
 on every path, the actuator included, and no worker sees the request.
 
+<<<<<<< HEAD
 **Links a module builds.** In a worker `request.url_for(...)`, `request.base_url` and `request.url` name the worker's own address, `http://127.0.0.1:9002/orders/ord-1`, not the public one as with one process. The proxy corrects a `Location` header, so redirects work; it leaves response bodies and other headers such as `Link` and `Content-Location` as the module wrote them. Send the path, which a client resolves against the address it called, in either topology:
 
 ```python
@@ -860,13 +1059,35 @@ request.url_for("read_order", order_id=order_id).path  # "/orders/ord-1"
 
 Where the link needs a host, in an email or a webhook, put your public base URL from your own settings in front of that path.
 
+||||||| 4145127
+=======
+**Public URLs.** A worker receives the `Host` header the proxy received, so
+`request.url`, `request.base_url` and `request.url_for(...)` give the public
+address, as they do in one process. A client's own `X-Forwarded-Host` never
+changes them. Two settings outside modupy matter:
+
+- The ingress must pass the client's `Host` on, as it must for the application
+  in one process. nginx sends its upstream's name unless you set
+  `proxy_set_header Host $host;`.
+- `Host` is whatever the client sent. If a module puts it into a link that
+  leaves the request, such as a password-reset e-mail, let only your own host
+  names through the ingress. `TrustedHostMiddleware` in `main.py` does not run
+  in a worker.
+
+A redirect to the address the client used, including FastAPI's own
+trailing-slash redirect, reaches the client as a path (`Location: /orders/`). Any
+other redirect target is passed on unchanged.
+
+**Idle connections.** A server must keep an idle connection open longer than the load balancer in front of it does. If it closes one first, a request the balancer sends on it at that moment fails, and the client gets a 502 now and then. uvicorn's own default is 5 seconds, so `modulith run` sets 75, longer than the 60 of AWS and nginx, and a container from `modulith k8s-manifest` or `modulith extract` sets 620, longer than the 600 of Google Cloud. For a balancer with a longer idle timeout (Envoy and Istio: one hour) set `UVICORN_TIMEOUT_KEEP_ALIVE` to more seconds than that. A uvicorn you start yourself needs the variable or `--timeout-keep-alive` too.
+
+>>>>>>> 26ac8f8
 **Request targets.** The proxy forwards the path to the matched module's worker without decoding it, so an encoded `%2F` stays one segment. httpx percent-encodes a few characters on the way out (`"`, `<`, `>`, `` ` ``, `{`, `}`), which leaves the decoded path unchanged. The proxy answers `400` for a request-target, as the server's HTTP parser presented it, that does not start with `/` or that contains a `.` or `..` path segment, literal or percent-encoded, and contacts no worker for it. It connects to each worker's loopback port directly and ignores `HTTP_PROXY`, `ALL_PROXY` and related proxy variables in its environment.
 
 **WebSockets.** The proxy forwards HTTP only: a WebSocket handshake gets `403`. A module with WebSocket routes needs the single-process setup.
 
 **Query strings in logs.** The `modulith.proxy` logger never logs query strings, and neither do the other lines that name a request target. On the proxy and on every worker, each uvicorn access line (`INFO`) keeps the client, method, path, HTTP version and status and drops the request target from its first `?` on, so a token passed as a query parameter does not reach the logs. A WebSocket handshake line (`"WebSocket …" [accepted]`, `403` or a rejection status) loses its query string the same way. The proxy forwards through httpx, whose `HTTP Request: GET <url> "HTTP/1.1 200 OK"` line (one per forwarded request and per readiness probe, naming the worker that answered) shows only with `--log-level debug` and also loses its query string, in the process that runs the proxy. A worker the generated Kubernetes manifests or the Dockerfile from `modulith extract` start gets the same filters, because the worker app installs them itself. Without `--topology processes`, `modulith run` and `modulith dev` start plain uvicorn on your own application and leave its logs as they are. `modulith run --log-level warning` switches all of these lines off, together with every other `INFO` line.
 
-**Connection pool.** The proxy holds one upstream connection per in-flight request until the response has finished streaming, so long-polls, server-sent events and slow downloads each occupy one for their whole duration. Each worker replica has a pool of its own, bounded by `MODULITH_PROXY_MAX_CONNECTIONS` (default `1000`), so a worker that stops answering fills only its own pool and requests to the other workers still go through. A client that disconnects before the response starts frees its connection at once, without waiting for the worker. A request that finds every connection to its worker busy for 5 seconds gets `503` `{"detail": "proxy connection pool exhausted"}`; the worker is not marked down, and `/_modulith/health` and identity probes use a separate pool, so a full request pool cannot fail readiness. That probe pool holds 100 connections, or one per worker replica when the deployment runs more than 100, so a readiness poll never queues behind it; polls that overlap share one probe per worker, so a stalled worker holds one probe connection however often the orchestrator polls. The warning it logs names the pool that ran out, `request` or `health-probe`. Raise the bound for many concurrent long-lived requests to one worker, keeping the proxy's open-file limit (`ulimit -n`) above it times the number of worker replicas.
+**Connection pool.** The proxy holds one upstream connection per in-flight request until the response has finished streaming, so long-polls, server-sent events and slow downloads each occupy one for their whole duration. Each worker replica has a pool of its own, bounded by `MODULITH_PROXY_MAX_CONNECTIONS` (default `1000`), so a worker that stops answering fills only its own pool and requests to the other workers still go through. A client that disconnects before the response starts frees its connection at once, without waiting for the worker. A request that finds every connection to its worker busy for 5 seconds gets `503` `{"detail": "proxy connection pool exhausted"}`; the worker is not marked down, and `/_modulith/health` and identity probes use a separate pool, so a full request pool cannot fail readiness. That probe pool holds 100 connections, or one per worker replica when the deployment runs more than 100, so a readiness poll never queues behind it; polls that overlap share one probe per worker, so a stalled worker holds one probe connection however often the orchestrator polls. The warning it logs names the pool that ran out, `request` or `health-probe`. Raise the bound for many concurrent long-lived requests to one worker, keeping the proxy's open-file limit (`ulimit -n`) above it times the number of worker replicas. The proxy keeps up to 20 idle connections per worker replica for reuse and closes the rest as their responses end. `modulith run` starts each worker with a 30-second keep-alive, longer than the 5 seconds the proxy keeps an idle connection, so a worker does not close a connection the proxy is about to reuse.
 
 ### Default Broker: `shm`
 
@@ -939,6 +1160,26 @@ the `dispatch_started` column.
 - Events published by one module are persisted to the broker database and fanned out to subscribed workers.
 - Listeners in other modules run in their own processes and are invoked via async message dispatch.
 
+**What answers differently over HTTP.** A worker serves its module's `router`
+under `/<module>` and nothing else; `main.py` never runs there. `modulith run`
+and `modulith dev` import `main.py` once at startup, in a short-lived process,
+and print one warning for each kind of difference they find. `modulith k8s-manifest`
+and `modulith extract` do the same, since pods and extracted services run workers
+too; they look for the app in `myapp/main.py`, `myapp/app.py`, `main.py` and
+`app.py`, under the name `app`:
+
+| Startup warning | What it means | What to do |
+|---|---|---|
+| `sets up what no worker runs` | middleware, `dependencies=`, exception handlers and `configure()` options of `main.py` have no effect in a worker | put checks on the module's `router`, middleware in a proxy in front of modupy, options in `[tool.modulith]` or `MODULITH_*` variables |
+| `does not serve these routes, but workers do` | a module's `router` that `main.py` leaves out, or API docs it turns off, become public | take the routes off that `router` or guard them there; block the docs URLs in the ingress |
+| `serves URLs that answer 404 under the process topology` | routes on the app itself, mounts, and a router mounted under another prefix | mount each router at `/<module>`; move the app's own routes onto a module's `router` |
+| `WebSocket routes answer 403` | the proxy forwards HTTP only | use server-sent events, or `--topology single` |
+| `check of myapp.main:app skipped` | the app could not be read: no such module, its import failed or took over 5 seconds (30 for `k8s-manifest` and `extract`), or it is not a FastAPI or Starlette app | check by hand what the warning lists; nothing was verified |
+
+The warnings never stop the start. The app may be a factory, may be wrapped in
+ASGI middleware that keeps the app it wraps as `.app`, and may mount other
+FastAPI apps; all three are looked through.
+
 **Characteristics:**
 - No Redis or other external infrastructure needed
 - Single database (SQLite or Postgres) is the inter-process broker
@@ -975,6 +1216,7 @@ This has two consequences:
 
 modupy logs one warning the first time a call arrives from a second loop.
 
+<<<<<<< HEAD
 **After `os.fork()`.** A child forked after the parent used the broker or an
 outbox store, such as a fork-started `multiprocessing` or
 `ProcessPoolExecutor` child, starts as a new process would. The broker has
@@ -1017,12 +1259,21 @@ as `DatabaseBroker(engine=...)` is used as you built it:
 three round trips on asyncpg, and a call cancelled during it can hold its
 pool slot until the garbage collector runs.
 
+||||||| 4145127
+=======
+**SQLite writes one event at a time.** A burst of `publish()` calls in one
+process queues, and each call waits up to 30 seconds for its turn. A longer queue
+fails with `TimeoutError: the SQLite database broker is still busy with earlier
+writes`. For a sustained load use the `shm` broker, Postgres or MySQL.
+
+>>>>>>> 26ac8f8
 The database broker needs `FOR UPDATE SKIP LOCKED` to claim messages: MySQL
 8.0.1 or newer, or MariaDB 10.6 or newer. A consumer connected to an older
 server fails at startup with a `ConfigurationError` that prints the server's
 `SELECT VERSION()` string unchanged, with both minimums. The gate trusts
 that string alone and has no override: a fork or vendor build whose string
 the check cannot read as a supported release is refused even when the server
+<<<<<<< HEAD
 supports the clause. There is no unlocked fallback, because without the clause
 two consumers would claim the same rows.
 
@@ -1043,6 +1294,13 @@ latest release, imports a PyMySQL function that 1.2.1 removed. With PyMySQL
 from 1.2.3 on, the name is back as a string, so every query with a `bytes`
 value fails with `TypeError: 'str' object is not callable`, which includes
 every publish to the broker.
+||||||| 4145127
+supports the clause. There is no unlocked fallback, because under InnoDB's
+REPEATABLE READ two consumers would claim the same rows.
+=======
+supports the clause. There is no unlocked fallback, because two consumers
+would claim the same rows.
+>>>>>>> 26ac8f8
 
 **Configuration:**
 
@@ -1103,9 +1361,13 @@ The Redis image sets no password, so the command above requires one and publishe
 
 **⚠️ Redis Durability Caveat:** XADD MAXLEN `~` (approximate trimming) is blind to consumer-group PEL state. An undersized `max_stream_len` can permanently drop unacked entries, violating at-least-once delivery. Size `max_stream_len` well above worst-case backlog: **publish_rate × (consumer_downtime + processing_latency + reclaim_min_idle_ms)**. Default SHM and database brokers are NOT affected.
 
+A worker logs what the cap cost at `ERROR`: a trimmed pending entry by its id, and entries trimmed before the module read them by their number (`at least N event(s) on <stream> were trimmed from the stream before group modulith-<module> read them and are permanently lost`), at most once per stream every 10 s. The second line needs Redis 7: Redis 6.2 does not count what a group has read, so there such a loss stays silent.
+
 **Supported Redis versions:** Redis 6.2 or newer, because the consumer recovers pending entries with `XAUTOCLAIM`. A pending entry that `MAXLEN` trimmed is acknowledged and logged at `ERROR` on both 6.2 and 7: Redis 7 reports its id in the `XAUTOCLAIM` reply, while 6.2 answers with a nil row and keeps the entry pending, so the consumer finds it in the group's pending list, confirms with `XRANGE` that it is gone, and acknowledges it. Avoid Redis 7.0.0 to 7.0.3: when the entry the consumer is about to claim was trimmed, their `XAUTOCLAIM` claims the next idle entry instead, which then runs without waiting out its failure backoff. Redis 6.2, and 7.0.4 and later, claim only the entry named.
 
 **Redis persistence:** the events live in Redis streams, so they are only as durable as the Redis behind them. Redis ships with the append-only file off (`appendonly no`) and takes periodic snapshots, which can lose the latest writes in a crash. For events to survive a crash or restart, set `appendonly yes`, choose an `appendfsync` policy, and keep Redis's data directory on a persistent volume, or use a managed Redis with AOF enabled. `everysec` (Redis's default policy) can lose about the last second of writes in a crash, `always` syncs every write at a large cost in speed, and `no` leaves flushing to the operating system. The Docker command above does none of this, so it suits a first try only. See [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/).
+
+**Redis must not evict the streams.** Do not point `REDIS_URL` at a cache with an `allkeys-*` `maxmemory-policy`: when its memory fills, Redis deletes whole streams with every event and consumer group in them, and nothing logs it. Use `noeviction`, where a publish into a full Redis fails instead, or a `volatile-*` policy, which only evicts keys that have an expiry (the streams have none).
 
 **Tuning:**
 
@@ -1117,12 +1379,16 @@ export MODULITH_STREAM_PREFIX=myapp            # stream key prefix (default modu
 export MODULITH_STREAM_MAXLEN=100000           # XADD MAXLEN ~ cap (see caveat above)
 export MODULITH_BROKER_DLQ_MAX_STREAM_LEN=1000000  # dead-letter stream cap (default: 10x the stream cap)
 export MODULITH_BROKER_MAX_PAYLOAD_BYTES=1048576   # producer-side payload cap (default 16 MiB)
+export MODULITH_BROKER_DISPATCH_CONCURRENCY=20     # listeners one worker runs at once (default 10)
 ```
 
-The consumer-loop settings have no environment variable — set them in `pyproject.toml`. The two backoff values are the exception: `MODULITH_BROKER_RETRY_BACKOFF_BASE_SECONDS` and `MODULITH_BROKER_RETRY_BACKOFF_CAP_SECONDS` override them, as on the `shm` and `database` brokers.
+A `REDIS_URL` that is not a valid Redis URL stops every command and worker with a `ConfigurationError` that names the setting it came from and never shows the password. With no URL set, modupy uses `redis://localhost:6379`, and a worker that finds no Redis there says so.
+
+The other consumer-loop settings have no environment variable — set them in `pyproject.toml`. The two backoff values are the exception: `MODULITH_BROKER_RETRY_BACKOFF_BASE_SECONDS` and `MODULITH_BROKER_RETRY_BACKOFF_CAP_SECONDS` override them, as on the `shm` and `database` brokers.
 
 ```toml
 [tool.modulith.broker_options]
+dispatch_concurrency = 10          # listeners one worker runs at once
 poll_block_ms = 1000               # XREADGROUP block timeout
 reclaim_min_idle_ms = 60000        # idle threshold before a pending entry is claimed
 max_delivery_attempts = 5          # attempts before dead-lettering
@@ -1134,7 +1400,9 @@ A worker reads every stream its module consumes with one `XREADGROUP`, which ret
 
 The Redis client gets `socket_timeout = poll_block_ms / 1000 + 5` seconds (6 s by default) and `socket_keepalive = true`. `XREADGROUP BLOCK` is only a server-side timeout, so without these a hung server or a half-open connection would stall reads forever. Query options in `REDIS_URL` win over these defaults, for example `redis://cache:6379?socket_timeout=30&socket_keepalive=false`. Keep any `socket_timeout` you set above the block time, or every idle poll times out. With the timeout, a slow direct `publish()` raises `TimeoutError` instead of hanging.
 
-Read batch size and listener concurrency are not tunable on the Redis path; scale out with more workers per module (`[tool.modulith.workers]`) instead.
+Each process opens up to 100 connections for publishes, acknowledgements and claims, and each worker one more per event type it consumes, for its blocking read. Past 100 calls in flight, a call waits up to 20 s for a free connection and then fails with `No connection available.` To change the 100, add `max_connections` to the URL (`redis://cache:6379?max_connections=300`; it then also caps the blocking reads, so keep it above the number of event types a worker consumes). Keep Redis's own `maxclients` above the sum over all processes.
+
+A worker runs up to `dispatch_concurrency` listeners at once and reads no more events while all its slots are taken, which leaves them to the module's other workers. Set it to 1 for listeners that must not overlap within one worker. To handle more events, raise it for listeners that wait on I/O, and add workers (`[tool.modulith.workers]`) for listeners that use the CPU. The read batch size is not tunable.
 
 ### C. Postgres Broker (Advanced)
 
@@ -1157,6 +1425,20 @@ URL both commands connect through `psycopg`, which the `postgres` extra
 installs (`pip install 'modupy[postgres]'`). Offline `--sql` output has no
 connection to inspect and skips nothing, so apply it only to a database
 without those objects, as described above.
+
+**Transactions.** The broker's own connections run in READ COMMITTED, whatever
+the server's default is, and a transaction the server rolls back for a deadlock is
+run again, so neither needs any setting. A MySQL server that logs its binary log
+as statements (`binlog_format=STATEMENT`) refuses writes under READ COMMITTED. The
+broker then keeps REPEATABLE READ and logs a WARNING, because publishes and
+consumers deadlock under load there and only the retry hides it. Set
+`binlog_format=ROW`, the default since MySQL 5.7.7.
+
+**A server that stops answering.** A frozen server or a dropped network path gives
+no error by itself, so the broker limits each wait. A direct `publish()` raises
+`TimeoutError: the database at ... did not answer within 60s`. The limit is
+`reclaim_stale_seconds` when you set that above 60. Connections that the server or
+a firewall closed while they were idle are replaced without an error.
 
 **Role privileges.** On first use the broker creates any missing table and adds
 a missing `broker_message.dispatch_started` column to a table an older build
@@ -1350,6 +1632,8 @@ ENV MODULITH_OUTBOX=postgres
 # Pass MODULITH_OUTBOX_URL (the business database's async SQLAlchemy URL) in at
 # run time and never bake it into the image; run `modulith migrate` once per
 # release with the same variable set.
+# Longer than your load balancer keeps an idle connection (60 s on AWS and nginx).
+ENV UVICORN_TIMEOUT_KEEP_ALIVE=75
 CMD ["uvicorn", "myapp.main:app", "--host", "0.0.0.0"]
 ```
 
@@ -1543,7 +1827,9 @@ flowchart TD
 
 Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image`
 (default `<package>:latest`), `--namespace`, `--port` (default `8000`, valid
-range 1–65535), and `--host` (Ingress host). Deployment and Service object
+range 1–65535), and `--host` (Ingress host: a lower-case DNS name such as
+`shop.example.com` or `*.example.com`, without a scheme, port or path; anything
+else exits 1, since Kubernetes would refuse it). Deployment and Service object
 names are normalized to RFC-1123 labels (`myapp-order-items`); long names
 keep a readable prefix plus a stable hash, and invalid or colliding names
 fail generation. The Ingress path is **not** normalized — it is the raw
@@ -1555,11 +1841,22 @@ under `/<module_name>`.
 Each Deployment's `replicas` comes from that module's
 `[tool.modulith.workers]` count. Containers run
 `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0
---port <port>`. The manifest sets module, package, topology, broker, and
-`MODULITH_CONTRACTS_MODULE` explicitly. It emits only database broker options
+--port <port>`. `UVICORN_TIMEOUT_KEEP_ALIVE=620` keeps idle connections open
+longer than the ingress does, and `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=20` ends
+the requests still open 20 s after the signal to stop (see
+[Graceful Shutdown](#graceful-shutdown)).
+The manifest sets module, package, topology, broker, and
+`MODULITH_CONTRACTS_MODULE` explicitly, and `MODULITH_OUTBOX`,
+`MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_PRODUCTION`, `MODULITH_OBSERVABILITY`,
+`MODULITH_VERIFY_MANIFESTS` and `MODULITH_STRICT_BOUNDARIES` when you set them,
+in `pyproject.toml` or in the environment you run the generator in. It emits
+only database broker options
 with a supported `MODULITH_BROKER_*` contract and Redis options with their
-established `MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` names.
-Unknown or credential-like options are omitted.
+established `MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` names, from
+either place too. A setting with no environment variable (`outbox_options`,
+`subscriptions`, any other broker option) cannot be carried: the command names it
+on stderr and in the manifest's first comment, without its value, and the image
+must hold the `pyproject.toml` that sets it.
 The broker URL is never embedded: `MODULITH_BROKER_URL` (and `REDIS_URL` for
 Redis) reads key `url` from the generated `<package>-broker` Secret reference:
 
@@ -1591,7 +1888,11 @@ add `runAsNonRoot` and related fields with a patch or overlay.
 
 `modulith k8s-manifest` refuses to generate manifests for a broker that cannot be shared across pods: `memory`, `shm`, or `database` pointed at a `sqlite://` URL. Configure `database` with a networked URL (`postgresql://`, `mysql://`) or `redis-streams` first.
 
-The generator imports the configured application modules to derive workers.
+The generator imports the configured application modules to derive workers, and
+`main.py` in a short-lived process of its own to warn about what it sets up that
+no pod runs, such as a login dependency: see the table under
+[Process-Per-Module Topology](#process-per-module-topology). The warnings go to
+stderr and never fail the command.
 Run it only against trusted source in the build environment.
 
 ---
@@ -1603,6 +1904,7 @@ Run it only against trusted source in the build environment.
 For **single-process**, add replicas with a load balancer. Three copies on one host need three ports; on separate hosts or containers each copy can keep the default port 8000:
 
 ```bash
+export UVICORN_TIMEOUT_KEEP_ALIVE=75  # longer than the load balancer's idle timeout
 MODULITH_OUTBOX=postgres uvicorn myapp.main:app --workers 4 --port 8001 &
 MODULITH_OUTBOX=postgres uvicorn myapp.main:app --workers 4 --port 8002 &
 MODULITH_OUTBOX=postgres uvicorn myapp.main:app --workers 4 --port 8003 &
@@ -1622,6 +1924,12 @@ Or in `pyproject.toml`:
 inventory = 4  # more workers for high-traffic module
 ```
 
+More workers add capacity for the work done in the modules. Every request still
+passes through the proxy, which is one Python process and spends a few
+milliseconds of CPU on each, more than a small handler does. When that process
+keeps one core busy, more workers change nothing: run several deployments behind
+a load balancer, with a database or Redis broker they share.
+
 The workers of one module share a consumer group (`modulith-<module>`), so each event reaches one of them, and every other module that consumes it gets its own copy. Here `notifications` also listens to `OrderPlaced`:
 
 ```mermaid
@@ -1637,6 +1945,44 @@ flowchart LR
         n1["notifications worker"]
     end
 ```
+
+### Database connections per process
+
+Each process opens its own connections, so the total grows with every worker
+and replica. One process can hold at most:
+
+| Pool | At most, by default | Set it with |
+|---|---|---|
+| Outbox (`outbox_url`) | 15 | `pool_size` and `max_overflow` in `[tool.modulith.outbox_options]` |
+| Outbox under `claim_strategy = "advisory_lock"` | 15 more, for the locks | the same two keys |
+| `database` broker | 15 | `pool_size` and `max_overflow` in `[tool.modulith.broker_options]` |
+| Your application's own engine | 15 | `create_async_engine(..., pool_size=..., max_overflow=...)` |
+
+15 is SQLAlchemy's default: 5 connections kept open (`pool_size`) plus 10 more
+under load (`max_overflow`). Multiply by the number of processes and compare
+with the database's limit, which is 100 on a default PostgreSQL. Eight workers
+with an outbox, the `database` broker and an engine of their own can ask for
+8 × 45 = 360 connections, and the server then refuses some with
+`TooManyConnectionsError: sorry, too many clients already`. Events are kept and
+retried, but they arrive late. Smaller pools fit:
+
+```toml
+[tool.modulith.outbox_options]
+pool_size = 2
+max_overflow = 2
+
+[tool.modulith.broker_options]
+pool_size = 2
+max_overflow = 2
+```
+
+With the same numbers on the application's engine that is 8 × 12 = 96.
+
+The outbox's `pool_size` is also how many events of one commit are delivered at
+a time (5 by default, also with an engine of your own that has no queue pool).
+A small one slows a burst down and loses nothing. Raise it when one commit
+publishes many events whose listeners mostly wait, on an HTTP call say. The alternatives are a higher `max_connections` or
+PgBouncer in front of the database.
 
 ### Vertical Scaling (Increase Worker Resources)
 
@@ -1699,7 +2045,7 @@ worker_liveness_timeout_seconds = 30
 
 Only `agent` gets a worker of its own; every other module shares one worker, where they dispatch to each other in memory. A crash, hang or CPU spin in `agent` stays in its process, and the supervisor restarts it after a crash. The processes still share the container's CPU and memory limits, so a spin slows the others once the CPU limit runs out, and a leak ends when the out-of-memory killer ends a process, usually the largest. A worker whose event loop is blocked or spinning does not exit, so `worker_liveness_timeout_seconds` has the supervisor kill it once its `/health` has gone unanswered that long, and restart it as after a crash. No container probe can do that: the workers listen on 127.0.0.1, and a failed container liveness probe restarts every worker with the proxy. While only `agent` is down, readiness answers 200 with `"status": "degraded"`, so the rest of the API stays in rotation (see [Readiness Probe](#readiness-probe-are-the-workers-up)). Each module keeps its `modulith-<module>` consumer group, so moving a module in or out of `own_process` leaves its undelivered messages to its own group. The shared worker is named by its modules joined with commas (`billing,orders`) in logs, `/health` and readiness, runs as many replicas as the largest `[tool.modulith.workers]` count among them, and serves one OpenAPI schema for all of them under the first module's prefix. An unknown name in `own_process` is refused at startup like one in `[tool.modulith.workers]`. `modulith k8s-manifest` ignores `own_process` and still writes one Deployment per module. [COOKBOOK recipe 8](COOKBOOK.md#give-one-module-its-own-process-and-keep-the-rest-together) covers how events cross between the two workers.
 
-**Starting one module on its own.** Two things start a single module without its siblings. `modulith dev myapp.main:app --isolate orders` is for development: the other modules are not started and their routes 404 through the proxy. The worker factory is what the generated Kubernetes manifests and extracted services run: `MODULITH_MODULE=orders MODULITH_APP_PACKAGE=myapp uvicorn modulith._worker:create_app --factory` serves that module's `router` under `/orders`; give it the same broker settings as the rest of the deployment.
+**Starting one module on its own.** Two things start a single module without its siblings. `modulith dev myapp.main:app --isolate orders` is for development: the other modules are not started and their routes 404 through the proxy. The worker factory is what the generated Kubernetes manifests and extracted services run: `MODULITH_MODULE=orders MODULITH_APP_PACKAGE=myapp uvicorn modulith._worker:create_app --factory` serves that module's `router` under `/orders`; give it the same broker settings as the rest of the deployment, and `--timeout-keep-alive 620` behind a load balancer. A mistake in its settings ends it with one `ERROR:` line that names the setting, and a non-zero exit code.
 
 ---
 
@@ -1778,11 +2124,19 @@ are deduplicated, but incompatible paths, components, top-level metadata,
 schema-key collisions, and duplicate operation IDs fail generation rather than
 discarding a definition. Install `modupy[fastapi]`; without FastAPI the command
 exits with that actionable installation instruction. Options: `--output`
+<<<<<<< HEAD
 (default `openapi.json`, `-` for stdout), `--title` (default: the app package
 name), `--api-version` (default: `[project].version`, else `0.0.0`), and
 `--force`. An `--output` file that already holds an OpenAPI document is
 regenerated in place; any other existing file is refused with exit 1 unless you
 pass `--force`. Because generation
+||||||| 4145127
+(default `openapi.json`), `--title` (default: the app package name), and
+`--api-version` (default: `[project].version`, else `0.0.0`). Because generation
+=======
+(default `openapi.json`, `-` for stdout), `--title` (default: the app package name), and
+`--api-version` (default: `[project].version`, else `0.0.0`). Because generation
+>>>>>>> 26ac8f8
 imports application modules, run it only against trusted source. Alternatively,
 keep a checked-in schema generated from the single-process app.
 
@@ -1876,16 +2230,17 @@ In single-process topology there is no proxy and no actuator: modupy adds no HTT
 
 - On every consumer, the failure expires after the redelivery window: `reclaim_min_idle_ms` for Redis, `reclaim_stale_seconds` for the database and SHM brokers. By then the affected message is eligible for reclaim, here or on a peer replica, on Redis once it has also sat out the failure backoff. A write that fails again on the retry records a fresh failure, so a persistent failure shows up again, but `/health` can report ready between the expiry and that retry.
 - On Redis only, the failure clears as soon as its message is no longer pending in the consumer group, for example because a peer replica reclaimed and acknowledged it.
-- On every consumer, a write that fails after a later write of the same kind has succeeded for the same target is never recorded if it started first. The database and SHM consumers complete up to `dispatch_concurrency` rows at once, so a slow failure can arrive after the broker has already proved healthy again; the Redis consumer applies the same rule to its ack and dead-letter writes.
+- On every consumer, a write that fails after a later write of the same kind has succeeded for the same target is never recorded if it started first. A consumer completes up to `dispatch_concurrency` deliveries at once, so a slow failure can arrive after the broker has already proved healthy again.
 
 A failure on one target never clears because another target succeeded. The exceptions are the database and SHM consumers' claim and claim-renewal heartbeat, which are tracked per consumer group.
 
 **When a stalled consumer degrades `/health`.** A consumer that stops making progress reports `degraded` (503) even when no broker call has failed:
 
-- **A listener that never returns** (database and SHM brokers). The stuck listener holds one of the consumer's `dispatch_concurrency` slots, and the consumer keeps claiming and delivering other messages with the rest. A message's claim is renewed until `reclaim_stale_seconds * 10` (default 600 s) after its own listener started. Past that, health reports `degraded` with the detail `listener has not returned after Ns for <event type> on <target> (row <id>); its claim is no longer renewed and it holds a dispatch slot until it returns`, naming the first five stuck rows and then `and N more`. The consumer also logs an ERROR line starting `claim renewal for group ... stopped after` that names the same rows. Once the claim has been idle for `reclaim_stale_seconds`, a peer's next claim charges the message one attempt and delivers it again after the failure backoff while the first listener may still be running, and the first listener's result is discarded when it returns. This consumer's own claims leave the message to its listener, so without a peer it waits for the listener or a restart. Each reclaim, a peer's or a restarted consumer's, charges the message one attempt, so a listener that hangs on every delivery ends dead-lettered after `max_delivery_attempts` reclaims, each hung call holding its slot. Without restarts the reclaims stop once every consumer of the group runs a hung copy, so with one consumer the message stays with its first listener. A listener that is only slow is treated the same way, so keep `reclaim_stale_seconds * 10` above your slowest listener's run. While the worker runs, modupy never cancels a listener without a budget, so this one keeps running; a stop of the worker cancels it after a 1 s grace, unless it is a plain `def` listener (see [Graceful Shutdown](#graceful-shutdown)). The consumer's health recovers only when the listener returns. Give an async listener that calls something slow `@listener(timeout=seconds)`: past it the listener is cancelled, the delivery fails and is redelivered, and its slot is free again. Only an `async def` listener takes a timeout, and the cancellation lands at its next `await`. A plain `def` listener, or blocking work an async one hands to a thread, cannot be stopped, so give blocking code a worker process of its own (`own_process`) that can be restarted.
+- **A listener that never returns** (every broker; on Redis read `reclaim_min_idle_ms` for `reclaim_stale_seconds` below, and `<message id>@<target>` for the row id). The stuck listener holds one of the consumer's `dispatch_concurrency` slots, and the consumer keeps claiming and delivering other messages with the rest. A message's claim is renewed until `reclaim_stale_seconds * 10` (default 600 s) after its own listener started. Past that, health reports `degraded` with the detail `listener has not returned after Ns for <event type> on <target> (row <id>); its claim is no longer renewed and it holds a dispatch slot until it returns`, naming the first five stuck rows and then `and N more`. The consumer also logs an ERROR line starting `claim renewal for group ... stopped after` that names the same rows. Once the claim has been idle for `reclaim_stale_seconds`, a peer's next claim charges the message one attempt and delivers it again after the failure backoff while the first listener may still be running, and the first listener's result is discarded when it returns (on Redis its success acknowledges the message for both). This consumer's own claims leave the message to its listener, so without a peer it waits for the listener or a restart. Each reclaim, a peer's or a restarted consumer's, charges the message one attempt, so a listener that hangs on every delivery ends dead-lettered after `max_delivery_attempts` reclaims, each hung call holding its slot. Without restarts the reclaims stop once every consumer of the group runs a hung copy, so with one consumer the message stays with its first listener. A listener that is only slow is treated the same way, so keep `reclaim_stale_seconds * 10` above your slowest listener's run. While the worker runs, modupy never cancels a listener without a budget, so this one keeps running; a stop of the worker cancels it after a 1 s grace, unless it is a plain `def` listener (see [Graceful Shutdown](#graceful-shutdown)). The consumer's health recovers only when the listener returns. Give an async listener that calls something slow `@listener(timeout=seconds)`: past it the listener is cancelled, the delivery fails and is redelivered, and its slot is free again. Only an `async def` listener takes a timeout, and the cancellation lands at its next `await`. A plain `def` listener, or blocking work an async one hands to a thread, cannot be stopped, so give blocking code a worker process of its own (`own_process`) that can be restarted.
+- **A Postgres or MySQL server that stops answering.** Health reports `degraded` with the detail `no database broker claim completed in 30s` once a claim has waited that long. The claim itself fails only after ten times the call limit (600 s by default), so that a slow claim on a very large table is not cut off. Health recovers with the next claim that completes.
 - **A Redis server that stops answering.** Health reports `degraded` with the detail `no broker read completed in Ns` once a read has waited `5 * poll_block_ms + 1 s`. The consumer logs one WARNING per stall. The Redis client's socket timeout (see [Redis Streams Broker](#b-redis-streams-broker)) then fails the hung read. The consumer logs `broker read failed`, backs off and retries, and health stays `degraded` until a read succeeds.
 
-**How long a `detail` can be.** `/health` carries the consumer's `detail` text: the two strings above, and the error text of a failed consumer or broker call, which can be arbitrarily long. A text of up to 1,024 characters is returned unchanged. A longer one is cut to its first 1,021 characters followed by `...`, so the answer stays far below the 64 KiB of body the proxy reads when it checks a worker's identity; an answer over that limit would get the deployment's own worker marked foreign. The worker logs the full text once at WARNING (`worker 'orders' /health cut the consumer's detail from N to 1024 characters; full text: ...`) and again whenever a different long text replaces it, so read the full error from the worker's log.
+**How long a `detail` can be.** `/health` carries the consumer's `detail` text: the strings above, and the error text of a failed consumer or broker call, which can be arbitrarily long. A text of up to 1,024 characters is returned unchanged. A longer one is cut to its first 1,021 characters followed by `...`, so the answer stays far below the 64 KiB of body the proxy reads when it checks a worker's identity; an answer over that limit would get the deployment's own worker marked foreign. The worker logs the full text once at WARNING (`worker 'orders' /health cut the consumer's detail from N to 1024 characters; full text: ...`) and again whenever a different long text replaces it, so read the full error from the worker's log.
 
 Restart a worker whose health stays `degraded` longer than you can tolerate; a restart is the only way to free a stuck listener's slot. The restarted consumer reclaims the stuck rows and charges each one a delivery attempt, so a listener that hangs on every delivery ends in the dead-letter state after `max_delivery_attempts`. The generated Kubernetes manifests do not do this for you: liveness is a `tcpSocket` check, so a degraded worker is only taken out of readiness. Add a liveness `httpGet /health` (with a generous `failureThreshold`) or an external watchdog if you want automatic restarts. Under `modulith run` no probe reaches a worker, and `worker_liveness_timeout_seconds` counts a `degraded` 503 as alive, so a worker that is degraded but answering is restarted only by an operator.
 
@@ -1941,16 +2296,59 @@ modupy configures no exporter. Set up an OpenTelemetry tracer provider in your a
 2. Optionally add a manifest: `myapp/my_module/_manifest.py`
 3. Restart: in single-process, restart the app; in topology mode, restart `modulith run`, because it derives its workers and proxy routes once at startup, so a module added later has no worker to restart (under Kubernetes, regenerate the manifests with `modulith k8s-manifest --force`, which replaces the earlier file, and roll them out)
 
+With one process per module, the broker decides whether the new module's listeners also run for events published before its first start:
+
+- **`database`**: no. They get what is published once the module's worker has subscribed (`no_subscriber_policy = "store"` can keep older ones).
+- **`shm`**: yes, for the last hour (`orphan_retention_seconds`).
+- **`redis-streams`**: yes, for everything still in the stream, up to about `max_stream_len` events (10,000) per event type, however old. A new `notifications` module could mail every customer again. To start with new events only, create the module's group at the end of each stream it consumes before its first start: `redis-cli XGROUP CREATE <stream_prefix>.<target> modulith-<module> '$' MKSTREAM`, for example `XGROUP CREATE modulith.events.myapp.contracts.events.OrderPlaced modulith-notifications '$' MKSTREAM`.
+
 ### Retiring a Module
 
+<<<<<<< HEAD
 1. While the module still runs, let its events finish: `modulith outbox failing`, `modulith outbox dead-letter` and `modulith broker dead-letter` must list none of its listeners. Fix the cause, then replay with `modulith outbox retry <publication-id>` or `--retry-all`
 2. Remove the publishes that only this module listens to
 3. Delete the subpackage, its router mount in `main.py`, and its name in `[tool.modulith]` (`workers`, `own_process`)
 4. Restart
 5. Check `modulith outbox status`: rows under `no listener:` are left over from this module and are never delivered. Bring its listener back to deliver them
+||||||| 4145127
+1. Remove listeners via `@listener` markers (existing events are no-longer-delivered)
+2. Stop publishing events to that module
+3. Run outstanding events via `modulith outbox retry` if needed
+4. Delete the subpackage
+5. Restart
+=======
+The steps below retire `myapp.receipts`. Its listeners go only after its events:
+a saved event whose listener is gone cannot be delivered.
+
+1. Stop publishing the events that only this module listens to, and deploy that.
+2. With the outbox on, wait until everything saved for the module is delivered.
+   The last lines of this command count its events by state:
+
+   ```bash
+   modulith outbox log myapp.receipts --since 30d --limit 100000 | tail -n 2
+   ```
+
+   Pending events are on their way. For failing and dead-lettered ones, fix the
+   cause that `modulith outbox failing` or `modulith outbox dead-letter --listener
+   receipts` shows. A failing event is then retried by itself; `modulith outbox
+   dead-letter --retry-all --listener receipts` replays the others.
+3. Delete the subpackage, and its name in `[tool.modulith]` (`own_process`,
+   `workers`).
+4. Restart, or deploy.
+5. Run the command of step 2 again. An event that other modules listen to as well
+   may have been saved for this one until the restart, and nothing can deliver
+   it now. Hand it to another listener
+   ([Renaming or moving a listener](#renaming-or-moving-a-listener)), or delete
+   it from your database:
+
+   ```sql
+   DELETE FROM event_publications
+   WHERE completed_at IS NULL AND listener LIKE 'myapp.receipts.%';
+   ```
+>>>>>>> 26ac8f8
 6. Drop the retired module's broker consumer group (`modulith-<module>`; a
    renamed module leaves its old name's group behind the same way). Its
-   consumer served the group until step 5, so for 24 hours after that the
+   consumer served the group until step 4, so for 24 hours after that the
    group still counts as live: `drop-group` refuses it unless you pass
    `--force`; it checks again after you answer the confirmation prompt, so a
    consumer that started meanwhile still stops the drop. Pass `--force` once
@@ -1961,7 +2359,7 @@ modupy configures no exporter. Set up an OpenTelemetry tracer provider in your a
    hours. The startup warning for a
    forgotten group likewise appears only when `modulith run --topology
    processes` restarts at least 24 hours after the group's last consumer
-   activity; the restart in step 5 does not report it.
+   activity; the restart in step 4 does not report it.
 
 On the SHM and database brokers, the retired group moves through these states.
 
@@ -2028,7 +2426,7 @@ Step 6 depends on the broker:
   store holds nothing for the group, and refuses a group that a current module
   derives or a consumer served in the last 24 hours unless `--force` is given.
   Before asking, it lists the targets the group is the only subscriber of and
-  says what happens to later publishes to them, which step 2 stops first:
+  says what happens to later publishes to them, which step 1 stops first:
   - database broker, `error` policy (the default): each raises
     `NoSubscribersError`;
   - database broker, `wait` policy: each waits up to
@@ -2133,6 +2531,7 @@ The `shm` and `database` defaults retry five times within about a second, which 
 ```bash
 modulith broker dead-letter               # list them, with attempts and last error (--list is the default)
 modulith broker dead-letter --retry-all   # resubmit every one, with attempts reset
+modulith broker dead-letter --json        # the list for a script: {"dead_letters": [...]}
 ```
 
 A delivery is dead-lettered after `max_delivery_attempts` failed dispatches or
@@ -2148,16 +2547,14 @@ message only when its listener had started. The charged message waits out the
 failure backoff, then runs alone: the consumer starts it only when no other
 listener of its own is running and starts nothing beside it. So when a message
 kills the worker, the healthy messages that were running beside it are charged
-once, and each later crash charges only the message that caused it. A Redis
-read counts a delivery for every entry it returns, but the consumer reads all
-its streams at once and runs one listener at a time, so it sets the count of
-every entry back to 0 and raises it to 1 just before running that entry. A reclaim raises the
-count by one, so it hands over an entry whose listener never started as that
-entry's first delivery. The consumer claims one entry at a time, just before
-running it, once a charged entry has also sat out the failure backoff. So when
-a message kills the worker, the entries read with it are not charged, and each
-crash charges only the message that caused it. A crash in the moment between
-a read and that reset still charges the batch once. A charge logs a WARNING,
+once, and each later crash charges only the message that caused it. The Redis
+consumer keeps the same rules with Redis's own count. A read counts a delivery
+for every entry it returns, so the consumer sets that count back to 0 and
+raises it to 1 just before the entry's listener starts; a crash in the moment
+between the read and that reset still charges the batch once. The consumer
+claims one entry at a time, just before running it, once a charged entry has
+also sat out the failure backoff, and it runs alone only an entry whose
+consumer died, not one whose listener raised. A charged reclaim logs a WARNING,
 and a dead letter, by reclaim or by a failed last attempt, logs an ERROR, both
 naming the message, event type, target and group.
 Under `modulith run --topology processes` it prints as
@@ -2191,8 +2588,10 @@ consumer group, so `--retry-all` hands it back only to that group; a group that
 already completed the same message does not receive it again. `--list` and
 `--retry-all` are mutually exclusive. The command runs against the broker store
 the service is configured with, and exits 1 with `no database broker tables` (or
-`no shm broker store`) if that store has none. On the shm broker the resubmitted
-delivery is claimed from the SQLite store, so a running consumer receives it on
+`no shm broker store`) if that store has none. A local store (`shm`, or
+`database` without a URL) is private to the user the service runs as; as another
+user the command exits 1 with `cannot read the shm broker store`. On the shm
+broker the resubmitted delivery is claimed from the SQLite store, so a running consumer receives it on
 its next poll. A broker without dead-letter support, such as a custom one, exits
 1 saying so. For the outbox, use `modulith outbox dead-letter`.
 
@@ -2205,7 +2604,12 @@ streams each one that does. A dead letter written by a modupy release before
 this record existed has none, and a deployment lists and resubmits it unless the
 newest dead letter of its stream records another prefix. Redis stores no error text for a dead letter, so `last_error` is
 `None`. `attempts` is how many times the consumer group delivered the message
-before it was dead-lettered. The creation time is the entry id's timestamp. `--retry-all` re-adds each entry to
+before it was dead-lettered. The creation time is the entry id's timestamp.
+Two deployments can share one Redis under different prefixes, even when one
+prefix extends the other (`shop` and `shop.staging`): each dead letter records
+its prefix, and the command leaves those of another prefix alone. Dead letters
+written before modupy recorded it do not say, so with such a pair, clear the
+longer prefix's dead letters first. `--retry-all` re-adds each entry to
 its target's stream and deletes it from the dead stream. Redis cannot address
 one consumer group, so a re-added message reaches every group on that stream:
 a target is resubmitted only when its stream has **one** consumer group. For a
@@ -2246,13 +2650,22 @@ batch it was waiting on may have finished anyway, so list the dead letters to
 see what is left.
 
 **Consuming (every broker):**
+<<<<<<< HEAD
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again. On redis-streams each stream backs off on its own, so one broken stream (a key that holds something other than a stream, say) does not slow the others. A reclaim fails when listing or claiming the stream's idle entries fails, and while a stream's reclaim fails, that stream is not read either. A read or reclaim that keeps failing on a stream logs its traceback once (`broker read failed for <target>`, `reclaim failed for <target>`), then one summary line at most once a minute (`... failed for <target> N times in a row, the last time with ...`), and, once it has failed twice or more in a row, one INFO line when it succeeds again (`read for <target> succeeded after N failures in a row`, `reclaim for ...`). `<target>` is the stream's key without the `MODULITH_STREAM_PREFIX` and its dot, so match alerts on it, not on the full key
+||||||| 4145127
+- A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
+=======
+- Events arrive in no fixed order, and listeners overlap: see [Event order](ARCHITECTURE.md#event-order)
+- A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
+- A consumer logs an outage of its broker once in full: an ERROR with the traceback when the first call fails, one WARNING line when another call starts failing for a different reason, then one line a minute with the error and the number of failures, and one line at the end (`the broker answers again after 42s (17 calls failed)`)
+- A worker that cannot reach its broker when it starts exits with one line naming the broker's address, and the supervisor restarts it as after a crash. Set `--log-level debug` to see the traceback
+>>>>>>> 26ac8f8
 - A message that a stopped or crashed consumer left claimed or pending is delivered again once it has sat idle for `reclaim_stale_seconds` (database and SHM) or `reclaim_min_idle_ms` plus the failure backoff (Redis). Consumers reclaim it themselves: the supervisor takes no part, and nothing rebalances
-- A database or SHM consumer that stops gracefully hands back the messages it claimed but never started delivering, uncharged, so a peer takes them on its next poll. If a listener is still running when the stop's 1 s grace ends, the stop cancels it (except a plain `def` listener; see [Graceful Shutdown](#graceful-shutdown)) and still hands back the messages queued behind it. A database or SHM consumer hands back the message whose listener the stop cancelled at once as well, without charging a delivery attempt, so restarts of a healthy worker never dead-letter it. That holds while the listener has run for less than `reclaim_stale_seconds * 10` (600 s by default), the point where `/health` reports it stuck. A listener past that keeps its message claimed, and the reclaim charges the message one attempt, so a listener that hangs on every delivery still ends dead-lettered after `max_delivery_attempts`
+- A consumer that stops gracefully hands back the messages it claimed but never started delivering, uncharged, so a peer takes them on its next poll. If a listener is still running when the stop's 1 s grace ends, the stop cancels it (except a plain `def` listener; see [Graceful Shutdown](#graceful-shutdown)) and still hands back the messages queued behind it. It hands back the message whose listener the stop cancelled at once as well, without charging a delivery attempt, so restarts of a healthy worker never dead-letter it. That holds while the listener has run for less than `reclaim_stale_seconds * 10` (`reclaim_min_idle_ms * 10` on Redis; 600 s by default), the point where `/health` reports it stuck. A listener past that keeps its message claimed, and the reclaim charges the message one attempt, so a listener that hangs on every delivery still ends dead-lettered after `max_delivery_attempts`
 
 **Redis broker:**
 - A consumer creates its group when it starts, from the beginning of the stream, and creates it again if Redis reports `NOGROUP`. Entries published while every consumer is down wait in the stream, until the `MODULITH_STREAM_MAXLEN` cap (10000 by default) trims the oldest, unacknowledged ones included (see the Redis durability caveat above)
-- Every worker start names its consumer afresh, and Redis lists a consumer in `XINFO CONSUMERS` until it is deleted. A consumer that stops gracefully deletes itself from the group with `XGROUP DELCONSUMER`, but only when it has no pending entries, because that command also discards them; a failure to delete is logged and does not fail the stop. So a worker that was killed, or stopped while a listener was still running, stays listed with a `pending` count and an ever-growing `idle`. Peers reclaim its entries after `reclaim_min_idle_ms` as usual; once `XPENDING <stream> <group> - + 10 <consumer>` shows none, `XGROUP DELCONSUMER <stream> <group> <consumer>` removes the name
+- Every worker start names its consumer afresh, and Redis lists a consumer in `XINFO CONSUMERS` until it is deleted. The entries that failed listeners and stopped workers handed back belong to a consumer named `modulith:released`, which stands for no worker: leave it in place. A consumer that stops gracefully deletes itself from the group with `XGROUP DELCONSUMER`, but only when it has no pending entries, because that command also discards them; a failure to delete is logged and does not fail the stop. So a worker that was killed, or stopped while a listener was already reported stuck, stays listed with a `pending` count and an ever-growing `idle`. Peers reclaim its entries after `reclaim_min_idle_ms` as usual; once `XPENDING <stream> <group> - + 10 <consumer>` shows none, `XGROUP DELCONSUMER <stream> <group> <consumer>` removes the name
 
 ### Graceful Shutdown
 
@@ -2269,12 +2682,13 @@ Consumer shutdown is bounded: a poll task whose cancellation is absorbed (a
 driver that never finishes closing a cancelled connection) is cancelled again
 after 10 s and, if it still ignores that, abandoned with an error log after
 another 10 s, so a Redis consumer's `stop()` returns within 20 s in the worst
-case. The database and SHM consumers first give a claim or dispatch already
-under way up to 1 s to finish, then stop the poll task and then a prune task,
-each under that bound, so theirs can take up to 41 s. A consumer sleeping
-between polls skips that second. A database or SHM consumer whose stop cancels
-a running listener releases that message uncharged when the listener has run
-for less than `reclaim_stale_seconds * 10`, and leaves it to the reclaim, which
+case. Every consumer first gives a dispatch already under way (and on the
+database and SHM brokers a claim) up to 1 s to finish. The database and SHM
+consumers then stop the poll task and a prune task, each under that bound, so
+theirs can take up to 41 s. A consumer with nothing under way skips that
+second. A consumer whose stop cancels a running listener releases that message
+uncharged when the listener has run for less than `reclaim_stale_seconds * 10`
+(`reclaim_min_idle_ms * 10` on Redis), and leaves it to the reclaim, which
 charges an attempt, when it ran longer.
 
 On POSIX, `modulith run` shuts down in this order:
@@ -2297,21 +2711,32 @@ sequenceDiagram
 ```
 
 The proxy gives its in-flight requests 30 s to finish and then cancels the rest, so a request waiting on a worker that never answers cannot hold up the stop. The supervisor then sends SIGTERM to every worker at once, and SIGKILL to any still running 30 s later.
+<<<<<<< HEAD
 From the moment the signal arrives, the supervisor restarts no worker and its liveness watchdog kills none, so when the signal reaches the workers too (a terminal's Ctrl+C, systemd's default `KillMode=control-group`), they finish their requests and exit while the proxy drains.
 Within that window, in-flight requests and after-commit outbox deliveries run to completion, but a listener that a broker consumer is running when its worker stops is cancelled, and its message is delivered again later. A plain `def` listener is the exception: it runs on an executor thread, so the stop cancels only the wait for it, the thread keeps running until the listener returns, and the worker does not exit before then unless SIGKILL ends it. Its message is delivered again later as well.
 A pod from the generated Kubernetes manifests runs a worker alone, so it gets SIGTERM directly and skips the supervisor's steps.
+||||||| 4145127
+Within that window, in-flight requests and after-commit outbox deliveries run to completion, but a listener that a broker consumer is running when its worker stops is cancelled, and its message is delivered again later. A plain `def` listener is the exception: it runs on an executor thread, so the stop cancels only the wait for it, the thread keeps running until the listener returns, and the worker does not exit before then unless SIGKILL ends it. Its message is delivered again later as well.
+A pod from the generated Kubernetes manifests runs a worker alone, so it gets SIGTERM directly and skips the supervisor's steps.
+=======
+Within that window, in-flight requests and after-commit outbox deliveries run to completion, but a listener that a broker consumer is still running 1 s after its worker began to stop is cancelled, and its message is delivered again later. A plain `def` listener is the exception: it runs on an executor thread, so the stop cancels only the wait for it, the thread keeps running until the listener returns, and the worker does not exit before then unless SIGKILL ends it. Its message is delivered again later as well.
+Ctrl-C (SIGINT) runs the same sequence as SIGTERM: on POSIX the workers are in process groups of their own, so the terminal's Ctrl-C reaches only the supervisor, and they stay up until the proxy has finished. A second Ctrl-C ends everything at once, with SIGKILL to every worker and to the processes it started.
+Whatever signals the workers as well, such as systemd's default `KillMode=control-group`, makes them leave while the proxy still drains, and requests in flight then fail. The supervisor does not start them again during a shutdown. Set `KillMode=mixed` in the unit so that only the supervisor gets the SIGTERM. A Windows console sends Ctrl-C to every process, so there the workers stop at once.
+A pod from the generated Kubernetes manifests runs a worker alone, so it gets SIGTERM directly and skips the supervisor's steps. It ends the requests still open after 20 s, so that a stream that never ends leaves the consumer and the outbox time to stop.
+A single process started with `modulith run` or `modulith dev` is uvicorn: after Ctrl-C or SIGTERM, `run` gives open requests 30 s to finish, and `dev` 3 s, on every reload too. `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` sets another number of seconds. On Python 3.11 a second Ctrl-C ends it at once; from 3.12 on, uvicorn waits out those seconds while a connection is open.
+>>>>>>> 26ac8f8
 
 A database or SHM consumer's worst-case stop (41 s) is longer than that 30 s window, so SIGKILL can cut a slow stop short. The messages the consumer still held then come back through the reclaim described under [Recovering from Broker Failure](#recovering-from-broker-failure): after `reclaim_stale_seconds` on the database and SHM brokers, after `reclaim_min_idle_ms` on Redis.
 
-In Kubernetes the pod's `terminationGracePeriodSeconds` takes the place of the supervisor's 30 s window. The generated manifests leave it at Kubernetes's default of 30 s, and that window also covers a `preStop` hook such as the one above. Raise it above the `preStop` sleep plus the longest your in-flight requests, after-commit deliveries and consumer stop (up to 20 s on Redis, 41 s on the database broker) need, if you want stops to finish instead of relying on that reclaim.
+In Kubernetes the pod's `terminationGracePeriodSeconds` takes the place of the supervisor's 30 s window. The generated manifests leave it at Kubernetes's default of 30 s, and that window also covers a `preStop` hook such as the one above. Raise it above the `preStop` sleep plus the longest your in-flight requests, after-commit deliveries and consumer stop (up to 20 s on Redis, 41 s on the database broker) need, if you want stops to finish instead of relying on that reclaim. For requests longer than 20 s, raise `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` in the manifest as well.
 
 Windows has no signal delivery on `subprocess.Popen` (`terminate()`
 is an immediate `TerminateProcess`, with no softer step for a worker's
 lifespan to trap), and the `PDEATHSIG` orphan protection that stops a
-hard-killed supervisor from leaving workers behind is Linux-only. A worker
-that outlives its supervisor by 30 s, on Linux because its event loop is
-blocked and cannot act on that signal, or on macOS, exits on its own; on
-Windows it keeps running until it is killed.
+hard-killed supervisor from leaving workers behind is Linux-only. On macOS each
+worker notices within a second that its supervisor is gone and shuts itself
+down. On both, a worker that still runs 30 s later, its event loop blocked,
+exits without a shutdown. On Windows it keeps running until it is killed.
 
 ---
 
@@ -2324,7 +2749,7 @@ Windows it keeps running until it is killed.
    - All modules in one process
 
 2. **Add durability** — `MODULITH_OUTBOX=postgres` plus `MODULITH_OUTBOX_URL` (or `[tool.modulith].outbox_url`)
-   - `MODULITH_OUTBOX=postgres` alone persists nothing: the store binds only from `outbox_url` (or an explicit `outbox.configure()`), and only a session bound around each transaction (`bind_session`) lets `publish()` enlist the outbox row
+   - Each variable alone persists nothing: the store binds only from `outbox_url` (or an explicit `outbox.configure()`), and only a `transaction()` around each write lets `publish()` save its event with it. A WARNING names the missing one
    - Run `modulith migrate` to create the outbox tables, and add `bootstrap()`, `outbox.start()` and `outbox.shutdown()` to the lifespan
    - Same single-process deployment
    - Events now persist; listeners are at-least-once
@@ -2341,7 +2766,10 @@ Windows it keeps running until it is killed.
    - Blocked (exit 1) by the module's own outbound boundary violations, tables it shares with another module, or a runtime import of another declared module from any copied file — `--force` overrides only these three and records what it overrode in the generated README; a non-empty `--output` directory is never overridable
    - Before publishing, imports the extracted module, its contracts module and its `_manifest` (as a worker does, tolerating only an absent contracts module or manifest) in a subprocess from the staged tree, and exits 1 naming the failing import if that fails, or if the import loads first-party code from the source tree outside the extracted copy (reachable through `PYTHONPATH` or an editable install), so the service's third-party dependencies must be installed where you run `extract`
    - Warns on stderr, and lists under "Extraction notes" in the generated README, each third-party distribution that import loaded but the generated dependencies and chosen extras do not cover; what a covered distribution's own code imports, such as an optional import inside it, is left out. The warning never fails the extraction
-   - Other modules keep sending events via the broker; the extracted service subscribes and acts. As in a worker, the service binds its outbox store from `MODULITH_OUTBOX_URL` (`[tool.modulith].outbox_url`) and refuses to start without a store when `MODULITH_OUTBOX` is not `memory`, because the app's `main.py` is not copied (see [Durable Single-Process](#durable-single-process-outbox-pattern)). The generated `.env.example` and README list `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL`
+   - Warns the same way about each installed modupy plugin (an entry point in the `modulith` group) those dependencies do not install, such as one your application registers itself: its hooks, event routing and tracing included, do not run in the service until you add it there
+   - Warns about what `main.py` sets up for this module that the service does not run, such as `dependencies=[Depends(require_login)]` on `include_router(...)`: put it on the module's own `router` first
+   - Warns when the application's broker works on one host only (`memory`, `shm`, or `database` on SQLite), because no event then passes between the application and the service. The generated README says so first, and `.env.example` leaves `MODULITH_BROKER` empty for `memory` and `shm`. Set the same `database` or `redis-streams` broker on both sides
+   - Other modules keep sending events via the broker; the extracted service subscribes and acts. An event the application's own modules also listen to reaches it too: each worker of `modulith run` asks the broker for subscribers outside the application before it serves and every 5 seconds after, so start the service before you remove the module, and no event falls in between. As in a worker, the service binds its outbox store from `MODULITH_OUTBOX_URL` (`[tool.modulith].outbox_url`) and refuses to start without a store when `MODULITH_OUTBOX` is not `memory`, because the app's `main.py` is not copied (see [Durable Single-Process](#durable-single-process-outbox-pattern)). The generated `.env.example` and README list `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL`, and the README's `MODULITH_OUTBOX_URL=... modulith migrate` creates the tables there
    - How contracts, helpers, symlinks, namespace folders and first-party code are handled, and which dependencies the generated `pyproject.toml` declares: [What `modulith extract` copies and checks](#what-modulith-extract-copies-and-checks)
 
 This path is why modupy exists: **every module is a potential microservice, but you pay that cost only when it's profitable.**
@@ -2407,6 +2835,7 @@ Search this page for the words you see, without names and numbers.
 
 ### Events Not Delivered
 
+<<<<<<< HEAD
 1. Check that the listener's module was discovered: `modulith info` lists it under `modules`, and the INFO-level startup log names it in the `discovered N module(s)` line. A module without a `_manifest.py` shows `[no manifest]`, which is normal: manifests are optional. (`info` prints modules, configuration, plugins, and registered broker schemes — there is no per-listener listing. A module whose import fails stops the boot with a `ConfigurationError` that names it, and for a module that has a manifest, a declared listener that never registered is a boot failure too.)
 2. Rule out the usual causes:
    - The file that holds the `@listener` is not imported from the module's `__init__.py`. Add `from . import handlers`. `modulith doctor` names such a file, and so does single-process `modulith dev` at startup.
@@ -2415,6 +2844,13 @@ Search this page for the words you see, without names and numbers.
    - The listener fails: `modulith outbox failing`, `modulith outbox dead-letter` and `modulith broker dead-letter` print its last error.
    - With one process per module, the publishing module also listens to the event, which keeps it in that process: mark it [`@externalized`](COOKBOOK.md#8-go-process-per-module-and-externalize-an-event). Startup logs the WARNING `an event stays in the worker of the module that publishes it`, with the event and the modules that miss it, when it can see the publish: a `publish(OrderCreated(...))` in the module, an event the module defines, or one its manifest lists under `publishes`.
    - With one process per module, the listener ran in its own process while you read in-memory state in another. Read it through that module's routes, or store it in a database.
+||||||| 4145127
+1. Check that the listener's module was discovered: `modulith info` lists it under `modules`, and the INFO-level startup log names it in the `discovered N module(s)` line. A module without a `_manifest.py` shows `[no manifest]`, which is normal: manifests are optional. (`info` prints modules, configuration, plugins, and registered broker schemes — there is no per-listener listing. A module whose import fails stops the boot with a `ConfigurationError` that names it, and for a module that has a manifest, a declared listener that never registered is a boot failure too.)
+2. If the module has a manifest, verify that it declares the event: `_manifest.py` → check `consumes`
+=======
+1. Check that the listener's module was discovered: `modulith info` lists it under `modules`, and the INFO-level startup log names it in the `discovered N module(s)` line. A module without a `_manifest.py` shows `[no manifest]`, which is normal: manifests are optional. (`info` prints modules, configuration, plugins, and registered broker schemes; `modulith events` lists the listeners of each event and marks one that never runs because nothing imports its file. A module whose import fails stops the boot with a `ConfigurationError` that names it, and for a module that has a manifest, a declared listener that never registered is a boot failure too.)
+2. If the module has a manifest, verify that it declares the event: `_manifest.py` → check `consumes`
+>>>>>>> 26ac8f8
 3. Inspect broker state:
    - Database: `SELECT * FROM broker_message WHERE status IN ('pending','claimed')` for work still in flight, and `WHERE status = 'dead'` for the dead-letter view. The column only ever holds `pending`, `claimed`, `done`, or `dead`.
    - Redis: `xinfo groups modulith.events.<target>`, where `<target>` is the event's destination, by default its module and class name (for example `myapp.contracts.events.OrderPlaced`), and `modulith.events` is the default stream prefix (`MODULITH_STREAM_PREFIX` replaces it). List the streams with `SCAN 0 MATCH 'modulith.events.*'`, repeating with the returned cursor until it is `0`.
@@ -2447,17 +2883,24 @@ stateDiagram-v2
     end note
 ```
 
+<<<<<<< HEAD
 A process a dead worker started (a fork-started pool child, say) can outlive it and keep the worker's port, and another program can take the port while no worker holds it. The supervisor waits for the port and names it in a WARNING. It never kills the holder: it kills no process group, so a dead worker's descendants keep running. If the port is still held after the wait, the respawn fails to bind and the give-up message says that port was still held by another process instead of telling you to fix the module. Stop that process, or move the workers with `--worker-port-base`, then restart the supervisor.
+||||||| 4145127
+A process a dead worker started (a fork-started pool child, say) can outlive it and keep the worker's port. The supervisor never kills it: it kills no process group, so a dead worker's descendants keep running. If the port is still held after the wait, the respawn fails to bind and the give-up message says that port was still held by another process instead of telling you to fix the module. Stop that process, or move the workers with `--worker-port-base`, then restart the supervisor.
+=======
+A process a dead worker started (a fork-started pool child, say) can outlive it and keep the worker's port. The supervisor never kills it: it kills no process group, so a dead worker's descendants keep running. If the port is still held after the wait, the respawn fails to bind and the give-up message says that port was still held by another process instead of telling you to fix the module. Stop that process, or move the workers with `--worker-port-base`, then restart the supervisor.
+A port that is already taken when the supervisor starts gets a WARNING at once, `worker orders: port 9002 is already in use, by another program or by a worker of an earlier run that is still stopping`. The other modules start normally, and this one answers when the port is free, or never if the program keeps it: `--worker-port-base` moves the whole range.
+>>>>>>> 26ac8f8
 
 1. Read the supervisor's output (the terminal running `modulith run`, or the container logs): it prefixes every worker line with the worker's name, such as `[orders]`
-2. Test the broker itself: connect to its URL with `psql` (without the `+asyncpg` driver suffix) or `redis-cli`, or read a worker's `/health`, which answers 503 while its broker consumer is not ready. `modulith doctor` does not do this: it reports on configuration, module boundaries and the outbox, and its Redis check skips the live query without failing when no server answers
+2. Test the broker itself: run `modulith doctor` with the environment of the deployment and read its `broker connection` line, which names the URL it tried and what it answered. A worker's `/health` answers 503 while its broker consumer is not ready
 3. Check disk space (SQLite needs it)
 
 ### High Latency
 
 1. Database broker — tune batch size: `MODULITH_BROKER_BATCH_SIZE=200` (default 100)
-2. Database broker — increase concurrency: `MODULITH_BROKER_DISPATCH_CONCURRENCY=20` (default 10)
-3. Redis broker — neither knob exists; add workers instead (`[tool.modulith.workers]`)
+2. Every broker — run more listeners at once in each worker, when they wait on I/O: `MODULITH_BROKER_DISPATCH_CONCURRENCY=20` (default 10)
+3. Every broker — add workers (`[tool.modulith.workers]`), when they use the CPU
 4. Profile with `modupy[otel]` and check span duration
 
 ### URLs in error messages
@@ -2528,9 +2971,13 @@ sync-driver URL the raw Alembic command reads, and `modulith migrate` reads
 | `MODULITH_ACTUATOR_MODE` | `auto` | `auto` \| `token` \| `open` \| `disabled` — see [Actuator Access](#actuator-access-_modulith). |
 | `MODULITH_ACTUATOR_TOKEN` | unset | Bearer token for `/_modulith/*`. Required to mount the actuator under `auto` on a non-loopback bind or in production. |
 | `MODULITH_PRODUCTION` | unset (false) | `1`/`true`/`yes`, case-insensitive. Treats the deployment as production: the actuator's `auto` mode requires a token even on loopback, and the boundary gate below is never disarmed. |
-| `MODULITH_PROXY_MAX_BODY_BYTES` | `10485760` (10 MiB) | Per-request body cap for the reverse proxy in `--topology processes`. The proxy buffers each request body in memory, which is why the cap exists; raise it for large uploads. Must be a positive integer — anything else fails startup with a `ConfigurationError`, rather than silently reverting to the default. |
+| `MODULITH_PROXY_MAX_BODY_BYTES` | `10485760` (10 MiB) | Per-request body cap for the reverse proxy in `--topology processes`. The proxy buffers each request body in memory, which is why the cap exists; raise it for large uploads. A larger body gets `413`, and the proxy logs a warning that names the limit and this variable. Must be a positive integer — anything else fails startup with a `ConfigurationError`, rather than silently reverting to the default. |
 | `MODULITH_PROXY_MAX_CONNECTIONS` | `1000` | Most upstream connections the reverse proxy in `--topology processes` holds open at once to each worker replica. Each in-flight request, including a long-poll or streaming response, uses one until it finishes or its client disconnects; a request that finds none free to its worker for 5 seconds gets `503`. Must be a positive integer — anything else fails startup with a `ConfigurationError`. See [Connection pool](#process-per-module-topology). |
 | `MODULITH_WORKER_LIVENESS_TIMEOUT_SECONDS` | unset (off) | `[tool.modulith] worker_liveness_timeout_seconds`. Seconds a worker under `modulith run` may leave its `/health` unanswered, once its port accepts connections, before the supervisor kills it and restarts it as after a crash. Any HTTP answer, a 503 included, counts. Must be a finite number greater than 0. See [Liveness Probe](#liveness-probe-is-the-proxy-running). |
+| `UVICORN_TIMEOUT_KEEP_ALIVE` | `75`; `620` in generated manifests and extracted images | uvicorn's own variable. Seconds an idle connection from a client or load balancer stays open: `modulith run`, `modulith dev` in one process, and the proxy read it. Must be longer than the load balancer's idle timeout. |
+| `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` | `30` for `modulith run` in one process, `3` for `modulith dev` in one process; `20` in generated manifests and extracted images | uvicorn's own variable. Seconds open requests get to finish after the signal to stop. The proxy always gives them 30. |
+| `MODULITH_CONTAINER_RUNTIME` | detected | `kubernetes` (or `k8s`), or `docker` (or `podman`, `containerd`). Read by `modulith doctor` only: tells its `single-host broker` check where the application runs when it detects nothing (rootless and cgroup-v2 containers can leave no trace) or detects the wrong one. |
+| `MODULITH_DEV_EVENTS` | unset | Set by `modulith dev` only, for the process that serves and for each worker: one line per published event is then printed (`color` or `plain`). `modulith run` clears it and `production = true` ignores it. Do not set it in a deployment. |
 | `MODULITH_DEV_WARN_ONLY` | unset | Set to `1` by single-process `modulith dev` only. Under `strict_boundaries = true`, boundary violations then log a warning instead of aborting the boot, keeping interactive development usable. Process topology and `modulith run` ignore the marker. It is an environment variable rather than an in-process flag because it has to survive uvicorn's `--reload` fork. Do not set it in a deployment. |
 
 ---

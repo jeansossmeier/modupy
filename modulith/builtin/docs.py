@@ -1,9 +1,12 @@
 """Built-in documentation generator.
 
 Produces three artifacts from the live module model:
-  1. Mermaid C4 component diagram showing modules and their dependencies
+  1. Mermaid flowchart of the modules, the events and the imports between them
   2. Per-module Markdown "canvas" — public API, events, dependencies
   3. Mermaid sequence diagram of event flows
+
+Who publishes and who listens is read from the code (``modulith/_events.py``);
+what a manifest declares on top of that is added.
 
 Why Mermaid over PlantUML:
   - Renders natively on GitHub/GitLab
@@ -18,41 +21,32 @@ generator writes exactly where the CLI points.
 
 from __future__ import annotations
 
-import ast
-import contextvars
+import hashlib
 import logging
+import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from modulith import ModuleInfo, hookimpl
-from modulith.audit import _TEST_DIRS, _iter_py_files
+from modulith.builtin._source import scan_module, shared_scan
 from modulith.builtin.verifier import (
-    _collect_imports,
     _configured_contracts_module,
-    _find_package_dir,
-    _module_file,
     _owning_module,
     _package_dir,
-    _parse_source,
 )
 from modulith.config import ConfigurationError
-from modulith.manifest import all_manifests, get_manifest
+from modulith.manifest import get_manifest
+
+from .._events import EventFlow, Site, event_flows
 
 logger = logging.getLogger("modulith.docs")
 
-# The files the render in progress parsed, by path (None: unreadable), so the
-# contracts every module's introspection reads are parsed, and a failure
-# logged, once per render.
-_render_parses: contextvars.ContextVar[dict[Path, ast.Module | None] | None] = (
-    contextvars.ContextVar("_render_parses", default=None)
-)
-
-# Mermaid reserved words (flowchart + sequenceDiagram grammars) that break
-# parsing when used as bare node ids or participant names — e.g. a module
-# directory named ``end`` (valid Python package, reserved in Mermaid) renders
-# an unparseable diagram. Module names come from the pluggable
-# discovery hook, so any valid identifier is possible. Compared lowercase.
+# The words the lexers of Mermaid's flowcharts and sequence diagrams take for
+# their own, which break parsing when used as bare node ids or participant
+# names — e.g. a module directory named ``links`` (valid Python package,
+# reserved in Mermaid) renders an unparseable diagram. Module names come from
+# the pluggable discovery hook, so any valid identifier is possible. Compared
+# lowercase.
 _MERMAID_RESERVED = frozenset(
     {
         # flowchart / graph
@@ -66,27 +60,55 @@ _MERMAID_RESERVED = frozenset(
         "classdef",
         "class",
         "click",
+        "call",
+        "href",
         "default",
         "interpolate",
+        "_self",
+        "_blank",
+        "_parent",
+        "_top",
         # sequenceDiagram
+        "sequencediagram",
         "participant",
         "actor",
+        "create",
+        "destroy",
         "loop",
         "alt",
         "else",
         "opt",
         "par",
+        "par_over",
+        "over",
         "and",
+        "as",
         "rect",
         "note",
         "activate",
         "deactivate",
         "autonumber",
+        "off",
         "title",
+        "acctitle",
+        "accdescr",
         "box",
         "break",
         "critical",
         "option",
+        "link",
+        "links",
+        "properties",
+        "details",
+        # names every JavaScript object already has
+        "constructor",
+        "hasownproperty",
+        "isprototypeof",
+        "propertyisenumerable",
+        "tolocalestring",
+        "tostring",
+        "valueof",
+        "__proto__",
     }
 )
 
@@ -98,14 +120,15 @@ def _mermaid_id(name: str) -> str:
     (``end``, ``m_end``, ``m_m_end``), gets one more ``m_``. Prefixing every
     name of that shape keeps the mapping injective: ``end`` becomes ``m_end``
     and a module really called ``m_end`` becomes ``m_m_end``, so two modules
-    never share a node. The display label / participant alias still carries
-    the real name, so the rendered diagram reads identically while staying
-    parseable.
+    never share a node. So does a name with a non-ASCII letter, which Mermaid
+    takes for the end of a word: ``altísimo`` starts with ``alt``. The display
+    label / participant alias still carries the real name, so the rendered
+    diagram reads identically while staying parseable.
     """
     bare = name
     while bare.startswith("m_"):
         bare = bare.removeprefix("m_")
-    return f"m_{name}" if bare.lower() in _MERMAID_RESERVED else name
+    return f"m_{name}" if bare.lower() in _MERMAID_RESERVED or not bare.isascii() else name
 
 
 def _validate_module_names(modules: list[ModuleInfo]) -> None:
@@ -185,33 +208,61 @@ def modulith_render_documentation(
     segment (see ``_validate_module_names``).
     """
     _validate_module_names(modules)
+    with shared_scan():
+        flows = _flows(modules)
+        documents = {
+            "architecture.mmd": _render_architecture_diagram(modules, flows),
+            **{f"modules/{m.name}.md": _generated_page(m, flows) for m in modules},
+            "events.mmd": _render_event_flow_diagram(modules, flows),
+        }
+
     out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    (out / "modules").mkdir(parents=True, exist_ok=True)
+    for name, text in documents.items():
+        (out / name).write_text(text, encoding="utf-8")
+    return list(documents)
 
-    produced: list[str] = []
-    token = _render_parses.set({})
-    try:
-        # Architecture overview
-        arch_path = out / "architecture.mmd"
-        arch_path.write_text(_render_architecture_diagram(modules), encoding="utf-8")
-        produced.append("architecture.mmd")
 
-        # Per-module canvases
-        canvases_dir = out / "modules"
-        canvases_dir.mkdir(exist_ok=True)
-        for module in modules:
-            canvas_path = canvases_dir / f"{module.name}.md"
-            canvas_path.write_text(_render_module_canvas(module), encoding="utf-8")
-            produced.append(f"modules/{module.name}.md")
+def _generated_page(module: ModuleInfo, flows: list[EventFlow]) -> str:
+    """The canvas of *module*, signed so that ``remove_stale_pages`` knows it again."""
+    page = _render_module_canvas(module, flows)
+    return f"{page}<!-- generated by modulith docs from {module.package} {_digest(page)} -->\n"
 
-        # Event flow diagram
-        events_path = out / "events.mmd"
-        events_path.write_text(_render_event_flow_diagram(modules), encoding="utf-8")
-        produced.append("events.mmd")
-    finally:
-        _render_parses.reset(token)
 
-    return produced
+_SIGNATURE = re.compile(r"<!-- generated by modulith docs from (\S+) ([0-9a-f]+) -->\n\Z")
+
+
+def _digest(page: str) -> str:
+    return hashlib.sha256(page.encode("utf-8")).hexdigest()[:12]
+
+
+def remove_stale_pages(modules: list[ModuleInfo], output_dir: Path) -> tuple[list[str], list[str]]:
+    """Delete the pages of modules that are gone; return the deleted and the unknown ones.
+
+    A page is deleted only when it is, unedited, one this generator wrote for a
+    module of this application that no longer exists. A page of another
+    application is left alone, and any other page without a module is returned
+    as unknown.
+    """
+    current = {module.package for module in modules}
+    applications = {package.rpartition(".")[0] for package in current}
+    names = {module.name for module in modules}
+    removed: list[str] = []
+    unknown: list[str] = []
+    for path in sorted((output_dir / "modules").glob("*.md")):
+        if path.stem in names or path.is_symlink():
+            continue
+        try:
+            page = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            page = ""
+        signature = _SIGNATURE.search(page)
+        if signature is None or _digest(page[: signature.start()]) != signature[2]:
+            unknown.append(f"modules/{path.name}")
+        elif signature[1] not in current and signature[1].rpartition(".")[0] in applications:
+            path.unlink()
+            removed.append(f"modules/{path.name}")
+    return removed, unknown
 
 
 # ---------------------------------------------------------------------------
@@ -219,84 +270,96 @@ def modulith_render_documentation(
 # ---------------------------------------------------------------------------
 
 
-def _event_edges(
-    modules: list[ModuleInfo], *, introspect: bool = False
-) -> list[tuple[str, str, str]]:
-    """Manifest-derived (publisher, consumer, event) edges across modules.
+def _flows(modules: list[ModuleInfo]) -> list[EventFlow]:
+    return event_flows(modules, _configured_contracts_module())
 
-    With ``introspect``, a module without a manifest contributes the events its
-    canvas lists (``_introspect_events``), except that the contracts module's
-    ``@event`` classes are definitions, so it publishes none.
+
+def _reached(flow: EventFlow) -> list[Site]:
+    """The listeners of *flow*, without those that never run."""
+    return [site for site in flow.listeners if site.status != "never_runs"]
+
+
+def _event_edges(flows: list[EventFlow]) -> list[tuple[str, str, str]]:
+    """(publisher, consumer, event) edges between modules, causes before effects."""
+    edges: dict[tuple[str, str, str], None] = {}
+    for flow in _in_causal_order(flows):
+        pairs = {
+            (source.module, target.module)
+            for source in flow.publishers
+            for target in _reached(flow)
+            if source.module and target.module and source.module != target.module
+        }
+        edges.update(dict.fromkeys((src, dst, flow.name) for src, dst in sorted(pairs)))
+    return list(edges)
+
+
+def _in_causal_order(flows: list[EventFlow]) -> list[EventFlow]:
+    """*flows* with each event ahead of those its listeners publish.
+
+    Starts from the events no listener publishes, by name; a cycle that nothing
+    outside it starts comes last.
     """
-    manifests = all_manifests()
-    name_by_pkg = {m.package: m.name for m in modules}
-    publishers: dict[str, set[str]] = defaultdict(set)
-    consumers: dict[str, set[str]] = defaultdict(set)
-    for pkg, manifest in manifests.items():
-        name = name_by_pkg.get(pkg)
-        if name is None:
-            # A manifest registered for a package not in this render's module
-            # list (stale / out-of-scope registry entry, e.g. test pollution or
-            # multiple bootstraps). Skip it so we never emit an edge to a node
-            # the diagram never declares — Mermaid would ghost-create it.
-            continue
-        for event in manifest.publishes:
-            publishers[event].add(name)
-        for event in manifest.consumes:
-            consumers[event].add(name)
-    if introspect:
-        contracts = _configured_contracts_module()
-        for module in modules:
-            if module.package in manifests:
-                continue
-            published, consumed = _introspect_events(module)
-            for event in published if module.name != contracts else ():
-                publishers[event].add(module.name)
-            for event in consumed:
-                consumers[event].add(module.name)
-
-    edges: list[tuple[str, str, str]] = []
-    for event in sorted(set(publishers) | set(consumers)):
-        for src in sorted(publishers.get(event, set())):
-            for dst in sorted(consumers.get(event, set())):
-                if src != dst:
-                    edges.append((src, dst, event))
-    return edges
+    effects = {
+        flow.type: [
+            effect
+            for effect in flows
+            if any(
+                (source.module, source.function) == (target.module, target.function)
+                for source in effect.publishers
+                for target in _reached(flow)
+                if source.function
+            )
+        ]
+        for flow in flows
+    }
+    caused = {effect.type for listed in effects.values() for effect in listed}
+    ordered: dict[str, EventFlow] = {}
+    pending = [flow for flow in flows if flow.type not in caused]
+    pending += [flow for flow in flows if flow.type in caused]
+    while pending:
+        flow = pending.pop(0)
+        if flow.type not in ordered:
+            ordered[flow.type] = flow
+            pending[:0] = effects[flow.type]
+    return list(ordered.values())
 
 
 def _import_edges(modules: list[ModuleInfo]) -> list[tuple[str, str]]:
-    """Fallback (importer, imported) edges when no manifests are declared."""
+    """(importer, imported) edges between modules.
+
+    Without those to the contracts module: every module may import it, so they
+    would say nothing and hide the rest.
+    """
+    contracts = _configured_contracts_module()
     seen: set[tuple[str, str]] = set()
     for module in modules:
-        for record in _collect_imports(module):
-            owner = _owning_module(record.target_module, modules)
-            if owner is not None and owner.name != module.name:
-                seen.add((module.name, owner.name))
+        for file in scan_module(module).files:
+            for record in file.imports:
+                owner = _owning_module(record.target_module, modules)
+                if owner is not None and owner.name not in (module.name, contracts):
+                    seen.add((module.name, owner.name))
     return sorted(seen)
 
 
-def _render_architecture_diagram(modules: list[ModuleInfo]) -> str:
-    """Render a Mermaid component diagram of modules and their dependencies.
+def _render_architecture_diagram(
+    modules: list[ModuleInfo], flows: list[EventFlow] | None = None
+) -> str:
+    """Render a Mermaid flowchart of modules and what connects them.
 
-    Edges come from event flow (publisher publishes → consumer consumes) when
-    manifests exist; otherwise from observed cross-module imports as a weaker
-    proxy.
+    A labelled arrow is an event, from the module that publishes it to one that
+    consumes it. A plain arrow is an import, from the importing module.
     """
     lines = ["graph TD"]
     for module in modules:
         lines.append(f"  {_mermaid_id(module.name)}[{module.name.title()} Module]")
-
-    edges = _event_edges(modules)
-    if edges:
-        for src, dst, event in edges:
-            lines.append(f"  {_mermaid_id(src)} -->|publishes {event}| {_mermaid_id(dst)}")
-    else:
-        for src, dst in _import_edges(modules):
-            lines.append(f"  {_mermaid_id(src)} --> {_mermaid_id(dst)}")
+    for src, dst, event in _event_edges(_flows(modules) if flows is None else flows):
+        lines.append(f"  {_mermaid_id(src)} -->|publishes {event}| {_mermaid_id(dst)}")
+    for src, dst in _import_edges(modules):
+        lines.append(f"  {_mermaid_id(src)} --> {_mermaid_id(dst)}")
     return "\n".join(lines) + "\n"
 
 
-def _render_module_canvas(module: ModuleInfo) -> str:
+def _render_module_canvas(module: ModuleInfo, flows: list[EventFlow] | None = None) -> str:
     """Render a single module's canvas as Markdown.
 
     Output structure:
@@ -306,8 +369,8 @@ def _render_module_canvas(module: ModuleInfo) -> str:
         **Package:** `myapp.orders`
 
         ## Public API
-        - `create_order(customer_id: str) -> str`
-        - `get_order(order_id: str) -> Order | None`
+        - `create_order`
+        - `get_order`
 
         ## Events Published
         - `OrderCreated`
@@ -323,15 +386,12 @@ def _render_module_canvas(module: ModuleInfo) -> str:
         - `orders`
         - `order_items`
 
-    Sections are manifest-driven when a ``_manifest.py`` exists. When it does
-    not, the events sections fall back to AST introspection (``@event`` classes
-    → Published, ``@listener`` param types → Consumed) so modules using the
-    ``@event``/``@listener`` API without the optional manifest still document
-    their event topology. The configured contracts module only defines the
-    shared event types and publishes none, so without a manifest its
-    ``@event`` classes are listed under ``## Events Defined`` instead.
-    Dependencies and Owned Tables are manifest-only (they have no reliable
-    introspection signal).
+    Public API is what ``__init__.py`` exports: its ``__all__``, else what it
+    defines or re-exports, listeners aside. The events come from the code and
+    the manifest together. An event class the module defines that no module
+    publishes counts as published by it, except in the configured contracts
+    module, whose event classes are listed under ``## Events Defined``.
+    Dependencies and Owned Tables are what the manifest declares.
     """
     lines = [
         f"# {module.name.title()} Module",
@@ -347,14 +407,12 @@ def _render_module_canvas(module: ModuleInfo) -> str:
         lines.append("")
 
     manifest = get_manifest(module.package)
+    flows = _flows([module]) if flows is None else flows
+    published, consumed = _introspect_events(module, flows)
     published_heading = "## Events Published"
-    if manifest is not None:
-        published: list[str] = list(manifest.publishes)
-        consumed: list[str] = list(manifest.consumes)
-    else:
-        published, consumed = _introspect_events(module)
-        if module.name == _configured_contracts_module():
-            published_heading = "## Events Defined"
+    if not published and module.name == _configured_contracts_module():
+        published = sorted(flow.name for flow in flows if _defines(module, flow))
+        published_heading = "## Events Defined"
 
     if published:
         lines.append(published_heading)
@@ -386,246 +444,36 @@ def _render_module_canvas(module: ModuleInfo) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _has_decorator(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, name: str) -> bool:
-    """True if ``node`` carries a ``@name`` decorator (bare or attribute form)."""
-    for decorator in node.decorator_list:
-        target = decorator.func if isinstance(decorator, ast.Call) else decorator
-        if isinstance(target, ast.Name) and target.id == name:
-            return True
-        if isinstance(target, ast.Attribute) and target.attr == name:
-            return True
-    return False
-
-
-def _defines_listener(tree: ast.Module) -> bool:
-    """Whether a top-level function in *tree* carries modulith's ``@listener``,
-    under whatever name the file imports it."""
-    names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module in ("modulith", "modulith.decorators"):
-            names.update(a.asname or a.name for a in node.names if a.name == "listener")
-        elif isinstance(node, ast.Import):
-            names.update(
-                f"{a.asname or a.name}.listener" for a in node.names if a.name == "modulith"
-            )
-    return any(
-        ast.unparse(decorator.func if isinstance(decorator, ast.Call) else decorator) in names
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        for decorator in node.decorator_list
-    )
-
-
-def _published_arg(node: ast.AST) -> ast.expr | None:
-    """The event argument of a ``publish``/``publish_sync`` call, by bare name or
-    as an attribute (``modulith.publish(...)``), or None for any other node."""
-    if not isinstance(node, ast.Call):
-        return None
-    name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", None)
-    if name not in ("publish", "publish_sync"):
-        return None
-    return (
-        node.args[0]
-        if node.args
-        else next((k.value for k in node.keywords if k.arg == "event"), None)
-    )
-
-
-def _assigned_events(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[ast.expr]:
-    """What *function* assigns to the names it publishes, on every branch:
-    ``X(...)`` for ``event = X(...)`` and ``publish(event)``."""
-    sent = {
-        arg.id for node in ast.walk(function) if isinstance(arg := _published_arg(node), ast.Name)
-    }
-    for node in ast.walk(function):
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign | ast.NamedExpr):
-            targets = [node.target]
-        else:
-            continue
-        if node.value is not None and any(
-            isinstance(target, ast.Name) and target.id in sent for target in targets
-        ):
-            yield node.value
-
-
-def _annotation_name(expr: ast.expr | None) -> str | None:
-    """The rightmost identifier of a type annotation (handles forward-ref strings)."""
-    if isinstance(expr, ast.Name):
-        return expr.id
-    if isinstance(expr, ast.Attribute):
-        return expr.attr
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        return expr.value.rsplit(".", 1)[-1]
-    return None
-
-
-def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
-    """Best-effort ``(published, consumed)`` event names via AST, no manifest.
-
-    The documented introspection fallback: a module's ``@event``-decorated
-    classes, and each event class of the module or of the contracts module (a
-    package or a single file) that it constructs in the event argument of a
-    ``publish(...)``/``publish_sync(...)`` call (``publish(OrderCreated(...))``,
-    ``modulith.publish(event=OrderCreated.from_order(order))``, also under a
-    name it imported the class ``as``), or assigns in the same function to the
-    name it publishes, are what it publishes (the
-    canvas lists them as defined instead for the contracts module, which holds
-    event types and publishes none); the event type annotated on the first
-    parameter of each ``@listener`` handler, read through the same ``as``
-    names, is what it consumes. Test
-    directories and virtualenvs are skipped, as by ``modulith audit``: a test
-    that publishes an event does not make the module its publisher. Names only
-    (the canvas lists names), de-duplicated and sorted. Modules following the
-    ``@event``/``@listener`` API but shipping no ``_manifest.py`` still get
-    their event topology documented.
-    """
-    root = _package_dir(module.package)
-    if root is None:
-        return [], []
-    defined: set[str] = set()
-    # Each event argument and listener annotation with its file's
-    # ``import ... as`` names, which the walk may reach after it.
-    sent: list[tuple[ast.expr, dict[str, str]]] = []
-    listened: list[tuple[ast.expr | None, dict[str, str]]] = []
-    for tree in _parsed_sources(root):
-        aliases: dict[str, str] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and _has_decorator(node, "event"):
-                defined.add(node.name)
-            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                sent.extend((value, aliases) for value in _assigned_events(node))
-                params = [*node.args.posonlyargs, *node.args.args]
-                if params and _has_decorator(node, "listener"):
-                    listened.append((params[0].annotation, aliases))
-            elif isinstance(node, ast.ImportFrom):
-                aliases.update((a.asname, a.name) for a in node.names if a.asname)
-            elif (arg := _published_arg(node)) is not None:
-                sent.append((arg, aliases))
-    events = defined | _event_classes(_contracts_sources(module.package))
-    published = set(defined)
-    for arg, aliases in sent:
-        for call in ast.walk(arg):
-            if isinstance(call, ast.Call) and (
-                evt := _constructed_event(call.func, events, aliases)
-            ):
-                published.add(evt)
-    consumed = {
-        evt for annotation, aliases in listened if (evt := _bound_name(annotation, aliases))
-    }
+def _introspect_events(
+    module: ModuleInfo, flows: list[EventFlow] | None = None
+) -> tuple[list[str], list[str]]:
+    """The names of the events *module* publishes and consumes, manifest included."""
+    for file in scan_module(module).unreadable:
+        logger.warning("docs: skipping %s: it %s", file.path, file.error)
+    published: set[str] = set()
+    consumed: set[str] = set()
+    for flow in _flows([module]) if flows is None else flows:
+        if any(site.module == module.name for site in flow.publishers):
+            published.add(flow.name)
+        elif not flow.publishers and _defines(module, flow):
+            if module.name != _configured_contracts_module():
+                published.add(flow.name)
+        if any(site.module == module.name for site in _reached(flow)):
+            consumed.add(flow.name)
     return sorted(published), sorted(consumed)
 
 
-def _parsed_sources(root: Path) -> Iterator[ast.Module]:
-    """The parsed ``.py`` files under *root*, test directories and virtualenvs skipped."""
-    for path in _iter_py_files(root):
-        # The audit scans test directories inside a module; a module's own
-        # tests, at any depth, publish only to drive other modules' listeners.
-        if _TEST_DIRS.intersection(path.relative_to(root).parts[:-1]):
-            continue
-        if (tree := _parsed(path)) is not None:
-            yield tree
-
-
-def _parsed(path: Path) -> ast.Module | None:
-    """The parsed file at *path*, or None, logged, when it cannot be read or parsed."""
-    cache = _render_parses.get()
-    if cache is not None and path in cache:
-        return cache[path]
-    tree = None
-    try:
-        tree = _parse_source(path)
-    except (OSError, SyntaxError) as exc:
-        # One unreadable file (broken symlink, permission denied) or
-        # unparseable file must degrade this module's introspection, not
-        # abort the whole render — and never silently: name the file and
-        # the reason.
-        logger.warning(
-            "docs: skipping %s during event introspection (%s: %s)",
-            path,
-            type(exc).__name__,
-            exc,
-        )
-    if cache is not None:
-        cache[path] = tree
-    return tree
-
-
-def _contracts_sources(package: str) -> Iterator[ast.Module]:
-    """The parsed contracts module beside *package*, a single file or a package.
-
-    A ``contracts.py`` wins over a same-named directory without
-    ``__init__.py``, as in the import system.
-    """
-    contracts = f"{package.rpartition('.')[0]}.{_configured_contracts_module()}"
-    if contracts == package:
-        return
-    if (path := _module_file(contracts)) is not None:
-        if (tree := _parsed(path)) is not None:
-            yield tree
-    elif (root := _find_package_dir(contracts)) is not None:
-        yield from _parsed_sources(root)
-
-
-def _event_classes(trees: Iterable[ast.Module]) -> set[str]:
-    """Names of the ``@event``-decorated classes in *trees*."""
-    return {
-        node.name
-        for tree in trees
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef) and _has_decorator(node, "event")
-    }
-
-
-def _constructed_event(func: ast.expr, events: set[str], aliases: dict[str, str]) -> str | None:
-    """The event a call of *func* constructs: ``X(...)`` or a classmethod
-    constructor ``X.from_y(...)``, for X one of *events*, also when imported
-    under another name (*aliases* maps each ``as`` name to the imported one)."""
-    if (name := _bound_name(func, aliases)) in events:
-        return name
-    if isinstance(func, ast.Attribute) and (owner := _bound_name(func.value, aliases)) in events:
-        return owner
-    return None
-
-
-def _bound_name(expr: ast.expr | None, aliases: dict[str, str]) -> str | None:
-    """The rightmost identifier of *expr*, a bare name (or a forward-ref string
-    of one) read through *aliases*."""
-    if isinstance(expr, ast.Name):
-        return aliases.get(expr.id, expr.id)
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str) and expr.value.isidentifier():
-        return aliases.get(expr.value, expr.value)
-    return _annotation_name(expr)
+def _defines(module: ModuleInfo, flow: EventFlow) -> bool:
+    return flow.location is not None and flow.type.startswith(f"{module.package}.")
 
 
 def _public_api(module: ModuleInfo) -> list[str]:
-    """Public top-level functions/classes defined in the module's __init__.py."""
-    root = _package_dir(module.package)
-    if root is None:
-        return []
-    init = root / "__init__.py"
-    if not init.exists():
-        return []
-    try:
-        tree = _parse_source(init)
-    except (OSError, SyntaxError) as exc:
-        # Same graceful-degrade + loud-skip contract as _introspect_events: an
-        # unreadable or unparseable __init__.py yields an empty public API,
-        # with the file and reason logged.
-        logger.warning(
-            "docs: skipping public-API scan of %s (%s: %s)",
-            init,
-            type(exc).__name__,
-            exc,
-        )
-        return []
-    names: list[str] = []
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            if not node.name.startswith("_"):
-                names.append(node.name)
-    return names
+    """The names the module's ``__init__.py`` exports."""
+    with shared_scan() as reader:
+        init = reader.initializer(module.package)
+    if init.error is not None:
+        logger.warning("docs: %s has no public API to show: it %s", init.path, init.error)
+    return init.exports
 
 
 def _internal_files(module: ModuleInfo) -> list[str]:
@@ -633,18 +481,20 @@ def _internal_files(module: ModuleInfo) -> list[str]:
     root = _package_dir(module.package)
     if root is None:
         return []
-    names: set[str] = set()
-    for path in root.rglob("_*.py"):
-        if path.name == "__init__.py":
-            continue
-        names.add(str(path.relative_to(root)))
+    names = {
+        file.path.relative_to(root).as_posix()
+        for file in scan_module(module).files
+        if file.path.name.startswith("_") and file.path.name != "__init__.py"
+    }
     for path in root.iterdir():
         if path.is_dir() and path.name.startswith("_") and path.name != "__pycache__":
             names.add(path.name + "/")
     return sorted(names)
 
 
-def _render_event_flow_diagram(modules: list[ModuleInfo]) -> str:
+def _render_event_flow_diagram(
+    modules: list[ModuleInfo], flows: list[EventFlow] | None = None
+) -> str:
     """Render a Mermaid sequence diagram of event flows.
 
     Output structure:
@@ -656,10 +506,10 @@ def _render_event_flow_diagram(modules: list[ModuleInfo]) -> str:
             orders->>inventory: OrderCreated
             payments->>orders: PaymentReceived
 
-    Same data source as architecture diagram (manifests), plus, for a module
-    without a manifest, the events its canvas lists. Different shape.
-    Sequence diagrams emphasize the temporal flow; component diagrams
-    emphasize the topology.
+    Same data source as the architecture diagram, in a different shape:
+    sequence diagrams emphasize the temporal flow; component diagrams
+    emphasize the topology. An event comes after the one whose listener
+    publishes it.
     """
     lines = ["sequenceDiagram"]
     for module in modules:
@@ -670,7 +520,7 @@ def _render_event_flow_diagram(modules: list[ModuleInfo]) -> str:
             lines.append(f"  participant {pid} as {module.name}")
         else:
             lines.append(f"  participant {module.name}")
-    for src, dst, event in _event_edges(modules, introspect=True):
+    for src, dst, event in _event_edges(_flows(modules) if flows is None else flows):
         lines.append(f"  {_mermaid_id(src)}->>{_mermaid_id(dst)}: {event}")
     return "\n".join(lines) + "\n"
 

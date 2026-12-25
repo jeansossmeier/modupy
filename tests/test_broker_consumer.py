@@ -25,6 +25,7 @@ from modulith.adapters.shm_broker import ShmBroker, ShmConsumer
 from modulith.brokers import BrokerRegistry
 from modulith.event_bus import InMemoryEventBus
 from modulith.serializers import JsonEventSerializer
+from tests.test_redis_broker import reclaim
 
 
 @event
@@ -177,7 +178,7 @@ async def test_reclaim_surfaces_deleted_pending_messages(caplog) -> None:
     consumer = _make_consumer(broker, targets=["t"])
 
     with caplog.at_level(logging.ERROR, logger="modulith.consumer"):
-        await consumer._reclaim("t")
+        await reclaim(consumer, "t")
 
     loss_records = [
         r
@@ -1454,3 +1455,157 @@ async def test_whitespace_padded_target_reaches_the_shm_consumer(tmp_path: Path)
         await consumer.stop()
         await broker.close()
         broker._ring.unlink()
+
+
+# ---------------------------------------------------------------------------
+# PollingConsumer: an unusable store is reported once in full, then shortly
+# ---------------------------------------------------------------------------
+
+
+async def _no_idle_wait(_delay: float) -> None:
+    await asyncio.sleep(0)
+
+
+async def test_an_outage_logs_one_traceback_then_short_lines_then_the_recovery(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import modulith.adapters._consumer_protocol as protocol
+    import modulith.adapters._polling_consumer as polling
+
+    monkeypatch.setattr(polling, "_BACKOFF_CAP_S", 0.0)
+    monkeypatch.setattr(protocol, "_OUTAGE_REPEAT_S", 0.0)
+
+    class DownBroker(FakePollingBroker):
+        down = True
+
+        async def claim_batch(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            rows = await super().claim_batch(*args, **kwargs)
+            if self.down:
+                raise ConnectionRefusedError("connect call failed")
+            return rows
+
+    broker = DownBroker()
+    consumer = _make_polling_consumer(
+        broker, poll_interval_s=0.01, max_attempts=3, idle_wait=_no_idle_wait
+    )
+    caplog.set_level(logging.INFO, logger="test.polling_consumer")
+
+    await consumer.start()
+    try:
+        await _until(lambda: len(broker.claim_batch_calls) >= 5)
+        assert consumer.health().status == "degraded"
+        broker.down = False
+        await _until(lambda: consumer.health().status == "ready")
+    finally:
+        await consumer.stop()
+
+    lines = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [r.exc_info is not None for r in lines] == [True] + [False] * (len(lines) - 1)
+    assert lines[0].getMessage() == "claim failed for group workers"
+    assert "ConnectionRefusedError: connect call failed (2 calls failed" in lines[1].getMessage()
+    assert lines[-1].getMessage().startswith("the broker answers again after ")
+
+
+def test_calls_that_fail_in_one_outage_share_its_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from modulith.adapters._consumer_protocol import OutageLog
+
+    log = OutageLog(logging.getLogger("test.outages"))
+    log.failed("claim", "g", "claim failed", ConnectionResetError("gone"))
+    log.failed("claim", "g", "claim failed", ConnectionRefusedError("refused"))
+    log.failed("renew", "g", "renewal failed", ConnectionRefusedError("refused"))
+    log.failed("ack", "orders", "ack failed", TimeoutError("no answer\nin detail"))
+    log.failed("dispatch", "orders", "dispatch crashed", KeyError("sku"))
+
+    logged = [(r.getMessage(), bool(r.exc_info)) for r in caplog.records]
+    assert logged == [
+        ("claim failed", True),
+        ("ack failed: TimeoutError: no answer", False),
+        ("dispatch crashed", True),
+    ]
+
+    caplog.clear()
+    log.recovered("claim", "g")
+    log.failed("claim", "g", "claim failed", ConnectionResetError("gone"))
+
+    assert [(r.getMessage(), bool(r.exc_info)) for r in caplog.records] == [
+        ("the broker answers again after 0s (5 calls failed)", False),
+        ("claim failed", True),
+    ]
+
+
+def test_a_write_that_failed_once_long_ago_is_no_outage(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import modulith.adapters._consumer_protocol as protocol
+
+    log = protocol.OutageLog(logging.getLogger("test.outages"))
+    log.failed("ack", "orders", "ack failed", ConnectionResetError("gone"))
+    monkeypatch.setattr(protocol, "_OUTAGE_REPEAT_S", 0.0)
+    log.recovered("ack", "orders")
+    log.failed("ack", "orders", "ack failed", ConnectionResetError("gone"))
+
+    assert [(r.getMessage(), bool(r.exc_info)) for r in caplog.records] == [
+        ("ack failed", True)
+    ] * 2
+
+
+async def test_a_failing_claim_is_repeated_in_the_log_at_a_bounded_rate(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import modulith.adapters._polling_consumer as polling
+
+    monkeypatch.setattr(polling, "_BACKOFF_CAP_S", 0.0)
+
+    class DownBroker(FakePollingBroker):
+        async def claim_batch(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            await super().claim_batch(*args, **kwargs)
+            raise ConnectionRefusedError("connect call failed")
+
+    broker = DownBroker()
+    consumer = _make_polling_consumer(
+        broker, poll_interval_s=0.01, max_attempts=3, idle_wait=_no_idle_wait
+    )
+
+    await consumer.start()
+    try:
+        await _until(lambda: len(broker.claim_batch_calls) >= 50)
+    finally:
+        await consumer.stop()
+
+    assert len([r for r in caplog.records if "claim failed" in r.getMessage()]) == 1
+
+
+async def test_a_claim_the_store_never_answers_degrades_health(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The claim neither returns nor fails, so only the wait itself can say so."""
+    import modulith.adapters._polling_consumer as polling
+
+    monkeypatch.setattr(polling, "_CLAIM_STALL_S", 0.05)
+
+    class FrozenBroker(FakePollingBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.answers = asyncio.Event()
+
+        async def claim_batch(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            rows = await super().claim_batch(*args, **kwargs)
+            await self.answers.wait()
+            return rows
+
+    broker = FrozenBroker()
+    consumer = _make_polling_consumer(
+        broker, poll_interval_s=0.01, max_attempts=3, idle_wait=_no_idle_wait
+    )
+
+    await consumer.start()
+    try:
+        await _until(lambda: consumer.health().status == "degraded")
+        assert "no fake broker claim completed in 0.05s" in str(consumer.health().detail)
+        assert "is still waiting for the store" in caplog.text
+        broker.answers.set()
+        await _until(lambda: consumer.health().status == "ready")
+    finally:
+        await consumer.stop()

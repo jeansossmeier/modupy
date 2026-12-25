@@ -39,16 +39,22 @@ import asyncio
 import hashlib
 import hmac
 import importlib
+import json
 import logging
 import os
+import signal
 import sys
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from .config import ConfigurationError, _mute_broker_default_announcements
+
 if TYPE_CHECKING:
     from fastapi import FastAPI
+    from starlette.types import Message, Receive, Scope, Send
 
 logger = logging.getLogger("modulith.worker")
 
@@ -64,6 +70,29 @@ _HEALTH_SEVERITY = {
     status: rank
     for rank, status in enumerate(("failed", "stopped", "starting", "unknown", "degraded", "ready"))
 }
+
+
+def module_router(module: object) -> Any | None:
+    """The ``router`` a module package serves, or ``None``.
+
+    Python sets every imported submodule as an attribute of its package, so
+    ``orders/router.py`` shows up as ``orders.router`` when the package does not
+    re-export the ``APIRouter`` in it. That is no router.
+    """
+    router = getattr(module, "router", None)
+    return None if isinstance(router, ModuleType) else router
+
+
+def unexported_router_hint(module: ModuleType) -> str:
+    """How to serve a ``router.py`` that ``module`` does not re-export from, else ``""``."""
+    router = getattr(module, "router", None)
+    if not isinstance(router, ModuleType):
+        return ""
+    return (
+        f"{module.__name__}.router is a submodule, not an APIRouter: add "
+        f"'from {router.__name__} import router as router' to "
+        f"{module.__name__.replace('.', '/')}/__init__.py"
+    )
 
 
 def identity_proof(token: str, nonce: str, module: str, port: int) -> str:
@@ -168,56 +197,23 @@ def install_access_log_filter() -> None:
     install_filter_once("uvicorn.error", LogTargetQueryFilter(_WEBSOCKET_LINE, 1))
 
 
-# What httpx logs for each request it sends: method, URL, HTTP version, status
-# and reason phrase.
-_HTTPX_REQUEST_LINE = 'HTTP Request: %s %s "%s %d %s"'
-
-
-def quiet_httpx() -> None:
-    """Log the requests httpx sends only when debugging, without their query strings.
-
-    httpx logs each one at INFO. A level the application gave the ``httpx``
-    logger stays.
-    """
-    install_filter_once("httpx", LogTargetQueryFilter(_HTTPX_REQUEST_LINE, 1))
-    httpx_logger = logging.getLogger("httpx")
-    if httpx_logger.level == logging.NOTSET and logging.getLogger().level > logging.DEBUG:
-        httpx_logger.setLevel(logging.WARNING)
-
-
-def _name_levels_in_unhandled_logs() -> None:
-    """Start each record that reaches no handler, which Python prints bare, with
-    its level, which the supervisor reads off the line."""
-    from uvicorn.logging import DefaultFormatter
-
-    if logging.lastResort is not None:
-        logging.lastResort.setFormatter(
-            DefaultFormatter("%(levelprefix)s %(name)s: %(message)s", use_colors=False)
-        )
-
-
-def _apply_server_log_level() -> None:
-    """Show the application's and modulith's records at uvicorn's log level.
-
-    uvicorn sets up only its own loggers, so without this a worker drops
-    everything below WARNING whatever ``--log-level`` says. An application that
-    gave the root logger a handler keeps its own setup, and one that does so
-    later replaces this one.
-    """
-    root = logging.getLogger()
-    if root.handlers or logging.lastResort is None:
-        return
-    level = logging.getLogger("uvicorn.error").getEffectiveLevel()
-    root.setLevel(level)
-    logging.lastResort.setLevel(level)
-    quiet_httpx()
-
-
 # How long a worker whose supervisor died gets to finish the shutdown the
 # parent-death SIGTERM started before it exits hard: what the supervisor's own
 # stop() waits by default before it SIGKILLs a worker.
 _ORPHAN_GRACE_SECONDS = 30.0
 _PARENT_POLL_SECONDS = 1.0
+
+
+def _let_the_supervisor_speak() -> None:
+    """Leave out what the command that started the supervisor has printed, and
+    name the level of a record nobody configured logging for.
+
+    Without a handler such a record reaches stderr as its bare message, and the
+    supervisor, which relays the line, could not tell an error from a warning.
+    """
+    _mute_broker_default_announcements()
+    if logging.lastResort is not None:
+        logging.lastResort.setFormatter(logging.Formatter("%(levelname)s:  %(message)s"))
 
 
 def _start_parent_watchdog() -> None:
@@ -227,9 +223,10 @@ def _start_parent_watchdog() -> None:
     whose event loop is blocked never acts on it, and other platforms send
     nothing; the orphan would keep its port, so the next supervisor's worker
     could not bind it. A daemon thread watches ``os.getppid()`` instead: once
-    it no longer names the supervisor, the thread waits
-    ``_ORPHAN_GRACE_SECONDS`` for the worker to exit on its own, then ends the
-    process with ``os._exit``. It works wherever an orphan is reparented
+    it no longer names the supervisor, the thread sends this process the
+    SIGTERM itself, waits ``_ORPHAN_GRACE_SECONDS`` for the worker to exit on
+    its own, then ends the process with ``os._exit``. It works wherever an
+    orphan is reparented
     (Linux, macOS), not on Windows. It starts only in the supervisor's own
     child, the process ``MODULITH_SUPERVISOR_PID`` names as parent, so a worker
     that a Kubernetes manifest, a Dockerfile or a test starts never watches
@@ -245,6 +242,7 @@ def _start_parent_watchdog() -> None:
     def watch() -> None:
         while os.getppid() == int(supervisor_pid):
             time.sleep(_PARENT_POLL_SECONDS)
+        os.kill(os.getpid(), signal.SIGTERM)
         time.sleep(_ORPHAN_GRACE_SECONDS)
         logger.error(
             "worker %s outlived its supervisor (pid %s) by %gs; exiting",
@@ -257,6 +255,41 @@ def _start_parent_watchdog() -> None:
     threading.Thread(target=watch, name="modulith-parent-watchdog", daemon=True).start()
 
 
+class _WorkerConfigurationError(ConfigurationError, RuntimeError, SystemExit):
+    """A mistake in the settings that keeps the worker from starting.
+
+    As a SystemExit it ends the server that called the factory with this one
+    line and exit code 1, where any other exception prints the server's whole
+    call stack. A test that builds the app still catches a ConfigurationError.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.code = f"ERROR:    {message}"
+
+
+@contextmanager
+def _mistakes_in_one_line() -> Iterator[None]:
+    try:
+        yield
+    except ConfigurationError as exc:
+        raise _WorkerConfigurationError(str(exc)) from exc
+
+
+def _import_named(dotted: str, variable: str) -> ModuleType:
+    """Import the module that ``variable`` names, blaming the variable when there is none."""
+    try:
+        return importlib.import_module(dotted)
+    except ModuleNotFoundError as exc:
+        if exc.name is None or not f"{dotted}.".startswith(f"{exc.name}."):
+            raise  # something the module itself imports
+        raise ConfigurationError(
+            f"{variable}={os.environ.get(variable)!r}: there is no module {dotted!r}. Check "
+            "the name, and that the application is installed or in the working directory"
+        ) from exc
+
+
+@_mistakes_in_one_line()
 def create_app() -> FastAPI:
     """Build a FastAPI app exposing only this worker's module.
 
@@ -266,16 +299,15 @@ def create_app() -> FastAPI:
       * ``MODULITH_MODULE``       — the module this worker hosts, or the
         modules it hosts together, comma-separated (required)
       * ``MODULITH_APP_PACKAGE``  — the application package (required)
+      * ``MODULITH_EVENT_CONSUMERS`` — the modules of the application and which
+        of them consume each event type, as JSON, which ``modulith run`` sets
+        for every worker. The worker then keeps an event that only its own
+        modules consume in memory, unless the broker names a subscriber
+        outside the application (see ``_follow_outside_subscribers``)
       * ``MODULITH_REMOTE_EVENT_TYPES`` — the event types, fully qualified and
-        comma-separated, that a module outside the worker hosting several
-        modules consumes, which the supervisor sets for every worker when
-        there is one. Unset, such a worker sends every event it publishes to
-        the broker (see ``Runtime.host_module``). A worker hosting one module
-        logs an error for each event type it listens to that the list lacks.
-
-    A configuration that does not load (a connection URL its driver would
-    misread, say) is one line on stderr and exit 1, before any plugin or
-    module is imported; every later error keeps its traceback.
+        comma-separated, that something outside this worker consumes, for a
+        worker started by hand. With neither variable the worker sends every
+        event it publishes to the broker (see ``Runtime.host_module``)
 
     Configures modulith with ``auto_discover=False`` so bootstrap imports no
     modules, then selectively imports the contracts module (shared event types,
@@ -283,9 +315,8 @@ def create_app() -> FastAPI:
     imported with it, but their listeners are ignored in this worker. Mounts
     the module's ``router`` under
     ``/<module>`` and adds a ``/health`` endpoint; a module that exposes no
-    ``router`` still starts (listener-only workers are legitimate) but says so,
-    because otherwise its 404s have no explanation anywhere: at INFO when the
-    module has listeners, at WARNING when it has none.
+    ``router`` still starts (listener-only workers are legitimate) but says so
+    at WARNING, because otherwise its 404s have no explanation anywhere.
 
     The OpenAPI schema and doc UIs are served under the module prefix too
     (``/<module>/openapi.json``, ``/<module>/docs``, ``/<module>/redoc``), which
@@ -299,69 +330,58 @@ def create_app() -> FastAPI:
     WebSocket handshake lines never carry a query string, whoever launched
     uvicorn: the supervisor, a Kubernetes manifest or the Dockerfile
     ``modulith extract`` writes.
-
-    Logs reach stderr at uvicorn's ``--log-level``, each line starting with its
-    level, unless the application configures the root logger itself.
     """
     module_name = os.environ.get("MODULITH_MODULE")
     app_package = os.environ.get("MODULITH_APP_PACKAGE")
     if not module_name or not app_package:
-        raise RuntimeError(
+        raise ConfigurationError(
             "process-per-module worker requires the MODULITH_MODULE and "
             "MODULITH_APP_PACKAGE environment variables to be set"
         )
     names = list(dict.fromkeys(name.strip() for name in module_name.split(",")))
     if not all(names):
-        raise RuntimeError(
+        raise ConfigurationError(
             f"MODULITH_MODULE={module_name!r} names an empty module: expected a "
             "module name, or module names separated by commas"
         )
     module_name = ",".join(names)
 
     install_access_log_filter()
-    _name_levels_in_unhandled_logs()
     _start_parent_watchdog()
+    supervised = bool(os.environ.get("MODULITH_SUPERVISOR_PID"))
+    if supervised:
+        _let_the_supervisor_speak()
 
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
     from starlette.routing import Match
 
     from . import ModuleInfo, bootstrap, configure
-    from ._bootstrap_failure import bootstrap_failure
+    from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
     from .builtin import outbox
-    from .config import ConfigurationError, load_configuration
     from .protocols import HealthAwareConsumer
     from .runtime import _runtime
 
-    try:
-        load_configuration(package=app_package, auto_discover=False, topology="processes")
-    except ConfigurationError as exc:
-        # Before any plugin or module runs, so no code of the application's
-        # loses its traceback; uvicorn would print one around this message.
-        print(f"error: {exc}", file=sys.stderr, flush=True)
-        raise SystemExit(1) from None
-
+    # First, so what the package configures counts here too, and what the worker
+    # sets below wins over it.
+    _import_named(app_package, "MODULITH_APP_PACKAGE")
     # auto_discover=False: bootstrap must NOT walk and import sibling modules —
     # selective import is the whole point of an isolated worker.
-    try:
-        configure(package=app_package, auto_discover=False, topology="processes")
-        bootstrap()
-    except Exception as exc:
-        # A broker URL the adapters refuse, as the CLI reports it; any other
-        # error keeps its traceback.
-        message = bootstrap_failure(exc)
-        if message is None:
-            raise
-        print(f"error: {message}", file=sys.stderr, flush=True)
-        raise SystemExit(1) from None
+    configure(package=app_package, auto_discover=False, topology="processes")
+    bootstrap()
 
     contracts_module = _runtime.config.contracts_module if _runtime.config else "contracts"
     _import_contracts(app_package, contracts_module)
     packages = [f"{app_package}.{name}" for name in names]
+    known = json.loads(os.environ.get("MODULITH_EVENT_CONSUMERS") or "null")
     remote = os.environ.get("MODULITH_REMOTE_EVENT_TYPES")
-    remote_event_types = None if remote is None else [t for t in remote.split(",") if t]
+    remote_event_types: list[str] | None = None
+    if known is not None:
+        remote_event_types = [t for t, users in known["consumers"].items() if set(users) - {*names}]
+    elif remote is not None:
+        remote_event_types = [t for t in remote.split(",") if t]
     _runtime.host_module(*packages, remote_event_types=remote_event_types)
-    modules = [importlib.import_module(package) for package in packages]
+    modules = [_import_named(package, "MODULITH_MODULE") for package in packages]
     for package in packages:
         _import_manifest(package)
     # auto_discover=False means the bootstrap loop above never populates a
@@ -376,17 +396,10 @@ def create_app() -> FastAPI:
             _runtime.plugin_manager.hook.modulith_after_module_load(
                 module=ModuleInfo(name=name, package=package)
             )
-    # After everything of the application's that may configure logging.
-    _apply_server_log_level()
-    if remote_event_types is not None and len(packages) == 1:
-        _report_unlisted_listeners(packages[0], remote_event_types)
-    try:
-        _runtime.bind_configured_outbox()
-        _require_outbox_store()
-    except ConfigurationError as exc:
-        # Only modulith's code runs in these two, so no traceback of the application's is lost.
-        print(f"error: {exc}", file=sys.stderr, flush=True)
-        raise SystemExit(1) from None
+    if known is not None:
+        _report_unlisted_listeners(app_package, names, known["consumers"])
+    _runtime.bind_configured_outbox()
+    _require_outbox_store()
     instance = uuid4().hex
 
     @asynccontextmanager
@@ -403,6 +416,7 @@ def create_app() -> FastAPI:
         # stop() before a successful start() is safe by the Consumer protocol.
         consumers: list[Any] = []
         owners: list[str] = []
+        follower: asyncio.Task[None] | None = None
         _app.state.consumers = consumers
         _app.state.consumer_modules = owners
         _app.state.legacy_health_warning_emitted = False
@@ -413,7 +427,10 @@ def create_app() -> FastAPI:
                 if consumer is not None:
                     consumers.append(consumer)
                     owners.append(name)
-                    await consumer.start()
+                    await _start_consumer(consumer, name)
+            follower = await _follow_outside_subscribers(
+                {consumer_group(name) for name in (known["modules"] if known else names)}
+            )
             outbox.start()
             yield
         finally:
@@ -423,11 +440,19 @@ def create_app() -> FastAPI:
             # runtime registered on every ordinary stop-time error.
             # The consumers stop together: one after another, a worker hosting
             # several modules could outlast the supervisor's kill deadline.
+            stops = [consumer.stop() for consumer in consumers]
+            if follower is not None:
+                stops.append(
+                    cancel_and_wait(
+                        follower,
+                        timeout_s=DEFAULT_STOP_TIMEOUT_S,
+                        logger=logger,
+                        what="the check for subscribers outside the application",
+                    )
+                )
             consumer_error: BaseException | None = None
             try:
-                results = await asyncio.gather(
-                    *(consumer.stop() for consumer in consumers), return_exceptions=True
-                )
+                results = await asyncio.gather(*stops, return_exceptions=True)
                 consumer_error = next((r for r in results if isinstance(r, BaseException)), None)
             except BaseException as exc:
                 consumer_error = exc
@@ -455,15 +480,41 @@ def create_app() -> FastAPI:
             if consumer_error is not None:
                 raise consumer_error
 
+    class WorkerApp(FastAPI):
+        """Logs an exception raised after a complete response instead of raising it.
+
+        A route's unhandled exception reaches the server after Starlette's 500
+        went out, and a background task's after its route's own response.
+        uvicorn then closes the connection unannounced, while the supervisor's
+        proxy may already have given it to another client's request.
+        """
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            complete = False
+
+            async def watch(message: Message) -> None:
+                nonlocal complete
+                await send(message)
+                complete = message["type"] == "http.response.body" and not message.get("more_body")
+
+            try:
+                await super().__call__(scope, receive, watch)
+            except Exception:
+                if not complete:
+                    raise
+                # uvicorn's own line for an exception that reaches it.
+                logging.getLogger("uvicorn.error").exception("Exception in ASGI application\n")
+
     # Docs are registered below, before the module's router, and under the
     # module prefix — see the comment on that block.
-    app = FastAPI(
+    app = WorkerApp(
         title=f"modulith-{module_name}",
         lifespan=lifespan,
         openapi_url=None,
         docs_url=None,
         redoc_url=None,
     )
+    _report_a_failed_start_in_one_line(app)
 
     # /health proves this worker's deployment to the supervisor's proxy, which
     # sends a fresh nonce with each probe; see ``health_identity``.
@@ -544,7 +595,7 @@ def create_app() -> FastAPI:
     # registers its doc routes from setup(), which __init__ already called
     # while all three URLs were None — a no-op then, so this call registers
     # each of them exactly once.
-    routers = [getattr(module, "router", None) for module in modules]
+    routers = [module_router(module) for module in modules]
     docs_prefix = names[0]
     app.openapi_url = f"/{docs_prefix}/openapi.json"
     app.docs_url = f"/{docs_prefix}/docs"
@@ -567,11 +618,11 @@ def create_app() -> FastAPI:
         route for route in app.router.routes if getattr(route, "path", None) not in superseded
     ]
 
-    for name, package, router in zip(names, packages, routers, strict=True):
+    for name, package, module, router in zip(names, packages, modules, routers, strict=True):
         if router is not None:
             mounted = len(app.router.routes)
             app.include_router(router, prefix=f"/{name}")
-            logger.debug("mounted router for module %r under /%s", name, name)
+            logger.info("mounted router for module %r under /%s", name, name)
             # Asks each route whether it would answer GET /health, because FastAPI
             # may keep an included router as one wrapper route rather than
             # flattening its routes into app.routes.
@@ -598,20 +649,28 @@ def create_app() -> FastAPI:
             # Without it the worker still boots and still reports healthy, so an
             # APIRouter defined in a submodule (orders/api.py) and never
             # re-exported turns into a 404 on every path under /<module> with
-            # nothing to explain it. A module with listeners has a purpose
-            # without a router, so only one without any is worth a WARNING.
+            # nothing to explain it.
+            #
+            # WARNING rather than INFO because uvicorn configures only its own
+            # loggers and leaves the root logger without a handler: INFO from this
+            # logger is dropped in any deployment that doesn't set logging up
+            # itself, and the one line explaining a dark worker has to survive the
+            # default configuration. It costs a listener-only module one line per
+            # process start, which the message names as the expected case. Under a
+            # supervisor, _log_http_surface has said so for every module.
             logger.log(
-                logging.INFO if _listens(package) else logging.WARNING,
+                logging.DEBUG if supervised else logging.WARNING,
                 "module %r exposes no 'router' attribute — this worker serves no "
                 "HTTP routes, so every request to /%s/... returns 404. Expected "
-                "for a listener-only module; otherwise re-export the APIRouter "
-                "from %s (e.g. 'from .api import router' in its __init__.py).",
+                "for a listener-only module; otherwise %s.",
                 name,
                 name,
-                package,
+                unexported_router_hint(module)
+                or f"re-export the APIRouter from {package} "
+                "(e.g. 'from .api import router' in its __init__.py)",
             )
 
-    logger.debug("worker app built for module %r (package %r)", module_name, app_package)
+    logger.info("worker app built for module %r (package %r)", module_name, app_package)
     return app
 
 
@@ -620,48 +679,150 @@ def consumer_group(module_name: str) -> str:
     return f"modulith-{module_name}"
 
 
-def _listens(package: str) -> bool:
-    """Whether the module ``package`` registered any listener."""
-    from .runtime import _runtime
-
-    bus = _runtime.event_bus
-    assert bus is not None  # bootstrapped
-    return any(
-        _runtime._listener_owners.get(handler) == package
-        for event_type in bus.registered_event_types()
-        for handler in bus.listeners_for(event_type)
-    )
-
-
-def _report_unlisted_listeners(package: str, remote_event_types: list[str]) -> None:
-    """Log the event types ``package`` listens to that ``remote_event_types`` lacks.
+def _report_unlisted_listeners(
+    app_package: str, names: list[str], known: dict[str, list[str]]
+) -> None:
+    """Log the event types these modules listen to that ``known`` lacks them for.
 
     The supervisor builds the list once, when ``modulith run`` starts. A
-    worker restarted since with new code can listen to an event missing from
-    it, which the worker hosting several modules then keeps in memory whenever
-    one of its own modules listens too. A listener with no owning module
-    counts for none, as in ``modulith._inspect``.
+    worker restarted since with new code can listen to an event another
+    worker, going by that list, keeps in memory. A listener with no owning
+    module counts for none, as in ``modulith._inspect``.
     """
     from .runtime import _runtime
 
     bus = _runtime.event_bus
     assert bus is not None  # bootstrapped
-    listed = set(remote_event_types)
-    missing = sorted(
-        fqn
-        for event_type in bus.registered_event_types()
-        if (fqn := f"{event_type.__module__}.{event_type.__qualname__}") not in listed
-        and any(_runtime._listener_owners.get(h) == package for h in bus.listeners_for(event_type))
-    )
-    if missing:
-        logger.error(
-            "%s listens to %s, which the list of events consumed outside the shared "
-            "worker lacks: its code changed after modulith run started. The shared "
-            "worker may keep these events in memory, so this worker would never "
-            "receive them; restart modulith run (or modulith dev) to rebuild the list.",
-            package,
-            ", ".join(missing),
+    for name in names:
+        package = f"{app_package}.{name}"
+        consumed = {
+            f"{event_type.__module__}.{event_type.__qualname__}"
+            for event_type in bus.registered_event_types()
+            for handler in bus.listeners_for(event_type)
+            if _runtime._listener_owners.get(handler) == package
+        }
+        missing = sorted(fqn for fqn in consumed if name not in known.get(fqn, ()))
+        if missing:
+            logger.error(
+                "%s listens to %s, which it did not when modulith run started: its code "
+                "changed since. A worker that listens to such an event too may keep it in "
+                "memory, so this worker would never receive it; restart modulith run (or "
+                "modulith dev).",
+                package,
+                ", ".join(missing),
+            )
+
+
+# How often a worker asks the broker who else subscribes to its in-memory events.
+_SUBSCRIBER_POLL_SECONDS = 5.0
+
+
+async def _follow_outside_subscribers(application: set[str]) -> asyncio.Task[None] | None:
+    """Send on every event that a group outside ``application`` subscribes to.
+
+    A worker told which modules consume what keeps the events only its own
+    modules consume in memory. A service extracted from the application, or
+    one written apart from it, is in no such list; it shows in the broker, as
+    a subscribed group that is not one of the application's own. This looks
+    once before the worker serves, then keeps looking in the returned task.
+
+    A broker without ``subscriber_groups``, or one that refuses the first
+    look, cannot rule such a service out, so the worker sends every event.
+    """
+    from .runtime import _runtime
+
+    if not _runtime.in_memory_event_types():
+        return None
+    cfg, registry = _runtime.config, _runtime.broker_registry
+    assert cfg is not None and registry is not None  # bootstrapped
+    broker: Any = registry.get(cfg.broker)
+    if not hasattr(broker, "subscriber_groups"):
+        _runtime.forget_remote_event_types()
+        return None
+
+    async def look() -> None:
+        subscribers = await broker.subscriber_groups(_runtime.in_memory_event_types())
+        for event_type, groups in sorted(subscribers.items()):
+            if outside := sorted(set(groups) - application):
+                _runtime.add_remote_event_types([event_type])
+                logger.info(
+                    "%s now goes to the broker too: %s, outside this application, subscribes to it",
+                    event_type,
+                    ", ".join(outside),
+                )
+
+    try:
+        await look()
+    except Exception as exc:
+        _runtime.forget_remote_event_types()
+        logger.warning(
+            "this worker sends every event it publishes to the %s broker, even those only "
+            "its own modules consume: it cannot read who subscribes to them there (%s: %s)",
+            cfg.broker,
+            type(exc).__name__,
+            exc,
         )
+        return None
+
+    async def keep_looking() -> None:
+        failing = False
+        while True:
+            await asyncio.sleep(_SUBSCRIBER_POLL_SECONDS)
+            try:
+                await look()
+                failing = False
+            except Exception as exc:
+                if not failing:
+                    logger.warning(
+                        "cannot read who subscribes to this worker's events on the %s broker "
+                        "(%s: %s); a service that starts listening to one now misses it "
+                        "until this succeeds",
+                        cfg.broker,
+                        type(exc).__name__,
+                        exc,
+                    )
+                failing = True
+
+    return asyncio.create_task(keep_looking())
+
+
+class _BrokerUnusable(RuntimeError):
+    """The consumer's broker store cannot be used; the message is the whole report."""
+
+
+async def _start_consumer(consumer: Any, module_name: str) -> None:
+    from ._error_text import store_failure
+    from .runtime import _runtime
+
+    try:
+        await consumer.start()
+    except Exception as exc:
+        assert _runtime.config is not None
+        broker = getattr(consumer, "_broker", None)
+        unusable = store_failure(_runtime.config.broker, broker, exc)
+        if unusable is None:
+            raise
+        logger.debug("the consumer of module %r could not start", module_name, exc_info=exc)
+        raise _BrokerUnusable(unusable) from None
+
+
+def _report_a_failed_start_in_one_line(app: FastAPI) -> None:
+    """Starlette hands the server a whole traceback when startup fails, which
+    buries the reason a wrong password or a stopped server gives."""
+    serve_lifespan = app.router.lifespan
+
+    async def lifespan(scope: Any, receive: Any, send: Any) -> None:
+        async def send_brief(message: Any) -> None:
+            failure = sys.exception()
+            if message["type"] == "lifespan.startup.failed" and isinstance(
+                failure, _BrokerUnusable | ConfigurationError
+            ):
+                message = {**message, "message": str(failure)}
+            await send(message)
+
+        await serve_lifespan(scope, receive, send_brief)
+
+    app.router.lifespan = lifespan  # type: ignore[method-assign]
 
 
 def _build_consumer(module_name: str, consumer_name: str | None = None) -> Any:
@@ -682,7 +843,6 @@ def _build_consumer(module_name: str, consumer_name: str | None = None) -> Any:
     """
     from ._consumer import consumer_targets
     from .brokers import ConsumerSpec
-    from .config import ConfigurationError
     from .runtime import _runtime
     from .serializers import JsonEventSerializer, _resolve_max_payload_bytes
 
@@ -740,7 +900,6 @@ def _require_outbox_store() -> None:
     either of which may bind the store.
     """
     from .builtin import outbox
-    from .config import ConfigurationError
     from .runtime import _runtime
 
     cfg = _runtime.config

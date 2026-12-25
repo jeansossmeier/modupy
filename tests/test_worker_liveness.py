@@ -177,7 +177,8 @@ async def test_a_worker_that_stops_answering_health_is_killed_and_restarted(
         and "worker w has not answered /health for 0.5s" in r.getMessage()
         for r in caplog.records
     )
-    assert any(m.startswith("worker w exited with code -9; restarting") for m in messages)
+    [restart] = [m for m in messages if m.startswith("worker w exited with code -9; restarting")]
+    assert restart.endswith("s (SIGKILL)")
 
 
 @pytest.mark.real_process

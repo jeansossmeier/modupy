@@ -122,7 +122,7 @@ The same request answered 200 when the listener closed its session first. Read, 
 import os
 
 from modulith import listener, publish
-from modulith.builtin.outbox import bind_session, unbind_session
+from modulith.builtin.outbox import transaction
 
 from myapp.assistant import model
 from myapp.assistant.storage import Note, sessionmaker
@@ -139,18 +139,13 @@ async def write_thank_you_note(event: OrderCreated) -> None:
     text = await model.generate(
         f"Write a thank-you note for order {event.order_id}"
     )  # 2. nothing held
-    async with sessionmaker() as session:  # 3. a short transaction for the result
-        token = bind_session(session)
-        try:
-            session.add(Note(order_id=event.order_id, text=text))
-            await publish(NoteWritten(order_id=event.order_id))
-            await session.commit()
-        finally:
-            unbind_session(token)
+    async with transaction(sessionmaker) as session:  # 3. a short transaction for the result
+        session.add(Note(order_id=event.order_id, text=text))
+        await publish(NoteWritten(order_id=event.order_id))
 ```
 
 - `Note` is the module's own table, with `order_id` as its primary key; `NoteWritten` is an event in `myapp/contracts/events.py`.
-- With the outbox on, `bind_session` stores `NoteWritten` in the same commit as the note ([outbox.md](outbox.md)).
+- With the outbox on, `transaction()` stores `NoteWritten` in the same commit as the note ([outbox.md](outbox.md)).
 - The existence check skips the model on a redelivery: publishing the same `OrderCreated` twice called the model once and published one `NoteWritten`. Two overlapping deliveries can both pass the check; the primary key makes the second commit fail instead of storing a second note.
 
 ## A process of its own
@@ -171,7 +166,7 @@ What it contains, from a run where the model call blocked its event loop in `tim
 
 - `POST /orders`, `GET /orders/ord-1/fulfilment` and `GET /inventory/ord-1` kept answering 200.
 - `GET /_modulith/health` answered 200 with `{"status":"degraded","backends":{"/assistant":"unreachable","/inventory":"ok","/orders":"ok","/payments":"ok"}}`.
-- The supervisor logged `worker assistant has not answered /health for 3s (pid 338840); killing it, and restarting it as after a crash`, then `worker assistant exited with code -9; restarting in 1.0s`.
+- The supervisor logged `worker assistant has not answered /health for 3s (pid 338840); killing it, and restarting it as after a crash`, then `worker assistant exited with code -9; restarting in 1.0s (SIGKILL)`.
 
 What it does not contain:
 
@@ -182,7 +177,7 @@ What it does not contain:
 Other things to know:
 
 - A worker never runs `main.py`. Create the model client in the module (on first use, or at import), not in the lifespan.
-- One worker runs at most `dispatch_concurrency` deliveries at once (default 10, under `[tool.modulith.broker_options]`, for `shm` and `database`). That caps concurrent model calls per process; `[tool.modulith.workers]` multiplies it.
+- One worker runs at most `dispatch_concurrency` deliveries at once (default 10, under `[tool.modulith.broker_options]`). That caps concurrent model calls per process; `[tool.modulith.workers]` multiplies it.
 - Synchronous or CPU-bound local inference (a `def` listener, a sync SDK) cannot take a timeout. Give its module `own_process` and set `worker_liveness_timeout_seconds`, so a stuck call costs one restart instead of the API.
 
 ## Retries call the model again
@@ -198,10 +193,16 @@ Dead letters of the outbox:
 ```text
 $ modulith outbox dead-letter
 1 dead-lettered publication(s):
-  3e93b869-...  myapp.contracts.events.OrderCreated  listener=myapp.assistant.write_thank_you_note  attempts=1  last_error='MODEL_API_KEY'
+  3e93b869-...  myapp.contracts.events.OrderCreated  listener=myapp.assistant.write_thank_you_note  attempts=1  last_error=KeyError: 'MODEL_API_KEY'
 ```
 
+<<<<<<< HEAD
 `modulith outbox dead-letter --retry-all` gives each one a fresh retry budget and runs its listener **inside that command's process**. The command therefore needs everything the listener needs: model credentials, network access to the provider, the database URL. Run without `MODEL_API_KEY` (and `dead_letter_after_attempts = 1`), it prints `failed:    1` and the event with `last_error='MODEL_API_KEY'`, the event goes straight back to the dead letters, and the command exits 1. Run with it, the CLI process writes the note, and `modulith outbox status` shows `dead-lettered: 0`.
+||||||| 4145127
+`modulith outbox dead-letter --retry-all` gives each one a fresh retry budget and runs its listener **inside that command's process**. The command therefore needs everything the listener needs: model credentials, network access to the provider, the database URL. Run without `MODEL_API_KEY` (and `dead_letter_after_attempts = 1`), it printed `resubmitted 1 dead-lettered publication(s)`, the replay failed again with `'MODEL_API_KEY'` and went straight back to the dead letters, and the command still exited 0. Run with it, the note was written by the CLI process and `modulith outbox status` showed `dead-lettered: 0`. Check `modulith outbox status` after every replay.
+=======
+`modulith outbox dead-letter --retry-all` gives each one a fresh retry budget and runs its listener **inside that command's process**. The command therefore needs everything the listener needs: model credentials, network access to the provider, the database URL. Run without `MODEL_API_KEY`, its line for the event ends in `failed again: KeyError: 'MODEL_API_KEY'` and the command exits 1. Run with it, the CLI process writes the note, the line ends in `delivered` and the exit code is 0. `--listener assistant` replays only that module's dead letters.
+>>>>>>> 26ac8f8
 
 The brokers keep their own dead letters: `modulith broker dead-letter --retry-all` hands each delivery back to the consumer group whose delivery died, so it runs in that module's workers.
 
@@ -235,7 +236,7 @@ async def generate(prompt: str) -> str:
 ```
 
 - Validate the variable at import, so a typo (`hnag`) stops the start instead of silently running without a fault.
-- In tests, set the variable with `monkeypatch.setenv(...)`, then import the module inside the test; `modulith_app` re-imports your modules every test, so each test can choose its fault ([testing.md](testing.md)):
+- In tests, set the variable with `monkeypatch.setenv(...)`, then import the module inside the test, not at the top of the file; `modulith_app` runs your modules again for each such test, so each one can choose its fault ([testing.md](testing.md)):
 
 ```python
 def test_a_hung_model_call_fails_the_publisher_in_one_process(

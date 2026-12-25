@@ -24,6 +24,7 @@ import asyncio
 import hmac
 import http.cookiejar
 import logging
+import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
@@ -52,14 +53,11 @@ DEFAULT_MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_CONNECTIONS = 1000
 _DOWN_RETRY_SECONDS = 5.0
 DEFAULT_IDENTITY_PROBE_TIMEOUT = 30.0
-# How long a readiness poll waits on each worker's /health.
-_READINESS_PROBE_TIMEOUT = 2.0
 _MAX_HEALTH_BODY_BYTES = 64 * 1024
 _PROBE_MAX_CONNECTIONS = 100
-# Under the 5 s keep-alive uvicorn gives a server by default, and well under the
-# 30 s the supervisor gives its workers, so the proxy does not reuse an idle
-# connection just as its worker closes it.
-_KEEPALIVE_EXPIRY = 4.0
+# httpcore polls every idle connection of a pool twice per request, so idle ones
+# left from a burst slow each later request down.
+_MAX_IDLE_CONNECTIONS = 20
 _T = TypeVar("_T")
 
 
@@ -250,14 +248,13 @@ def create_proxy_app(
     ``"proxy connection pool exhausted"``, logged with the pool's name; the
     backend is not marked down.
     Both clients ignore ``HTTP_PROXY``/``ALL_PROXY`` and related environment
-    variables and always connect to the worker directly, and close a connection
-    left idle for 4 s, before a worker's own keep-alive timeout can close it
-    just as it is reused: uvicorn's default is 5 s, and the workers
-    ``modulith run`` starts get 30 s whatever ``UVICORN_TIMEOUT_KEEP_ALIVE`` says.
+    variables and always connect to the worker directly.
 
     ``timeout`` configures the httpx client's request timeout. Defaults to
-    ``httpx.Timeout(5.0, read=None)`` — finite connect/write/pool timeouts
-    prevent hanging on unreachable backends, while ``read=None`` disables the
+    ``httpx.Timeout(30.0, read=None, pool=5.0)``: a loopback port accepts or
+    refuses a connection at once, so a short connect or write timeout would
+    only measure this process's own delay under load and report a live worker
+    unreachable, while ``read=None`` disables the
     read timeout to support long-polling, streaming responses, and slow
     upstreams. Ignored if ``client`` is injected (the caller owns the client's
     configuration). Without a read timeout a request waits on its backend for
@@ -333,8 +330,7 @@ def create_proxy_app(
 
     The proxy never follows a backend redirect, whatever the client's own
     ``follow_redirects`` setting: the redirect reaches the caller intact, with
-    its ``Location`` and ``Set-Cookie``. A worker's ``Date`` and ``Server``
-    headers are not forwarded: the server running the proxy adds its own.
+    its ``Location`` and ``Set-Cookie``.
 
     No client stores upstream cookies: both owned clients, and an injected
     ``client`` (whose jar is replaced), refuse every ``Set-Cookie``, so one
@@ -342,7 +338,7 @@ def create_proxy_app(
     """
     owns_client = client is None
     if timeout is None:
-        timeout = httpx.Timeout(5.0, read=None)
+        timeout = httpx.Timeout(30.0, read=None, pool=5.0)
     # trust_env=False: httpx would otherwise route loopback traffic through an
     # HTTP_PROXY/ALL_PROXY from the environment (NO_PROXY=localhost does not
     # cover 127.0.0.1), handing the client's credentials to that proxy.
@@ -355,6 +351,10 @@ def create_proxy_app(
             trust_env=False,
         )
     )
+    if owns_client:
+        # httpx adds these defaults to a request that lacks them, and a client
+        # that never asked for a compressed answer must not get one.
+        http_client.headers.clear()
     # Worker /health probes get their own pool so request traffic that fills
     # the main pool cannot fail readiness or identity checks.
     probe_max_connections = _probe_pool_size(rules)
@@ -362,10 +362,8 @@ def create_proxy_app(
         client
         if client is not None
         else httpx.AsyncClient(
-            timeout=_READINESS_PROBE_TIMEOUT,
-            limits=httpx.Limits(
-                max_connections=probe_max_connections, keepalive_expiry=_KEEPALIVE_EXPIRY
-            ),
+            timeout=2.0,
+            limits=httpx.Limits(max_connections=probe_max_connections),
             trust_env=False,
         )
     )
@@ -374,6 +372,8 @@ def create_proxy_app(
     # injected client's jar is part of the ``client`` contract (docstring).
     http_client.cookies = _cookieless_jar()
     probe_client.cookies = _cookieless_jar()
+    if isinstance(http_client, httpx.AsyncClient):
+        http_client.event_hooks["response"].append(_leave_redirect_unread)
 
     async def read_health(url: str, nonce: str | None = None) -> httpx.Response:
         """GET ``url``/health with ``nonce`` as the identity challenge, keeping at
@@ -381,8 +381,8 @@ def create_proxy_app(
 
         An oversized body, or one with a ``Content-Encoding`` (the request
         asks for none, and decoding would expand it past the cap), is replaced
-        by an empty one, which answers for no deployment. The read timeout is
-        off: the caller bounds the total time.
+        by an empty one, which answers for no deployment. Only the wait for
+        the pool is timed here: the caller bounds the total time.
         """
         headers = {"Accept-Encoding": "identity"}
         if nonce:
@@ -391,7 +391,7 @@ def create_proxy_app(
             "GET",
             url + "/health",
             headers=headers,
-            timeout=httpx.Timeout(5.0, read=None),
+            timeout=httpx.Timeout(None, pool=5.0),
         ) as resp:
             if resp.headers.get("content-encoding", "identity").strip().lower() != "identity":
                 return httpx.Response(resp.status_code)
@@ -601,7 +601,7 @@ def create_proxy_app(
                 nonce = new_challenge()
                 epoch = rule.identity_epoch(url)
                 try:
-                    resp = await asyncio.wait_for(read_health(url, nonce), _READINESS_PROBE_TIMEOUT)
+                    resp = await asyncio.wait_for(read_health(url, nonce), 2.0)
                 except Exception:
                     rule.mark_down(url)
                     return "unreachable"
@@ -651,22 +651,17 @@ def create_proxy_app(
                 return JSONResponse(body, status_code=503)
             return body
 
-    # ``methods=[]``: a route with no methods matches every one, so PROPFIND,
-    # QUERY or any other method but CONNECT reaches the worker, whose own route
-    # decides; ``operation_id`` spares FastAPI deriving one, which needs a method.
-    # ``include_in_schema=False``: a catch-all that forwards opaque bytes has
-    # nothing to describe.
+    # ``include_in_schema=False``: FastAPI derives one operation id per *route*
+    # but emits one OpenAPI operation per *method*, so a single multi-method
+    # route yields seven operations sharing one id and FastAPI warns
+    # ("Duplicate Operation ID") once per collision while building the schema.
+    # A catch-all that forwards opaque bytes has nothing to describe anyway.
     @app.api_route(
         "/{path:any_path}",
-        methods=[],
-        operation_id="proxy",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
         include_in_schema=False,
     )
     async def proxy(request: Request, path: str) -> Response:
-        if request.method == "CONNECT":
-            # A tunnel the proxy cannot open: a worker route's 2xx would leave
-            # the client an empty response.
-            return JSONResponse({"detail": "Method Not Allowed"}, status_code=405)
         # scope["raw_path"]/["query_string"] carry the exact bytes the client
         # sent, still percent-encoded. request.url.path/.query are built from
         # scope["path"] — already percent-*decoded* per the ASGI spec — so an
@@ -715,9 +710,18 @@ def create_proxy_app(
             return refusal or no_worker(rule)
         query_string = request.scope.get("query_string", b"")
 
-        too_large = _body_too_large(request, max_request_body_bytes)
-        if too_large is not None:
-            return too_large
+        def too_large() -> JSONResponse:
+            logger.warning(
+                "refused %s %s with 413: the request body is over the proxy's limit of "
+                "%d bytes; set MODULITH_PROXY_MAX_BODY_BYTES to raise it",
+                request.method,
+                raw_path.decode("latin-1"),
+                max_request_body_bytes,
+            )
+            return JSONResponse({"detail": "request body too large"}, status_code=413)
+
+        if _declared_too_large(request, max_request_body_bytes):
+            return too_large()
         # The Content-Length check above is only a fast path — chunked and
         # streamed uploads carry no length header. Enforce the cap while
         # consuming the stream so an oversized body is rejected as soon as
@@ -729,10 +733,10 @@ def create_proxy_app(
             async for chunk in request.stream():
                 received += len(chunk)
                 if max_request_body_bytes is not None and received > max_request_body_bytes:
-                    return JSONResponse({"detail": "request body too large"}, status_code=413)
+                    return too_large()
                 chunks.append(chunk)
         except ClientDisconnect:
-            # Gone mid-upload: nothing to forward, and no one to answer.
+            # Never sent: the client that would read the answer is gone.
             return Response(status_code=499)
         body = b"".join(chunks)
         # Build from .raw (a list, not a dict) so a client sending the same
@@ -740,11 +744,12 @@ def create_proxy_app(
         # headers) keeps only one of any repeated name and silently drops the
         # rest.
         fwd_headers = _filter_headers(_header_pairs(request.headers.raw))
-        # Drop the client's Host so httpx sets it to the loopback worker's
-        # authority. Forwarding the external Host (e.g. api.example.com) makes
-        # workers behave as if internet-facing for URL generation / vhost /
-        # Host-allowlist logic — a reverse-proxy correctness/security smell.
-        # Also drop any client-supplied forwarding headers: workers spawned by
+        # The worker gets the Host this app would see in a single process, so
+        # request.url and url_for build the same public URLs there. It comes
+        # from this connection only: request.url falls back to the listening
+        # address when the header is absent or unusable, never to
+        # X-Forwarded-Host.
+        # Drop any client-supplied forwarding headers: workers spawned by
         # the supervisor bind loopback-only and trust X-Forwarded-* from that
         # peer unconditionally (uvicorn's proxy_headers/forwarded_allow_ips
         # defaults), so an unfiltered client value would let any caller spoof
@@ -762,22 +767,16 @@ def create_proxy_app(
             if k.lower() not in _DROPPED_FORWARDING_HEADERS and k.lower() != "content-length"
         ]
         client_host = request.client.host if request.client is not None else ""
+        public_host = request.url.netloc
         fwd_headers.extend(
             [
+                ("host", public_host),
                 ("x-forwarded-for", client_host),
                 ("x-forwarded-proto", request.scope.get("scheme", "http")),
                 ("x-forwarded-host", request.headers.get("host", "")),
                 ("x-forwarded-port", str(_listening_port(request.scope))),
             ]
         )
-        # httpx merges its client's own defaults (User-Agent, Accept,
-        # Accept-Encoding, Connection) into every request it builds; the worker
-        # gets only these headers, plus the Host and framing httpx derives.
-        forwarded_names = {k.lower() for k, _ in fwd_headers} | {
-            "host",
-            "content-length",
-            "transfer-encoding",
-        }
         attempts = max(1, connect_retry_attempts)
         while True:
             # Log-only rendering; never parsed. The request itself is built from
@@ -799,13 +798,11 @@ def create_proxy_app(
                 # forwarded — answer 400, honoring the "never an uncaught 500"
                 # contract documented on the TransportError handler.
                 logger.warning(
-                    "cannot build upstream request for %s: %s",
+                    "cannot build upstream request for %s: %r",
                     upstream,
                     exc,
                 )
                 return JSONResponse({"detail": "invalid request"}, status_code=400)
-            for name in set(upstream_req.headers) - forwarded_names:
-                del upstream_req.headers[name]
             # Answer given when this replica fails before it can have received
             # the request and no other replica is left.
             failover = JSONResponse({"detail": "backend unreachable"}, status_code=502)
@@ -833,7 +830,7 @@ def create_proxy_app(
                     if attempt + 1 >= attempts:
                         rule.mark_down(backend)
                         logger.warning(
-                            "backend %s unreachable after %d connect attempts for %s: %s",
+                            "backend %s unreachable after %d connect attempts for %s: %r",
                             backend,
                             attempts,
                             upstream,
@@ -850,7 +847,7 @@ def create_proxy_app(
                     # The connection was never established, so no request bytes
                     # were sent: another replica may take any method.
                     rule.mark_down(backend)
-                    logger.warning("backend %s unreachable for %s: %s", backend, upstream, exc)
+                    logger.warning("backend %s unreachable for %s: %r", backend, upstream, exc)
                     break
                 except httpx.TransportError as exc:
                     # The rest of the transport tree — ReadError/ReadTimeout/
@@ -861,7 +858,7 @@ def create_proxy_app(
                     # elsewhere; a failed identity probe sent none of it.
                     rule.mark_down(backend)
                     logger.warning(
-                        "backend %s unreachable for %s: %s",
+                        "backend %s unreachable for %s: %r",
                         backend,
                         upstream,
                         exc,
@@ -875,7 +872,7 @@ def create_proxy_app(
                     # be obtained from the backend" → 502, honoring the
                     # never-an-uncaught-500 contract documented above.
                     logger.warning(
-                        "backend %s returned no usable response for %s: %s",
+                        "backend %s returned no usable response for %s: %r",
                         backend,
                         upstream,
                         exc,
@@ -895,9 +892,9 @@ def create_proxy_app(
                     (k.lower().encode("latin-1"), v.encode("latin-1"))
                     for k, v in _relativize_location(
                         _filter_headers(_header_pairs(upstream_resp.headers.raw)),
+                        f"{request.url.scheme}://{public_host}",
                         backend,
                     )
-                    if k.lower() not in _SERVER_ADDED_HEADERS
                 ]
                 return response
             tried.add(backend)
@@ -921,7 +918,7 @@ HOP_BY_HOP_HEADERS = frozenset(
         "proxy-authenticate",
         "proxy-authorization",
         "te",
-        "trailer",
+        "trailers",
         "transfer-encoding",
         "upgrade",
     }
@@ -943,9 +940,21 @@ _DROPPED_FORWARDING_HEADERS = frozenset(
 )
 
 
-# The server running the proxy adds its own to every response, as the worker's
-# did; forwarding the worker's would send the client two of each.
-_SERVER_ADDED_HEADERS = frozenset({"date", "server"})
+class _UnreadRedirect(httpx.Response):
+    """A redirect whose ``Location`` httpx does not look at.
+
+    httpx parses it even when told not to follow it, and answers one it cannot
+    read with the error of a worker that broke the connection.
+    """
+
+    @property
+    def has_redirect_location(self) -> bool:
+        return False
+
+
+async def _leave_redirect_unread(response: httpx.Response) -> None:
+    if response.has_redirect_location:
+        response.__class__ = _UnreadRedirect
 
 
 def _header_pairs(raw: list[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
@@ -976,58 +985,41 @@ def _filter_headers(headers: list[tuple[str, str]]) -> list[tuple[str, str]]:
     return [(k, v) for k, v in headers if k.lower() not in drop]
 
 
-def _relativize_location(headers: list[tuple[str, str]], backend_url: str) -> list[tuple[str, str]]:
-    """Strip the worker's own authority off a ``Location`` redirect.
+def _relativize_location(headers: list[tuple[str, str]], *origins: str) -> list[tuple[str, str]]:
+    """Strip one of ``origins`` off a ``Location``: the public address the worker
+    was told, or its own, which it names when the client sent no Host.
 
-    Workers see the loopback authority as their Host (the client's is dropped
-    on the way in), so any absolute URL they generate — most commonly
-    Starlette's default trailing-slash redirect, but also ``url_for`` and
-    OpenAPI ``servers`` — points at ``http://127.0.0.1:<worker port>``, or at
-    ``https://...`` when an ingress terminated TLS and the worker takes the
-    scheme from ``X-Forwarded-Proto``, which the client cannot follow. The proxy forwards the full path including the
-    module prefix, so the worker's path is already the public one: dropping
-    scheme+authority yields a relative Location the client resolves against
-    the authority it actually asked for. A redirect to anywhere else (an
-    external site) is left alone.
-
-    A path a browser would read as scheme-relative (``//host/...``, or
-    ``/\\host/...`` since browsers treat ``\\`` as ``/``) gets a ``/.`` prefix,
-    which resolves to that same path on the client's authority, as it would
-    served directly, instead of to ``host``.
+    A worker builds absolute URLs from the forwarded scheme and Host, most
+    commonly in Starlette's trailing-slash redirect. Behind a front that
+    terminates TLS or rewrites Host without being trusted those two are not the
+    client's, while a relative Location resolves against the address the client
+    asked for. A redirect to anywhere else, the same host's other scheme
+    included, is left alone, and so is one whose path would name another host
+    once it stood alone (``//evil.example``, or ``/\\evil.example``, which
+    browsers read the same way).
     """
-    authority = backend_url.rstrip("/").partition("://")[2]
 
-    def relative(url: str) -> str:
-        scheme, _, rest = url.partition("://")
-        if scheme in ("http", "https") and (rest == authority or rest.startswith(authority + "/")):
-            return _same_authority_path(rest[len(authority) :])
-        return url
+    def relative(location: str) -> str:
+        for origin in origins:
+            path = location.removeprefix(origin)
+            if path != location and re.match(r"/(?![/\\])|\Z", path):
+                return path or "/"
+        return location
 
     return [
         (name, relative(value) if name.lower() == "location" else value) for name, value in headers
     ]
 
 
-def _same_authority_path(path: str) -> str:
-    if path[1:2] in ("/", "\\"):
-        return "/." + path
-    return path or "/"
-
-
-def _body_too_large(request: Request, limit: int | None) -> JSONResponse | None:
-    """Reject oversized requests before buffering the body when possible."""
-    if limit is None:
-        return None
+def _declared_too_large(request: Request, limit: int | None) -> bool:
+    """Whether the Content-Length already exceeds ``limit``, before any buffering."""
     content_length = request.headers.get("content-length")
-    if content_length is None:
-        return None
+    if limit is None or content_length is None:
+        return False
     try:
-        size = int(content_length)
+        return int(content_length) > limit
     except ValueError:
-        return None
-    if size > limit:
-        return JSONResponse({"detail": "request body too large"}, status_code=413)
-    return None
+        return False
 
 
 def _raw_path(scope: Scope) -> bytes:
@@ -1136,11 +1128,16 @@ def _port(url: str) -> int:
 def _backend_pools(rules: list[RoutingRule], limit: int) -> dict[str, httpx.AsyncHTTPTransport]:
     """One transport, and so one connection pool of ``limit``, per backend URL.
 
+    A pool holding more than ``_MAX_IDLE_CONNECTIONS`` connections closes each one
+    whose response has finished, rather than keep it for reuse.
+
     Every pool shares one TLS context: building one per transport loads the CA
     bundle each time, about 0.1 s per backend.
     """
     tls = httpx.create_ssl_context()
-    limits = httpx.Limits(max_connections=limit, keepalive_expiry=_KEEPALIVE_EXPIRY)
+    limits = httpx.Limits(
+        max_connections=limit, max_keepalive_connections=min(limit, _MAX_IDLE_CONNECTIONS)
+    )
     return {
         url: httpx.AsyncHTTPTransport(verify=tls, limits=limits)
         for url in {url for rule in rules for url in rule.backend_urls}
@@ -1234,7 +1231,7 @@ async def _safe_stream(resp: Any, upstream: str) -> AsyncIterator[bytes]:
         async for chunk in resp.aiter_raw():
             yield chunk
     except httpx.TransportError as exc:
-        logger.warning("backend stream interrupted for %s: %s", upstream, exc)
+        logger.warning("backend stream interrupted for %s: %r", upstream, exc)
         raise
     finally:
         await resp.aclose()

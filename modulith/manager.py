@@ -14,7 +14,9 @@ contract.
 
 from __future__ import annotations
 
+import difflib
 import importlib
+import importlib.metadata
 import logging
 from collections.abc import Generator
 from typing import Any
@@ -193,6 +195,25 @@ def _load_entrypoint_plugins(
         pm.unblock(name)
 
 
+def _warn_about_unknown_names(
+    pm: pluggy.PluginManager, disable: list[str] | tuple[str, ...]
+) -> None:
+    """Name each entry of ``disable`` that no built-in, entry point or loaded plugin has."""
+    known = {*BUILTIN_PLUGINS, OBSERVE_SHIELD_NAME}
+    if not set(disable) - known:
+        return
+    known.update(e.name for e in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP))
+    for name in disable:
+        if name in known or pm.has_plugin(name):
+            continue
+        close = difflib.get_close_matches(name, sorted(known), n=1)
+        logger.warning(
+            "disable_plugins names %r, which is no installed plugin, so it disables nothing: %s",
+            name,
+            f"did you mean {close[0]!r}?" if close else f"known names are {sorted(known)}",
+        )
+
+
 def create_plugin_manager(
     *,
     extra_plugins: list[Any] | tuple[Any, ...] = (),
@@ -207,7 +228,8 @@ def create_plugin_manager(
             Useful for tests and for plugins that shouldn't be discovered
             via entry points.
         disable: Plugin names to skip during loading. Matches both
-            built-in module paths and entry-point names.
+            built-in module paths and entry-point names; a name that matches
+            neither is logged as a WARNING.
         load_entrypoints: When False, skip entry-point discovery entirely.
             Tests use this for full control over registered plugins.
         load_builtins: When False, skip loading built-in plugins. Lets
@@ -246,6 +268,7 @@ def create_plugin_manager(
     # plugin registered by another plugin's import side effects under a
     # disabled name). Accepts both module paths and entry-point names for
     # a uniform interface.
+    _warn_about_unknown_names(pm, disable)
     for name in disable:
         if pm.has_plugin(name):
             pm.unregister(name=name)

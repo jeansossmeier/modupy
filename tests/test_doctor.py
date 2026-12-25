@@ -7,10 +7,9 @@ public ``run_doctor()`` entrypoint against a fake app shaped to trigger the
 condition under test, then the specific HealthCheck is pulled out by name and
 asserted on. The CLI wiring is verified through typer's ``CliRunner``.
 
-The checks are pure-ish but two touch process/global state: schema drift writes
-``.modulith-schemas.json`` into the cwd (isolated per-test by ``make_fake_app``
-chdir'ing into ``tmp_path``), and outbox health calls ``asyncio.run`` (which
-clears the thread's current loop — restored on teardown, mirroring test_cli.py).
+The checks write nothing, but outbox health calls ``asyncio.run``, which clears
+the thread's current loop — restored on teardown, mirroring test_cli.py. What
+schema drift reports is tested in test_event_schemas.py.
 """
 
 from __future__ import annotations
@@ -472,71 +471,6 @@ def test_split_readiness_details_unprefixed_tables(make_fake_app) -> None:
     assert any("orders" in d and "2 table(s) not prefixed orders_" in d for d in check.details)
     # Should NOT have details for inventory (all tables are correctly prefixed)
     assert not any("inventory" in d and "not prefixed" in d for d in check.details)
-
-
-# ---------------------------------------------------------------------------
-# Schema drift
-# ---------------------------------------------------------------------------
-
-
-def test_schema_drift_records_baseline_on_first_run(make_fake_app) -> None:
-    make_fake_app(
-        {
-            "orders": """
-                from dataclasses import dataclass
-                from modulith import event
-
-                @event
-                @dataclass(frozen=True)
-                class OrderPlaced:
-                    order_id: str
-            """
-        }
-    )
-    configure(package="fakeapp")
-
-    report = run_doctor()
-
-    check = _check(report, "schema drift")
-    assert check.status == "ok"
-    assert "recorded" in check.summary
-    assert Path(".modulith-schemas.json").exists()
-
-
-def test_schema_drift_warns_when_event_changes(make_fake_app, tmp_path) -> None:
-    make_fake_app(
-        {
-            "orders": """
-                from dataclasses import dataclass
-                from modulith import event
-
-                @event
-                @dataclass(frozen=True)
-                class OrderPlaced:
-                    order_id: str
-            """
-        }
-    )
-    configure(package="fakeapp")
-
-    first = run_doctor()
-    assert _check(first, "schema drift").status == "ok"
-
-    # Add a field to the event — its fingerprint changes on the next scan.
-    (tmp_path / "fakeapp" / "orders" / "__init__.py").write_text(
-        "from dataclasses import dataclass\n"
-        "from modulith import event\n\n"
-        "@event\n"
-        "@dataclass(frozen=True)\n"
-        "class OrderPlaced:\n"
-        "    order_id: str\n"
-        "    total: float\n"
-    )
-
-    second = run_doctor()
-    drift = _check(second, "schema drift")
-    assert drift.status == "warn"
-    assert any("OrderPlaced" in d for d in drift.details)
 
 
 # ---------------------------------------------------------------------------
@@ -1066,6 +1000,7 @@ def test_split_readiness_does_not_penalize_contracts_imports(make_fake_app) -> N
     assert "no cross-module interactions" in check.summary
 
 
+<<<<<<< HEAD
 def test_split_readiness_counts_an_import_once_however_often_it_is_used(make_fake_app) -> None:
     """Each ``payments.Gateway()`` after ``from fakeapp import payments`` was
     counted as one more direct import: 4 instead of 1."""
@@ -1119,6 +1054,42 @@ def test_schema_drift_detects_default_value_change(make_fake_app, tmp_path) -> N
     assert any("OrderPlaced" in d for d in drift.details)
 
 
+||||||| 4145127
+def test_schema_drift_detects_default_value_change(make_fake_app, tmp_path) -> None:
+    # Adding a default (required → optional) is a wire-compatibility change even
+    # though the annotation text is unchanged — the fingerprint must catch it.
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event
+
+                @event
+                @dataclass(frozen=True)
+                class OrderPlaced:
+                    order_id: str
+            """
+        }
+    )
+    configure(package="fakeapp")
+    assert _check(run_doctor(), "schema drift").status == "ok"
+
+    (tmp_path / "fakeapp" / "orders" / "__init__.py").write_text(
+        "from dataclasses import dataclass\n"
+        "from modulith import event\n\n"
+        "@event\n"
+        "@dataclass(frozen=True)\n"
+        "class OrderPlaced:\n"
+        '    order_id: str = ""\n'
+    )
+
+    drift = _check(run_doctor(), "schema drift")
+    assert drift.status == "warn"
+    assert any("OrderPlaced" in d for d in drift.details)
+
+
+=======
+>>>>>>> 26ac8f8
 # ---------------------------------------------------------------------------
 # Sources the interpreter accepts but a UTF-8 text read rejects: a UTF-8 BOM
 # and a PEP 263 coding line. Each body below carries a non-ASCII character so
@@ -1143,7 +1114,7 @@ _interpreter_sources = pytest.mark.parametrize(
 def test_schema_drift_reads_events_from_a_bom_or_pep263_module(
     encode: Callable[[str], bytes], make_fake_app, tmp_path: Path
 ) -> None:
-    make_fake_app({"orders": ""})
+    make_fake_app({"orders": "from . import legacy"})
     (tmp_path / "fakeapp" / "orders" / "legacy.py").write_bytes(
         encode(
             "from dataclasses import dataclass\n"
@@ -1156,11 +1127,12 @@ def test_schema_drift_reads_events_from_a_bom_or_pep263_module(
         )
     )
     configure(package="fakeapp")
+    assert runner.invoke(app, ["events", "--update-schemas"]).exit_code == 0
 
     check = _check(run_doctor(), "schema drift")
 
-    assert check.summary == "recorded 1 event schema(s)"
-    assert "orders.OrderPlaced" in Path(".modulith-schemas.json").read_text(encoding="utf-8")
+    assert check.summary == "1 event schema(s) as recorded"
+    assert "orders.legacy.OrderPlaced" in Path(".modulith-schemas.json").read_text(encoding="utf-8")
 
 
 def test_schema_drift_still_skips_an_undecodable_file(make_fake_app, tmp_path: Path) -> None:
@@ -1179,10 +1151,11 @@ def test_schema_drift_still_skips_an_undecodable_file(make_fake_app, tmp_path: P
     )
     (tmp_path / "fakeapp" / "orders" / "broken.py").write_bytes(b"NAME = 'caf\xe9'\n")
     configure(package="fakeapp")
+    assert runner.invoke(app, ["events", "--update-schemas"]).exit_code == 0
 
     check = _check(run_doctor(), "schema drift")
 
-    assert check.summary == "recorded 1 event schema(s)"
+    assert check.summary == "1 event schema(s) as recorded"
 
 
 def test_outbox_health_uses_unbounded_counts_for_large_backlog(make_fake_app) -> None:
@@ -1267,6 +1240,7 @@ def test_split_readiness_names_microservice_tier_at_95_percent(make_fake_app) ->
     assert "microservice-ready" in check.summary
 
 
+<<<<<<< HEAD
 def test_corrupt_schema_cache_is_detected_and_not_overwritten(make_fake_app) -> None:
     """A corrupt (malformed JSON) schema cache was silently treated as empty
     and immediately overwritten — the corruption evidence vanished and the
@@ -1386,6 +1360,69 @@ def test_removed_event_is_flagged_by_schema_drift(make_fake_app, tmp_path) -> No
     assert any("OrderPlaced" in d for d in drift.details)
 
 
+||||||| 4145127
+def test_corrupt_schema_cache_is_detected_and_not_overwritten(make_fake_app) -> None:
+    """A corrupt (malformed JSON) schema cache was silently treated as empty
+    and immediately overwritten — the corruption evidence vanished and the
+    check reported 'ok'. It must surface the corruption and leave the file
+    untouched so it can be inspected."""
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event
+
+                @event
+                @dataclass(frozen=True)
+                class OrderPlaced:
+                    order_id: str
+            """
+        }
+    )
+    configure(package="fakeapp")
+    cache_path = Path(".modulith-schemas.json")
+    cache_path.write_text("{not valid json", encoding="utf-8")
+
+    report = run_doctor()
+
+    check = _check(report, "schema drift")
+    assert check.status != "ok"
+    assert cache_path.read_text(encoding="utf-8") == "{not valid json"
+
+
+def test_removed_event_is_flagged_by_schema_drift(make_fake_app, tmp_path) -> None:
+    """An event that existed in the cached baseline but no longer exists in
+    the code is a schema-drift signal too (e.g. a consumer still deployed
+    against the old schema) — dropping it from the current scan must not
+    silently drop it from the report."""
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event
+
+                @event
+                @dataclass(frozen=True)
+                class OrderPlaced:
+                    order_id: str
+            """
+        }
+    )
+    configure(package="fakeapp")
+    first = run_doctor()
+    assert _check(first, "schema drift").status == "ok"
+
+    # The event is removed entirely from the source.
+    (tmp_path / "fakeapp" / "orders" / "__init__.py").write_text("", encoding="utf-8")
+
+    second = run_doctor()
+    drift = _check(second, "schema drift")
+    assert drift.status == "warn"
+    assert any("OrderPlaced" in d for d in drift.details)
+
+
+=======
+>>>>>>> 26ac8f8
 def test_outbox_health_check_is_bounded_by_a_timeout(make_fake_app, monkeypatch) -> None:
     """An unresponsive outbox store (network partition, stalled connection
     pool) must not hang the whole ``doctor`` command forever — the query
@@ -1775,14 +1812,21 @@ def test_redis_retention_warns_for_low_maxlen(make_fake_app) -> None:
 
 
 class _FakeRedisScanClient:
-    """A minimal async Redis double exposing only the two commands the live
-    backlog check issues: SCAN (via ``scan_iter``) to enumerate streams, and
-    XINFO GROUPS per stream for pending/lag counts. Mirrors the hand-rolled
-    ``FakeRedis`` convention in test_redis_broker.py rather than depending on
-    the (not installed) ``fakeredis`` package."""
+    """A minimal async Redis double exposing only the commands the doctor
+    issues: PING, SCAN (via ``scan_iter``) to enumerate streams, XINFO GROUPS
+    per stream for pending/lag counts and XREVRANGE for its newest entry, always
+    an event of the fake app. Mirrors the hand-rolled ``FakeRedis`` convention
+    in test_redis_broker.py rather than depending on the (not installed)
+    ``fakeredis`` package."""
 
     def __init__(self, streams: dict[str, list[dict]]) -> None:
         self._streams = streams
+
+    async def ping(self) -> bool:
+        return True
+
+    async def xrevrange(self, key: str, count: int) -> list[tuple[bytes, dict[bytes, bytes]]]:
+        return [(b"1-0", {b"h:event_type": b"fakeapp.orders.OrderPlaced"})]
 
     async def scan_iter(self, *, match: str, _type: str = "STREAM"):
         for key in self._streams:
@@ -1797,7 +1841,10 @@ class _FakeRedisScanClient:
 
 
 class _RaisingRedisClient:
-    """Simulates a connection failure on the very first Redis command."""
+    """Simulates a connection lost after the PING."""
+
+    async def ping(self) -> bool:
+        return True
 
     async def scan_iter(self, *, match: str, _type: str = "STREAM"):
         raise ConnectionError("connection refused")
@@ -1808,7 +1855,10 @@ class _RaisingRedisClient:
 
 
 class _HangingRedisClient:
-    """Never answers: the first SCAN waits until the doctor's timeout cancels it."""
+    """Answers PING only: the first SCAN waits until the doctor's timeout cancels it."""
+
+    async def ping(self) -> bool:
+        return True
 
     async def scan_iter(self, *, match: str, _type: str = "STREAM"):
         await asyncio.sleep(10)
