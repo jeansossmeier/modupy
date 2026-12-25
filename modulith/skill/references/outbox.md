@@ -196,11 +196,12 @@ Every command runs in its own process against the database in `outbox_url`. Run 
 | Command | Use it to | Notes |
 |---|---|---|
 | `modulith outbox status` | see how much is waiting | counts `incomplete`, `completed`, `dead-lettered` |
+| `modulith outbox log <order id>` | see what happened to one order, listener by listener | also takes an event, a listener or a publication id, or nothing for everything; the last 24 h, `--since 7d` for more |
 | `modulith outbox failing` | find what is failing right now | rows that failed at least once and are not dead letters yet, with last error and next retry time |
-| `modulith outbox dead-letter` | list what gave up | `--list` is the default |
-| `modulith outbox dead-letter --retry-all` | replay every dead letter after fixing the cause | each gets a fresh attempt budget |
+| `modulith outbox dead-letter` | list what gave up | `--list` is the default; `--event OrderCreated` and `--listener payments` narrow it |
+| `modulith outbox dead-letter --retry-all` | replay every dead letter after fixing the cause | each gets a fresh attempt budget; `--event` and `--listener` narrow it |
 | `modulith outbox retry <publication-id>` | deliver one row now, ignoring its backoff | the id is the UUID the lists print |
-| `modulith outbox purge --older-than 30d` | delete old completed rows | default `30d`; units `d`, `h`, `m`, `s` |
+| `modulith outbox purge --older-than 30d` | delete old completed rows | default `30d`; units `d`, `h`, `m`, `s`; `--dry-run` only counts them |
 
 ```bash
 $ modulith outbox status
@@ -217,15 +218,25 @@ $ modulith outbox dead-letter
   e0dfa129-c145-4d62-b14b-7334612e192f  myapp.contracts.events.OrderCreated  listener=myapp.payments.charge  attempts=2  last_error=CardError: card declined
 
 $ modulith outbox dead-letter --retry-all
+outbox database: postgresql://db.internal:5432/shop
+  e0dfa129-c145-4d62-b14b-7334612e192f  myapp.contracts.events.OrderCreated  listener=myapp.payments.charge  delivered
 resubmitted 1 dead-lettered publication(s)
+
+$ modulith outbox log ord-1
+2026-11-14T02:56:32+00:00  9m ago  OrderCreated  myapp.inventory.reserve  delivered in 0.045s
+2026-11-14T02:56:32+00:00  9m ago  OrderCreated  myapp.payments.charge    delivered in 541.382s
+2 publication(s): 2 delivered
 ```
 
 What to know before running them:
 
 - `retry` and `dead-letter --retry-all` **run the listener inside the command's own process**. Run them where the listener's credentials, network access and environment are.
-- `retry` exits 0 once the listener was run, even when it raised again. Check `modulith outbox status` afterwards. It exits 1 for an id that is not a UUID, an unknown or already completed row, or a row another process is delivering.
+- Both exit 1 when a listener failed again, and print its error. `--retry-all` prints one line per event: `delivered`, `failed again: <error>`, or `not attempted` for a row another process is delivering. `retry` also exits 1 for such a row, for an id that is not a UUID, and for an unknown or already completed row.
+- The commands that change something first print `outbox database: ...`. Check that it is the one you mean.
+- `log` finds an order only when the events carry its id. It does not print the stored data unless you add `--payload`, because that may be personal. A row marked `sent` went to the broker; failures in the workers behind it are in `modulith broker dead-letter`.
+- In a script, add `--json` to `status`, `log`, `failing` or `dead-letter`.
 - With no store bound the commands exit 1 with a message that starts `no outbox store:`. The usual cause is a missing `outbox_url`.
-- `completed` stays 0 under `completion_mode = "delete"`.
+- `completed` stays 0 under `completion_mode = "delete"`, and `log` then shows only undelivered events.
 
 ## Listeners must be safe to run twice
 

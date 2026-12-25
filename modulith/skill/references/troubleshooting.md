@@ -45,9 +45,10 @@ Work down the list; stop at the first cause that matches.
 2. **The module is not discovered.** See the next section.
 3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
-5. **It ran and failed** (outbox on). A failing listener logs nothing until it is a dead letter.
+5. **It ran and failed** (outbox on). Each failed attempt logs one WARNING, `listener <id> failed on <event> (publication <id>, attempt 1 of 10): ...`, and the last one an ERROR.
 
    ```bash
+   modulith outbox log ord-1      # what happened to one order, listener by listener
    modulith outbox failing        # last_error and next_retry_at per row
    modulith outbox dead-letter
    ```
@@ -281,9 +282,9 @@ The log line for each: `publication <id> dead-lettered after 10 attempt(s): <err
 
 1. Group by `last_error`, which starts with the exception type (`KeyError: 'sku'`): one cause usually explains the pile (a bug in one listener, an outside service that was down, an event that cannot be decoded).
 2. Fix and deploy the cause first. Replaying before that just fails again and, in the outbox, uses up a fresh budget.
-3. Replay. Listeners must be safe to run twice, because some of these events may have been half-handled.
+3. Replay. Listeners must be safe to run twice, because some of these events may have been half-handled. With several causes in the pile, `--listener payments` or `--event OrderCreated` replays the fixed ones. The outbox command exits 1 when a listener failed again and prints its error.
 4. Check: `modulith outbox status` shows `dead-lettered: 0`; `modulith broker dead-letter` shows `no dead-lettered messages`.
-5. To retry one outbox row: `modulith outbox retry <publication-id>`. To see what is on its way to becoming a dead letter: `modulith outbox failing`.
+5. To retry one outbox row: `modulith outbox retry <publication-id>`. To see what is on its way to becoming a dead letter: `modulith outbox failing`. To see what happened to one order: `modulith outbox log <order id>`.
 
 `modulith doctor` warns on any outbox dead letter and reports an error above 100. A dead letter that should never be delivered stays until you delete its row yourself; no command discards a single one.
 

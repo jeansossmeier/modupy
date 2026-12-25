@@ -47,9 +47,9 @@ import time
 import tomllib
 import traceback
 from collections import defaultdict
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
@@ -67,6 +67,21 @@ except ImportError:
 
 from ._error_text import masked_url as _masked_url
 from ._error_text import store_failure
+from ._outbox_cli import (
+    failing_line,
+    log_lines,
+    log_record,
+    named,
+    one_line,
+    one_line_error,
+    outbox_failure,
+    outcome_text,
+    publication_line,
+    publication_record,
+    retry_dead_letters,
+    retry_one,
+    store_location,
+)
 from .builtin import outbox, verifier
 from .builtin._source import scan_module, shared_scan, source_files
 from .config import (
@@ -79,7 +94,7 @@ from .config import (
 from .discovery import _detect_from_pyproject_name
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
-from .types import Violation, ViolationSeverity
+from .types import EventPublication, Violation, ViolationSeverity
 
 if TYPE_CHECKING:
     from .supervisor import WorkerSpec
@@ -637,12 +652,15 @@ def _parse_duration(text: str) -> timedelta:
     amount = int(match.group(1))
     unit = _DURATION_UNIT[match.group(2)]
     try:
-        return timedelta(**{unit: amount})
+        duration = timedelta(**{unit: amount})
+        # Every caller subtracts it from the present, which has to be a date too.
+        datetime.now(UTC) - duration
     except OverflowError:
         # A syntactically-valid but astronomically-large count overflows the C
         # int backing timedelta. OverflowError is not a ValueError, so re-raise
         # as one to honor this function's clean-CLI-error contract.
         raise ValueError(f"duration {text!r} is too large") from None
+    return duration
 
 
 def _from_cwd(rt: Runtime, text: str) -> str:
@@ -873,7 +891,11 @@ def _require_outbox_store() -> None:
 
 def _run_outbox_command(coro: Coroutine[Any, Any, _T]) -> _T:
     """``asyncio.run`` for an outbox command, closing the engine built from
-    ``outbox_url`` on the same loop, where its pooled connections were opened."""
+    ``outbox_url`` on the same loop, where its pooled connections were opened.
+
+    A database it cannot use is reported in one line, exit 1.
+    """
+    store = outbox._store
 
     async def run() -> _T:
         try:
@@ -881,7 +903,37 @@ def _run_outbox_command(coro: Coroutine[Any, Any, _T]) -> _T:
         finally:
             await outbox.shutdown()
 
-    return asyncio.run(run())
+    try:
+        return asyncio.run(run())
+    except Exception as exc:
+        failure = outbox_failure(store, exc)
+        if failure is None:
+            raise
+        typer.echo(f"error: {failure}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _echo_outbox_database(as_json: bool = False) -> None:
+    """Name the database a command is about to change."""
+    typer.echo(f"outbox database: {store_location(outbox._store)}", err=as_json)
+
+
+def _echo_publications(
+    publications: list[EventPublication],
+    *,
+    kind: str,
+    as_json: bool,
+    line: Callable[[EventPublication], str] = publication_line,
+) -> None:
+    """Print a list command's result: a count and one line each, or one JSON document."""
+    if as_json:
+        _echo_json({"publications": [publication_record(p) for p in publications]})
+    elif not publications:
+        typer.echo(f"no {kind} publications")
+    else:
+        typer.echo(f"{len(publications)} {kind} publication(s):")
+        for publication in publications:
+            typer.echo(line(publication))
 
 
 def _parse_workers_json(workers_json: str) -> dict[str, Any]:
@@ -2790,11 +2842,20 @@ def broker_dead_letter(
 
 
 @outbox_app.command("status")
-def outbox_status() -> None:
+def outbox_status(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Print one JSON object with the counts incomplete, completed and dead_lettered.",
+    ),
+) -> None:
     """Show outbox counts: incomplete, completed, dead-lettered."""
     _bootstrap_or_exit()
     _require_outbox_store()
     counts = _run_outbox_command(outbox.status())
+    if as_json:
+        _echo_json(counts)
+        return
     typer.echo(f"incomplete:    {counts['incomplete']}")
     typer.echo(f"completed:     {counts['completed']}")
     typer.echo(f"dead-lettered: {counts['dead_lettered']}")
@@ -2808,9 +2869,9 @@ def outbox_retry(publication_id: str) -> None:
     another dispatcher currently holds (a peer's claim or advisory lock) is
     left to that holder and not delivered here.
 
-    Exit code 1 when the id is not a UUID, names no retryable publication
-    (unknown, or already complete), or names one left to its holder —
-    success is only reported for ids that were actually delivered.
+    Exit code 1 when the listener failed again, or when the id is not a UUID,
+    names no retryable publication (unknown, or already complete), or names
+    one left to its holder.
     """
     # Argument validation precedes environment preconditions.
     try:
@@ -2820,8 +2881,9 @@ def outbox_retry(publication_id: str) -> None:
         raise typer.Exit(code=1) from None
     _bootstrap_or_exit()
     _require_outbox_store()
-    outcome = _run_outbox_command(outbox.force_retry(pub_id))
-    if outcome == "not_found":
+    _echo_outbox_database()
+    publication, outcome = _run_outbox_command(retry_one(pub_id))
+    if publication is None:
         typer.echo(
             f"publication {pub_id} not found (or already complete) — nothing was retried",
             err=True,
@@ -2834,12 +2896,22 @@ def outbox_retry(publication_id: str) -> None:
             err=True,
         )
         raise typer.Exit(code=1)
-    typer.echo(f"requested retry of publication {pub_id}")
+    if outcome == "failed":
+        typer.echo(
+            f"error: publication {pub_id} {one_line(outcome_text(publication, outcome))}. "
+            f"Fix the cause, then retry; `modulith outbox log {pub_id}` shows its state",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    typer.echo(f"delivered publication {pub_id}")
 
 
 @outbox_app.command("purge")
 def outbox_purge(
     older_than: str = typer.Option("30d", help="e.g. 7d, 24h, 30m"),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Count the publications it would delete, and delete none."
+    ),
 ) -> None:
     """Delete completed publications older than threshold."""
     _bootstrap_or_exit()
@@ -2849,18 +2921,78 @@ def outbox_purge(
     except ValueError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
+    if dry_run:
+        counter = _outbox_capability("count_purgeable", "count what a purge would delete")
+        _echo_outbox_database()
+        count = _run_outbox_command(counter(threshold))
+        typer.echo(
+            f"would purge {count} completed publication(s) older than {older_than}; "
+            "nothing was deleted"
+        )
+        return
+    _echo_outbox_database()
     deleted = _run_outbox_command(outbox.purge_completed(threshold))
     typer.echo(f"purged {deleted} completed publication(s) older than {older_than}")
 
 
-async def _retry_all_and_drain() -> int:
-    """Resubmit every dead letter, then wait for the after-commit dispatches
-    its listeners scheduled: they run on this loop, which ends with the command."""
-    count = await outbox.retry_all_dead_lettered()
-    waiter = getattr(outbox._store, "wait_for_dispatch", None)
-    if waiter is not None:
-        await waiter()
-    return count
+def _outbox_capability(method: str, purpose: str) -> Any:
+    """An optional method of the bound store; exit 1 when the store lacks it."""
+    found = getattr(outbox._store, method, None)
+    if found is None:
+        typer.echo(
+            f"error: {type(outbox._store).__name__} does not implement {method}: "
+            f"it cannot {purpose}",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    return found
+
+
+@outbox_app.command("log")
+def outbox_log(
+    text: str | None = typer.Argument(
+        None, help="Only events about this: an order id, an event, a listener, a publication id."
+    ),
+    since: str = typer.Option("24h", "--since", help="How far back to look, e.g. 5m, 24h, 7d"),
+    limit: int = typer.Option(100, "--limit", min=1, help="Show the newest this many."),
+    payload: bool = typer.Option(
+        False, "--payload", help="Show each event's stored data, which may be personal."
+    ),
+    as_json: bool = typer.Option(False, "--json", help='Print {"publications": [...]}.'),
+) -> None:
+    """Show what happened to recent events: one line per event and listener.
+
+    `modulith outbox log o-123` follows one order through every module whose
+    events carry its id: delivered, pending, failing or dead-lettered, with the
+    attempts and the last error. It searches the stored data, the event names
+    and the listeners, and changes nothing. Events that a purge, or the
+    `delete` completion mode, removed are not there to show.
+    """
+    try:
+        start = datetime.now(UTC) - _parse_duration(since)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    _bootstrap_or_exit()
+    _require_outbox_store()
+    find = _outbox_capability("find_recent", "show past publications")
+    found = _run_outbox_command(find(start, text=text, limit=limit + 1))
+    publications = found[-limit:]
+    if len(found) > limit:
+        typer.echo(f"showing the newest {limit}; --limit shows more", err=True)
+    if as_json:
+        _echo_json({"publications": [log_record(p, payload=payload) for p in publications]})
+    elif publications:
+        for line in log_lines(publications, payload=payload):
+            typer.echo(line)
+    else:
+        about = f" about {text!r}" if text else ""
+        kept = (
+            '; completion_mode = "delete" keeps no delivered ones'
+            if outbox._completion_mode == "delete"
+            else ""
+        )
+        typer.echo(f"no publications{about} in the last {since}{kept}. --since looks further back")
 
 
 @outbox_app.command("dead-letter")
@@ -2871,12 +3003,26 @@ def outbox_dead_letter(
     list_dead: bool = typer.Option(
         False, "--list", help="List dead-lettered publications (default)."
     ),
+    event: str | None = typer.Option(
+        None, "--event", help="Only this event: its class name, or a longer dotted name."
+    ),
+    listener: str | None = typer.Option(
+        None, "--listener", help="Only this listener, or every listener of this module."
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"publications": [...]}; with --retry-all each has an "outcome": '
+        "delivered, failed or not_attempted.",
+    ),
 ) -> None:
-    """List dead-lettered events for manual inspection, or resubmit them all.
+    """List dead-lettered events for manual inspection, or resubmit them.
 
-    Listing is the default; `--list` makes it explicit. `--list` and
-    `--retry-all` are mutually exclusive — passing both is an error rather
-    than silently doing one.
+    Listing is the default; `--list` makes it explicit and is refused with
+    `--retry-all`. `--event` and `--listener` narrow both. A resubmitted
+    event is delivered by this command, and its line says how that went;
+    exit code 1 when any delivery failed again. Run it where the listeners
+    have what they need: credentials, network, environment.
     """
     # Argument validation precedes environment preconditions: the flag
     # conflict must be reported even when no store is configured.
@@ -2887,25 +3033,40 @@ def outbox_dead_letter(
     _bootstrap_or_exit()
     _require_outbox_store()
 
-    if retry_all:
-        count = _run_outbox_command(_retry_all_and_drain())
-        typer.echo(f"resubmitted {count} dead-lettered publication(s)")
+    if not retry_all:
+        dead = _run_outbox_command(outbox.list_dead_lettered())
+        _echo_publications(
+            named(dead, event=event, listener=listener),
+            kind="matching dead-lettered" if event or listener else "dead-lettered",
+            as_json=as_json,
+        )
         return
 
-    dead = _run_outbox_command(outbox.list_dead_lettered())
-    if not dead:
-        typer.echo("no dead-lettered publications")
-        return
-    typer.echo(f"{len(dead)} dead-lettered publication(s):")
-    for pub in dead:
-        typer.echo(
-            f"  {pub.id}  {pub.event_type}  listener={pub.listener}  "
-            f"attempts={pub.attempt_count}  last_error={pub.last_error}"
+    _echo_outbox_database(as_json)
+    results = _run_outbox_command(
+        retry_dead_letters(
+            event=event, listener=listener, echo=(lambda line: None) if as_json else typer.echo
         )
+    )
+    if as_json:
+        _echo_json({"publications": [{**publication_record(p), "outcome": o} for p, o in results]})
+    else:
+        typer.echo(f"resubmitted {len(results)} dead-lettered publication(s)")
+    failed = sum(outcome == "failed" for _, outcome in results)
+    if failed:
+        typer.echo(
+            f"error: {failed} of {len(results)} failed again. `modulith outbox failing` lists "
+            "those the application goes on retrying, `modulith outbox dead-letter` those it "
+            "gave up on",
+            err=True,
+        )
+        raise typer.Exit(code=1)
 
 
 @outbox_app.command("failing")
-def outbox_failing() -> None:
+def outbox_failing(
+    as_json: bool = typer.Option(False, "--json", help='Print {"publications": [...]}.'),
+) -> None:
     """List publications that are failing but not yet dead-lettered.
 
     One line per row with its attempts, last error and when the retry loop
@@ -2920,17 +3081,7 @@ def outbox_failing() -> None:
     except NotImplementedError as exc:
         typer.echo(f"{exc}: it cannot list failing publications", err=True)
         raise typer.Exit(code=1) from None
-    if not failing:
-        typer.echo("no failing publications")
-        return
-    typer.echo(f"{len(failing)} failing publication(s):")
-    for pub in failing:
-        due = outbox.next_retry_at(pub)
-        typer.echo(
-            f"  {pub.id}  {pub.event_type}  listener={pub.listener}  "
-            f"attempts={pub.attempt_count}  last_error={pub.last_error}  "
-            f"next_retry_at={due.isoformat(timespec='seconds') if due else 'now'}"
-        )
+    _echo_publications(failing, kind="failing", as_json=as_json, line=failing_line)
 
 
 # ---------------------------------------------------------------------------

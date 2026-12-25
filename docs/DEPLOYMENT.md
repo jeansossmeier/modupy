@@ -329,19 +329,54 @@ no `--url`.
 **Outbox operations:**
 
 ```bash
-modulith outbox status              # pending events
-modulith outbox retry <event-id>    # retry a failed event
-modulith outbox purge               # remove delivered events
-modulith outbox failing             # events still being retried: attempts, last error, next retry
-modulith outbox dead-letter         # inspect stuck events
+modulith outbox status                  # incomplete, completed and dead-lettered counts
+modulith outbox log ord-1               # what happened to one order, listener by listener
+modulith outbox failing                 # events still being retried: attempts, last error, next retry
+modulith outbox dead-letter             # events whose listeners gave up
+modulith outbox retry <publication-id>  # deliver one event now
+modulith outbox dead-letter --retry-all --listener payments  # deliver a module's dead letters
+modulith outbox purge --dry-run         # count the delivered events older than 30 days
+modulith outbox purge                   # delete them
 ```
+
+`log` answers "what happened to this order?", as long as your events carry its
+id. It searches the stored events, their names and the listeners in the
+database, over the last 24 hours unless `--since 7d` says otherwise, and shows
+the newest 100 unless `--limit` does:
+
+```text
+$ modulith outbox log ord-1
+2026-11-14T02:56:32+00:00  2h ago  OrderCreated  myapp.payments.charge    delivered in 0.045s
+2026-11-14T02:56:32+00:00  2h ago  OrderCreated  myapp.inventory.reserve  dead-lettered  attempts=10  id=e0dfa129-c145-4d62-b14b-7334612e192f  last_error=KeyError: 'sku'
+2 publication(s): 1 delivered, 1 dead-lettered
+`modulith outbox retry <id>` delivers one again
+```
+
+The time in `delivered in` runs from the publish to the listener's end, so it
+includes the wait for a commit and any retries. The stored data is searched and
+not shown, since it may be personal; `--payload` shows it. Delivered events are
+there until a purge deletes them, and never under `completion_mode = "delete"`.
+Under the process topology a row for the broker says `sent`: what the
+listeners in the other workers made of it is in `modulith broker dead-letter`.
 
 `retry` delivers the row at once, ignoring its backoff, under the same claim or
 advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
-budget. A row another dispatcher holds is left to its holder: the command
+budget. When the listener fails again, the command prints its error and exits 1.
+A row another dispatcher holds is left to its holder: the command
 prints that and exits 1, like an unknown id, and a row whose lease has lapsed
 is left to the next sweep. Run it again once the holder has finished or the
 sweep has taken the row.
+
+`dead-letter --retry-all` does the same for every dead letter, or for those
+`--event OrderCreated` and `--listener myapp.payments.charge` select (a module's
+name selects all its listeners). It prints one line per event, `delivered`,
+`failed again` with the error, or `not attempted` for a row another process
+holds, and exits 1 when any failed again. Run both where the listeners have
+their credentials and network: they run inside the command. Both, and `purge`,
+begin with the name of the database they change.
+
+For a script, `status`, `log`, `failing` and `dead-letter` take `--json`:
+`status` prints its counts as one object, the others `{"publications": [...]}`.
 
 `failing` lists undelivered rows that have failed at least once and are not yet
 dead-lettered. Its next-retry time is the last attempt plus the retry backoff

@@ -492,7 +492,8 @@ publishes before then join the session's open transaction, under the same rule:
 they are delivered only if a later commit covers them. Its publishes after then
 are not transactional. For a durable publish from such a task, open a
 `transaction()` in the task itself.
-Inspect the queue with `modulith outbox status`; a persistently-failing
+Inspect the queue with `modulith outbox status`, and follow one order through
+every listener with `modulith outbox log <order id>`; a persistently-failing
 publication is dead-lettered after 10 attempts. `modulith outbox failing` lists
 the ones still being retried, with their attempts, last error and next retry
 time (it needs a store with `find_failing`, which the built-in SQL store has).
@@ -771,7 +772,9 @@ outbox.configure(store=store, serializer=serializer, completion_mode="archive")
 ```
 
 With `"archive"`, trim old archive rows past their retention with
-`modulith outbox purge`. When the runtime binds the store from `outbox_url`,
+`modulith outbox purge` (`--dry-run` counts them first). `modulith outbox log`
+shows archived events too; `"delete"` leaves it only the undelivered ones.
+When the runtime binds the store from `outbox_url`,
 set the mode in pyproject instead: `[tool.modulith.outbox_options]` validates
 `completion_mode` and forwards it to `outbox.configure()`.
 

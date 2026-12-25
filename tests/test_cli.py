@@ -1945,6 +1945,22 @@ def test_outbox_failing_exits_1_for_a_store_without_find_failing(make_fake_app, 
     assert "find_failing" in result.output
 
 
+@pytest.mark.parametrize(
+    ("argv", "method"),
+    [(["log"], "find_recent"), (["purge", "--dry-run"], "count_purgeable")],
+    ids=["log", "purge-dry-run"],
+)
+def test_outbox_command_names_the_method_its_store_lacks(make_fake_app, monkeypatch, argv, method):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app({"orders": ""})
+    outbox.configure(store=StubStore(), serializer=JsonEventSerializer(), start_loop=False)
+
+    result = runner.invoke(app, ["outbox", *argv])
+
+    assert result.exit_code == 1
+    assert f"StubStore does not implement {method}" in result.stderr
+
+
 def test_outbox_failing_without_store_errors(make_fake_app, monkeypatch):
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     make_fake_app({"orders": ""})
@@ -2561,6 +2577,7 @@ def _outbox_url_engine_state() -> tuple[object, int]:
         pytest.param(["dead-letter"], 0, id="dead-letter"),
         pytest.param(["dead-letter", "--retry-all"], 0, id="dead-letter-retry-all"),
         pytest.param(["failing"], 0, id="failing"),
+        pytest.param(["log"], 0, id="log"),
     ],
 )
 def test_outbox_command_closes_the_engine_built_from_outbox_url(outbox_url_app, argv, exit_code):
@@ -5468,6 +5485,7 @@ def _collect_all_commands(
         ["outbox", "purge"],
         ["outbox", "dead-letter"],
         ["outbox", "failing"],
+        ["outbox", "log"],
         ["broker", "drop-group"],
         ["broker", "dead-letter"],
     ],

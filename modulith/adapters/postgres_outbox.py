@@ -71,6 +71,7 @@ try:
         false,
         func,
         inspect,
+        literal,
         or_,
         select,
         text,
@@ -532,7 +533,7 @@ def _pub_to_row(publication: EventPublication, *, dead: bool) -> EventPublicatio
     )
 
 
-def _row_to_pub(row: EventPublicationRow) -> EventPublication:
+def _row_to_pub(row: EventPublicationRow | EventPublicationArchiveRow) -> EventPublication:
     return EventPublication(
         id=row.id,
         payload=row.payload,
@@ -1071,6 +1072,50 @@ class PostgresPublicationStore:
             )
             rows = (await s.execute(stmt)).scalars().all()
             return [_row_to_pub(r) for r in rows]
+
+    async def find_recent(
+        self, since: datetime, *, text: str | None = None, limit: int = 100
+    ) -> list[EventPublication]:
+        """The newest ``limit`` publications published at or after ``since``,
+        oldest first, with the delivered and archived ones.
+
+        ``text`` keeps those whose event type, listener or payload contains it,
+        and the one whose id it is.
+        """
+        found: dict[UUID, EventPublication] = {}
+        async with self._open_session() as s:
+            # The archive last: a row that moves there between the two queries
+            # is returned once, as delivered.
+            for table in (EventPublicationRow, EventPublicationArchiveRow):
+                stmt = select(table).where(table.published_at >= _to_utc(since))
+                if text:
+                    stmt = stmt.where(self._mentions(table, text))
+                stmt = stmt.order_by(table.published_at.desc(), table.id.desc()).limit(limit)
+                for row in (await s.execute(stmt)).scalars():
+                    found[row.id] = _row_to_pub(row)
+        return sorted(found.values(), key=lambda pub: (pub.published_at, pub.id))[-limit:]
+
+    def _mentions(
+        self, table: type[EventPublicationRow | EventPublicationArchiveRow], text: str
+    ) -> ColumnElement[bool]:
+        """Whether a row is about ``text``. The payload is a binary column, which
+        has no portable LIKE, and JSON stores quotes and non-ASCII text escaped."""
+        conditions = [
+            table.event_type.contains(text, autoescape=True),
+            table.listener.contains(text, autoescape=True),
+        ]
+        for needle in {text.encode(), json.dumps(text)[1:-1].encode()}:
+            wanted = literal(needle, LargeBinary())
+            conditions.append(
+                func.position(wanted.op("IN")(table.payload)) > 0
+                if self._engine.dialect.name == "postgresql"
+                else func.instr(table.payload, wanted) > 0
+            )
+        try:
+            conditions.append(table.id == UUID(text))
+        except ValueError:
+            pass  # not an id
+        return or_(*conditions)
 
     async def find_untaken_listeners(self, idle: timedelta) -> list[tuple[str, int]]:
         """Listener ids with undelivered rows that nobody has tried or claimed

@@ -355,13 +355,17 @@ Every subcommand needs a durable outbox bound in the command's own process, whic
 | Command | Does | Exit 1 when |
 |---|---|---|
 | `modulith outbox status` | prints `incomplete:`, `completed:` and `dead-lettered:` counts | |
+| `modulith outbox log [TEXT] [--since 24h] [--limit 100] [--payload]` | shows what happened to recent events, one line per event and listener; `TEXT` is an order id, an event, a listener or a publication id. `--payload` adds the stored event | the duration is malformed |
 | `modulith outbox failing` | lists events that failed and will be retried, with attempts, last error and next retry time | the store cannot list them |
 | `modulith outbox dead-letter [--list]` | lists the events whose listeners gave up | |
-| `modulith outbox dead-letter --retry-all` | runs those listeners again, inside this command | `--list` is also given |
-| `modulith outbox retry PUBLICATION_ID` | delivers one publication now, skipping its backoff | the id is not a UUID, is unknown or complete, or another process holds it |
-| `modulith outbox purge [--older-than 30d]` | deletes completed publications older than a count and a unit: `7d`, `24h`, `30m`, `90s` | the duration is malformed |
+| `modulith outbox dead-letter --retry-all` | runs those listeners again, inside this command, and prints how each went | a listener failed again; `--list` is also given |
+| `modulith outbox retry PUBLICATION_ID` | delivers one publication now, skipping its backoff | the listener failed again; the id is not a UUID, is unknown or complete, or another process holds it |
+| `modulith outbox purge [--older-than 30d] [--dry-run]` | deletes completed publications older than a count and a unit: `7d`, `24h`, `30m`, `90s`; `--dry-run` only counts them | the duration is malformed |
 
-`--retry-all` and `retry` run your listeners in the command's process, so run them where the app's settings and credentials are. Details: [outbox.md](outbox.md).
+- `dead-letter` takes `--event OrderCreated` and `--listener payments` (a listener, or every listener of a module), with and without `--retry-all`.
+- `status`, `log`, `failing` and `dead-letter` take `--json`. `status` prints `{"incomplete": 1, "completed": 3, "dead_lettered": 0}`, the others `{"publications": [{"id": ..., "event_type": ..., "listener": ..., "state": ..., "attempt_count": ..., "last_error": ..., ...}]}`.
+- Every one of them exits 1 with one `error:` line when the database cannot be used, with `modulith migrate` in it when the tables are missing.
+- `--retry-all` and `retry` run your listeners in the command's process, so run them where the app's settings and credentials are. Details: [outbox.md](outbox.md).
 
 ### `modulith broker`
 

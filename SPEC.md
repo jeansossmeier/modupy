@@ -697,10 +697,13 @@ Failed dispatches stay incomplete with `attempt_count` incremented and `last_err
 Exposed via the CLI and as plugin-callable APIs:
 
 - `modulith outbox status` — counts of incomplete, completed, dead-lettered
-- `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it (exit code 1)
-- `modulith outbox purge --older-than=30d` — clean up completed records
-- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them
+- `modulith outbox log [TEXT]` — what happened to the publications of the last 24 hours (`--since`), one line each, the archived ones included: state, listener, attempts and last error. `TEXT` keeps those whose payload, event type or listener contains it, or whose id it is; the database does the search. The payload itself is printed only with `--payload`
+- `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it. Exit code 1 when the listener failed again or the row was left to its holder
+- `modulith outbox purge --older-than=30d` — clean up completed records; `--dry-run` counts them
+- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them, prints each one's outcome (delivered, failed again with its error, or not attempted because a peer holds it) and exits 1 when any failed again. `--event` and `--listener` narrow both to a class or dotted name; a module's name selects all its listeners
 - `modulith outbox failing` — list publications that are failing but not yet dead-lettered, with attempts, last error and next retry time
+
+A list prints one line per publication whatever its error holds. `status`, `log`, `dead-letter` and `failing` take `--json`: the counts as one object, the others as `{"publications": [...]}`, whose objects hold `id`, `event_type`, `listener`, `state`, `attempt_count`, `last_error`, `published_at`, `last_attempt_at`, `next_retry_at` and `completed_at`, plus `outcome` for `--retry-all` and `payload` for `log --payload`. `retry`, `purge` and `--retry-all` first name the database they change. A database that cannot be used, or that lacks the tables, ends any of them with one `error:` line and exit code 1.
 
 ---
 
@@ -1230,11 +1233,12 @@ modulith k8s-manifest [--output=FILE] [--image=IMAGE] [--namespace=NAME] [--port
 modulith openapi [--output=FILE] [--title=TITLE] [--api-version=VERSION]
 modulith doctor [--baseline=PATH]
 modulith migrate [REVISION] [--url=URL] [--schema=SCHEMA]
-modulith outbox status
+modulith outbox status [--json]
+modulith outbox log [TEXT] [--since=DURATION] [--limit=N] [--payload] [--json]
 modulith outbox retry <id>
-modulith outbox purge --older-than=DURATION
-modulith outbox dead-letter [--list|--retry-all]
-modulith outbox failing
+modulith outbox purge --older-than=DURATION [--dry-run]
+modulith outbox dead-letter [--list|--retry-all] [--event=NAME] [--listener=NAME] [--json]
+modulith outbox failing [--json]
 modulith broker dead-letter [--list|--retry-all]
 modulith broker drop-group GROUP [--target=TARGET] [--force] [--yes]
 modulith info  # show detected config, modules, plugins
@@ -1268,7 +1272,7 @@ instead of silently discarding definitions.
 Uniform across every command:
 
 - **0** — success. Warnings may still have been reported (verify's WARNING-severity violations without `--fail-on-warnings`, `dev`'s startup boundary warnings, doctor's warn-tier checks).
-- **1** — violations or user error *within a recognized command line*: failed verification, invalid flag **values**/arguments (typo'd `--mode`/`--topology` values are rejected loudly, never silently defaulted), configuration errors, unknown ids, missing uvicorn, unwritable `--baseline` paths.
+- **1** — violations or user error *within a recognized command line*: failed verification, invalid flag **values**/arguments (typo'd `--mode`/`--topology` values are rejected loudly, never silently defaulted), configuration errors, a database that cannot be used, an event whose replay failed again, unknown ids, missing uvicorn, unwritable `--baseline` paths.
 - **2** — unexpected internal errors (a modupy bug; traceback printed to stderr) **and CLI usage errors** (a missing required argument, an unknown option): the CLI is built on click, whose convention exits 2 for usage errors — modupy follows it rather than fighting the framework.
 
 `modulith verify` exits 0 when no ERROR-severity violations are reported (strict) or none are new relative to the baseline (ratchet), and 1 when the package holds no module to check; `--fail-on-warnings` opts in to failing on WARNING-severity findings too. `modulith doctor` exits 1 only when a check reports an error, so both drop into CI as a single line.
@@ -1484,6 +1488,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `openapi.py` | ✅ | `modulith openapi`: build each module's OpenAPI document and merge them |
 | `py.typed` | ✅ | PEP 561 marker: type checkers read the package's inline annotations |
 | `_alembic.py` | ✅ | Internal: the `alembic.plugins` entry point that keeps the application's `--autogenerate` from dropping modupy's tables, and the check behind the warnings about it |
+| `_outbox_cli.py` | ✅ | Internal: what the `modulith outbox` commands do and print, as lines and as JSON, and the one line for a database they cannot use |
 
 ### Built-in plugins: `modulith/builtin/`
 
