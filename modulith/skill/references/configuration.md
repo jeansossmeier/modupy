@@ -189,7 +189,7 @@ Environment overrides:
 | Variable | What it does |
 |---|---|
 | `MODULITH_ACTUATOR_TOKEN` | bearer token for the proxy's `/_modulith/*`; the only place it can be set ([deployment.md](deployment.md)) |
-| `MODULITH_PROXY_MAX_BODY_BYTES` | largest request body the proxy forwards; default 10 MiB, larger gets 413 |
+| `MODULITH_PROXY_MAX_BODY_BYTES` | largest request body the proxy forwards; default 10 MiB, larger gets 413 and a warning in the log |
 | `MODULITH_PROXY_MAX_CONNECTIONS` | concurrent proxied requests per worker replica; default 1000 |
 | `MODULITH_DB_SCHEMA` | schema the packaged migrations and the `database` broker use on PostgreSQL when none is given |
 | `MODULITH_MODULE`, `MODULITH_APP_PACKAGE` | which module(s) a worker started with `uvicorn modulith._worker:create_app --factory` hosts, and the package; `modulith run`, `k8s-manifest` and `extract` set them |

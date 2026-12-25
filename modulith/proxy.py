@@ -42,6 +42,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.convertors import PathConvertor, register_url_convertor
 from starlette.datastructures import Headers
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ._worker import NONCE_HEADER, identity_proof
@@ -702,9 +703,18 @@ def create_proxy_app(
             return refusal or no_worker(rule)
         query_string = request.scope.get("query_string", b"")
 
-        too_large = _body_too_large(request, max_request_body_bytes)
-        if too_large is not None:
-            return too_large
+        def too_large() -> JSONResponse:
+            logger.warning(
+                "refused %s %s with 413: the request body is over the proxy's limit of "
+                "%d bytes; set MODULITH_PROXY_MAX_BODY_BYTES to raise it",
+                request.method,
+                raw_path.decode("latin-1"),
+                max_request_body_bytes,
+            )
+            return JSONResponse({"detail": "request body too large"}, status_code=413)
+
+        if _declared_too_large(request, max_request_body_bytes):
+            return too_large()
         # The Content-Length check above is only a fast path — chunked and
         # streamed uploads carry no length header. Enforce the cap while
         # consuming the stream so an oversized body is rejected as soon as
@@ -712,11 +722,15 @@ def create_proxy_app(
         # (single-request unbounded-memory DoS otherwise).
         chunks: list[bytes] = []
         received = 0
-        async for chunk in request.stream():
-            received += len(chunk)
-            if max_request_body_bytes is not None and received > max_request_body_bytes:
-                return JSONResponse({"detail": "request body too large"}, status_code=413)
-            chunks.append(chunk)
+        try:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if max_request_body_bytes is not None and received > max_request_body_bytes:
+                    return too_large()
+                chunks.append(chunk)
+        except ClientDisconnect:
+            # Never sent: the client that would read the answer is gone.
+            return Response(status_code=499)
         body = b"".join(chunks)
         # Build from .raw (a list, not a dict) so a client sending the same
         # header twice (e.g. two Cookie lines) forwards both — dict(request.
@@ -774,7 +788,7 @@ def create_proxy_app(
                 # forwarded — answer 400, honoring the "never an uncaught 500"
                 # contract documented on the TransportError handler.
                 logger.warning(
-                    "cannot build upstream request for %s: %s",
+                    "cannot build upstream request for %s: %r",
                     upstream,
                     exc,
                 )
@@ -806,7 +820,7 @@ def create_proxy_app(
                     if attempt + 1 >= attempts:
                         rule.mark_down(backend)
                         logger.warning(
-                            "backend %s unreachable after %d connect attempts for %s: %s",
+                            "backend %s unreachable after %d connect attempts for %s: %r",
                             backend,
                             attempts,
                             upstream,
@@ -823,7 +837,7 @@ def create_proxy_app(
                     # The connection was never established, so no request bytes
                     # were sent: another replica may take any method.
                     rule.mark_down(backend)
-                    logger.warning("backend %s unreachable for %s: %s", backend, upstream, exc)
+                    logger.warning("backend %s unreachable for %s: %r", backend, upstream, exc)
                     break
                 except httpx.TransportError as exc:
                     # The rest of the transport tree — ReadError/ReadTimeout/
@@ -834,7 +848,7 @@ def create_proxy_app(
                     # elsewhere; a failed identity probe sent none of it.
                     rule.mark_down(backend)
                     logger.warning(
-                        "backend %s unreachable for %s: %s",
+                        "backend %s unreachable for %s: %r",
                         backend,
                         upstream,
                         exc,
@@ -848,7 +862,7 @@ def create_proxy_app(
                     # be obtained from the backend" → 502, honoring the
                     # never-an-uncaught-500 contract documented above.
                     logger.warning(
-                        "backend %s returned no usable response for %s: %s",
+                        "backend %s returned no usable response for %s: %r",
                         backend,
                         upstream,
                         exc,
@@ -965,20 +979,15 @@ def _relativize_location(headers: list[tuple[str, str]], backend_url: str) -> li
     ]
 
 
-def _body_too_large(request: Request, limit: int | None) -> JSONResponse | None:
-    """Reject oversized requests before buffering the body when possible."""
-    if limit is None:
-        return None
+def _declared_too_large(request: Request, limit: int | None) -> bool:
+    """Whether the Content-Length already exceeds ``limit``, before any buffering."""
     content_length = request.headers.get("content-length")
-    if content_length is None:
-        return None
+    if limit is None or content_length is None:
+        return False
     try:
-        size = int(content_length)
+        return int(content_length) > limit
     except ValueError:
-        return None
-    if size > limit:
-        return JSONResponse({"detail": "request body too large"}, status_code=413)
-    return None
+        return False
 
 
 def _raw_path(scope: Scope) -> bytes:
@@ -1190,7 +1199,7 @@ async def _safe_stream(resp: Any, upstream: str) -> AsyncIterator[bytes]:
         async for chunk in resp.aiter_raw():
             yield chunk
     except httpx.TransportError as exc:
-        logger.warning("backend stream interrupted for %s: %s", upstream, exc)
+        logger.warning("backend stream interrupted for %s: %r", upstream, exc)
         raise
     finally:
         await resp.aclose()

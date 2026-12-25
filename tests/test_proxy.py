@@ -637,6 +637,23 @@ def test_proxy_maps_all_transport_errors_to_502(exc: Exception) -> None:
     assert resp.json()["detail"] == "backend unreachable"
 
 
+@pytest.mark.parametrize(
+    "exc", [httpx.ConnectError(""), httpx.ConnectTimeout(""), httpx.ReadError("")]
+)
+def test_the_unreachable_line_says_what_failed_when_the_error_has_no_text(
+    caplog, exc: Exception
+) -> None:
+    app = create_proxy_app(
+        [RoutingRule("/orders", "http://orders-worker")],
+        client=_FailingClient(exc),
+        connect_retry_attempts=1,
+    )
+    with TestClient(app) as client:
+        client.get("/orders/ping")
+    [line] = [r.getMessage() for r in caplog.records if "unreachable" in r.getMessage()]
+    assert type(exc).__name__ in line
+
+
 class _BuildRequestFailingClient:
     """httpx-shaped client whose build_request() itself raises — the call path
     the passthrough _FailingClient above structurally never exercises: its
@@ -690,6 +707,57 @@ def test_proxy_rejects_body_over_limit() -> None:
         resp = client.post("/orders/echo", content=b"too-large")
 
     assert resp.status_code == 413
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["content-length", "chunked"])
+def test_a_refused_upload_logs_the_limit_and_the_variable_that_raises_it(
+    caplog, declared: bool
+) -> None:
+    app = create_proxy_app(
+        [RoutingRule("/orders", "http://orders-worker")],
+        client=httpx.AsyncClient(transport=httpx.ASGITransport(app=_upstream_app())),
+        max_request_body_bytes=4,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/orders/echo?token=secret", content=b"too-large" if declared else iter([b"too-large"])
+        )
+
+    assert resp.status_code == 413
+    [line] = [r.getMessage() for r in caplog.records if r.name == "modulith.proxy"]
+    assert "POST /orders/echo " in line
+    assert "4 bytes" in line
+    assert "MODULITH_PROXY_MAX_BODY_BYTES" in line
+    assert "secret" not in line
+
+
+@pytest.mark.real_process
+async def test_a_client_that_leaves_mid_upload_reaches_no_worker_and_logs_no_error(caplog) -> None:
+    seen: list[dict[str, str]] = []
+    worker_port, proxy_port = _free_port(), _free_port()
+    proxy = create_proxy_app([RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")])
+    servers = [
+        await _serve(_header_echo_app(seen), worker_port, "h11"),
+        await _serve(proxy, proxy_port, "h11"),
+    ]
+    uploads: list[asyncio.Task[Any]] = []
+    try:
+        _, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+        writer.write(b"POST /orders/x HTTP/1.1\r\nHost: h\r\nContent-Length: 100\r\n\r\nhalf")
+        await writer.drain()
+        server = servers[1][0]
+        await _wait_for(lambda: bool(server.server_state.tasks), 10.0)
+        uploads = list(server.server_state.tasks)
+        writer.close()
+        await _wait_for(lambda: all(task.done() for task in uploads), 10.0)
+    finally:
+        for server, _ in servers:
+            server.should_exit = True
+        await asyncio.gather(*(task for _, task in servers))
+
+    assert uploads and all(task.done() for task in uploads)
+    assert seen == []
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == []
 
 
 def test_proxy_succeeds_with_slow_upstream() -> None:
