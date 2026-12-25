@@ -1466,6 +1466,7 @@ _ALL_OUTBOX_OPTIONS = {
     "sqlite_wal": True,
     "pool_size": 2,
     "max_overflow": 0,
+    "renamed_listeners": {"shop.payments.charge": "shop.payments.charge_card"},
 }
 
 
@@ -1496,6 +1497,18 @@ def test_outbox_options_keyword_rejects_an_unknown_key_without_a_suggestion() ->
     assert "Unknown outbox_options keys: ['zzz_obsolete_key']." in message
     assert f"Valid keys: {sorted(_ALL_OUTBOX_OPTIONS)}." in message
     assert "Did you mean" not in message
+
+
+def test_an_unquoted_listener_name_is_refused_with_the_form_that_works(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.modulith.outbox_options.renamed_listeners]\n"
+        'shop.payments.charge = "shop.payments.charge_card"\n'
+    )
+    with pytest.raises(ConfigurationError) as excinfo:
+        load_configuration()
+    message = str(excinfo.value)
+    assert '"shop.old.listener" = "shop.new.listener"' in message
+    assert "nested tables. Got {'shop': {'payments': {'charge'" in message
 
 
 # ----- outbox_options sqlite_wal validation -----------------------------------

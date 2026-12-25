@@ -554,8 +554,8 @@ def _is_missing_schema(exc: BaseException) -> bool:
     """Whether a query failed for want of a table or column."""
     if not isinstance(exc, DBAPIError) or exc.orig is None:
         return False
-    code = getattr(exc.orig, "sqlstate", None) or next(iter(exc.orig.args), None)
-    return code in _MISSING_SCHEMA_CODES or str(exc.orig).startswith(
+    codes = (getattr(exc.orig, "sqlstate", None), *exc.orig.args[:1])
+    return any(code in _MISSING_SCHEMA_CODES for code in codes) or str(exc.orig).startswith(
         ("no such table", "no such column")
     )
 
@@ -1037,6 +1037,28 @@ class PostgresPublicationStore:
             )
             rows = (await s.execute(stmt)).scalars().all()
             return [_row_to_pub(r) for r in rows]
+
+    async def find_untaken_listeners(self, idle: timedelta) -> list[tuple[str, int]]:
+        """Listener ids with undelivered rows that nobody has tried or claimed
+        for ``idle``, and how many such rows each has.
+
+        A listener with a row claimed since then is left out: a process is
+        working through its rows, however long the others have waited.
+        """
+        row = EventPublicationRow
+        cutoff = datetime.now(UTC) - idle
+        stmt = (
+            select(row.listener, func.count())
+            .where(
+                row.completed_at.is_(None),
+                row.is_dead_lettered.is_(False),
+                func.coalesce(row.last_attempt_at, row.published_at) <= cutoff,
+            )
+            .group_by(row.listener)
+            .having(func.coalesce(func.max(row.claim_until), cutoff) <= cutoff)
+        )
+        async with self._open_session() as s:
+            return [(listener, count) for listener, count in await s.execute(stmt)]
 
     async def find_by_id(self, publication_id: UUID) -> EventPublication | None:
         """Direct point lookup by id, used by ``force_retry``.

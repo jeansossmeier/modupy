@@ -86,7 +86,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextvars import Context, ContextVar, Token
 from datetime import UTC, datetime, timedelta
 from typing import Any, Generic, Literal, TypeVar, overload
@@ -103,7 +103,11 @@ from modulith._claims import (
 )
 from modulith.adapters._shm_types import ShmStoreFullError
 from modulith.brokers import _split_broker_target
-from modulith.config import MAX_CLAIM_LEASE_SECONDS, ConfigurationError
+from modulith.config import (
+    MAX_CLAIM_LEASE_SECONDS,
+    ConfigurationError,
+    validate_renamed_listeners,
+)
 from modulith.serializers import JsonEventSerializer, _event_type_name
 
 logger = logging.getLogger("modulith.outbox")
@@ -443,6 +447,14 @@ _unready_sweeps = 0
 # clears it.
 _missing_schema_reported = False
 
+# Old listener id -> the id its waiting rows go to now.
+_renamed_listeners: dict[str, str] = {}
+
+# The ``time.monotonic()`` of the last look for rows no worker takes, and the
+# listeners it has reported.
+_untaken_checked_at = 0.0
+_untaken_reported: set[str] = set()
+
 # Guards check-then-set access to ``_retry_task``. The module slot is
 # process-global while event loops are not: the main loop and sync.py's
 # persistent daemon-thread loop can race _ensure_retry_loop() from two OS
@@ -540,8 +552,8 @@ def _listener_id(handler: Any) -> str:
     return f"{owner}:{base}" if owner else base
 
 
-def _foreign_to_this_worker(publication: EventPublication) -> bool:
-    """True for a listener row a sibling process-topology worker owns.
+def _foreign_to_this_worker(listener_id: str | None) -> bool:
+    """True for the rows of a listener a sibling process-topology worker owns.
 
     Workers share one outbox table, but each dispatches only its own module's
     listeners. A sweep that claimed a sibling's row must hand it back
@@ -551,7 +563,7 @@ def _foreign_to_this_worker(publication: EventPublication) -> bool:
     """
     from .. import runtime as _rt
 
-    listener_id = publication.listener or ""
+    listener_id = listener_id or ""
     if _rt._runtime._hosted_module is None or listener_id.startswith(_BROKER_ROUTE_LISTENER_PREFIX):
         return False
     return listener_id not in _local_listener_ids()
@@ -559,16 +571,33 @@ def _foreign_to_this_worker(publication: EventPublication) -> bool:
 
 def _local_listener_ids() -> frozenset[str]:
     """The ids of the listeners this process runs: those registered on the
-    bus that the hosted module owns (every one when no module is hosted)."""
+    bus that the hosted module owns (every one when no module is hosted), and
+    the old ids of those that were renamed."""
     from .. import runtime as _rt
 
     rt = _rt._runtime
     bus = rt.event_bus
     assert bus is not None  # sweeps dispatch nothing until bootstrap installs the bus
-    return frozenset(
+    registered = {
         _listener_id(handler)
         for event_type in bus.registered_event_types()
         for handler in rt.local_listeners(bus.listeners_for(event_type))
+    }
+    renamed = {old for old, new in _renamed_listeners.items() if new in registered}
+    return frozenset(registered | renamed)
+
+
+def _renaming_advice(listener_id: str, new_id: str = "<its new id>") -> str:
+    """How to hand the rows of a listener nobody registers to another one."""
+    tried = _renamed_listeners.get(listener_id)
+    if tried is not None:
+        return (
+            f"renamed_listeners sends {listener_id!r} to {tried!r}, which this process does not "
+            "register either: check that name under [tool.modulith.outbox_options]"
+        )
+    return (
+        f'If it was renamed or moved, set renamed_listeners = {{ "{listener_id}" = "{new_id}" }} '
+        "under [tool.modulith.outbox_options] and restart"
     )
 
 
@@ -652,6 +681,7 @@ def configure(
     claim_strategy: str = DEFAULT_CLAIM_STRATEGY,
     claim_lease_seconds: float = DEFAULT_CLAIM_LEASE_SECONDS,
     claim_batch_size: int = DEFAULT_CLAIM_BATCH_SIZE,
+    renamed_listeners: Mapping[str, str] | None = None,
 ) -> None:
     """Wire up the outbox at startup.
 
@@ -675,6 +705,11 @@ def configure(
     ``supports_advisory_lock``, without ``find_by_id``, or whose own
     ``check_advisory_lock_config()`` rejects its engine.
 
+    ``renamed_listeners`` maps the old id of a listener (its
+    ``module.function`` path) to its current one, so that events saved before a
+    deploy renamed or moved it are still delivered. A listener registered under
+    an old id keeps its own events.
+
     ``start_loop=False`` binds state without starting the loop — used by
     tests that drive ``_dispatch_publication`` directly, and by callers that
     start the loop later on their own running loop.
@@ -688,7 +723,7 @@ def configure(
     global _dead_letter_after_attempts, _retry_interval_seconds
     global _max_retry_backoff_seconds, _retry_stale_seconds, _retry_loop_enabled
     global _claim_strategy, _claim_lease_seconds, _claim_batch_size, _claim_owner
-    global _shut_down
+    global _shut_down, _renamed_listeners
 
     if completion_mode not in ("update", "delete", "archive"):
         raise ValueError(
@@ -717,6 +752,8 @@ def configure(
         or claim_batch_size < 1
     ):
         raise ValueError(f"claim_batch_size must be a positive integer, got {claim_batch_size!r}")
+    if renamed_listeners is not None:
+        validate_renamed_listeners(renamed_listeners)
     if claim_strategy == "advisory_lock" and not getattr(store, "supports_advisory_lock", False):
         raise ConfigurationError(
             "claim_strategy='advisory_lock' requires a store with "
@@ -757,6 +794,7 @@ def configure(
     _claim_strategy = claim_strategy
     _claim_lease_seconds = float(claim_lease_seconds)
     _claim_batch_size = claim_batch_size
+    _renamed_listeners = dict(renamed_listeners or {})
     # Unique per configure() so two processes / reconfigs don't share an owner id.
     _claim_owner = uuid4().hex
 
@@ -1042,19 +1080,30 @@ async def _persist_broker_payload(event: Any, target: str, payload: bytes) -> Ev
 
 
 def _resolve_listener(publication: EventPublication, event: Any) -> Any:
-    """Find the registered handler whose qualname matches the publication.
+    """Find the registered handler whose id matches the publication's, or the
+    id ``renamed_listeners`` replaces it with.
 
-    Only reached for a publication whose event type is registered, which
+    Raises ``LookupError`` when there is none. Only reached for a publication
+    whose event type is registered, which
     cannot be true without a bound bus — so the bus is never None here.
     """
     from .. import runtime as _rt
 
     bus = _rt._runtime.event_bus
-    assert bus is not None
-    for handler in _rt._runtime.local_listeners(bus.listeners_for(type(event))):
-        if _listener_id(handler) == publication.listener:
-            return handler
-    return None
+    assert bus is not None and publication.listener is not None
+    handlers = {
+        _listener_id(handler): handler
+        for handler in _rt._runtime.local_listeners(bus.listeners_for(type(event)))
+    }
+    saved_as = publication.listener
+    for listener_id in (saved_as, _renamed_listeners.get(saved_as)):
+        if listener_id in handlers:
+            return handlers[listener_id]
+    advice = _renaming_advice(saved_as, *(handlers if len(handlers) == 1 else ()))
+    raise LookupError(
+        f"no registered listener {saved_as!r} for publication {publication.id}. {advice}. "
+        f"{type(event).__name__} goes to {', '.join(handlers)}"
+    )
 
 
 async def _complete(publication: EventPublication) -> None:
@@ -1268,16 +1317,13 @@ async def _dispatch_publication(publication: EventPublication) -> None:
             await _record_failure(publication, exc)
             return
 
-        handler = _resolve_listener(publication, event)
-        pm = _rt._runtime.plugin_manager
-
-        if handler is None:
-            err = LookupError(
-                f"no registered listener {publication.listener!r} for publication {publication.id}"
-            )
+        try:
+            handler = _resolve_listener(publication, event)
+        except LookupError as err:
             logger.warning("%s", err)
             await _record_failure(publication, err)
             return
+        pm = _rt._runtime.plugin_manager
 
         in_listener = _rt._in_listener.set(True)
         try:
@@ -1585,7 +1631,7 @@ async def _sweep_unclaimed(older_than: timedelta, *, runtime_ready: bool) -> boo
         if pub.attempt_count >= _dead_letter_after_attempts:
             progressed |= await _dead_letter_swept(pub)
             continue
-        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub):
+        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub.listener):
             continue
         attempts = pub.attempt_count
         await _dispatch_publication(pub)
@@ -1684,7 +1730,7 @@ async def _sweep_lease(older_than: timedelta, *, runtime_ready: bool) -> bool:
         if pub.attempt_count >= _dead_letter_after_attempts:
             progressed |= await _dead_letter_swept(pub)
             continue
-        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub):
+        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub.listener):
             # Release early: holding a full lease on a not-yet-due row, or on
             # a row only a sibling worker can deliver, would block every other
             # sweeper from picking it up sooner.
@@ -1743,7 +1789,7 @@ async def _sweep_advisory(older_than: timedelta, *, runtime_ready: bool) -> bool
         if pub.attempt_count >= _dead_letter_after_attempts:
             progressed |= await _dead_letter_swept(pub)
             continue
-        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub):
+        if not _backoff_elapsed(pub) or _foreign_to_this_worker(pub.listener):
             continue
         attempts = pub.attempt_count
         try:
@@ -1941,6 +1987,43 @@ async def _dispatch_with_lease_renewal(publication: EventPublication) -> None:
                 raise
 
 
+async def _report_untaken_rows() -> None:
+    """Warn, once per listener, about rows that no worker takes.
+
+    A process-per-module worker leaves a row whose listener it does not
+    register to the sibling that does. When none does, because the listener
+    was renamed or removed while the row waited, each worker would leave it to
+    the others for ever. A worker cannot see what its siblings register, so it
+    looks for listeners with rows that nobody has touched for longer than any
+    retry waits, and leaves the rows as they are: they are delivered once the
+    setting names the listener that replaced theirs.
+    """
+    global _untaken_checked_at
+    from .. import runtime as _rt
+
+    find = getattr(_store, "find_untaken_listeners", None)
+    idle = _max_retry_backoff_seconds + 10 * _retry_interval_seconds
+    if (
+        find is None
+        or _rt._runtime._hosted_module is None
+        or time.monotonic() - _untaken_checked_at < idle
+    ):
+        return
+    _untaken_checked_at = time.monotonic()
+    for listener_id, count in await find(timedelta(seconds=idle)):
+        if listener_id in _untaken_reported or not _foreign_to_this_worker(listener_id):
+            continue
+        _untaken_reported.add(listener_id)
+        logger.warning(
+            "%d saved event(s) for listener %s have waited more than %.0f seconds for a process "
+            "that takes them. %s. If the listener still exists, check the worker of its module",
+            count,
+            listener_id,
+            idle,
+            _renaming_advice(listener_id),
+        )
+
+
 async def _guarded_sweep(older_than: timedelta) -> bool:
     """Run one sweep, containing failures so the retry loop survives them.
     Returns what ``_sweep`` does, and False for one that failed.
@@ -1954,6 +2037,7 @@ async def _guarded_sweep(older_than: timedelta) -> bool:
     global _missing_schema_reported
     try:
         more = await _sweep(older_than)
+        await _report_untaken_rows()
     except (Exception, asyncio.CancelledError) as exc:
         if _being_cancelled():
             raise
@@ -1991,10 +2075,11 @@ async def _retry_loop() -> None:
     # retry-dispatched listener would enlist in that stale, already-closed
     # session and never be committed. Every dispatch this loop drives runs
     # session-less (a listener's own transactional work rebinds explicitly).
+    global _untaken_checked_at
     task = asyncio.current_task()
     assert task is not None
     older_than = timedelta(0)  # crash recovery
-    started = time.monotonic()
+    started = _untaken_checked_at = time.monotonic()
     try:
         while True:
             _sweeping.add(task)
@@ -2387,7 +2472,7 @@ def _reset_for_testing() -> None:
     global _max_retry_backoff_seconds, _retry_stale_seconds, _retry_loop_enabled
     global _claim_strategy, _claim_lease_seconds, _claim_batch_size, _claim_owner
     global _owned_resources, _shut_down, _store_full_warned_at, _store_full_suppressed
-    global _warned_late_start, _unready_sweeps, _missing_schema_reported
+    global _warned_late_start, _unready_sweeps, _missing_schema_reported, _renamed_listeners
     _cancel_retry_task()
     _stop_requested.clear()
     _shut_down = False
@@ -2409,6 +2494,8 @@ def _reset_for_testing() -> None:
     _warned_late_start = False
     _unready_sweeps = 0
     _missing_schema_reported = False
+    _renamed_listeners = {}
+    _untaken_reported.clear()
     with _inflight_lock:
         _inflight_ids.clear()
     _swept_dead_letters.clear()

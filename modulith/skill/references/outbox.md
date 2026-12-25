@@ -178,6 +178,12 @@ More rules that follow from this:
 - A listener that raises `asyncio.CancelledError` (a client library closed under it, say) has failed like any other.
 - A process that dies mid-delivery holds its row until its claim lease ends (`claim_lease_seconds`, 60); the next sweep then delivers it again.
 - Each row is one (event, listener) pair, so one failing listener never blocks or repeats the others.
+- A row names its listener by Python path. When you rename or move a listener, map the old path to the new one in the same change, or the events saved before the deploy find no listener:
+
+  ```toml
+  [tool.modulith.outbox_options.renamed_listeners]
+  "myapp.payments.charge" = "myapp.payments.charge_card"
+  ```
 
 ## The `modulith outbox` commands
 

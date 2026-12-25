@@ -782,6 +782,7 @@ matching `outbox.configure()` keyword arguments:
 | `retry_stale_seconds` | positive finite number |
 | `max_retry_backoff_seconds` | positive finite number |
 | `completion_mode` | `"update"`, `"delete"` or `"archive"` |
+| `renamed_listeners` | table of old listener id to new one, for [a renamed listener](DEPLOYMENT.md#renaming-or-moving-a-listener) |
 
 Three more keys are not `configure()` settings: they apply to the engine the
 runtime builds from `outbox_url`. `pool_size` (positive integer) and

@@ -15,7 +15,7 @@ This guide covers scaling modupy from a single-process monolith to a distributed
 **Contents**
 
 - [Single-Process Monolith (Default)](#single-process-monolith-default)
-- [Durable Single-Process (Outbox Pattern)](#durable-single-process-outbox-pattern), with [Reference: outbox details](#reference-outbox-details) and [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock)
+- [Durable Single-Process (Outbox Pattern)](#durable-single-process-outbox-pattern), with [Renaming or moving a listener](#renaming-or-moving-a-listener), [Reference: outbox details](#reference-outbox-details) and [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock)
 - [Process-Per-Module Topology](#process-per-module-topology)
   - [Default Broker: `shm`](#default-broker-shm)
   - [A. SQLite Database Broker (Zero Infrastructure)](#a-sqlite-database-broker-zero-infrastructure)
@@ -116,8 +116,9 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 - The settings in `[tool.modulith.outbox_options]` apply to that store:
   `claim_strategy`, `claim_lease_seconds`, `claim_batch_size`,
   `dead_letter_after_attempts`, `retry_interval_seconds`,
-  `retry_stale_seconds`, `max_retry_backoff_seconds` and `completion_mode`
-  (`update`, `delete` or `archive`). For `claim_strategy = "advisory_lock"`, see
+  `retry_stale_seconds`, `max_retry_backoff_seconds`, `completion_mode`
+  (`update`, `delete` or `archive`) and `renamed_listeners` (see
+  [Renaming or moving a listener](#renaming-or-moving-a-listener)). For `claim_strategy = "advisory_lock"`, see
   [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock).
 - `pool_size` and `max_overflow` in the same table size that engine's
   connection pool; see
@@ -347,6 +348,34 @@ imports via `[tool.modulith]` — calls `outbox.configure()` at import time. An
 app that wires the outbox only inside a FastAPI lifespan gets "no outbox store"
 from the CLI even while the server is up, and the message names the remedy;
 inspect that outbox through the running app, or set `outbox_url`.
+
+### Renaming or moving a listener
+
+An outbox row names its listener by its Python path. After a deploy that
+renames a listener, or moves it to another module, the rows saved before it
+still carry the old path, and so do the ones that old processes save during a
+rolling deploy. Ship the new name together with a line that maps the old one to
+it, both in quotes:
+
+```toml
+[tool.modulith.outbox_options.renamed_listeners]
+"myapp.payments.charge" = "myapp.payments.charge_card"
+```
+
+Remove the line once no row carries the old name any more. If you deployed
+without it, nothing is lost:
+
+- **One process:** the rows fail with `no registered listener
+  'myapp.payments.charge'` and become dead letters after ten attempts. Add the
+  line, deploy, and run `modulith outbox dead-letter --retry-all`.
+- **`topology = "processes"`:** a worker cannot tell such a row from one that a
+  sibling owns, so none touches it. After ten minutes each worker logs one
+  WARNING, `N saved event(s) for listener myapp.payments.charge have waited
+  ...`. Add the line and deploy: the rows are delivered at the next start.
+
+If you removed a listener on purpose, its rows stay in `event_publications`, as
+dead letters or, with several processes, as incomplete rows, until you delete
+them.
 
 ### Reference: outbox details
 

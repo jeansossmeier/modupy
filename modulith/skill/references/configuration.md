@@ -120,6 +120,7 @@ Applied to the store modupy builds from `outbox_url`. An application that calls 
 | `claim_lease_seconds` | `60` | number > 0, at most `86400`; renewed while the listener runs, for at most ten leases |
 | `claim_batch_size` | `100` | integer > 0 |
 | `completion_mode` | `"update"` | `"update"` keeps delivered rows, `"delete"` removes them, `"archive"` moves them |
+| `renamed_listeners` | none | table, `"myapp.old.listener" = "myapp.new.listener"`, both in quotes: events saved for the old name go to the new one |
 | `pool_size` | `5` | integer > 0: connections the outbox engine keeps open, per process |
 | `max_overflow` | `10` | integer of 0 or more: connections it may add under load |
 | `sqlite_wal` | `false` | `true` or `false`; SQLite only, ignored elsewhere |

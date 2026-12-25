@@ -621,6 +621,7 @@ When the runtime binds the store from `outbox_url`, it validates these keys and 
 | `retry_interval_seconds` | 30 | pause between sweeps |
 | `retry_stale_seconds` | 30 | minimum age of a record before the retry loop picks it up |
 | `max_retry_backoff_seconds` | 300 | cap on the backoff between attempts at one record |
+| `renamed_listeners` | none | table of old listener id to new listener id: records saved for a listener that was since renamed or moved go to the new one ([§7.4](#74-the-retry-loop)) |
 | `pool_size`, `max_overflow` | SQLAlchemy's 5 and 10 | connections the engine built from `outbox_url` keeps open, and may add under load |
 | `sqlite_wal` | unset | `true` puts a SQLite `outbox_url` database in WAL journal mode; any other database ignores it |
 
@@ -641,6 +642,8 @@ How a sweep finds its records depends on `claim_strategy`:
 - **`none`** — the sweeper reads candidates with `find_incomplete(older_than=...)` and dispatches them with no coordination. Two sweepers can dispatch the same record, which is why listeners must be idempotent; `outbox.configure()` logs a warning when it is chosen.
 
 A store without the matching capability falls back to the `find_incomplete` path.
+
+A record belongs to the process that registers its listener, under the record's own listener id or the one `renamed_listeners` maps it to. A record whose listener nobody registers is charged and dead-lettered like a failure when one process hosts every module. A process-per-module worker cannot tell it from a sibling's, so it never charges it: it leaves the record incomplete, and logs one WARNING per listener when such records have waited `max_retry_backoff_seconds` plus ten retry intervals with no process claiming any.
 
 Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
 

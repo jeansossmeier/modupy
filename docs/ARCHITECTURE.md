@@ -156,6 +156,7 @@ check:
 | `retry_stale_seconds` | `30` | finite number > 0 |
 | `max_retry_backoff_seconds` | `300` | finite number > 0 |
 | `completion_mode` | `"update"` | `"update"`, `"delete"`, `"archive"` (§7.3) |
+| `renamed_listeners` | none | table of old listener id to new listener id (§7.2) |
 
 Three more keys are validated too but are not `configure()` settings:
 `bind_configured_outbox` applies them to the engine it builds. `pool_size`
@@ -531,6 +532,16 @@ A background retry loop drives redelivery:
   cancels a sweep releases the row being delivered at once, and leaves only
   the unreached rows leased. Rows the sweep had already delivered, failed or
   released are not leased.
+- A row belongs to the process that registers its listener, under the id the
+  row carries or the one `renamed_listeners` replaces it with. What happens to
+  a row nobody registers depends on what the process can know. A single process
+  has every listener, so it charges the row and dead-letters it, and the
+  message lists the event's listeners and the setting to write. A
+  process-per-module worker cannot see what its siblings register: it leaves
+  the row untouched, and logs one WARNING per listener once the row has waited
+  for `max_retry_backoff_seconds` plus ten intervals (600 s) and no process
+  has claimed any row of that listener meanwhile. The row is delivered once
+  the setting names its new listener.
 - A delivery cut off mid-listener counts as a failed attempt. The claim
   marks a row's dispatch as started (`dispatch_started`, migration `0007`)
   just before its listener runs, and the next claim of a lapsed row with

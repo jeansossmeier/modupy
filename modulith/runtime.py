@@ -565,8 +565,8 @@ class Runtime:
         ``configure()`` that raises leaves no store or engine behind. The
         serializer admits only the event types of this process's local
         listeners on ``bus`` (default: the installed bus), the only rows it
-        may deserialize. The claim, retry,
-        dead-letter and completion settings of ``outbox_options`` are applied
+        may deserialize. The claim, retry, dead-letter, completion and
+        renaming settings of ``outbox_options`` are applied
         by the same ``configure()`` call that
         binds the store, so no after-commit dispatch runs without them. That
         call also starts the retry loop when an event loop is running
@@ -590,7 +590,7 @@ class Runtime:
         cfg = self._config
         if cfg is None or cfg.outbox == "memory" or not cfg.outbox_url:
             return
-        tuning = {
+        tuning: dict[str, Any] = {
             key: cfg.outbox_options[key]
             for key in (
                 "claim_strategy",
@@ -601,10 +601,11 @@ class Runtime:
                 "retry_stale_seconds",
                 "max_retry_backoff_seconds",
                 "completion_mode",
+                "renamed_listeners",
             )
             if key in cfg.outbox_options
         }
-        pool = {
+        pool: dict[str, Any] = {
             key: cfg.outbox_options[key]
             for key in ("pool_size", "max_overflow")
             if key in cfg.outbox_options

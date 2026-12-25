@@ -351,9 +351,11 @@ The tuning knobs live in `[tool.modulith.outbox_options]`, and the runtime
 validates these keys and forwards them to `outbox.configure()` when it binds the
 store from `outbox_url`: `claim_strategy`, `claim_lease_seconds`,
 `claim_batch_size`, `dead_letter_after_attempts`, `retry_interval_seconds`,
-`retry_stale_seconds`, `max_retry_backoff_seconds` and `completion_mode`
+`retry_stale_seconds`, `max_retry_backoff_seconds`, `completion_mode`
 (`"update"` keeps history visible; `"delete"` and `"archive"` are the
-alternatives). `pool_size` and `max_overflow` size the connection pool of the
+alternatives) and `renamed_listeners`, which delivers the events saved for a
+listener you have since
+[renamed or moved](docs/DEPLOYMENT.md#renaming-or-moving-a-listener). `pool_size` and `max_overflow` size the connection pool of the
 engine it builds. `sqlite_wal = true` switches a SQLite `outbox_url` database to
 WAL journal mode, so readers no longer block a commit. It is off by default, is
 ignored for other databases, persists in the database file, and cannot be used
