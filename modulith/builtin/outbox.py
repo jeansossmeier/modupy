@@ -784,7 +784,7 @@ async def _persist_broker_payload(event: Any, target: str, payload: bytes) -> Ev
         _ensure_retry_loop()
     fqcn = f"{type(event).__module__}.{type(event).__qualname__}"
     carrier = _publish_trace_context()
-    publisher = _rt._runtime.publisher_modules()
+    publisher = _rt._runtime.publisher_modules(event_type=type(event))
     if publisher is not None:
         # Any worker may send this row, so the publisher's modules must travel
         # with it. EventPublication has no column for it; every store keeps the

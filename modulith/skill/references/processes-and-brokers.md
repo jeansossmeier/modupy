@@ -136,8 +136,10 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
 
 ## How an event crosses processes
 
-1. **An event with no listener in the publishing process goes to the broker automatically.** `orders` publishes `OrderCreated`; only `payments` and `inventory` listen; nothing to mark.
-2. **An event the publishing module also listens to stays in that process, unless it is marked `@externalized`.** Without the mark, the other modules' listeners never run and nothing warns.
+1. **An event another process listens to goes to the broker automatically**, whether or not the publishing module listens to it too. `orders` publishes `OrderCreated`; `payments` and `inventory` listen; nothing to mark. The publishing module's own listeners run once only.
+2. **An event only the publishing worker listens to stays in memory.** `modulith run` knows every module's listeners, and each worker asks the broker for subscribers outside the application (such as an extracted service) every 5 seconds. A worker started without `modulith run` (by hand, from a Kubernetes manifest, an extracted service) cannot know who else listens, so it sends every event.
+
+   `@externalized` sends an event whoever listens, and `target=` names its destination. In one process it does nothing:
 
    ```python
    # myapp/contracts/events.py
@@ -146,14 +148,12 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
    from modulith import event, externalized
 
 
-   @externalized  # orders listens to it too, so send it to the other workers explicitly
+   @externalized(target="redis-streams:orders.created")  # a destination another system reads
    @event
    @dataclass(frozen=True)
    class OrderCreated:
        order_id: str
    ```
-
-   In one process `@externalized` does nothing, so it is safe to add early. The publishing module's own listeners still run once only.
 3. **Each module consumes in its own group**, `modulith-<module>` (for example `modulith-payments`). Replicas of a module share the group, so one of them handles each event.
 4. **Events travel as JSON.** Fields may be `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, a nested dataclass, a `list`, `tuple`, `set`, `frozenset` or `dict` of those. Anything else makes `publish()` raise `TypeError: cannot JSON-serialize Customer in event payload`. A payload over `max_payload_bytes` (16 MiB) is refused with a `ConfigurationError`.
 5. **Delivery is asynchronous and at least once.** `publish()` returns once the broker has the event, before any other module handled it, so a read right after a write can find the old state. Listeners must be safe to run twice.
@@ -297,7 +297,6 @@ The proxy serves three endpoints on the public port:
 | Mounting a module at `/api/orders` in `main.py` | under the process topology it is `/orders` | mount every module at `/<module>` |
 | Keeping state in a module-level `dict` | each process and each replica has its own copy | the database |
 | Calling another module's function to read its in-memory state | the call runs in the caller's process, on an empty copy | read from the database, or listen to an event |
-| A module listening to an event it publishes itself, unmarked | the event never leaves that worker | `@externalized` on the event |
 | `broker = "memory"` with `topology = "processes"` | refused at startup | leave `broker` unset for `shm`, or name a real broker |
 | An event field holding a model object or a custom class | `publish()` raises `TypeError: cannot JSON-serialize ...` across processes, while it worked in one | use plain values, dataclasses, enums, UUIDs, dates |
 | Asserting on another module's state right after the HTTP call | the event has not been handled yet | poll, or wait for the resulting event |

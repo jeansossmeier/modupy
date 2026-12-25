@@ -354,9 +354,9 @@ from modulith import event, listener, publish, configure
 
 Applications adopting the process-per-module topology (Part IX) use a fifth name:
 
-**`@externalized`** — marks an event as *externalized*: routed to the configured
-broker so workers in other processes can consume it, even when it also has local
-listeners (fan-out). The publishing module's own listeners run once, in the
+**`@externalized`** — marks an event as *externalized*: always routed to the
+configured broker, even when nothing outside the publishing process is known to
+consume it. The publishing module's own listeners run once, in the
 publishing process: the broker copy names that module in a `publisher_module`
 header, and consumers skip its listeners.
 `@externalized(target="scheme:destination")` overrides the destination per event. Single-process applications never need it — the four
@@ -762,35 +762,31 @@ The supervisor ([§9.3](#93-the-supervisor)) sets both variables for every worke
   import registered it, including a module package an entry-point plugin
   imports during bootstrap. Two shapes are not owned by a single module:
   - Listeners registered outside any module import (plugins, hooks) are
-    untagged. They are local in every worker, so a non-externalized event
-    they handle is never routed to the broker by a one-module worker, and a
-    listener for that event in another worker does not receive it. A worker
-    that several modules share (`own_process`) counts an untagged listener
-    as its first module's, so only that module's consumer group subscribes
-    to the event. Such a worker routes an event its own modules listen to
-    only when `modulith run` lists it as consumed by a module in another
-    worker (every event, when started without that list), and an untagged
-    listener puts no event on that list.
+    untagged. They are local in every worker, and run in the one that
+    publishes their event: the broker copy names them, so no other worker
+    runs them again. A worker that several modules share (`own_process`)
+    counts an untagged listener as its first module's, so only that
+    module's consumer group subscribes to the event. An untagged listener
+    does not make `modulith run` count its event as consumed in another
+    worker.
   - A listener in a plain, non-package file (`app/shared.py`) or in a
     namespace folder without `__init__.py` (`app/common/audit.py`) belongs
     to the module package whose import first loads that file in each
     process: the innermost module package on the import stack at that
     moment. Each worker decides this on its own. If two modules each import
     the file directly, both workers own it, so an event delivered through
-    the broker runs it once in each. A worker whose own module imports the
+    the broker runs it once in each, or not at all once the publishing
+    worker ran it. A worker whose own module imports the
     file after a sibling's import loaded it (`from app import orders` first)
     does not run it. If the application package's own `__init__.py` or the
     contracts package loads the file first, no module owns it: it is
-    untagged like a plugin listener, runs in every worker, and the
-    non-externalized events it handles are never routed. Because a module's
-    ownership of it can differ between workers, `modulith run` lists the
-    event of a module-owned one as consumed in every worker, so a worker that
-    several modules share routes it. To run such a
+    untagged like a plugin listener. Because a module's ownership of it can
+    differ between workers, `modulith run` lists the event of a module-owned
+    one as consumed in every worker, so a worker routes it. To run such a
     listener in exactly one module's worker, define it inside that module
     package.
 
-  Keep listeners inside module packages, and mark an event `@externalized`
-  when modules in other workers handle it
+  Keep listeners inside module packages
 - Routes this module's cross-module *publishes* out through the broker, and
   (via the lifespan) starts a `BrokerConsumer` that subscribes to the streams
   for the events this module's listeners consume, deserializes each via its
@@ -799,16 +795,18 @@ The supervisor ([§9.3](#93-the-supervisor)) sets both variables for every worke
 
 Standard uvicorn machinery from there — workers, reload, signals, graceful shutdown.
 
-**Externalized events.** An event crosses to the broker when it has no local
-listener (a cross-module event whose only consumer lives in another worker —
-routed automatically under the default scheme), or when it carries an explicit
+**Externalized events.** An event crosses to the broker under the default scheme
+when a consumer outside the publishing worker may listen to it: always when it
+has no local listener, and with one unless `modulith run` told the worker that
+only modules it hosts consume the event and the broker shows no subscriber
+outside the application. It also crosses when it carries an explicit
 externalization signal:
 
 ```python
 from dataclasses import dataclass
 from modulith import event, externalized
 
-@externalized                       # fan-out: local listeners AND remote workers
+@externalized                       # sent whoever listens
 @event
 @dataclass(frozen=True)
 class OrderPlaced:

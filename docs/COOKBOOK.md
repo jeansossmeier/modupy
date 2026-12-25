@@ -805,12 +805,12 @@ reports = 4            # the reports module gets 4 worker processes
 ```
 
 Cross-module events now have to leave the process, and they need no marker to
-do it. An event with no listener in the publishing process routes to the broker
-under the default target `{broker}:{event-fqn}`: the `OrderPlaced` that `orders`
-publishes and only `inventory` consumes reaches the `inventory` worker as is.
-`@externalized` covers the two cases that rule misses. Marked events go to the
-broker **in addition to** any local listeners (fan-out across processes), and
-`target=` pins the destination. The publishing module's own listeners run once,
+do it. The `OrderPlaced` that `orders` publishes and `inventory` consumes goes
+to the broker under the default target `{broker}:{event-fqn}` and reaches the
+`inventory` worker as is, whether or not `orders` listens to it too. An event
+that only the publishing module listens to stays in memory. `@externalized`
+sends an event to the broker whoever listens, and `target=` pins the
+destination. The publishing module's own listeners run once,
 in the publishing worker; the broker copy carries a `publisher_module` header so
 that module's workers (including other replicas) skip it, and only other
 modules' workers run their listeners from it:
@@ -819,7 +819,7 @@ modules' workers run their listeners from it:
 from dataclasses import dataclass
 from modulith import event, externalized
 
-@externalized                                  # local listeners AND remote workers; target {broker}:{event-fqn}
+@externalized                                  # always sent; target {broker}:{event-fqn}
 @event
 @dataclass(frozen=True)
 class OrderPlaced:
@@ -840,7 +840,7 @@ flowchart LR
     P["publish(event)"] --> L{"Listener in the<br>publishing process?"}
     L -->|"yes"| R["Run the local<br>listeners"]
     L -->|"no"| B["Send to the broker"]
-    R --> X{"Marked @externalized<br>or plugin-routed?"}
+    R --> X{"Another process listens,<br>or marked @externalized,<br>or plugin-routed?"}
     X -->|"yes"| B
     X -->|"no"| D["Stays in<br>this process"]
     B --> W["Listeners in<br>other workers"]
@@ -931,23 +931,22 @@ crashes.
 Each module keeps its own consumer group, `modulith-<module>`, wherever it runs,
 so moving a module in or out of `own_process` does not orphan its undelivered
 messages. The shared worker runs one consumer per module and reports ready only
-while all of them are. It cannot tell which of its modules published an event,
-so before starting the workers `modulith run` works out which event types a
-module in another process listens to, and the shared worker sends those to the
-broker as well, whether or not one of its own modules listens: a module in
-another process receives them without `@externalized` (one that cannot be
-JSON-serialized stays with the shared worker's listeners, with a WARNING), and
-the shared worker's consumers skip the copy, because its `publisher_module`
-header names every module the worker hosts. An event only its own modules
+while all of them are. Like any worker it sends the events a module in another
+process listens to to the broker as well, whether or not one of its own modules
+listens (one that cannot be JSON-serialized stays with the shared worker's
+listeners, with a WARNING), and its consumers skip the copy, because its
+`publisher_module` header names every module the worker hosts. An event only its
+own modules
 listen to stays in memory, as in a single process, so a broker that is down,
 or an event over its `max_payload_bytes`, does not fail its publish. The
 exception is a `publish()` outside a transaction during which one of its
 modules' listeners fails: the shared worker then sends a copy that leaves that
 module out of the header, so that module's consumer retries the listener from
 it, as it would in a worker of its own; a transactional publish needs no such
-retry, since the outbox retries each listener's own row. A shared worker you
+retry, since the outbox retries each listener's own row. A worker you
 start yourself, without `modulith run`, sends every event it publishes to the
-broker, since it cannot know that no module elsewhere listens. The shared
+broker, since it cannot know that no module elsewhere listens
+([ARCHITECTURE.md](ARCHITECTURE.md) §8.1 names the setting that tells it). The shared
 worker serves one OpenAPI schema for all its modules, under the first module's
 prefix (`/billing/docs` for `billing` and `orders`). It runs as many replicas as
 the largest `[tool.modulith.workers]` count among its modules.
@@ -1352,7 +1351,11 @@ topology `@externalized` is an inert marker and nothing is sent. Registering a
 `Broker` covers only the sending side: for the workers to receive these events,
 set `broker = "my-scheme"` and register a consumer factory for the same scheme
 through `modulith_register_consumers`; it turns a `ConsumerSpec` into a
-`Consumer`. A worked example of the sending side ships in
+`Consumer`. Give the broker an
+`async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]`,
+the consumer groups subscribed to each target, when it can tell: a worker uses
+it to keep an event that nobody outside the application listens to in memory,
+and sends every event to a broker without it. A worked example of the sending side ships in
 [`examples/redis_streams_broker.py`](../examples/redis_streams_broker.py).
 The complete extension contract — all 13 hookspecs and 5 protocols — is in
 [ARCHITECTURE.md §5](ARCHITECTURE.md#5-the-plugin-contract) and

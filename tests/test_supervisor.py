@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import json
 import logging
 import os
 import re
@@ -212,60 +213,72 @@ def test_derive_specs_marks_only_the_modules_own_process_splits_out(make_fake_ap
     assert [s.own_process for s in unset] == [False, False, False]
 
 
-def test_derive_specs_tells_the_shared_worker_which_events_a_module_elsewhere_consumes() -> None:
+@pytest.mark.parametrize("own_process", [None, ["agent", "shipping"]])
+def test_derive_specs_tells_every_worker_which_modules_consume_each_event(own_process) -> None:
+    consumers = {
+        "fakeapp.orders.OrderPlaced": ["agent", "billing"],
+        "fakeapp.orders.Shipped": ["shipping"],
+    }
+    modules = ["agent", "billing", "orders", "shipping"]
     specs = derive_specs_from_config(
         {
             "package": "fakeapp",
-            "modules": ["agent", "billing", "orders", "shipping"],
-            "own_process": ["agent", "shipping"],
+            "modules": modules,
+            "own_process": own_process,
             "env": {"UVICORN_LOG_LEVEL": "info"},
-            "consumers": {
-                "fakeapp.orders.OrderPlaced": ["agent", "billing"],
-                "fakeapp.orders.Invoiced": ["billing", "orders"],
-                "fakeapp.orders.Shipped": ["shipping"],
-            },
+            "consumers": consumers,
         }
     )
 
-    # Every worker gets the list: the others check it covers their listeners.
-    assert [s.module_name for s in specs] == ["agent", "billing,orders", "shipping"]
-    assert all(
-        s.env
-        == {
-            "UVICORN_LOG_LEVEL": "info",
-            "MODULITH_REMOTE_EVENT_TYPES": "fakeapp.orders.OrderPlaced,fakeapp.orders.Shipped",
-        }
-        for s in specs
-    )
+    assert len(specs) == (4 if own_process is None else 3)
+    for spec in specs:
+        env = dict(spec.env or {})
+        known = json.loads(env.pop("MODULITH_EVENT_CONSUMERS"))
+        assert known == {"modules": modules, "consumers": consumers}
+        assert env == {"UVICORN_LOG_LEVEL": "info"}
 
 
-def test_derive_specs_gives_no_remote_event_list_when_the_shared_worker_hosts_one_module() -> None:
-    """A worker hosting one module routes as any such worker does, without the list."""
-    specs = derive_specs_from_config(
+def test_an_isolated_worker_still_learns_what_the_modules_left_out_consume() -> None:
+    consumers = {"fakeapp.orders.OrderPlaced": ["billing", "orders"]}
+
+    (spec,) = derive_specs_from_config(
         {
             "package": "fakeapp",
-            "modules": ["agent", "orders"],
-            "own_process": ["agent"],
-            "consumers": {"fakeapp.orders.OrderPlaced": ["agent", "orders"]},
+            "modules": ["billing", "orders"],
+            "isolate": ["orders"],
+            "consumers": consumers,
         }
     )
 
-    assert [s.env for s in specs] == [None, None]
+    assert json.loads((spec.env or {})["MODULITH_EVENT_CONSUMERS"]) == {
+        "modules": ["billing", "orders"],
+        "consumers": consumers,
+    }
 
 
-def test_a_worker_never_inherits_a_remote_event_list_from_the_supervisor(monkeypatch) -> None:
-    """Without the list the supervisor built for it, a shared worker sends every event."""
+def test_derive_specs_leaves_out_a_consumer_list_too_long_for_an_environment_variable() -> None:
+    """Such a worker sends every event; with the list it could not start at all."""
+    consumers = {f"fakeapp.orders.{'Event' * 20}{n}": ["orders"] for n in range(1000)}
+
+    (spec,) = derive_specs_from_config(
+        {"package": "fakeapp", "modules": ["orders"], "consumers": consumers}
+    )
+
+    assert spec.env is None
+
+
+@pytest.mark.parametrize("name", ["MODULITH_REMOTE_EVENT_TYPES", "MODULITH_EVENT_CONSUMERS"])
+def test_a_worker_never_inherits_an_event_list_from_the_supervisor(monkeypatch, name: str) -> None:
+    """Without the list the supervisor built for it, a worker sends every event."""
     from modulith.supervisor import _build_worker_env
 
-    monkeypatch.setenv("MODULITH_REMOTE_EVENT_TYPES", "fakeapp.orders.OrderPlaced")
+    monkeypatch.setenv(name, "fakeapp.orders.OrderPlaced")
 
     unset = _build_worker_env(WorkerSpec("billing,orders", "fakeapp", 9001))
-    given = _build_worker_env(
-        WorkerSpec("billing,orders", "fakeapp", 9001, env={"MODULITH_REMOTE_EVENT_TYPES": ""})
-    )
+    given = _build_worker_env(WorkerSpec("billing,orders", "fakeapp", 9001, env={name: ""}))
 
-    assert "MODULITH_REMOTE_EVENT_TYPES" not in unset
-    assert given["MODULITH_REMOTE_EVENT_TYPES"] == ""
+    assert name not in unset
+    assert given[name] == ""
 
 
 def test_rules_from_specs_carry_the_own_process_mark_to_each_prefix() -> None:

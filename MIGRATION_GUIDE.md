@@ -476,15 +476,15 @@ SQLAlchemy/network URLs.
 
 The supervisor spawns workers. The reverse proxy routes requests by
 URL prefix. Cross-module events flow through the configured broker: an event
-whose consumer lives in another worker routes to the broker automatically. The
-one exception is fan-out: an event consumed *both* by a local listener *and* by
-a remote worker must be marked `@externalized` (from `modulith`), or
-`@externalized(target="scheme:destination")` to pin a destination:
+whose consumer lives in another worker routes to the broker automatically,
+whether or not the publishing module listens to it too. Mark an event
+`@externalized(target="scheme:destination")` (from `modulith`) to pin its
+destination, or plain `@externalized` to send it whoever listens:
 
 ```python
 from modulith import event, externalized
 
-@externalized          # local listeners still run; remote workers also consume
+@externalized(target="redis-streams:orders.placed")
 @event
 @dataclass(frozen=True)
 class OrderPlaced:
@@ -507,15 +507,15 @@ A worker runs only the listeners owned by its own module package. Two
 listener shapes behave differently:
 
 - A listener registered outside any module import (a plugin or hook) is
-  local in every worker. A non-externalized event it handles is then never
-  routed to the broker, so a listener for that event in another worker
-  does not receive it.
+  local in every worker. It runs in the worker that publishes its event, and
+  not again in the others when that event also crosses the broker.
 - A listener in a plain, non-package file such as `myapp/shared.py`, or in
   a namespace folder without `__init__.py` such as `myapp/common/`, belongs
   to the module package whose import first loads that file in each process:
   the innermost module package on the import stack at that moment. Each
   worker decides this on its own, so if two modules each import the file
-  directly, both workers run the listener, once each per broker delivery.
+  directly, both workers run the listener, once each per broker delivery
+  (once in all when one of them published the event).
   If your module imports a sibling (`from myapp import orders`) whose import
   loads the file first, your module's own later import of the file does not
   make your worker run it. If your application package's `__init__.py` or
@@ -524,8 +524,7 @@ listener shapes behave differently:
   listener in exactly one module's worker, define it inside that module
   package.
 
-Keep listeners inside module packages, and mark an event `@externalized`
-when modules in other workers handle it.
+Keep listeners inside module packages.
 
 If you have direct cross-module function calls remaining, they will
 break here — that's the cliff that `modulith doctor` was warning about.

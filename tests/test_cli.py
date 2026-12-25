@@ -970,15 +970,18 @@ def test_run_tells_the_shared_worker_which_events_a_module_elsewhere_consumes(
     result = runner.invoke(app, ["run", "fakeapp:app", "--topology", "processes"])
 
     assert result.exit_code == 0, result.output
-    envs = {s.module_name: s.env or {} for s in captured["specs"]}
-    assert envs["billing,orders"]["MODULITH_REMOTE_EVENT_TYPES"] == (
-        "fakeapp.contracts.Noted,fakeapp.contracts.ShipmentBooked"
-    )
-    # agent gets the same list, to check that it covers agent's listeners.
-    assert (
-        envs["agent"]["MODULITH_REMOTE_EVENT_TYPES"]
-        == (envs["billing,orders"]["MODULITH_REMOTE_EVENT_TYPES"])
-    )
+    known = {
+        s.module_name: json.loads(s.env["MODULITH_EVENT_CONSUMERS"]) for s in captured["specs"]
+    }
+    assert known["billing,orders"] == {
+        "modules": ["agent", "billing", "orders"],
+        "consumers": {
+            "fakeapp.contracts.Noted": ["agent", "billing", "orders"],
+            "fakeapp.contracts.OrderPlaced": ["billing", "orders"],
+            "fakeapp.contracts.ShipmentBooked": ["agent"],
+        },
+    }
+    assert known["agent"] == known["billing,orders"]
 
 
 def test_run_processes_topology_passes_the_worker_liveness_timeout(

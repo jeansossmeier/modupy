@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import logging
 import os
 import secrets
@@ -322,12 +323,14 @@ def _build_worker_env(spec: WorkerSpec) -> dict[str, str]:
 
     ``FORWARDED_ALLOW_IPS`` is dropped from the inherited environment so
     workers trust forwarded headers only from the local proxy at 127.0.0.1.
-    So is ``MODULITH_REMOTE_EVENT_TYPES``, which only ``spec.env`` may set
-    (see ``derive_specs_from_config``): without it a shared worker sends every
-    event to the broker rather than trust a list made for another layout.
+    So are ``MODULITH_EVENT_CONSUMERS`` and ``MODULITH_REMOTE_EVENT_TYPES``,
+    which only ``spec.env`` may set (see ``derive_specs_from_config``): without
+    them a worker sends every event to the broker rather than trust a list
+    made for another layout.
     """
     env = dict(os.environ)
     env.pop("FORWARDED_ALLOW_IPS", None)
+    env.pop("MODULITH_EVENT_CONSUMERS", None)
     env.pop("MODULITH_REMOTE_EVENT_TYPES", None)
     if spec.env:
         for key, value in spec.env.items():
@@ -1439,6 +1442,10 @@ def discover_module_names(package: str, contracts_module: str = "contracts") -> 
     return sorted(m.name for m in module_infos if m.name != contracts_module)
 
 
+# Windows allows 32767 characters for one environment variable, name included.
+_MAX_ENV_VALUE_CHARS = 32_000
+
+
 def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
     """Read application config, discover modules, build one WorkerSpec each.
 
@@ -1456,10 +1463,10 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
         (optional; without it each module gets its own worker)
       - ``consumers`` — ``{event type: [module names]}``, the modules whose
         listeners consume each fully-qualified event type, as
-        ``modulith._inspect`` reports them (optional). When the shared worker
-        hosts several modules, every worker's ``MODULITH_REMOTE_EVENT_TYPES``
-        then lists the types a module outside it consumes; without it, that
-        worker sends every event to the broker
+        ``modulith._inspect`` reports them (optional). Every worker gets it as
+        ``MODULITH_EVENT_CONSUMERS`` and keeps the events that only its own
+        modules consume in memory; without it, a worker sends every event to
+        the broker
 
     Every ``workers`` key other than ``default`` and every ``isolate`` and
     ``own_process`` entry must name a discovered, non-contract module; anything else raises
@@ -1517,6 +1524,14 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
                 f"of package {package!r}; discovered modules: {', '.join(names) or 'none'}"
             )
 
+    worker_env = dict(config.get("env") or {})
+    if config.get("consumers") is not None:
+        known = json.dumps({"modules": names, "consumers": config["consumers"]})
+        # A worker without it sends every event, which is safe; one whose
+        # environment is over the operating system's limit does not start.
+        if len(known) <= _MAX_ENV_VALUE_CHARS:
+            worker_env["MODULITH_EVENT_CONSUMERS"] = known
+
     if isolate:
         wanted = set(isolate)
         names = [n for n in names if n in wanted]
@@ -1527,8 +1542,6 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
     default_count = int(workers.get("default", 1))
     if default_count < 1:
         raise ValueError(f"[tool.modulith.workers] default must be >= 1, got {default_count}")
-    worker_env = dict(config.get("env") or {})
-    consumers: dict[str, list[str]] | None = config.get("consumers")
 
     groups: list[list[str]] = []
     shared: list[str] = []
@@ -1540,12 +1553,6 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
                 groups.append(shared)
             shared.append(name)
 
-    # A worker hosting one module routes as any such worker does, without it.
-    remote = (
-        ",".join(sorted(t for t, modules in consumers.items() if set(modules) - set(shared)))
-        if consumers is not None and len(shared) > 1
-        else None
-    )
     specs: list[WorkerSpec] = []
     port = int(config.get("worker_port_base") or 9001)
     for group in groups:
@@ -1568,16 +1575,13 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
                 f"module {name!r} starts at worker port {port} with {count} replicas, "
                 "which runs past port 65535; lower worker_port_base or the replica counts"
             )
-        env = worker_env.copy()
-        if remote is not None:
-            env["MODULITH_REMOTE_EVENT_TYPES"] = remote
         specs.append(
             WorkerSpec(
                 module_name=name,
                 package=package,
                 port=port,
                 worker_count=count,
-                env=env or None,
+                env=worker_env.copy() or None,
                 # Naming every module leaves no shared worker, which is the
                 # layout without own_process, readiness included.
                 own_process=bool(shared) and group is not shared,

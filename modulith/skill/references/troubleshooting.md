@@ -52,7 +52,7 @@ Work down the list; stop at the first cause that matches.
    modulith outbox dead-letter
    ```
 
-6. **Under the process topology, the publishing module also listens to that event.** The event then stays in the publisher's worker and nothing warns. Mark the event `@externalized` ([processes-and-brokers.md](processes-and-brokers.md)).
+6. **Under the process topology, the event has no JSON form and the publishing module listens to it too.** It then stays in the publisher's worker, which logs `cannot be sent to the broker` once. Give it plain fields ([processes-and-brokers.md](processes-and-brokers.md)).
 7. **Under the process topology, the listener's worker is down, or the delivery failed five times.** Read the supervisor's output for `[payments]` lines, then:
 
    ```bash

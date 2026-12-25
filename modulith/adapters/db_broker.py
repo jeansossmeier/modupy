@@ -2489,6 +2489,27 @@ class DatabaseBroker:
         return result
 
     @_on_owning_loop
+    async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+        """The groups subscribed to each of ``targets`` that has any."""
+        await self._ensure_schema()
+        from sqlalchemy import select
+
+        _, subscription, _ = broker_schema()
+
+        async def op(conn: Any) -> dict[str, set[str]]:
+            groups: dict[str, set[str]] = {}
+            for target, group in await conn.execute(
+                select(subscription.c.target, subscription.c.consumer_group).where(
+                    subscription.c.target.in_(targets)
+                )
+            ):
+                groups.setdefault(str(target), set()).add(str(group))
+            return groups
+
+        result: dict[str, set[str]] = await self._write(op)
+        return result
+
+    @_on_owning_loop
     async def active_groups(self, *, within_seconds: float) -> set[str]:
         """Groups whose subscription rows were refreshed within ``within_seconds``.
 
