@@ -157,7 +157,7 @@ Copies this skill to `<skills directory>/modupy`.
 | `--user` | off | writes the same two under the home directory, for every project |
 | `--dir PATH` | none | writes `PATH/modupy` only; repeatable; not with `--user` |
 
-It prints `installed <path>` or, when it replaced an earlier install, `updated <path>`, one line per directory.
+It prints `installed <path>` or, when it replaced an earlier install, `updated <path>`, one line per directory. An update replaces the skill's own files, edits included, and keeps any other file in the directory, with a line `kept <file>, which is not part of the skill`. One that fails leaves the earlier install as it was.
 Exit 1, with nothing written anywhere: a `modupy` path that is not this skill is in the way, or `--user` and `--dir` are both given.
 
 ### `modulith info`

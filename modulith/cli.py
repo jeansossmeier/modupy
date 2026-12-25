@@ -1419,7 +1419,7 @@ def init(
         )
     try:
         new = [skills_dir for skills_dir in skills_dirs if skills_dir not in kept]
-        for target, _ in install_skill(new) if new else []:
+        for target, _, _ in install_skill(new) if new else []:
             typer.echo(f"installed the modupy skill in {os.path.relpath(target)}")
     except OSError as exc:
         typer.echo(f"error: {exc}", err=True)
@@ -1604,9 +1604,10 @@ def skill_install(
     Writes it as a `modupy` directory inside `.claude/skills` and
     `.agents/skills`, next to the nearest pyproject.toml (else in the current
     directory), or under your home directory with `--user`. Running it again
-    replaces the skill with this version's. Imports no application code. Exit
-    codes: 0 on success, 1 when a `modupy` that is not this skill is in the way;
-    nothing is written then.
+    replaces the skill's files with this version's and keeps any other file you
+    put beside them. Imports no application code. Exit codes: 0 on success, 1
+    when a `modupy` that is not this skill is in the way, and nothing is written
+    then, or when one cannot be written, which stays as it was.
     """
     from ._skill import install_skill
 
@@ -1618,12 +1619,13 @@ def skill_install(
         root = Path.home() if user else pyproject.parent if pyproject else Path.cwd()
         dirs = [root / ".claude" / "skills", root / ".agents" / "skills"]
     try:
-        written = install_skill(dirs)
+        for target, updated, kept in install_skill(dirs):
+            typer.echo(f"{'updated' if updated else 'installed'} {target}")
+            for rel in kept:
+                typer.echo(f"  kept {rel}, which is not part of the skill")
     except OSError as exc:
-        typer.echo(f"error: {exc}", err=True)
+        typer.echo(f"error: {_unwritten(exc)}", err=True)
         raise typer.Exit(code=1) from None
-    for target, updated in written:
-        typer.echo(f"{'updated' if updated else 'installed'} {target}")
 
 
 # ---------------------------------------------------------------------------

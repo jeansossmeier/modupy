@@ -153,7 +153,7 @@ It writes `.claude/skills/modupy` and `.agents/skills/modupy` next to your `pypr
 | [OpenCode](https://opencode.ai/docs/skills/) | `.agents/skills`, `.claude/skills` | `~/.agents/skills`, `~/.claude/skills` |
 
 `--user` installs it for all your projects, and `--dir PATH` writes to any other skills directory instead.
-Run the command again after upgrading modupy to replace the skill with the new version's; a `modupy` there that is not this skill is never overwritten.
+Run the command again after upgrading modupy to replace the skill's files with the new version's; files you added beside them stay, and a `modupy` there that is not this skill is never overwritten.
 
 ## The 30-second pitch
 
