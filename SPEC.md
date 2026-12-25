@@ -865,8 +865,11 @@ Implementation: `httpx.AsyncClient` for streaming proxy. The proxy bounds
 buffered request bodies, logs upstream URLs without query strings, and can
 guard `/_modulith/*` actuator metadata with an optional bearer token. The
 proxy also aggregates worker health: the `/_modulith/health` actuator route
-queries each worker's `/health` endpoint on demand. WebSocket requests are not
-proxied: the proxy speaks HTTP only.
+queries each worker's `/health` endpoint on demand. A worker receives the
+`Host` header the proxy received, so `url_for` and redirects carry the public
+address; `X-Forwarded-*` headers are the proxy's own, never a client's.
+WebSocket requests are not proxied: the proxy speaks HTTP only, and startup
+names the module routes this affects.
 
 ### 9.5 Topology Configuration
 

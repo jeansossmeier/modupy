@@ -24,6 +24,7 @@ import asyncio
 import hmac
 import http.cookiejar
 import logging
+import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
@@ -350,6 +351,10 @@ def create_proxy_app(
             trust_env=False,
         )
     )
+    if owns_client:
+        # httpx adds these defaults to a request that lacks them, and a client
+        # that never asked for a compressed answer must not get one.
+        http_client.headers.clear()
     # Worker /health probes get their own pool so request traffic that fills
     # the main pool cannot fail readiness or identity checks.
     probe_max_connections = _probe_pool_size(rules)
@@ -737,11 +742,12 @@ def create_proxy_app(
         # headers) keeps only one of any repeated name and silently drops the
         # rest.
         fwd_headers = _filter_headers(_header_pairs(request.headers.raw))
-        # Drop the client's Host so httpx sets it to the loopback worker's
-        # authority. Forwarding the external Host (e.g. api.example.com) makes
-        # workers behave as if internet-facing for URL generation / vhost /
-        # Host-allowlist logic — a reverse-proxy correctness/security smell.
-        # Also drop any client-supplied forwarding headers: workers spawned by
+        # The worker gets the Host this app would see in a single process, so
+        # request.url and url_for build the same public URLs there. It comes
+        # from this connection only: request.url falls back to the listening
+        # address when the header is absent or unusable, never to
+        # X-Forwarded-Host.
+        # Drop any client-supplied forwarding headers: workers spawned by
         # the supervisor bind loopback-only and trust X-Forwarded-* from that
         # peer unconditionally (uvicorn's proxy_headers/forwarded_allow_ips
         # defaults), so an unfiltered client value would let any caller spoof
@@ -759,8 +765,10 @@ def create_proxy_app(
             if k.lower() not in _DROPPED_FORWARDING_HEADERS and k.lower() != "content-length"
         ]
         client_host = request.client.host if request.client is not None else ""
+        public_host = request.url.netloc
         fwd_headers.extend(
             [
+                ("host", public_host),
                 ("x-forwarded-for", client_host),
                 ("x-forwarded-proto", request.scope.get("scheme", "http")),
                 ("x-forwarded-host", request.headers.get("host", "")),
@@ -882,6 +890,7 @@ def create_proxy_app(
                     (k.lower().encode("latin-1"), v.encode("latin-1"))
                     for k, v in _relativize_location(
                         _filter_headers(_header_pairs(upstream_resp.headers.raw)),
+                        f"{request.url.scheme}://{public_host}",
                         backend,
                     )
                 ]
@@ -957,25 +966,29 @@ def _filter_headers(headers: list[tuple[str, str]]) -> list[tuple[str, str]]:
     return [(k, v) for k, v in headers if k.lower() not in drop]
 
 
-def _relativize_location(headers: list[tuple[str, str]], backend_url: str) -> list[tuple[str, str]]:
-    """Strip the worker's own authority off a ``Location`` redirect.
+def _relativize_location(headers: list[tuple[str, str]], *origins: str) -> list[tuple[str, str]]:
+    """Strip one of ``origins`` off a ``Location``: the public address the worker
+    was told, or its own, which it names when the client sent no Host.
 
-    Workers see the loopback authority as their Host (the client's is dropped
-    on the way in), so any absolute URL they generate — most commonly
-    Starlette's default trailing-slash redirect, but also ``url_for`` and
-    OpenAPI ``servers`` — points at ``http://127.0.0.1:<worker port>``, which
-    the client cannot follow. The proxy forwards the full path including the
-    module prefix, so the worker's path is already the public one: dropping
-    scheme+authority yields a relative Location the client resolves against
-    the authority it actually asked for. A redirect to anywhere else (an
-    external site) is left alone.
+    A worker builds absolute URLs from the forwarded scheme and Host, most
+    commonly in Starlette's trailing-slash redirect. Behind a front that
+    terminates TLS or rewrites Host without being trusted those two are not the
+    client's, while a relative Location resolves against the address the client
+    asked for. A redirect to anywhere else, the same host's other scheme
+    included, is left alone, and so is one whose path would name another host
+    once it stood alone (``//evil.example``, or ``/\\evil.example``, which
+    browsers read the same way).
     """
-    prefix = backend_url.rstrip("/")
+
+    def relative(location: str) -> str:
+        for origin in origins:
+            path = location.removeprefix(origin)
+            if path != location and re.match(r"/(?![/\\])|\Z", path):
+                return path or "/"
+        return location
+
     return [
-        (name, value[len(prefix) :] or "/")
-        if name.lower() == "location" and (value == prefix or value.startswith(prefix + "/"))
-        else (name, value)
-        for name, value in headers
+        (name, relative(value) if name.lower() == "location" else value) for name, value in headers
     ]
 
 

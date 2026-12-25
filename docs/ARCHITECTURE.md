@@ -1141,7 +1141,8 @@ split-readiness) with 80%/95% thresholds.
   answering, which the crash recovery then restarts.
 - **The reverse proxy** (`modulith/proxy.py`): a FastAPI ASGI app that routes
   each request to the right worker by **URL prefix** (longest prefix wins),
-  strips hop-by-hop headers before forwarding, keeps query strings out of its
+  strips hop-by-hop headers before forwarding, passes the `Host` it received on
+  so a module builds public URLs, keeps query strings out of its
   own logger, of uvicorn's access and WebSocket handshake lines and of httpx's
   request lines (each worker filters its uvicorn lines the same way) so
   credentials aren't persisted, bounds request bodies

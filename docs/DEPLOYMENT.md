@@ -531,9 +531,25 @@ only from the local proxy at 127.0.0.1.
 never the one a `Host` header names (the scheme's default, 80 or 443, when the
 proxy listens on a Unix socket), and `X-Forwarded-Host` is the `Host` header as
 received. Behind an ingress, `X-Forwarded-Port` is therefore the proxy's own
-port, not the public one the client used; build public URLs from
-`X-Forwarded-Proto` and `X-Forwarded-Host`. A `Host` header whose port is not a number from 0 to 65535 gets `400`
+port, not the public one the client used. A `Host` header whose port is not a number from 0 to 65535 gets `400`
 on every path, the actuator included, and no worker sees the request.
+
+**Public URLs.** A worker receives the `Host` header the proxy received, so
+`request.url`, `request.base_url` and `request.url_for(...)` give the public
+address, as they do in one process. A client's own `X-Forwarded-Host` never
+changes them. Two settings outside modupy matter:
+
+- The ingress must pass the client's `Host` on, as it must for the application
+  in one process. nginx sends its upstream's name unless you set
+  `proxy_set_header Host $host;`.
+- `Host` is whatever the client sent. If a module puts it into a link that
+  leaves the request, such as a password-reset e-mail, let only your own host
+  names through the ingress. `TrustedHostMiddleware` in `main.py` does not run
+  in a worker.
+
+A redirect to the address the client used, including FastAPI's own
+trailing-slash redirect, reaches the client as a path (`Location: /orders/`). Any
+other redirect target is passed on unchanged.
 
 **Request targets.** The proxy forwards the path to the matched module's worker without decoding it, so an encoded `%2F` stays one segment. httpx percent-encodes a few characters on the way out (`"`, `<`, `>`, `` ` ``, `{`, `}`), which leaves the decoded path unchanged. The proxy answers `400` for a request-target, as the server's HTTP parser presented it, that does not start with `/` or that contains a `.` or `..` path segment, literal or percent-encoded, and contacts no worker for it. It connects to each worker's loopback port directly and ignores `HTTP_PROXY`, `ALL_PROXY` and related proxy variables in its environment.
 
