@@ -343,7 +343,9 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 modulith docs [--output-dir PATH]
 ```
 
-Writes Mermaid diagrams and one page per module to `--output-dir` (default `docs/modulith`): `architecture.mmd`, `events.mmd` and `modules/<module>.md`. Exit 1 when the directory cannot be written.
+Writes Mermaid diagrams and one page per module to `--output-dir` (default `docs/modulith`): `architecture.mmd`, `events.mmd` and `modules/<module>.md`. The arrows are the events and imports in the code, manifests or not. Exit 1 when the directory cannot be written.
+
+The page of a module that is gone is removed: `removed modules/shipping.md: its module is gone`. A page that someone edited, or that `modulith docs` did not write, stays and is named on stderr.
 
 ### `modulith audit`
 

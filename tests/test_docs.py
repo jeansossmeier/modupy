@@ -1,8 +1,8 @@
 """Tests for the built-in documentation generator.
 
-Diagrams and canvases are driven by manifests (event publishes/consumes,
-declared dependencies, owned tables) with introspection fallbacks (public API
-from __init__.py, internal files from the package tree).
+Diagrams and canvases show the events, imports and public API found in the
+code, plus what the manifests declare (publishes/consumes, declared
+dependencies, owned tables).
 """
 
 from __future__ import annotations
@@ -347,6 +347,199 @@ def test_docs_registered_as_builtin() -> None:
 
 
 # ---------------------------------------------------------------------------
+# `modulith docs`: what the code connects, with or without manifests
+# ---------------------------------------------------------------------------
+
+SHOP = {
+    "contracts": _defines_event("Placed") + _defines_event("Reserved"),
+    "orders": """
+        from modulith import listener, publish_sync
+        from fakeapp.contracts import Placed, Reserved
+
+        def place(): publish_sync(Placed("1"))
+
+        @listener
+        def on_reserved(event: Reserved): ...
+    """,
+    "stock": """
+        from modulith import listener, publish_sync
+        from fakeapp.contracts import Placed, Reserved
+
+        @listener
+        def reserve(event: Placed): publish_sync(Reserved("1"))
+    """,
+    "reports": "from fakeapp.contracts import Placed\nfrom fakeapp.orders import place\n",
+}
+
+
+@pytest.fixture
+def run_docs(make_fake_app, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Run ``modulith docs`` on an application of *modules* plus *files*."""
+    from typer.testing import CliRunner
+
+    from modulith.cli import app
+    from modulith.runtime import _runtime
+
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+
+    def run(modules: dict[str, str], files: dict[str, str] | None = None):
+        _runtime._reset_for_testing()
+        make_fake_app(modules, extra_files=files)
+        result = CliRunner().invoke(app, ["docs", "--output-dir", "out"])
+        assert result.exit_code == 0, result.output
+        return result
+
+    return run
+
+
+def _generated(name: str) -> list[str]:
+    return [line.strip() for line in Path("out", name).read_text(encoding="utf-8").splitlines()]
+
+
+def test_docs_draw_events_and_imports_without_any_manifest(run_docs) -> None:
+    run_docs(SHOP)
+
+    architecture = _generated("architecture.mmd")
+    assert "orders -->|publishes Placed| stock" in architecture
+    assert "stock -->|publishes Reserved| orders" in architecture
+    assert "reports --> orders" in architecture
+    assert "reports --> contracts" not in architecture
+    assert _generated("events.mmd")[-2:] == ["orders->>stock: Placed", "stock->>orders: Reserved"]
+    canvas = _generated("modules/stock.md")
+    assert canvas[canvas.index("## Events Published") + 1] == "- `Reserved`"
+    assert canvas[canvas.index("## Events Consumed") + 1] == "- `Placed`"
+
+
+def test_docs_draw_the_same_when_only_some_modules_have_a_manifest(run_docs) -> None:
+    declared = "from modulith import declare_module\n\ndeclare_module(publishes=['Placed'])\n"
+
+    run_docs(SHOP, {"orders/_manifest.py": declared})
+
+    architecture = _generated("architecture.mmd")
+    assert "orders -->|publishes Placed| stock" in architecture
+    assert "stock -->|publishes Reserved| orders" in architecture
+    assert "reports --> orders" in architecture
+
+
+def test_the_sequence_diagram_puts_a_cause_before_its_effect(run_docs) -> None:
+    """``Archived`` comes first by name and last in time."""
+    modules = SHOP | {
+        "contracts": SHOP["contracts"] + _defines_event("Archived"),
+        "archive": """
+            from modulith import listener, publish_sync
+            from fakeapp.contracts import Archived, Reserved
+
+            @listener
+            def file(event: Reserved): publish_sync(Archived("1"))
+        """,
+        "reports": """
+            from modulith import listener
+            from fakeapp.contracts import Archived
+
+            @listener
+            def count(event: Archived): ...
+        """,
+    }
+
+    run_docs(modules)
+
+    messages = [line.partition(": ")[2] for line in _generated("events.mmd") if "->>" in line]
+    assert messages == ["Placed", "Reserved", "Reserved", "Archived"]
+
+
+def test_docs_leave_out_test_suites_and_listeners_that_never_run(run_docs) -> None:
+    listener = """
+        from modulith import listener, publish_sync
+        from fakeapp.contracts import Placed
+
+        @listener
+        def on_placed(event: Placed): ...
+
+        def again(): publish_sync(Placed("1"))
+    """
+
+    run_docs(SHOP, {"reports/tests/test_reports.py": listener, "reports/dead.py": listener})
+
+    text = "\n".join(_generated("architecture.mmd"))
+    assert "|publishes Placed| reports" not in text
+    assert "## Events Consumed" not in _generated("modules/reports.md")
+
+
+def test_canvas_lists_what_the_module_exports(run_docs) -> None:
+    """A literal ``__all__`` counts, then definitions and re-exports; listeners never do."""
+    service = "def create(): ...\ndef read(): ...\n"
+    modules = {
+        "orders": "from fakeapp.orders.service import create as create, read\n"
+        "LIMIT = 5\n__all__ = ['create', 'read', 'LIMIT']\n",
+        "stock": "from modulith import listener\n"
+        "from fakeapp.stock.service import read as read\n\nclass Shelf: ...\n\n"
+        "@listener\ndef on_event(event: Shelf): ...\n",
+    }
+
+    run_docs(modules, {"orders/service.py": service, "stock/service.py": service})
+
+    orders, stock = _generated("modules/orders.md"), _generated("modules/stock.md")
+    start = orders.index("## Public API") + 1
+    assert orders[start : start + 4] == ["- `create`", "- `read`", "- `LIMIT`", ""]
+    assert not any("No manifest declared" in line for line in orders)
+    start = stock.index("## Public API") + 1
+    assert stock[start : start + 3] == ["- `read`", "- `Shelf`", ""]
+
+
+# ---------------------------------------------------------------------------
+# Pages of modules that are gone
+# ---------------------------------------------------------------------------
+
+
+def _rename_module(old: str, new: str) -> None:
+    Path("fakeapp", old).rename(Path("fakeapp", new))
+
+
+def test_the_page_of_a_removed_module_is_deleted(run_docs) -> None:
+    run_docs({"orders": "", "inventory": "x = 1\n"})
+    _rename_module("inventory", "stock")
+
+    result = run_docs({})
+
+    assert sorted(path.name for path in Path("out/modules").iterdir()) == ["orders.md", "stock.md"]
+    assert "removed modules/inventory.md: its module is gone\n" in result.stdout
+
+
+@pytest.mark.parametrize("change", ["edited", "unsigned", "handwritten"])
+def test_a_page_docs_did_not_write_as_it_is_stays_and_is_named(run_docs, change: str) -> None:
+    run_docs({"orders": "", "inventory": ""})
+    page = Path("out/modules/inventory.md")
+    text = page.read_text(encoding="utf-8")
+    page.write_text(
+        {
+            "edited": text.replace("# Inventory Module", "# Inventory\n\nAsk Ana first."),
+            "unsigned": text.partition("<!--")[0],
+            "handwritten": "# Our inventory\n",
+        }[change],
+        encoding="utf-8",
+    )
+    kept = page.read_bytes()
+    _rename_module("inventory", "stock")
+
+    result = run_docs({})
+
+    assert page.read_bytes() == kept
+    assert "left in place, not generated by this run: modules/inventory.md" in result.stderr
+    assert "removed" not in result.stdout
+
+
+def test_the_pages_of_another_application_in_the_same_directory_stay(run_docs) -> None:
+    run_docs({"orders": ""})
+    billing = ModuleInfo(name="billing", package="otherapp.billing")
+    Path("out/modules/billing.md").write_text(docs._generated_page(billing, []), encoding="utf-8")
+
+    result = run_docs({})
+
+    assert Path("out/modules/billing.md").exists()
+    assert "billing" not in result.output
+
+
+# ---------------------------------------------------------------------------
 # Introspection resilience to unparseable files
 # ---------------------------------------------------------------------------
 
@@ -584,6 +777,34 @@ def test_event_flow_participants_of_end_and_m_end_do_not_collide(make_fake_app) 
     assert "  orders->>m_m_end: OrderCreated" in lines
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("links", "link", "properties", "details", "create", "destroy", "over", "off"),
+        *("par_over", "sequencediagram", "acctitle", "accdescr", "call", "href"),
+        *(
+            "constructor",
+            "hasOwnProperty",
+            "__proto__",
+            "_self",
+            "_top",
+            "Links",
+            "altísimo",
+            "pedidos_ação",
+            "订单",
+        ),
+    ],
+)
+def test_every_word_mermaid_reserves_is_escaped_in_both_diagrams(name: str) -> None:
+    modules = [_module(name), _module("orders")]
+
+    flowchart = docs._render_architecture_diagram(modules, []).splitlines()
+    sequence = docs._render_event_flow_diagram(modules, []).splitlines()
+
+    assert f"  m_{name}[{name.title()} Module]" in flowchart
+    assert f"  participant m_{name} as {name}" in sequence
+
+
 def test_mermaid_id_never_gives_two_module_names_one_id() -> None:
     """Names that are a reserved word wrapped in any number of ``m_`` prefixes
     (in either case), plus names that merely look similar, all keep distinct
@@ -594,6 +815,7 @@ def test_mermaid_id_never_gives_two_module_names_one_id() -> None:
         for depth in range(4)
     ]
     names = [*wrapped, "orders", "m_orders", "M_end", "m_", "m", "endpoint", "m_endpoint"]
+    names += ["ação", "m_ação", "m_m_ação"]
     names_by_id: dict[str, list[str]] = {}
     for name in names:
         names_by_id.setdefault(docs._mermaid_id(name), []).append(name)
@@ -676,7 +898,7 @@ def test_introspect_events_skips_unreadable_file_with_warning(
     assert published == ["OrderCreated"]
     assert consumed == []
     assert "ghost.py" in caplog.text
-    assert "FileNotFoundError" in caplog.text
+    assert "could not be read: No such file or directory" in caplog.text
 
 
 def test_introspect_events_logs_warning_for_unparseable_file(
@@ -693,7 +915,7 @@ def test_introspect_events_logs_warning_for_unparseable_file(
         docs._introspect_events(_module("orders"))
 
     assert "broken.py" in caplog.text
-    assert "SyntaxError" in caplog.text
+    assert "could not be parsed: invalid syntax" in caplog.text
 
 
 def test_public_api_logs_warning_for_unparseable_init(
@@ -707,4 +929,4 @@ def test_public_api_logs_warning_for_unparseable_init(
         assert docs._public_api(_module("badinit")) == []
 
     assert "__init__.py" in caplog.text
-    assert "SyntaxError" in caplog.text
+    assert "could not be parsed: invalid syntax" in caplog.text

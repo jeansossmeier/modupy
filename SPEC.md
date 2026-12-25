@@ -723,7 +723,7 @@ Three more findings are about the check itself. `parse-error` (an error, never d
 
 ### 8.2 The AST-Based Verifier
 
-Implementation: one scan (`modulith/builtin/_source.py`), shared by `verify`, `doctor`, `events`, `audit`, `extract` and the strict start, decides which files belong to a module, parses each once with `ast.parse()` and records its imports, the uses of names read off a module object, the table names and the ignore comments, each with its line. The rules (`modulith/builtin/verifier.py`) compare those records and emit a `Violation` for each failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute.
+Implementation: one scan (`modulith/builtin/_source.py`), shared by `verify`, `doctor`, `events`, `docs`, `audit`, `extract` and the strict start, decides which files belong to a module, parses each once with `ast.parse()` and records its imports, the uses of names read off a module object, the table names and the ignore comments, each with its line. The rules (`modulith/builtin/verifier.py`) compare those records and emit a `Violation` for each failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute.
 
 The scan leaves out hidden files and directories, caches, virtualenvs and test suites (a `tests/` or `test/` directory that holds test files): reaching across boundaries is what tests may do. It follows a name only while it is certainly bound to an application module, so a local variable that shares a module's name is never taken for it. What only a run can tell stays unseen: a target computed for `importlib.import_module()`, which `verify` lists on stderr, and `getattr(orders, "_rows")`. Files directly under the application package, such as `main.py`, belong to no module and are not checked.
 
@@ -1125,11 +1125,13 @@ Extra: `modupy[otel]` (built-in plugin `modulith/builtin/observability.py`; a si
 
 `modulith/builtin/docs.py`. Generates:
 
-- `docs/modulith/architecture.mmd` — Mermaid flowchart of modules and their dependencies
+- `docs/modulith/architecture.mmd` — Mermaid flowchart of the modules, with an arrow for each event from its publisher to each listener and one for each import between modules. Imports of the contracts module are left out: every module has them
 - `docs/modulith/modules/<name>.md` — Application Module Canvas (public API, events published, events consumed, dependencies, owned tables, internal files)
-- `docs/modulith/events.mmd` — Sequence diagram of event flows
+- `docs/modulith/events.mmd` — Sequence diagram of event flows, in the order one event leads to the next
 
-A module with a `_manifest.py` gets the canvas's events, dependencies and owned tables from it. Without one, the canvas reads the source instead: the module's `@event` classes are listed under `## Events Published`, the event type annotated on the first parameter of each `@listener` under `## Events Consumed`, and dependencies and owned tables are left out. The configured contracts module (`[tool.modulith].contracts_module`) defines the shared event types and publishes none itself, so without a manifest its `@event` classes are listed under `## Events Defined` instead.
+The connections are those `modulith events` shows: found in the code, together with what a `_manifest.py` declares. A listener that never runs is not drawn. The public API is what the module's `__init__.py` exports. Dependencies and owned tables come from the manifest and are left out without one. The contracts module (`[tool.modulith].contracts_module`) lists its classes under `## Events Defined`.
+
+Each page ends with a comment that names the module and holds a hash of the page. When a module is gone, the next run removes its page, but only one whose hash still matches: a page that was edited, or that modupy did not write, stays, and the command names it on stderr.
 
 The default output directory is `docs/modulith`; `modulith docs --output-dir=DIR` redirects it.
 
@@ -1481,7 +1483,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `__init__.py` | ✅ | Regular package: its docstring says the built-ins are ordinary first-party plugins with no special privileges |
 | `discovery.py` | ✅ | Default subpackage walker |
 | `verifier.py` | ✅ | AST-based boundary verification (Phase 1) |
-| `_source.py` | ✅ | Internal: the one source scan behind verify, doctor, events, audit and extract |
+| `_source.py` | ✅ | Internal: the one source scan behind verify, doctor, events, docs, audit and extract |
 | `outbox.py` | ✅ | Outbox plugin core, calls store adapter (Phase 1) |
 | `observability.py` | ✅ | OTel auto-instrumentation (Phase 2) |
 | `docs.py` | ✅ | Mermaid + canvas generation (Phase 1) |
