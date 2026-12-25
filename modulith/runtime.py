@@ -1078,6 +1078,7 @@ class Runtime:
             payload=self._serialized_payload(event),
             event_type=f"{type(event).__module__}.{type(event).__qualname__}",
             trace_context=trace_context,
+            dispatcher_logs_first=True,
         )
         if failures:
             raise failures[0][1]
@@ -1090,6 +1091,7 @@ class Runtime:
         payload: bytes,
         event_type: str,
         trace_context: dict[str, str] | None = None,
+        dispatcher_logs_first: bool = False,
     ) -> list[tuple[Callable[..., Any], BaseException]]:
         """Run every listener concurrently, wrapped in the per-listener hooks.
 
@@ -1100,7 +1102,9 @@ class Runtime:
         raises the first failure itself. Every failure is logged HERE,
         before returning, so a caller that goes on to raise for its own reasons
         — a broker route failing during an outage — can never swallow the
-        listener diagnostics along with it.
+        listener diagnostics along with it. ``dispatcher_logs_first`` leaves the first
+        failure's traceback to the consumer it is raised to, which prints it on the
+        first attempt and not again on every retry.
         """
         from .builtin.outbox import _listener_id
 
@@ -1138,7 +1142,13 @@ class Runtime:
         failures: list[tuple[Callable[..., Any], BaseException]] = []
         for handler, result in zip(handlers, results, strict=False):
             if isinstance(result, BaseException):
-                log_listener_failure(logger, handler, event, result)
+                log_listener_failure(
+                    logger,
+                    handler,
+                    event,
+                    result,
+                    traceback=bool(failures) or not dispatcher_logs_first,
+                )
                 failures.append((handler, result))
         return failures
 

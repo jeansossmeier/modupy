@@ -130,6 +130,27 @@ def _is_sqlite_url(url: str) -> bool:
     return scheme.split("+", 1)[0].lower() == "sqlite"
 
 
+def require_shared_broker(cfg: Configuration) -> None:
+    """Raise ``ConfigurationError`` for a broker that cannot be shared across pods."""
+    if cfg.broker in _SINGLE_HOST_BROKERS:
+        raise ConfigurationError(
+            f"the {cfg.broker!r} broker only works within a single process/host and "
+            "cannot back a Kubernetes deployment where each module runs in its own "
+            "pod; configure a shared broker (database or redis-streams) via "
+            "[tool.modulith.broker] before generating manifests"
+        )
+    if cfg.broker == "database":
+        url = _configured_broker_url(cfg.broker_options)
+        if url is not None and _is_sqlite_url(url):
+            raise ConfigurationError(
+                "the database broker is configured with a sqlite:// URL, which — "
+                "like the shm broker — lives on a single host's filesystem and "
+                "cannot be shared across Kubernetes pods; point "
+                "[tool.modulith.broker_options].url at a networked database "
+                "(postgresql://, mysql://) before generating manifests"
+            )
+
+
 def render_manifests(
     cfg: Configuration,
     specs: list[WorkerSpec],
@@ -152,24 +173,7 @@ def render_manifests(
         raise ConfigurationError(
             f"namespace {namespace!r} must be an RFC-1123 DNS label of at most 63 characters"
         )
-
-    if cfg.broker in _SINGLE_HOST_BROKERS:
-        raise ConfigurationError(
-            f"the {cfg.broker!r} broker only works within a single process/host and "
-            "cannot back a Kubernetes deployment where each module runs in its own "
-            "pod; configure a shared broker (database or redis-streams) via "
-            "[tool.modulith.broker] before generating manifests"
-        )
-    if cfg.broker == "database":
-        url = _configured_broker_url(cfg.broker_options)
-        if url is not None and _is_sqlite_url(url):
-            raise ConfigurationError(
-                "the database broker is configured with a sqlite:// URL, which — "
-                "like the shm broker — lives on a single host's filesystem and "
-                "cannot be shared across Kubernetes pods; point "
-                "[tool.modulith.broker_options].url at a networked database "
-                "(postgresql://, mysql://) before generating manifests"
-            )
+    require_shared_broker(cfg)
 
     package = cfg.package or ""
     pkg_name = k8s_name(package)

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import logging
+import time
+from dataclasses import dataclass
 from typing import Any, Protocol
+
+from .._error_text import error_text, is_store_error
 
 # The last_error a claim records on a delivery it charged because the claim
 # that last ran it lapsed mid-dispatch: the consumer died or wedged in the
@@ -70,6 +74,69 @@ def log_charged_reclaim(
         attempts,
         retry_in_s,
     )
+
+
+# How often an operation that keeps failing is logged again.
+_OUTAGE_REPEAT_S = 60.0
+
+
+@dataclass
+class _Outage:
+    started_at: float
+    logged_at: float
+    failures: int
+
+
+class OutageLog:
+    """Logs an outage of the broker store once in full, then as short lines.
+
+    The first failure is an ERROR with its traceback. Every call fails alike
+    while the store is down, so each other ``(operation, target)`` that starts to
+    fail gets one line. While one keeps failing, a line every
+    ``_OUTAGE_REPEAT_S`` counts its failures, and one line says when it works
+    again. An exception that no store raised is a bug: the first of each type and
+    operation keeps its own traceback.
+    """
+
+    def __init__(self, logger: logging.Logger) -> None:
+        self._logger = logger
+        self._outages: dict[tuple[str, str], _Outage] = {}
+        self._traced: set[object] = set()
+
+    def failed(self, operation: str, target: str, message: str, exc: BaseException) -> None:
+        now = time.monotonic()
+        outage = self._outages.setdefault((operation, target), _Outage(now, now, 0))
+        outage.failures += 1
+        cause = "store" if is_store_error(exc) else (operation, type(exc))
+        if cause not in self._traced:
+            self._traced.add(cause)
+            outage.logged_at = now
+            self._logger.error("%s", message, exc_info=exc)
+        elif outage.failures == 1 or now - outage.logged_at >= _OUTAGE_REPEAT_S:
+            outage.logged_at = now
+            self._logger.warning(
+                "%s: %s (failed %dx in %.0fs)",
+                message,
+                error_text(exc).splitlines()[0],
+                outage.failures,
+                now - outage.started_at,
+            )
+
+    def recovered(self, operation: str, target: str) -> None:
+        outage = self._outages.pop((operation, target), None)
+        if outage is not None:
+            self._traced.clear()
+            self._logger.warning(
+                "%s for %s works again after %.0fs (failed %dx)",
+                operation,
+                target,
+                time.monotonic() - outage.started_at,
+                outage.failures,
+            )
+
+    def clear(self) -> None:
+        self._outages.clear()
+        self._traced.clear()
 
 
 class PollingBroker(Protocol):

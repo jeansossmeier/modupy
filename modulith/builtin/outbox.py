@@ -101,6 +101,7 @@ from modulith._claims import (
     VALID_CLAIM_STRATEGIES,
     LockConnectionTimeout,
 )
+from modulith._error_text import error_text, storable_text
 from modulith.adapters._shm_types import ShmStoreFullError
 from modulith.brokers import _split_broker_target
 from modulith.config import (
@@ -1166,21 +1167,6 @@ async def _complete(publication: EventPublication) -> None:
     publication.completed_at = datetime.now(UTC)
 
 
-def _error_text(exc: BaseException) -> str:
-    """``Type: message`` as every text column can store it.
-
-    An error can quote raw provider bytes or a cut emoji. PostgreSQL refuses a
-    NUL byte and no driver encodes a lone surrogate, and an attempt that cannot
-    be written is an attempt the row never spends.
-    """
-    try:
-        message = str(exc)
-    except Exception as broken:
-        message = f"<its __str__ raised {type(broken).__name__}>"
-    text = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
-    return text.replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode()[:500]
-
-
 def _being_cancelled() -> bool:
     """Whether someone asked this task to stop. A ``CancelledError`` seen while
     nobody did escaped from what the task awaited: a closed client, say."""
@@ -1198,7 +1184,7 @@ async def _record_failure(publication: EventPublication, exc: BaseException) -> 
     """
     assert _store is not None
     publication.attempt_count += 1
-    publication.last_error = _error_text(exc)
+    publication.last_error = storable_text(error_text(exc))
     publication.last_attempt_at = datetime.now(UTC)
 
     try:
@@ -1363,7 +1349,7 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                 publication.id,
                 publication.attempt_count + 1,
                 _dead_letter_after_attempts,
-                _error_text(exc),
+                error_text(exc),
                 exc_info=exc if publication.attempt_count == 0 else None,
             )
             await _record_failure(publication, exc)
@@ -1468,7 +1454,7 @@ async def _dispatch_broker_route(publication: EventPublication) -> None:
             publication.id,
             publication.attempt_count + 1,
             _dead_letter_after_attempts,
-            _error_text(exc),
+            error_text(exc),
         )
         await _record_failure(publication, exc)
         return

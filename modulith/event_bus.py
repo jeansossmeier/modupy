@@ -23,6 +23,8 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
+from ._error_text import error_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -71,16 +73,20 @@ async def invoke_listener(handler: Callable[..., Any], event: Any) -> None:
 
 
 def log_listener_failure(
-    log: logging.Logger, handler: Callable[..., Any], event: Any, exc: BaseException
+    log: logging.Logger,
+    handler: Callable[..., Any],
+    event: Any,
+    exc: BaseException,
+    *,
+    traceback: bool = True,
 ) -> None:
     """Log one failed listener with the type and traceback ``str(exc)`` leaves out."""
-    reason = f"{type(exc).__name__}: {exc}".removesuffix(": ")
     log.error(
         "listener %s failed for %s: %s",
         _listener_name(handler),
         type(event).__name__,
-        reason,
-        exc_info=exc,
+        error_text(exc),
+        exc_info=exc if traceback else None,
     )
 
 

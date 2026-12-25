@@ -2846,3 +2846,59 @@ def test_worker_refuses_an_empty_module_name(make_fake_app, monkeypatch, value: 
 
     with pytest.raises(RuntimeError, match="names an empty module"):
         create_app()
+
+
+@pytest.fixture
+def server_log() -> Iterator[_Lines]:
+    yield from _capturing("uvicorn.error")
+
+
+async def _fail_to_start() -> None:
+    """Run the worker's startup as uvicorn does, which logs why it failed."""
+    import uvicorn
+    from uvicorn.lifespan.on import LifespanOn
+
+    config = uvicorn.Config(create_app(), log_config=None)
+    config.load()
+    lifespan = LifespanOn(config)
+    await lifespan.startup()
+    assert lifespan.should_exit
+
+
+async def test_worker_names_a_broker_it_cannot_reach_in_one_line(
+    make_fake_app, monkeypatch, server_log: _Lines
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    _set_worker_env(monkeypatch, "agent")
+    where = f"127.0.0.1:{_free_port()}/shop"
+    monkeypatch.setenv("MODULITH_BROKER", "database")
+    monkeypatch.setenv("MODULITH_BROKER_URL", f"postgresql+asyncpg://app:s3cret@{where}")
+
+    await _fail_to_start()
+
+    text = "\n".join(server_log.lines)
+    assert "Traceback" not in text
+    assert "s3cret" not in text
+    named = [line for line in text.splitlines() if "database broker" in line]
+    assert len(named) == 1
+    assert named[0].startswith(
+        f"cannot use the database broker at postgresql+asyncpg://app:***@{where}: "
+    )
+
+
+async def test_worker_keeps_the_traceback_of_a_bug_at_start(
+    make_fake_app, monkeypatch, server_log: _Lines
+) -> None:
+    class BuggyConsumer(_NoopConsumer):
+        async def start(self) -> None:
+            raise KeyError("targets")
+
+    make_fake_app(_SHARED_WORKER_APP)
+    _set_worker_env(monkeypatch, "agent")
+    monkeypatch.setattr(worker_module, "_build_consumer", lambda *_: BuggyConsumer())
+
+    await _fail_to_start()
+
+    text = "\n".join(server_log.lines)
+    assert "Traceback" in text
+    assert "KeyError: 'targets'" in text

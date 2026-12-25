@@ -12,14 +12,18 @@ from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
 from .._consumer import is_foreign_event_type
+from .._error_text import error_text, storable_text
 from ..runtime import _PUBLISHER_MODULE_HEADER, _runtime
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, PollingBroker, log_dead_letter
+from ._consumer_protocol import (
+    RECLAIMED_MID_DISPATCH,
+    OutageLog,
+    PollingBroker,
+    log_dead_letter,
+)
 
 _MAX_LEASE_EXTENSION_FACTOR = 10.0
 _MAX_MALFORMED_ROW_LOGS = 10
 _MAX_STUCK_ROWS_NAMED = 5
-# Same cap as the outbox's publication.last_error (modulith/builtin/outbox.py).
-_MAX_STORED_ERROR_CHARS = 500
 
 
 def _describe_rows(rows: list[dict[str, Any]]) -> str:
@@ -170,6 +174,7 @@ class DeliveryDispatch:
     _logger: logging.Logger
     _gate: _DispatchGate
     _batches: set[asyncio.Task[None]]
+    _outages: OutageLog
 
     def _renew_deadline_s(self) -> float:
         return self._reclaim_stale_seconds * _MAX_LEASE_EXTENSION_FACTOR
@@ -202,6 +207,21 @@ class DeliveryDispatch:
 
     def _mark_broker_recovered(self, operation: str, target: str) -> None:
         raise NotImplementedError
+
+    def _store_call_failed(
+        self,
+        operation: str,
+        target: str,
+        exc: Exception,
+        message: str,
+        started_at: float | None = None,
+    ) -> None:
+        self._mark_broker_failure(operation, target, exc, started_at)
+        self._outages.failed(operation, target, message, exc)
+
+    def _store_call_worked(self, operation: str, target: str) -> None:
+        self._mark_broker_recovered(operation, target)
+        self._outages.recovered(operation, target)
 
     async def _dispatch_batch(self, rows: list[dict[str, Any]]) -> None:
         """Dispatch a claimed batch and wait until every row of it is done."""
@@ -348,12 +368,15 @@ class DeliveryDispatch:
                 )
                 return
             await self._dispatch_one(row)
+            self._outages.recovered("dispatch", target)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             # One malformed row or transient completion write must not kill the
             # long-running poll loop.
-            self._logger.exception("dispatch crashed for row %s -- loop continues", row_id)
+            self._outages.failed(
+                "dispatch", target, f"dispatch crashed for row {row_id} -- loop continues", exc
+            )
         finally:
             self._gate.leave(admission)
             in_flight.pop(row_id, None)
@@ -408,13 +431,14 @@ class DeliveryDispatch:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._mark_broker_failure("renew", self._group, exc)
-                self._logger.exception(
-                    "claim renewal failed for group %s -- retrying next tick",
+                self._store_call_failed(
+                    "renew",
                     self._group,
+                    exc,
+                    f"claim renewal failed for group {self._group} -- retrying next tick",
                 )
                 continue
-            self._mark_broker_recovered("renew", self._group)
+            self._store_call_worked("renew", self._group)
             still_ours = sum(row_id in in_flight for row_id in row_ids)
             if renewed < still_ours:
                 self._logger.warning(
@@ -446,7 +470,7 @@ class DeliveryDispatch:
             event = self._serializer.deserialize(payload, event_type)
         except Exception as exc:
             self._logger.exception("undeserializable message %s -- dead-lettering", row_id)
-            await self._dead_letter(row_id, f"deserialize failed: {exc}", target)
+            await self._dead_letter(row_id, f"deserialize failed: {error_text(exc)}", target)
             return
         dispatched_at = time.monotonic()
         try:
@@ -478,14 +502,17 @@ class DeliveryDispatch:
             return
         except Exception as exc:
             attempts = cast(int, row.get("attempts", 0))
+            error = error_text(exc)
             self._logger.warning(
                 "dispatch failed for %s (attempt %d) -- %s",
                 row_id,
                 attempts + 1,
-                exc,
+                error,
+                # A retry fails at the same place; its line is enough.
+                exc_info=exc if attempts == 0 else None,
             )
-            if await self._fail(row_id, str(exc), target):
-                self._log_if_last_attempt(row, event_type, target, str(exc))
+            if await self._fail(row_id, error, target):
+                self._log_if_last_attempt(row, event_type, target, error)
             return
         await self._ack(row_id, target)
 
@@ -516,10 +543,15 @@ class DeliveryDispatch:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._mark_broker_failure("ack", target, exc, started_at)
-            self._logger.exception("ack failed for %s -- message stays claimed", row_id)
+            self._store_call_failed(
+                "ack",
+                target,
+                exc,
+                f"ack failed for {row_id} -- message stays claimed",
+                started_at,
+            )
         else:
-            self._mark_broker_recovered("ack", target)
+            self._store_call_worked("ack", target)
 
     async def _fail(self, row_id: str, error: str, target: str) -> bool:
         """Record a failed delivery; False when the claim was lost and nothing was written."""
@@ -527,7 +559,7 @@ class DeliveryDispatch:
         try:
             recorded = await self._broker.fail(
                 row_id,
-                error[:_MAX_STORED_ERROR_CHARS],
+                storable_text(error),
                 consumer_name=self._consumer_name,
                 max_attempts=self._max_attempts,
             )
@@ -544,7 +576,7 @@ class DeliveryDispatch:
         try:
             await self._broker.dead_letter(
                 row_id,
-                reason[:_MAX_STORED_ERROR_CHARS],
+                storable_text(reason),
                 consumer_name=self._consumer_name,
             )
         except asyncio.CancelledError:

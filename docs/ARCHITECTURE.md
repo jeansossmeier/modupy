@@ -886,7 +886,7 @@ with `FOR UPDATE SKIP LOCKED` (Postgres / MySQL 8.0.1+ / MariaDB 10.6+) so
 concurrent workers of a replicated module partition the backlog instead of
 blocking or double-claiming. An older MySQL or MariaDB server is rejected with a
 `ConfigurationError` when a consumer subscribes. It gets no unlocked claim,
-because InnoDB's REPEATABLE READ would let two consumers claim the same rows.
+because two consumers' plain reads would return, and claim, the same rows.
 It deserializes each row by its `event_type` header, dispatches to the local
 listeners, then removes the row (`completion_mode="delete"`, the default) or
 marks it `done` (`"mark"`, leaving it for the prune job). Poison rows (missing
@@ -899,6 +899,29 @@ dispatch failures increment `attempts` with capped backoff
 `max_delivery_attempts` (default 5). Idle polling backoff never narrows below
 the configured `poll_interval_ms`: it grows exponentially while the queue is
 empty but is capped at `max(poll_interval, 0.5s)`.
+
+*Isolation, deadlocks and lost connections.* An engine the broker builds from a
+URL runs in READ COMMITTED on Postgres and MySQL. Under InnoDB's default
+REPEATABLE READ, a claim or an ack also locks the index gaps that publishes
+insert into, so ordinary concurrent traffic deadlocks. READ COMMITTED does not
+end every deadlock: a prune, a dead-letter replay or a group drop locks many
+rows, in another order than the claims do. Every broker transaction that the
+server rolls back for a deadlock or a serialization failure is therefore run
+again (`DatabaseBroker._retry_rolled_back`, up to 8 attempts), as is one whose
+connection was lost before its last statement finished, which is what a pooled
+connection the server closed while it was idle looks like. A connection lost
+during COMMIT is not retried, because the commit may have happened: a direct
+`publish()` raises, and an outbox row is sent again under the same id. A MySQL
+server with `binlog_format=STATEMENT` refuses writes under READ COMMITTED, so
+there the broker stays on REPEATABLE READ, logs one WARNING and relies on the
+retry.
+
+*A server that does not answer.* Neither driver limits how long it waits, so the
+broker does: a publish or a completion write fails with `TimeoutError` after 60 s
+(`reclaim_stale_seconds` when that is longer), a claim after ten times that, and
+a prune after 6 h, since the last two may have large tables to scan. The
+consumer's health does not wait for the claim's limit: it reports `degraded` once
+a claim has gone unanswered for 30 s.
 
 *Crash recovery.* A worker that crashes between claim and ack leaves its row
 `claimed`; the next claim reclaims it once `claimed_at` is older than
@@ -989,11 +1012,14 @@ cost of a query per timestamp.
 
 *Retention.* Terminal rows (`done`/`dead`) accumulate, so the consumer runs a
 background prune. By default it deletes terminal rows, `done` and
-dead-lettered, older than 3 days: `retention_age_seconds` defaults to 259200
-and is measured from `created_at`. `prune_interval_seconds` (default 300) sets
+dead-lettered, 3 days after they became terminal: `retention_age_seconds`
+defaults to 259200 and is measured from the row's last claim or renewal
+(`claimed_at`, or `available_at` where the write that ended the row cleared
+it), so a dead letter is kept that long however old its event was.
+`prune_interval_seconds` (default 300) sets
 how often it runs, and `prune_interval_seconds = 0` disables pruning. Raise
 `retention_age_seconds` to keep terminal rows longer. `retention_count`
-(newest-N per `(target, consumer_group)`) adds a count cap on top of the age
+(the last N per `(target, consumer_group)`) adds a count cap on top of the age
 cutoff, which stays in force when only the count is set. Pending/claimed rows
 are never touched, so prune can't drop undelivered work. A permanently-defunct
 consumer group's pending rows are, by that same rule, never pruned — remove the
@@ -1024,7 +1050,10 @@ reads. Two consumers of one group on one file never claim the same row, but
 their claims run one after another instead of partitioning the backlog in
 parallel as on Postgres/MySQL. Every connection uses WAL journaling and
 `busy_timeout`, plus a bounded application-level retry on a transient
-"database is locked". Postgres `LISTEN`/`NOTIFY` (a low-latency alternative to polling) is a
+"database is locked". The writes of one process take turns: each waits up to
+30 s for the ones before it, so a burst of publishes is slowed down rather than
+refused, and only a longer queue fails, with a `TimeoutError` that says so.
+Postgres `LISTEN`/`NOTIFY` (a low-latency alternative to polling) is a
 planned opt-in; today the transport polls on every dialect.
 
 ### 8.5 The durable local SHM broker

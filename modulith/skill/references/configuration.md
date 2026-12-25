@@ -163,11 +163,11 @@ Environment overrides:
 | `state_dir` | a private per-user directory whose name derives from the install path | `shm`: where the store lives, created 0700. `database`: where the SQLite fallback goes when there is no `url`. Set it in production |
 | `max_delivery_attempts` | `5` | failed deliveries before a dead letter |
 | `retry_backoff_base_seconds`, `retry_backoff_cap_seconds` | `0.05`, `5` | wait before the next attempt, doubling up to the cap; each at most `86400`, base not above cap |
-| `reclaim_stale_seconds` | `60` | a delivery whose worker died is redelivered after this; a running listener's claim is renewed for at most ten times this |
+| `reclaim_stale_seconds` | `60` | a delivery whose worker died is redelivered after this; a running listener's claim is renewed for at most ten times this. On `database`, a value above 60 also raises how long a call waits for a server that does not answer |
 | `dispatch_concurrency` | `10` | listeners one consumer runs at once |
 | `batch_size`, `poll_interval_ms` | `100`, `20` | rows claimed per poll, and the poll cadence |
 | `completion_mode` | `"delete"` | `"delete"` removes an acknowledged row, `"mark"` keeps it until pruned |
-| `retention_age_seconds`, `prune_interval_seconds` | `259200` (3 days), `300` | dead and done rows are pruned after this age; `prune_interval_seconds = 0` stops pruning |
+| `retention_age_seconds`, `prune_interval_seconds` | `259200` (3 days), `300` | dead and done rows are pruned this long after they finished; `prune_interval_seconds = 0` stops pruning |
 | `orphan_retention_seconds` | `shm` `3600`, `database` `86400` | how long a publication is kept for a group that subscribes late |
 | `max_payload_bytes` | `16777216` | largest serialized event; `shm` at most `1000000000` |
 | `sqlite_synchronous` | `"NORMAL"` | `"FULL"` keeps the last commits through a power loss |

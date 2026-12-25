@@ -620,6 +620,8 @@ class ShmBroker:
 class ShmConsumer(PollingConsumer):
     """Compatibility wrapper over the shared durable polling lifecycle."""
 
+    _prune_batch_limit = _PRUNE_BATCH_LIMIT
+
     def __init__(
         self,
         *,

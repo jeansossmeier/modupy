@@ -225,22 +225,22 @@ What the supervisor's output shows:
 
 ```text
 WARNING:  [inventory] listener myapp.inventory.reserve failed for OrderCreated: RuntimeError: warehouse offline
-WARNING:  [inventory] Traceback (most recent call last):
-          ... the file and line that raised
-WARNING:  [inventory] dispatch failed for cold:1:1 (attempt 1) -- warehouse offline
-WARNING:  [inventory] delivery cold:1:5 of myapp.contracts.events.OrderCreated on myapp.contracts.events.OrderCreated for group modulith-inventory dead-lettered after 5 attempt(s): warehouse offline
+WARNING:  [inventory] dispatch failed for cold:1:1 (attempt 1) -- RuntimeError: warehouse offline
+WARNING:  [inventory] delivery cold:1:5 of myapp.contracts.events.OrderCreated on myapp.contracts.events.OrderCreated for group modulith-inventory dead-lettered after 5 attempt(s): RuntimeError: warehouse offline
 ```
+
+The first failed attempt also prints the listener's traceback; the retries do not repeat it.
 
 ```bash
 $ modulith broker dead-letter
 1 dead-lettered message(s):
-  1  myapp.contracts.events.OrderCreated  target=myapp.contracts.events.OrderCreated  group=modulith-inventory  attempts=5  last_error=warehouse offline
+  1  myapp.contracts.events.OrderCreated  target=myapp.contracts.events.OrderCreated  group=modulith-inventory  attempts=5  last_error=RuntimeError: warehouse offline
 
 $ modulith broker dead-letter --retry-all    # after fixing the listener
 resubmitted 1 dead-lettered message(s)
 ```
 
-- Run both with the service's broker configuration and environment (the same `state_dir`, URL and so on). They exit 1 when the store does not exist: `error: no shm broker store at ...`.
+- Run both with the service's broker configuration and environment (the same `state_dir`, URL and so on). They exit 1 when the store does not exist (`error: no shm broker store at ...`) or cannot be reached (`error: cannot use the database broker at ...`).
 - `--retry-all` puts each dead letter back in its group's queue; the **running workers** deliver it. This differs from `modulith outbox dead-letter --retry-all`, which runs the listeners inside the command.
 - On `redis-streams`, `--retry-all` resubmits a target only when its stream has one consumer group, and exits 1 naming the targets it left.
 - A hanging `async def` listener blocks its delivery slot. Bound it: `@listener(timeout=30)` cancels the call after 30 seconds and counts a failed attempt. Only `async def` listeners take a timeout.

@@ -642,7 +642,7 @@ async def test_listener_failure_retries_then_dead_letters(
     assert len(errors) == 1
     assert errors[0].endswith(
         f"of {EVENT_TYPE} on {TARGET} for group {GROUP} dead-lettered after 2 attempt(s): "
-        "listener failed"
+        "RuntimeError: listener failed"
     )
 
 
@@ -1416,6 +1416,42 @@ async def test_real_poll_loop_reclaims_after_one_shot_ack_failure(
     finally:
         await consumer.stop()
         await _close_test_broker(instance)
+
+
+async def test_one_prune_run_empties_a_backlog_larger_than_one_batch(broker: ShmBroker) -> None:
+    await broker.subscribe([TARGET], GROUP)
+    connection = sqlite3.connect(broker.store_location)
+    try:
+        connection.executemany(
+            "INSERT INTO shm_publication "
+            "(id, target, event_type, payload, created_at, retained_until) "
+            "VALUES (?, ?, ?, ?, 0, 0)",
+            [(f"p-{index}", TARGET, EVENT_TYPE, b"{}") for index in range(2500)],
+        )
+        connection.execute(
+            "INSERT INTO shm_delivery "
+            "(publication_id, consumer_group, status, attempts, available_at, "
+            "claim_generation, completed_at, created_at) "
+            "SELECT id, ?, 'dead', 1, 0, 1, 0, 0 FROM shm_publication",
+            (GROUP,),
+        )
+        connection.commit()
+        consumer = _consumer(
+            broker,
+            InMemoryEventBus(),
+            JsonEventSerializer(),
+            prune_interval_s=0.01,
+            retention_age_seconds=1,
+        )
+        stop_after_one_run = iter([False, True])
+        consumer._should_stop = lambda: next(stop_after_one_run)  # type: ignore[method-assign]
+
+        await consumer._prune_loop()
+
+        left = connection.execute("SELECT COUNT(*) FROM shm_publication").fetchone()[0]
+    finally:
+        connection.close()
+    assert left == 0
 
 
 async def test_prune_enablement_respects_interval_and_retention(broker: ShmBroker) -> None:

@@ -470,11 +470,14 @@ def test_k8s_manifest_cli_writes_two_deployments_with_image(make_fake_app, monke
 def test_k8s_manifest_cli_default_shm_broker_exits_one(make_fake_app, monkeypatch, tmp_path):
     make_fake_app({"orders": ""})
     (tmp_path / "pyproject.toml").write_text('[tool.modulith]\npackage = "fakeapp"\n')
+    state_home = tmp_path / "state-home"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
 
     result = runner.invoke(app, ["k8s-manifest"])
 
     assert result.exit_code == 1
     assert "shm" in result.output
+    assert not state_home.exists()
 
 
 def test_k8s_manifest_cli_stdout_output_starts_with_comment_and_has_ingress(
