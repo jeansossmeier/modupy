@@ -237,11 +237,12 @@ class Runtime:
         # are computed from the listeners then registered; later listeners
         # are local-only (see register_listener).
         self._consumer_built = False
-        # Importing-module names of listeners registered before the
-        # configuration (and so the application package) is known, such as
+        # Importing-module names of the queued listeners. One registered before
+        # the configuration (and so the application package) is known, such as
         # module packages an entry-point plugin imports while the plugin
-        # manager loads. Resolved into _listener_owners at the commit point.
-        self._unresolved_listener_modules: dict[Callable[..., Any], tuple[str, ...]] = {}
+        # manager loads, gets its _listener_owners entry from here at the commit
+        # point; a failed bootstrap reads which module registered each one.
+        self._queued_listener_modules: dict[Callable[..., Any], tuple[str, ...]] = {}
 
         # The (store, engine) pair bind_configured_outbox built from
         # ``outbox_url``; shutdown() disposes both.
@@ -370,13 +371,9 @@ class Runtime:
         _require_async_handler(event_type, handler)
         importing = _importing_module_names()
         with self._lock:
-            if self._config is None:
-                if importing:
-                    self._unresolved_listener_modules[handler] = importing
-            else:
-                owner = self._owning_module_package(importing)
-                if owner is not None:
-                    self._listener_owners[handler] = owner
+            owner = self._owning_module_package(importing)
+            if owner is not None:
+                self._listener_owners[handler] = owner
             if self._event_bus is not None:
                 if self._consumer_built:
                     logger.warning(
@@ -392,6 +389,8 @@ class Runtime:
                 self._event_bus.register(event_type, handler)
             else:
                 self._pending_listeners.append((event_type, handler))
+                if importing:
+                    self._queued_listener_modules[handler] = importing
 
     def mark_consumer_built(self) -> None:
         """Record that a worker fixed its broker subscriptions from the current listeners."""
@@ -1412,11 +1411,11 @@ class Runtime:
         # lands on this bus whether it comes before or after.
         with self._lock:
             self._flush_pending_listeners(event_bus, flushed)
-            for handler, importing in self._unresolved_listener_modules.items():
+            for handler, importing in self._queued_listener_modules.items():
                 owner = self._owning_module_package(importing)
                 if owner is not None:
                     self._listener_owners[handler] = owner
-            self._unresolved_listener_modules.clear()
+            self._queued_listener_modules.clear()
             self._plugin_manager = plugin_manager
             self._event_bus = event_bus
             self._broker_registry = broker_registry
@@ -1442,21 +1441,23 @@ class Runtime:
             return len(self._pending_listeners)
 
     def _drop_listeners_of_unloaded_modules(self) -> None:
-        """Forget queued listeners whose defining module has left ``sys.modules``.
+        """Forget queued listeners registered by a module that has left ``sys.modules``.
 
         Python removes a module whose import raised, so the retry imports it
-        again and its ``@listener`` decorators queue a second handler for the
-        same function. Handlers from modules that stay imported are kept: their
-        cached imports never register them again. Each dropped handler also
+        again and registers its listeners a second time. Handlers from modules
+        that stay imported are kept: their cached imports never register them
+        again. The module that registered a handler is not always the one that
+        defines it: ``listener(Service().method)`` names the class's file. Each
+        dropped handler also
         loses its ownership entry, which would otherwise pin the dead module's
         namespace for the process lifetime.
         """
         kept: list[tuple[type, Callable[..., Any]]] = []
         for event_type, handler in self._pending_listeners:
-            module = getattr(handler, "__module__", None)
-            if isinstance(module, str) and module not in sys.modules:
+            importing = self._queued_listener_modules.get(handler)
+            if importing is not None and importing[0] not in sys.modules:
                 self._listener_owners.pop(handler, None)
-                self._unresolved_listener_modules.pop(handler, None)
+                self._queued_listener_modules.pop(handler, None)
             else:
                 kept.append((event_type, handler))
         self._pending_listeners[:] = kept
@@ -1640,7 +1641,7 @@ class Runtime:
         self._modules = []
         self._pending_listeners = []
         self._listener_owners = {}
-        self._unresolved_listener_modules = {}
+        self._queued_listener_modules = {}
         self._hosted_module = None
         self._cohosted_modules = ()
         self._remote_event_types = None
