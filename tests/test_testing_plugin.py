@@ -12,12 +12,8 @@ event classes), matching how application code is typically written.
 """
 
 import os
-<<<<<<< HEAD
-import sys
-||||||| 4145127
-=======
 import re
->>>>>>> 26ac8f8
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -245,32 +241,12 @@ def test_two(modulith_app):
 }
 
 
-@pytest.mark.parametrize("name", ["Base", "engine"])
-def test_modulith_app_names_the_kept_module_behind_a_table_already_defined(
-    pytester, name: str
-) -> None:
-    """SQLAlchemy's error names neither the fixture that imports the models
-    again nor the conftest import that keeps the metadata they are on."""
-    pytest.importorskip("sqlalchemy")
-    _write_app(pytester, {**_TABLE_APP, "tests/conftest.py": f"from shop.db import {name}\n"})
-
-    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
-
-    result.assert_outcomes(passed=1, failed=1)
-    result.stdout.fnmatch_lines(
-        [
-            "*RuntimeWarning: shop.db was imported before modulith_app started, at the top of a "
-            'conftest.py * while shop.orders.models is imported again in every test. * "Table '
-            "'orders' is already defined\". Import shop.db inside the tests, or in a fixture that "
-            "requests modulith_app."
-        ]
-    )
-
-
 @pytest.mark.parametrize(
     "conftest",
     [
         pytest.param("", id="nothing-imported-before"),
+        pytest.param("from shop.db import Base\n", id="base-imported-before"),
+        pytest.param("from shop.db import engine\n", id="engine-imported-before"),
         pytest.param("import shop.db\nimport shop.orders\n", id="models-imported-before-too"),
         pytest.param(
             """\
@@ -288,9 +264,7 @@ def tables(modulith_app):
         ),
     ],
 )
-def test_modulith_app_does_not_warn_of_tables_that_are_declared_once(
-    pytester, conftest: str
-) -> None:
+def test_modulith_app_lets_each_test_import_the_tables(pytester, conftest: str) -> None:
     pytest.importorskip("sqlalchemy")
     _write_app(pytester, {**_TABLE_APP, "tests/conftest.py": conftest})
 
@@ -331,46 +305,6 @@ def test_scenario_within_times_out_when_event_absent(scenario) -> None:
             .expect_event(OrderConfirmed)
             .within(seconds=0.2)
         )
-
-
-def test_scenario_miss_lists_what_was_published_instead(scenario) -> None:
-    _isolate()
-
-    def trigger() -> None:
-        publish_sync(OrderPlaced(order_id="1"))
-        publish_sync(OrderConfirmed(order_id="1"))
-
-    with pytest.raises(AssertionError) as caught:
-        scenario.call(trigger).expect_event(OrderConfirmed).matching(
-            lambda e: e.order_id == "2"
-        ).within(seconds=1)
-    assert str(caught.value) == (
-        "expected event OrderConfirmed not seen within 1s; published instead:\n"
-        "  OrderPlaced(order_id='1')\n"
-        "  OrderConfirmed(order_id='1'), which matching() rejected"
-    )
-
-    with pytest.raises(AssertionError) as caught:
-        scenario.call(lambda: None).within(seconds=0)
-    assert str(caught.value) == (
-        "expected event OrderConfirmed not seen within 0s; nothing was published"
-    )
-
-
-def test_scenario_miss_tells_two_copies_of_an_event_class_apart(scenario) -> None:
-    _isolate()
-
-    def another_copy() -> type:
-        @event
-        @dataclass(frozen=True)
-        class OrderConfirmed:
-            order_id: str
-
-        OrderConfirmed.__qualname__ = "OrderConfirmed"
-        return OrderConfirmed
-
-    with pytest.raises(AssertionError, match="of another OrderConfirmed class: import the event"):
-        scenario.publish(another_copy()("1")).expect_event(OrderConfirmed).within(seconds=1)
 
 
 _EVENT_APP = {
@@ -422,36 +356,7 @@ def test_payment(scenario):
 """
 
 
-def test_scenario_miss_names_the_modules_imported_at_the_top_of_a_test_file(pytester) -> None:
-    """Such a module registered its listeners before the fixture's reset and is
-    not imported again, in this test or a later one."""
-    _write_app(
-        pytester,
-        {
-            **_EVENT_APP,
-            "tests/test_a.py": "import shop.payments"
-            + _EVENT_TEST
-            + "\n\ntest_two = test_payment\n",
-        },
-    )
-
-    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
-
-    result.assert_outcomes(failed=2)
-    result.stdout.fnmatch_lines(
-        [
-            "E*expected event OrderPaid not seen within 1s; published instead:",
-            "E*OrderPlaced(order_id='1')",
-            "E*The listeners in shop.payments are not registered: * Import application code "
-            "inside the test, not at the top of the test file or conftest.py: *",
-        ]
-        * 2
-    )
-    # Neither the plugin's frames nor its source: the test is all there is to fix.
-    result.stdout.no_fnmatch_line("*testing.py*")
-
-
-def test_scenario_miss_does_not_blame_an_early_import_without_listeners(pytester) -> None:
+def test_a_scenario_miss_shows_no_plugin_frames(pytester) -> None:
     _write_app(
         pytester,
         {
@@ -464,7 +369,8 @@ def test_scenario_miss_does_not_blame_an_early_import_without_listeners(pytester
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
 
     result.assert_outcomes(failed=1)
-    result.stdout.no_fnmatch_line("*not registered*")
+    result.stdout.fnmatch_lines(["E*expected event OrderPaid not seen within 1s"])
+    result.stdout.no_fnmatch_line("*testing.py*")
 
 
 @pytest.mark.parametrize("trigger", ["call(fail)", "call(afail)"], ids=["def", "async-def"])

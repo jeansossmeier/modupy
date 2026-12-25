@@ -36,6 +36,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import dataclasses
 import difflib
 import functools
@@ -66,7 +67,7 @@ from ._error_text import error_text as _error_text
 from .types import EventPublishReceipt as _EventPublishReceipt
 
 if typing.TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
     from typing import Any, Self
 
@@ -517,6 +518,7 @@ class Scenario:
         """
         from .runtime import _runtime
 
+        __tracebackhide__ = True
         self._step_ran = None
         if self._expected_type is None:
             raise ValueError("call expect_event(...) before within(...)")
@@ -569,6 +571,7 @@ class Scenario:
         """
         from .sync import PublishSyncTimeout, _get_or_create_loop, publish_sync
 
+        __tracebackhide__ = True
         if self._call is None:
             try:
                 publish_sync(self._event, timeout=budget.left())
@@ -582,9 +585,14 @@ class Scenario:
         # bounded by the shared budget like every other trigger kind — called
         # directly on this thread, a stalled trigger would hang within() forever.
         # Python threads can't be force-killed, so an overrun leaves the
-        # thread to finish in the background as a daemon.
+        # thread to finish in the background as a daemon. A new thread starts
+        # from an empty context, so it runs in a copy of the caller's: the
+        # test's ContextVars (a bound outbox session) reach the trigger.
         called: concurrent.futures.Future[Any] = concurrent.futures.Future()
-        threading.Thread(target=_resolve, args=(called, self._call), daemon=True).start()
+        in_context = contextvars.copy_context().run
+        threading.Thread(
+            target=in_context, args=(_resolve, called, self._call), daemon=True
+        ).start()
         if not budget.covers(called):
             return False
         result = called.result()
@@ -716,6 +724,7 @@ def _name_of(thing: Any) -> str:
 
 
 def _resolve(future: concurrent.futures.Future[Any], fn: Callable[[], Any]) -> None:
+    __tracebackhide__ = True
     try:
         future.set_result(fn())
     except BaseException as exc:  # raised again on the thread that waits
@@ -804,6 +813,24 @@ def pytest_configure(config: pytest.Config) -> None:
     )
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_cmdline_main(config: pytest.Config) -> None:
+    """Keep pytest-xdist's looponfail off in an isolated child, and give its
+    worker the parent's command line.
+
+    An inherited ``-f`` in any spelling (``-vf``, ``--looponfail``) would rerun
+    the child's test on every file change until the timeout killed it. The
+    worker's config is rebuilt from this one's option values and positional
+    args alone, so the children it starts would lose every other CLI option.
+    """
+    if not getattr(config.option, "looponfail", False):
+        return
+    if os.environ.get(_ISOLATION_GUARD) == "1":
+        config.option.looponfail = False
+    else:
+        config.option.modulith_parent_args = list(config.invocation_params.args)
+
+
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Apply per-test marker behavior before the test body runs."""
     _read_settings_of(item)
@@ -846,6 +873,97 @@ _RESULT_FILE_ENV = "MODULITH_ISOLATED_RESULT_FILE"
 # The writer runs while the test's own monkeypatches are still active, so it
 # must not look ``open`` up in ``builtins`` at write time.
 _open = open
+# Must match the ``pytest11`` entry-point name in pyproject.toml.
+_ENTRY_POINT_NAME = "modulith"
+# The skip, xfail or xpass record of the isolated child whose call report the
+# parent is making; see _ChildOutcome.
+_CHILD_RECORD: pytest.StashKey[dict[str, Any] | None] = pytest.StashKey()
+_CHILD_OUTCOME_PLUGIN = "modulith-child-outcome"
+
+
+def _child_plugin_args(config: pytest.Config) -> list[str]:
+    """``-p`` options that load this plugin, and pytest-xdist when the parent
+    has it, in the isolated child exactly once, and keep xdist in-process.
+
+    The parent may have registered either without a ``-p`` the child receives
+    (``pytest.main(plugins=[...])``), and with plugin autoload disabled the
+    child would then run without it. Loading it under the name the parent
+    used is a no-op when the child registers it anyway. Under any other
+    name than the entry point, the parent did not autoload the entry point, so
+    the child blocks it too: pluggy refuses one module under two names.
+    """
+    pm = config.pluginmanager
+    plugins = [(pm.get_name(sys.modules[__name__]) or _ENTRY_POINT_NAME, _ENTRY_POINT_NAME)]
+    xdist = sys.modules.get("xdist.plugin")
+    xdist_name = pm.get_name(xdist) if xdist is not None else None
+    if xdist_name:
+        plugins.append((xdist_name, "xdist"))
+    args: list[str] = []
+    for name, entry_point in plugins:
+        args += ["-p", name]
+        if name != entry_point:
+            args += ["-p", f"no:{entry_point}"]
+    # An inherited -n would start a whole xdist session per isolated test.
+    if xdist_name:
+        args.append("--numprocesses=0")
+    return args
+
+
+class _ChildOutcome:
+    """Puts the outcome an isolated test's child recorded in its call report.
+
+    Skip and xfail marks are evaluated in the child only, so the parent's own
+    report would read every such test as passed. Edited in the innermost
+    makereport wrapper, so other plugins' plain implementations still run and
+    their wrappers (allure-pytest) read the child's outcome: pluggy runs a
+    ``trylast`` wrapper registered later inside earlier ones, so this one is
+    registered once collection has loaded every conftest (see
+    ``pytest_collection_finish``).
+    """
+
+    @pytest.hookimpl(wrapper=True, trylast=True)
+    def pytest_runtest_makereport(
+        self, item: pytest.Item, call: pytest.CallInfo[Any]
+    ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+        report = yield
+        child = item.stash.get(_CHILD_RECORD, None) if call.when == "call" else None
+        if child is not None:
+            report.outcome = child["outcome"]
+            longrepr = child["longrepr"]
+            report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
+            if child["wasxfail"] is not None:
+                report.wasxfail = child["wasxfail"]
+        return report
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Register ``_ChildOutcome`` after every plugin and conftest collection loads."""
+    pm = session.config.pluginmanager
+    if not pm.has_plugin(_CHILD_OUTCOME_PLUGIN):
+        pm.register(_ChildOutcome(), _CHILD_OUTCOME_PLUGIN)
+
+
+def _phase_hook(item: pytest.Item, name: str) -> Any:
+    """*item*'s hook *name* without pytest's ``runner``, ``skipping`` and (before
+    pytest 8) ``nose`` plugins.
+
+    Their implementations set up the test's fixtures, run its body and its
+    nose-style setup and evaluate its skip and xfail marks, all of which happen
+    in the child. The
+    other plugins' implementations still run here, so the state they keep
+    for the reports of the isolated test is in place. Conftests that do not
+    apply to the item stay out, as through ``item.ihook``.
+    """
+    pm = item.config.pluginmanager
+    applies = {impl.plugin for impl in getattr(item.ihook, name).get_hookimpls()}
+    others = {impl.plugin for impl in getattr(pm.hook, name).get_hookimpls()} - applies
+    return pm.subset_hook_caller(
+        name,
+        remove_plugins=[
+            *others,
+            *filter(None, (pm.get_plugin(p) for p in ("runner", "skipping", "nose"))),
+        ],
+    )
 
 
 class _IsolatedResultWriter:
@@ -874,7 +992,8 @@ class _IsolatedResultWriter:
 # cacheprovider plugin disabled (``-p no:cacheprovider``), so cache-backed
 # options would be rejected there as unrecognized, as would a ``cache_dir`` ini
 # value under ``--strict-config``, and stepwise depends on the cache.
-# ``--looponfail`` never ends.
+# ``--basetemp`` is per-run private: pytest WIPES that directory at startup, so
+# sharing the parent's would destroy its live tmp artifacts.
 _CHILD_UNSAFE_FLAGS = {
     "--cache-clear",
     "--cache-show",
@@ -882,7 +1001,6 @@ _CHILD_UNSAFE_FLAGS = {
     "--ff",
     "--lf",
     "--last-failed",
-    "--looponfail",
     "--new-first",
     "--nf",
     "--stepwise",
@@ -892,55 +1010,125 @@ _CHILD_UNSAFE_FLAGS = {
     "--sw",
     "--sw-reset",
     "--sw-skip",
-    "-f",
+    "--clean-alluredir",  # would empty the parent's allure results mid-run
+    # Without it pytest-json-report stays off, its other options inert; one of
+    # them (--json-report-omit) takes several values, so it cannot be dropped.
+    "--json-report",
+    "--benchmark-autosave",
 }
-# Unsafe options that take a value (possibly as a separate argv token): places
-# the parent run writes to. pytest wipes ``--basetemp`` at startup, and the
-# child's outcome reaches the parent's report through the result file.
+# Unsafe options that take a value (possibly as a separate argv token). Report
+# options: the child's outcome reaches the parent's reports through the result
+# file, while the child itself, run where the parent was started, would write
+# the same report again, truncating the parent's.
+# shortcut: pytest's options and those of junitxml, report-log, html, allure,
+# json-report, benchmark and xdist only, all long options, matched as whole
+# tokens; add another plugin's when it writes a file per run (a short one would
+# need argparse's clustering rules: -vX is -v -X). pytest-benchmark still makes
+# its storage directory, empty, in the child, as in every run;
+# --benchmark-storage stays for --benchmark-compare.
 _CHILD_UNSAFE_VALUE_OPTS = {
-    "--alluredir",
     "--basetemp",
     "--lfnf",
     "--last-failed-no-failures",
     "--junitxml",
     "--junit-xml",
-    "--log-file",
     "--report-log",
+    "--html",
+    "--alluredir",
+    "--benchmark-json",
+    "--benchmark-save",
+    "--pastebin",  # the child's session is part of the parent's paste
+}
+# Unsafe options whose value is optional: as in the parent's own parse, the
+# next token is their value unless it is an option.
+_CHILD_UNSAFE_OPTIONAL_VALUE_OPTS = {
+    "--debug",  # its trace file is opened for writing at startup, like a log file
+    "--benchmark-histogram",
+    "--benchmark-cprofile-dump",
 }
 
 
-def _forwarded_parent_args(config: pytest.Config) -> list[str]:
-    """The options the parent was started with, minus positional test targets and
-    options that are meaningless or destructive in the isolated child.
+def _read_arg_files(args: typing.Iterable[str], config: pytest.Config) -> typing.Iterator[str]:
+    """*args* with each ``@file`` that pytest read as more arguments (pytest
+    8.2+) replaced by the file's lines, one argument each, as argparse reads
+    them. One that pytest took as a test target stays, for the positional
+    filter, and so does one that can no longer be read: the child then fails on
+    it as pytest would."""
+    if pytest.version_tuple < (8, 2):
+        yield from args
+        return
+    for arg in args:
+        if not arg.startswith("@") or arg in (config.option.file_or_dir or []):
+            yield arg
+            continue
+        # argparse's encoding, the locale's before Python 3.12.
+        fs_encoding = sys.version_info >= (3, 12)
+        try:
+            text = (config.invocation_params.dir / arg[1:]).read_text(
+                encoding=sys.getfilesystemencoding() if fs_encoding else None,
+                errors=sys.getfilesystemencodeerrors() if fs_encoding else None,
+            )
+        except (OSError, UnicodeError):
+            yield arg
+            continue
+        yield from _read_arg_files(text.splitlines(), config)
 
-    The child re-runs a single test, so everything else about the parent
-    invocation — custom ``pytest_addoption`` flags, plugins, ``-m``/``-k``
-    filters, verbosity — must carry over from where pytest reads options, in its
-    order: ini ``addopts``, ``PYTEST_ADDOPTS``, the command line. The child reads
-    neither of the first two itself, which would undo the filter. ``--cov*`` and
-    pytest-xdist's options are forwarded verbatim too but neutralized by what the
-    caller appends: ``--cov`` cannot be filtered out here because it takes an
-    optional value (``--cov myapp`` is two tokens), so dropping the flag alone
-    would leave a stray positional in the child. Positional targets are
-    identified by membership in ``config.option.file_or_dir`` (an option
-    *value* that string-equals a positional target would be dropped too —
-    a heuristic, but pytest itself offers no cleaner split).
+
+def _parent_config_args(config: pytest.Config) -> list[str]:
+    """The parent's rootdir, conftest cut-off and ini file, which the child
+    would look for again from its test's folder: a ``setup.py`` or a pytest
+    table there would hide the ones the rest of the run uses. When the parent
+    has no ini file, the child may still find one above its test.
+    """
+    inipath = config.inipath
+    cutoff = config.getoption("confcutdir") or (inipath.parent if inipath else config.rootpath)
+    args = [f"--rootdir={config.rootpath}", f"--confcutdir={cutoff}"]
+    return [*args, "-c", str(inipath)] if inipath else args
+
+
+def _forwarded_parent_args(config: pytest.Config) -> list[str]:
+    """The parent's ini ``addopts``, ``PYTEST_ADDOPTS`` and CLI args, in that
+    order (pytest's own) and with ``@file`` arguments read as pytest read them,
+    minus positional test targets and options that are meaningless or
+    destructive in the isolated child.
+
+    The child re-runs a single nodeid, so everything else about the parent
+    invocation — custom ``pytest_addoption`` flags, ``-m``/``-k`` filters,
+    verbosity — must carry over; dropping them would silently revert isolated
+    tests to option defaults. The child clears its own ini ``addopts``
+    (``-o addopts=``) and runs without ``PYTEST_ADDOPTS``, so it receives them
+    only through this filter. ``--cov*`` options are forwarded verbatim too
+    but neutralized by the trailing ``--no-cov`` the caller appends, so the
+    child writes no coverage report or data file of its own; coverage started
+    in it as in any subprocess of the run (pytest-cov 6's ``.pth``, coverage's
+    ``patch = subprocess``) still adds its lines to the parent's data.
+    Positional targets are identified by membership in
+    ``config.option.file_or_dir`` (an option *value* that string-equals a
+    positional target would be dropped too — a heuristic, but pytest itself
+    offers no cleaner split).
     """
     positionals = set(config.option.file_or_dir or [])
-    given = [
-        *config.getini("addopts"),
-        *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
-        *map(os.fspath, config.invocation_params.args),
-    ]
     forwarded: list[str] = []
-    skip_next = False
-    for arg in given:
-        if skip_next:
-            skip_next = False
+    skip_next = skip_value = False
+    for arg in _read_arg_files(
+        [
+            *config.getini("addopts"),
+            *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
+            # In pytest-xdist's looponfail worker, see pytest_cmdline_main.
+            *getattr(config.option, "modulith_parent_args", config.invocation_params.args),
+        ],
+        config,
+    ):
+        if skip_next or (skip_value and not arg.startswith("-")):
+            skip_next = skip_value = False
             continue
+        skip_value = False
         base = arg.split("=", 1)[0]
         if base in _CHILD_UNSAFE_VALUE_OPTS:
             skip_next = "=" not in arg
+            continue
+        if base in _CHILD_UNSAFE_OPTIONAL_VALUE_OPTS:
+            skip_value = "=" not in arg
             continue
         if base in _CHILD_UNSAFE_FLAGS:
             continue
@@ -1033,19 +1221,25 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     synthesize a report from the child's exit code and the outcome it
     records to a private result file, so a skip or xfail stays one and a
     child that ran no test, or exited before the test finished, fails.
-    Setup and teardown reports bracket that call report, as in pytest's own
-    protocol. Retries (``--reruns``) happen inside the child; only the
+    Setup and teardown reports bracket that call report, and other plugins'
+    hooks for each phase run, as in pytest's own protocol (see
+    ``_phase_hook``). Retries (``--reruns``) happen inside the child; only the
     attempt it finishes with decides the outcome. Returning ``None`` for
     every other case hands control straight back to pytest's default
     protocol, so unmarked tests are completely unaffected.
 
-    The child inherits the parent's options (see ``_forwarded_parent_args``),
-    runs from pytest's rootdir, and is killed after ``modulith_isolated_timeout``
-    seconds (ini option, default 300) so one hung test can't block the suite
-    forever; it has the terminal when one debugs it there (see
-    ``_run_on_terminal``). The launch itself happens
+    The child inherits the parent invocation's options (see
+    ``_forwarded_parent_args``) and its rootdir, conftest cut-off and ini file
+    (see ``_parent_config_args``), loads this plugin and pytest-xdist under the
+    parent's names and runs in-process under xdist
+    (see ``_child_plugin_args``), runs in the directory the parent was
+    started in, as an inline test does, and is killed after
+    ``modulith_isolated_timeout`` seconds (ini option, default 300) so one
+    hung test can't block the suite forever; it has the terminal when one
+    debugs it there (see ``_run_on_terminal``). The launch itself happens
     inside the reported call, so any failure — fork/exec error, timeout,
-    nonzero exit — fails only this test item, never the whole session.
+    nonzero exit — fails only this test item, never the whole session. Ctrl-C
+    kills the child and ends the session, as during an inline test.
     """
     if item.get_closest_marker("modulith_isolated") is None:
         return None
@@ -1057,20 +1251,22 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     ihook = item.ihook
     ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
 
-    config = item.config
     env = dict(os.environ)
     env[_ISOLATION_GUARD] = "1"
-    env.pop("PYTEST_ADDOPTS", None)
+    env.pop("PYTEST_ADDOPTS", None)  # forwarded, filtered, in argv instead
+    # The child runs where the parent was started, so the relative paths it
+    # inherits (-c, --rootdir, --confcutdir, --ignore, ...) resolve as in the
+    # parent. Its test is named by its file's path: the nodeid's is relative to
+    # the rootdir, and empty when the rootdir is not above the test.
+    _, sep, rest = item.nodeid.partition("::")
     argv = [
         sys.executable,
         "-m",
         "pytest",
-        *_forwarded_parent_args(config),
-        # The child has another working directory than a relative path given here.
-        f"--rootdir={config.rootpath}",
-        *(["-c", str(config.inipath)] if config.inipath is not None else []),
-        # Not the nodeid itself, whose path says nothing for a file outside the rootdir.
-        "::".join([str(item.path), *item.nodeid.split("::")[1:]]),
+        *_forwarded_parent_args(item.config),
+        *_parent_config_args(item.config),
+        f"{item.path}{sep}{rest}",
+        *_child_plugin_args(item.config),
         "-p",
         "no:cacheprovider",
         "-o",
@@ -1081,14 +1277,19 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
     # always trip and fail the isolated test for reasons unrelated to it.
     # Only pass --no-cov when pytest-cov actually armed itself for this run:
     # the option does not exist otherwise and pytest would exit the child 4.
-    if config.pluginmanager.hasplugin("_cov"):
+    if item.config.pluginmanager.hasplugin("_cov"):
         argv.append("--no-cov")
-    if hasattr(config.option, "numprocesses"):  # pytest-xdist
-        argv.append("-n0")
+    # pytest opens its log file for writing at startup, so a child sharing the
+    # parent's would truncate it. The last --log-file wins over every other
+    # spelling, the log_file ini key included; the option exists unless the
+    # logging plugin is blocked, for the child too.
+    if hasattr(item.config.option, "log_file"):
+        argv.append(f"--log-file={os.devnull}")
 
     def _outcome() -> dict[str, Any] | None:
         """Run the child; return its skip/xfail/xpass record, or None for a pass."""
-        raw_timeout = config.getini("modulith_isolated_timeout")
+        _phase_hook(item, "pytest_runtest_call")(item=item)
+        raw_timeout = item.config.getini("modulith_isolated_timeout")
         try:
             timeout = float(raw_timeout)
         except (TypeError, ValueError):
@@ -1099,17 +1300,18 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
         fd, result_path = tempfile.mkstemp(prefix="modulith-isolated-", suffix=".jsonl")
         os.close(fd)
         env[_RESULT_FILE_ENV] = result_path
-        run: dict[str, Any] = {"env": env, "cwd": str(config.rootpath), "timeout": timeout}
-        shows_output = _shows_output(config)
+        run: dict[str, Any] = {
+            "env": env,
+            "cwd": str(item.config.invocation_params.dir),
+            "timeout": timeout,
+        }
+        shows_output = _shows_output(item.config)
         try:
             try:
                 if shows_output:
-                    capture = config.pluginmanager.getplugin("capturemanager")
-                    returncode, stdout, stderr = (
-                        _run_on_terminal(argv, **run, capture=capture),
-                        "",
-                        "",
-                    )
+                    capture = item.config.pluginmanager.getplugin("capturemanager")
+                    returncode = _run_on_terminal(argv, **run, capture=capture)
+                    stdout = stderr = ""
                 else:
                     returncode, stdout, stderr = _run_to_files(argv, **run)
             except subprocess.TimeoutExpired as exc:
@@ -1160,41 +1362,33 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
             None,
         )
 
-    def _report_phase(when: typing.Literal["setup", "teardown"], func: Callable[[], None]) -> None:
-        phase = CallInfo.from_call(
-            func, when=when, reraise=(pytest.exit.Exception, KeyboardInterrupt)
-        )
-        ihook.pytest_runtest_logreport(
-            report=ihook.pytest_runtest_makereport(item=item, call=phase)
-        )
+    # As in pytest's runner: Ctrl-C ends the session, after subprocess.run has
+    # killed the child, instead of failing only the test it interrupted.
+    reraise = (pytest.exit.Exception, KeyboardInterrupt)
 
-    # Setup, call and teardown reports go through makereport in that order, as
-    # in _pytest.runner.runtestprotocol: pytest-rerunfailures starts its
-    # per-attempt state on the setup report and fails on a call report that
-    # arrives first. Nothing is set up in this process, so setup trivially passes.
-    _report_phase("setup", lambda: None)
-    call = CallInfo.from_call(_outcome, when="call")
-    report = ihook.pytest_runtest_makereport(item=item, call=call)
-    # skip/xfail marks are evaluated in the child only, so its record decides
-    # the outcome; the parent-side report alone would read every one as passed.
-    child = call.result if call.excinfo is None else None
-    if child is not None:
-        report.outcome = child["outcome"]
-        longrepr = child["longrepr"]
-        report.longrepr = tuple(longrepr) if isinstance(longrepr, list) else longrepr
-        if child["wasxfail"] is not None:
-            report.wasxfail = child["wasxfail"]
-    ihook.pytest_runtest_logreport(report=report)
-    # The test body ran entirely in the child, so this item's per-test
-    # plugin hooks (setup/teardown) never ran here. We must still reconcile
-    # the fixture stack to nextitem, or the next item's setup trips
-    # "previous item was not torn down properly". Drive SetupState directly
-    # rather than the pytest_runtest_teardown hook: the latter also invokes
-    # other plugins' teardown (e.g. logging's caplog stash cleanup) whose
-    # matching setup we skipped. teardown_exact only finalizes the collector
-    # stack and does not require this item to have been set up. A finalizer
-    # that fails is this item's teardown error, as for an inline test.
-    _report_phase("teardown", lambda: item.session._setupstate.teardown_exact(nextitem))
+    def _report_phase(
+        when: typing.Literal["setup", "teardown"], func: Callable[[], None]
+    ) -> pytest.TestReport:
+        phase = CallInfo.from_call(func, when=when, reraise=reraise)
+        phase_report: pytest.TestReport = ihook.pytest_runtest_makereport(item=item, call=phase)
+        ihook.pytest_runtest_logreport(report=phase_report)
+        return phase_report
+
+    # Each phase runs its hooks, then makereport and logreport, in the order of
+    # _pytest.runner.runtestprotocol: plugins carry per-test state from one to
+    # the next (pytest-rerunfailures starts its per-attempt state on the setup
+    # report, pytest-json-report reads in makereport what its phase hook made).
+    if _report_phase("setup", lambda: _phase_hook(item, "pytest_runtest_setup")(item=item)).passed:
+        call = CallInfo.from_call(_outcome, when="call", reraise=reraise)
+        item.stash[_CHILD_RECORD] = call.result if call.excinfo is None else None
+        report = ihook.pytest_runtest_makereport(item=item, call=call)
+        del item.stash[_CHILD_RECORD]
+        ihook.pytest_runtest_logreport(report=report)
+    # The whole teardown hook, pytest's runner included: its teardown_exact
+    # reconciles the fixture stack to nextitem (or the next item's setup trips
+    # "previous item was not torn down properly") and needs no setup of this
+    # item. A finalizer that fails is this item's teardown error, as inline.
+    _report_phase("teardown", lambda: ihook.pytest_runtest_teardown(item=item, nextitem=nextitem))
     ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
     return True
 
