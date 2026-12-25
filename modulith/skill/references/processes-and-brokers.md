@@ -98,10 +98,10 @@ router = APIRouter(dependencies=[Depends(require_user)])  # runs in every shape
 from myapp.orders.api import router as router  # noqa: E402
 ```
 
-`modulith run` and `modulith dev` check `main.py` at startup and warn, naming what it found:
+`modulith run` and `modulith dev` check `main.py` at startup, and `modulith k8s-manifest` and `modulith extract` when they finish, and warn, naming what they found:
 
 ```text
-WARNING:  myapp.main:app sets up what no worker runs: under the process topology a worker serves only its modules' routers under /<module>, and myapp.main never runs there.
+WARNING:  myapp.main:app sets up what no worker runs: a worker, under the process topology, in a pod or in an extracted service, serves only its modules' routers under /<module>, and myapp.main never runs there.
   middleware: CORSMiddleware
   dependencies added to the routes of orders: require_user
   exception handlers: OutOfStock
@@ -115,7 +115,7 @@ More startup lines to act on:
 - `myapp.main:app does not serve these routes, but workers do, so the process topology makes them public`: a module exposes a `router` that `main.py` leaves out. Take the named routes off it, or guard it.
 - `myapp.main:app serves URLs that answer 404 under the process topology`: lists `moved: GET /api/orders/ -> /orders/` and `not served: GET /healthz`. Mount each router at `/<module>` and move the app's own routes onto a module.
 - `WebSocket routes answer 403 under the process topology`: the proxy forwards HTTP only. Use server-sent events, or the single topology.
-- `check of myapp.main:app skipped (...)`: `main.py` failed to import, took over 5 seconds, or is not a FastAPI app, so nothing above was checked. Go through the table by hand; silence about the login check proves nothing here.
+- `check of myapp.main:app skipped (...)`: `main.py` does not exist, failed to import, took over 5 seconds (30 for `k8s-manifest` and `extract`), or is not a FastAPI app, so nothing above was checked. Go through the table by hand; silence about the login check proves nothing here.
 - `module 'orders' exposes no 'router' attribute — this worker serves no HTTP routes, so every request to /orders/... returns 404.` Expected for a listener-only module; otherwise re-export the router as above.
 - `no module exposes a 'router' attribute (...)`: nothing is served at all.
 

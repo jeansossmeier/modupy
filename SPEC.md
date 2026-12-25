@@ -1242,7 +1242,9 @@ modulith info  # show detected config, modules, plugins
 application modules to derive artifacts; they are build-time tools for trusted
 source. Extraction writes a wheel-buildable project through a staging
 directory and rejects output symlinks, output inside the source package,
-non-empty targets, and any symlink in the copied source. Kubernetes
+non-empty targets, and any symlink in the copied source. `extract` and
+`k8s-manifest` also read the app in `<package>/main.py`, in a process of its own,
+and warn on stderr about what it sets up that no worker runs. Kubernetes
 names are RFC-1123 labels with stable hashes for long inputs, ports must be
 1–65535, only supported broker environment contracts are emitted, the outbox and
 the other settings a pod reads from its environment are passed when they are set,
@@ -1457,7 +1459,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `_worker.py` | ✅ | Per-module FastAPI app generator (Phase 3) |
 | `_consumer.py` | ✅ | BrokerConsumer: per-worker stream subscription + dispatch (Phase 3) |
 | `supervisor.py` | ✅ | Process orchestration (Phase 3) |
-| `_inspect.py` | ✅ | The subprocess `modulith run` bootstraps the application in under the process topology, so the supervisor imports no application module |
+| `_inspect.py` | ✅ | The subprocess `modulith run` bootstraps the application in under the process topology, so the supervisor imports no application module; `k8s-manifest` and `extract` check the application's `main.py` in it |
 | `proxy.py` | ✅ | Reverse proxy (Phase 3) |
 | `testing.py` | ✅ | pytest plugin entry points (Phase 2) |
 | `__main__.py` | ✅ | `python -m modulith`, the same entry point as the `modulith` command |

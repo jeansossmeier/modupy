@@ -296,7 +296,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 ```
 
 - Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. Wait for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
-- `warning: there is no module 'myapp.mian'`: the app argument names a module that does not exist. The workers start without the app, so this is only a likely typo.
+- `WARNING:  check of myapp.mian:app skipped (there is no module 'myapp.mian': check the name for a typo)`: the workers start without the app, so a typo does not stop them, but nothing was checked.
 - Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 
@@ -384,7 +384,7 @@ modulith extract MODULE [--output PATH] [--force]
 
 Writes a standalone service built from one module into `--output` (default `<module>-service`): the module, the contracts package, a `pyproject.toml`, a `Dockerfile`, a `.env.example` and a `README.md`.
 Exit 1 on an unknown module (`error: unknown module 'nope'. Available modules: ...`), and on boundary violations, shared tables or imports of other modules unless `--force`.
-Exit 1 whatever `--force` says when the extracted module does not import on its own, or when `--output` exists and is not empty. See [deployment.md](deployment.md).
+Exit 1 whatever `--force` says when the extracted module does not import on its own, or when `--output` exists and is not empty. Warns on stderr about what `main.py` sets up for the module that the service does not run. See [deployment.md](deployment.md).
 
 ### `modulith k8s-manifest`
 
@@ -399,6 +399,8 @@ modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port
 | `--namespace` | none | namespace for every object |
 | `--port` | `8000` | container port every worker listens on |
 | `--host` | none | Ingress host: a DNS name such as `shop.example.com`, without a scheme, port or path |
+
+Warns on stderr about what `main.py` sets up that no pod runs, such as a login check.
 
 One Deployment and Service per module, plus one Ingress. A `note:` on stderr names the settings that have no environment variable, which the image's `pyproject.toml` must hold. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. See [deployment.md](deployment.md).
 

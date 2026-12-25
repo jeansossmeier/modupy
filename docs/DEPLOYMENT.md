@@ -666,7 +666,10 @@ the `dispatch_started` column.
 **What answers differently over HTTP.** A worker serves its module's `router`
 under `/<module>` and nothing else; `main.py` never runs there. `modulith run`
 and `modulith dev` import `main.py` once at startup, in a short-lived process,
-and print one warning for each kind of difference they find:
+and print one warning for each kind of difference they find. `modulith k8s-manifest`
+and `modulith extract` do the same, since pods and extracted services run workers
+too; they look for the app in `myapp/main.py`, `myapp/app.py`, `main.py` and
+`app.py`, under the name `app`:
 
 | Startup warning | What it means | What to do |
 |---|---|---|
@@ -674,7 +677,7 @@ and print one warning for each kind of difference they find:
 | `does not serve these routes, but workers do` | a module's `router` that `main.py` leaves out, or API docs it turns off, become public | take the routes off that `router` or guard them there; block the docs URLs in the ingress |
 | `serves URLs that answer 404 under the process topology` | routes on the app itself, mounts, and a router mounted under another prefix | mount each router at `/<module>`; move the app's own routes onto a module's `router` |
 | `WebSocket routes answer 403` | the proxy forwards HTTP only | use server-sent events, or `--topology single` |
-| `check of myapp.main:app skipped` | the app could not be read: its import failed or took over 5 seconds, or it is not a FastAPI or Starlette app | check by hand what the warning lists; nothing was verified |
+| `check of myapp.main:app skipped` | the app could not be read: no such module, its import failed or took over 5 seconds (30 for `k8s-manifest` and `extract`), or it is not a FastAPI or Starlette app | check by hand what the warning lists; nothing was verified |
 
 The warnings never stop the start. The app may be a factory, may be wrapped in
 ASGI middleware that keeps the app it wraps as `.app`, and may mount other
@@ -1292,7 +1295,11 @@ add `runAsNonRoot` and related fields with a patch or overlay.
 
 `modulith k8s-manifest` refuses to generate manifests for a broker that cannot be shared across pods: `memory`, `shm`, or `database` pointed at a `sqlite://` URL. Configure `database` with a networked URL (`postgresql://`, `mysql://`) or `redis-streams` first.
 
-The generator imports the configured application modules to derive workers.
+The generator imports the configured application modules to derive workers, and
+`main.py` in a short-lived process of its own to warn about what it sets up that
+no pod runs, such as a login dependency: see the table under
+[Process-Per-Module Topology](#process-per-module-topology). The warnings go to
+stderr and never fail the command.
 Run it only against trusted source in the build environment.
 
 ---
@@ -2053,6 +2060,7 @@ exits without a shutdown. On Windows it keeps running until it is killed.
    - Before publishing, imports the extracted module, its contracts module and its `_manifest` (as a worker does, tolerating only an absent contracts module or manifest) in a subprocess from the staged tree, and exits 1 naming the failing import if that fails, or if the import loads first-party code from the source tree outside the extracted copy (reachable through `PYTHONPATH` or an editable install), so the service's third-party dependencies must be installed where you run `extract`
    - Warns on stderr, and lists under "Extraction notes" in the generated README, each third-party distribution that import loaded but the generated dependencies and chosen extras do not cover; what a covered distribution's own code imports, such as an optional import inside it, is left out. The warning never fails the extraction
    - Warns the same way about each installed modupy plugin (an entry point in the `modulith` group) those dependencies do not install, such as one your application registers itself: its hooks, event routing and tracing included, do not run in the service until you add it there
+   - Warns about what `main.py` sets up for this module that the service does not run, such as `dependencies=[Depends(require_login)]` on `include_router(...)`: put it on the module's own `router` first
    - Warns when the application's broker works on one host only (`memory`, `shm`, or `database` on SQLite), because no event then passes between the application and the service. The generated README says so first, and `.env.example` leaves `MODULITH_BROKER` empty for `memory` and `shm`. Set the same `database` or `redis-streams` broker on both sides
    - Other modules keep sending events via the broker; the extracted service subscribes and acts. An event the application's own modules also listen to reaches it too: each worker of `modulith run` asks the broker for subscribers outside the application before it serves and every 5 seconds after, so start the service before you remove the module, and no event falls in between. As in a worker, the service binds its outbox store from `MODULITH_OUTBOX_URL` (`[tool.modulith].outbox_url`) and refuses to start without a store when `MODULITH_OUTBOX` is not `memory`, because the app's `main.py` is not copied (see [Durable Single-Process](#durable-single-process-outbox-pattern)). The generated `.env.example` and README list `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL`, and the README's `MODULITH_OUTBOX_URL=... modulith migrate` creates the tables there
    - How contracts, helpers, symlinks, namespace folders and first-party code are handled, and which dependencies the generated `pyproject.toml` declares: [What `modulith extract` copies and checks](#what-modulith-extract-copies-and-checks)

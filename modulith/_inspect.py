@@ -28,8 +28,14 @@ exits with the CLI's own message and code. The arguments are the package, the
 log level, ``1`` to echo boundary warnings, the ``--isolate`` module (empty for
 none), the app the command names and the output file.
 
+``modulith k8s-manifest`` and ``modulith extract`` run the same workers without a
+supervisor, so they run it with ``--app``, the package, the extracted module (empty
+for all) and the app they found, for the last of these alone: what the app sets up
+that no worker runs.
+
 Importing the app runs code no worker runs, so it is bounded: an import still
-going after ``_APP_CHECK_SECONDS`` ends the check, and the child exits
+going after ``_APP_CHECK_SECONDS`` (``_BUILD_CHECK_SECONDS`` with ``--app``) ends
+the check, and the child exits
 without waiting for threads the import started. A check that cannot run, for
 that or any other reason, says so and what to look at by hand.
 """
@@ -54,6 +60,8 @@ logger = logging.getLogger(__name__)
 
 # Every worker waits for this child, so the app import may delay them this long.
 _APP_CHECK_SECONDS = 5.0
+# Nothing waits for a command that writes files, and a build machine imports slowly.
+_BUILD_CHECK_SECONDS = 30.0
 
 # A warning names this many routes of a kind and counts the rest.
 _MAX_LISTED = 10
@@ -198,6 +206,7 @@ def _warn_about_app_differences(
     from fastapi import FastAPI
 
     from ._worker import module_router
+    from .cli import _find_app, _find_module
     from .runtime import _runtime
 
     workers: dict[str, _Surface] = {}
@@ -222,8 +231,15 @@ def _warn_about_app_differences(
             "(--topology single).",
             "\n".join(f"  {name}: {_listed(paths)}" for name, paths in sockets.items() if paths),
         )
+    main, _, name = app_module.partition(":")
+    if _find_module(main) is None:
+        if f"{main}.".startswith(f"{package}."):  # else the command said that it ignores the name
+            _warn_unchecked(app_module, f"there is no module {main!r}: check the name for a typo")
+        return
     if not workers:
         return  # no HTTP route for the app to guard or to miss
+    if main == package and not hasattr(sys.modules[main], name) and _find_app(package) is None:
+        return  # an extracted service, which has no app
 
     # The runtime is bootstrapped, where configure() raises; the app calls it
     # before its own bootstrap.
@@ -239,7 +255,6 @@ def _warn_about_app_differences(
         _warn_unchecked(app_module, f"it is a {_named(type(loaded))}, not a FastAPI app")
         return
 
-    main = app_module.partition(":")[0]
     shared = [d.dependency for part in app.apps for d in getattr(part.router, "dependencies", ())]
     defaults = FastAPI().exception_handlers
     found = [
@@ -254,8 +269,10 @@ def _warn_about_app_differences(
         ),
         ("app dependencies", [_named(d) for d in shared]),
     ]
-    for name, worker_surface in workers.items():
-        own = {id(r.endpoint): r.dependencies for r in worker_surface.routes}
+    for name in started:
+        if name not in workers:
+            continue
+        own = {id(r.endpoint): r.dependencies for r in workers[name].routes}
         added = [
             _named(d)
             for r in app.routes
@@ -286,8 +303,9 @@ def _warn_about_app_differences(
     lines = [f"  {label}: {', '.join(dict.fromkeys(items))}" for label, items in found if items]
     if lines:
         logger.warning(
-            "%s sets up what no worker runs: under the process topology a worker serves "
-            "only its modules' routers under /<module>, and %s never runs there.\n%s\n"
+            "%s sets up what no worker runs: a worker, under the process topology, in a pod "
+            "or in an extracted service, serves only its modules' routers under /<module>, "
+            "and %s never runs there.\n%s\n"
             "Put a check a module's routes need on that module's own router, "
             "APIRouter(dependencies=[Depends(...)]), raise HTTPException in the module "
             "instead of relying on an app exception handler, and put app-wide middleware "
@@ -335,8 +353,9 @@ def _warn_about_urls(
             main,
         )
 
-    served = [r for surface in workers.values() for r in surface.routes]
-    in_workers = {r[:2] for r in served}
+    served = [r for name in started if name in workers for r in workers[name].routes]
+    in_workers = {r[:2] for surface in workers.values() for r in surface.routes}
+    complete = all(name in started for name in workers)
     moved: list[str] = []
     gone: list[str] = []
     for r in app.routes:
@@ -346,7 +365,8 @@ def _warn_about_urls(
             (w.path for w in served if w.endpoint is r.endpoint and w.method == r.method), None
         )
         if new is None:
-            gone.append(str(r))
+            if complete:  # else the rest of the application is not in question
+                gone.append(str(r))
         elif r.method != "WebSocket":
             moved.append(f"{r} -> {new}")
     if moved or gone:
@@ -382,7 +402,30 @@ def _warn_unchecked(app_module: str, reason: str) -> None:
     )
 
 
+def _check_app(package: str, module: str, app_module: str) -> int:
+    """Print only the warnings about ``app_module``, for a command that has
+    already inspected ``package`` itself; about one ``module`` when it is named."""
+    from .cli import _bootstrap_or_exit, _configure_cli_logging
+    from .runtime import _runtime
+    from .supervisor import discover_module_names
+
+    _configure_cli_logging("warning")
+    # The command printed what the bootstrap has to say.
+    modulith_logger = logging.getLogger("modulith")
+    modulith_logger.setLevel(logging.ERROR)
+    _runtime.configure(package=package)
+    cfg = _bootstrap_or_exit(inspection=True).config
+    assert cfg is not None  # guaranteed by _bootstrap_or_exit
+    modulith_logger.setLevel(logging.NOTSET)
+    names = discover_module_names(package, cfg.contracts_module)
+    started = [name for name in names if name == module or not module]
+    _report_app_differences(app_module, package, names, started, cfg, _BUILD_CHECK_SECONDS)
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if argv[0] == "--app":
+        return _check_app(*argv[1:])
     package, log_level, verify_warn, isolate, app_module, out = argv
 
     import typer
@@ -419,7 +462,20 @@ def main(argv: list[str]) -> int:
         "configured": {**rt._config_overrides, "disable_plugins": rt._disabled_plugins},
     }
     Path(out).write_text(json.dumps(report, default=str), encoding="utf-8")
-    watchdog = threading.Timer(_APP_CHECK_SECONDS, _skip_slow_check, (app_module,))
+    _report_app_differences(app_module, package, names, started, cfg)
+    return 0
+
+
+def _report_app_differences(
+    app_module: str,
+    package: str,
+    names: list[str],
+    started: list[str],
+    cfg: Configuration,
+    seconds: float = _APP_CHECK_SECONDS,
+) -> None:
+    """``_warn_about_app_differences``, bounded and never fatal."""
+    watchdog = threading.Timer(seconds, _skip_slow_check, (app_module, seconds))
     watchdog.daemon = True
     watchdog.start()
     try:
@@ -428,12 +484,11 @@ def main(argv: list[str]) -> int:
         _warn_unchecked(app_module, f"{type(exc).__name__}: {exc}")
     finally:
         watchdog.cancel()
-    return 0
 
 
-def _skip_slow_check(app_module: str) -> None:
+def _skip_slow_check(app_module: str, seconds: float) -> None:
     """Give up on an app import that is still going; the report is written."""
-    _warn_unchecked(app_module, f"its import took over {_APP_CHECK_SECONDS:g} s")
+    _warn_unchecked(app_module, f"its import took over {seconds:g} s")
     sys.stderr.flush()
     os._exit(0)
 

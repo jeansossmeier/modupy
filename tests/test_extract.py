@@ -39,6 +39,10 @@ def _use_a_networked_broker(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 _ORDERS_MANIFEST = 'from modulith import declare_module\ndeclare_module(owns_tables=["orders"])\n'
+_PLAIN_APP = {
+    "contracts/__init__.py": "",
+    "main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+}
 
 
 def test_extract_happy_path_produces_service_scaffold(make_fake_app, monkeypatch, tmp_path):
@@ -356,6 +360,71 @@ def test_extract_warns_that_a_default_broker_leaves_the_service_without_events(
     assert result.exit_code == 0, result.output
     assert "no event passes between the application and this service" in result.stderr
     assert "## Choose a broker first" in (out_dir / "README.md").read_text()
+
+
+def test_extract_names_what_the_app_sets_up_for_the_extracted_module_only(
+    make_fake_app, monkeypatch, tmp_path
+):
+    router = (
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        "@router.get('/')\n"
+        "def index():\n"
+        "    return {}\n"
+    )
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.chdir(tmp_path)
+    make_fake_app(
+        {"orders": router, "billing": router},
+        extra_files={
+            "contracts/__init__.py": "",
+            "main.py": "from fastapi import Depends, FastAPI\n"
+            "from fakeapp import billing, orders\n"
+            "def orders_login(): ...\n"
+            "def billing_login(): ...\n"
+            "app = FastAPI()\n"
+            "@app.get('/healthz')\n"
+            "def healthz(): ...\n"
+            "app.include_router(orders.router, prefix='/orders', "
+            "dependencies=[Depends(orders_login)])\n"
+            "app.include_router(billing.router, prefix='/bills', "
+            "dependencies=[Depends(billing_login)])\n",
+        },
+    )
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(tmp_path / "service")])
+
+    assert result.exit_code == 0, result.output
+    assert "dependencies added to the routes of orders: orders_login" in result.stderr
+    # What the application keeps serving is not in question.
+    assert "billing" not in result.stderr
+    assert "healthz" not in result.stderr
+
+
+def test_extracted_service_runs_as_its_readme_says_without_a_warning_about_an_app(
+    make_fake_app, monkeypatch, tmp_path
+):
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        assert [spec.module_name for spec in specs] == ["orders"]
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    # What `modulith extract` leaves of the application: no main.py.
+    make_fake_app(
+        {
+            "orders": "from fastapi import APIRouter\n"
+            "router = APIRouter()\n"
+            "@router.get('/')\n"
+            "def index():\n"
+            "    return {}\n"
+        }
+    )
+
+    result = runner.invoke(app, ["run", "fakeapp:app", "--topology", "processes"])
+
+    assert result.exit_code == 0, result.output
+    assert "fakeapp:app" not in result.stderr
 
 
 def test_extract_readme_says_the_worker_binds_its_store_from_the_url_and_refuses_without_one():
@@ -1483,7 +1552,7 @@ def test_extract_stays_quiet_about_distributions_the_dependencies_cover(
     )
     make_fake_app(
         {"orders": "import pytest\nfrom fastapi import FastAPI\n"},
-        extra_files={"contracts/__init__.py": ""},
+        extra_files=_PLAIN_APP,
     )
     out_dir = tmp_path / "orders-service"
 
@@ -1556,7 +1625,7 @@ def test_extract_stays_quiet_about_what_a_declared_dependency_imports_itself(
     libs = tmp_path_factory.mktemp("libs")
     _dependency_with_an_optional_import(monkeypatch, tmp_path, libs, optional_import)
     _use_a_networked_broker(monkeypatch)
-    make_fake_app({"orders": "import hostlib\n"}, extra_files={"contracts/__init__.py": ""})
+    make_fake_app({"orders": "import hostlib\n"}, extra_files=_PLAIN_APP)
     out_dir = tmp_path / "orders-service"
 
     result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
@@ -1605,7 +1674,7 @@ def test_extract_names_the_plugins_its_dependencies_do_not_install(
     (tmp_path / "pyproject.toml").write_text(
         f'[project]\nname = "app"\nversion = "0"\ndependencies = {dependencies}\n'
     )
-    make_fake_app({"orders": ""}, extra_files={"contracts/__init__.py": ""})
+    make_fake_app({"orders": ""}, extra_files=_PLAIN_APP)
     out_dir = tmp_path / "orders-service"
 
     result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
