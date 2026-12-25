@@ -248,6 +248,17 @@ SQLite allows one writer at a time; a second writer waits 5 seconds, then fails 
 
 SQLite files, including the `shm` broker's store and a SQLite `database` broker, also cannot be shared across machines.
 
+## The broker is down
+
+```text
+RuntimeError: cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
+```
+
+- **At startup:** the worker stops with this line and the supervisor starts it again. `ConfigurationError: the database broker url (...)` instead means the URL itself is wrong or its driver is not installed; the message says which, and a restart does not help.
+- **While running:** the worker's `/health` is 503. A `database` or `shm` consumer logs `claim failed for group modulith-<module>` with a traceback once, then one line a minute, then `claim for modulith-<module> works again after ...`. Nothing is lost and nothing needs a restart: consumers retry by themselves.
+- **`no database broker claim completed in 30s`** in the health detail: the server accepts connections and does not answer. Look at the database, not at the app.
+- `publish()` without the outbox raises in the caller during the outage; with the outbox the event is sent later ([outbox.md](outbox.md)).
+
 ## A dead-letter pile
 
 There are two queues. Find out which one holds the pile, then read `last_error`.

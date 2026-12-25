@@ -215,11 +215,18 @@ class Configuration:
 # decision, not the call, so a reload that lands somewhere different is still
 # announced.
 _announced_broker_defaults: set[str] = set()
+_ALL_BROKER_DEFAULTS = "*"
+
+
+def _mute_broker_default_announcements() -> None:
+    """For a CLI command that sets ``topology="processes"`` itself: the warning
+    would name a setting the user never wrote."""
+    _announced_broker_defaults.add(_ALL_BROKER_DEFAULTS)
 
 
 def _announce_broker_default(decision: str, message: str, *args: object) -> None:
     """Warn about an auto-selected broker the first time it is selected."""
-    if decision in _announced_broker_defaults:
+    if not _announced_broker_defaults.isdisjoint((decision, _ALL_BROKER_DEFAULTS)):
         return
     _announced_broker_defaults.add(decision)
     logger.warning(message, *args)

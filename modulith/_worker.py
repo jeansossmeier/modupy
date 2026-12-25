@@ -41,6 +41,7 @@ import hmac
 import importlib
 import logging
 import os
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
@@ -332,7 +333,7 @@ def create_app() -> FastAPI:
                 if consumer is not None:
                     consumers.append(consumer)
                     owners.append(name)
-                    await consumer.start()
+                    await _start_consumer(consumer, name)
             outbox.start()
             yield
         finally:
@@ -383,6 +384,7 @@ def create_app() -> FastAPI:
         docs_url=None,
         redoc_url=None,
     )
+    _report_an_unusable_broker_in_one_line(app)
 
     # /health proves this worker's deployment to the supervisor's proxy, which
     # sends a fresh nonce with each probe; see ``health_identity``.
@@ -573,6 +575,45 @@ def _report_unlisted_listeners(package: str, remote_event_types: list[str]) -> N
             package,
             ", ".join(missing),
         )
+
+
+class _BrokerUnusable(RuntimeError):
+    """The consumer's broker store cannot be used; the message is the whole report."""
+
+
+async def _start_consumer(consumer: Any, module_name: str) -> None:
+    from ._error_text import store_failure
+    from .runtime import _runtime
+
+    try:
+        await consumer.start()
+    except Exception as exc:
+        assert _runtime.config is not None
+        broker = getattr(consumer, "_broker", None)
+        unusable = store_failure(_runtime.config.broker, broker, exc)
+        if unusable is None:
+            raise
+        logger.debug("the consumer of module %r could not start", module_name, exc_info=exc)
+        raise _BrokerUnusable(unusable) from None
+
+
+def _report_an_unusable_broker_in_one_line(app: FastAPI) -> None:
+    """Starlette hands the server a whole traceback when startup fails, which
+    buries the reason a wrong password or a stopped server gives."""
+    serve_lifespan = app.router.lifespan
+
+    async def lifespan(scope: Any, receive: Any, send: Any) -> None:
+        async def send_brief(message: Any) -> None:
+            failure = sys.exception()
+            if message["type"] == "lifespan.startup.failed" and isinstance(
+                failure, _BrokerUnusable
+            ):
+                message = {**message, "message": str(failure)}
+            await send(message)
+
+        await serve_lifespan(scope, receive, send_brief)
+
+    app.router.lifespan = lifespan  # type: ignore[method-assign]
 
 
 def _build_consumer(module_name: str, consumer_name: str | None = None) -> Any:

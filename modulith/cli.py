@@ -58,8 +58,16 @@ except ImportError:
     )
     sys.exit(1)
 
+from ._error_text import masked_url as _masked_url
+from ._error_text import store_failure
 from .builtin import outbox, verifier
-from .config import ConfigurationError, _find_pyproject, load_configuration
+from .config import (
+    Configuration,
+    ConfigurationError,
+    _find_pyproject,
+    _mute_broker_default_announcements,
+    load_configuration,
+)
 from .discovery import _detect_from_pyproject_name
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
@@ -150,27 +158,40 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
     ``[project].name``, otherwise exit 1 with actionable guidance.
     """
     if not _runtime._bootstrapped:
-        try:
-            resolved = load_configuration(**_runtime._config_overrides)
-        except ConfigurationError as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(code=1) from None
-        if resolved.package is None:
-            pkg = _detect_from_pyproject_name()
-            if pkg is None:
-                typer.echo(
-                    "error: could not determine the application package. Set "
-                    "[tool.modulith].package or [project].name in pyproject.toml, "
-                    "or the MODULITH_PACKAGE environment variable.",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
-            _runtime.configure(package=pkg)
+        _resolve_configuration_or_exit()
     token = _inspection_bootstrap.set(inspection)
     try:
         return _ensure_bootstrapped_or_exit()
     finally:
         _inspection_bootstrap.reset(token)
+
+
+def _resolve_configuration_or_exit() -> Configuration:
+    """The configuration a bootstrap would use, with its package settled."""
+    try:
+        resolved = load_configuration(**_runtime._config_overrides)
+        if resolved.package is not None:
+            return resolved
+        pkg = _detect_from_pyproject_name()
+        if pkg is None:
+            typer.echo(
+                "error: could not determine the application package. Set "
+                "[tool.modulith].package or [project].name in pyproject.toml, "
+                "or the MODULITH_PACKAGE environment variable.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        _runtime.configure(package=pkg)
+        return load_configuration(**_runtime._config_overrides)
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _use_process_topology() -> None:
+    """Resolve configuration as the workers do, whatever topology the app sets."""
+    _mute_broker_default_announcements()
+    _runtime.configure(topology="processes")
 
 
 def _ensure_bootstrapped_or_exit() -> Runtime:
@@ -1712,7 +1733,13 @@ def k8s_manifest(
     """
     from . import k8s
 
-    _runtime.configure(topology="processes")
+    _use_process_topology()
+    # Before bootstrapping, which creates a local broker's state directory.
+    try:
+        k8s.require_shared_broker(_resolve_configuration_or_exit())
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
     rt = _bootstrap_or_exit()
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
@@ -1910,24 +1937,20 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
     first, from configuration alone. A database broker with a URL is not
     checked here: its command reports a missing schema without creating one.
     """
-    try:
-        resolved = load_configuration(**_runtime._config_overrides)
-    except ConfigurationError:
-        return  # _bootstrap_or_exit reports it
+    resolved = _resolve_configuration_or_exit()
     if resolved.broker not in ("shm", "database"):
         return
-    package = resolved.package or _detect_from_pyproject_name()
     options = dict(resolved.broker_options or {})
     try:
         if resolved.broker == "shm":
             from .adapters.shm_broker import shm_store_path
 
-            path: Path | None = shm_store_path(package, options)
+            path: Path | None = shm_store_path(resolved.package, options)
             hint = "state_dir or MODULITH_BROKER_STATE_DIR"
         else:
             from .adapters.db_broker import embedded_database_path
 
-            path = embedded_database_path(package, options)
+            path = embedded_database_path(resolved.package, options)
             hint = "url or MODULITH_BROKER_URL, or state_dir or MODULITH_BROKER_STATE_DIR"
     except ConfigurationError:
         return
@@ -1941,10 +1964,16 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
     raise typer.Exit(code=1)
 
 
-def _store_location(broker: Any, scheme: str) -> str:
-    """Where a broker command says its store is; a database URL has its secrets masked."""
-    location: str = broker.store_location
-    return _masked_url(location) if scheme == "database" else location
+def _run_broker_command(broker: Any, scheme: str, command: Coroutine[Any, Any, _T]) -> _T:
+    """Run a broker command, reporting a store it cannot use in one line, exit 1."""
+    try:
+        return asyncio.run(command)
+    except Exception as exc:
+        failure = store_failure(scheme, broker, exc)
+        if failure is None:
+            raise
+        typer.echo(f"error: {failure}", err=True)
+        raise typer.Exit(code=1) from None
 
 
 def _plain_seconds(value: float) -> str:
@@ -2075,7 +2104,7 @@ def broker_drop_group(
     target reported at worker start is cleaned up; a current module's group
     then needs no `--force`.
     """
-    _runtime.configure(topology="processes")
+    _use_process_topology()
     _exit_unless_local_store_exists()
     rt = _bootstrap_or_exit()
     cfg = rt.config
@@ -2095,7 +2124,7 @@ def broker_drop_group(
     async def drop() -> tuple[int, int]:
         # One event loop for every call: the database broker binds its engine
         # to the loop that first used it.
-        store = _store_location(broker, cfg.broker)
+        store = broker.store_location
         typer.echo(f"{cfg.broker} broker store: {store}")
         if cfg.broker == "database" and not await broker.has_schema():
             typer.echo(
@@ -2162,7 +2191,7 @@ def broker_drop_group(
         removed: tuple[int, int] = await broker.drop_group(group, targets=targets)
         return removed
 
-    subscriptions, deliveries = asyncio.run(drop())
+    subscriptions, deliveries = _run_broker_command(broker, cfg.broker, drop())
     if not subscriptions and not deliveries:
         typer.echo(
             f"error: {scope} has no subscription or undelivered work in the "
@@ -2210,7 +2239,7 @@ def broker_dead_letter(
         typer.echo("--list and --retry-all are mutually exclusive", err=True)
         raise typer.Exit(code=1)
 
-    _runtime.configure(topology="processes")
+    _use_process_topology()
     _exit_unless_local_store_exists("nothing was listed or resubmitted")
     rt = _bootstrap_or_exit()
     cfg = rt.config
@@ -2227,7 +2256,7 @@ def broker_dead_letter(
         # to the loop that first used it.
         if cfg.broker == "database" and not await broker.has_schema():
             typer.echo(
-                f"error: no database broker tables at {_store_location(broker, cfg.broker)}; "
+                f"error: no database broker tables at {broker.store_location}; "
                 "nothing was listed or resubmitted. Run this with the service's "
                 "broker configuration.",
                 err=True,
@@ -2250,7 +2279,7 @@ def broker_dead_letter(
                 return dead
             after = page[-1].cursor
 
-    outcome = asyncio.run(run())
+    outcome = _run_broker_command(broker, cfg.broker, run())
     if isinstance(outcome, int):
         typer.echo(f"resubmitted {outcome} dead-lettered message(s)")
         return
@@ -2259,10 +2288,12 @@ def broker_dead_letter(
         return
     typer.echo(f"{len(outcome)} dead-lettered message(s):")
     for entry in outcome:
+        # One line per delivery: an error message often spans several.
+        last_error = "\\n".join(str(entry.last_error).splitlines())
         typer.echo(
             f"  {entry.id}  {entry.event_type}  target={entry.target}  "
             f"group={entry.consumer_group}  attempts={entry.attempts}  "
-            f"last_error={entry.last_error}"
+            f"last_error={last_error}"
         )
 
 
@@ -2475,32 +2506,6 @@ def _migration_url(url: str) -> str:
         if scheme.endswith(async_suffix):
             scheme = scheme.removesuffix(async_suffix) + sync_suffix
     return f"{scheme}{separator}{rest}"
-
-
-def _masked_url(url: str) -> str:
-    from urllib.parse import parse_qsl, urlparse
-
-    from sqlalchemy.engine import make_url
-
-    masked_base = make_url(url).render_as_string(hide_password=True)
-
-    # A database URL has no fragment; a "#" belongs to the database name, and
-    # treating it as one would hide the query, secrets included, from masking.
-    parsed = urlparse(masked_base, allow_fragments=False)
-    if not parsed.query:
-        return masked_base
-
-    secret_words = ("password", "passwd", "pwd", "secret", "token", "apikey", "api_key")
-    params = parse_qsl(parsed.query, keep_blank_values=True)
-
-    masked_params = [
-        (k, "***" if any(word in k.lower() for word in secret_words) else v) for k, v in params
-    ]
-
-    new_query = "&".join(f"{k}={v}" for k, v in masked_params)
-    # Swap the query in place: urlunparse drops the empty authority, turning
-    # sqlite:///relative.db into sqlite:/relative.db.
-    return masked_base.replace(f"?{parsed.query}", f"?{new_query}", 1)
 
 
 @app.command()

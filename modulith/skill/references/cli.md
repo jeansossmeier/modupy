@@ -365,7 +365,7 @@ modulith broker drop-group GROUP [--target TARGET]... [--force] [--yes]
 
 - `dead-letter` lists the deliveries the broker gave up on, or resubmits them with `--retry-all`, on the `shm`, `database` and `redis-streams` brokers. On `redis-streams`, `--retry-all` skips a target whose stream has several consumer groups and exits 1 naming it.
 - `drop-group` deletes a retired module's consumer group (`modulith-<module>`) with its subscriptions and undelivered messages, on `shm` and `database` only. It asks for confirmation unless `--yes` (`-y`), refuses a group a current module or a recent consumer uses unless `--force`, and with `--target` (repeatable) removes only those targets. It is destructive: run it only when the user asked for it.
-- Exit 1: the broker's local store does not exist, the broker does not support the command, the drop was refused or declined, or nothing was removed.
+- Exit 1: the broker's local store does not exist, the broker cannot be reached, the broker does not support the command, the drop was refused or declined, or nothing was removed.
 
 Details: [processes-and-brokers.md](processes-and-brokers.md).
 

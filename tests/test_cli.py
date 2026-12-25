@@ -39,7 +39,7 @@ from modulith.builtin import outbox
 from modulith.cli import _parse_duration, app
 from modulith.serializers import JsonEventSerializer
 
-from conftest import replace_current_event_loop
+from conftest import _free_port, replace_current_event_loop
 
 runner = CliRunner()
 
@@ -4378,6 +4378,107 @@ def test_broker_dead_letter_does_not_create_a_missing_database_store(
     assert result.exit_code == 1, result.output
     assert "no database broker tables" in result.stderr
     assert not db_file.exists()
+
+
+def test_broker_dead_letter_prints_a_multi_line_error_on_one_line(
+    make_fake_app, monkeypatch, tmp_path
+):
+    from modulith.adapters.db_broker import DatabaseBroker
+
+    make_fake_app({"orders": ""})
+    url = _database_project(tmp_path, monkeypatch, tmp_path / "broker.db")
+
+    async def seed() -> None:
+        broker = DatabaseBroker(url=url)
+        try:
+            await broker.subscribe(["t.Order"], "modulith-orders")
+            await broker.publish("t.Order", b"{}", {"event_type": "t.Order"})
+            [row] = await broker.claim_batch("modulith-orders", batch_size=1, consumer_name="o1")
+            await broker.fail(
+                row["id"], "ValueError: bad\nsecond line", consumer_name="o1", max_attempts=1
+            )
+        finally:
+            await broker.close()
+
+    asyncio.run(seed())
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 0, result.output
+    header, entry = result.output.splitlines()
+    assert header == "1 dead-lettered message(s):"
+    assert entry.endswith(r"last_error=ValueError: bad\nsecond line")
+
+
+_BROKER_COMMANDS = pytest.mark.parametrize(
+    "args",
+    [["dead-letter"], ["dead-letter", "--retry-all"], ["drop-group", "modulith-old", "--yes"]],
+    ids=["list", "retry-all", "drop-group"],
+)
+
+
+@_BROKER_COMMANDS
+def test_broker_commands_report_an_unreachable_database_in_one_line(
+    make_fake_app, monkeypatch, args
+):
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "database")
+    where = f"127.0.0.1:{_free_port()}/shop"
+    monkeypatch.setenv("MODULITH_BROKER_URL", f"postgresql+asyncpg://app:s3cret@{where}")
+
+    result = runner.invoke(app, ["broker", *args])
+
+    assert result.exit_code == 1, result.output
+    [error] = result.stderr.splitlines()
+    assert error.startswith(
+        f"error: cannot use the database broker at postgresql+asyncpg://app:***@{where}: "
+        "ConnectionRefusedError: "
+    )
+
+
+def test_broker_dead_letter_reports_an_unreachable_redis_in_one_line(make_fake_app, monkeypatch):
+    make_fake_app({"orders": ""})
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
+    address = f"127.0.0.1:{_free_port()}"
+    monkeypatch.setenv("REDIS_URL", f"redis://:s3cret@{address}/0")
+
+    result = runner.invoke(app, ["broker", "dead-letter"])
+
+    assert result.exit_code == 1, result.output
+    [error] = result.stderr.splitlines()
+    assert error.startswith("error: cannot use the redis-streams broker")
+    assert address in error
+    assert "s3cret" not in result.output
+
+
+@_BROKER_COMMANDS
+def test_broker_commands_name_an_unknown_package_before_looking_for_its_store(
+    monkeypatch, tmp_path, args
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MODULITH_PACKAGE", raising=False)
+
+    result = runner.invoke(app, ["broker", *args])
+
+    assert result.exit_code == 1, result.output
+    assert "could not determine the application package" in result.stderr
+    assert "broker store" not in result.output
+
+
+@pytest.mark.parametrize("args", [["broker", "dead-letter"], ["k8s-manifest"]])
+def test_a_command_does_not_warn_about_the_topology_it_chose_itself(
+    make_fake_app, monkeypatch, tmp_path, caplog, args
+):
+    make_fake_app({"orders": ""})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 1, result.output
+    assert "topology='processes'" not in caplog.text
 
 
 @pytest.fixture
