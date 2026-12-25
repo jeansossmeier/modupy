@@ -602,13 +602,12 @@ class _Schema:
     def __init__(self, cls: type, hints: dict[str, Any], resolved: bool) -> None:
         self.hints = hints
         self.resolved = resolved
-        self.shapes = {name: _Shape(hint) for name, hint in hints.items()}
+        self.shapes = shapes = {name: _Shape(hint).real for name, hint in hints.items()}
         fields = dataclasses.fields(cls) if dataclasses.is_dataclass(cls) else ()
         self.fields = tuple(f.name for f in fields)
         # ``init=False`` fields, which are set after construction
         self.deferred = frozenset(f.name for f in fields if not f.init)
         self.runs_code = _runs_code(cls)
-        shapes = {name: shape.real for name, shape in self.shapes.items()}
         stored = {name: shapes.get(name, _PLAIN) for name in (self.fields if fields else shapes)}
         # Each stored field, with what its shape does to the usual values so that most
         # need no call: where a union carries its tag, and where it does not.
@@ -903,7 +902,7 @@ class _Writer:
         self.muted = False
         self.trail: list[Any] = []
         self.unsure = False
-        self.held: dict[int, str] = {}  # what a shape that may refuse its value was given
+        self.held: dict[int, Any] = {}  # what a shape that may refuse its value was given
         self.rebuilds = False  # a class in the event runs code when it is built
         self.schemas: dict[int, _Schema] = {}
         self.fitted: _Fitted = {}
@@ -960,7 +959,10 @@ class _Writer:
         except Exception:
             self.trail.append(name if type(name) is str else (name,))
             raise
-        return wire if _STR.issuperset(map(id, map(type, values))) else _json_keys(wire, values)
+        if _STR.issuperset(map(id, map(type, values))):
+            return wire
+        self.unsure = self.unsure or not self.muted  # a key arrives as its text
+        return _json_keys(wire, values)
 
     def untagged(self, shape: _Shape, value: Any) -> Any:
         """The JSON form of ``value``, whose unions carry no tag."""
@@ -999,6 +1001,8 @@ class _Writer:
         """Have the event read back when a reader may refuse ``value`` or change it."""
         if self.muted:
             return
+        if not self.tags:  # it can make another member of a union around it take the value
+            self.doubt(shape)
         if shape.kind in ("scalar", "choice"):
             try:
                 arrived = shape.read(json.loads(_dumps(wire)), _Reader())
@@ -1007,10 +1011,12 @@ class _Writer:
             except Exception:
                 self.unreadable(value, shape)
             else:
-                if type(arrived) is not type(value):
+                if type(wire) is list or type(wire) is dict:
+                    self.unreadable(value, shape)  # by a set or a dict that holds it
+                elif type(arrived) is not type(value):
                     self.doubt(shape)
-        elif shape.kind == "dataclass" and type(wire) is dict:
-            self.unsure = True  # the class must take its fields
+        elif shape.kind in ("dataclass", "dict") and type(wire) is dict:
+            self.unreadable(value, shape)  # the class or the items must take its fields
         elif shape.kind == "namedtuple" or not _is_json(value):
             self.doubt(shape)
 
@@ -1018,7 +1024,7 @@ class _Writer:
         """Have the event read back: a reader raises on ``value``, or gives up on what holds it."""
         if not self.muted:
             self.unsure = True
-            self.held.setdefault(shape.serial, f"{type(value).__qualname__}, {_short(value)}")
+            self.held.setdefault(shape.serial, value)
 
 
 # Each walk of a container's items by _Shape.fits, by the ids of the container and the
@@ -1034,8 +1040,8 @@ _Try = tuple[bool, Any, list[Any], Any]
 class _Reader:
     """One event being read.
 
-    ``trail`` is as a writer's, and ``culprit`` the shape and the JSON value an
-    error comes from. ``kept`` holds the JSON that does not fit its annotation
+    ``trail`` is as a writer's, each step with the shape there, and ``culprit`` the
+    shape and the JSON value an error comes from. ``kept`` holds the JSON that does not fit its annotation
     and is delivered as it is, by ``id``.
 
     To tell which member of a union took a value that has no tag, a reader is
@@ -1119,7 +1125,11 @@ class _Reader:
         """Note, while an error passes, that it comes from ``wire`` at ``step``."""
         if self.culprit is None:
             self.culprit = shape, wire
-        self.trail.append(step)
+        self.trail.append((step, shape))
+
+    def where(self, inner: int = 0) -> str:
+        """The path to the error, without its ``inner`` last steps."""
+        return _path(step for step, _ in reversed(self.trail[inner:]))
 
     def forget(self) -> tuple[list[Any], Any]:
         """Take where a caught error comes from, for the next one."""
@@ -1513,7 +1523,8 @@ class _PlainShape(_Shape):
         if self.base is not None:
             self.cls = self.base
             self.fitting = _fitting(self.base)
-            self.maybe = _ids(dict)
+        self.fitting -= _ids(dict)  # a tagged one is of another annotation
+        self.maybe = _ids(dict)
         if not self.says_any:
             self.kept = _JSON - _ids(dict)  # one may name a class in a tag
 
@@ -1531,6 +1542,9 @@ class _PlainShape(_Shape):
                 return self._untagged(wire, r)
             return wire["value"]  # by a Python version on which the annotation resolves
         return wire
+
+    def fits(self, obj: Any, fitted: _Fitted) -> bool:
+        return not _is_tagged(obj) and super().fits(obj, fitted)
 
 
 class _OpaqueShape(_PlainShape):
@@ -1780,7 +1794,8 @@ class _ContainerShape(_Shape):
         self.kept = _JSON - _ids(own, dict)
         self.maybe = self.forms = _ids(own)
         fitting = _fitting(self.cls) if self.late else _ids()
-        self.fitting = fitting - _ids(own)
+        self.fitting = fitting - _ids(own, dict)
+        self.maybe |= fitting & _ids(dict)
         self.raw = id(own) in fitting
         self.usual = _ids(*(cls for cls in (*_LISTED, dict) if issubclass(cls, self.cls)))
 
@@ -1831,7 +1846,8 @@ class _ListShape(_ContainerShape):
             if item is None:
                 for each in value:
                     shape = self.fixed[len(wire)] if len(wire) < len(self.fixed) else _PLAIN
-                    wire.append(each if id(type(each)) in shape.bare else shape.write(each, w))
+                    as_is = shape.as_is if w.tags else shape.bare
+                    wire.append(each if id(type(each)) in as_is else shape.write(each, w))
                 return wire
             as_is = item.as_is if w.tags else item.bare
             done = _at_once(value, as_is, item.exact, item.encode)
@@ -1882,13 +1898,16 @@ class _ListShape(_ContainerShape):
     def fits(self, obj: Any, fitted: _Fitted) -> bool:
         if not _is_a(obj, self.cls):
             return False
-        if not self.hints or not isinstance(obj, _LISTED):
+        if not isinstance(obj, _LISTED):
+            return not _is_tagged(obj)
+        if not self.hints:
             return True
         known = fitted.get((id(obj), id(self)))
         if known is None:
             fit = self.item is not None or len(obj) == len(self.args)
             for index, each in enumerate(obj if fit else ()):
-                if not self.at(index).fits(each, fitted):
+                item = self.at(index)
+                if id(type(each)) not in item.fitting and not item.fits(each, fitted):
                     fit = False
                     break
             known = fitted[(id(obj), id(self))] = fit, obj
@@ -1903,7 +1922,7 @@ class _DictShape(_ContainerShape):
         if len(self.hints) != 2:
             return _PLAIN
         # an Optional's own: it reads "null" as None
-        return self.args[0] if self.args[0].nullable else self.args[0].real
+        return self.args[0] if isinstance(self.args[0], _OptionalShape) else self.args[0].real
 
     @cached_property
     def value(self) -> _Shape:
@@ -1976,7 +1995,9 @@ class _DictShape(_ContainerShape):
             except Exception:
                 w.unreadable(key, shape)
                 continue
-            if type(arrived[key]) is not type(key):
+            if type(arrived[key]) is not type(key) or (
+                w.late and type(key) is not str and shape.fits(text, w.fitted)
+            ):  # a late dict whose keys fit as their text keeps it
                 w.doubt(shape)
         merged = None
         if arrived and shape.kind != "plain":
@@ -2038,7 +2059,7 @@ class _DictShape(_ContainerShape):
             return self._refit(wire, r, exc)
 
     def fits(self, obj: Any, fitted: _Fitted) -> bool:
-        if not _is_a(obj, self.cls):
+        if not _is_a(obj, self.cls) or _is_tagged(obj):
             return False
         if len(self.hints) != 2:
             return True
@@ -2046,7 +2067,9 @@ class _DictShape(_ContainerShape):
         if known is None:
             fit = True
             for text, each in obj.items():
-                if not (self.key.fits(text, fitted) and self.value.fits(each, fitted)):
+                if not self.key.fits(text, fitted) or not (
+                    id(type(each)) in self.value.fitting or self.value.fits(each, fitted)
+                ):
                     fit = False
                     break
             known = fitted[(id(obj), id(self))] = fit, obj
@@ -2076,7 +2099,7 @@ class _DataclassShape(_RecordShape):
         if cls is self.cls:
             return w.fields(value)
         if isinstance(value, dict):
-            w.unsure = w.unsure or not w.muted  # the class must take its entries
+            w.unreadable(value, self)  # the class must take its entries
             return w.named(value, _schema(self.cls, w.schemas))
         if not _is_a(value, self.cls):
             return self._write_other(value, w)
@@ -2140,8 +2163,10 @@ class _TypedDictShape(_RecordShape):
             return self._untagged(wire, r)
         reads = _schema(self.cls, r.schemas).reads
         for name, each in wire.items():
-            shape = (reads.get(name) or _UNREAD)[2]
-            if id(type(each)) not in shape.fitting and not shape.fits(each, r.fitted):
+            _, parse, shape = reads.get(name) or _UNREAD
+            if id(type(each)) not in shape.fitting and (
+                (parse is not None and type(each) is str) or not shape.fits(each, r.fitted)
+            ):
                 break
         else:
             return wire
@@ -2170,7 +2195,10 @@ class _TypedDictShape(_RecordShape):
             shapes = _schema(self.cls, {}).shapes
             fit = True
             for name, each in obj.items():  # a loop: no frame more per nesting level
-                if name in shapes and not shapes[name].fits(each, fitted):
+                shape = shapes.get(name, _PLAIN)
+                if not isinstance(name, str) or not (
+                    id(type(each)) in shape.fitting or shape.fits(each, fitted)
+                ):
                     fit = False
                     break
             known = fitted[(id(obj), id(self))] = fit, obj
@@ -2189,7 +2217,7 @@ class _NamedTupleShape(_RecordShape):
 
     def _fields(self, seen: dict[int, _Schema]) -> list[_Shape]:
         shapes = _schema(self.cls, seen).shapes
-        return [shapes.get(name, _PLAIN).real for name in self.cls._fields]
+        return [shapes.get(name, _PLAIN) for name in self.cls._fields]
 
     def write(self, value: Any, w: _Writer) -> Any:
         if not isinstance(value, self.cls):
@@ -2413,21 +2441,27 @@ class _UnionShape(_Shape):
 
     def pick(self, value: Any, fitted: _Fitted) -> _Shape:
         """The member that ``value`` is written as."""
+        named = isinstance(value, dict)
         found = self.exactly.get(id(type(value)))
         if found is None:
-            found = [
-                m
-                for m in self.args
-                if (m.names is not None and _is_a(value, m.names))
-                or (m.target.kind == "typeddict" and m.target.fits(value, fitted))
-            ]
+            found = [m for m in self.args if m.names is not None and _is_a(value, m.names)]
             found = [m for m in found if m.target.kind == "dataclass"] or found
+        if named:
+            rows = [m for m in self.args if m.target.kind == "typeddict"]
+            found = found + [m for m in rows if m.target.fits(value, fitted)]
         if not found:
-            found = [m for m in self.args if m.real.holds(value, fitted)] or [self.args[0]]
+            found = [
+                m for m in self.args if isinstance(m.real, _UnionShape) and m.real.names_one(value)
+            ]
+        if not found and id(type(value)) not in self.args[0].real.kept:
+            found = [m for m in self.args if m.real.holds(value, fitted)]
+        if not found:
+            return self.args[0]  # it may keep the value as it is, as 0.13.2 had it
         if len(found) > 1:  # e.g. list[int] | list[str]: tell them apart by their items
-            for member in found:
-                if member.real.fits(value, fitted):
-                    return member
+            for member in found:  # a dict is an Iterable, but not of its values
+                if not (named and member.target.kind == "list"):
+                    if member.real.fits(value, fitted):
+                        return member
         return found[0]
 
     def write(self, value: Any, w: _Writer) -> Any:
@@ -2439,6 +2473,8 @@ class _UnionShape(_Shape):
             if w.tags or union._must_name(member, value):
                 if shape.serial in seen:
                     raise _reaches_itself(member.hint)
+                if len(union.tags[member.tag]) > 1 and not shape.fits(value, w.fitted):
+                    w.doubt(shape)  # a reader looks for the one that its items fit
                 nested = value is not None or isinstance(shape, _UnionShape)
                 return {
                     _UNION_TAG: member.tag,
@@ -2487,8 +2523,12 @@ class _UnionShape(_Shape):
             raise _reaches_itself(self.loop.hint)
         return False
 
+    def names_one(self, value: Any) -> bool:
+        """Whether ``value`` is of the class of a member."""
+        return any(leaf.names is not None and _is_a(value, leaf.names) for leaf in self.leaves)
+
     def holds(self, value: Any, fitted: _Fitted) -> bool:
-        return any(leaf.takes(value, fitted) for leaf in self.leaves)
+        return self.names_one(value) or any(leaf.holds(value, fitted) for leaf in self.leaves)
 
     def read_key(self, text: str, r: _Reader) -> Any:
         return _first_key(self.leaves, text, r, nullable=self.nullable)
@@ -2674,7 +2714,7 @@ class _Comparison:
         if isinstance(got, dict) and isinstance(sent, dict):
             self._entries(sent, got, shape if shape.kind in ("dict", "typeddict") else _PLAIN)
         elif isinstance(got, (set, frozenset)) and isinstance(sent, _LISTED):
-            lost, new = _without(sent, got), _without(got, sent)
+            lost, new = _without(sent, got), _without(got, sent) or list(got)
             if lost and new:
                 self._step((0,), lost[0], new[0], shape.at(0))
         elif isinstance(got, (list, tuple)) and isinstance(sent, _LISTED):
@@ -2696,7 +2736,7 @@ class _Comparison:
                 except Exception:
                     arrived = text
                 if arrived not in got:  # another member of a union read the dict
-                    arrived = text
+                    arrived = next((each for each in got if _key_text(each) == text), text)
                 self._step("keys()", key, arrived, key_shape)
             if arrived in got:
                 step = key if shape.kind == "typeddict" else (key,)
@@ -2707,7 +2747,7 @@ class _Comparison:
         if shape.kind in ("scalar", "choice") and not got == sent:
             return False
         return (type(sent) is int and type(got) is float) or (
-            shape.cls is not None and _is_a(sent, shape.cls) and _is_a(got, shape.cls)
+            shape.cls is not None and _is_a(sent, shape.cls) and type(got) is shape.build
         )
 
     def _changed(self, sent: Any, got: Any, shape: _Shape, annotated: _Shape) -> None:
@@ -3093,11 +3133,14 @@ class JsonEventSerializer:
         except RecursionError:
             raise
         except Exception as exc:
+            # the innermost value that was in doubt, else what the error comes from
             shape = reader.culprit[0] if reader.culprit is not None else _PLAIN
-            held = writer.held.get(shape.serial)
-            if held is None and shape.kind == "union":  # a member's: they were all tried
-                held = next(iter(writer.held.values()), None)
-            if held is None:
+            around = [(0, shape), *((inner, each) for inner, (_, each) in enumerate(reader.trail))]
+            inner, shape = next((s for s in around if s[1].serial in writer.held), around[0])
+            held = [writer.held[shape.serial]] if shape.serial in writer.held else []
+            if not held and shape.kind == "union":  # a member's: they were all tried
+                held = list(writer.held.values())
+            if not held:
                 why = (
                     f"no listener could rebuild it from its stored fields ({error_text(exc)}). A "
                     "class with its own __init__ must accept every stored field by name; a "
@@ -3105,12 +3148,14 @@ class JsonEventSerializer:
                 )
             else:
                 why = (
-                    f"it is annotated {shape} and holds a value of type {held}, which cannot be "
-                    f"read back as {shape}. Annotate the type it holds, or convert it before "
-                    f"publishing ({error_text(exc)})"
+                    f"it is annotated {shape} and holds a value of type "
+                    f"{type(held[0]).__qualname__}, {_short(held[0])}, which cannot be read back "
+                    f"as {shape}. Annotate the type it holds, or convert it before publishing "
+                    f"({error_text(exc)})"
                 )
-            where = _path(reversed(reader.trail))
-            raise TypeError(f"cannot JSON-serialize {event_type}{where}: {why}") from exc
+            raise TypeError(
+                f"cannot JSON-serialize {event_type}{reader.where(inner)}: {why}"
+            ) from exc
         if writer.unsure or reader.kept:
             _Comparison(event_type, reader).event(event, rebuilt)
         if writer.rebuilds:
@@ -3192,8 +3237,7 @@ class JsonEventSerializer:
         except Exception as exc:
             kinds = (TypeError, ValueError, InvalidOperation, OverflowError, ArithmeticError)
             kind = next((kind for kind in kinds if isinstance(exc, kind)), ValueError)
-            where = _path(reversed(reader.trail))
-            raise kind(f"cannot decode {event_type}{where}: {reader.reason(exc)}") from exc
+            raise kind(f"cannot decode {event_type}{reader.where()}: {reader.reason(exc)}") from exc
         finally:
             reader.tried.clear()  # an error in there has a traceback that leads back to it
         if reader.kept:
