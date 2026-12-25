@@ -23,7 +23,7 @@ Install the command (`pip install 'modupy[cli]'`, or `uv add 'modupy[cli]'`), th
 package = "myapp"
 ```
 
-The package must import from the project root. In a `src/` layout that is not installed, every command fails the same way until you install the project or run with `PYTHONPATH=src`.
+The package must be next to `pyproject.toml` or in `src/` there. `dev` and `run` find a package in `src/` only once the project is installed (`pip install -e .`).
 
 ## Step 1: audit
 
@@ -37,7 +37,7 @@ readiness score: 0/100
 wrote audit report to MIGRATION.md
 ```
 
-- Without a path it audits the application package: the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. A `tests/` directory inside a candidate counts with it; one directly in the audited directory is skipped.
+- Without a path it audits the application package: the one `[tool.modulith] package` names, else the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. A `tests/` directory inside a candidate counts with it; one directly in the audited directory is skipped.
 - `modulith audit myapp` audits exactly that directory: its subdirectories are the module candidates.
 - It writes the report itself and prints only the summary above. It never replaces a report: the second run exits 1 with `error: MIGRATION.md already exists; pass --force to overwrite it or --output to write the report elsewhere.` Use `--force` to replace it or `--output audit.md` to write elsewhere.
 - Also exit 1: `path does not exist: nosuchdir`, `not a directory: myapp/main.py (pass the directory to audit)`, and an `--output` in a missing directory (`error: could not write audit report to reports/audit.md (...). Create the directory or pass a writable --output path.`).
@@ -169,7 +169,7 @@ The fingerprint is the rule, the module, the file (no line number; empty for a c
 
 - edits that shift a baselined line up or down still pass;
 - a second identical import in a file that already has one is new and fails: the count is part of the ratchet;
-- moving or renaming the file, renaming a module, or anything that changes the message makes the old entry stop matching;
+- moving or renaming the file, renaming a module, or anything that changes the message makes the old entry stop matching, except that an import which now breaks the rule for fewer of its names still matches, such as one 0.13.2 recorded with more of them;
 - a missing baseline file counts as empty, so `--mode=ratchet` reports everything, like strict mode;
 - a corrupt file exits 1 with `error: baseline file .modulith-baseline.json is not valid JSON (...)` and a hint to regenerate it. Restore it from git instead: regenerating it on a branch with new violations would bake them in.
 
@@ -263,7 +263,7 @@ async def on_order_created(event: OrderCreated) -> None:
 from myapp.inventory import handlers as handlers  # registers the listener
 ```
 
-Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith verify --update-baseline` (rule 2 or 3 above). Without the import in `inventory/__init__.py` the listener never registers and nothing reports it, so a test must prove the stock is reserved; the [recipes.md](recipes.md) flow tests show how. `modulith doctor`'s process-split readiness rises as calls become events.
+Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith verify --update-baseline` (rule 2 or 3 above). Without the import in `inventory/__init__.py` the listener never registers (`modulith doctor` names its file), so a test must prove the stock is reserved; the [recipes.md](recipes.md) flow tests show how. `modulith doctor`'s process-split readiness rises as calls become events.
 
 - In one process `publish()` waits for every listener and re-raises the first failure, as the direct call did.
 - A sync view cannot `await`; it calls `publish_sync(event)` from `modulith`.

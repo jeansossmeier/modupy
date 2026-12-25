@@ -36,7 +36,7 @@ myproject/
 
 - **The package.** CLI commands use `MODULITH_PACKAGE`, else `[tool.modulith] package`, else `[project] name` from the nearest `pyproject.toml` at or above the current directory, with `-` turned into `_`. The CLI puts that `pyproject.toml`'s directory on the import path, so run commands from the project. When the import package is not `[project] name`, set `[tool.modulith] package = "myapp"`.
 - **The package at runtime.** The app and tests read `MODULITH_PACKAGE` and `[tool.modulith] package` too, but without them they take the top-level package of the code that calls the first `publish()`, and only then `[project] name`. A test that publishes from its own body (`scenario.publish(...)`, `publish_sync(...)`, `await publish(...)`) is then taken for the package: no module is discovered, and only modules the test imported have listeners. Set `[tool.modulith] package = "myapp"` in every project.
-- **The modules.** Every directory directly under the package that has an `__init__.py` and a name not starting with `_`. These are not modules: plain files (`main.py`, `db.py`), `_`-prefixed packages, a package named `tests` or `test`, nested packages (they belong to their parent module), and a directory without `__init__.py`, which is skipped with no message.
+- **The modules.** Every directory directly under the package that has an `__init__.py` and a name not starting with `_`. These are not modules: plain files (`main.py`, `db.py`), `_`-prefixed packages, a package named `tests` or `test`, nested packages (they belong to their parent module), and a directory without `__init__.py`, which is skipped with no message. A `tests` or `test` package that holds a `_manifest.py`, a `@listener` or an `APIRouter` logs one WARNING: if it is a module, rename it.
 - **When.** At the first `publish()` or an explicit `modulith.bootstrap()`, modupy imports each module's `__init__.py`, then its `_manifest.py` when present. It imports no other file.
 
 Check what was found:
@@ -53,7 +53,7 @@ modulith
     - payments  (myapp.payments)  [no manifest]
 ```
 
-A module whose import raises stops `info`, `verify`, `doctor` and the app itself with `error: module discovery recorded import failure(s):` and the exception; fix the import. A wrong package name gives `error: the application package 'shop_api' failed to import (ModuleNotFoundError: ...)`.
+A module whose import raises stops `info`, `verify`, `doctor` and the app itself with `error: module discovery recorded import failure(s):` and the exception with its file and line; fix the import. A wrong package name gives `error: the application package 'shop_api' failed to import (ModuleNotFoundError: ...)`.
 
 ## A module's public API
 
@@ -133,7 +133,7 @@ Listener rules:
 
 - **The event type is the first parameter's annotation**, a class defined at module scope. Without it the module fails to import: `TypeError: @listener 'untyped' must annotate its event parameter so modulith knows which event type to route.` So does an event imported only under `if TYPE_CHECKING:`.
 - **The decorator is a bare `@listener`, and the event is the listener's only required parameter.** `@listener(OrderCreated)`, `async def charge(event: OrderCreated, db: Session)` and a listener with a `yield` are each a `TypeError` at import. Give other parameters a default, or create what they hold inside the listener.
-- **A listener registers when its file is imported, and modupy imports only `__init__.py`** (and `_manifest.py`). A listener in `handlers.py` needs `from myapp.orders import handlers as handlers` in the module's `__init__.py`. Without it the listener never runs and nothing reports it: `modulith verify` passes and `publish()` raises nothing. If `handlers.py` imports from its own package, put that import at the bottom of `__init__.py` with `# noqa: E402`.
+- **A listener registers when its file is imported, and modupy imports only `__init__.py`** (and `_manifest.py`). A listener in `handlers.py` needs `from myapp.orders import handlers as handlers` in the module's `__init__.py`. Without it the listener never runs: `modulith verify` passes and `publish()` raises nothing, and only `modulith doctor` (and single-process `modulith dev`, at startup) names the file. If `handlers.py` imports from its own package, put that import at the bottom of `__init__.py` with `# noqa: E402`.
 - **Dispatch is by exact class.** A listener annotated with a base class does not receive subclass events.
 - **`async def` is preferred.** A plain `def` listener is accepted and runs on a worker thread.
 - **`@listener(timeout=30)`** bounds one call of an `async def` listener, in seconds. Past it the listener is cancelled and fails with `modulith.ListenerTimeoutError` (`listener slow_check did not finish within 0.05s`). Cancellation lands at the next `await`; work handed to a thread keeps running. On a plain `def` listener it is a `TypeError` at import.

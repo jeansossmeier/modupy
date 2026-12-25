@@ -20,7 +20,7 @@ pytest             # after: expect every test passed, and more than zero ran
 ```
 
 - Run them from the project root. If the project has a `.modulith-baseline.json`, use `modulith verify --mode=ratchet` ([adopting-existing-code.md](adopting-existing-code.md)).
-- After changing `[tool.modulith]`, the outbox, the topology, a broker, a manifest or an event's fields, also run `modulith doctor`.
+- After changing `[tool.modulith]`, the outbox, the topology, a broker, a manifest, a listener or an event's fields, also run `modulith doctor`.
 - When the project uses ruff, as the starter does, run `ruff check --fix myapp tests` and `ruff format myapp tests` too. Name the code: with ruff's preview mode on, `ruff format .` also rewrites the code blocks of the installed skill under `.claude/` and `.agents/`.
 
 ## 1. Start a new project
@@ -48,11 +48,12 @@ next:
   pip install 'modupy[fastapi,cli]' pytest httpx2
   pytest
   modulith dev myapp.main:app
+    then open http://127.0.0.1:8000/docs
   modulith add module NAME  # a new module with its routes and a test
 ```
 
 - `NAME` is the package name. Without a second argument `init` creates `./myapp` as the project root. To build in the directory you were given, such as an empty workspace or a fresh repository, run `modulith init myapp .` inside it: that directory becomes the project root (files such as `.git`, a README or a `.gitignore` stay), and the `next:` list has no `cd` line.
-- `--empty` writes no sample modules, `--install` creates `.venv` with the dependencies (with uv, the `next:` steps start with `uv run`), `--ci github` adds a GitHub Actions workflow that runs verify, pytest and ruff, and `--no-skill` leaves this skill out: [cli.md](cli.md#modulith-init).
+- `--empty` writes no sample modules, `--install` creates `.venv` with the dependencies (with uv, or when uv runs `init`, the `next:` steps start with `uv run`), `--ci github` adds a GitHub Actions workflow that runs verify, pytest and ruff, and `--no-skill` leaves this skill out: [cli.md](cli.md#modulith-init).
 - In the project root, `pytest` reports `5 passed`, `modulith verify` is clean, and `modulith dev myapp.main:app` serves `http://127.0.0.1:8000` with reload.
 - `init` never overwrites. It exits 1 with `error: myapp already exists; init never overwrites it` (an existing empty `./myapp` included), with `error: <path> already exists; init never overwrites it` naming the `pyproject.toml`, `myapp` or `tests` that the directory given already holds (`error: tests already exists; ...`), with `error: 'MyApp' is not a lowercase Python package name, such as 'myapp'` (the name must match `[a-z][a-z0-9_]*`), or with `error: 'json' is already an importable module, which the project would hide`. An earlier install of this skill in the directory given is kept, not replaced.
 

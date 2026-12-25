@@ -500,6 +500,43 @@ def test_audit_cli_honors_configured_contracts_module(monkeypatch, tmp_path: Pat
     assert "0 cross-module import pattern(s)" in result.output
 
 
+@pytest.mark.parametrize(
+    ("package", "directory"),
+    [("shop", "shop"), ("shop", "src/shop"), ("acme.shop", "acme/shop")],
+)
+def test_audit_cli_audits_the_configured_package(
+    monkeypatch, tmp_path: Path, package: str, directory: str
+) -> None:
+    """Beside another package it audited their common folder, and read the
+    modules' imports of each other as imports of no candidate."""
+    _write(tmp_path, "pyproject.toml", f'[tool.modulith]\npackage = "{package}"\n')
+    _write(tmp_path, "tools_pkg/__init__.py", "")
+    _write(tmp_path, f"{directory}/__init__.py", "")
+    _write(tmp_path, f"{directory}/orders/__init__.py", f"from {package}.catalog import price\n")
+    _write(tmp_path, f"{directory}/catalog/__init__.py", "def price(): ...\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["audit"])
+
+    assert result.exit_code == 0, result.output
+    assert f"audited {tmp_path / directory}\n" in result.stdout
+    assert "1 cross-module import pattern(s)" in result.stdout
+
+
+def test_audit_cli_audits_the_path_given_over_the_configured_package(
+    monkeypatch, tmp_path: Path
+) -> None:
+    _write(tmp_path, "pyproject.toml", '[tool.modulith]\npackage = "shop"\n')
+    _write(tmp_path, "shop/orders/__init__.py", "")
+    _write(tmp_path, "other/billing/__init__.py", "")
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["audit", "other"])
+
+    assert result.exit_code == 0, result.output
+    assert f"audited {tmp_path / 'other'}\n" in result.stdout
+
+
 def test_audit_codebase_shared_tables_exempt_contracts_module(tmp_path: Path) -> None:
     """A table defined in the contracts module travels with every extraction
     (extract.py's ``_populate_extraction`` unconditionally copies contracts),

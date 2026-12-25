@@ -23,8 +23,14 @@ QUICKSTART = REPO / "examples" / "quickstart"
 ENV = {
     name: value
     for name, value in os.environ.items()
-    if not name.startswith(("MODULITH_", "PYTEST_"))
+    if not name.startswith(("MODULITH_", "PYTEST_")) and name != "UV"
 }
+
+
+@pytest.fixture(autouse=True)
+def _not_through_uv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``uv run pytest`` sets UV, which turns the printed next steps into uv commands."""
+    monkeypatch.delenv("UV", raising=False)
 
 
 def _files(root: Path) -> dict[str, str]:
@@ -405,6 +411,38 @@ def test_add_module_points_the_next_steps_at_uv_run_in_a_uv_project(
     assert result.stdout.endswith("next:\n  uv run pytest\n  uv run modulith verify\n")
 
 
+@pytest.mark.parametrize(
+    ("package", "directory"),
+    [
+        ("shop", "shop"),
+        ("shop", "src/shop"),
+        ("acme.shop", "acme/shop"),
+        ("acme.shop", "src/acme/shop"),
+    ],
+)
+@pytest.mark.parametrize("init", [True, False], ids=["init-file", "no-init-file"])
+def test_add_module_writes_into_every_package_the_other_commands_accept(
+    package: str, directory: str, init: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\npackage = "{package}"\n', encoding="utf-8"
+    )
+    package_dir = tmp_path / directory
+    package_dir.mkdir(parents=True)
+    if init:
+        (package_dir / "__init__.py").touch()
+
+    added = _run("modulith", "add", "module", "billing", cwd=tmp_path)
+
+    assert added.returncode == 0, added.stdout + added.stderr
+    assert (package_dir / "billing" / "__init__.py").is_file()
+    source = (tmp_path / "tests" / "test_billing.py").read_text(encoding="utf-8")
+    assert f"from {package}.billing import router" in source
+    info = _run("modulith", "info", cwd=tmp_path)
+    assert info.returncode == 0, info.stdout + info.stderr
+    assert "billing" in info.stdout
+
+
 def test_add_module_refuses_a_file_where_the_tests_folder_goes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -427,6 +465,8 @@ def test_add_module_refuses_a_file_where_the_tests_folder_goes(
         (["add", "module", "Billing"], "error: 'Billing' is not a lowercase Python module name"),
         (["add", "module", "contracts"], "error: 'contracts' is the contracts package"),
         (["add", "module", "orders"], "error: bakery/orders already exists; add never"),
+        (["add", "module", "test"], "error: 'test' is a name modupy takes for test code, not a"),
+        (["add", "module", "tests"], "error: 'tests' is a name modupy takes for test code, not a"),
     ],
 )
 def test_add_module_refuses_and_writes_nothing(
@@ -680,6 +720,82 @@ def test_init_dot_starts_the_project_in_the_current_directory(
     assert (tmp_path / "README.md").read_text(encoding="utf-8") == "mine"
     assert "  cd " not in result.stdout
     assert "next:\n  pip install" in result.stdout
+
+
+def test_init_prints_the_address_of_the_api_docs_under_the_dev_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["init", "bakery"])
+
+    assert (
+        "\n  modulith dev bakery.main:app\n    then open http://127.0.0.1:8000/docs\n"
+    ) in result.stdout
+
+
+def test_init_through_uv_prints_uv_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``uvx --from 'modupy[cli]' modulith init`` leaves no ``pip`` and no
+    ``modulith`` on the PATH."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("UV", "/usr/bin/uv")
+
+    result = runner.invoke(app, ["init", "bakery"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split("next:\n")[1].splitlines()[:4] == [
+        "  cd bakery",
+        "  uv sync --extra test",
+        "  uv run pytest",
+        "  uv run modulith dev bakery.main:app",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("uv", "start", "add"),
+    [
+        (None, "`modulith init NAME`", "`modulith add module NAME`"),
+        (
+            "/usr/bin/uv",
+            "`uvx --from 'modupy[cli]' modulith init NAME --install`",
+            "`uv run modulith add module NAME`",
+        ),
+    ],
+)
+def test_init_inside_a_project_says_what_to_do_instead(
+    uv: str | None, start: str, add: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if uv:
+        monkeypatch.setenv("UV", uv)
+    (tmp_path / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["init", "bakery", "."])
+
+    assert result.exit_code == 1
+    refusal, advice = result.stderr.splitlines()
+    assert refusal == "error: pyproject.toml already exists; init never overwrites it"
+    assert start in advice
+    assert "set package under [tool.modulith]" in advice
+    assert add in advice
+    assert _files(tmp_path) == {"pyproject.toml": "[project]\n"}
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_the_starter_tests_say_to_import_app_code_inside_the_test(
+    empty: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    argv = ["init", "bakery", ".", "--no-skill", *(["--empty"] if empty else [])]
+    assert runner.invoke(app, argv).exit_code == 0
+    assert runner.invoke(app, ["add", "module", "billing"]).exit_code == 0
+
+    files = [p for p in (tmp_path / "tests").glob("test_*.py") if "modulith_app" in p.read_text()]
+    assert len(files) == 2
+    for path in files:
+        assert path.read_text(encoding="utf-8").count("# Import app code inside the test") == 1
 
 
 def test_init_into_a_new_nested_directory_says_where_to_cd(

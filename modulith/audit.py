@@ -232,7 +232,9 @@ def _is_application_dir(child: Path) -> bool:
         return False
 
 
-def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> AuditResult:
+def audit_codebase(
+    root: Path, contracts_module: str = CONTRACTS_MODULE, package: str | None = None
+) -> AuditResult:
     """Run the full audit pipeline over a directory tree.
 
     Walks ``root`` for ``.py`` files, parses each with ``ast``, and derives
@@ -245,9 +247,10 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     honor a codebase's already-configured ``[tool.modulith].contracts_module``
     (mid-migration) instead of always assuming the default ``"contracts"``.
 
-    ``root`` is resolved first: the root package name is derived from
-    ``root.name``, and a relative root like ``Path(".")`` — the CLI default —
-    has an empty name, which would make every ``rootpkg.module`` import look
+    ``package`` is the dotted name ``root`` is imported by, as
+    ``[tool.modulith].package`` gives it, and defaults to ``root.name``. For
+    that, ``root`` is resolved first: a relative root like ``Path(".")`` has
+    an empty name, which would make every ``rootpkg.module`` import look
     external and fabricate a perfect readiness score.
 
     ``root`` is audited as given; ``find_audit_root`` picks the application
@@ -256,10 +259,11 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     score.
     """
     root = root.resolve()
+    package = package or root.name
     files = _iter_py_files(root)
-    scans, failures = _scan_files(root, files)
+    scans, failures = _scan_files(root, files, package)
     proposed = _propose_module_structure(root, list(scans))
-    cross = _find_cross_module_imports(root, scans, proposed, contracts_module)
+    cross = _find_cross_module_imports(root, scans, proposed, contracts_module, package)
     shared = _find_shared_tables(root, scans, contracts_module)
     listeners = sorted(path for path, scan in scans.items() if scan.listener_shaped)
     score = _compute_readiness_score(cross, listeners)
@@ -286,7 +290,9 @@ class _FileScan:
     listener_shaped: bool  # holds a function that looks like an event handler
 
 
-def _scan_files(root: Path, files: list[Path]) -> tuple[dict[Path, _FileScan], list[Path]]:
+def _scan_files(
+    root: Path, files: list[Path], package: str
+) -> tuple[dict[Path, _FileScan], list[Path]]:
     """Parse and walk each file once: ``(scans of the parsed files, failures)``.
 
     Every stage reads these scans, so ``files_scanned``/``parse_failures``
@@ -300,7 +306,9 @@ def _scan_files(root: Path, files: list[Path]) -> tuple[dict[Path, _FileScan], l
         try:
             if tree is not None:
                 scans[path] = _FileScan(
-                    _imports(root, path, tree), _string_table_refs(tree), _has_listener_shape(tree)
+                    _imports(root, path, tree, package),
+                    _string_table_refs(tree),
+                    _has_listener_shape(tree),
                 )
                 continue
         except RecursionError:
@@ -344,8 +352,8 @@ def _module_of(root: Path, path: Path) -> str | None:
     return rel.parts[0] if len(rel.parts) > 1 else None
 
 
-def _imports(root: Path, path: Path, tree: ast.Module) -> list[ImportRecord]:
-    """The imports in *tree*, with submodules looked up below *root*.
+def _imports(root: Path, path: Path, tree: ast.Module, root_package: str) -> list[ImportRecord]:
+    """The imports in *tree*, with submodules of *root_package* looked up below *root*.
 
     The audited code is not importable in this process (nor should it be),
     so ``sys.path`` cannot tell ``from pkg import orders`` the submodule from
@@ -354,16 +362,15 @@ def _imports(root: Path, path: Path, tree: ast.Module) -> list[ImportRecord]:
     root_is_package = (root / "__init__.py").exists()
 
     def package_dir(package: str) -> Path | None:
-        head, *rest = package.split(".")
-        if head == root.name:
-            directory = root.joinpath(*rest)
+        if f"{package}.".startswith(f"{root_package}."):
+            directory = root.joinpath(*package[len(root_package) + 1 :].split("."))
         elif root_is_package:
             return None
         else:
-            directory = root.joinpath(head, *rest)
+            directory = root.joinpath(*package.split("."))
         return directory if directory.is_dir() else None
 
-    collector = _ImportCollector(path, _file_package(root, root.name, path), package_dir)
+    collector = _ImportCollector(path, _file_package(root, root_package, path), package_dir)
     collector.visit(tree)
     return collector.records
 
@@ -407,15 +414,12 @@ def _target_module(
     (non-package) layout a bare name can be local, but a stdlib name is
     resolved as stdlib, not as coupling.
     """
-    parts = dotted.split(".")
-    if not parts or not parts[0]:
-        return None
-    if parts[0] == root_package and len(parts) > 1:
-        candidate = parts[1]
+    if dotted.startswith(f"{root_package}."):
+        candidate = dotted[len(root_package) + 1 :].partition(".")[0]
     else:
-        if root_is_package or parts[0] in sys.stdlib_module_names:
+        candidate = dotted.partition(".")[0]
+        if root_is_package or candidate in sys.stdlib_module_names:
             return None
-        candidate = parts[0]
     return candidate if candidate in module_names else None
 
 
@@ -442,7 +446,8 @@ def _find_cross_module_imports(
     root: Path,
     scans: dict[Path, _FileScan],
     modules: dict[str, list[Path]],
-    contracts_module: str = CONTRACTS_MODULE,
+    contracts_module: str,
+    package: str,
 ) -> list[tuple[str, str, int, Path]]:
     """Find imports that cross proposed module boundaries.
 
@@ -459,12 +464,12 @@ def _find_cross_module_imports(
         if source_module is None:
             continue
         for record in scan.imports:
-            target = _target_module(record.target_module, root.name, module_names, root_is_package)
+            target = _target_module(record.target_module, package, module_names, root_is_package)
             if target is None or target == source_module:
                 continue
             # An attribute use of a module this file's import already counted.
             if record.via is not None and target == _target_module(
-                record.via, root.name, module_names, root_is_package
+                record.via, package, module_names, root_is_package
             ):
                 continue
             # The conventional contracts module is the sanctioned shared

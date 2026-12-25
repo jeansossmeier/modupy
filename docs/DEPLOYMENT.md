@@ -2348,7 +2348,7 @@ Search this page for the words you see, without names and numbers.
 
 1. Check that the listener's module was discovered: `modulith info` lists it under `modules`, and the INFO-level startup log names it in the `discovered N module(s)` line. A module without a `_manifest.py` shows `[no manifest]`, which is normal: manifests are optional. (`info` prints modules, configuration, plugins, and registered broker schemes — there is no per-listener listing. A module whose import fails stops the boot with a `ConfigurationError` that names it, and for a module that has a manifest, a declared listener that never registered is a boot failure too.)
 2. Rule out the usual causes:
-   - The file that holds the `@listener` is not imported from the module's `__init__.py`. Add `from . import handlers`. Without a manifest that declares the listener, nothing reports this.
+   - The file that holds the `@listener` is not imported from the module's `__init__.py`. Add `from . import handlers`. `modulith doctor` names such a file, and so does single-process `modulith dev` at startup.
    - The listener is annotated with another class. Events match by exact class, so import the same class from `contracts` on both sides.
    - With the outbox on, the log says `discarded N outbox publication(s)`: publish before the commit.
    - The listener fails: `modulith outbox failing`, `modulith outbox dead-letter` and `modulith broker dead-letter` print its last error.

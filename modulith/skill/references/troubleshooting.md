@@ -37,13 +37,14 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 
 Work down the list; stop at the first cause that matches.
 
-1. **The file holding the `@listener` is never imported.** A module's `__init__.py` must import it; discovery imports only the package itself.
+1. **The file holding the `@listener` is never imported.** A module's `__init__.py` must import it; discovery imports only the package itself. `modulith doctor` names such a file, and so does single-process `modulith dev` at startup:
 
-   ```bash
-   python -c "import sys, myapp.payments; print('myapp.payments.handlers' in sys.modules)"
+   ```text
+   ⚠ listener registration — 1 file(s) with a listener that never runs
+       myapp/payments/handlers.py defines a @listener, but nothing imports the file, so the listener never runs: add `from myapp.payments import handlers as handlers` at the bottom of the __init__.py of myapp.payments
    ```
 
-   `False` means nothing imports `handlers.py`. Add `from myapp.payments import handlers as handlers  # noqa: E402` at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
+   Add `from myapp.payments import handlers as handlers  # noqa: E402` at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
 2. **The module is not discovered.** See the next section.
 3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
@@ -75,7 +76,7 @@ $ modulith info
     ...
 ```
 
-A module is a **direct subpackage** of the application package. It is skipped, silently, when:
+A module is a **direct subpackage** of the application package. It is skipped, silently except for the last case, when:
 
 | The directory | Fix |
 |---|---|
@@ -83,6 +84,7 @@ A module is a **direct subpackage** of the application package. It is skipped, s
 | has a name starting with `_` | rename it; a leading underscore means private |
 | is a single file, `myapp/shipping.py` | make it a package: `myapp/shipping/__init__.py` |
 | is nested deeper, `myapp/domain/shipping/` | move it directly under `myapp/` |
+| is named `test` or `tests`; one that holds a `_manifest.py`, a `@listener` or an `APIRouter` logs a WARNING | give it another name |
 
 Also check:
 
@@ -94,22 +96,26 @@ A module that is found but fails to import stops every command with:
 
 ```text
 error: module discovery recorded import failure(s):
-  - module 'myapp.orders' failed to import: ModuleNotFoundError("No module named 'stripe'")
+  - module 'myapp.orders' failed to import: ModuleNotFoundError: No module named 'stripe' (/work/myapp/orders/billing.py:3)
 ```
 
-Fix the import named there; the full traceback is printed above the message.
+Fix the import at that file and line; the traceback, from your first file on, is printed above the message.
 
 ## A CLI command cannot import the app
 
-Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules. The CLI finds the package through the `MODULITH_PACKAGE` environment variable, else `[tool.modulith].package`, else `[project].name` (with `-` turned into `_`), in the nearest `pyproject.toml` at or above the working directory, and puts that file's directory on the import path. Nothing else.
+Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules. The CLI finds the package through the `MODULITH_PACKAGE` environment variable, else `[tool.modulith].package`, else `[project].name` (with `-` turned into `_`), in the nearest `pyproject.toml` at or above the working directory, and puts that file's directory on the import path, then `src/` there when the package is in it (not for `dev` and `run`). Nothing else.
 
 | Message | Cause | Fix |
 |---|---|---|
 | `error: the application package 'my_shop' failed to import (ModuleNotFoundError: No module named 'my_shop').` | the project name is not the import package | `[tool.modulith] package = "shop"` |
-| the same, with the right package name | the package is not next to `pyproject.toml` (a `src/` layout), or you ran the command outside the project | `pip install -e .`, or run from the project root |
+| the same, with the right package name | the package is not next to `pyproject.toml` or in `src/` there, or the command is `dev` or `run` and it is in `src/` | `pip install -e .` |
+| `error: 'myapp' here is the project folder <path>, not the package inside it. Run this from <path>.` | you are one folder above the project | `cd` into it |
+| `error: a module called sys.exit() when imported: SystemExit: 0 (<file>:<line>)` | that line ends the process, as a script's `main()` call or `argparse` at module level does | put it under `if __name__ == "__main__":` |
 | the same, naming a package you do not know | a nearer `pyproject.toml` in a subdirectory was picked up | run from the directory of the right `pyproject.toml`, or set `MODULITH_PACKAGE` |
-| `module discovery recorded import failure(s): ... ModuleNotFoundError("No module named 'stripe'")` | one of the app's dependencies is missing in the environment the `modulith` command runs in | install the app's dependencies in the same environment as modupy |
-| `error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.` | no `pyproject.toml` with a name was found | as the message says |
+| `module discovery recorded import failure(s): ... ModuleNotFoundError: No module named 'stripe' (<file>:<line>)` | one of the app's dependencies is missing in the environment the `modulith` command runs in | install the app's dependencies in the same environment as modupy |
+| `error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.` | the `pyproject.toml` found has no name | as the message says |
+| ``error: no pyproject.toml in <directory> or above. Run this from your project folder, or start a project with `modulith init myapp`.`` | you are outside the project | `cd` into it |
+| `sqlalchemy.exc.InvalidRequestError: Table 'orders' is already defined for this MetaData instance`, from the second test on | a `conftest.py` imports your `Base` or `engine` at the top | import it in a fixture that requests `modulith_app` ([testing.md](testing.md#the-fixtures-and-what-they-reset)) |
 | `modulith CLI requires the 'cli' extra.` | typer is not installed | `pip install 'modupy[cli]'` |
 
 `pip install modulith` installs an unrelated project. The distribution is `modupy`; the import package and the command are `modulith`.

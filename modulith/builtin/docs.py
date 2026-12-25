@@ -397,6 +397,59 @@ def _has_decorator(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, 
     return False
 
 
+def _defines_listener(tree: ast.Module) -> bool:
+    """Whether a top-level function in *tree* carries modulith's ``@listener``,
+    under whatever name the file imports it."""
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module in ("modulith", "modulith.decorators"):
+            names.update(a.asname or a.name for a in node.names if a.name == "listener")
+        elif isinstance(node, ast.Import):
+            names.update(
+                f"{a.asname or a.name}.listener" for a in node.names if a.name == "modulith"
+            )
+    return any(
+        ast.unparse(decorator.func if isinstance(decorator, ast.Call) else decorator) in names
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        for decorator in node.decorator_list
+    )
+
+
+def _published_arg(node: ast.AST) -> ast.expr | None:
+    """The event argument of a ``publish``/``publish_sync`` call, by bare name or
+    as an attribute (``modulith.publish(...)``), or None for any other node."""
+    if not isinstance(node, ast.Call):
+        return None
+    name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", None)
+    if name not in ("publish", "publish_sync"):
+        return None
+    return (
+        node.args[0]
+        if node.args
+        else next((k.value for k in node.keywords if k.arg == "event"), None)
+    )
+
+
+def _assigned_events(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[ast.expr]:
+    """What *function* assigns to the names it publishes, on every branch:
+    ``X(...)`` for ``event = X(...)`` and ``publish(event)``."""
+    sent = {
+        arg.id for node in ast.walk(function) if isinstance(arg := _published_arg(node), ast.Name)
+    }
+    for node in ast.walk(function):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign | ast.NamedExpr):
+            targets = [node.target]
+        else:
+            continue
+        if node.value is not None and any(
+            isinstance(target, ast.Name) and target.id in sent for target in targets
+        ):
+            yield node.value
+
+
 def _annotation_name(expr: ast.expr | None) -> str | None:
     """The rightmost identifier of a type annotation (handles forward-ref strings)."""
     if isinstance(expr, ast.Name):
@@ -414,9 +467,10 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
     The documented introspection fallback: a module's ``@event``-decorated
     classes, and each event class of the module or of the contracts module (a
     package or a single file) that it constructs in the event argument of a
-    bare ``publish(...)``/``publish_sync(...)`` call (``publish(OrderCreated(...))``,
-    ``publish(event=OrderCreated.from_order(order))``, also under a name it
-    imported the class ``as``), are what it publishes (the
+    ``publish(...)``/``publish_sync(...)`` call (``publish(OrderCreated(...))``,
+    ``modulith.publish(event=OrderCreated.from_order(order))``, also under a
+    name it imported the class ``as``), or assigns in the same function to the
+    name it publishes, are what it publishes (the
     canvas lists them as defined instead for the contracts module, which holds
     event types and publishes none); the event type annotated on the first
     parameter of each ``@listener`` handler, read through the same ``as``
@@ -440,21 +494,15 @@ def _introspect_events(module: ModuleInfo) -> tuple[list[str], list[str]]:
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and _has_decorator(node, "event"):
                 defined.add(node.name)
-            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _has_decorator(
-                node, "listener"
-            ):
-                if params := [*node.args.posonlyargs, *node.args.args]:
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                sent.extend((value, aliases) for value in _assigned_events(node))
+                params = [*node.args.posonlyargs, *node.args.args]
+                if params and _has_decorator(node, "listener"):
                     listened.append((params[0].annotation, aliases))
             elif isinstance(node, ast.ImportFrom):
                 aliases.update((a.asname, a.name) for a in node.names if a.asname)
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in ("publish", "publish_sync")
-            ):
-                keyword = (k.value for k in node.keywords if k.arg == "event")
-                if (arg := node.args[0] if node.args else next(keyword, None)) is not None:
-                    sent.append((arg, aliases))
+            elif (arg := _published_arg(node)) is not None:
+                sent.append((arg, aliases))
     events = defined | _event_classes(_contracts_sources(module.package))
     published = set(defined)
     for arg, aliases in sent:

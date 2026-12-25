@@ -120,7 +120,8 @@ subclasses' events, so give each event type its own listener.
 
 > **Registration timing.** Discovery imports each module *package*, so keep
 > `@listener` functions reachable from the module's `__init__.py` (e.g.
-> `from . import handlers`). A listener that never imports never registers.
+> `from . import handlers`). A listener that never imports never registers;
+> `modulith doctor` names its file.
 
 ---
 
@@ -1265,7 +1266,36 @@ bus — module may have failed to import", although the import succeeded.
 
 `.within()` is the terminal step: it fires the trigger, then polls the captured
 events for a match, raising `AssertionError` on a miss (never a bare
-`TimeoutError`). For tests that need full process isolation (import-time state,
+`TimeoutError`). The error lists what was published instead, and names the
+modules that were imported too early for their listeners to run.
+
+A `conftest.py` that imports your SQLAlchemy `Base` or `engine` at the top
+breaks the second test: `myapp/db.py` stays loaded, the models are imported
+again, and SQLAlchemy refuses to declare the same table twice
+(`Table 'orders' is already defined for this MetaData instance`).
+`modulith_app` warns when it sees this. Import `Base` and the models in a
+fixture that requests `modulith_app`:
+
+```python
+# tests/conftest.py
+import pytest
+
+
+@pytest.fixture
+def tables(modulith_app):
+    from myapp.db import Base, engine
+    from myapp.orders import models  # noqa: F401, declares the tables on Base
+
+    Base.metadata.create_all(engine)
+    yield
+    Base.metadata.drop_all(engine)
+```
+
+With the outbox on, tests use the `outbox_url` of `pyproject.toml` unless
+`MODULITH_OUTBOX_URL` says otherwise. [The skill's testing guide](../modulith/skill/references/testing.md#apps-with-the-outbox)
+has a fixture that points it at a throwaway database.
+
+For tests that need full process isolation (import-time state,
 module reloading), mark them `@pytest.mark.modulith_isolated` to run in a
 subprocess.
 

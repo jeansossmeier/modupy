@@ -25,7 +25,7 @@ Read this when:
 | A new module | `modulith add module shipping` | the module with a router and its test, mounted in `main.py` |
 | After every change, before you call the work done | `modulith verify` | exit 0 and `✓ no boundary violations` |
 | At the same moment | `pytest` | exit 0 and the number of tests that ran, which must not be 0 |
-| After a change to `[tool.modulith]`, the outbox wiring, the topology, a broker, a manifest or an event's fields | `modulith doctor` | exit 0; read every `⚠` line, they pass but they are findings |
+| After a change to `[tool.modulith]`, the outbox wiring, the topology, a broker, a manifest, a listener or an event's fields | `modulith doctor` | exit 0; read every `⚠` line, they pass but they are findings |
 | To watch it serve requests | `modulith dev myapp.main:app` | a server that does not return: run it in the background and stop it |
 
 ## Install and invoke
@@ -40,11 +40,12 @@ pip install 'modupy[fastapi,cli]'   # cli: the command; fastapi: FastAPI and uvi
 
 ## How the CLI finds the project and the package
 
-1. **The project** is the directory of the nearest `pyproject.toml`, looking in the current directory and then each parent. The CLI reads `[tool.modulith]` from that file only, and puts that directory first on the import path, so a package that sits beside `pyproject.toml` imports without `PYTHONPATH` and without being installed. Run commands from the project root or below it.
+1. **The project** is the directory of the nearest `pyproject.toml`, looking in the current directory and then each parent. The CLI reads `[tool.modulith]` from that file only, and puts that directory first on the import path, so a package that sits beside `pyproject.toml` imports without `PYTHONPATH` and without being installed. So does a package in `src/` there, except for `dev` and `run`, which start other processes: install the project for those (`pip install -e .`). Run commands from the project root or below it.
 2. **The package** is `MODULITH_PACKAGE`, else `[tool.modulith] package`, else `[project] name` with `-` turned into `_`. For `[project] name` the search continues upward past a `pyproject.toml` that has none.
-3. With none of the three, every command that needs the package exits 1:
+3. With none of the three, every command that needs the package exits 1. The first message means you are not in the project's folder, the second that its `pyproject.toml` has no name:
 
 ```text
+error: no pyproject.toml in /work or above. Run this from your project folder, or start a project with `modulith init myapp`.
 error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.
 ```
 
@@ -57,7 +58,7 @@ Settings, their environment variables and their precedence are in [configuration
 |---|---|
 | `info`, `verify`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only) |
 
-- A module that fails to import stops every command in the left column with exit 1 and the exception. Fix the import before anything else.
+- A module that fails to import stops every command in the left column with exit 1, the traceback from your first file on, and `<exception>: <message> (<file>:<line>)`. A module that calls `sys.exit()` when imported does too. Fix the import before anything else.
 - With `strict_boundaries = true`, a boundary violation (warnings included) stops `info`, `openapi`, `k8s-manifest`, the `outbox` and `broker` commands, and `run` / `dev` under the process topology, with exit 1 and `error: boundary violations detected with strict_boundaries=True:`. `verify`, `docs`, `doctor` and `extract` still run and report the violations themselves. Single-process `dev` only warns.
 
 ## Exit codes
@@ -108,12 +109,14 @@ next:
   pip install 'modupy[fastapi,cli]' pytest httpx2
   pytest
   modulith dev myapp.main:app
+    then open http://127.0.0.1:8000/docs
   modulith add module NAME  # a new module with its routes and a test
 ```
 
+- Run through uv (`uvx --from 'modupy[cli]' modulith init myapp`, `uv run modulith init ...`), the `next:` list has `uv sync --extra test` in place of `pip install ...`, and `uv run` before the other commands.
 - `NAME` is the import package: lowercase letters, digits and `_`, starting with a letter. Without `DIR` the project root is `./NAME` and the package is `./NAME/NAME`.
 - `DIR` may exist, such as a fresh repository holding `.git` and a README; it becomes the project root. When it is the current directory, the `next:` list has no `cd` line. A `.gitignore` already there is kept, and `init` says so: have it ignore `.venv/` and `.modulith-schemas.json`. An earlier install of this skill is kept too (``kept the existing modupy skill in .claude/skills/modupy; `modulith skill install` updates it``).
-- Exit 1, with nothing written: `./NAME` exists (`error: myapp already exists; init never overwrites it`); `DIR` holds a `pyproject.toml`, `NAME`, `tests` or, with `--ci github`, `.github/workflows/ci.yml`, or a file stands where one of the project's directories goes, such as `.github` (`error: <path> already exists; init never overwrites it`, naming the first of them, such as `error: tests already exists; ...`); a `modupy` in a skills directory is not this skill; the name is not a lowercase package name (`My-App`); the name is `tests` (`error: 'tests' is the project's test directory; pick another package name`), one of the starter's dependencies (`modupy`), or already importable, such as `json` or an installed package (`error: 'json' is already an importable module, which the project would hide`).
+- Exit 1, with nothing written: `./NAME` exists (`error: myapp already exists; init never overwrites it`); `DIR` holds a `pyproject.toml`, `NAME`, `tests` or, with `--ci github`, `.github/workflows/ci.yml`, or a file stands where one of the project's directories goes, such as `.github` (`error: <path> already exists; init never overwrites it`, naming the first of them, such as `error: tests already exists; ...`; for a `pyproject.toml` a second line says how to start the project elsewhere and how to use modupy in the one that is there); a `modupy` in a skills directory is not this skill; the name is not a lowercase package name (`My-App`); the name is `tests` (`error: 'tests' is the project's test directory; pick another package name`), one of the starter's dependencies (`modupy`), or already importable, such as `json` or an installed package (`error: 'json' is already an importable module, which the project would hide`).
 - Exit 1 after writing the project: the `--install` command failed (`error: ...; the project is written, so install its dependencies yourself:`, then the `cd` and the commands still to run).
 - Run it when the user wants a new project. It never touches an existing one.
 
@@ -123,7 +126,7 @@ next:
 modulith add module NAME
 ```
 
-Adds a module to the project of the nearest `pyproject.toml`: `NAME/__init__.py`, whose public function `status()` its router calls, and `NAME/api.py` with `router` and one route, `GET /NAME`, in the application package (`./PACKAGE` or `./src/PACKAGE`), and `tests/test_NAME.py`, which requests that route. When the package's `main.py` builds `app = FastAPI(...)` at top level, it mounts the router there, at `/NAME`, with the import where ruff's isort puts it; a line past 88 characters is split, with a trailing comma.
+Adds a module to the project of the nearest `pyproject.toml`: `NAME/__init__.py`, whose public function `status()` its router calls, and `NAME/api.py` with `router` and one route, `GET /NAME`, in the application package (`./PACKAGE` or `./src/PACKAGE`; `./acme/shop` for the package `acme.shop`), and `tests/test_NAME.py`, which requests that route. When the package's `main.py` builds `app = FastAPI(...)` at top level, it mounts the router there, at `/NAME`, with the import where ruff's isort puts it; a line past 88 characters is split, with a trailing comma.
 
 ```text
 $ modulith add module shipping
@@ -140,7 +143,7 @@ next:
 - Replace `status()` and the route with the module's real code. Keep the router import as the last line of `__init__.py`: `api.py` imports from the package.
 - With a `uv.lock` beside the `pyproject.toml`, the `next:` steps are `uv run pytest` and `uv run modulith verify`.
 - When no `main.py` builds `app = FastAPI(...)` at top level (an app a factory builds included), or it is read-only, it still writes the module, exits 0, and prints on stderr the two lines to add where the app is built. `tests/test_NAME.py` then serves the router on an app of its own, so it passes before they are added.
-- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found, a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
+- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found, a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), `test` or `tests` (`error: 'tests' is a name modupy takes for test code, not a module; pick another`), or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
 - For a module that only listens and serves no routes, create the package by hand ([recipes.md](recipes.md#6-add-a-module-that-only-listens)).
 
 ### `modulith skill install`
@@ -213,6 +216,7 @@ payments:
 
 - Exit 0: no `[ERROR]` was reported. Warnings print and pass unless `--fail-on-warnings`.
 - Exit 1: an `[ERROR]`; an invalid `--mode`; a corrupt baseline; an unwritable `--baseline` path.
+- A listener file that nothing imports is not a violation: `modulith doctor` reports it.
 - `--mode ratchet` with no baseline file reports everything, like `strict`.
 - Each rule and its fix: [modules-and-contracts.md](modules-and-contracts.md). Baselines and ratchet mode: [adopting-existing-code.md](adopting-existing-code.md).
 
@@ -243,6 +247,7 @@ overall: ok
 ```
 
 - Exit 1 only when a check reports an error (`overall: error`). `overall: warn` exits 0.
+- `listener registration` also warns of each file with a `@listener` that nothing imports, with the import to add.
 - It writes `.modulith-schemas.json` in the current directory: the first run records each event's fields, and a later run reports a changed or removed event once, as a warning, then records the new shape.
 - What each check means: [deployment.md](deployment.md).
 
@@ -264,7 +269,7 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker, your modules' own loggers included |
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology |
 
-Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
+Single process: prints `modulith: discovered modules: ...`, prints any boundary violations, and each file with a `@listener` that nothing imports, as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
 Works from the folder of `pyproject.toml` and from any folder below it.
 Exit 1 before starting: an invalid `--topology` or `--log-level`, an `APP_MODULE` without its `:app` (`error: invalid app module 'myapp': expected 'package.module:app', such as 'myapp.main:app'`; the process topology needs only the package), a port in use, a configuration error, or uvicorn not installed.
 
@@ -298,7 +303,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 ### `modulith docs`
 
 ```text
-modulith docs [--output-dir PATH]
+modulith docs [--output-dir PATH | --output PATH]
 ```
 
 Writes Mermaid diagrams and one page per module to `--output-dir` (default `docs/modulith`): `architecture.mmd`, `events.mmd` and `modules/<module>.md`. Exit 1 when the directory cannot be written.
@@ -313,7 +318,7 @@ Reads an existing codebase without importing it and writes a report: proposed mo
 
 | Option | Default | Effect |
 |---|---|---|
-| `PATH` | the application package under the current directory | the directory whose subdirectories are the module candidates |
+| `PATH` | the package `[tool.modulith] package` names, else the application package under the current directory | the directory whose subdirectories are the module candidates |
 | `--output` | `MIGRATION.md` | the report file |
 | `--force` | off | replace an existing report |
 
@@ -423,7 +428,7 @@ skipped (no router): payments
 
 | Looks right | What actually happens | Do this |
 |---|---|---|
-| Running `modulith info` in the directory where you ran `modulith init myapp` | exit 1, no package: the project is `./myapp` | `cd myapp` first; the package is `myapp/myapp` |
+| Running `modulith info` in the directory where you ran `modulith init myapp` | exit 1, `no pyproject.toml in ... or above`: the project is `./myapp` | `cd myapp` first; the package is `myapp/myapp` |
 | Running commands from a subdirectory that has its own `pyproject.toml` | that nearer file is the project, and its `[tool.modulith]` (or the lack of one) wins | run from the project whose `pyproject.toml` holds `[tool.modulith]` |
 | Reading `modulith dev`'s clean start as "the boundaries are fine" | `dev` prints violations as warnings and starts anyway | `modulith verify` is the check; require exit 0 |
 | `modulith verify --update-baseline` to get back to exit 0 | it accepts every violation present, including the one you just wrote | fix the import; touch the baseline only when the user is adopting modupy on existing code |

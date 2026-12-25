@@ -187,6 +187,112 @@ def test_modulith_app_purges_app_modules_from_their_parent_package(pytester) -> 
     result.assert_outcomes(passed=2)
 
 
+def _write_app(pytester, files: dict[str, str]) -> None:
+    """Write ``files`` as the project of the application package ``shop``."""
+    for name, text in {
+        "pyproject.toml": """\
+[project]
+name = "shop"
+version = "0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+""",
+        "shop/__init__.py": "",
+        **files,
+    }.items():
+        path = pytester.path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+_TABLE_APP = {
+    "shop/db.py": """\
+from sqlalchemy import create_engine
+from sqlalchemy.orm import DeclarativeBase
+
+engine = create_engine("sqlite://")
+
+
+class Base(DeclarativeBase):
+    pass
+""",
+    "shop/orders/__init__.py": "from shop.orders.models import Order\n",
+    "shop/orders/models.py": """\
+from shop.db import Base
+from sqlalchemy.orm import Mapped, mapped_column
+
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+""",
+    "tests/test_orders.py": """\
+def test_one(modulith_app):
+    import shop.orders
+
+
+def test_two(modulith_app):
+    import shop.orders
+""",
+}
+
+
+@pytest.mark.parametrize("name", ["Base", "engine"])
+def test_modulith_app_names_the_kept_module_behind_a_table_already_defined(
+    pytester, name: str
+) -> None:
+    """SQLAlchemy's error names neither the fixture that imports the models
+    again nor the conftest import that keeps the metadata they are on."""
+    pytest.importorskip("sqlalchemy")
+    _write_app(pytester, {**_TABLE_APP, "tests/conftest.py": f"from shop.db import {name}\n"})
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(passed=1, failed=1)
+    result.stdout.fnmatch_lines(
+        [
+            "*RuntimeWarning: shop.db was imported before modulith_app started, at the top of a "
+            'conftest.py * while shop.orders.models is imported again in every test. * "Table '
+            "'orders' is already defined\". Import shop.db inside the tests, or in a fixture that "
+            "requests modulith_app."
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "conftest",
+    [
+        pytest.param("", id="nothing-imported-before"),
+        pytest.param("import shop.db\nimport shop.orders\n", id="models-imported-before-too"),
+        pytest.param(
+            """\
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def tables(modulith_app):
+    import shop.orders
+    from shop.db import Base, engine
+
+    Base.metadata.create_all(engine)
+""",
+            id="imported-in-a-fixture-on-modulith-app",
+        ),
+    ],
+)
+def test_modulith_app_does_not_warn_of_tables_that_are_declared_once(
+    pytester, conftest: str
+) -> None:
+    pytest.importorskip("sqlalchemy")
+    _write_app(pytester, {**_TABLE_APP, "tests/conftest.py": conftest})
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-W", "error::RuntimeWarning")
+
+    result.assert_outcomes(passed=2)
+
+
 # ---------------------------------------------------------------------------
 # scenario — fluent event-flow assertions
 # ---------------------------------------------------------------------------
@@ -219,6 +325,162 @@ def test_scenario_within_times_out_when_event_absent(scenario) -> None:
             .expect_event(OrderConfirmed)
             .within(seconds=0.2)
         )
+
+
+def test_scenario_miss_lists_what_was_published_instead(scenario) -> None:
+    _isolate()
+
+    def trigger() -> None:
+        publish_sync(OrderPlaced(order_id="1"))
+        publish_sync(OrderConfirmed(order_id="1"))
+
+    with pytest.raises(AssertionError) as caught:
+        scenario.call(trigger).expect_event(OrderConfirmed).matching(
+            lambda e: e.order_id == "2"
+        ).within(seconds=1)
+    assert str(caught.value) == (
+        "expected event OrderConfirmed not seen within 1s; published instead:\n"
+        "  OrderPlaced(order_id='1')\n"
+        "  OrderConfirmed(order_id='1'), which matching() rejected"
+    )
+
+    with pytest.raises(AssertionError) as caught:
+        scenario.call(lambda: None).within(seconds=0)
+    assert str(caught.value) == (
+        "expected event OrderConfirmed not seen within 0s; nothing was published"
+    )
+
+
+def test_scenario_miss_tells_two_copies_of_an_event_class_apart(scenario) -> None:
+    _isolate()
+
+    def another_copy() -> type:
+        @event
+        @dataclass(frozen=True)
+        class OrderConfirmed:
+            order_id: str
+
+        OrderConfirmed.__qualname__ = "OrderConfirmed"
+        return OrderConfirmed
+
+    with pytest.raises(AssertionError, match="of another OrderConfirmed class: import the event"):
+        scenario.publish(another_copy()("1")).expect_event(OrderConfirmed).within(seconds=1)
+
+
+_EVENT_APP = {
+    "shop/events.py": """\
+from dataclasses import dataclass
+
+from modulith import event
+
+
+@event
+@dataclass(frozen=True)
+class OrderPlaced:
+    order_id: str
+
+
+@event
+@dataclass(frozen=True)
+class OrderPaid:
+    order_id: str
+""",
+    "shop/orders/__init__.py": """\
+from shop.events import OrderPlaced
+
+from modulith import publish
+
+
+async def place() -> None:
+    await publish(OrderPlaced("1"))
+""",
+    "shop/payments/__init__.py": """\
+from shop.events import OrderPaid, OrderPlaced
+
+from modulith import listener, publish
+
+
+@listener
+async def charge(event: OrderPlaced) -> None:
+    await publish(OrderPaid(event.order_id))
+""",
+}
+_EVENT_TEST = """
+
+
+def test_payment(scenario):
+    from shop.events import OrderPaid
+    from shop.orders import place
+
+    scenario.call(place).expect_event(OrderPaid).within(seconds=1)
+"""
+
+
+def test_scenario_miss_names_the_modules_imported_at_the_top_of_a_test_file(pytester) -> None:
+    """Such a module registered its listeners before the fixture's reset and is
+    not imported again, in this test or a later one."""
+    _write_app(
+        pytester,
+        {
+            **_EVENT_APP,
+            "tests/test_a.py": "import shop.payments"
+            + _EVENT_TEST
+            + "\n\ntest_two = test_payment\n",
+        },
+    )
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(failed=2)
+    result.stdout.fnmatch_lines(
+        [
+            "E*expected event OrderPaid not seen within 1s; published instead:",
+            "E*OrderPlaced(order_id='1')",
+            "E*The listeners in shop.payments are not registered: * Import application code "
+            "inside the test, not at the top of the test file or conftest.py: *",
+        ]
+        * 2
+    )
+    # Neither the plugin's frames nor its source: the test is all there is to fix.
+    result.stdout.no_fnmatch_line("*testing.py*")
+
+
+def test_scenario_miss_does_not_blame_an_early_import_without_listeners(pytester) -> None:
+    _write_app(
+        pytester,
+        {
+            **_EVENT_APP,
+            "shop/payments/__init__.py": "",
+            "tests/test_a.py": "import shop.events" + _EVENT_TEST,
+        },
+    )
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(failed=1)
+    result.stdout.no_fnmatch_line("*not registered*")
+
+
+@pytest.mark.parametrize("trigger", ["call(fail)", "call(afail)"], ids=["def", "async-def"])
+def test_a_failing_scenario_trigger_shows_no_plugin_frames(pytester, trigger: str) -> None:
+    pytester.makepyfile(
+        f"""
+        def fail():
+            raise LookupError("no such order")
+
+        async def afail():
+            fail()
+
+        def test_flow(scenario):
+            scenario.{trigger}.expect_event(object).within(seconds=5)
+        """
+    )
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*LookupError: no such order"])
+    result.stdout.no_fnmatch_line("*testing.py*")
 
 
 def test_scenario_call_preserves_args_and_kwargs(scenario) -> None:
@@ -1215,6 +1477,62 @@ def test_an_argument_file_gone_mid_run_fails_only_the_isolated_test(pytester) ->
 
     result.assert_outcomes(passed=2, failed=1)
     result.stdout.fnmatch_lines(["*isolated subprocess for *test_isolated exited 4*", "*args.txt*"])
+
+
+_MEMBER_TABLE = "[tool.pytest.ini_options]\ntestpaths = ['tests']\n"
+
+
+@pytest.mark.parametrize(
+    "configs",
+    [
+        pytest.param({"services/shop/setup.py": ""}, id="setup-py-in-the-member"),
+        pytest.param({"services/shop/pyproject.toml": _MEMBER_TABLE}, id="table-in-the-member"),
+        pytest.param(
+            {
+                "pyproject.toml": "[tool.pytest.ini_options]\nmodulith_isolated_timeout = '77'\n",
+                "services/shop/pyproject.toml": _MEMBER_TABLE,
+            },
+            id="table-in-both",
+        ),
+    ],
+)
+def test_isolated_child_keeps_the_rootdir_conftests_and_ini_of_the_run(
+    pytester, configs: dict[str, str]
+) -> None:
+    """Pytest looks for these from the test's folder when it is given a test,
+    and from where it was started when it is not: a monorepo member's own
+    ``setup.py`` or pytest table hid the root's from the child alone."""
+    configured = "77" if "pyproject.toml" in configs else "300"
+    test = f"""\
+import pytest
+
+
+def check(flavor, request):
+    assert flavor == "spicy"
+    assert str(request.config.rootpath) == {str(pytester.path)!r}
+    assert request.config.getini("modulith_isolated_timeout") == "{configured}"
+
+
+@pytest.mark.modulith_isolated
+def test_isolated(flavor, request):
+    check(flavor, request)
+
+
+def test_inline(flavor, request):
+    check(flavor, request)
+"""
+    for name, text in {
+        "conftest.py": "import pytest\n\n\n@pytest.fixture\ndef flavor():\n    return 'spicy'\n",
+        "services/shop/tests/test_shop.py": test,
+        **configs,
+    }.items():
+        path = pytester.path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
+
+    result.assert_outcomes(passed=2)
 
 
 def test_isolated_test_outside_the_rootdir_runs_in_the_child(pytester) -> None:

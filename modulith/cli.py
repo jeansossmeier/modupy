@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
+import io
 import json
 import logging
 import os
@@ -67,6 +68,7 @@ from ._bootstrap_failure import (
     bootstrap_failure,
 )
 from .builtin import outbox, verifier
+from .builtin.discovery import _describe_import_error
 from .config import (
     ConfigurationError,
     _broker_url_in_secret,
@@ -78,8 +80,8 @@ from .config import (
     _rendered_url,
     load_configuration,
 )
-from .discovery import _detect_from_pyproject_name
-from .doctor import _is_access_denied, _is_missing_table
+from .discovery import _detect_from_pyproject_name, _project_package_dir
+from .doctor import _is_access_denied, _is_missing_table, unimported_listeners
 from .manifest import get_manifest
 from .runtime import Runtime, _inspection_bootstrap, _runtime
 from .types import Violation, ViolationSeverity
@@ -174,29 +176,52 @@ def _bootstrap_or_exit(*, inspection: bool = False) -> Runtime:
     would exit 0 without ever scanning the real app. Resolve the package up
     front instead: explicit configuration wins, then pyproject
     ``[project].name``, otherwise exit 1 with actionable guidance.
+
+    A package in the project's ``src/`` is found although the project is not
+    installed, as ``add module`` finds it. ``src/`` goes last on ``sys.path``,
+    so an installed copy still wins.
     """
+    pkg = None
     if not _runtime._bootstrapped:
         try:
             resolved = load_configuration(**_runtime._config_overrides)
             pkg = resolved.package or _detect_from_pyproject_name()
+            pyproject = _find_pyproject()
         except ConfigurationError as exc:
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(code=1) from None
         if resolved.package is None:
             if pkg is None:
                 typer.echo(
-                    "error: could not determine the application package. Set "
+                    f"error: no pyproject.toml in {Path.cwd()} or above. Run this from your "
+                    "project folder, or start a project with `modulith init myapp`."
+                    if pyproject is None
+                    else "error: could not determine the application package. Set "
                     "[tool.modulith].package or [project].name in pyproject.toml, "
                     "or the MODULITH_PACKAGE environment variable.",
                     err=True,
                 )
                 raise typer.Exit(code=1)
             _runtime.configure(package=pkg)
+        if pkg is not None and pyproject is not None:
+            src = pyproject.parent / "src"
+            found = _project_package_dir(pyproject.parent, pkg)
+            if found is not None and src in found.parents and str(src) not in sys.path:
+                sys.path.append(str(src))
     token = _inspection_bootstrap.set(inspection)
     try:
         return _ensure_bootstrapped_or_exit()
+    except SystemExit as exc:
+        typer.echo(f"error: {_exited_on_import(exc, pkg)}", err=True)
+        raise typer.Exit(code=1) from None
     finally:
         _inspection_bootstrap.reset(token)
+
+
+def _exited_on_import(exc: SystemExit, package: str | None) -> str:
+    """The message for a ``sys.exit()`` in the code bootstrap imported, which
+    would end the command with that call's code, 0 included, and no output."""
+    return f"a module called sys.exit() when imported: {_describe_import_error(exc, package or '')}"
 
 
 def _ensure_bootstrapped_or_exit() -> Runtime:
@@ -767,25 +792,38 @@ def _echo_dev_verify_warnings(app_module: str) -> None:
     Implements SPEC §3.2's "warnings in dev, hard checks via `modulith
     verify` in CI": bootstrap the runtime (deriving the package from
     ``app_module`` when nothing is configured), print the discovered module
-    list, and echo any boundary violations as warnings. Never fatal — a dev
-    server must start even when the project is half-configured, so every
-    failure here downgrades to a note on stderr.
+    list, and echo any boundary violations as warnings, with the listeners in
+    files nothing imports. Never fatal — a dev server must start even when
+    the project is half-configured, so every failure here downgrades to a note
+    on stderr. A module that fails to import is named with its error and line;
+    its traceback is left to the server, which imports it again.
     """
     added_package = False
+    discovery_logger = logging.getLogger("modulith.discovery")
+    previous_level = discovery_logger.level
+    discovery_logger.setLevel(logging.CRITICAL)
     try:
         added_package = _configure_dev_package(app_module)
         _runtime.ensure_bootstrapped()
         modules = _runtime.modules
         violations = _collect_violations(_runtime)
-    except Exception as exc:  # dev-time signal only — never block the server
+        unimported = unimported_listeners(_runtime)
+    except (Exception, SystemExit) as exc:  # dev-time signal only — never block the server
+        reason = str(exc)
+        if isinstance(exc, SystemExit):
+            reason = _exited_on_import(exc, _package_from_app_module(app_module))
         if added_package:
             # Leave the (un-bootstrapped) runtime as we found it.
             _runtime._config_overrides.pop("package", None)
-        typer.echo(f"modulith: boundary check skipped ({exc})", err=True)
+        typer.echo(f"modulith: boundary check skipped ({reason})", err=True)
         return
+    finally:
+        discovery_logger.setLevel(previous_level)
     names = ", ".join(sorted(m.name for m in modules)) or "(none discovered)"
     typer.echo(f"modulith: discovered modules: {names}")
     _echo_violation_warnings(violations)
+    for line in unimported:
+        typer.echo(f"modulith: {line}", err=True)
 
 
 def _configure_dev_package(app_module: str) -> bool:
@@ -1261,6 +1299,7 @@ def init(
     if ci not in (None, "github"):
         typer.echo(f"error: --ci {ci!r} is not supported; the only choice is 'github'", err=True)
         raise typer.Exit(code=1)
+    through_uv = "UV" in os.environ  # set by `uv run` and `uvx`
     root = Path.cwd() / name if directory is None else directory
     skills_dirs = [root / ".claude" / "skills", root / ".agents" / "skills"] if skill else []
     try:
@@ -1278,8 +1317,18 @@ def init(
             name, root, existing_ok=directory is not None, empty=empty, github_ci=ci == "github"
         )
     except FileExistsError as exc:
-        taken = os.path.relpath(exc.filename or exc.args[0])
+        taken = Path(os.path.relpath(exc.filename or exc.args[0]))
         typer.echo(f"error: {taken} already exists; init never overwrites it", err=True)
+        if taken.name == "pyproject.toml":
+            command = "uvx --from 'modupy[cli]' modulith" if through_uv else "modulith"
+            typer.echo(
+                "init starts a new project, and that folder already is one. Start the new "
+                f"one outside it: `{command} init NAME{' --install' if through_uv else ''}`. "
+                "Or use modupy in the project that is there: set package under "
+                "[tool.modulith] to its package, then run "
+                f"`{'uv run ' if through_uv else ''}modulith add module NAME`.",
+                err=True,
+            )
         raise typer.Exit(code=1) from None
     except (OSError, ValueError) as exc:
         typer.echo(f"error: {exc}", err=True)
@@ -1308,6 +1357,8 @@ def init(
     )
     if install:
         run, steps = _install_starter(root, requirements(), cd)
+    elif through_uv:
+        run, steps = "uv run ", [_UV_SYNC]
     else:
         run, steps = "", [shlex.join(["pip", "install", *requirements()])]
     steps = [
@@ -1315,11 +1366,15 @@ def init(
         *steps,
         f"{run}pytest",
         f"{run}modulith dev {name}.main:app",
+        "  then open http://127.0.0.1:8000/docs",
         f"{run}modulith add module NAME  # a new module with its routes and a test",
     ]
     if not skill:
         steps.append(f"{run}modulith skill install  # teaches AI coding assistants modupy")
     typer.echo("next:\n" + "".join(f"  {step}\n" for step in steps), nl=False)
+
+
+_UV_SYNC = "uv sync --extra test"
 
 
 def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tuple[str, list[str]]:
@@ -1332,7 +1387,7 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
     the project files stay.
     """
     if shutil.which("uv"):
-        commands, run, steps = [["uv", "sync", "--extra", "test"]], "uv run ", []
+        commands, run, steps = [_UV_SYNC.split()], "uv run ", []
     else:
         scripts = root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
         commands = [
@@ -1661,9 +1716,16 @@ def run(
 
 @app.command()
 def verify(
-    mode: str = typer.Option("strict", help="strict | ratchet"),
-    baseline: Path = typer.Option(Path(".modulith-baseline.json")),
-    update_baseline: bool = typer.Option(False, "--update-baseline"),
+    mode: str = typer.Option(
+        "strict", help="strict | ratchet (report only violations beyond the baseline)"
+    ),
+    baseline: Path = typer.Option(
+        Path(".modulith-baseline.json"),
+        help="File of accepted violations: read by ratchet, written by --update-baseline.",
+    ),
+    update_baseline: bool = typer.Option(
+        False, "--update-baseline", help="Record every current violation as accepted and exit 0."
+    ),
     fail_on_warnings: bool = typer.Option(
         False,
         "--fail-on-warnings",
@@ -1723,7 +1785,12 @@ def verify(
 
 @app.command()
 def docs(
-    output_dir: Path = typer.Option(Path("docs/modulith")),
+    output_dir: Path = typer.Option(
+        Path("docs/modulith"),
+        "--output-dir",
+        "--output",
+        help="Directory to write the diagrams and canvases into.",
+    ),
 ) -> None:
     """Generate Mermaid diagrams and module canvases.
 
@@ -1938,9 +2005,10 @@ def audit(
     path: Path | None = typer.Argument(
         None,
         help="Directory whose subdirectories are the module candidates "
-        "(default: the application package under the current directory)",
+        r"(default: the package \[tool.modulith] names, else the application package "
+        "under the current directory)",
     ),
-    output: Path = typer.Option(Path("MIGRATION.md")),
+    output: Path = typer.Option(Path("MIGRATION.md"), help="File to write the report to."),
     force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
     """Analyze an existing codebase for modulith readiness.
@@ -1967,12 +2035,22 @@ def audit(
 
     try:
         cfg = load_configuration()
+        pyproject = _find_pyproject()
     except ConfigurationError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    root = find_audit_root(Path(".")) if path is None else path
-    result = audit_codebase(root, contracts_module=cfg.contracts_module)
+    configured = (
+        _project_package_dir(pyproject.parent if pyproject else Path.cwd(), cfg.package)
+        if path is None and cfg.package
+        else None
+    )
+    root = configured or path or find_audit_root(Path("."))
+    result = audit_codebase(
+        root,
+        contracts_module=cfg.contracts_module,
+        package=cfg.package if configured else None,
+    )
     report = render_report(result)
     _write_output(output, report, force=force, what="audit report")
     typer.echo(f"audited {result.audited_root}")
@@ -2949,6 +3027,10 @@ def main() -> None:
     option exits 2 per click's convention, which the CLI deliberately
     follows.
     """
+    # A pipe or a file gets the locale's encoding, cp1252 on Windows, which has
+    # no check mark or arrow. stderr replaces such characters by itself.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="replace")
     try:
         _add_project_root_to_syspath()
         app()

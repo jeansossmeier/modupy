@@ -380,6 +380,49 @@ def test_introspection_lists_only_event_classes_built_in_publish_calls(make_fake
     assert published == ["OrderCreated", "OrderShipped"]
 
 
+def test_introspection_follows_a_published_name_and_an_attribute_call(make_fake_app) -> None:
+    """The two usual ways to write a publish besides ``publish(X(...))``."""
+    make_fake_app(
+        {
+            "contracts": "".join(
+                _defines_event(name)
+                for name in ("Placed", "Rejected", "Shipped", "Billed", "Built", "Kept")
+            ),
+            "orders": """
+                import modulith
+                from modulith import publish
+                from fakeapp.contracts import Billed, Built, Kept, Placed, Rejected, Shipped
+
+                async def place(ok):
+                    event = Placed("1")
+                    if not ok:
+                        event = Rejected("1")
+                    await publish(event)
+
+                async def ship():
+                    shipped: Shipped = Shipped("1")
+                    await modulith.publish(shipped)
+
+                def bill():
+                    modulith.publish_sync(event=Billed("1"))
+
+                async def build(event):
+                    built = Built("1")
+                    await publish(event)
+                    return built
+
+                def keep():
+                    event = Kept("1")
+                    return event
+            """,
+        }
+    )
+
+    published, _ = docs._introspect_events(_module("orders"))
+
+    assert published == ["Billed", "Placed", "Rejected", "Shipped"]
+
+
 def test_event_flow_reads_the_events_of_a_single_file_contracts_module(make_fake_app) -> None:
     """A contracts module may be one file, ``contracts.py``, as well as a
     package: the events built from its classes count either way."""

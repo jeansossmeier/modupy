@@ -65,9 +65,9 @@ import logging
 import os
 import sys
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, TypeVar
 
@@ -277,6 +277,17 @@ class ImportRecord:
     via: str | None = None
 
 
+@dataclass(frozen=True, eq=False, repr=False)
+class _NamesViolation(Violation):
+    """A violation whose message lists the names of one import: ``names``,
+    those of ``importable`` (all of the import the rule looks at) that break
+    the rule. The names left out tell the ratchet which longer lists the same
+    import may have had before (see ``_wider_entries``)."""
+
+    names: tuple[str, ...] = ()
+    importable: tuple[str, ...] = ()
+
+
 _unresolved_reported: set[str] = set()
 
 
@@ -331,8 +342,18 @@ def _package_portions(package: str) -> list[Path]:
     in the import system's own order, for the full dotted path. As in the
     path finder, a directory holding ``__init__.py`` wins over a directory
     without one wherever it sits, and is then the only portion; with no such
-    regular package, every namespace directory is returned.
+    regular package, every namespace directory is returned. One verify run asks
+    for the same packages for every imported name, so it looks each up once.
     """
+    run = _verify_run.get()
+    if run is None:
+        return _look_up_portions(package)
+    if package not in run.portions:
+        run.portions[package] = _look_up_portions(package)
+    return run.portions[package]
+
+
+def _look_up_portions(package: str) -> list[Path]:
     parts = package.split(".")
     try:
         spec = importlib.util.find_spec(parts[0])
@@ -1058,15 +1079,24 @@ def _collect_imports(
     """Parse every ``.py`` file under the module's package; return imports.
 
     A file the scan cannot read contributes no imports; see ``_scan_files``
-    for *parse_errors*.
+    for *parse_errors*. Within a verify run, a call that asks for no parse
+    errors gets the imports the run collected already.
     """
+    run = _verify_run.get()
+    if run is not None and parse_errors is None and module.package in run.imports:
+        return run.imports[module.package]
 
     def scan(path: Path, package: str, tree: ast.Module) -> list[ImportRecord]:
         collector = _ImportCollector(path, package)
         collector.visit(tree)
         return collector.records
 
-    return [record for _, records in _scan_files(module, scan, parse_errors) for record in records]
+    imports = [
+        record for _, records in _scan_files(module, scan, parse_errors) for record in records
+    ]
+    if run is not None:
+        run.imports[module.package] = imports
+    return imports
 
 
 def _check_parse_errors(
@@ -1200,7 +1230,7 @@ def _check_no_internal_imports(
         private_names = sorted(n for n in record.imported_names if _is_private(n))
         if private_names:
             violations.append(
-                Violation(
+                _NamesViolation(
                     rule="no-internal-imports",
                     message=(
                         f"{module.name} imports {', '.join(private_names)} from "
@@ -1209,6 +1239,9 @@ def _check_no_internal_imports(
                     ),
                     module=module.name,
                     location=_location(record, module),
+                    names=tuple(private_names),
+                    # 0.13.2 took a ``__dunder__`` name for a private one.
+                    importable=tuple(sorted(n for n in record.imported_names if n[:1] == "_")),
                 )
             )
     return violations
@@ -1447,7 +1480,7 @@ def _check_uses_contracts_module(
         type_names = [orig for orig, local in candidates if local not in runtime_names]
         if type_names:
             violations.append(
-                Violation(
+                _NamesViolation(
                     rule="use-contracts",
                     message=(
                         f"{module.name} imports type(s) {', '.join(type_names)} from "
@@ -1457,6 +1490,8 @@ def _check_uses_contracts_module(
                     ),
                     module=module.name,
                     location=_location(record, module),
+                    names=tuple(type_names),
+                    importable=tuple(orig for orig, _ in candidates),
                 )
             )
     return violations
@@ -1678,8 +1713,12 @@ class _Run:
     ``recall``),
     the reads under way, numbered as they start (``frame`` is the innermost),
     the first of them the read at hand met an answer of (``low``), whether it
-    met the cut (``met_cut``) and the deepest it went (``high``)."""
+    met the cut (``met_cut``) and the deepest it went (``high``). Also the
+    imports collected of each module and the directories found of each
+    package, which every rule asks for."""
 
+    imports: dict[str, list[ImportRecord]] = field(default_factory=dict)
+    portions: dict[str, list[Path]] = field(default_factory=dict)
     files: dict[str, _Names | None] = field(default_factory=dict)
     paths: dict[str, Path | None] = field(default_factory=dict)
     depth: int = 0
@@ -3196,7 +3235,8 @@ def collect_violations(
     ``[tool.modulith.verify].disabled_rules`` are dropped here, whichever plugin
     emitted them; ``parse-error`` is never dropped. A contracts module that
     discovery skips (see ``_undiscovered_contracts``) is checked with the rest.
-    The modules share one ``_Run``, so a file rule 4 follows is read once.
+    The modules share one ``_Run``, so a file rule 4 follows is read once, and
+    cycle detection reads no file again.
     """
     contracts = _undiscovered_contracts(modules)
     if contracts is not None:
@@ -3209,9 +3249,9 @@ def collect_violations(
                 module=module, all_modules=modules
             ):
                 violations.extend(result)
+        violations.extend(detect_cycles(modules))
     finally:
         _verify_run.reset(token)
-    violations.extend(detect_cycles(modules))
     disabled = _disabled_rules_from_config() - {"parse-error"}
     return [v for v in violations if v.rule not in disabled]
 
@@ -3362,6 +3402,28 @@ def _entry_for(violation: Violation) -> BaselineEntry:
     )
 
 
+# Names an import can lose and still match its baseline entry: each one doubles
+# the longer lists to try.
+_WIDER_NAMES_LIMIT = 10
+
+
+def _wider_entries(violation: Violation) -> Iterator[BaselineEntry]:
+    """The entries *violation* had if its import broke the rule for more of its
+    names: the one an older modulith recorded, or this one before a name was put
+    to use at runtime."""
+    if not isinstance(violation, _NamesViolation):
+        return
+    spared = [name for name in violation.importable if name not in violation.names]
+    if len(spared) > _WIDER_NAMES_LIMIT:
+        return
+    listed = f" {', '.join(violation.names)} from "
+    for count in range(1, len(spared) + 1):
+        for more in itertools.combinations(spared, count):
+            wider = [n for n in violation.importable if n in violation.names or n in more]
+            message = violation.message.replace(listed, f" {', '.join(wider)} from ", 1)
+            yield _entry_for(replace(violation, message=message))
+
+
 def load_baseline(path: Path) -> dict[BaselineEntry, int]:
     """Read the baseline file; return grandfathered fingerprints with counts.
 
@@ -3384,7 +3446,7 @@ def load_baseline(path: Path) -> dict[BaselineEntry, int]:
     hint = "regenerate it with `modulith verify --mode=ratchet --update-baseline`"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # ValueError: not JSON, or not UTF-8
         raise ConfigurationError(f"baseline file {path} is not valid JSON ({exc}); {hint}") from exc
     if not isinstance(data, list):
         raise ConfigurationError(
@@ -3435,16 +3497,19 @@ def filter_against_baseline(
     Each grandfathered fingerprint admits at most its baselined count; every
     violation past that allowance is reported. Fewer violations
     than baselined is an improvement and passes — the ratchet only tightens.
+    So does one import that breaks a rule for fewer of its names than when it
+    was baselined: it uses up that entry, once the exact matches took theirs.
     """
-    remaining = dict(baseline)
-    reported: list[Violation] = []
-    for v in violations:
-        entry = _entry_for(v)
-        if remaining.get(entry, 0) > 0:
+    remaining = Counter(baseline)
+
+    def admitted(entries: Iterable[BaselineEntry]) -> bool:
+        entry = next((entry for entry in entries if remaining[entry] > 0), None)
+        if entry is not None:
             remaining[entry] -= 1
-        else:
-            reported.append(v)
-    return reported
+        return entry is not None
+
+    unmatched = [v for v in violations if not admitted([_entry_for(v)])]
+    return [v for v in unmatched if not admitted(_wider_entries(v))]
 
 
 def write_baseline(path: Path, violations: list[Violation]) -> None:
