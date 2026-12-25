@@ -1096,10 +1096,12 @@ class _RejectUnsafeTargets:
 
 
 class _RejectMalformedHost:
-    """Answer 400 for a Host header whose port is not a number from 0 to 65535.
+    """Answer 400 for a Host header whose port is not a number from 0 to 65535,
+    and for a second Host header, which uvicorn's httptools parser lets through.
 
     The header reaches workers as ``X-Forwarded-Host``, and parsing it (as
-    ``request.url`` does) raises on such a port. Runs ahead of routing, like
+    ``request.url`` does) raises on such a port. Of two, a front proxy may have
+    checked the one this app does not read. Runs ahead of routing, like
     ``_RejectUnsafeTargets``, so no route, actuators included, sees the request.
     """
 
@@ -1107,9 +1109,8 @@ class _RejectMalformedHost:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and not _host_is_well_formed(
-            Headers(scope=scope).get("host", "")
-        ):
+        hosts = Headers(scope=scope).getlist("host") if scope["type"] == "http" else []
+        if len(hosts) > 1 or not all(map(_host_is_well_formed, hosts)):
             response = JSONResponse({"detail": "invalid Host header"}, status_code=400)
             await response(scope, receive, send)
             return

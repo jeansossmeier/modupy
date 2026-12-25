@@ -598,6 +598,18 @@ async def test_a_malformed_host_header_answers_400_on_every_route(path: str) -> 
     assert calls == []
 
 
+async def test_a_second_host_header_answers_400_and_reaches_no_backend() -> None:
+    calls: list[httpx.Request] = []
+    transport = httpx.ASGITransport(app=_recording_proxy(calls))
+    async with httpx.AsyncClient(transport=transport, base_url="http://proxy") as client:
+        response = await client.get(
+            "/orders/ping", headers=[("host", "shop.example"), ("host", "evil.example")]
+        )
+    assert response.status_code == 400
+    assert response.json() == {"detail": "invalid Host header"}
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     "host",
     [
