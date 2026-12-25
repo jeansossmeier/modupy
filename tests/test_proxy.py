@@ -1381,6 +1381,68 @@ async def test_a_client_that_gives_up_frees_its_upstream_connection() -> None:
 
 
 @pytest.mark.real_process
+async def test_a_burst_leaves_few_idle_connections_behind() -> None:
+    """Every idle connection costs each later request CPU time in the proxy, so a
+    burst must not leave one behind per request it carried."""
+    burst, arrived, still_open, most_open = 60, 0, 0, 0
+    all_arrived = asyncio.Event()
+
+    async def worker(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal arrived, still_open, most_open
+        still_open += 1
+        most_open = max(most_open, still_open)
+        try:
+            while True:
+                await reader.readuntil(b"\r\n\r\n")
+                arrived += 1
+                if arrived == burst:
+                    all_arrived.set()
+                await all_arrived.wait()
+                writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                await writer.drain()
+        except (OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            still_open -= 1
+            writer.close()
+
+    server = await asyncio.start_server(worker, "127.0.0.1", 0, backlog=256)
+    rule = RoutingRule("/orders", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+    proxy_app = create_proxy_app([rule])
+    async with proxy_app.router.lifespan_context(proxy_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy", timeout=30
+        ) as c:
+            responses = await asyncio.gather(*(c.get(f"/orders/{n}") for n in range(burst)))
+            assert [r.text for r in responses] == ["ok"] * burst
+            assert most_open == burst
+            await _wait_for(lambda: still_open <= 20, 3.0)
+            assert (await c.get("/orders/next")).text == "ok"
+            assert arrived == burst + 1
+            assert 0 < still_open <= 20
+    await _close_workers(server)
+
+
+async def test_a_busy_proxy_does_not_time_out_its_own_connect(monkeypatch) -> None:
+    """A loopback port accepts or refuses at once, so a connect that takes seconds
+    says the proxy is busy, not that the worker is gone."""
+    sent: list[dict[str, float | None]] = []
+
+    async def answer(transport, request):
+        sent.append(request.extensions["timeout"])
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+    proxy_app = create_proxy_app([RoutingRule("/orders", "http://127.0.0.1:9")])
+    async with proxy_app.router.lifespan_context(proxy_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy"
+        ) as c:
+            assert (await c.get("/orders/x")).status_code == 200
+
+    assert [(t["connect"], t["read"], t["pool"]) for t in sent] == [(30.0, None, 5.0)]
+
+
 async def test_proxy_ignores_environment_proxy_settings(monkeypatch) -> None:
     """With HTTP_PROXY set and NO_PROXY=localhost (which does not cover
     127.0.0.1), forwarded requests and readiness probes still go straight to

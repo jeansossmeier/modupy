@@ -53,6 +53,9 @@ _DOWN_RETRY_SECONDS = 5.0
 DEFAULT_IDENTITY_PROBE_TIMEOUT = 30.0
 _MAX_HEALTH_BODY_BYTES = 64 * 1024
 _PROBE_MAX_CONNECTIONS = 100
+# httpcore polls every idle connection of a pool twice per request, so idle ones
+# left from a burst slow each later request down.
+_MAX_IDLE_CONNECTIONS = 20
 _T = TypeVar("_T")
 
 
@@ -246,8 +249,10 @@ def create_proxy_app(
     variables and always connect to the worker directly.
 
     ``timeout`` configures the httpx client's request timeout. Defaults to
-    ``httpx.Timeout(5.0, read=None)`` — finite connect/write/pool timeouts
-    prevent hanging on unreachable backends, while ``read=None`` disables the
+    ``httpx.Timeout(30.0, read=None, pool=5.0)``: a loopback port accepts or
+    refuses a connection at once, so a short connect or write timeout would
+    only measure this process's own delay under load and report a live worker
+    unreachable, while ``read=None`` disables the
     read timeout to support long-polling, streaming responses, and slow
     upstreams. Ignored if ``client`` is injected (the caller owns the client's
     configuration). Without a read timeout a request waits on its backend for
@@ -331,7 +336,7 @@ def create_proxy_app(
     """
     owns_client = client is None
     if timeout is None:
-        timeout = httpx.Timeout(5.0, read=None)
+        timeout = httpx.Timeout(30.0, read=None, pool=5.0)
     # trust_env=False: httpx would otherwise route loopback traffic through an
     # HTTP_PROXY/ALL_PROXY from the environment (NO_PROXY=localhost does not
     # cover 127.0.0.1), handing the client's credentials to that proxy.
@@ -368,8 +373,8 @@ def create_proxy_app(
 
         An oversized body, or one with a ``Content-Encoding`` (the request
         asks for none, and decoding would expand it past the cap), is replaced
-        by an empty one, which answers for no deployment. The read timeout is
-        off: the caller bounds the total time.
+        by an empty one, which answers for no deployment. Only the wait for
+        the pool is timed here: the caller bounds the total time.
         """
         headers = {"Accept-Encoding": "identity"}
         if nonce:
@@ -378,7 +383,7 @@ def create_proxy_app(
             "GET",
             url + "/health",
             headers=headers,
-            timeout=httpx.Timeout(5.0, read=None),
+            timeout=httpx.Timeout(None, pool=5.0),
         ) as resp:
             if resp.headers.get("content-encoding", "identity").strip().lower() != "identity":
                 return httpx.Response(resp.status_code)
@@ -1082,12 +1087,18 @@ def _port(url: str) -> int:
 def _backend_pools(rules: list[RoutingRule], limit: int) -> dict[str, httpx.AsyncHTTPTransport]:
     """One transport, and so one connection pool of ``limit``, per backend URL.
 
+    A pool holding more than ``_MAX_IDLE_CONNECTIONS`` connections closes each one
+    whose response has finished, rather than keep it for reuse.
+
     Every pool shares one TLS context: building one per transport loads the CA
     bundle each time, about 0.1 s per backend.
     """
     tls = httpx.create_ssl_context()
+    limits = httpx.Limits(
+        max_connections=limit, max_keepalive_connections=min(limit, _MAX_IDLE_CONNECTIONS)
+    )
     return {
-        url: httpx.AsyncHTTPTransport(verify=tls, limits=httpx.Limits(max_connections=limit))
+        url: httpx.AsyncHTTPTransport(verify=tls, limits=limits)
         for url in {url for rule in rules for url in rule.backend_urls}
     }
 
