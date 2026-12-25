@@ -51,7 +51,7 @@ modulith
     observability: None
     production:    False
 $ modulith verify
-✓ no boundary violations
+✓ no boundary violations (4 modules, 6 files)
 ```
 
 `modulith info` goes on to list the loaded plugins and brokers; those lines are

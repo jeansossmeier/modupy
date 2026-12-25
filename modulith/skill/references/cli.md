@@ -187,7 +187,7 @@ modulith
     production:    False
 ```
 
-A module you expected and do not see is not a package directly under the application package, or its name starts with `_`.
+A module you expected and do not see is not a package directly under the application package, its name starts with `_`, or it has no `__init__.py` (`modulith verify` names it as `missing-init`).
 
 ### `modulith verify`
 
@@ -198,7 +198,7 @@ modulith verify [--mode strict|ratchet] [--baseline PATH] [--update-baseline] [-
 | Option | Default | Effect |
 |---|---|---|
 | `--mode` | `strict` | `strict` reports every violation; `ratchet` reports only those beyond the baseline file |
-| `--baseline` | `.modulith-baseline.json` | the baseline file `ratchet` reads and `--update-baseline` writes |
+| `--baseline` | `.modulith-baseline.json`, here or beside `pyproject.toml` | the baseline file `ratchet` reads and `--update-baseline` writes |
 | `--update-baseline` | off | records every current violation as accepted and exits 0, whatever was found |
 | `--fail-on-warnings` | off | also exit 1 when only `[WARNING]` violations are reported |
 
@@ -206,14 +206,18 @@ modulith verify [--mode strict|ratchet] [--baseline PATH] [--update-baseline] [-
 $ modulith verify
 
 payments:
-  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API.  (myapp/payments/__init__.py:4)
+  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API. orders exposes create_order, is_fulfilled, router. If that is not enough, add a public function to myapp/orders/__init__.py.  (myapp/payments/__init__.py:4)
 
-1 error(s), 0 warning(s)
+1 error(s), 0 warning(s) (4 modules, 6 files)
 ```
 
 - Exit 0: no `[ERROR]` was reported. Warnings print and pass unless `--fail-on-warnings`.
-- Exit 1: an `[ERROR]`; an invalid `--mode`; a corrupt baseline; an unwritable `--baseline` path.
-- `--mode ratchet` with no baseline file reports everything, like `strict`.
+- Exit 1: an `[ERROR]`; a package without modules; an invalid `--mode`; a corrupt baseline; an unwritable `--baseline` path.
+- The last line counts what was read. `not checked: myapp/orders/tests` after it names what was left out: test suites, symlinked directories and files that could not be read. Hidden directories, caches and virtualenvs are skipped without a word.
+- Paths open from the directory you run it in.
+- `--mode ratchet` with no baseline file reports everything, like `strict`, and says `note: baseline ... not found: nothing is grandfathered`.
+- `--baseline` without `--mode ratchet` or `--update-baseline` has no effect and draws a warning.
+- On stderr: `note: ... only a run can tell what ... imports` for a computed import, and `warning: this checks the installed copy in ...` when the application is installed and differs from the source in the project: `pip install -e .`.
 - Each rule and its fix: [modules-and-contracts.md](modules-and-contracts.md). Baselines and ratchet mode: [adopting-existing-code.md](adopting-existing-code.md).
 
 ### `modulith doctor`
@@ -222,7 +226,7 @@ payments:
 modulith doctor [--baseline PATH]
 ```
 
-`--baseline` (default `.modulith-baseline.json`) is the file boundary health compares against.
+`--baseline` (default `.modulith-baseline.json`, here or beside `pyproject.toml`) is the file boundary health compares against.
 Runs nine checks: boundary health, process-split readiness, schema drift, outbox health, listener registration, shm notifier, actuator token, single-host broker, redis retention.
 
 ```text

@@ -26,10 +26,9 @@ modulith audit                 # writes MIGRATION.md (--output to change, --forc
 ```
 
 (The `cli` extra installs the `modulith` command's dependencies; the bare
-`modulith` package is import-only. Don't shell-redirect stdout onto
-`MIGRATION.md` — the command already writes the full report there and
-echoes a short summary to stdout, so a redirect onto the same file
-corrupts the report it just wrote.)
+`modulith` package is import-only. The command writes the report to the
+file itself and prints a short summary; `--output -` prints the report
+instead.)
 
 `modulith audit` reads your codebase non-destructively and produces a
 Markdown report. It never replaces a file that already exists: when
@@ -117,8 +116,8 @@ modulith verify --mode=ratchet --update-baseline
 ```
 
 This generates `.modulith-baseline.json` containing every existing
-boundary violation. The verifier passes them as grandfathered. Add to
-your CI:
+boundary violation. The verifier passes them as grandfathered, also after
+you move the import, rename its file or reorder its names. Add to your CI:
 
 ```yaml
 # .github/workflows/ci.yml
@@ -181,8 +180,8 @@ class OrderCreated:
 ```
 
 Keep an empty `app/contracts/__init__.py` beside it, as the Step 2 tree shows.
-A folder without an `__init__.py` is not a module, so `modulith verify` would
-silently skip the contracts rules.
+A folder without an `__init__.py` is not a module, so the contracts rules would
+not apply to it; `modulith verify` warns about such a folder (`missing-init`).
 
 ```python
 # app/orders/_internal/service.py

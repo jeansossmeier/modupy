@@ -117,62 +117,68 @@ myapp/
 ```
 
 - Do one domain per change. Each change moves files only and keeps the tests green.
-- Confirm with `modulith info` that the modules are listed. Before this step `modulith verify` reports `✓ no boundary violations` on a layered app, because each layer is taken for a module and layers import each other's public names. That clean result means nothing.
+- Confirm with `modulith info` that the modules are listed. Before this step `modulith verify` reports `✓ no boundary violations (3 modules, 12 files)` on a layered app, because each layer is taken for a module and layers import each other's public names. That clean result means nothing.
 - Code that other modules call today ends up in `_internal`, so `modulith verify` now lists the existing coupling:
 
 ```text
 $ modulith verify
 
 inventory:
-  [ERROR] no-internal-imports: inventory imports 'myapp.orders._internal.models', reaching into orders's private package. Cross-module access must go through orders's public API.  (myapp/inventory/_internal/models.py:3)
+  [ERROR] no-internal-imports: inventory imports 'myapp.orders._internal.models', reaching into orders's private package. Cross-module access must go through orders's public API. Add a public function to myapp/orders/__init__.py and import that.  (myapp/inventory/_internal/models.py:3)
   [ERROR] no-cyclic-dependency: cyclic dependency among modules: inventory, orders, payments. The module dependency graph must be acyclic — break the cycle by moving shared types to contracts or inverting a dependency via events.
+      inventory -> orders  (myapp/inventory/_internal/models.py:3)
+      orders -> inventory  (myapp/orders/_internal/service.py:1)
+      orders -> payments  (myapp/orders/_internal/service.py:2)
+      payments -> orders  (myapp/payments/_internal/models.py:3)
 
 orders:
-  [ERROR] no-internal-imports: orders imports 'myapp.inventory._internal.service', reaching into inventory's private package. Cross-module access must go through inventory's public API.  (myapp/orders/_internal/service.py:1)
-  [ERROR] no-internal-imports: orders imports 'myapp.payments._internal.service', reaching into payments's private package. Cross-module access must go through payments's public API.  (myapp/orders/_internal/service.py:2)
+  [ERROR] no-internal-imports: orders imports 'myapp.inventory._internal.service', reaching into inventory's private package. Cross-module access must go through inventory's public API. Add a public function to myapp/inventory/__init__.py and import that.  (myapp/orders/_internal/service.py:1)
+  [ERROR] no-internal-imports: orders imports 'myapp.payments._internal.service', reaching into payments's private package. Cross-module access must go through payments's public API. Add a public function to myapp/payments/__init__.py and import that.  (myapp/orders/_internal/service.py:2)
 
 payments:
-  [ERROR] no-internal-imports: payments imports 'myapp.orders._internal.models', reaching into orders's private package. Cross-module access must go through orders's public API.  (myapp/payments/_internal/models.py:3)
+  [ERROR] no-internal-imports: payments imports 'myapp.orders._internal.models', reaching into orders's private package. Cross-module access must go through orders's public API. Add a public function to myapp/orders/__init__.py and import that.  (myapp/payments/_internal/models.py:3)
 
-5 error(s), 0 warning(s)
+5 error(s), 0 warning(s) (3 modules, 13 files)
 ```
 
 Do not fix these now. Record them (step 3), then remove them one per change.
 
 ## Step 3: baseline and ratchet
 
-Make the baseline once the moves are done: it identifies each violation by its file path, so a file moved later re-reports its violations.
+Make the baseline once the moves are done, so that it holds the coupling between your real modules.
 
 ```text
 $ modulith verify --update-baseline
 baseline updated: 5 violation(s) recorded in .modulith-baseline.json
 $ modulith verify --mode=ratchet
-✓ no boundary violations
+✓ no boundary violations beyond the baseline (3 modules, 13 files; 5 baselined)
 ```
 
-- `--update-baseline` writes every current violation and exits 0 whatever `--mode` says, so it is the same as the `modulith verify --mode=ratchet --update-baseline` that `MIGRATION.md` suggests. `--baseline PATH` uses another file (default `.modulith-baseline.json`).
+- `--update-baseline` writes every current violation and exits 0 whatever `--mode` says, so it is the same as the `modulith verify --mode=ratchet --update-baseline` that `MIGRATION.md` suggests. `--baseline PATH` uses another file (default `.modulith-baseline.json`, in the current directory or beside `pyproject.toml`).
 - Commit `.modulith-baseline.json`. Its paths are relative to the project root, so it matches on every machine and in CI.
 - Add the ratchet to CI: `modulith verify --mode=ratchet`. Any error-level violation the baseline does not hold fails it with exit 1; add `--fail-on-warnings` to fail on new warnings too.
 - `modulith doctor` reads the same file and reports `⚠ boundary health — 5 violation(s), all baselined`.
 
-Each entry is a fingerprint plus a count:
+Each entry says what is coupled to what, by which rule:
 
 ```json
 {
-  "count": 1,
-  "location": "myapp/orders/_internal/service.py",
-  "message_hash": "74a5c12d",
+  "rule": "no-internal-imports",
   "module": "orders",
-  "rule": "no-internal-imports"
+  "subject": "inventory.reserve",
+  "location": "myapp/orders/_internal/service.py",
+  "count": 1
 }
 ```
 
-The fingerprint is the rule, the module, the file (no line number; empty for a cycle) and a hash of the message. So:
+A cycle has one entry per direction inside it (`"module": "orders", "subject": "payments"`, without a location). So:
 
-- edits that shift a baselined line up or down still pass;
-- a second identical import in a file that already has one is new and fails: the count is part of the ratchet;
-- moving or renaming the file, renaming a module, or anything that changes the message makes the old entry stop matching;
-- a missing baseline file counts as empty, so `--mode=ratchet` reports everything, like strict mode;
+- moving the import, renaming or moving its file, reordering or splitting names, fixing one of several names, and taking a module out of a cycle all pass;
+- another private name or type, the same name in one more file, the same name in another module, and a new direction inside a known cycle are new and fail;
+- renaming a module, or the private name itself, makes the old entry stop matching;
+- a violation from a plugin's rule is recognized by its message, and each occurrence counts;
+- a missing baseline file counts as empty, so `--mode=ratchet` reports everything, like strict mode, and says that the file was not found;
+- a baseline written by modupy 0.13.2 or earlier (a JSON list with `message_hash`) still works, and prints `note: ... was written by an earlier version of modupy`. When the ratchet passes, run `modulith verify --update-baseline` once: until then it also accepts what the older version could not detect, and a violation that replaces a fixed one in the same file;
 - a corrupt file exits 1 with `error: baseline file .modulith-baseline.json is not valid JSON (...)` and a hint to regenerate it. Restore it from git instead: regenerating it on a branch with new violations would bake them in.
 
 ## When the ratchet fails
@@ -181,16 +187,16 @@ The fingerprint is the rule, the module, the file (no line number; empty for a c
 $ modulith verify --mode=ratchet
 
 payments:
-  [ERROR] no-internal-imports: payments imports 'myapp.orders._internal.service', reaching into orders's private package. Cross-module access must go through orders's public API.  (myapp/payments/api.py:1)
+  [ERROR] no-internal-imports: payments imports 'myapp.orders._internal.service', reaching into orders's private package. Cross-module access must go through orders's public API. Add a public function to myapp/orders/__init__.py and import that.  (myapp/payments/api.py:1)
 
-1 error(s), 0 warning(s)
+1 error(s), 0 warning(s) beyond the baseline (3 modules, 14 files; 5 baselined)
 ```
 
 Only violations beyond the baseline are printed. For each one:
 
 1. **New coupling from your change** (as above): fix the code. Each rule's fix is in [modules-and-contracts.md](modules-and-contracts.md). Do not touch the baseline.
-2. **An old violation reported again** because you moved or renamed its file, or because your fix changed a cycle (after one event replaces `orders` → `inventory`, the cycle message changes from `inventory, orders, payments` to `orders, payments` and is printed as new): run `modulith verify --update-baseline`, then check that the number it prints is not above the sum of the `count` fields before, and that `git diff .modulith-baseline.json` shows only changed locations or hashes and removed entries.
-3. **After you fixed a violation** the ratchet already passes, since fewer is fine. Still run `modulith verify --update-baseline` in the same change so the file shrinks and the diff shows what was fixed.
+2. **An old violation reported again** because you renamed its module or the private name, or split its file so that the name is now used in two: run `modulith verify --update-baseline`, then check that `git diff .modulith-baseline.json` shows only the renamed entries.
+3. **After you fixed a violation** the ratchet already passes, since fewer is fine, and prints `note: 3 entries of .modulith-baseline.json no longer occur.` Run `modulith verify --update-baseline` in the same change so the file shrinks and the diff shows what was fixed.
 
 ## Keep strict_boundaries off
 
@@ -198,7 +204,7 @@ Only violations beyond the baseline are printed. For each one:
 
 ```text
 $ modulith verify --mode=ratchet
-✓ no boundary violations
+✓ no boundary violations beyond the baseline (3 modules, 13 files; 5 baselined)
 $ modulith info
 error: boundary violations detected with strict_boundaries=True:
   - [ERROR] inventory: no-internal-imports: inventory imports 'myapp.orders._internal.models', ... (myapp/inventory/_internal/models.py:3)

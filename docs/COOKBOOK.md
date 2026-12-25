@@ -144,7 +144,7 @@ myapp/
 
 Every module directory needs an `__init__.py`, `contracts/` included —
 discovery walks subpackages, so a directory without one is a namespace package
-and is skipped silently.
+and no module. `modulith verify` warns about it (`missing-init`).
 
 ```python
 # myapp/contracts/events.py
@@ -350,11 +350,12 @@ empty list** means "depends on nothing" (deny-all, contracts excepted).
 
 **Per-module DB schema ownership.** Every table a module defines belongs in
 its `owns_tables` list. The table's name then carries the module as either a
-prefix (`inventory_stock_levels`) or a DB schema (`inventory.stock_levels`) —
-`owns_tables` holds the name the module passes to `Table("...")` or sets as
-`__tablename__`: `inventory_stock_levels` under the prefix convention above,
-the bare `stock_levels` under a DB schema, which is where the table lives, not
-part of its name. If a module
+prefix (`inventory_stock_levels`) or a DB schema (`inventory.stock_levels`).
+Under the prefix convention `owns_tables` holds the name the module passes to
+`Table("...")` or sets as `__tablename__`: `inventory_stock_levels`. Under a DB
+schema, stated by `schema="inventory"` or `__table_args__`, it holds either
+`stock_levels` or `inventory.stock_levels`; two modules may then each own an
+`items` table in a schema of their own. If a module
 declares a non-empty `owns_tables`, the verifier's `data-ownership` rule warns
 on any table the module defines (`Table("x")` or `__tablename__`) but doesn't
 list — the manifest is meant to stay a complete inventory of the module's
@@ -1267,10 +1268,20 @@ git add .modulith-baseline.json && git commit -m "Record the boundary baseline"
 modulith verify --mode=ratchet        # fail only on violations not in the baseline
 ```
 
-The baseline is count-aware: it records existing violations by a stable hash, so
-you can enforce "no new violations" while paying down the old ones over time.
-Rerun `--update-baseline` after paying some down, to lower what is
-grandfathered. Add
+The baseline records what is coupled to what, by which rule and in how many
+files, so moving or reordering an accepted import, renaming its file or fixing
+half of it stays green, and any new coupling fails. Rerun `--update-baseline`
+after paying some down, to lower what is grandfathered; the command says when
+entries no longer occur.
+
+For a single import you decide to keep, name the rule on its line instead:
+
+```python
+from myapp.orders import _orders  # modulith: ignore[no-internal-imports]
+```
+
+It covers that rule on that line and nothing else, `strict_boundaries` honors it
+too, and `verify` warns once it silences nothing. Add
 the check to CI (exit code `0` = clean, `1` = violations or a bad flag *value*,
 `2` = an internal error or a CLI usage error such as an unknown option — click's
 convention). `--fail-on-warnings` makes the gate cover every new violation, not
@@ -1283,7 +1294,9 @@ just the ERROR-severity ones:
 ```
 
 `verify` imports every module package, so a job that lacks your app's own
-dependencies exits 1 with a module import failure.
+dependencies exits 1 with a module import failure. Its last line says how much it
+read, such as `✓ no boundary violations (4 modules, 12 files)`; a package with no
+modules at all is an error, so a wrong `package` setting cannot pass.
 
 `modulith doctor` complements this with operational + architectural health
 checks (outbox health, boundary health, split-readiness) for a running app.

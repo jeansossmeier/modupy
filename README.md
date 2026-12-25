@@ -120,9 +120,9 @@ Say one fixes a bug in `payments` by adding `from myapp.orders import _orders`:
 $ modulith verify
 
 payments:
-  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API.  (myapp/payments/__init__.py:1)
+  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API. orders exposes create_order, is_fulfilled, router. If that is not enough, add a public function to myapp/orders/__init__.py.  (myapp/payments/__init__.py:1)
 
-1 error(s), 0 warning(s)
+1 error(s), 0 warning(s) (4 modules, 6 files)
 ```
 
 It exits with code 1, so CI fails.
@@ -395,7 +395,7 @@ Check the boundaries:
 
 ```bash
 $ modulith verify
-✓ no boundary violations
+✓ no boundary violations (4 modules, 6 files)
 ```
 
 ### Run the same code, one process per module
@@ -467,6 +467,8 @@ Put the boundary check in CI, so nobody, human or AI, quietly couples two module
 - run: modulith verify
 ```
 
+For the one import you decide to keep, write `# modulith: ignore[no-internal-imports]` on its line: it silences that rule there and nowhere else, and `verify` warns once it silences nothing.
+
 As teams take ownership, give each module a manifest.
 modupy checks it when it boots, and `verify` uses it to police dependencies and table ownership:
 
@@ -482,7 +484,8 @@ declare_module(
 ```
 
 Set `strict_boundaries = true` and modupy refuses to boot on any boundary violation, warnings included.
-`verify` and `--topology processes` then fail before anything starts; in a single process, call `bootstrap()` at startup ([step 2](#2-never-lose-an-event) shows where) to fail there rather than at the first `publish()`.
+With `--topology processes` it then stops before anything starts; in a single process, call `bootstrap()` at startup ([step 2](#2-never-lose-an-event) shows where) to fail there rather than at the first `publish()`.
+`modulith verify` itself still passes on warnings, so run `modulith verify --fail-on-warnings` in CI to catch there what would stop the app.
 Single-process `modulith dev` only warns, so a violation never stops your dev server.
 
 ### 2. Never lose an event
@@ -637,7 +640,7 @@ modulith verify --update-baseline   # accepts today's violations; commit .moduli
 modulith verify --mode=ratchet      # from now on, fails only on new violations
 ```
 
-Keep `strict_boundaries` off while you adopt: with it on, `verify` fails at boot on the very violations the baseline should record.
+Keep `strict_boundaries` off while you adopt: the baseline does not apply to it, so the app would not start until every accepted violation is fixed.
 [MIGRATION_GUIDE.md](https://github.com/jeansossmeier/modupy/blob/main/MIGRATION_GUIDE.md) walks through the whole move.
 
 ## Configuration
@@ -670,7 +673,7 @@ Every setting directly under `[tool.modulith]` can also come from an environment
 | `modulith skill install` | copies the modupy skill for AI coding assistants into `.claude/skills` and `.agents/skills` | starting a project, and after each upgrade |
 | `modulith dev myapp.main:app` | runs with auto-reload and prints boundary warnings at startup | local development |
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
-| `modulith verify` | checks module boundaries and exits 1 on a violation | CI, and AI agents |
+| `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module | CI, and AI agents |
 | `modulith info` | shows the detected package, modules and settings | finding your way |
 | `modulith docs` | writes Mermaid diagrams of your modules to `docs/modulith` | onboarding |
 | `modulith doctor` | reports architecture and operations health | reviews and incidents |
@@ -687,9 +690,11 @@ Every setting directly under `[tool.modulith]` can also come from an environment
 
 Commands that inspect your modules find your package through `[tool.modulith].package`, else `[project].name`.
 `disabled_rules = ["use-contracts"]` under `[tool.modulith.verify]` turns off boundary rules by their rule name, whether a built-in rule or one a plugin contributes, in `verify`, `doctor` and the `strict_boundaries` startup check; `parse-error` cannot be turned off.
+`# modulith: ignore[<rule>]` at the end of a line turns one rule off for that line, in the same three places.
 Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules, `verify` included, so run them only on code you trust and where your app's dependencies are installed.
 `modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
-With `strict_boundaries = true`, `verify`, `run --topology processes` and `dev --topology=processes` fail on warnings too; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
+With `strict_boundaries = true`, `run --topology processes`, `dev --topology=processes` and `info` fail on warnings too; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
+`verify` exits 0 on warnings either way: add `--fail-on-warnings` in CI.
 Exit codes: 0 for success, 1 for violations or bad input, 2 for an internal error or a CLI usage error.
 
 ## Examples

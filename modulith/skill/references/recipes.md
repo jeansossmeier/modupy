@@ -15,7 +15,7 @@ The recipes build one example: the starter project (`orders`, `payments`, `inven
 
 ```bash
 modulith info      # before: the package, its modules, the active configuration
-modulith verify    # after: expect "✓ no boundary violations"
+modulith verify    # after: expect "✓ no boundary violations" and your module count
 pytest             # after: expect every test passed, and more than zero ran
 ```
 

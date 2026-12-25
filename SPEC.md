@@ -687,7 +687,8 @@ The data-ownership rule does not analyse queries. It collects the table names wr
 For brownfield adoption, run:
 
 ```bash
-modulith verify --mode=ratchet --baseline=.modulith-baseline.json
+modulith verify --update-baseline    # accept what is there; commit .modulith-baseline.json
+modulith verify --mode=ratchet       # fail on anything new
 ```
 
 `[tool.modulith.verify]` is otherwise reserved for future config-backed defaults;
@@ -700,6 +701,12 @@ The baseline file records existing violations. The verifier:
 - Passes any violation listed in the baseline (grandfathered)
 - Fails any new violation
 - `modulith verify --update-baseline` regenerates the file after refactoring
+
+An entry says what is coupled to what, by which rule, and in how many files: `payments`, `orders._orders`, `no-internal-imports`. For a cycle it is each import direction inside it. Moving the import, renaming its file, reordering names or fixing one of several therefore passes, and another name, another module, one more file or a new direction in a cycle fails. A plugin's violation is recognized by its message instead. Baselines written by 0.13.2 and earlier, a JSON list that holds a hash of each message, are still read; what those versions could not detect is accepted until the file is rewritten, and the command says so. The default file is looked for in the working directory, then beside `pyproject.toml`.
+
+A single justified exception needs no baseline: `# modulith: ignore[no-internal-imports]` at the end of a line drops that rule's violation on that line, and `ignore[rule-a, rule-b]` several. It works for every rule, plugin-contributed ones and `parse-error` included, wherever verification runs, the strict start too. On an import it also takes the import out of a cycle when it names `no-cyclic-dependency`. There is no form without a rule name and none for whole files.
+
+`strict_boundaries` ignores the baseline. It stops the start on any violation, warnings included, except for what 0.13.2 did not detect (such as uses through a module object, `missing-init`, `unused-ignore` and a declared dependency that is no module), which it logs in one warning: upgrading must not stop an app that starts.
 
 Same pattern as `mypy --strict` rolling out gradually. The baseline diff in git review shows what got fixed and what got worse. This is the single biggest adoption lever — without it, modupy is "for new projects only."
 
@@ -1192,7 +1199,7 @@ Uniform across every command:
 - **1** — violations or user error *within a recognized command line*: failed verification, invalid flag **values**/arguments (typo'd `--mode`/`--topology` values are rejected loudly, never silently defaulted), configuration errors, unknown ids, missing uvicorn, unwritable `--baseline` paths.
 - **2** — unexpected internal errors (a modupy bug; traceback printed to stderr) **and CLI usage errors** (a missing required argument, an unknown option): the CLI is built on click, whose convention exits 2 for usage errors — modupy follows it rather than fighting the framework.
 
-`modulith verify` exits 0 when no ERROR-severity violations are reported (strict) or none are new relative to the baseline (ratchet); `--fail-on-warnings` opts in to failing on WARNING-severity findings too. `modulith doctor` exits 1 only when a check reports an error, so both drop into CI as a single line.
+`modulith verify` exits 0 when no ERROR-severity violations are reported (strict) or none are new relative to the baseline (ratchet), and 1 when the package holds no module to check; `--fail-on-warnings` opts in to failing on WARNING-severity findings too. `modulith doctor` exits 1 only when a check reports an error, so both drop into CI as a single line.
 
 ### `modulith dev` semantics
 
