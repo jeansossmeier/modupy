@@ -518,4 +518,4 @@ skipped (no router): payments
 | `modulith outbox status` exits 1 on a fresh project, so "the outbox is broken" | the default outbox is `memory` and stores nothing | nothing to fix; turn the outbox on only when asked ([outbox.md](outbox.md)) |
 | `modulith migrate` to create the app's tables | it creates only the outbox and broker tables | create your tables with your own migrations |
 | `modulith broker drop-group GROUP --yes --force` to silence a startup warning | the group's undelivered messages are deleted | ask the user; a module that is only switched off still needs its backlog |
-| `modulith info` passes, so `modulith run --topology processes` will start | `info` does not check `own_process` and `workers` names against the modules | the names are checked when the workers are derived; read the first error line of `run` |
+| `modulith info` passes, so `modulith run myapp.main:app --topology processes` will start | `info` does not check `own_process` and `workers` names against the modules | the names are checked when the workers are derived; read the first error line of `run` |

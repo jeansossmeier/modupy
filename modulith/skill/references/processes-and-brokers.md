@@ -313,6 +313,6 @@ The proxy serves three endpoints on the public port:
 | Probing `/health` on port 8000 | the proxy answers 404 for it | `/_modulith/live` and `/_modulith/health` |
 | Running `shm`, or `database` on SQLite, across machines or pods | each host has its own file; events never arrive | PostgreSQL, MySQL or Redis |
 | Expecting `modulith broker dead-letter --retry-all` to run the listeners | it only re-queues; the workers must be running | start the workers, then check `modulith broker dead-letter` again |
-| Editing `pyproject.toml` or a template under `modulith dev --topology processes` and waiting for a reload | only a changed `.py` file restarts the workers | restart the command |
+| Editing `pyproject.toml` or a template under `modulith dev myapp.main:app --topology processes` and waiting for a reload | only a changed `.py` file restarts the workers | restart the command |
 
 Further reading: [Process-Per-Module Topology](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology) and [ARCHITECTURE.md sections 8 and 10](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md#8-cross-process-delivery).

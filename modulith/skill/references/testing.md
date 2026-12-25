@@ -300,7 +300,7 @@ def test_payment_logic_without_the_outbox(scenario: Scenario) -> None:
 
 ## One module as a worker
 
-`modulith run --topology processes` serves each module from `modulith._worker:create_app`, a documented, stable entry point. Build the same app in a test to check that a module's routes stand alone:
+`modulith run myapp.main:app --topology processes` serves each module from `modulith._worker:create_app`, a documented, stable entry point. Build the same app in a test to check that a module's routes stand alone:
 
 ```python
 def test_an_orders_worker_serves_orders_and_not_inventory(

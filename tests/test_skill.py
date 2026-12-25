@@ -4,7 +4,8 @@ The installer tests drive the command against a stand-in skill tree, so they
 hold whatever the packaged skill contains. The guards read the packaged skill
 (``modulith/skill``) and check each thing it tells a coding assistant against
 the code: an assistant has no other source, so a command, a setting or an
-import the skill gets wrong is one the assistant then writes.
+import the skill gets wrong is one the assistant then writes. The commands,
+settings and imports in the guides for people are held to the same checks.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import ast
 import importlib
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -20,7 +22,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import fields
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 import typer
@@ -440,7 +442,7 @@ def test_the_packaged_skill_installs_from_the_command_line(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# The packaged skill, checked against the code it describes
+# The packaged skill, and the guides beside it, checked against the code they describe
 # ---------------------------------------------------------------------------
 
 SHELL = {"bash", "sh", "shell", "console", "zsh"}
@@ -450,9 +452,10 @@ LINK = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)")
 REFERENCE_LINK = re.compile(r"^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)")
 URL_OR_ANCHOR = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:|#")
 # In a shell block `modulith` is a command wherever it stands as a word (`uv run modulith`,
-# `docker compose exec app modulith`), a Python import aside. Inline code also quotes
-# messages and code, so there it has to open the span.
-SHELL_INVOCATION = re.compile(r"(?:^|(?<=[\s/]))(?<!from )(?<!import )modulith(?=\s|$)")
+# `docker compose exec app modulith`), a Python import and `ruff check modulith` aside.
+# Inline code also quotes messages and code, so there it has to open the span.
+SHELL_INVOCATION = re.compile(r"(?:^|(?<=[\s/]))(?<!from )(?<!import )(?<!check )modulith(?=\s|$)")
+VARIABLES = re.compile(r"^(?:[A-Z_]+=\S+ )+")
 INLINE_INVOCATION = re.compile(
     r"^(?:\$ )?(?:[A-Z_]+=\S+ )*(?:uv run |python3? -m )?modulith(?=\s|$)"
 )
@@ -465,6 +468,19 @@ def _documents() -> list[Path]:
     """The skill's Markdown files; fails when there is no skill to check."""
     assert (SKILL / "SKILL.md").is_file(), "modulith/skill/SKILL.md does not exist"
     return sorted(SKILL.rglob("*.md"))
+
+
+def _guides() -> list[Path]:
+    """Every document that tells a user what to type, the skill included.
+
+    The changelog and the posts are left out, since they describe the version
+    they were written for, and so is the generated API reference.
+    """
+    guides = [REPO / name for name in ("README.md", "SPEC.md", "MIGRATION_GUIDE.md")]
+    guides += [REPO / "CONTRIBUTING.md", REPO / "ROADMAP.md"]
+    guides += sorted(set((REPO / "docs").glob("*.md")) - {REPO / "docs" / "API_REFERENCE.md"})
+    guides += sorted((REPO / "examples").glob("**/README.md"))
+    return _documents() + guides
 
 
 def _where(path: Path, line: int) -> str:
@@ -560,14 +576,24 @@ def test_skill_links_resolve_inside_the_skill_and_reach_every_reference() -> Non
     assert not problems, "\n".join(problems)
 
 
-def _cli() -> dict[tuple[str, ...], set[str]]:
-    """Every command path of the CLI, groups included, with the options it takes."""
-    paths: dict[tuple[str, ...], set[str]] = {}
+class _Command(NamedTuple):
+    options: dict[str, bool]  # each option, and whether it takes a value
+    required: list[str]  # the arguments it cannot run without
+
+
+def _cli() -> dict[tuple[str, ...], _Command]:
+    """Every command path of the CLI, groups included."""
+    paths: dict[tuple[str, ...], _Command] = {}
 
     def walk(command: Any, path: tuple[str, ...]) -> None:
-        paths[path] = {"--help"}
+        paths[path] = _Command({"--help": False}, [])
         for param in command.params:
-            paths[path].update(param.opts, param.secondary_opts)
+            if param.param_type_name == "argument":
+                if param.required:
+                    paths[path].required.append(param.name)
+                continue
+            for name in (*param.opts, *param.secondary_opts):
+                paths[path].options[name] = not param.is_flag
         for name, sub in getattr(command, "commands", {}).items():
             walk(sub, (*path, name))
 
@@ -575,7 +601,7 @@ def _cli() -> dict[tuple[str, ...], set[str]]:
     return paths
 
 
-def _is_group(path: tuple[str, ...], cli: dict[tuple[str, ...], set[str]]) -> bool:
+def _is_group(path: tuple[str, ...], cli: dict[tuple[str, ...], _Command]) -> bool:
     return any(len(other) == len(path) + 1 and other[: len(path)] == path for other in cli)
 
 
@@ -601,27 +627,44 @@ def _command_lines(block: Block) -> Iterator[tuple[int, str]]:
             command = ""
 
 
-def _invocations(path: Path) -> Iterator[tuple[int, list[str]]]:
-    """The words after each ``modulith`` a document runs, in shell blocks and inline code."""
+def _invocations(path: Path) -> Iterator[tuple[int, list[str], bool]]:
+    """The words after each ``modulith`` a document runs, in shell blocks and
+    inline code, and whether they are a whole command.
+
+    In a sentence `modulith run` is only a name, and a guide may write
+    `modulith run --topology processes` for the mode. An assistant copies what
+    the skill shows, so there an option makes it a command to type.
+    """
+    skill = path.is_relative_to(SKILL)
     written = [
-        (number, command, SHELL_INVOCATION)
+        (number, command, SHELL_INVOCATION, True)
         for block in _blocks(path)
         if block.lang in SHELL
         for number, command in _command_lines(block)
     ]
     written.extend(
-        (number, span, INLINE_INVOCATION)
+        (number, span, INLINE_INVOCATION, skill and OPTION.search(span) is not None)
         for number, text in _prose(path)
         for span in INLINE_CODE.findall(text)
     )
-    for number, command, invocation in written:
+    for number, command, invocation, whole in written:
         for part in re.split(r"&&|\|\||;|\s\|\s", command):
-            found = invocation.search(part.strip())
+            part = VARIABLES.sub("", part.strip())
+            found = invocation.search(part)
             if found:
-                yield number, part.strip()[found.end() :].split()
+                yield number, _words(part[found.end() :]), whole
 
 
-def _invocation_problem(words: list[str], cli: dict[tuple[str, ...], set[str]]) -> str | None:
+def _words(arguments: str) -> list[str]:
+    try:
+        return shlex.split(arguments)
+    except ValueError:  # an apostrophe in a message, not a command's quoting
+        return arguments.split()
+
+
+def _invocation_problem(
+    words: list[str], whole: bool, cli: dict[tuple[str, ...], _Command]
+) -> str | None:
     path: tuple[str, ...] = ()
     rest = list(words)
     while rest and (*path, rest[0]) in cli:
@@ -630,19 +673,32 @@ def _invocation_problem(words: list[str], cli: dict[tuple[str, ...], set[str]]) 
         if PLACEHOLDER.match(rest[0]):
             return None  # `modulith outbox <command>` names no command to check
         return f"there is no `modulith {' '.join((*path, rest[0]))}` command"
-    unknown = sorted(set(OPTION.findall(" ".join(rest))) - cli[path])
+    command = cli[path]
+    unknown = sorted(set(OPTION.findall(" ".join(rest))) - set(command.options))
     if unknown:
         return f"`modulith {' '.join(path)}` takes no {', '.join(unknown)}"
+    if whole and "--help" not in rest:
+        taken = 0
+        while rest:
+            word = rest.pop(0)
+            if not word.startswith("-"):
+                taken += 1
+            elif rest and command.options.get(word):
+                rest.pop(0)  # the option's value
+        if taken < len(command.required):
+            return f"`modulith {' '.join((*path, *words[len(path) :]))}` lacks " + " ".join(
+                command.required[taken:]
+            )
     return None
 
 
-def test_skill_invocations_name_real_commands_and_options() -> None:
+def test_documented_invocations_name_real_commands_and_options() -> None:
     cli = _cli()
     problems = [
         f"{_where(doc, line)}: {problem}"
-        for doc in _documents()
-        for line, words in _invocations(doc)
-        if (problem := _invocation_problem(words, cli))
+        for doc in _guides()
+        for line, words, whole in _invocations(doc)
+        if (problem := _invocation_problem(words, whole, cli))
     ]
 
     reference = SKILL / "references" / "cli.md"
@@ -686,7 +742,7 @@ def test_skill_shows_what_init_and_add_module_print(
         monkeypatch.chdir(tmp_path / "myapp")
 
 
-def test_skill_toml_blocks_show_only_real_settings() -> None:
+def test_documented_toml_blocks_show_only_real_settings() -> None:
     """Keys are held to what ``modulith/config.py`` accepts."""
     scalars = {f.name for f in fields(config.Configuration)} - config._DICT_FIELDS
     scalars.discard("explicit_keys")
@@ -702,7 +758,7 @@ def test_skill_toml_blocks_show_only_real_settings() -> None:
     tables.update({name: known[name] for name in config._RESERVED_SUBTABLES})
 
     problems: list[str] = []
-    for doc in _documents():
+    for doc in _guides():
         for block in _blocks(doc):
             if block.lang != "toml" or "tool.modulith" not in block.body:
                 continue
@@ -743,10 +799,10 @@ def _import_problem(module: str, name: str | None) -> str | None:
     return None
 
 
-def test_skill_python_blocks_parse_and_import_real_names() -> None:
+def test_documented_python_blocks_parse_and_import_real_names() -> None:
     """Parsed, not run: the blocks are fragments of an application that is not here."""
     problems: list[str] = []
-    for doc in _documents():
+    for doc in _guides():
         for block in _blocks(doc):
             if block.lang not in ("python", "py"):
                 continue

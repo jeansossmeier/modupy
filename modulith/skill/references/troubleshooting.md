@@ -135,7 +135,7 @@ error: boundary violations detected with strict_boundaries=True:
 ```
 
 - **Cause:** `strict_boundaries = true` (or `MODULITH_STRICT_BOUNDARIES=true`) stops the start on **any** violation, warnings included. What modupy 0.13.2 did not detect, such as `orders._orders` through a module object or `missing-init`, is logged as `boundary violations that do not stop the app from starting` instead.
-- **Where it appears:** `modulith run --topology processes`, `modulith dev --topology processes`, a single-process app at its first `bootstrap()` or `publish()`, and the commands `info`, `openapi`, `k8s-manifest`, `outbox ...` and `broker ...`.
+- **Where it appears:** `modulith run myapp.main:app --topology processes`, `modulith dev myapp.main:app --topology processes`, a single-process app at its first `bootstrap()` or `publish()`, and the commands `info`, `openapi`, `k8s-manifest`, `outbox ...` and `broker ...`.
 - **What still runs:** `modulith verify`, `doctor`, `docs`, `extract` and `migrate`. Single-process `modulith dev` only logs the violations.
 - **Fix:** run `modulith verify`, fix what it lists, start again. With warning-level violations use `modulith verify --fail-on-warnings`: plain `verify` exits 0 on warnings, while the boot refuses them.
 - While adopting modupy in existing code, leave `strict_boundaries` off and use the ratchet ([adopting-existing-code.md](adopting-existing-code.md)).

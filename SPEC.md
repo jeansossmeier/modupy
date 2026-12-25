@@ -1210,12 +1210,12 @@ Spring's Scenario abstraction. Builder pattern:
 
 ```python
 class Scenario:
-    def publish(event) -> Self
-    def call(callable, *args, **kwargs) -> Self
-    def expect_event(type) -> Self     # typed: within() returns that type
-    def matching(predicate) -> Self
-    def within(seconds: float) -> Any  # terminal: returns the matched event;
-                                       # raises AssertionError when it never arrives
+    def publish(event) -> Self: ...
+    def call(callable, *args, **kwargs) -> Self: ...
+    def expect_event(type) -> Self: ...     # typed: within() returns that type
+    def matching(predicate) -> Self: ...
+    def within(seconds: float) -> Any: ...  # terminal: returns the matched event;
+                                            # raises AssertionError when it never arrives
 ```
 
 `within()` is the terminal operation: it fires the trigger and polls for the expected event, with the trigger and the poll sharing one `seconds` budget, which does not run while modulith bootstraps. A call after `within()` begins a new step that takes nothing over from the last; without a trigger of its own it looks at the events published since the last trigger. The `AssertionError` of a miss names the likely cause, the events published and the outcome of each delivery. A test that sets up a step and never runs it with `within()` fails. Handles the eventual-consistency dance — async listeners need awaiting in tests. Internally polls the published events list with timeout, no `asyncio.sleep` in user code.
