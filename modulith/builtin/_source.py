@@ -1519,7 +1519,7 @@ class SourceReader:
         if package not in self._modules:
             path = self.source_path(package)
             single = path is not None and path.name != "__init__.py"
-            root = path if single else self._module_dir(package)
+            root = path if single else self._directory(package) or self._module_dir(package)
             self._modules[package] = (
                 ModuleScan([], [], []) if root is None else self._scan_module(package, root)
             )

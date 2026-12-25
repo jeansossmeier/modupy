@@ -69,7 +69,7 @@ import json
 import logging
 import os
 from collections import Counter, defaultdict
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -405,16 +405,21 @@ def _former_messages(
     statement: list[str],
     names: list[str],
     arrange: Callable[[list[str], int], Iterable[tuple[str, ...]]],
+    spared: Collection[str] = (),
 ) -> Iterator[str]:
     """What the list format may have said about *name*, the likeliest first.
 
     It put all names of a statement in one message. They may have been split,
     merged, reordered or added to since, so any selection of the *names* that
     the file imports from the same module counts. Past six names, only the
-    whole list and the *statement* as it stands do.
+    whole list and the *statement* as it stands do. Of the *statement*, the
+    names in *spared* no longer break the rule: any of them may have done so.
     """
     yield wording(", ".join(names))
-    yield wording(", ".join(statement))
+    for size in range(len(spared) + 1) if len(spared) <= 10 else (0,):
+        for more in itertools.combinations(spared, size):
+            listed = [other for other in statement if other not in spared or other in more]
+            yield wording(", ".join(listed))
     for size in range(1, len(names) + 1) if len(names) <= 6 else ():
         for group in arrange(names, size):
             if name in group:
@@ -573,6 +578,7 @@ def _check_uses_contracts_module(
             )
             continue
         file = files.get(record.source_file) or SourceFile(record.source_file, "", "")
+        # 0.13.2 took a name that only dead code loads for one used at runtime.
         types = [
             (name, line, not record.newly_seen and local not in file.dead_names)
             for name, local, line in zip(
@@ -585,6 +591,8 @@ def _check_uses_contracts_module(
 
     for owner, record, types in statements:
         wording = partial(_shared_type, module, owner, contracts_module)
+        flagged = {name for name, _line, _known in types}
+        classes = [name for name in record.imported_names if name[:1].isupper()]
         for name, line, known in types:
             violations.append(
                 _finding(
@@ -596,9 +604,10 @@ def _check_uses_contracts_module(
                         _former_messages,
                         wording,
                         name,
-                        [other for other, _line, _known in types],
+                        classes,
                         names[record.source_file, owner.name],
                         itertools.permutations,
+                        [other for other in classes if other not in flagged],
                     ),
                     subjects=[f"{owner.name}.{name}"],
                     location=f"{record.location}:{line}",

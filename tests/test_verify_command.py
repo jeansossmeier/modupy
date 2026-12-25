@@ -352,6 +352,20 @@ def test_an_ignore_comment_drops_the_named_rule_on_its_line(project, source: str
     assert "✓ no boundary violations" in result.stdout
 
 
+def test_an_ignored_use_does_not_hide_the_next_one(project) -> None:
+    result = project(
+        {
+            "payments/service.py": "from fakeapp import orders\n"
+            "print(orders._orders)  # modulith: ignore[no-internal-imports]\n"
+            "print(orders._orders)\n"
+        }
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "1 error(s), 0 warning(s)" in result.stdout
+    assert "(fakeapp/payments/service.py:3)" in result.stdout
+
+
 def test_an_ignored_import_does_not_close_a_cycle(project) -> None:
     result = project(
         {
@@ -459,6 +473,62 @@ def test_a_strict_start_only_warns_about_what_earlier_versions_did_not_see(
     with pytest.raises(ConfigurationError, match="payments imports _orders from orders") as error:
         _start_strict()
     assert "fakeapp.orders._orders" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("files", "rule"),
+    [
+        (
+            {
+                "payments/service.py": "from typing import TYPE_CHECKING\n"
+                "from fakeapp.orders import OrderStatus\n"
+                "if TYPE_CHECKING and OrderStatus:\n    print(OrderStatus)\n"
+            },
+            "use-contracts",
+        ),
+        (
+            {
+                "payments/service.py": "from fakeapp import orders\n\n\n"
+                "def f(status: 'orders.OrderStatus'): ...\n"
+            },
+            "use-contracts",
+        ),
+        (
+            {"shared.py": "def paid():\n    from fakeapp.orders import get_order\n"},
+            "contracts-is-sink",
+        ),
+        (
+            {
+                "shared.py": "def paid():\n    import fakeapp.orders\n",
+                "orders/api.py": "import fakeapp.shared\n",
+            },
+            "no-cyclic-dependency",
+        ),
+        ({"shared.py": "def f(:\n"}, "parse-error"),
+    ],
+    ids=["name in dead code", "quoted type", "single-file contracts", "their cycle", "unreadable"],
+)
+def test_what_0_13_2_accepted_is_reported_but_starts_and_ratchets(
+    project, monkeypatch, tmp_path: Path, files: dict[str, str], rule: str
+) -> None:
+    if "shared.py" in files:
+        monkeypatch.setenv("MODULITH_CONTRACTS_MODULE", "shared")
+    (tmp_path / ".modulith-baseline.json").write_text("[]\n")  # written by 0.13.2
+
+    checked = project(files)
+    ratcheted = project({}, "verify", "--mode=ratchet")
+    _runtime._reset_for_testing()
+    _runtime.configure(
+        package="fakeapp",
+        strict_boundaries=True,
+        contracts_module="shared" if "shared.py" in files else "contracts",
+    )
+    _runtime.ensure_bootstrapped()
+
+    assert checked.exit_code == 1, checked.output
+    assert f"{rule}: " in checked.stdout
+    assert ratcheted.exit_code == 0, ratcheted.output
+    assert _runtime._bootstrapped
 
 
 # ---------------------------------------------------------------------------

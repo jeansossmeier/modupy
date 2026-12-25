@@ -334,8 +334,10 @@ def test_event_flow_and_canvas_without_manifests_read_publish_calls(make_fake_ap
     ]
     assert "## Events Published\n- `OrderCreated`\n" in canvas
     assert "StockRecord" not in inventory_canvas
-    # The architecture diagram keeps its import-edge fallback.
-    assert "orders --> contracts" in docs._render_architecture_diagram(modules)
+    architecture = docs._render_architecture_diagram(modules)
+    assert "orders -->|publishes OrderCreated| inventory" in architecture
+    # Every module may import the contracts, so an arrow to them says nothing.
+    assert "--> contracts" not in architecture
 
 
 def test_introspection_lists_only_event_classes_built_in_publish_calls(make_fake_app) -> None:
@@ -381,7 +383,8 @@ def test_introspection_lists_only_event_classes_built_in_publish_calls(make_fake
 
 
 def test_introspection_follows_a_published_name_and_an_attribute_call(make_fake_app) -> None:
-    """The two usual ways to write a publish besides ``publish(X(...))``."""
+    """The usual ways to write a publish besides ``publish(X(...))``. A function
+    that builds an event counts too: what it returns is there to be published."""
     make_fake_app(
         {
             "contracts": "".join(
@@ -420,7 +423,7 @@ def test_introspection_follows_a_published_name_and_an_attribute_call(make_fake_
 
     published, _ = docs._introspect_events(_module("orders"))
 
-    assert published == ["Billed", "Placed", "Rejected", "Shipped"]
+    assert published == ["Billed", "Built", "Kept", "Placed", "Rejected", "Shipped"]
 
 
 def test_event_flow_reads_the_events_of_a_single_file_contracts_module(make_fake_app) -> None:
