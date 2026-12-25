@@ -21,7 +21,7 @@ import math
 import os
 import re
 import tomllib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -1250,6 +1250,19 @@ def unused_settings(cfg: Configuration) -> UnusedSettings:
         elif cfg.broker in _BROKER_OPTION_KEYS or not variable.startswith("MODULITH_BROKER_"):
             unknown.append(variable)
     return UnusedSettings(notes, unknown)
+
+
+def unknown_subscriptions(cfg: Configuration, modules: Collection[str]) -> list[str]:
+    """One sentence for each ``[tool.modulith.subscriptions]`` key that names no module."""
+    if cfg.subscription_source != "config":
+        return []
+    return [
+        f"[tool.modulith.subscriptions] names {name!r}, which is not a module of "
+        f"{cfg.package!r}, so nothing consumes {', '.join(targets)}."
+        f"{_did_you_mean(name, modules) or ' Its modules: ' + ', '.join(modules)}"
+        for name, targets in sorted(cfg.subscriptions.items())
+        if name not in modules
+    ]
 
 
 def _unread_broker_option(broker: str, key: str, *, variable: bool = False) -> str:

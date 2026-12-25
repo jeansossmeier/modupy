@@ -773,12 +773,16 @@ Output is Markdown, written to `MIGRATION.md` or the file `--output` names (`-` 
 
 ### 8.5 The Doctor Command
 
-`modulith doctor` reports operational and architectural health:
+`modulith doctor` reports operational and architectural health, problems first, each with what to do about it. A check with nothing to look at in this configuration is listed as not applying. `--json` prints `{status, application, checks}` instead, each check with its name, status, summary, details, fix and whether it applies.
 
+- **Configuration**: where the settings were read from, and every `[tool.modulith]` name and `MODULITH_*` variable modupy does not read
+- **Modules**: the modules found, and what modupy warned about while it imported them
+- **Workers**: under `topology = "processes"`, whether `modulith run` accepts the configuration and each worker can start with it, checked with the code that starts them: names in `workers`, `own_process` and `subscriptions`, ports, broker targets. In one process, a `workers` or `own_process` name that `run --topology processes` would refuse is a warning
+- **Broker connection**: whether an adapter is installed for `broker` and its server answers within 5 seconds; an error under `topology = "processes"`, a warning in one process, which sends nothing to it
 - **Boundary health**: violation count, and drift from the ratchet baseline file that `--baseline=PATH` names (default `.modulith-baseline.json`, the same option and default as `modulith verify`): violations the baseline lists only warn, a violation it does not list is an error, and a missing file counts as an empty baseline
 - **Process-split readiness**: percentage of cross-module interactions that are events vs direct calls (the "are you ready to split this module?" metric), plus per-module counts of cross-module table references and of tables not prefixed with the module's name — table-only coupling reports a warning even when there are no import/event interactions, and the "microservice-ready" tier requires zero cross-module table references
 - **Schema drift**: events whose field definitions (name, annotation, default — fingerprinted via AST) changed since the last doctor run. The check is an unconditional fingerprint diff against a cache file (`.modulith-schemas.json`): it flags *every* definition change as the cue to version consciously — it does not read or compare any `schema_version` attribute
-- **Outbox health**: incomplete, completed, and dead-lettered counts
+- **Outbox health**: incomplete, completed, and dead-lettered counts. No answer within 5 seconds, missing tables, and a durable outbox no worker could start with are errors; an `outbox_url` that nothing uses is a warning
 - **Listener registration coverage**: declared listeners vs actually-registered listeners
 - **SHM notifier**: whether each SHM broker's hint ring actually attached (a `shm_capacity` change on an existing hint file leaves the notifier dead — delivery still works, only slower)
 - **Actuator token**: under `topology = "processes"`, whether the actuator would start unmounted (`auto` mode, no `MODULITH_ACTUATOR_TOKEN`, non-loopback bind) or refuse to start (`token` mode, no token, reported as an error)
@@ -1217,7 +1221,7 @@ modulith audit [PATH] [--output=FILE] [--force]
 modulith extract MODULE [--output=DIR] [--force]
 modulith k8s-manifest [--output=FILE] [--image=IMAGE] [--namespace=NAME] [--port=PORT] [--host=HOST]
 modulith openapi [--output=FILE] [--title=TITLE] [--api-version=VERSION]
-modulith doctor [--baseline=PATH]
+modulith doctor [--baseline=PATH] [--json]
 modulith migrate [REVISION] [--url=URL] [--schema=SCHEMA]
 modulith outbox status
 modulith outbox retry <id>

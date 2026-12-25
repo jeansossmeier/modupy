@@ -223,27 +223,36 @@ payments:
 ### `modulith doctor`
 
 ```text
-modulith doctor [--baseline PATH]
+modulith doctor [--baseline PATH] [--json]
 ```
 
 `--baseline` (default `.modulith-baseline.json`, here or beside `pyproject.toml`) is the file boundary health compares against.
-Runs nine checks: boundary health, process-split readiness, schema drift, outbox health, listener registration, shm notifier, actuator token, single-host broker, redis retention.
+`--json` prints `{"status": "ok|warn|error", "application": {...}, "checks": [{"name", "status", "summary", "details", "fix", "applies"}]}` on stdout, with the same exit code.
+Says whether `modulith run` can start with this configuration, whether the broker and the outbox database answer (it waits 5 seconds for each), and how healthy the boundaries and events are.
 
 ```text
 $ modulith doctor
-modulith doctor
+modulith doctor — myapp (topology single, broker memory, outbox memory)
 
+✓ configuration — read from /srv/myapp/pyproject.toml
+✓ modules — 4 found: contracts, inventory, orders, payments
+✓ outbox health — the outbox is off: events are delivered in memory, not saved
 ✓ boundary health — 0 violation(s)
+✓ listener registration — no manifests declared
 ✓ process-split readiness — 100% of cross-module interactions via events — microservice-ready
 ✓ schema drift — recorded 2 event schema(s)
-✓ outbox health — in-memory bus, no durable outbox
-✓ listener registration — no manifests declared
-✓ shm notifier — no shm broker registered
-✓ actuator token — single-process topology, no actuator proxy
-✓ single-host broker — single-process topology
-✓ redis retention — broker is not redis-streams
+- not checked, does not apply here: workers, broker connection, shm notifier, actuator token, single-host broker, redis retention
 
 overall: ok
+```
+
+Problems come first, errors before warnings, and `→` says what to type or change:
+
+```text
+✗ broker connection — cannot use the redis-streams broker at redis://***@127.0.0.1:6379/0: ConnectionError: Error 111 connecting to 127.0.0.1:6379. Connect call failed ('127.0.0.1', 6379).
+    → start it, or correct the URL: [tool.modulith.broker_options] url, or REDIS_URL or MODULITH_BROKER_URL
+⚠ configuration — 1 setting modupy does not read
+    MODULITH_TOPOLGY is ignored: modupy reads no such variable. Did you mean 'MODULITH_TOPOLOGY'?
 ```
 
 - Exit 1 only when a check reports an error (`overall: error`). `overall: warn` exits 0.

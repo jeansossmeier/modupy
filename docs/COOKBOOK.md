@@ -1337,7 +1337,10 @@ read, such as `✓ no boundary violations (4 modules, 12 files)`; a package with
 modules at all is an error, so a wrong `package` setting cannot pass.
 
 `modulith doctor` complements this with operational + architectural health
-checks (outbox health, boundary health, split-readiness) for a running app.
+checks: whether `modulith run` can start with the configuration, whether the
+broker and the outbox database answer, outbox and boundary health, and
+split-readiness. Run it with the variables of the deployment it is about; it
+exits 1 on an error, and `modulith doctor --json` prints the same for a script.
 Table-only cross-module coupling is a split-readiness warning even without
 imports or event interactions; `actuator_mode="token"` without
 `MODULITH_ACTUATOR_TOKEN` is an error because process topology will not start.

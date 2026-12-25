@@ -398,6 +398,10 @@ class RedisStreamsBroker:
         client: Any | None = None,
         poll_block_ms: int = 1000,
     ) -> None:
+        # Where the server is, without credentials; None with an injected client.
+        self.store_location = (
+            None if client is not None else _redact_broker_url(url or _DEFAULT_URL)
+        )
         if client is not None:
             self._client = self._read_client = client
         else:

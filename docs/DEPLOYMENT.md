@@ -2107,7 +2107,7 @@ A process a dead worker started (a fork-started pool child, say) can outlive it 
 A port that is already taken when the supervisor starts gets a WARNING at once, `worker orders: port 9002 is already in use, by another program or by a worker of an earlier run that is still stopping`. The other modules start normally, and this one answers when the port is free, or never if the program keeps it: `--worker-port-base` moves the whole range.
 
 1. Read the supervisor's output (the terminal running `modulith run`, or the container logs): it prefixes every worker line with the worker's name, such as `[orders]`
-2. Test the broker itself: connect to its URL with `psql` (without the `+asyncpg` driver suffix) or `redis-cli`, or read a worker's `/health`, which answers 503 while its broker consumer is not ready. `modulith doctor` does not do this: it reports on configuration, module boundaries and the outbox, and its Redis check skips the live query without failing when no server answers
+2. Test the broker itself: run `modulith doctor` with the environment of the deployment and read its `broker connection` line, which names the URL it tried and what it answered. A worker's `/health` answers 503 while its broker consumer is not ready
 3. Check disk space (SQLite needs it)
 
 ### High Latency

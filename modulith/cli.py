@@ -49,6 +49,7 @@ import traceback
 from collections import defaultdict
 from collections.abc import Coroutine
 from contextlib import suppress
+from dataclasses import asdict
 from datetime import timedelta
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
@@ -172,6 +173,9 @@ def _bootstrap_or_exit(*, inspection: bool = False, list_modules: bool = False) 
     would exit 0 without ever scanning the real app. Resolve the package up
     front instead: explicit configuration wins, then pyproject
     ``[project].name``, otherwise exit 1 with actionable guidance.
+
+    What the application prints while it is imported goes to stderr: stdout is
+    the command's own, and a script may be reading it.
     """
     if not _runtime._bootstrapped:
         _settle_package_or_exit()
@@ -179,7 +183,8 @@ def _bootstrap_or_exit(*, inspection: bool = False, list_modules: bool = False) 
             _runtime.configure(auto_discover=True)
     token = _inspection_bootstrap.set(inspection)
     try:
-        rt = _ensure_bootstrapped_or_exit()
+        with contextlib.redirect_stdout(sys.stderr):
+            rt = _ensure_bootstrapped_or_exit()
     finally:
         _inspection_bootstrap.reset(token)
     if inspection:
@@ -415,8 +420,8 @@ class _Inspection(NamedTuple):
     """What ``modulith._inspect`` reports about an application."""
 
     modules: list[str]
-    # Event type name -> the modules that consume it.
-    consumers: dict[str, list[str]]
+    # Event type name -> the modules that consume it; None when that is unknown.
+    consumers: dict[str, list[str]] | None
     # The ``configure()`` values the application package ended up with.
     configured: dict[str, Any]
 
@@ -2265,21 +2270,41 @@ def doctor(
         help="Ratchet baseline file that boundary health compares violations against "
         "(default: .modulith-baseline.json, here or beside pyproject.toml)",
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Print the report as JSON: {status, application, checks: [{name, status, summary, "
+        "details, fix, applies}]}",
+    ),
 ) -> None:
-    """Report architectural and operational health.
+    """Say what is wrong with the application, and what to type about it.
 
-    Runs nine checks — boundary health, process-split readiness, schema
-    drift, outbox health, listener registration, the SHM notifier, actuator
-    token, single-host broker, and redis retention — and prints a report.
+    Checks the configuration, that `modulith run` could start with it, that
+    the broker and the outbox database answer (giving up after 5 seconds
+    each), and the health of the boundaries, the events and the deployment.
+    Reads pyproject.toml and the environment, not the options you give `run`:
+    MODULITH_TOPOLOGY=processes checks what `run --topology processes` needs.
     Boundary health reads the baseline file `verify --baseline` writes.
+
     Exits 1 if any check reports an error, so it doubles as a CI gate
     (warnings are reported but pass); 2 on unexpected internal errors.
     """
-    from .doctor import render_report, run_doctor
+    from .doctor import render_report, run_doctor, startup_warnings
 
-    _bootstrap_or_exit(inspection=True)
-    report = run_doctor(_baseline_path(baseline))
-    typer.echo(render_report(report))
+    with startup_warnings() as warnings:
+        _bootstrap_or_exit(inspection=True)
+    report = run_doctor(_baseline_path(baseline), warnings)
+    if as_json:
+        _echo_json(
+            {
+                "status": report.overall_status,
+                "application": report.application,
+                "checks": [asdict(check) for check in report.checks],
+            }
+        )
+    else:
+        width = shutil.get_terminal_size().columns if sys.stdout.isatty() else None
+        typer.echo(render_report(report, width=width))
     if report.overall_status == "error":
         raise typer.Exit(code=1)
 

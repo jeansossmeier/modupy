@@ -1,39 +1,51 @@
 """The `modulith doctor` command implementation.
 
-Reports operational and architectural health of a running modulith
-application. Useful for both first-run sanity checks and ongoing
-monitoring.
+Reports operational and architectural health of a modulith application, from
+the configuration `modulith run` would start it with. Useful for first-run
+sanity checks, as a deploy gate and for ongoing monitoring.
 
-Output sections:
+The checks:
 
-  1. Boundary health — violation count, baseline drift
-  2. Process-split readiness — % of cross-module interactions via events
-  3. Schema drift — events whose definitions changed since the last check
-  4. Outbox health — incomplete/dead-letter counts
-  5. Listener registration — declared vs actually registered
-  6. SHM notifier — whether each SHM broker's hint ring attached
-  7. Actuator token — missing bearer token on a multi-process actuator proxy
-  8. Single-host broker — a per-host broker (shm/sqlite) under a container runtime
-  9. Redis retention — stream max_stream_len sizing and live backlog risk
+  1. Configuration — where the settings came from, and names modupy does not read
+  2. Modules — what discovery found, and the warnings importing it logged
+  3. Workers — whether `modulith run` can start the process topology's workers
+  4. Broker connection — whether the configured broker answers
+  5. Outbox health — whether its database answers, incomplete/dead-letter counts
+  6. Boundary health — violation count, baseline drift
+  7. Listener registration — declared vs actually registered
+  8. Process-split readiness — % of cross-module interactions via events
+  9. Schema drift — events whose definitions changed since the last check
+ 10. SHM notifier — whether each SHM broker's hint ring attached
+ 11. Actuator token — missing bearer token on a multi-process actuator proxy
+ 12. Single-host broker — a per-host broker (shm/sqlite) under a container runtime
+ 13. Redis retention — stream max_stream_len sizing and live backlog risk
 
-Each section either reports OK with summary stats or surfaces problems.
-A check that raises is reported as an error rather than aborting the run,
-so one broken check never hides the others.
+Each check either reports OK with summary stats, surfaces a problem with what to
+do about it, or says that it does not apply to this configuration. A check that
+raises is reported as an error rather than aborting the run, so one broken check
+never hides the others. A check that talks to a server gives up after a few
+seconds.
 """
 
 from __future__ import annotations
 
 import ast
+import asyncio
 import hashlib
 import json
 import logging
 import os
-from collections.abc import Callable
+import textwrap
+import threading
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
+from ._error_text import error_text, is_store_error, masked_url, store_failure
 from .runtime import Runtime
 
 logger = logging.getLogger("modulith.doctor")
@@ -50,15 +62,23 @@ _INCOMPLETE_BACKLOG_THRESHOLD = 1000
 # An unresponsive store (network partition, stalled connection pool) must
 # not hang `modulith doctor` forever — bound the query and report the
 # timeout as an error instead.
-_OUTBOX_HEALTH_TIMEOUT = 10.0
+_OUTBOX_HEALTH_TIMEOUT = 5.0
+_BROKER_TIMEOUT = 5.0
+# Closing what a check opened; a server that stopped answering is left alone.
+_CLOSE_TIMEOUT = 1.0
 
 # Same rationale for the live Redis backlog query — an unresponsive server
 # falls back to the static verdict (see _check_redis_retention) instead of
 # hanging. Ratio thresholds (backlog / max_stream_len) are heuristics: an
 # undersized window is a slow-building risk, not a hard cutoff.
-_REDIS_BACKLOG_TIMEOUT = 10.0
+_REDIS_BACKLOG_TIMEOUT = 5.0
 _REDIS_BACKLOG_WARN_RATIO = 0.5
 _REDIS_BACKLOG_ERROR_RATIO = 0.9
+
+# The port `modulith run` serves on when --port is not given.
+_DEFAULT_RUN_PORT = 8000
+
+_T = TypeVar("_T")
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +94,8 @@ class HealthCheck:
     status: str  # "ok" | "warn" | "error"
     summary: str  # one-line summary
     details: list[str] = field(default_factory=list)  # multi-line if findings
+    fix: str = ""  # what to type or change, when the details do not say it
+    applies: bool = True  # False: this configuration has nothing to check here
 
 
 @dataclass
@@ -81,6 +103,8 @@ class HealthReport:
     """Aggregated output of all checks."""
 
     checks: list[HealthCheck]
+    # package, modules, topology, broker and outbox, as configuration resolved them.
+    application: dict[str, Any] = field(default_factory=dict)
 
     @property
     def overall_status(self) -> str:
@@ -97,11 +121,50 @@ class HealthReport:
 # ---------------------------------------------------------------------------
 
 
-def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
+@contextmanager
+def startup_warnings() -> Iterator[list[str]]:
+    """Collect what modulith warns about while the application starts, for ``run_doctor``.
+
+    The report then says everything once. Left out are the warnings a check
+    repeats: those about unread names, and the start-up banner's. An
+    application that does not start gets no report, so its warnings are logged.
+    """
+    held: list[logging.LogRecord] = []
+    found: list[str] = []
+
+    def log_held() -> None:
+        while held:
+            logging.getLogger().handle(held.pop(0))
+
+    class Collector(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            held.append(record)
+            if record.levelno >= logging.ERROR:
+                log_held()
+            elif record.funcName not in ("_warn_once", "_log_banner"):
+                found.append(record.getMessage())
+
+    modulith_logger = logging.getLogger("modulith")
+    collector, propagate = Collector(logging.WARNING), modulith_logger.propagate
+    modulith_logger.addHandler(collector)
+    modulith_logger.propagate = False
+    started = False
+    try:
+        yield found
+        started = True
+    finally:
+        modulith_logger.removeHandler(collector)
+        modulith_logger.propagate = propagate
+        if not started:
+            log_held()
+
+
+def run_doctor(baseline_path: Path = _BASELINE_PATH, warnings: Iterable[str] = ()) -> HealthReport:
     """Bootstrap, run every health check, and return the aggregated report.
 
     ``baseline_path`` is the ratchet baseline file the boundary-health check
     compares violations against: the one ``modulith verify --baseline`` names.
+    ``warnings`` is what ``startup_warnings`` collected around the bootstrap.
 
     Each check runs independently — an exception in one is captured as an
     error HealthCheck so the others still run.
@@ -109,20 +172,29 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
     from .runtime import _runtime
 
     _runtime.ensure_bootstrapped()
+    checks: list[HealthCheck] = []
+
+    def redis_retention(rt: Runtime) -> HealthCheck:
+        # One wait for a server that does not answer is enough.
+        broker = next(check for check in checks if check.name == "broker connection")
+        return _check_redis_retention(rt, live=broker.status == "ok")
 
     checks_spec: list[tuple[str, Callable[[Runtime], HealthCheck]]] = [
+        ("configuration", _check_configuration),
+        ("modules", partial(_check_modules, warnings=list(warnings))),
+        ("workers", _check_workers),
+        ("broker connection", _check_broker_connection),
+        ("outbox health", _check_outbox_health),
         ("boundary health", partial(_check_boundary_health, baseline_path=baseline_path)),
+        ("listener registration", _check_listener_registration),
         ("process-split readiness", _check_split_readiness),
         ("schema drift", _check_schema_drift),
-        ("outbox health", _check_outbox_health),
-        ("listener registration", _check_listener_registration),
         ("shm notifier", _check_shm_notifier),
         ("actuator token", _check_actuator_token),
         ("single-host broker", _check_single_host_broker),
-        ("redis retention", _check_redis_retention),
+        ("redis retention", redis_retention),
     ]
 
-    checks: list[HealthCheck] = []
     for name, check in checks_spec:
         try:
             checks.append(check(_runtime))
@@ -133,11 +205,304 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
                     name=name, status="error", summary=f"check raised: {str(exc) or repr(exc)}"
                 )
             )
-    return HealthReport(checks=checks)
+    cfg = _runtime.config
+    assert cfg is not None  # ensure_bootstrapped guarantees this
+    return HealthReport(
+        checks,
+        {
+            "package": cfg.package,
+            "modules": sorted(m.name for m in _runtime.modules),
+            "topology": cfg.topology,
+            "broker": cfg.broker,
+            "outbox": cfg.outbox,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
-# Individual checks
+# Talking to a server
+# ---------------------------------------------------------------------------
+
+
+class _DaemonThreads(ThreadPoolExecutor):
+    """Runs the event loop's name lookups. A resolver that does not answer cannot be
+    interrupted, and neither ``asyncio.run`` nor the interpreter waits for these."""
+
+    def submit(self, fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> Future[_T]:
+        future: Future[_T] = Future()
+
+        def work() -> None:
+            with suppress(InvalidStateError):  # given up on meanwhile
+                try:
+                    future.set_result(fn(*args, **kwargs))
+                except InvalidStateError:
+                    raise
+                except BaseException as exc:
+                    future.set_exception(exc)
+
+        threading.Thread(target=work, daemon=True).start()
+        return future
+
+
+def _within(
+    seconds: float, question: Coroutine[Any, Any, _T], close: Callable[[], Awaitable[object]]
+) -> _T:
+    """The answer of a server, or ``TimeoutError`` after ``seconds``.
+
+    ``close`` then runs on the same event loop, where the connections are.
+    """
+
+    async def ask() -> _T:
+        asyncio.get_running_loop().set_default_executor(_DaemonThreads())
+        try:
+            return await asyncio.wait_for(question, seconds)
+        finally:
+            with suppress(Exception):
+                await asyncio.wait_for(close(), _CLOSE_TIMEOUT)
+
+    return asyncio.run(ask())
+
+
+async def _nothing_to_close() -> None: ...
+
+
+def _missing_sqlite_file(url: Any) -> Path | None:
+    """The file a SQLite ``url`` names when it is not there, which connecting would create."""
+    from sqlalchemy.engine import make_url
+
+    parsed = make_url(url)
+    name = parsed.database or ""
+    if parsed.get_backend_name() != "sqlite" or name in ("", ":memory:") or name[:5] == "file:":
+        return None
+    path = Path(name).absolute()
+    return None if path.exists() else path
+
+
+# ---------------------------------------------------------------------------
+# Can it start?
+# ---------------------------------------------------------------------------
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
+def _check_configuration(rt: Runtime) -> HealthCheck:
+    """Name the sources of the settings, and every name in them modupy does not read."""
+    from .config import (
+        _env_str,
+        _find_pyproject,
+        _pyproject_table,
+        unused_settings,
+    )
+
+    assert rt.config is not None
+    ignored, unknown = unused_settings(rt.config)
+    others = []
+    if unknown:
+        names = ", ".join(unknown)
+        others = [f"modupy does not read {names}; your application or a plugin may"]
+    if ignored:
+        return HealthCheck(
+            "configuration",
+            "warn",
+            f"{_count(len(ignored), 'setting')} modupy does not read",
+            [*ignored, *others],
+        )
+    sources = [str(_find_pyproject())] if _pyproject_table() else []
+    sources += sorted(
+        name
+        for name in os.environ
+        if (name.startswith("MODULITH_") or name == "REDIS_URL")
+        and _env_str(name)
+        and name not in unknown
+    )
+    summary = (
+        f"read from {', '.join(sources)}"
+        if sources
+        else "defaults: no [tool.modulith] table and no MODULITH_* variable is set"
+    )
+    return HealthCheck("configuration", "ok", summary, others)
+
+
+def _check_modules(rt: Runtime, warnings: list[str]) -> HealthCheck:
+    """List the modules, and what modulith warned about while it imported them."""
+    assert rt.config is not None
+    names = sorted(module.name for module in rt.modules)
+    if not names:
+        return HealthCheck(
+            "modules",
+            "warn",
+            "no modules found, so nothing was checked: a module is a package directly "
+            f"under {rt.config.package!r}",
+            warnings,
+            fix="modulith add module orders",
+        )
+    found = f"{len(names)} found: {', '.join(names)}"
+    if warnings:
+        return HealthCheck(
+            "modules",
+            "warn",
+            f"{found}; {_count(len(warnings), 'warning')} while they were loaded",
+            warnings,
+        )
+    return HealthCheck("modules", "ok", found)
+
+
+def _check_workers(rt: Runtime) -> HealthCheck:
+    """Whether ``modulith run`` accepts the process topology's configuration and each
+    of its workers can start.
+
+    Goes through the code the supervisor and the workers start with, so that a
+    configuration it passes is one they accept. An application that runs in one
+    process is only warned, about settings ``run --topology processes`` would refuse.
+    """
+    from ._consumer import consumer_targets
+    from .config import ConfigurationError, unknown_subscriptions
+    from .supervisor import (
+        _check_proxy_port,
+        _env_positive_int,
+        derive_specs_from_config,
+        discover_module_names,
+    )
+
+    cfg = rt.config
+    assert cfg is not None and cfg.package is not None
+    unused = HealthCheck("workers", "ok", "one process runs every module", applies=False)
+    needed = cfg.topology == "processes"
+    if not needed and not (cfg.workers or cfg.own_process):
+        return unused
+    names = discover_module_names(cfg.package, cfg.contracts_module)
+    if needed and not names:
+        return HealthCheck(
+            "workers", "error", "there is no module to run, so `modulith run` does not start"
+        )
+
+    problems: list[str] = []
+
+    def attempt(start: Callable[[], object], prefix: str = "") -> None:
+        try:
+            start()
+        except ConfigurationError as exc:
+            problems.append(f"{prefix}{exc}")
+
+    config = {"package": cfg.package, "modules": names, "worker_port_base": cfg.worker_port_base}
+    workers, own_process = {"workers": dict(cfg.workers)}, {"own_process": list(cfg.own_process)}
+    # Apart first, so that a wrong name in each is reported in one go.
+    attempt(lambda: derive_specs_from_config({**config, **workers}))
+    attempt(lambda: derive_specs_from_config({**config, **own_process}))
+    if needed:
+        for variable in ("MODULITH_PROXY_MAX_BODY_BYTES", "MODULITH_PROXY_MAX_CONNECTIONS"):
+            attempt(partial(_env_positive_int, variable, 1))
+        problems += unknown_subscriptions(cfg, names)
+        for name in names:
+            bus = rt.module_bus(rt.event_bus, f"{cfg.package}.{name}")
+            attempt(
+                partial(consumer_targets, bus, cfg, name), f"the worker of {name!r} cannot start: "
+            )
+    if problems:
+        summary = problems[0] if len(problems) == 1 else f"{len(problems)} wrong settings"
+        return HealthCheck(
+            "workers",
+            "error" if needed else "warn",
+            summary if needed else f"`modulith run --topology processes` would refuse: {summary}",
+            problems if len(problems) > 1 else [],
+        )
+    if not needed:
+        return unused
+
+    specs = derive_specs_from_config({**config, **workers, **own_process})
+    listed = ", ".join(
+        spec.module_name.replace(",", " + ")
+        + (f" x{spec.worker_count}" if spec.worker_count > 1 else "")
+        for spec in specs
+    )
+    total = sum(spec.worker_count for spec in specs)
+    summary = f"{total} process{'' if total == 1 else 'es'}: {listed}"
+    try:
+        _check_proxy_port(specs, _DEFAULT_RUN_PORT)
+    except ConfigurationError as exc:
+        return HealthCheck(
+            "workers", "warn", f"`modulith run` without --port does not start: {exc}"
+        )
+    if cfg.subscriptions and cfg.subscription_source != "config":
+        return HealthCheck(
+            "workers",
+            "warn",
+            f"{summary}; [tool.modulith.subscriptions] is not read, because "
+            f"subscription_source is {cfg.subscription_source!r}",
+            fix='set subscription_source = "config" in [tool.modulith], or delete the table',
+        )
+    return HealthCheck("workers", "ok", summary)
+
+
+def _check_broker_connection(rt: Runtime) -> HealthCheck:
+    """Whether the configured broker is installed and answers, in ``_BROKER_TIMEOUT``."""
+    from .config import broker_name_advice
+
+    name = "broker connection"
+    cfg = rt.config
+    if cfg is None or cfg.broker == "memory":
+        return HealthCheck(name, "ok", "events stay in the one process", applies=False)
+    # One process sends nothing to a broker, so a broken one stops nothing yet.
+    needed = cfg.topology == "processes"
+    failed = "error" if needed else "warn"
+    unused = "" if needed else " (unused while topology is 'single')"
+
+    registry = rt.broker_registry
+    if registry is None or cfg.broker not in registry.schemes():
+        return HealthCheck(
+            name,
+            failed,
+            f"nothing installed provides broker = {cfg.broker!r}{unused}",
+            [broker_name_advice(cfg.broker)],
+            fix="correct [tool.modulith] broker (MODULITH_BROKER), or install the plugin that "
+            "provides it",
+        )
+    consumers = rt.consumer_registry
+    if needed and (consumers is None or cfg.broker not in consumers.schemes()):
+        return HealthCheck(
+            name,
+            failed,
+            f"the plugin of broker = {cfg.broker!r} can send events and not receive them, so a "
+            "worker with a listener does not start",
+        )
+    broker: Any = registry.get(cfg.broker)
+    where = getattr(broker, "store_location", None) or "the server"
+    fix = (
+        "start it, or correct the URL: [tool.modulith.broker_options] url, or "
+        f"{'REDIS_URL or ' if cfg.broker == 'redis-streams' else ''}MODULITH_BROKER_URL"
+    )
+    try:
+        if cfg.broker == "database":
+            missing = _missing_sqlite_file(broker._engine.url)
+            if missing is not None and not missing.parent.is_dir():
+                return HealthCheck(
+                    name, failed, f"the directory of {where} does not exist{unused}", fix=fix
+                )
+            if not _within(_BROKER_TIMEOUT, broker.has_schema(), broker._engine.dispose):
+                where += "; its tables are created when a worker starts"
+        elif cfg.broker == "redis-streams":
+            _within(_BROKER_TIMEOUT, broker._client.ping(), broker._client.aclose)
+        elif cfg.broker != "shm":  # whose store the bootstrap opened
+            return HealthCheck(
+                name, "ok", f"{cfg.broker!r} is installed; modupy cannot test its connection"
+            )
+    except TimeoutError:
+        return HealthCheck(
+            name, failed, f"{where} did not answer within {_BROKER_TIMEOUT:g} s{unused}", fix=fix
+        )
+    except Exception as exc:
+        failure = store_failure(cfg.broker, broker, exc)
+        if failure is None:
+            raise
+        return HealthCheck(name, failed, f"{failure}{unused}", fix=fix)
+    verb = "keeps its events in" if cfg.broker == "shm" else "answers at"
+    return HealthCheck(name, "ok", f"{cfg.broker} {verb} {where}{unused}")
+
+
+# ---------------------------------------------------------------------------
+# Is it healthy?
 # ---------------------------------------------------------------------------
 
 
@@ -147,7 +512,7 @@ def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
     from .types import ViolationSeverity
 
     if not rt.modules:
-        return HealthCheck("boundary health", "warn", "no modules found, so nothing was checked")
+        return HealthCheck("boundary health", "ok", "no modules found", applies=False)
     violations = collect_violations(rt.modules, rt.plugin_manager)
 
     errors = [v for v in violations if v.severity is ViolationSeverity.ERROR]
@@ -414,19 +779,56 @@ def _check_schema_drift(rt: Runtime) -> HealthCheck:
 
 def _check_outbox_health(rt: Runtime) -> HealthCheck:
     """Query the outbox for stuck or dead-lettered events."""
-    import asyncio
+    from .builtin import outbox
+    from .config import _merge_sources
 
     cfg = rt.config
     if cfg is None or cfg.outbox == "memory":
-        return HealthCheck("outbox health", "ok", "in-memory bus, no durable outbox")
+        if cfg is not None and cfg.outbox_url and not cfg.is_explicit("outbox"):
+            return HealthCheck(
+                "outbox health",
+                "warn",
+                "outbox_url is set, but outbox is not: events are delivered in memory and "
+                "none is saved",
+                fix='set outbox = "postgres" in [tool.modulith] (or MODULITH_OUTBOX=postgres), '
+                'or outbox = "memory" to keep it off',
+            )
+        return HealthCheck(
+            "outbox health", "ok", "the outbox is off: events are delivered in memory, not saved"
+        )
 
-    from .builtin import outbox
-
+    set_url = (
+        "set outbox_url in [tool.modulith], or MODULITH_OUTBOX_URL, to the async SQLAlchemy URL "
+        "of your database"
+    )
     if outbox._store is None:
+        if cfg.topology == "processes":
+            return HealthCheck(
+                "outbox health",
+                "error",
+                f"outbox is {cfg.outbox!r} and no outbox_url is set, so no worker starts: a "
+                "worker does not run your main file",
+                fix=set_url,
+            )
         return HealthCheck(
             "outbox health",
             "warn",
-            f"outbox configured as {cfg.outbox!r} but no store is wired",
+            f"outbox is {cfg.outbox!r} and no outbox_url is set, so its database was not "
+            "checked: doctor does not run your main file",
+            fix=set_url,
+        )
+    # An application's own store may be on another database than outbox_url.
+    built = outbox._owned_resources is not None and bool(cfg.outbox_url)
+    where = f"the outbox database {masked_url(cfg.outbox_url)}" if built else "the outbox database"
+    fix = "start it, or correct outbox_url (MODULITH_OUTBOX_URL)" if built else "start it"
+    missing = _missing_sqlite_file(cfg.outbox_url) if built else None
+    if missing is not None:
+        there = missing.parent.is_dir()
+        return HealthCheck(
+            "outbox health",
+            "error",
+            f"{where} does not exist yet" if there else f"the directory of {where} does not exist",
+            fix="modulith migrate" if there else "create it, or correct outbox_url",
         )
 
     # status() reports UNBOUNDED counts (via the store's count_open /
@@ -434,23 +836,47 @@ def _check_outbox_health(rt: Runtime) -> HealthCheck:
     # so a real backlog (50k stuck rows) shows its true size here.
     # Bounded by a timeout: an unresponsive store (network partition, stalled
     # connection pool) must not hang `doctor` forever.
+    store = outbox._store
     try:
-        counts = asyncio.run(asyncio.wait_for(outbox.status(), timeout=_OUTBOX_HEALTH_TIMEOUT))
+        counts = _within(
+            _OUTBOX_HEALTH_TIMEOUT,
+            outbox.status(),
+            outbox.shutdown if built else _nothing_to_close,
+        )
     except TimeoutError:
         return HealthCheck(
             "outbox health",
             "error",
-            f"outbox status query timed out after {_OUTBOX_HEALTH_TIMEOUT}s",
+            f"{where} did not answer: the query timed out after {_OUTBOX_HEALTH_TIMEOUT:g} s",
+            fix=fix,
+        )
+    except Exception as exc:
+        advice = getattr(store, "missing_schema_advice", lambda exc: None)(exc)
+        if advice:
+            return HealthCheck("outbox health", "error", advice)
+        if not is_store_error(exc):
+            raise
+        reason = error_text(exc).splitlines()[0]
+        return HealthCheck("outbox health", "error", f"cannot use {where}: {reason}", fix=fix)
+    if cfg.topology != "processes" and _merge_sources({})[0].get("auto_discover") is False:
+        return HealthCheck(
+            "outbox health",
+            "warn",
+            f"{where} answers, but auto_discover = false keeps the application from using it "
+            "unless your main file calls outbox.configure()",
+            fix="remove auto_discover = false (MODULITH_AUTO_DISCOVER)",
         )
     dead = counts["dead_lettered"]
     incomplete = counts["incomplete"]
     summary = f"{incomplete} incomplete, {counts['completed']} completed, {dead} dead-lettered"
+    list_dead = "modulith outbox dead-letter --list" if dead else ""
     if dead > _DEAD_LETTER_ERROR_THRESHOLD:
         return HealthCheck(
             "outbox health",
             "error",
             summary,
             [f"dead-letter backlog exceeds {_DEAD_LETTER_ERROR_THRESHOLD}"],
+            fix=list_dead,
         )
     if dead > 0 or incomplete > _INCOMPLETE_BACKLOG_THRESHOLD:
         details: list[str] = []
@@ -458,7 +884,7 @@ def _check_outbox_health(rt: Runtime) -> HealthCheck:
             details.append(
                 f"{incomplete} incomplete publications — the retry loop may be falling behind"
             )
-        return HealthCheck("outbox health", "warn", summary, details)
+        return HealthCheck("outbox health", "warn", summary, details, fix=list_dead)
     return HealthCheck("outbox health", "ok", summary)
 
 
@@ -510,7 +936,9 @@ def _check_shm_notifier(rt: Runtime) -> HealthCheck:
     """
     registry = rt.broker_registry
     if registry is None:
-        return HealthCheck("shm notifier", "ok", "no broker registry (single-process)")
+        return HealthCheck(
+            "shm notifier", "ok", "no broker registry (single-process)", applies=False
+        )
 
     attached = 0
     detached: list[str] = []
@@ -529,7 +957,7 @@ def _check_shm_notifier(rt: Runtime) -> HealthCheck:
 
     if not detached:
         if attached == 0:
-            return HealthCheck("shm notifier", "ok", "no shm broker registered")
+            return HealthCheck("shm notifier", "ok", "no shm broker registered", applies=False)
         return HealthCheck("shm notifier", "ok", f"{attached} hint ring(s) attached")
     return HealthCheck(
         "shm notifier",
@@ -559,7 +987,9 @@ def _check_actuator_token(rt: Runtime) -> HealthCheck:
     """
     cfg = rt.config
     if cfg is None or cfg.topology != "processes":
-        return HealthCheck("actuator token", "ok", "single-process topology, no actuator proxy")
+        return HealthCheck(
+            "actuator token", "ok", "single-process topology, no actuator proxy", applies=False
+        )
 
     mode = cfg.actuator_mode
     if mode in ("disabled", "open"):
@@ -567,29 +997,32 @@ def _check_actuator_token(rt: Runtime) -> HealthCheck:
 
     token = os.environ.get("MODULITH_ACTUATOR_TOKEN") or None
     if token:
-        return HealthCheck("actuator token", "ok", f"actuator_mode={mode!r}, token configured")
+        return HealthCheck(
+            "actuator token", "ok", f"MODULITH_ACTUATOR_TOKEN is set (actuator_mode={mode!r})"
+        )
 
     if mode == "token":
         return HealthCheck(
             "actuator token",
             "error",
-            "actuator_mode='token' with no MODULITH_ACTUATOR_TOKEN configured — "
-            "modulith run --topology processes will refuse to start (ConfigurationError)",
+            "actuator_mode='token' with no MODULITH_ACTUATOR_TOKEN set: "
+            "`modulith run` will refuse to start",
+            fix="set MODULITH_ACTUATOR_TOKEN to a secret of your own",
         )
 
     # "auto"
     return HealthCheck(
         "actuator token",
         "warn",
-        "actuator_mode='auto' with no MODULITH_ACTUATOR_TOKEN configured — "
-        "/_modulith/* is left UNMOUNTED (404) when production=True or the proxy "
-        "binds a non-loopback host; 'modulith run' binds 0.0.0.0 by default",
+        "MODULITH_ACTUATOR_TOKEN is not set, so `modulith run`, which listens on 0.0.0.0, "
+        "leaves the health endpoints UNMOUNTED",
         [
-            "k8s liveness/readiness probes on those paths will fail. Known limit: "
-            "doctor only sees pyproject/env configuration, not 'modulith run "
-            "--topology/--host' flags. Set MODULITH_ACTUATOR_TOKEN, or "
-            "actuator_mode='open' to serve it unauthenticated."
+            "/_modulith/health and the other operational endpoints then answer 404, and a "
+            "Kubernetes probe on them fails. Without a token they are served only on a loopback "
+            "address (--host 127.0.0.1), outside production."
         ],
+        fix="set MODULITH_ACTUATOR_TOKEN to a secret of your own, or actuator_mode = "
+        '"open" in [tool.modulith] to serve them to anyone',
     )
 
 
@@ -644,7 +1077,7 @@ def _check_single_host_broker(rt: Runtime) -> HealthCheck:
     """
     cfg = rt.config
     if cfg is None or cfg.topology != "processes":
-        return HealthCheck("single-host broker", "ok", "single-process topology")
+        return HealthCheck("single-host broker", "ok", "single-process topology", applies=False)
 
     local = cfg.broker == "shm"
     if not local and cfg.broker == "database":
@@ -660,11 +1093,8 @@ def _check_single_host_broker(rt: Runtime) -> HealthCheck:
         return HealthCheck(
             "single-host broker",
             "ok",
-            f"broker={cfg.broker!r}, no container runtime detected",
-            [
-                f"Markerless cgroup-v2/rootless deployments can set "
-                f"{_CONTAINER_RUNTIME_ENV}=kubernetes or docker."
-            ],
+            f"{cfg.broker} works on one host only, and no container runtime was detected "
+            f"({_CONTAINER_RUNTIME_ENV}=kubernetes or docker says there is one)",
         )
 
     detail = (
@@ -689,9 +1119,15 @@ def _check_single_host_broker(rt: Runtime) -> HealthCheck:
 # ---------------------------------------------------------------------------
 
 
-async def _redis_backlog(client: Any, prefix: str) -> int:
+async def _redis_backlog(
+    client: Any, prefix: str, is_own_event: Callable[[str], bool]
+) -> tuple[int, str]:
     """Return the worst per-stream (pending + lag) backlog across the
-    broker's own streams, ignoring its dead-letter streams.
+    broker's own streams, ignoring its dead-letter streams, and its stream.
+
+    Another application's prefix may extend this one's (``shop`` and
+    ``shop.eu``), and a stream's name does not say where the prefix ends, so
+    the event type of its newest entry decides whose stream it is.
 
     Not XINFO STREAM's ``length``: a healthy MAXLEN-bounded stream sits at
     ~max_stream_len permanently, so that would flag every busy deployment.
@@ -699,19 +1135,39 @@ async def _redis_backlog(client: Any, prefix: str) -> int:
     undelivered (server-side lag) entries against the configured cap — the
     entries actually at risk of being trimmed before they're processed.
     """
-    backlog = 0
-    async for raw_key in client.scan_iter(match=f"{prefix}.*", _type="STREAM"):
+    from .adapters.redis_broker import _glob_escape
+
+    worst = (0, "")
+    async for raw_key in client.scan_iter(match=f"{_glob_escape(prefix)}.*", _type="STREAM"):
         key = raw_key.decode() if isinstance(raw_key, bytes) else raw_key
         if key.endswith(".dead"):
             continue  # bounded independently (dlq_max_stream_len); expected to run near cap
-        for group in await client.xinfo_groups(key):
-            pending = group.get("pending") or 0
-            lag = group.get("lag") or 0
-            backlog = max(backlog, pending + lag)
-    return backlog
+        backlog = max(
+            (
+                (group.get("pending") or 0) + (group.get("lag") or 0)
+                for group in await client.xinfo_groups(key)
+            ),
+            default=0,
+        )
+        if backlog <= worst[0]:
+            continue
+        newest = await client.xrevrange(key, count=1)
+        event_type = newest[0][1].get(b"h:event_type", b"").decode() if newest else ""
+        if is_own_event(event_type):
+            worst = (backlog, key)
+    return worst
 
 
-def _check_redis_retention(rt: Runtime) -> HealthCheck:
+def _is_own_event(rt: Runtime, event_type: str) -> bool:
+    """Whether this application publishes or consumes ``event_type``."""
+    bus, package = rt.event_bus, rt.config.package if rt.config is not None else None
+    return event_type.startswith(f"{package}.") or any(
+        event_type == f"{consumed.__module__}.{consumed.__qualname__}"
+        for consumed in (bus.registered_event_types() if bus is not None else ())
+    )
+
+
+def _check_redis_retention(rt: Runtime, *, live: bool = True) -> HealthCheck:
     """Warn when a redis-streams broker's retention window is undersized,
     then (if a client is available) tighten that verdict with a live query.
 
@@ -720,11 +1176,12 @@ def _check_redis_retention(rt: Runtime) -> HealthCheck:
     backlog and escalates to warn/error as it approaches the cap — bounded
     by a timeout so an unresponsive server can't hang `doctor` forever, and
     any exception (including "no server reachable") falls back to the
-    static verdict alone rather than failing the check.
+    static verdict alone rather than failing the check. ``live=False`` skips
+    the query, for a server that already did not answer.
     """
     cfg = rt.config
     if cfg is None or cfg.broker != "redis-streams":
-        return HealthCheck("redis retention", "ok", "broker is not redis-streams")
+        return HealthCheck("redis retention", "ok", "broker is not redis-streams", applies=False)
 
     registry = rt.broker_registry
     broker = registry.get("redis-streams") if registry is not None else None
@@ -750,12 +1207,12 @@ def _check_redis_retention(rt: Runtime) -> HealthCheck:
 
     client = getattr(broker, "_client", None)
     prefix = getattr(broker, "_stream_prefix", None)
-    if client is not None and prefix is not None:
-        import asyncio
-
+    if live and client is not None and prefix is not None:
         try:
-            backlog = asyncio.run(
-                asyncio.wait_for(_redis_backlog(client, prefix), timeout=_REDIS_BACKLOG_TIMEOUT)
+            backlog, stream = _within(
+                _REDIS_BACKLOG_TIMEOUT,
+                _redis_backlog(client, prefix, partial(_is_own_event, rt)),
+                client.aclose,
             )
         except Exception as exc:
             details.append(f"live backlog check skipped: {str(exc) or type(exc).__name__}")
@@ -764,14 +1221,15 @@ def _check_redis_retention(rt: Runtime) -> HealthCheck:
             if ratio >= _REDIS_BACKLOG_ERROR_RATIO:
                 status = "error"
                 details.append(
-                    f"live backlog is {ratio:.0%} of max_stream_len={maxlen} "
-                    f"({backlog} pending+lag) — entries are at imminent risk of being trimmed"
+                    f"live backlog is {ratio:.0%} of max_stream_len={maxlen} ({backlog} "
+                    f"pending+lag in {stream}) — entries are at imminent risk of being trimmed"
                 )
             elif ratio >= _REDIS_BACKLOG_WARN_RATIO:
                 if status != "error":
                     status = "warn"
                 details.append(
-                    f"live backlog is {ratio:.0%} of max_stream_len={maxlen} ({backlog} pending+lag)"
+                    f"live backlog is {ratio:.0%} of max_stream_len={maxlen} ({backlog} "
+                    f"pending+lag in {stream})"
                 )
 
     return HealthCheck("redis retention", status, summary, details)
@@ -785,15 +1243,59 @@ def _check_redis_retention(rt: Runtime) -> HealthCheck:
 _STATUS_ICON = {"ok": "✓", "warn": "⚠", "error": "✗"}
 
 
-def render_report(report: HealthReport) -> str:
-    """Render a HealthReport as plain terminal output (icons + details)."""
-    lines = ["modulith doctor", ""]
-    for check in report.checks:
-        icon = _STATUS_ICON.get(check.status, "?")
-        lines.append(f"{icon} {check.name} — {check.summary}")
-        lines.extend(f"    {detail}" for detail in check.details)
-    lines.append("")
-    lines.append(f"overall: {report.overall_status}")
+def render_report(report: HealthReport, *, width: int | None = None) -> str:
+    """Render a HealthReport for a terminal: the problems, then what is fine.
+
+    With ``width``, longer lines are wrapped under the check they belong to.
+    """
+
+    def write(text: str, first: str = "    ", rest: str = "    ") -> None:
+        for line in text.splitlines():
+            lines.extend(
+                textwrap.wrap(
+                    line,
+                    width,
+                    initial_indent=first,
+                    subsequent_indent=rest,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                if width
+                else [first + line]
+            )
+            first = rest
+
+    def write_check(check: HealthCheck) -> None:
+        write(f"{check.name} — {check.summary}", f"{_STATUS_ICON.get(check.status, '?')} ")
+        for detail in check.details:
+            write(detail)
+        if check.fix:
+            write(check.fix, "    → ", "      ")
+
+    app = report.application
+    settings = ", ".join(
+        f"{key} {app[key]}" for key in ("topology", "broker", "outbox") if key in app
+    )
+    lines = ["modulith doctor" + (f" — {app['package']} ({settings})" if app else ""), ""]
+    applying = [check for check in report.checks if check.applies]
+    errors = [check for check in applying if check.status == "error"]
+    warnings = [check for check in applying if check.status == "warn"]
+    for check in (*errors, *warnings):
+        write_check(check)
+    if (errors or warnings) and len(errors) + len(warnings) < len(report.checks):
+        lines.append("")
+    for check in applying:
+        if check.status == "ok":
+            write_check(check)
+    skipped = ", ".join(check.name for check in report.checks if not check.applies)
+    if skipped:
+        write(f"- not checked, does not apply here: {skipped}", "", "  ")
+    counts = ", ".join(
+        _count(len(found), noun)
+        for found, noun in ((errors, "error"), (warnings, "warning"))
+        if found
+    )
+    lines += ["", f"overall: {report.overall_status}" + (f" ({counts})" if counts else "")]
     return "\n".join(lines) + "\n"
 
 
@@ -802,4 +1304,5 @@ __all__ = [
     "HealthReport",
     "render_report",
     "run_doctor",
+    "startup_warnings",
 ]

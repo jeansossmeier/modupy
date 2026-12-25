@@ -80,32 +80,39 @@ Every command that bootstraps the app applies the first two, so `modulith info` 
 
 ```bash
 $ modulith doctor
-modulith doctor
+modulith doctor — myapp (topology single, broker memory, outbox postgres)
 
+⚠ outbox health — 0 incomplete, 3 completed, 1 dead-lettered
+    → modulith outbox dead-letter --list
+
+✓ configuration — read from /srv/myapp/pyproject.toml, MODULITH_OUTBOX_URL
+✓ modules — 4 found: contracts, inventory, orders, payments
 ✓ boundary health — 0 violation(s)
+✓ listener registration — no manifests declared
 ✓ process-split readiness — 100% of cross-module interactions via events — microservice-ready
 ✓ schema drift — 2 event schema(s) stable
-⚠ outbox health — 0 incomplete, 3 completed, 1 dead-lettered
-✓ listener registration — no manifests declared
-✓ shm notifier — no shm broker registered
-✓ actuator token — single-process topology, no actuator proxy
-✓ single-host broker — single-process topology
-✓ redis retention — broker is not redis-streams
+- not checked, does not apply here: workers, broker connection, shm notifier, actuator token, single-host broker, redis retention
 
-overall: warn
+overall: warn (1 warning)
 ```
 
+- **Order:** errors, then warnings, then what is fine. The line starting with `→` is what to type or change.
 - **Exit code:** 1 when any check is an error (`✗`), 0 otherwise. Warnings (`⚠`) are printed and pass. 2 is an internal failure.
+- **For a script:** `modulith doctor --json` prints one JSON document with the same exit code: [cli.md](cli.md).
 - **It reads `pyproject.toml` and the environment, not the flags of `modulith run`.** To have it check a process-topology deployment that is selected only by `--topology processes`, run `MODULITH_TOPOLOGY=processes modulith doctor`.
 - It imports your modules, so run it where the app's dependencies are installed. It still runs under `strict_boundaries = true`.
-- `--baseline PATH` names the ratchet baseline for the first check (default `.modulith-baseline.json`).
+- `--baseline PATH` names the ratchet baseline for `boundary health` (default `.modulith-baseline.json`).
 
 | Check | ok | warn | error |
 |---|---|---|---|
+| `configuration` | names the file and the variables the settings came from, and any name that may belong to a plugin | a misspelled or unused name in `[tool.modulith]` or among the `MODULITH_*` variables, with the nearest valid one | never: a wrong value stops the command |
+| `modules` | lists the modules | none found, or modupy logged a warning while it imported one | never: a module that does not import stops the command |
+| `workers` (process topology) | lists the worker processes | `modulith run` would refuse its default port 8000; or a `[tool.modulith.subscriptions]` table that `subscription_source` leaves unread; or, in one process, a name in `workers` or `own_process` that is not a module | `modulith run` would refuse the configuration, or a worker could not start with it: a name that is not a module, a target for another broker |
+| `broker connection` | the broker answered; for a broker from a plugin, that it is installed | in one process, which sends nothing to it: the same as an error | no installed adapter provides `broker`, or it did not answer within 5 s |
 | `boundary health` | no violation | only warnings; or errors that are all in the baseline file | an error-level violation that is not in the baseline. Fix with [modules-and-contracts.md](modules-and-contracts.md) |
 | `process-split readiness` | at least 80% of cross-module interactions are `publish()` calls rather than direct imports of another module | under 80%, or a shared table when no import or event links the modules; the details name the modules | never |
 | `schema drift` | event fields unchanged since the last run | an event's fields changed or an event was removed: plan a compatible rollout | the cache file is corrupt |
-| `outbox health` | no dead letter, at most 1,000 incomplete | a dead letter, more than 1,000 incomplete, or a durable outbox with no store bound | more than 100 dead letters, or no answer in 10 s. See [outbox.md](outbox.md) |
+| `outbox health` | no dead letter, at most 1,000 incomplete | a dead letter; more than 1,000 incomplete; an `outbox_url` with no `outbox`, which saves nothing; or, in one process, an `outbox` with no `outbox_url` | more than 100 dead letters; missing tables (`modulith migrate`); no answer in 5 s; or, under the process topology, no `outbox_url`, without which no worker starts. See [outbox.md](outbox.md) |
 | `listener registration` | every listener a manifest declares is registered | never | a declared listener was not registered, usually because its file is not imported |
 | `shm notifier` | the `shm` broker's notification file is attached | not attached: delivery still works, more slowly. Stop every worker and delete the file it names | never |
 | `actuator token` | single process, or mode `open`/`disabled`, or a token is set | `actuator_mode = "auto"` and no token: `/_modulith/*` will not be mounted on `0.0.0.0` | `actuator_mode = "token"` and no token: `modulith run` will refuse to start |
@@ -116,7 +123,8 @@ Side effects to know:
 
 - `schema drift` keeps a local cache, `.modulith-schemas.json`, in the working directory. The first run there records the events and reports nothing; each later run reports a change once and then updates the file. Add the file to `.gitignore`. On a fresh checkout, as in CI, this check therefore never reports drift.
 - A check that raises is reported as an error for that check; the others still run.
-- The Redis check queries the server when it can reach one and falls back to the configured values when it cannot. With a durable outbox, `outbox health` queries the outbox store, so an unreachable outbox database is an error. `doctor` does not otherwise test that a broker or database is reachable.
+- It connects to the broker and to the outbox database, gives up on each after 5 seconds, and prints their URLs without passwords. It creates no table and no database file.
+- `redis retention` counts the backlog of this application's streams only, also when another application's `stream_prefix` starts with this one's.
 
 Run it after any change to configuration, the outbox, brokers or the topology, and in CI next to `modulith verify`.
 

@@ -623,7 +623,7 @@ The rest of the app keeps publishing the same events through the broker, and the
 ```bash
 modulith k8s-manifest --image myapp:1.0.0   # a Deployment and a Service per module, plus one Ingress
 modulith openapi --output openapi.json      # one OpenAPI spec covering every module
-modulith doctor                             # architecture and operations health checks
+modulith doctor                             # what is wrong with the setup, and how to fix it
 ```
 
 `k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines).
@@ -675,7 +675,7 @@ Every single-value setting under `[tool.modulith]` can also come from an environ
 | `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module | CI, and AI agents |
 | `modulith info` | shows the detected package, modules and settings | finding your way |
 | `modulith docs` | writes Mermaid diagrams of your modules to `docs/modulith` | onboarding |
-| `modulith doctor` | reports architecture and operations health | reviews and incidents |
+| `modulith doctor` | says whether `modulith run` can start with this configuration, whether the broker and the outbox database answer, and how healthy the boundaries and events are; `--json` for scripts | before a deploy, in reviews and incidents |
 | `modulith migrate` | creates the outbox and database-broker tables | deploying |
 | `modulith outbox status` | counts incomplete, completed and dead-lettered events | operations |
 | `modulith outbox failing` | lists events that are failing but not yet dead-lettered, with their last error and next retry time | incidents |

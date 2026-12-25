@@ -292,14 +292,18 @@ The `outbox health` line, from the same counts as `outbox status`:
 
 | Line | Status | Meaning |
 |---|---|---|
-| `in-memory bus, no durable outbox` | ok | `outbox = "memory"` |
+| `the outbox is off: events are delivered in memory, not saved` | ok | `outbox` is `"memory"` or unset |
+| `outbox_url is set, but outbox is not` | warn | nothing is saved: set `outbox = "postgres"` |
 | `N incomplete, N completed, N dead-lettered` | ok | no dead letter, at most 1,000 incomplete |
 | the same, with at least one dead letter or more than 1,000 incomplete | warn | something needs replaying, or delivery is falling behind |
 | the same, with more than 100 dead letters | error | `doctor` exits 1 |
-| `outbox configured as 'postgres' but no store is wired` | warn | `outbox_url` is missing |
-| `outbox status query timed out after 10.0s` | error | the database did not answer |
+| `outbox is 'postgres' and no outbox_url is set` | warn; error under the process topology | workers do not start; in one process, only a store your `main.py` binds saves events, and `doctor` cannot see it |
+| `... answers, but auto_discover = false keeps the application from using it` | warn | call `outbox.configure()` in `main.py`, or remove `auto_discover = false` |
+| `the outbox tables in ... are missing or from an older version`, or `the outbox database ... does not exist yet` | error | run `modulith migrate` |
+| `cannot use the outbox database ...` | error | the reason follows: refused connection, wrong password, unknown database |
+| `... did not answer: the query timed out after 5 s` | error | the database is unreachable from here |
 
-Run `modulith doctor` after any change to outbox settings. All nine checks are in [deployment.md](deployment.md).
+Run `modulith doctor` after any change to outbox settings. All its checks are in [deployment.md](deployment.md).
 
 ## Mistakes that look right
 

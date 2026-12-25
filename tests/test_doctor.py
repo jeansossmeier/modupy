@@ -1425,14 +1425,21 @@ def test_redis_retention_warns_for_low_maxlen(make_fake_app) -> None:
 
 
 class _FakeRedisScanClient:
-    """A minimal async Redis double exposing only the two commands the live
-    backlog check issues: SCAN (via ``scan_iter``) to enumerate streams, and
-    XINFO GROUPS per stream for pending/lag counts. Mirrors the hand-rolled
-    ``FakeRedis`` convention in test_redis_broker.py rather than depending on
-    the (not installed) ``fakeredis`` package."""
+    """A minimal async Redis double exposing only the commands the doctor
+    issues: PING, SCAN (via ``scan_iter``) to enumerate streams, XINFO GROUPS
+    per stream for pending/lag counts and XREVRANGE for its newest entry, always
+    an event of the fake app. Mirrors the hand-rolled ``FakeRedis`` convention
+    in test_redis_broker.py rather than depending on the (not installed)
+    ``fakeredis`` package."""
 
     def __init__(self, streams: dict[str, list[dict]]) -> None:
         self._streams = streams
+
+    async def ping(self) -> bool:
+        return True
+
+    async def xrevrange(self, key: str, count: int) -> list[tuple[bytes, dict[bytes, bytes]]]:
+        return [(b"1-0", {b"h:event_type": b"fakeapp.orders.OrderPlaced"})]
 
     async def scan_iter(self, *, match: str, _type: str = "STREAM"):
         for key in self._streams:
@@ -1447,7 +1454,10 @@ class _FakeRedisScanClient:
 
 
 class _RaisingRedisClient:
-    """Simulates a connection failure on the very first Redis command."""
+    """Simulates a connection lost after the PING."""
+
+    async def ping(self) -> bool:
+        return True
 
     async def scan_iter(self, *, match: str, _type: str = "STREAM"):
         raise ConnectionError("connection refused")
@@ -1458,7 +1468,10 @@ class _RaisingRedisClient:
 
 
 class _HangingRedisClient:
-    """Never answers: the first SCAN waits until the doctor's timeout cancels it."""
+    """Answers PING only: the first SCAN waits until the doctor's timeout cancels it."""
+
+    async def ping(self) -> bool:
+        return True
 
     async def scan_iter(self, *, match: str, _type: str = "STREAM"):
         await asyncio.sleep(10)

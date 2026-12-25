@@ -1279,8 +1279,10 @@ every publisher, so it isn't cross-validated at bootstrap.
 
 The `modulith audit` and `modulith doctor` commands read the same model:
 `audit` analyzes an existing codebase for migration readiness; `doctor` runs
-operational + architectural health checks (outbox health, boundary health,
-split-readiness) with 80%/95% thresholds.
+operational + architectural health checks: whether `modulith run` could start with
+the resolved configuration (through the supervisor's and the consumers' own code),
+whether the broker and the outbox database answer, outbox and boundary health, and
+split-readiness with 80%/95% thresholds.
 
 ---
 

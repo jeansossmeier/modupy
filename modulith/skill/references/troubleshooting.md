@@ -8,7 +8,7 @@ Find the symptom below, run the diagnostic command, match the message, apply the
 ```bash
 modulith info      # package, discovered modules, outbox, broker, topology
 modulith verify    # boundary violations
-modulith doctor    # the nine health checks; exit 1 on an error
+modulith doctor    # can it start, do broker and outbox answer, is it healthy; exit 1 on an error
 ```
 
 The same three facts appear in the startup log as `discovered 4 module(s): contracts, inventory, orders, payments` and `outbox=memory, broker=memory, topology=single`.
