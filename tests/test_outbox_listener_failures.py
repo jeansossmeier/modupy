@@ -300,7 +300,7 @@ async def test_a_broker_send_that_raises_cancelled_error_is_charged(engine: Asyn
     _runtime.broker_registry.register("closed", ClosedBroker())
     async with transaction(async_sessionmaker(engine)):
         route = await outbox.persist_broker_route(CardCharged(1), "closed://orders")
-    await outbox._guarded_sweep(timedelta(0))
+    await postgres_outbox._store_stack[-1].wait_for_dispatch()
     async with async_sessionmaker(engine)() as session:
         row = await session.get(EventPublicationRow, route.id)
     assert row is not None

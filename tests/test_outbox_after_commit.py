@@ -94,7 +94,7 @@ async def engines() -> AsyncIterator[Callable[..., AsyncEngine]]:
 
 
 def _configure(engine: AsyncEngine, **settings: Any) -> PostgresPublicationStore:
-    """An outbox whose sweeps cannot deliver anything while a test runs."""
+    """An outbox whose retry loop sweeps when it starts, and not again during a test."""
     store = PostgresPublicationStore(engine)
     outbox.configure(
         store,
@@ -235,7 +235,7 @@ async def test_a_session_on_another_database_is_reported_once_with_both_names(
     )
     await _migrate(business)
     await _migrate(events)
-    store = _configure(engines(events), completion_mode=completion_mode)
+    store = _configure(engines(events), completion_mode=completion_mode, start_loop=False)
     for item_id in range(3):
         async with transaction(async_sessionmaker(engines(business))):
             await publish(ItemImported(item_id))
@@ -256,7 +256,7 @@ async def test_a_session_on_another_schema_is_reported_without_the_password(
     async with payments.begin() as conn:
         await conn.execute(text("CREATE SCHEMA payments"))
         await conn.run_sync(Base.metadata.create_all)
-    store = _configure(engines(postgres_url))
+    store = _configure(engines(postgres_url), start_loop=False)
     async with transaction(async_sessionmaker(payments)):
         await publish(ItemImported(1))
     await store.wait_for_dispatch()
@@ -275,7 +275,7 @@ async def test_two_spellings_of_one_database_are_not_reported(
     await _migrate(postgres_url)
     url = make_url(postgres_url)
     other = "localhost" if url.host == "127.0.0.1" else "127.0.0.1"
-    store = _configure(engines(postgres_url))
+    store = _configure(engines(postgres_url), start_loop=False)
     respelled = engines(url.set(host=other).render_as_string(hide_password=False))
     async with transaction(async_sessionmaker(respelled)):
         await publish(ItemImported(1))
