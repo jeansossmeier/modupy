@@ -352,6 +352,7 @@ class Runtime:
         # That store's serializer, whose allow-list each new local listener extends.
         self._outbox_serializer: JsonEventSerializer | None = None
         self._warned_missing_outbox_store = False
+        self._warned_no_event: set[type] = set()
         self._warned_unsaved: set[type] = set()
         self._warned_unroutable: set[str] = set()
 
@@ -781,6 +782,7 @@ class Runtime:
             self.ensure_bootstrapped(type(event))
             if never_started:
                 outbox._warn_once_of_a_late_start()
+        self._question_a_value_that_is_no_event(event, "publish")
         assert self._plugin_manager is not None  # for type-checker
         pm = self._plugin_manager
 
@@ -831,6 +833,40 @@ class Runtime:
 
         self._warn_once_if_not_saved(event)
         await self._dispatch_with_hooks(event)
+
+    def _question_a_value_that_is_no_event(self, event: Any, function: str) -> None:
+        """Report a value whose class is no event class and has no listener.
+
+        A builtin such as a dict is refused: no serializer sends one to another
+        process either. An object of the application's own class may be an event
+        that nobody marked and nothing listens to yet, so it is a warning, once
+        per class and only where no other process could take the event.
+        """
+        cls = type(event)
+        marks = ("__dataclass_fields__", "__modulith_event__", "__modulith_externalized__")
+        if any(hasattr(cls, mark) for mark in marks):
+            return
+        assert self._event_bus is not None and self._config is not None
+        if self._event_bus.listeners_for(cls):
+            return
+        if cls.__module__ == "builtins":
+            raise TypeError(
+                f"{function}() needs an event instance, got a value of type {cls.__name__!r}, "
+                "which no listener takes. Declare a class for the event with @event and "
+                "@dataclass(frozen=True), and publish an instance of it."
+            )
+        if self._config.topology != "single" or cls in self._warned_no_event:
+            return
+        self._warned_no_event.add(cls)
+        logger.warning(
+            "%s() got an instance of %s.%s, which is not an event class and has no listener, "
+            "so nobody received it. Publish an instance of an event class, with the values "
+            "copied into its fields. If this class is an event, mark it with @event; this "
+            "message is logged once per class.",
+            function,
+            cls.__module__,
+            cls.__qualname__,
+        )
 
     def _warn_once_if_not_saved(self, event: Any) -> None:
         """Warn when a publish that takes the direct path was probably meant
@@ -985,7 +1021,7 @@ class Runtime:
         from .serializers import JsonEventSerializer
 
         try:
-            return JsonEventSerializer().serialize(event)
+            return JsonEventSerializer()._encode(event)
         except Exception:
             logger.debug(
                 "could not serialize %s for hook publications; hooks receive "
@@ -1952,6 +1988,7 @@ class Runtime:
         self._remote_event_types = None
         self._consumer_built = False
         self._warned_missing_outbox_store = False
+        self._warned_no_event = set()
         self._warned_unsaved = set()
         self._warned_unroutable = set()
         if self._owned_outbox is not None:

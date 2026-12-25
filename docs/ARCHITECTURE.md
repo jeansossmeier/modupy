@@ -743,7 +743,8 @@ class.
 
 The annotations of an event class are its schema: they say what each JSON value
 is read back as. `JsonEventSerializer.serialize` reads its own bytes back before
-it returns them, so an event no listener could ever receive raises `TypeError`
+it returns them, and refuses a class defined inside a function, which no import
+can find again, so an event no listener could ever receive raises `TypeError`
 in the publisher, inside the transaction that would have stored it, instead of
 becoming a dead letter. An event that reads back as something else (a `datetime`
 under `Any` comes back as a `str`) is published, with one WARNING per field. In

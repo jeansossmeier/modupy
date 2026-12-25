@@ -1063,8 +1063,21 @@ class JsonEventSerializer:
         The event is rebuilt from the bytes, so its ``__init__`` and
         ``__post_init__`` run once more here. Raises ``TypeError`` naming the
         field when that fails, and logs one WARNING per field that comes back
-        as something other than what was published.
+        as something other than what was published. Raises ``TypeError`` too for
+        a class defined inside a function, which ``deserialize`` cannot import.
         """
+        data = self._encode(event)
+        cls = type(event)
+        if "<locals>" in cls.__qualname__:
+            raise TypeError(
+                f"cannot JSON-serialize {cls.__name__}: the class is defined inside a function "
+                f"({_event_type_name(cls)}), so nothing can import it to read the event back. "
+                "Move it to the top level of a module, such as the contracts package"
+            )
+        return data
+
+    def _encode(self, event: Any) -> bytes:
+        """``serialize``, also for a class that no reader could import."""
         cls = type(event)
         walk = _Walk()
         try:

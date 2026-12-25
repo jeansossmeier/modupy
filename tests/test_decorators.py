@@ -794,6 +794,91 @@ def test_publishing_none_is_an_error(sync: bool) -> None:
         publish_sync(None) if sync else asyncio.run(publish(None))
 
 
+@pytest.mark.parametrize("sync", [False, True], ids=["publish", "publish_sync"])
+@pytest.mark.parametrize("value", [{"order_id": 1}, "order-1", [1], 1, object()])
+def test_publishing_a_plain_value_that_no_listener_takes_is_an_error(
+    value: Any, sync: bool
+) -> None:
+    @listener
+    async def handler(evt: E) -> None: ...
+
+    name = "publish_sync" if sync else "publish"
+    with pytest.raises(TypeError) as excinfo:
+        publish_sync(value) if sync else asyncio.run(publish(value))
+
+    message = str(excinfo.value)
+    assert message.startswith(f"{name}() needs an event instance, got a value of type ")
+    assert type(value).__name__ in message
+    assert "@event" in message
+
+
+def test_a_listener_for_a_plain_type_keeps_receiving_it() -> None:
+    seen: list[dict[str, int]] = []
+
+    @listener
+    async def handler(evt: dict) -> None:  # type: ignore[type-arg]
+        seen.append(evt)
+
+    asyncio.run(publish({"order_id": 1}))
+
+    assert seen == [{"order_id": 1}]
+
+
+class OrderRow:
+    """What an application holds beside its events: an ORM row, a request body."""
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_publishing_an_object_of_a_class_that_is_no_event_warns_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @listener
+    async def handler(evt: E) -> None: ...
+
+    async def publish_twice() -> None:
+        await publish(OrderRow())
+        await publish(OrderRow())
+
+    asyncio.run(publish_twice())
+
+    (warning,) = _warnings(caplog)
+    assert f"{__name__}.OrderRow" in warning
+    assert "no listener" in warning and "@event" in warning
+
+
+@pytest.mark.parametrize("marked", [event, externalized, dataclass])
+def test_an_event_that_nothing_listens_to_yet_is_published_in_silence(
+    marked: Callable[[type], type], caplog: pytest.LogCaptureFixture
+) -> None:
+    @listener
+    async def handler(evt: E) -> None: ...
+
+    @marked
+    class OrderArchived: ...
+
+    asyncio.run(publish(OrderArchived()))
+
+    assert _warnings(caplog) == []
+
+
+def test_a_plain_class_with_a_listener_is_published_in_silence(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen: list[OrderRow] = []
+
+    @listener
+    async def handler(evt: OrderRow) -> None:
+        seen.append(evt)
+
+    asyncio.run(publish(OrderRow()))
+
+    assert len(seen) == 1
+    assert _warnings(caplog) == []
+
+
 # ---------------------------------------------------------------------------
 # Editor hovers
 # ---------------------------------------------------------------------------

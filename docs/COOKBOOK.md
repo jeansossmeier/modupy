@@ -44,7 +44,10 @@ to share and give the outbox reliable round-trip fidelity. Its fields may hold
 `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`,
 enums, other dataclasses, and lists, tuples, sets or dicts of these (annotated
 as such, or as `Sequence`, `Mapping` and the like): the outbox and the brokers
-store an event as JSON and read each field back by its annotation. A listener is a
+store an event as JSON and read each field back by its annotation. Define the
+class at the top level of a module: they find it again by its import path, so
+`publish()` raises `TypeError` when a class defined inside a function has to be
+stored or sent. A listener is a
 function whose first parameter is annotated with the event type it consumes.
 
 ```python

@@ -234,7 +234,8 @@ exactly the event types its listeners consume.
 
 Fields decode by their annotations, and `serialize` checks that they do: it
 reads its own bytes back before it returns them, which runs the event's
-`__init__` and `__post_init__` once more.
+`__init__` and `__post_init__` once more. It raises `TypeError` for a class
+defined inside a function, whose `event_type` no import can resolve.
 
 - An event that cannot be read back raises `TypeError` in the publisher. The
   message names the event class, the path to the value, its type and what to
@@ -385,7 +386,7 @@ from modulith import event, listener, publish, configure
 
 **`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)). A handler no publish could run is refused with a `TypeError` where it is decorated: an event class passed to the decorator, a method decorated in its class body, a `yield`, a second required parameter, or an annotation that names no single event class (`Any`, `object`, a union, a name imported only under `if TYPE_CHECKING:`).
 
-**`publish(event)`** — async. Dispatches to all registered listeners. A class or `None` in place of an event instance raises `TypeError`.
+**`publish(event)`** — async. Dispatches to all registered listeners. A class, `None`, or a builtin value such as a dict that no listener takes raises `TypeError` in place of an event instance; an object of another class that is no dataclass, carries no `@event` and has no listener logs one warning per class.
 
 **`configure(**kwargs)`** — overrides defaults before bootstrap. Most users never call it.
 
