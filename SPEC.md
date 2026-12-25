@@ -391,9 +391,9 @@ from modulith import event, listener, publish, configure
 
 Applications adopting the process-per-module topology (Part IX) use a fifth name:
 
-**`@externalized`** — marks an event as *externalized*: routed to the configured
-broker so workers in other processes can consume it, even when it also has local
-listeners (fan-out). The publishing module's own listeners run once, in the
+**`@externalized`** — marks an event as *externalized*: always routed to the
+configured broker, even when nothing outside the publishing process is known to
+consume it. The publishing module's own listeners run once, in the
 publishing process: the broker copy names that module in a `publisher_module`
 header, and consumers skip its listeners.
 `@externalized(target="scheme:destination")` overrides the destination per event; a subclass inherits it unless it names its own. Single-process applications never need it — the four
@@ -810,35 +810,31 @@ The supervisor ([§9.3](#93-the-supervisor)) sets both variables for every worke
   import registered it, including a module package an entry-point plugin
   imports during bootstrap. Two shapes are not owned by a single module:
   - Listeners registered outside any module import (plugins, hooks) are
-    untagged. They are local in every worker, so a non-externalized event
-    they handle is never routed to the broker by a one-module worker, and a
-    listener for that event in another worker does not receive it. A worker
-    that several modules share (`own_process`) counts an untagged listener
-    as its first module's, so only that module's consumer group subscribes
-    to the event. Such a worker routes an event its own modules listen to
-    only when `modulith run` lists it as consumed by a module in another
-    worker (every event, when started without that list), and an untagged
-    listener puts no event on that list.
+    untagged. They are local in every worker, and run in the one that
+    publishes their event: the broker copy names them, so no other worker
+    runs them again. A worker that several modules share (`own_process`)
+    counts an untagged listener as its first module's, so only that
+    module's consumer group subscribes to the event. An untagged listener
+    does not make `modulith run` count its event as consumed in another
+    worker.
   - A listener in a plain, non-package file (`app/shared.py`) or in a
     namespace folder without `__init__.py` (`app/common/audit.py`) belongs
     to the module package whose import first loads that file in each
     process: the innermost module package on the import stack at that
     moment. Each worker decides this on its own. If two modules each import
     the file directly, both workers own it, so an event delivered through
-    the broker runs it once in each. A worker whose own module imports the
+    the broker runs it once in each, or not at all once the publishing
+    worker ran it. A worker whose own module imports the
     file after a sibling's import loaded it (`from app import orders` first)
     does not run it. If the application package's own `__init__.py` or the
     contracts package loads the file first, no module owns it: it is
-    untagged like a plugin listener, runs in every worker, and the
-    non-externalized events it handles are never routed. Because a module's
-    ownership of it can differ between workers, `modulith run` lists the
-    event of a module-owned one as consumed in every worker, so a worker that
-    several modules share routes it. To run such a
+    untagged like a plugin listener. Because a module's ownership of it can
+    differ between workers, `modulith run` lists the event of a module-owned
+    one as consumed in every worker, so a worker routes it. To run such a
     listener in exactly one module's worker, define it inside that module
     package.
 
-  Keep listeners inside module packages, and mark an event `@externalized`
-  when modules in other workers handle it
+  Keep listeners inside module packages
 - Routes this module's cross-module *publishes* out through the broker, and
   (via the lifespan) starts a `BrokerConsumer` that subscribes to the streams
   for the events this module's listeners consume, deserializes each via its
@@ -847,16 +843,18 @@ The supervisor ([§9.3](#93-the-supervisor)) sets both variables for every worke
 
 Standard uvicorn machinery from there — workers, reload, signals, graceful shutdown.
 
-**Externalized events.** An event crosses to the broker when it has no local
-listener (a cross-module event whose only consumer lives in another worker —
-routed automatically under the default scheme), or when it carries an explicit
+**Externalized events.** An event crosses to the broker under the default scheme
+when a consumer outside the publishing worker may listen to it: always when it
+has no local listener, and with one unless `modulith run` told the worker that
+only modules it hosts consume the event and the broker shows no subscriber
+outside the application. It also crosses when it carries an explicit
 externalization signal:
 
 ```python
 from dataclasses import dataclass
 from modulith import event, externalized
 
-@externalized                       # fan-out: local listeners AND remote workers
+@externalized                       # sent whoever listens
 @event
 @dataclass(frozen=True)
 class OrderPlaced:
@@ -887,7 +885,7 @@ hook whose scheme or destination is empty.
 - Spawns one subprocess per module via `asyncio.create_subprocess_exec`
 - Each is a uvicorn invocation pointing at `modulith._worker:create_app`
 - Stdout/stderr stream back with module-name prefixes
-- SIGTERM cascades; crashed workers restart with exponential backoff
+- SIGTERM and Ctrl-C stop the proxy first and the workers after it, and a second Ctrl-C kills them; crashed workers restart with exponential backoff
   (crash detection is process exit — there is no periodic health-check polling)
 - Topology changes (worker count, module isolation) without app code changes
 
@@ -1225,7 +1223,7 @@ modulith info  # show detected config, modules, plugins
 
 `skill install` copies the packaged Agent Skill (`modulith/skill`: a `SKILL.md` and the reference files it links to) to a `modupy` directory inside each skills directory: `.claude/skills` and `.agents/skills` next to the nearest `pyproject.toml` (else in the current directory), the same two under the home directory with `--user`, or only the directories given with `--dir` (repeatable; not with `--user`). It imports no application code and needs no `pyproject.toml`. Running it again replaces an earlier install, so a file the new version no longer ships is removed; a `modupy` that is anything else (a symlink, a file, a directory whose `SKILL.md` does not declare `name: modupy`), or a file or dangling symlink where a skills directory has to be created, is refused with exit 1 before any location is written.
 
-`dev` and `run` take a required positional `APP_MODULE` (the ASGI app, e.g. `myapp.main:app`); `audit` takes an optional positional `PATH` (the codebase root, default `.`; a project root resolves to its single application package, see [§8.4](#84-the-audit-tool)).
+`dev` and `run` take a required positional `APP_MODULE` (the ASGI app, e.g. `myapp.main:app`), import it from the project root of the nearest `pyproject.toml`, also when started in a directory inside the project, and exit 1 when started in the directory above it, where the project directory would pass for the package. `--workers` and `--worker-port-base` apply to the process topology; the single one ignores them with a warning. `--isolate` with an explicit `--topology single` exits 1; `audit` takes an optional positional `PATH` (the codebase root, default `.`; a project root resolves to its single application package, see [§8.4](#84-the-audit-tool)).
 
 `migrate` applies the packaged outbox and broker migrations and `REVISION` defaults to `head` ([§10.1](#101-postgres-outbox-store)). `outbox failing` lists publications that are failing but not yet dead-lettered ([§7.5](#75-maintenance-operations)). `broker dead-letter` lists dead-lettered broker deliveries, or resubmits them with `--retry-all`, on the database, shm and redis-streams brokers. `broker drop-group` removes a retired module's consumer group, with its subscriptions and undelivered work, from the shm or database broker; `--target` limits it to one target (repeatable), it refuses a group a current module or a recent consumer still uses unless `--force`, and it asks for confirmation unless `--yes`, checking again after the answer that the group did not become live while the prompt waited.
 
@@ -1235,7 +1233,9 @@ source. Extraction writes a wheel-buildable project through a staging
 directory and rejects output symlinks, output inside the source package,
 non-empty targets, and any symlink in the copied source. Kubernetes
 names are RFC-1123 labels with stable hashes for long inputs, ports must be
-1–65535, only supported broker environment contracts are emitted, and the
+1–65535, only supported broker environment contracts are emitted, the outbox and
+the other settings a pod reads from its environment are passed when they are set,
+settings without an environment variable are named for the image to carry, and the
 contracts module is passed explicitly. OpenAPI generation requires the
 `fastapi` extra and rejects incompatible collisions or duplicate operation IDs
 instead of silently discarding definitions.
@@ -1256,6 +1256,7 @@ Uniform across every command:
 - Prints the discovered module list at startup
 - Runs the boundary verifier at startup and echoes violations as **non-fatal warnings** on stderr — the "warnings in dev, hard checks via `modulith verify` in CI" promise of [§3.2](#32-defaults-so-good-you-dont-change-them). A dev server must start even when the project is half-configured, so a failing check downgrades to a note; it never blocks the launch
 - Shows a friendly banner with topology and detected adapters
+- Under `--topology=processes`, restarts every worker when a Python file of the project changes (uvicorn's reloader watches one process only). Code that does not import stops the workers, prints the error, and waits for the next change
 
 **It is not a different way to run the app; it's a nicer way.** Users with muscle memory for `uvicorn` keep using `uvicorn`. The CLI is a progressive enhancement.
 

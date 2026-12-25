@@ -36,7 +36,7 @@ import shlex
 import unicodedata
 from urllib.parse import urlsplit
 
-from .config import Configuration, ConfigurationError, _configured_broker_url
+from .config import Configuration, ConfigurationError, _configured_broker_url, _env_str
 from .supervisor import _REDIS_BROKER_ENV_ALIASES, WorkerSpec
 
 # Generated manifests always read broker credentials from this Secret key.
@@ -85,6 +85,17 @@ _REDIS_OPTION_ENV_NAMES = {
     "dispatch_concurrency": "MODULITH_BROKER_DISPATCH_CONCURRENCY",
 }
 
+# Read by a worker and settable from the environment. The others are the
+# supervisor's, or are already in every pod's environment.
+_POD_SETTINGS = (
+    "outbox",
+    "subscription_source",
+    "production",
+    "observability",
+    "verify_manifests",
+    "strict_boundaries",
+)
+
 _RFC1123_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _K8S_NAME_MAX_LENGTH = 63
 _K8S_HASH_LENGTH = 10
@@ -118,6 +129,16 @@ def k8s_name(name: str) -> str:
     return normalized
 
 
+def _is_dns_name(host: str) -> bool:
+    """Whether Kubernetes accepts ``host`` in an Ingress: a DNS name, not an address."""
+    labels = host.split(".")
+    return (
+        len(host) <= 253
+        and all(_RFC1123_LABEL.fullmatch(label) for label in labels)
+        and not labels[-1].isdigit()
+    )
+
+
 def _is_sqlite_url(url: str) -> bool:
     """True when ``url`` names the SQLite backend (any driver).
 
@@ -131,6 +152,17 @@ def _is_sqlite_url(url: str) -> bool:
     return scheme.split("+", 1)[0].lower() == "sqlite"
 
 
+def single_host_broker(cfg: Configuration) -> str | None:
+    """The configured broker, when it cannot connect processes on two hosts."""
+    if cfg.broker in _SINGLE_HOST_BROKERS:
+        return f"the {cfg.broker!r} broker"
+    if cfg.broker == "database":
+        url = _configured_broker_url(cfg.broker_options)
+        if url is not None and _is_sqlite_url(url):
+            return "the 'database' broker on a SQLite file"
+    return None
+
+
 def require_shared_broker(cfg: Configuration) -> None:
     """Raise ``ConfigurationError`` for a broker that cannot be shared across pods."""
     if cfg.broker in _SINGLE_HOST_BROKERS:
@@ -140,16 +172,71 @@ def require_shared_broker(cfg: Configuration) -> None:
             "pod; configure a shared broker (database or redis-streams) via "
             "[tool.modulith.broker] before generating manifests"
         )
+    if single_host_broker(cfg) is not None:
+        raise ConfigurationError(
+            "the database broker is configured with a sqlite:// URL, which — "
+            "like the shm broker — lives on a single host's filesystem and "
+            "cannot be shared across Kubernetes pods; point "
+            "[tool.modulith.broker_options].url at a networked database "
+            "(postgresql://, mysql://) before generating manifests"
+        )
+
+
+def _broker_option_env(cfg: Configuration) -> dict[str, str]:
+    """The broker options in effect here, by the environment variable a pod reads them from.
+
+    The environment wins over the configuration file, as in the broker itself.
+    """
     if cfg.broker == "database":
-        url = _configured_broker_url(cfg.broker_options)
-        if url is not None and _is_sqlite_url(url):
-            raise ConfigurationError(
-                "the database broker is configured with a sqlite:// URL, which — "
-                "like the shm broker — lives on a single host's filesystem and "
-                "cannot be shared across Kubernetes pods; point "
-                "[tool.modulith.broker_options].url at a networked database "
-                "(postgresql://, mysql://) before generating manifests"
+        names = {key: f"MODULITH_BROKER_{key.upper()}" for key in _DATABASE_BROKER_OPTION_KEYS}
+    elif cfg.broker == "redis-streams":
+        names = _REDIS_OPTION_ENV_NAMES
+    else:
+        return {}
+    env: dict[str, str] = {}
+    for key, name in sorted(names.items()):
+        value: object = _env_str(name) or _env_str(f"MODULITH_BROKER_{key.upper()}")
+        if value is None and key == "schema":
+            value = _env_str("MODULITH_DB_SCHEMA")
+        if value is None:
+            value = cfg.broker_options.get(key)
+        if value is not None:
+            env[name] = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
+    return env
+
+
+def _settings_env(cfg: Configuration) -> dict[str, str]:
+    """The settings besides the broker's that change what a pod does, when they are set."""
+    defaults = Configuration()
+    env: dict[str, str] = {}
+    for name in _POD_SETTINGS:
+        value = getattr(cfg, name)
+        if value is not None and (cfg.is_explicit(name) or value != getattr(defaults, name)):
+            env[f"MODULITH_{name.upper()}"] = (
+                str(value).lower() if isinstance(value, bool) else str(value)
             )
+    return env
+
+
+def settings_left_to_the_image(cfg: Configuration) -> list[str]:
+    """Settings a pod needs that no environment variable can carry.
+
+    They come from pyproject.toml, so the image has to hold that file.
+    """
+    carried = {*_DATABASE_BROKER_OPTION_KEYS} if cfg.broker == "database" else set()
+    if cfg.broker == "redis-streams":
+        carried = {*_REDIS_OPTION_ENV_NAMES}
+    left = [
+        f"broker_options.{key}"
+        for key in cfg.broker_options
+        if key not in carried | _URL_LIKE_OPTION_KEYS
+    ]
+    if cfg.outbox != "memory":
+        left += [f"outbox_options.{key}" for key in cfg.outbox_options]
+    if cfg.subscription_source == "config" and cfg.subscriptions:
+        left.append("subscriptions")
+    # A quoted TOML key can hold a line break, which would end the comment it goes into.
+    return sorted(name if name.isprintable() else ascii(name) for name in left)
 
 
 def render_manifests(
@@ -173,6 +260,11 @@ def render_manifests(
     if namespace is not None and not _RFC1123_LABEL.fullmatch(namespace):
         raise ConfigurationError(
             f"namespace {namespace!r} must be an RFC-1123 DNS label of at most 63 characters"
+        )
+    if host is not None and not _is_dns_name(host.removeprefix("*.")):
+        raise ConfigurationError(
+            f"host {host!r} must be a lower-case DNS name such as shop.example.com or "
+            "*.example.com, without a scheme, port or path"
         )
     require_shared_broker(cfg)
 
@@ -214,6 +306,14 @@ def render_manifests(
         f"#   kubectl create secret generic {env_secret_name} "
         f"--from-literal=MODULITH_OUTBOX_URL=<async SQLAlchemy URL>{namespace_arg}\n"
     )
+    if left := settings_left_to_the_image(cfg):
+        header += (
+            "#\n"
+            "# These settings have no environment variable, so they are not in this file.\n"
+            "# The image must hold the pyproject.toml that sets them, in its working\n"
+            "# directory or one above it:\n"
+        )
+        header += "".join(f"#   {name}\n" for name in left)
 
     documents = [header.rstrip("\n")]
     for spec in specs:
@@ -269,6 +369,8 @@ def _env_lines(cfg: Configuration, spec: WorkerSpec, broker_secret_name: str) ->
         "MODULITH_BROKER": f"              value: {_yaml_str(cfg.broker)}",
         "MODULITH_CONTRACTS_MODULE": (f"              value: {_yaml_str(cfg.contracts_module)}"),
     }
+    for name, value in _settings_env(cfg).items():
+        entries[name] = f"              value: {_yaml_str(value)}"
 
     secret_ref = (
         "              valueFrom:\n"
@@ -282,19 +384,8 @@ def _env_lines(cfg: Configuration, spec: WorkerSpec, broker_secret_name: str) ->
     for var_name in url_vars:
         entries[var_name] = secret_ref
 
-    for key, value in sorted((cfg.broker_options or {}).items()):
-        if type(key) is not str or key != key.lower():
-            continue
-        if key in _URL_LIKE_OPTION_KEYS:
-            continue
-        if cfg.broker == "database" and key in _DATABASE_BROKER_OPTION_KEYS:
-            env_key = f"MODULITH_BROKER_{key.upper()}"
-        elif cfg.broker == "redis-streams" and key in _REDIS_OPTION_ENV_NAMES:
-            env_key = _REDIS_OPTION_ENV_NAMES[key]
-        else:
-            continue
-        rendered = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
-        entries[env_key] = f"              value: {_yaml_str(rendered)}"
+    for name, value in _broker_option_env(cfg).items():
+        entries[name] = f"              value: {_yaml_str(value)}"
 
     lines: list[str] = []
     for var_name, snippet in entries.items():

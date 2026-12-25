@@ -1047,6 +1047,11 @@ class RedisStreamsBroker:
         found.sort(key=lambda dead: dead.cursor)
         return found[:limit]
 
+    async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+        """The consumer groups on the stream of each of ``targets`` that has any."""
+        found = {t: set(await self._consumer_groups(self._stream_name(t))) for t in targets}
+        return {target: groups for target, groups in found.items() if groups}
+
     async def _consumer_groups(self, stream: str) -> list[str]:
         try:
             groups = await self._client.xinfo_groups(stream)

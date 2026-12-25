@@ -42,7 +42,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 ```
 
 - `topology = "processes"` under `[tool.modulith]` (or `MODULITH_TOPOLOGY=processes`) makes it the default, so the flag can be dropped.
-- `modulith dev myapp.main:app --topology processes` does the same on `127.0.0.1` and prints boundary violations as warnings; with `strict_boundaries` on, it refuses to start, as `run` does. `--reload` has no effect under the process topology: restart the command after a code change.
+- `modulith dev myapp.main:app --topology processes` does the same on `127.0.0.1` and prints boundary violations as warnings; with `strict_boundaries` on, it refuses to start, as `run` does. It restarts every worker when a `.py` file of the project changes, unless you pass `--no-reload`.
 - `modulith dev myapp.main:app --isolate orders` starts only the `orders` worker; every other module's routes answer 404.
 - Other flags: `--host`, `--port` (8000), `--worker-port-base` (9001), `--workers '{"payments": 2}'` (`run` only), `--log-level`. See [cli.md](cli.md).
 - The app argument is still required. Workers do not serve that app; it names the package and is checked for setup the workers will not run.
@@ -56,7 +56,8 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 - **API docs** are per module, on the public port: `/<module>/docs`, `/<module>/redoc`, `/<module>/openapi.json`. `/docs` is a 404.
 - **Crashes:** the supervisor restarts a crashed worker after 1, 2, 4, 8, then 16 seconds (`worker orders exited with code 1; restarting in 2.0s`). After six crashes in a row it stops: `worker orders crashed 6 times in a row with no healthy run in between (last exit code 1) — giving up; not respawning.` A run of 60 seconds resets the count. Meanwhile the proxy answers `502 {"detail":"backend unreachable"}` for that module.
 - **Logs:** the supervisor prints every worker line with the worker's name in front, such as `[orders]`.
-- **Stop:** SIGTERM to the main process stops the proxy, then every worker; a worker still alive after 30 seconds is killed.
+- **Stop:** Ctrl-C or SIGTERM to the main process stops the proxy, which finishes the requests in flight, then every worker; a worker still alive after 30 seconds is killed. A second Ctrl-C kills everything at once. Under systemd set `KillMode=mixed`, or the workers get the SIGTERM too and leave before the proxy is done.
+- **A worker port already in use** when it starts logs `worker orders: port 9002 is already in use, ...`; the other modules still start. Free the port, or move the range with `--worker-port-base`.
 
 ## What never reaches a worker
 
@@ -136,8 +137,10 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
 
 ## How an event crosses processes
 
-1. **An event with no listener in the publishing process goes to the broker automatically.** `orders` publishes `OrderCreated`; only `payments` and `inventory` listen; nothing to mark.
-2. **An event the publishing module also listens to stays in that process, unless it is marked `@externalized`.** Without the mark, the other modules' listeners never run and nothing warns.
+1. **An event another process listens to goes to the broker automatically**, whether or not the publishing module listens to it too. `orders` publishes `OrderCreated`; `payments` and `inventory` listen; nothing to mark. The publishing module's own listeners run once only.
+2. **An event only the publishing worker listens to stays in memory.** `modulith run` knows every module's listeners, and each worker asks the broker for subscribers outside the application (such as an extracted service) every 5 seconds. A worker started without `modulith run` (by hand, from a Kubernetes manifest, an extracted service) cannot know who else listens, so it sends every event.
+
+   `@externalized` sends an event whoever listens, and `target=` names its destination. In one process it does nothing:
 
    ```python
    # myapp/contracts/events.py
@@ -146,14 +149,12 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
    from modulith import event, externalized
 
 
-   @externalized  # orders listens to it too, so send it to the other workers explicitly
+   @externalized(target="redis-streams:orders.created")  # a destination another system reads
    @event
    @dataclass(frozen=True)
    class OrderCreated:
        order_id: str
    ```
-
-   In one process `@externalized` does nothing, so it is safe to add early. The publishing module's own listeners still run once only.
 3. **Each module consumes in its own group**, `modulith-<module>` (for example `modulith-payments`). Replicas of a module share the group, so one of them handles each event.
 4. **Events travel as JSON.** Fields may be `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, a nested dataclass, a `list`, `tuple`, `set`, `frozenset` or `dict` of those. Anything else makes `publish()` raise `TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form.` A payload over `max_payload_bytes` (16 MiB) is refused with a `ConfigurationError`.
 5. **Delivery is asynchronous and at least once.** `publish()` returns once the broker has the event, before any other module handled it, so a read right after a write can find the old state. Listeners must be safe to run twice. Events are not ordered: a worker runs up to `dispatch_concurrency` listeners at once (10), and a retry runs after later events.
@@ -299,7 +300,6 @@ The proxy serves three endpoints on the public port:
 | Mounting a module at `/api/orders` in `main.py` | under the process topology it is `/orders` | mount every module at `/<module>` |
 | Keeping state in a module-level `dict` | each process and each replica has its own copy | the database |
 | Calling another module's function to read its in-memory state | the call runs in the caller's process, on an empty copy | read from the database, or listen to an event |
-| A module listening to an event it publishes itself, unmarked | the event never leaves that worker | `@externalized` on the event |
 | `broker = "memory"` with `topology = "processes"` | refused at startup | leave `broker` unset for `shm`, or name a real broker |
 | An event field holding a model object or a custom class | `publish()` raises `TypeError: cannot JSON-serialize ...` across processes, while it worked in one | use plain values, dataclasses, enums, UUIDs, dates |
 | Asserting on another module's state right after the HTTP call | the event has not been handled yet | poll, or wait for the resulting event |
@@ -307,6 +307,6 @@ The proxy serves three endpoints on the public port:
 | Probing `/health` on port 8000 | the proxy answers 404 for it | `/_modulith/live` and `/_modulith/health` |
 | Running `shm`, or `database` on SQLite, across machines or pods | each host has its own file; events never arrive | PostgreSQL, MySQL or Redis |
 | Expecting `modulith broker dead-letter --retry-all` to run the listeners | it only re-queues; the workers must be running | start the workers, then check `modulith broker dead-letter` again |
-| Editing code under `modulith dev --topology processes` and waiting for a reload | there is none in this topology | restart the command |
+| Editing `pyproject.toml` or a template under `modulith dev --topology processes` and waiting for a reload | only a changed `.py` file restarts the workers | restart the command |
 
 Further reading: [Process-Per-Module Topology](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology) and [ARCHITECTURE.md sections 8 and 10](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md#8-cross-process-delivery).

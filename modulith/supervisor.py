@@ -40,16 +40,21 @@ production runtime for users who don't want a separate orchestrator.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
+import functools
+import json
 import logging
 import os
 import secrets
 import signal
 import socket
+import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from types import FrameType
 from typing import TYPE_CHECKING, Any
 
 from ._worker import (
@@ -57,6 +62,8 @@ from ._worker import (
     LogTargetQueryFilter,
     install_access_log_filter,
     install_filter_once,
+    module_router,
+    unexported_router_hint,
 )
 
 if TYPE_CHECKING:
@@ -97,6 +104,9 @@ _EXIT_POLL_INTERVAL = 0.05
 # shutdown signal before it cancels them: a request to a worker that never
 # answers would otherwise keep the proxy, and so the workers, up for good.
 _SHUTDOWN_TIMEOUT = 30
+# The same two bounds when a source change restarts the workers in development:
+# nobody waits for the old code's answers.
+_RESTART_TIMEOUT = 3
 # Longest gap between two liveness polls of one worker (see _watch_liveness):
 # each poll is a line in that worker's access log.
 _LIVENESS_POLL_INTERVAL = 10.0
@@ -255,6 +265,12 @@ else:
     _pdeathsig_preexec = None
 
 
+# How a worker is kept out of the terminal's process group (see Supervisor._spawn).
+_OWN_GROUP: dict[str, Any] = (
+    {} if sys.platform == "win32" else {"process_group": 0, "stdin": subprocess.DEVNULL}
+)
+
+
 # ---------------------------------------------------------------------------
 # Worker spec — one per module
 # ---------------------------------------------------------------------------
@@ -322,12 +338,14 @@ def _build_worker_env(spec: WorkerSpec) -> dict[str, str]:
 
     ``FORWARDED_ALLOW_IPS`` is dropped from the inherited environment so
     workers trust forwarded headers only from the local proxy at 127.0.0.1.
-    So is ``MODULITH_REMOTE_EVENT_TYPES``, which only ``spec.env`` may set
-    (see ``derive_specs_from_config``): without it a shared worker sends every
-    event to the broker rather than trust a list made for another layout.
+    So are ``MODULITH_EVENT_CONSUMERS`` and ``MODULITH_REMOTE_EVENT_TYPES``,
+    which only ``spec.env`` may set (see ``derive_specs_from_config``): without
+    them a worker sends every event to the broker rather than trust a list
+    made for another layout.
     """
     env = dict(os.environ)
     env.pop("FORWARDED_ALLOW_IPS", None)
+    env.pop("MODULITH_EVENT_CONSUMERS", None)
     env.pop("MODULITH_REMOTE_EVENT_TYPES", None)
     if spec.env:
         for key, value in spec.env.items():
@@ -505,8 +523,10 @@ class Supervisor:
         # Instances the breaker has given up on — surfaced for health reporting.
         self._failed_instances: set[str] = set()
         self._stopping = False
-        # Set by stop() so a monitor mid-backoff (asyncio.sleep(delay), which
-        # can be up to restart_max_delay) wakes immediately instead of
+        # Ports held by another process before their worker first started.
+        self._taken_ports: set[int] = set()
+        # Set by hold_restarts() and stop(): nothing is respawned from then on.
+        # A monitor mid-backoff (up to restart_max_delay) wakes on it instead of
         # blocking stop() until the shutdown_timeout cancellation backstop.
         self._stop_event = asyncio.Event()
 
@@ -547,6 +567,16 @@ class Supervisor:
                 sys.platform,
             )
         for name, spec, port in self._instance_plan():
+            if _port_held(port):
+                self._taken_ports.add(port)
+                logger.warning(
+                    "worker %s: port %d is already in use, by another program or by a worker "
+                    "of an earlier run that is still stopping. The module answers once the "
+                    "port is free; to use other ports, start with --worker-port-base (or "
+                    "[tool.modulith] worker_port_base)",
+                    name,
+                    port,
+                )
             proc = await self._spawn(name, spec, port)
             self._monitor_tasks.append(
                 asyncio.create_task(self._monitor_worker(name, spec, port, proc))
@@ -568,6 +598,15 @@ class Supervisor:
         A worker that cannot act on the SIGTERM, its event loop blocked, exits
         through its parent watchdog instead (``MODULITH_SUPERVISOR_PID``, see
         ``_build_worker_env``), wherever the platform reparents orphans.
+
+        On POSIX each worker leads a process group of its own. A terminal sends
+        Ctrl-C to its whole foreground group, and a worker that got it too would
+        exit while the proxy still drains, taking the modules an in-flight
+        request may need. In a group of its own it stops when ``stop()`` tells
+        it to, as after a SIGTERM. Its stdin is empty, because the terminal
+        would suspend a background group that reads from it. Windows can only
+        end a process that ignores Ctrl-C the hard way, so workers there keep
+        getting it, and ``hold_restarts`` keeps them from being respawned.
         """
         cmd = self._command_builder(spec, port)
         env = _build_worker_env(spec)
@@ -578,6 +617,7 @@ class Supervisor:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             preexec_fn=_pdeathsig_preexec,  # None outside Linux
+            **_OWN_GROUP,
         )
         self._processes[name] = proc  # atomic: no await before this point
         # Log under the INSTANCE name, not spec.module_name: with
@@ -673,9 +713,9 @@ class Supervisor:
         """Watch one worker; restart on crash with backoff + a crash-loop cap.
 
         Loops as ``while True`` (rather than ``while not self._stopping``)
-        because ``self._stopping`` is flipped by ``stop()`` *across* the
-        ``await _exited(proc)`` below — the post-await re-checks are the real
-        termination guards, and ``stop()`` also cancels this task.
+        because ``_stop_event`` is set *across* the ``await _exited(proc)``
+        below — the post-await re-checks are the real termination guards, and
+        ``stop()`` also cancels this task.
 
         Backoff and the give-up decision are delegated to ``_RestartPolicy``:
         a worker that crashes more than ``max_restarts`` times IN A ROW, with
@@ -700,18 +740,22 @@ class Supervisor:
             started = time.monotonic()
             return_code = await self._exited_or_killed(name, port, proc)
             self._notify_listeners(port)
-            if self._stopping:
+            if self._stop_event.is_set():
                 return
             await self._release_spawn(name, proc)
             uptime = time.monotonic() - started
             delay = policy.on_crash(uptime=uptime, now=time.monotonic())
             if delay is None:
                 if port_still_held:
+                    holder = (
+                        ""
+                        if port in self._taken_ports
+                        else ", probably one the dead worker started"
+                    )
                     advice = (
-                        f"Port {port} was still held by another process, probably one "
-                        "the dead worker started, when it was last respawned: stop that "
-                        "process or move the workers with --worker-port-base, then "
-                        "restart the supervisor."
+                        f"Port {port} was still held by another process{holder}, when it "
+                        "was last respawned: stop that process or move the workers with "
+                        "--worker-port-base, then restart the supervisor."
                     )
                 else:
                     advice = "Fix the module and restart the supervisor."
@@ -744,11 +788,8 @@ class Supervisor:
             else:
                 return  # stop() interrupted the backoff; do not respawn
             port_still_held = await self._await_port_release(name, port)
-            if self._stopping:
-                # Reachable: stop() may flip _stopping during the sleep above.
-                # mypy narrows it to False from the earlier check and can't
-                # model concurrent mutation across the await (cf. runtime.py).
-                return  # type: ignore[unreachable]
+            if self._stop_event.is_set():
+                return
             try:
                 proc = await self._spawn(name, spec, port)
             except Exception:
@@ -762,15 +803,14 @@ class Supervisor:
                 # backoff and the same crash-loop breaker as a crash does.
                 logger.exception("failed to respawn worker %s; retrying under backoff", name)
                 continue
-            # Reachable for the same reason as the check above: stop() may
-            # flip _stopping during _spawn's subprocess-creation await, and
-            # its one-shot SIGTERM cascade snapshotted self._processes before
+            # stop() may flip _stopping during _spawn's subprocess-creation
+            # await, and its one-shot SIGTERM cascade snapshotted self._processes before
             # this process was registered. Cascade the SIGTERM here —
             # otherwise the worker blocks stop() for the full
             # shutdown_timeout and only ever gets the final SIGKILL reap.
             # The loop's _exited(proc) + _stopping check handle the rest.
-            if self._stopping and proc.returncode is None:  # type: ignore[unreachable]
-                proc.terminate()  # type: ignore[unreachable]
+            if self._stopping and proc.returncode is None:
+                proc.terminate()
 
     async def _exited_or_killed(
         self, name: str, port: int, proc: asyncio.subprocess.Process
@@ -842,13 +882,17 @@ class Supervisor:
         left alone.
         """
         if not _port_held(port):
+            self._taken_ports.discard(port)
             return False
         bound = self._restart_max_delay
         logger.warning(
-            "worker %s: port %d is still in use, probably by a process the dead "
-            "worker started; waiting up to %gs for it to be released before respawning",
+            "worker %s: port %d is still in use, %s; waiting up to %gs for it to be "
+            "released before respawning",
             name,
             port,
+            "as it was before the worker first started"
+            if port in self._taken_ports
+            else "probably by a process the dead worker started",
             bound,
         )
         deadline = time.monotonic() + bound
@@ -859,6 +903,7 @@ class Supervisor:
                 )
             except TimeoutError:
                 if not _port_held(port):
+                    self._taken_ports.discard(port)
                     return False
             else:
                 return False
@@ -932,6 +977,27 @@ class Supervisor:
     def _log_worker_line(prefix: str, raw: bytes, default_level: int) -> None:
         text = raw.decode(errors="replace").rstrip()
         logger.log(_line_level(text, default_level), "[%s] %s", prefix, text)
+
+    def hold_restarts(self) -> None:
+        """Respawn nothing from here on: a shutdown has begun.
+
+        ``stop()`` runs only once the proxy has drained. Until then a worker
+        that got the shutdown signal as well (systemd signals the whole control
+        group, a Windows console every process attached to it) would look
+        crashed and be started again.
+        """
+        self._stop_event.set()
+
+    def kill(self) -> None:
+        """SIGKILL every worker, and on POSIX what it started, without waiting."""
+        for proc in self._processes.values():
+            if proc.returncode is not None:
+                continue
+            if sys.platform == "win32":
+                proc.kill()
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
 
     async def stop(self) -> None:
         """Shut down every worker; graceful only where the platform allows it.
@@ -1039,12 +1105,21 @@ def _rules_from_specs(specs: list[WorkerSpec]) -> list[RoutingRule]:
 _HTTPX_REQUEST_LINE = 'HTTP Request: %s %s "%s %d %s"'
 
 
-async def _serve_uvicorn(app: Any, host: str, port: int) -> None:
+async def _serve_uvicorn(
+    app: Any,
+    host: str,
+    port: int,
+    *,
+    on_signal: Callable[[int], None] | None = None,
+    restart: asyncio.Event | None = None,
+) -> None:
     """Default proxy server: run uvicorn until a shutdown signal arrives.
 
     uvicorn installs its own SIGINT/SIGTERM handlers and ``serve()`` returns
     when one fires, which lets ``run_supervised`` fall through to its
-    ``finally`` and stop the workers cleanly.
+    ``finally`` and stop the workers cleanly. ``on_signal`` is called with each
+    signal as it arrives, before the drain. Setting ``restart`` ends the server
+    like a signal does, with ``_RESTART_TIMEOUT`` for the requests in flight.
 
     The proxy logs at whatever level this process's root logger is set to
     (uvicorn's ``Config`` takes a numeric level as readily as a name), rather
@@ -1077,14 +1152,34 @@ async def _serve_uvicorn(app: Any, host: str, port: int) -> None:
     )
     install_access_log_filter()
     install_filter_once("httpx", LogTargetQueryFilter(_HTTPX_REQUEST_LINE, 1))
+
+    class Server(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+            if on_signal is not None:
+                on_signal(sig)
+            super().handle_exit(sig, frame)
+
+    server = Server(config)
+
+    async def exit_on(restart: asyncio.Event) -> None:
+        await restart.wait()
+        while not server.started:  # older uvicorn leaks its sockets if told to exit sooner
+            await asyncio.sleep(_EXIT_POLL_INTERVAL)
+        config.timeout_graceful_shutdown = _RESTART_TIMEOUT
+        server.should_exit = True
+
+    exiting = asyncio.create_task(exit_on(restart)) if restart is not None else None
     try:
-        await uvicorn.Server(config).serve()
+        await server.serve()
     except SystemExit as exc:
-        # uvicorn exits 3 for a failed bind and for a failed app startup alike;
-        # a port still in use afterwards says which one it was.
-        if exc.code == 3 and _proxy_port_in_use(host, port):
+        # uvicorn exits 3 for a failed bind and for a failed app startup alike,
+        # and older versions 1; a port still in use afterwards says which one it was.
+        if exc.code in (1, 3) and _proxy_port_in_use(host, port):
             raise _port_in_use_error(port) from None
         raise
+    finally:
+        if exiting is not None:
+            exiting.cancel()
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -1219,6 +1314,7 @@ async def run_supervised(
     actuator_mode: str | None = None,
     production: bool | None = None,
     liveness_timeout: float | None = None,
+    restart: asyncio.Event | None = None,
 ) -> None:
     """Run the supervisor + reverse proxy together.
 
@@ -1263,6 +1359,11 @@ async def run_supervised(
     equals any worker replica's port (see ``_check_proxy_port``), when two
     replicas share a port, or, with the default server, when another process
     already listens on ``(proxy_host, proxy_port)``.
+
+    ``restart`` is for a caller that starts the deployment again (``modulith
+    dev`` on a source change): setting it stops the proxy and the workers as a
+    shutdown signal does, only sooner. A shutdown signal clears it, so it is
+    still set on return exactly when the caller should start again.
 
     ``supervisor`` and ``serve`` are injection seams for testing; production
     callers pass neither and get a real Supervisor plus a uvicorn server.
@@ -1321,7 +1422,23 @@ async def run_supervised(
             "MODULITH_PROXY_MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS
         ),
     )
-    serve_fn = serve if serve is not None else _serve_uvicorn
+    interrupts = 0
+
+    def note_signal(sig: int, _frame: FrameType | None = None) -> None:
+        """Act on a shutdown signal as it arrives; the second Ctrl-C kills the workers."""
+        nonlocal interrupts
+        if restart is not None:
+            restart.clear()
+        sup.hold_restarts()
+        interrupts += sig == signal.SIGINT
+        if interrupts > 1:
+            sup.kill()
+
+    serve_fn = (
+        serve
+        if serve is not None
+        else functools.partial(_serve_uvicorn, on_signal=note_signal, restart=restart)
+    )
 
     # A SIGTERM/SIGINT arriving after workers are spawned but before serve_fn
     # (uvicorn) installs its own handlers would hit Python's default signal
@@ -1352,6 +1469,7 @@ async def run_supervised(
         if signal.getsignal(sig) is not own_dispositions[sig]:
             return
         shutdown_signalled = True
+        note_signal(sig)
         if main_task is not None:
             main_task.cancel()
 
@@ -1377,9 +1495,22 @@ async def run_supervised(
         if not shutdown_signalled:
             raise
     finally:
+        # The proxy is gone, and uvicorn's handlers with it, but stopping the
+        # workers can take a while: a second Ctrl-C has to end that too, and a
+        # signal must not end this process with workers still running. Plain
+        # handlers, not the loop's, which would also run for the signals uvicorn
+        # raises again after its own shutdown and that are still queued here.
+        previous: dict[signal.Signals, Any] = {}
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
-        await sup.stop()
+            previous[sig] = signal.signal(sig, note_signal)
+        if restart is not None and restart.is_set():
+            sup._shutdown_timeout = _RESTART_TIMEOUT
+        try:
+            await sup.stop()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def _log_http_surface(package: str, names: list[str]) -> None:
@@ -1402,17 +1533,21 @@ def _log_http_surface(package: str, names: list[str]) -> None:
     serves no HTTP at all behind the proxy and is unambiguously wrong, so it
     warns. One router-less module among others is ordinary (a listener-only
     module is a first-class shape), so it stays at INFO instead of training
-    operators to ignore the warning.
+    operators to ignore the warning. One whose ``router`` is its ``router.py``
+    is no such shape, and is named in a warning of its own.
     """
     inspected = [
         (name, sys.modules[f"{package}.{name}"])
         for name in names
         if f"{package}.{name}" in sys.modules
     ]
-    with_router = [name for name, mod in inspected if getattr(mod, "router", None) is not None]
-    without_router = [name for name, mod in inspected if getattr(mod, "router", None) is None]
+    with_router = [name for name, mod in inspected if module_router(mod) is not None]
+    without_router = [name for name, mod in inspected if module_router(mod) is None]
     if not without_router:
         return
+    for name, mod in inspected:
+        if hint := unexported_router_hint(mod):
+            logger.warning("every request to /%s will answer 404: %s", name, hint)
     if with_router:
         logger.info(
             "module(s) with no 'router' attribute serve no HTTP routes: %s (serving: %s)",
@@ -1439,6 +1574,10 @@ def discover_module_names(package: str, contracts_module: str = "contracts") -> 
     return sorted(m.name for m in module_infos if m.name != contracts_module)
 
 
+# Windows allows 32767 characters for one environment variable, name included.
+_MAX_ENV_VALUE_CHARS = 32_000
+
+
 def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
     """Read application config, discover modules, build one WorkerSpec each.
 
@@ -1456,10 +1595,10 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
         (optional; without it each module gets its own worker)
       - ``consumers`` — ``{event type: [module names]}``, the modules whose
         listeners consume each fully-qualified event type, as
-        ``modulith._inspect`` reports them (optional). When the shared worker
-        hosts several modules, every worker's ``MODULITH_REMOTE_EVENT_TYPES``
-        then lists the types a module outside it consumes; without it, that
-        worker sends every event to the broker
+        ``modulith._inspect`` reports them (optional). Every worker gets it as
+        ``MODULITH_EVENT_CONSUMERS`` and keeps the events that only its own
+        modules consume in memory; without it, a worker sends every event to
+        the broker
 
     Every ``workers`` key other than ``default`` and every ``isolate`` and
     ``own_process`` entry must name a discovered, non-contract module; anything else raises
@@ -1517,6 +1656,14 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
                 f"of package {package!r}; discovered modules: {', '.join(names) or 'none'}"
             )
 
+    worker_env = dict(config.get("env") or {})
+    if config.get("consumers") is not None:
+        known = json.dumps({"modules": names, "consumers": config["consumers"]})
+        # A worker without it sends every event, which is safe; one whose
+        # environment is over the operating system's limit does not start.
+        if len(known) <= _MAX_ENV_VALUE_CHARS:
+            worker_env["MODULITH_EVENT_CONSUMERS"] = known
+
     if isolate:
         wanted = set(isolate)
         names = [n for n in names if n in wanted]
@@ -1527,8 +1674,6 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
     default_count = int(workers.get("default", 1))
     if default_count < 1:
         raise ValueError(f"[tool.modulith.workers] default must be >= 1, got {default_count}")
-    worker_env = dict(config.get("env") or {})
-    consumers: dict[str, list[str]] | None = config.get("consumers")
 
     groups: list[list[str]] = []
     shared: list[str] = []
@@ -1540,12 +1685,6 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
                 groups.append(shared)
             shared.append(name)
 
-    # A worker hosting one module routes as any such worker does, without it.
-    remote = (
-        ",".join(sorted(t for t, modules in consumers.items() if set(modules) - set(shared)))
-        if consumers is not None and len(shared) > 1
-        else None
-    )
     specs: list[WorkerSpec] = []
     port = int(config.get("worker_port_base") or 9001)
     for group in groups:
@@ -1568,16 +1707,13 @@ def derive_specs_from_config(config: dict[str, Any]) -> list[WorkerSpec]:
                 f"module {name!r} starts at worker port {port} with {count} replicas, "
                 "which runs past port 65535; lower worker_port_base or the replica counts"
             )
-        env = worker_env.copy()
-        if remote is not None:
-            env["MODULITH_REMOTE_EVENT_TYPES"] = remote
         specs.append(
             WorkerSpec(
                 module_name=name,
                 package=package,
                 port=port,
                 worker_count=count,
-                env=env or None,
+                env=worker_env.copy() or None,
                 # Naming every module leaves no shared worker, which is the
                 # layout without own_process, readiness included.
                 own_process=bool(shared) and group is not shared,

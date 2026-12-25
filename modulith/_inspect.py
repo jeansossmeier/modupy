@@ -92,6 +92,8 @@ def _warn_about_dropped_app_setup(app_module: str, package: str, names: list[str
     from fastapi import FastAPI, routing
     from uvicorn.importer import ImportFromStringError, import_from_string
 
+    from ._worker import module_router
+
     module_path, _, attribute = app_module.partition(":")
     if not attribute or not f"{module_path}.".startswith(f"{package}."):
         return  # not an app of the package whose modules the workers run
@@ -106,7 +108,7 @@ def _warn_about_dropped_app_setup(app_module: str, package: str, names: list[str
     app_dependencies = [d.dependency for d in app.router.dependencies]
     added: dict[str, list[str]] = {}
     for name in names:
-        router = getattr(sys.modules.get(f"{package}.{name}"), "router", None)
+        router = module_router(sys.modules.get(f"{package}.{name}"))
         if router is None:
             continue
         # The routes as a worker mounts them, keyed by endpoint.

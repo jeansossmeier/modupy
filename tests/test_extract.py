@@ -31,6 +31,13 @@ from modulith.runtime import _runtime
 
 runner = CliRunner()
 
+
+def _use_a_networked_broker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the single-host broker's warning out of a test about another message."""
+    monkeypatch.setenv("MODULITH_BROKER", "database")
+    monkeypatch.setenv("MODULITH_BROKER_URL", "postgresql+asyncpg://db/shop")
+
+
 _ORDERS_MANIFEST = 'from modulith import declare_module\ndeclare_module(owns_tables=["orders"])\n'
 
 
@@ -257,7 +264,7 @@ def _extracted_readme() -> str:
     )
 
 
-def test_extract_env_example_configures_the_runtime_outbox_and_scopes_the_db_url():
+def test_extract_env_example_configures_the_runtime_outbox_with_one_url():
     text = _render_env_example(
         cfg=Configuration(package="fakeapp"), module="orders", package="fakeapp"
     )
@@ -265,17 +272,90 @@ def test_extract_env_example_configures_the_runtime_outbox_and_scopes_the_db_url
 
     assert "MODULITH_OUTBOX=" in lines
     assert "MODULITH_OUTBOX_URL=" in lines
-    assert lines[lines.index("MODULITH_DB_URL=") - 1].startswith("# Alembic migrations only")
+    assert "MODULITH_DB_URL" not in text  # neither the service nor `modulith migrate` needs it
 
 
-def test_extract_readme_lists_the_outbox_variables_and_scopes_the_db_url():
-    table = _readme_section(_extracted_readme(), "Environment variables")
+def test_extract_readme_lists_the_outbox_variables():
+    readme = _extracted_readme()
+    table = _readme_section(readme, "Environment variables")
 
     assert "| `MODULITH_OUTBOX` |" in table
     assert "| `MODULITH_OUTBOX_URL` |" in table
-    db_row = next(line for line in table.splitlines() if line.startswith("| `MODULITH_DB_URL`"))
-    assert "Alembic" in db_row
-    assert "outbox" not in db_row.lower()
+    assert "MODULITH_DB_URL" not in readme
+
+
+def test_extract_readme_migration_command_creates_the_tables_the_service_reads(tmp_path):
+    section = _readme_section(_extracted_readme(), "Database migrations")
+    command = section.split("```")[1].strip()
+    assert command.startswith("MODULITH_OUTBOX_URL=... modulith ")
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MODULITH_")} | {
+        "MODULITH_OUTBOX": "postgres",
+        "MODULITH_OUTBOX_URL": f"sqlite+aiosqlite:///{tmp_path / 'orders.db'}",
+        "MODULITH_PACKAGE": "service",
+        "PYTHONPATH": os.pathsep.join([str(tmp_path), str(Path(extract.__file__).parents[1])]),
+    }
+    (tmp_path / "service" / "orders").mkdir(parents=True)
+    (tmp_path / "service" / "orders" / "__init__.py").touch()
+
+    def modulith(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "modulith", *arguments],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    migrated = modulith(*command.split()[2:])
+    status = modulith("outbox", "status")
+
+    assert migrated.returncode == 0, migrated.stderr
+    assert status.returncode == 0, status.stderr
+
+
+@pytest.mark.parametrize(
+    ("broker", "url"),
+    [("memory", None), ("shm", None), ("database", "sqlite+aiosqlite:///broker.db")],
+)
+def test_extract_leaves_a_single_host_broker_for_the_operator_to_replace(broker, url):
+    cfg = Configuration(
+        package="fakeapp", broker=broker, broker_options={"url": url} if url else {}
+    )
+
+    env = _render_env_example(cfg=cfg, module="orders", package="fakeapp")
+    readme = _render_readme(cfg=cfg, module="orders", pkg_name="fakeapp", helpers=[], notes=[])
+
+    assert ("MODULITH_BROKER=database\n" if url else "MODULITH_BROKER=\n") in env
+    assert "one host only" in env
+    section = _readme_section(readme, "Choose a broker first")
+    assert "MODULITH_BROKER=redis-streams" in section
+    assert "`MODULITH_BROKER_URL`" in section
+
+
+def test_extract_keeps_a_networked_broker_without_a_note():
+    cfg = Configuration(package="fakeapp", broker="redis-streams")
+
+    env = _render_env_example(cfg=cfg, module="orders", package="fakeapp")
+    readme = _render_readme(cfg=cfg, module="orders", pkg_name="fakeapp", helpers=[], notes=[])
+
+    assert "MODULITH_BROKER=redis-streams\n" in env
+    assert "one host" not in env + readme
+
+
+def test_extract_warns_that_a_default_broker_leaves_the_service_without_events(
+    make_fake_app, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.chdir(tmp_path)
+    make_fake_app({"orders": ""}, extra_files={"contracts/__init__.py": ""})
+    out_dir = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+
+    assert result.exit_code == 0, result.output
+    assert "no event passes between the application and this service" in result.stderr
+    assert "## Choose a broker first" in (out_dir / "README.md").read_text()
 
 
 def test_extract_readme_says_the_worker_binds_its_store_from_the_url_and_refuses_without_one():
@@ -320,8 +400,8 @@ def test_database_broker_postgres_migration_has_sync_driver_and_packaged_config(
     readme = _render_readme(
         cfg=postgres_cfg, module="orders", pkg_name="fakeapp", helpers=[], notes=[]
     )
-    assert "modulith.adapters.__file__" in readme
-    assert "-x schema=orders upgrade head" in readme
+    assert "MODULITH_OUTBOX_URL=... modulith migrate" in readme
+    assert "schema=orders" not in readme  # the service's outbox store reads the default schema
     assert "PostgreSQL requires `psycopg[binary]`" in readme
 
 
@@ -1373,6 +1453,7 @@ def test_extract_stays_quiet_about_distributions_the_dependencies_cover(
     make_fake_app, monkeypatch, tmp_path
 ):
     pytest.importorskip("fastapi")
+    _use_a_networked_broker(monkeypatch)
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     monkeypatch.chdir(tmp_path)
     (tmp_path / "pyproject.toml").write_text(
@@ -1452,6 +1533,7 @@ def test_extract_stays_quiet_about_what_a_declared_dependency_imports_itself(
 ):
     libs = tmp_path_factory.mktemp("libs")
     _dependency_with_an_optional_import(monkeypatch, tmp_path, libs, optional_import)
+    _use_a_networked_broker(monkeypatch)
     make_fake_app({"orders": "import hostlib\n"}, extra_files={"contracts/__init__.py": ""})
     out_dir = tmp_path / "orders-service"
 
@@ -1479,6 +1561,44 @@ def test_extract_notes_a_distribution_the_module_imports_after_a_dependency_load
     listed = [line for line in notes.splitlines() if line.startswith("- ")]
     assert listed == ["- `optlib`"], notes
     assert "optlib" in result.stderr
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["first-party", "declared"])
+def test_extract_names_the_plugins_its_dependencies_do_not_install(
+    make_fake_app, monkeypatch, tmp_path, tmp_path_factory, declared
+):
+    libs = tmp_path_factory.mktemp("libs")
+    _installed_sibling(libs, "shoptracing", "shop-tracing")
+    (libs / "shop_tracing-1.0.dist-info" / "entry_points.txt").write_text(
+        "[modulith]\ntracing = shoptracing\n"
+    )
+    monkeypatch.syspath_prepend(str(libs))
+    monkeypatch.setenv(
+        "PYTHONPATH", os.pathsep.join(filter(None, [str(libs), os.environ.get("PYTHONPATH")]))
+    )
+    _use_a_networked_broker(monkeypatch)
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.chdir(tmp_path)
+    dependencies = '["shop-tracing"]' if declared else "[]"
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "app"\nversion = "0"\ndependencies = {dependencies}\n'
+    )
+    make_fake_app({"orders": ""}, extra_files={"contracts/__init__.py": ""})
+    out_dir = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+
+    assert result.exit_code == 0, result.output
+    readme = (out_dir / "README.md").read_text()
+    if declared:
+        assert result.stderr == ""
+        assert "Extraction notes" not in readme
+    else:
+        assert "the service runs without them: tracing = shoptracing, from shop-tracing" in (
+            result.stderr
+        )
+        notes = _readme_section(readme, "Extraction notes")
+        assert "- `tracing` = `shoptracing`, from `shop-tracing`" in notes
 
 
 def test_extract_copies_helper_file_beside_same_named_non_package_dir(

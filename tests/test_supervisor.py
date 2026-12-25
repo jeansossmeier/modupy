@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import json
 import logging
 import os
 import re
@@ -212,60 +213,72 @@ def test_derive_specs_marks_only_the_modules_own_process_splits_out(make_fake_ap
     assert [s.own_process for s in unset] == [False, False, False]
 
 
-def test_derive_specs_tells_the_shared_worker_which_events_a_module_elsewhere_consumes() -> None:
+@pytest.mark.parametrize("own_process", [None, ["agent", "shipping"]])
+def test_derive_specs_tells_every_worker_which_modules_consume_each_event(own_process) -> None:
+    consumers = {
+        "fakeapp.orders.OrderPlaced": ["agent", "billing"],
+        "fakeapp.orders.Shipped": ["shipping"],
+    }
+    modules = ["agent", "billing", "orders", "shipping"]
     specs = derive_specs_from_config(
         {
             "package": "fakeapp",
-            "modules": ["agent", "billing", "orders", "shipping"],
-            "own_process": ["agent", "shipping"],
+            "modules": modules,
+            "own_process": own_process,
             "env": {"UVICORN_LOG_LEVEL": "info"},
-            "consumers": {
-                "fakeapp.orders.OrderPlaced": ["agent", "billing"],
-                "fakeapp.orders.Invoiced": ["billing", "orders"],
-                "fakeapp.orders.Shipped": ["shipping"],
-            },
+            "consumers": consumers,
         }
     )
 
-    # Every worker gets the list: the others check it covers their listeners.
-    assert [s.module_name for s in specs] == ["agent", "billing,orders", "shipping"]
-    assert all(
-        s.env
-        == {
-            "UVICORN_LOG_LEVEL": "info",
-            "MODULITH_REMOTE_EVENT_TYPES": "fakeapp.orders.OrderPlaced,fakeapp.orders.Shipped",
-        }
-        for s in specs
-    )
+    assert len(specs) == (4 if own_process is None else 3)
+    for spec in specs:
+        env = dict(spec.env or {})
+        known = json.loads(env.pop("MODULITH_EVENT_CONSUMERS"))
+        assert known == {"modules": modules, "consumers": consumers}
+        assert env == {"UVICORN_LOG_LEVEL": "info"}
 
 
-def test_derive_specs_gives_no_remote_event_list_when_the_shared_worker_hosts_one_module() -> None:
-    """A worker hosting one module routes as any such worker does, without the list."""
-    specs = derive_specs_from_config(
+def test_an_isolated_worker_still_learns_what_the_modules_left_out_consume() -> None:
+    consumers = {"fakeapp.orders.OrderPlaced": ["billing", "orders"]}
+
+    (spec,) = derive_specs_from_config(
         {
             "package": "fakeapp",
-            "modules": ["agent", "orders"],
-            "own_process": ["agent"],
-            "consumers": {"fakeapp.orders.OrderPlaced": ["agent", "orders"]},
+            "modules": ["billing", "orders"],
+            "isolate": ["orders"],
+            "consumers": consumers,
         }
     )
 
-    assert [s.env for s in specs] == [None, None]
+    assert json.loads((spec.env or {})["MODULITH_EVENT_CONSUMERS"]) == {
+        "modules": ["billing", "orders"],
+        "consumers": consumers,
+    }
 
 
-def test_a_worker_never_inherits_a_remote_event_list_from_the_supervisor(monkeypatch) -> None:
-    """Without the list the supervisor built for it, a shared worker sends every event."""
+def test_derive_specs_leaves_out_a_consumer_list_too_long_for_an_environment_variable() -> None:
+    """Such a worker sends every event; with the list it could not start at all."""
+    consumers = {f"fakeapp.orders.{'Event' * 20}{n}": ["orders"] for n in range(1000)}
+
+    (spec,) = derive_specs_from_config(
+        {"package": "fakeapp", "modules": ["orders"], "consumers": consumers}
+    )
+
+    assert spec.env is None
+
+
+@pytest.mark.parametrize("name", ["MODULITH_REMOTE_EVENT_TYPES", "MODULITH_EVENT_CONSUMERS"])
+def test_a_worker_never_inherits_an_event_list_from_the_supervisor(monkeypatch, name: str) -> None:
+    """Without the list the supervisor built for it, a worker sends every event."""
     from modulith.supervisor import _build_worker_env
 
-    monkeypatch.setenv("MODULITH_REMOTE_EVENT_TYPES", "fakeapp.orders.OrderPlaced")
+    monkeypatch.setenv(name, "fakeapp.orders.OrderPlaced")
 
     unset = _build_worker_env(WorkerSpec("billing,orders", "fakeapp", 9001))
-    given = _build_worker_env(
-        WorkerSpec("billing,orders", "fakeapp", 9001, env={"MODULITH_REMOTE_EVENT_TYPES": ""})
-    )
+    given = _build_worker_env(WorkerSpec("billing,orders", "fakeapp", 9001, env={name: ""}))
 
-    assert "MODULITH_REMOTE_EVENT_TYPES" not in unset
-    assert given["MODULITH_REMOTE_EVENT_TYPES"] == ""
+    assert name not in unset
+    assert given[name] == ""
 
 
 def test_rules_from_specs_carry_the_own_process_mark_to_each_prefix() -> None:
@@ -669,6 +682,41 @@ async def test_run_supervised_starts_serves_then_stops() -> None:
     assert served.title == "modulith-proxy"
 
 
+@pytest.mark.real_process
+@pytest.mark.skipif(sys.platform == "win32", reason="sends SIGTERM")
+@pytest.mark.parametrize("signalled", [False, True])
+async def test_run_supervised_restart_ends_the_server_unless_a_signal_already_did(
+    signalled: bool,
+) -> None:
+    import httpx
+
+    sup = _FakeSupervisor()
+    held: list[str] = []
+    sup.hold_restarts = lambda: held.append("held")  # type: ignore[attr-defined]
+    port = _free_port()
+    restart = asyncio.Event()
+    serving = asyncio.create_task(
+        run_supervised([], "127.0.0.1", port, supervisor=sup, restart=restart)
+    )
+    async with httpx.AsyncClient() as client:
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                await client.get(f"http://127.0.0.1:{port}/_modulith/live")
+                break
+            except httpx.TransportError:
+                assert time.monotonic() < deadline, "the proxy never became reachable"
+                await asyncio.sleep(0.05)
+    restart.set()
+    if signalled:
+        os.kill(os.getpid(), signal.SIGTERM)
+    await asyncio.wait_for(serving, 30.0)
+
+    assert sup.events == ["start", "stop"]
+    assert restart.is_set() is not signalled
+    assert held == ["held"] * signalled
+
+
 async def test_run_supervised_stops_even_when_serve_raises() -> None:
     sup = _FakeSupervisor()
 
@@ -1039,6 +1087,64 @@ async def test_crashed_worker_is_restarted_with_backoff() -> None:
         assert len(calls) >= 2  # initial spawn + at least one restart
     finally:
         await sup.stop()
+
+
+@pytest.mark.real_process
+async def test_no_worker_is_restarted_once_a_shutdown_has_begun(tmp_path) -> None:
+    """The workers can leave before the supervisor stops them: systemd signals
+    every process of the service at once."""
+    spawned: list[str] = []
+    leave = tmp_path / "leave"
+
+    def builder(spec: WorkerSpec, port: int) -> list[str]:
+        spawned.append(spec.module_name)
+        script = (
+            "import os, sys, time\nwhile not os.path.exists(sys.argv[1]):\n    time.sleep(0.05)\n"
+        )
+        return [sys.executable, "-c", script, str(leave)]
+
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", _free_port())],
+        command_builder=builder,
+        restart_initial_delay=0.01,
+    )
+    await sup.start()
+    try:
+        sup.hold_restarts()
+        leave.touch()
+        await asyncio.wait_for(asyncio.gather(*sup._monitor_tasks), 30.0)
+    finally:
+        await sup.stop()
+
+    assert spawned == ["orders"]
+
+
+@pytest.mark.real_process
+async def test_a_port_taken_before_the_first_start_is_named_with_the_remedy(caplog) -> None:
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", 0)],
+        command_builder=lambda spec, port: _CRASH,
+        restart_initial_delay=0.01,
+        restart_max_delay=0.2,
+        max_restarts=1,
+        restart_healthy_uptime=60.0,
+    )
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = sup._specs[0].port = holder.getsockname()[1]
+        with caplog.at_level(logging.WARNING, logger="modulith.supervisor"):
+            await sup.start()
+            first = caplog.records[0].getMessage()
+            try:
+                await asyncio.wait_for(asyncio.gather(*sup._monitor_tasks), 30.0)
+            finally:
+                await sup.stop()
+
+    assert f"worker orders: port {port} is already in use" in first
+    assert "--worker-port-base" in first
+    assert "the dead worker started" not in caplog.text
+    assert f"Port {port} was still held by another process" in caplog.text
 
 
 # ---------------------------------------------------------------------------

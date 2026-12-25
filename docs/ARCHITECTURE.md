@@ -772,7 +772,10 @@ module worker stamps its module package in a `publisher_module` broker header
 (also on an outbox-routed send), or every package it hosts, comma-separated,
 when several modules share it, less any whose listener failed during a
 `publish()` outside a transaction, so that module's consumer retries it from
-the copy. A consumer skips the listeners those modules
+the copy. The header also names, by id, each listener that ran there and that
+other workers may hold as well: a plugin's, which no module owns, or one from a
+file outside its owner's package. A consumer skips the listeners the header
+names and those its modules
 own, so the broker copy reaching the publisher's own worker, or a second
 replica of it, does not run them again. Listeners of other modules run from the
 broker copy, as do all listeners for a message without the header (a publisher
@@ -780,8 +783,47 @@ that hosts no module, or one sent before the header existed). So a process that
 hosts no module stamps nothing, and a listener registered both in its own bus
 and in a worker runs in each; listeners must be idempotent under at-least-once
 delivery anyway.
-In process topology an event with no local listener is routed too, without `@externalized`, because its listeners live in other workers.
-A worker that several modules share (`own_process`, §10) cannot tell which of its modules published an event, so a local listener may belong to another module, and the publisher's peers in other workers would miss the event. `modulith run` therefore reads, in the subprocess that inspects the application before any worker starts, which modules consume each event type, and hands every worker the types a module outside that shared worker consumes (`MODULITH_REMOTE_EVENT_TYPES`). The shared worker routes those, local listener or not; any other event with a local listener stays in memory, as in a single process, so the broker plays no part in its publish. A listener registered outside any module import counts for no module, since it runs wherever its event is published; one in a file outside its owner's package, such as `app/shared.py`, counts for every module, since its owner can differ between workers. The worker also routes an event whose own listener failed during a `publish()` outside a transaction, for that module's consumer to retry, and, started without the list (by hand, or from a manifest you wrote), it routes every event it publishes. An event it routes despite a local listener that cannot be JSON-serialized stays with the worker's own listeners, with a WARNING once per event type, as it would in a worker hosting only its publisher; an `@externalized` event, or one with no local listener, still fails the publish. The list is built once, when `modulith run` starts, so a worker hosting one module that restarts with code listening to an event the list lacks logs an ERROR naming it: the shared worker may keep that event in memory until `modulith run` restarts.
+
+In process topology an event needs no `@externalized` to reach the other
+workers. One with no local listener always goes to the broker. One with a local
+listener goes there too, so that a module elsewhere that listens to it as well
+receives it, unless the worker knows that nothing outside it does:
+
+- `modulith run` reads, in the subprocess that inspects the application before
+  any worker starts, which modules consume each event type, and hands every
+  worker the answer (`MODULITH_EVENT_CONSUMERS`). An event consumed only by
+  modules the worker hosts stays in memory, as in a single process, so the
+  broker plays no part in its publish. A listener registered outside any module
+  import counts for no module, since it runs wherever its event is published;
+  one in a file outside its owner's package, such as `app/shared.py`, counts for
+  every module, since its owner can differ between workers.
+- That list covers the modules `modulith run` can see. A service extracted from
+  the application, or one written apart from it, shows only in the broker, so
+  before it serves and every 5 seconds after that, the worker asks the broker
+  who subscribes to the events it keeps in memory. Once a consumer group that
+  belongs to no module of the application does, the worker sends that event
+  too, and logs it at INFO. The built-in brokers answer through
+  `subscriber_groups(targets)`; with a broker that has no such method, or that
+  refuses the first look (a WARNING), the worker sends every event.
+- A worker started any other way, by hand, from a Kubernetes manifest or in an
+  extracted service, has no such list and sends every event it publishes. Its
+  own consumer skips the copy, so an event nobody else listens to costs one
+  message on the broker, and its publish fails when the broker is down. When
+  you do know what is consumed elsewhere, set `MODULITH_REMOTE_EVENT_TYPES` on
+  that worker to those event types, fully qualified and comma-separated, or to
+  an empty string when there are none: every other event it listens to then
+  stays in memory.
+
+The list is built once, when `modulith run` starts, so a worker that restarts
+with code listening to an event it did not listen to then logs an ERROR naming
+it: another worker may keep that event in memory until `modulith run` restarts.
+A worker that several modules share (`own_process`, §10) also routes an event
+whose own listener failed during a `publish()` outside a transaction, for that
+module's consumer to retry. An event routed despite a local listener that
+cannot be JSON-serialized stays with the worker's own listeners, with a WARNING
+once per event type; an `@externalized` event, or one with no local listener,
+still fails the publish.
+
 The runtime resolves an event's broker target in
 priority order:
 
@@ -794,7 +836,7 @@ In process topology the whole decision runs on every publish, and a bound sessio
 ```mermaid
 flowchart TD
     P["publish(event)"] --> H{"hook or explicit<br>target found?"}
-    H -->|no| X{"bare externalized, or<br>no local listener?"}
+    H -->|no| X{"bare externalized, no local<br>listener, or consumers<br>elsewhere not ruled out?"}
     X -->|no| N["no broker send"]
     X -->|yes| D["default target<br>{broker}:<br>{module}.{qualname}"]
     H -->|yes| G["broker target"]
@@ -1255,7 +1297,9 @@ split-readiness) with 80%/95% thresholds.
   The supervisor spawns one uvicorn subprocess per worker spec, forwards each
   worker's logs, and monitors them. Crash recovery restarts a dead worker with
   **exponential backoff (1 s doubling to 16 s)** plus a crash-loop breaker that
-  gives up after six consecutive crashes. On shutdown: POSIX `SIGTERM`s all
+  gives up after six consecutive crashes. On POSIX each worker leads a process
+  group of its own, so a terminal's Ctrl-C reaches the supervisor only and the
+  workers outlive the proxy's drain. On shutdown: POSIX `SIGTERM`s all
   workers, waits, then `SIGKILL`s stragglers; Windows has no signal delivery on
   `subprocess.Popen` — `terminate()`/`kill()` both call `TerminateProcess`, an
   immediate, unmaskable hard kill with no graceful pass, so the SIGKILL step
@@ -1263,10 +1307,10 @@ split-readiness) with 80%/95% thresholds.
   workers die with a SIGKILL'd/crashed supervisor) is Linux-only; on any other
   platform a hard-killed supervisor can orphan workers holding their
   statically-assigned ports, and the supervisor logs a warning once at startup
-  when that protection is unavailable. A worker whose supervisor has been gone
-  for 30 s exits on its own wherever orphans are reparented (not Windows),
-  which also covers a Linux worker whose blocked event loop cannot act on the
-  parent-death signal. With `worker_liveness_timeout_seconds` set, the
+  when that protection is unavailable. Wherever orphans are reparented (Linux
+  and macOS, not Windows) a worker whose supervisor is gone sends itself
+  `SIGTERM`, and exits without a shutdown if it still runs 30 s later, which
+  covers one whose blocked event loop cannot act on a signal. With `worker_liveness_timeout_seconds` set, the
   supervisor polls each worker's `/health` and kills a worker that stops
   answering, which the crash recovery then restarts.
 - **The reverse proxy** (`modulith/proxy.py`): a FastAPI ASGI app that routes

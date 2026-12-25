@@ -6203,6 +6203,17 @@ def test_store_location_masks_the_password() -> None:
     assert broker.store_location == "postgresql+asyncpg://app:***@db.internal:5432/shop"
 
 
+async def test_subscriber_groups_names_every_group_of_each_target(engine: Any) -> None:
+    broker = DatabaseBroker(engine=engine)
+    await broker.subscribe(["t.Only", "t.Shared", "t.Unasked"], "modulith-orders")
+    await broker.subscribe(["t.Shared"], "warehouse")
+
+    assert await broker.subscriber_groups(["t.Only", "t.Shared", "t.Nobody"]) == {
+        "t.Only": {"modulith-orders"},
+        "t.Shared": {"modulith-orders", "warehouse"},
+    }
+
+
 async def test_sole_subscriber_targets_lists_targets_no_other_group_holds(engine: Any) -> None:
     broker = DatabaseBroker(engine=engine)
     await broker.subscribe(["t.Only", "t.Shared", "t.Also"], "modulith-retired")

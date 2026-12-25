@@ -70,9 +70,10 @@ def _is_regular_package(module: Any) -> bool:
 
 
 # Broker header naming the module packages whose process published the event,
-# comma-separated, so a consumer can tell which listeners already ran at the
-# publisher (see ``Runtime.publisher_modules`` for the co-hosted module whose
-# listener failed there). Absent when the publisher hosts no module. The outbox
+# and the listeners without an owning module that ran there, comma-separated,
+# so a consumer can tell which listeners already ran at the publisher (see
+# ``Runtime.publisher_modules`` for the co-hosted module whose listener failed
+# there). Absent when the publisher hosts no module. The outbox
 # stores the same name in the row's carrier
 # (``builtin.outbox._dispatch_broker_route``), so keep one spelling.
 _PUBLISHER_MODULE_HEADER = "publisher_module"
@@ -330,9 +331,9 @@ class Runtime:
         self._listener_owners: dict[Callable[..., Any], str] = {}
         self._hosted_module: str | None = None
         self._cohosted_modules: tuple[str, ...] = ()
-        # Event types a module in another process consumes, fully qualified,
-        # as the supervisor gave them to a worker hosting several modules
-        # (see host_module); None when it gave none.
+        # Event types a consumer in another process subscribes to, fully
+        # qualified, as far as this worker knows (see host_module); None when
+        # it cannot know.
         self._remote_event_types: frozenset[str] | None = None
         # Set once a worker's consumer subscriptions and serializer allow-list
         # are computed from the listeners then registered; later listeners
@@ -565,17 +566,37 @@ class Runtime:
         public API) are then ignored by consumer subscriptions, broker
         dispatch and local publish, so they run only in their owner's worker.
 
-        ``remote_event_types`` names, fully qualified, the event types a module
-        in another process consumes; a worker hosting several modules sends
-        only those of its events with a local listener to the broker (see
-        ``_broker_route_target``). None, the default, means unknown: it then
-        sends every one.
+        ``remote_event_types`` names, fully qualified, the event types consumed
+        in another process; of its events with a local listener, this process
+        sends only those to the broker (see ``_broker_route_target``). None,
+        the default, means unknown: it then sends every one.
         """
         self._hosted_module = module_package
         self._cohosted_modules = cohosted
         self._remote_event_types = (
             None if remote_event_types is None else frozenset(remote_event_types)
         )
+
+    def add_remote_event_types(self, event_types: Collection[str]) -> None:
+        """Send these event types to the broker too, from the next publish on."""
+        if self._remote_event_types is not None:
+            self._remote_event_types |= frozenset(event_types)
+
+    def forget_remote_event_types(self) -> None:
+        """Send every event to the broker: who else consumes them is unknown."""
+        self._remote_event_types = None
+
+    def in_memory_event_types(self) -> list[str]:
+        """The event types with a local listener that never leave this process."""
+        remote = self._remote_event_types
+        if remote is None or self._event_bus is None:
+            return []
+        return [
+            fqn
+            for event_type in self.local_event_types(self._event_bus)
+            if (fqn := f"{event_type.__module__}.{event_type.__qualname__}") not in remote
+            and not getattr(event_type, "__modulith_externalized__", False)
+        ]
 
     def local_listeners(self, handlers: list[Callable[..., Any]]) -> list[Callable[..., Any]]:
         """The subset of ``handlers`` this process owns."""
@@ -592,22 +613,44 @@ class Runtime:
             bus, lambda h: self._listener_owners.get(h, hosted) == module_package
         )
 
-    def publisher_modules(self, failed: Collection[str] = ()) -> str | None:
+    def publisher_modules(
+        self, failed: Collection[str] = (), *, event_type: type | None = None
+    ) -> str | None:
         """The ``publisher_module`` header value: the module packages this process hosts.
 
-        ``failed`` names the hosted modules whose listener raised at an
-        in-memory publish. A worker hosting several modules leaves them out, so
-        each one's own consumer runs the broker copy as its retry, just as it
-        would in a worker of its own. A worker hosting one module names it
+        With ``event_type``, the ids of the listeners that ran here and that
+        other workers may have registered too follow (see ``_publisher_name``).
+
+        ``failed`` holds the names of those that raised at an in-memory
+        publish. A worker hosting several modules leaves them out, so each
+        module's own consumer runs the broker copy as its retry, just as it
+        would in a worker of its own. A worker hosting one module names all
         regardless: the failed listener is the publisher's own, which runs in
         its process only.
         """
         if self._hosted_module is None:
             return None
-        hosted = (self._hosted_module, *self._cohosted_modules)
+        ran = [self._hosted_module, *self._cohosted_modules]
+        if event_type is not None and self._event_bus is not None:
+            local = self.local_listeners(self._event_bus.listeners_for(event_type))
+            ran += [name for h in local if (name := self._publisher_name(h)) not in ran]
         if self._cohosted_modules:
-            hosted = tuple(module for module in hosted if module not in failed)
-        return ",".join(hosted) or None
+            ran = [name for name in ran if name not in failed]
+        return ",".join(ran) or None
+
+    def _publisher_name(self, handler: Callable[..., Any]) -> str:
+        """What the ``publisher_module`` header names ``handler`` by.
+
+        Its module, or its own id when several workers can hold it: a plugin's
+        listener, which no module owns, or one from a file outside its owner's
+        package, such as ``app/shared.py``, which each worker counts as the
+        module's whose import loaded it there.
+        """
+        from .builtin.outbox import _listener_id
+
+        owner = self._listener_owners.get(handler)
+        home = self._owning_module_package((getattr(handler, "__module__", None) or "",))
+        return owner if owner is not None and owner == home else _listener_id(handler)
 
     def bind_configured_outbox(self, bus: Any = None) -> None:
         """Bind a ``PostgresPublicationStore`` on ``outbox_url`` when none is bound.
@@ -867,7 +910,7 @@ class Runtime:
         return outbox._store is not None and outbox._bound_session() is not None
 
     async def _route_to_broker_guarded(
-        self, event: Any, *, has_local_handler: bool, failed_modules: Collection[str] = ()
+        self, event: Any, *, has_local_handler: bool, failed_listeners: Collection[str] = ()
     ) -> None:
         """``_maybe_route_to_broker`` + publish-span cleanup on failure.
 
@@ -877,7 +920,7 @@ class Runtime:
         """
         try:
             await self._maybe_route_to_broker(
-                event, has_local_handler=has_local_handler, failed_modules=failed_modules
+                event, has_local_handler=has_local_handler, failed_listeners=failed_listeners
             )
         except BaseException as exc:
             self._fire_publish_error(event, exc)
@@ -1008,11 +1051,10 @@ class Runtime:
         # is independent of local delivery, so a local listener failure (raised
         # below) must not suppress it. No-op unless the event resolves to a
         # remote target (see _maybe_route_to_broker).
-        failed = {self._listener_owners.get(h, self._hosted_module) for h, _ in failures}
         await self._route_to_broker_guarded(
             event,
             has_local_handler=True,
-            failed_modules={module for module in failed if module is not None},
+            failed_listeners={self._publisher_name(h) for h, _ in failures},
         )
 
         pm.hook.modulith_after_event_published(event=event, publication=publish_pub)
@@ -1035,10 +1077,10 @@ class Runtime:
         with the message; the dispatch hooks receive them as the publication's
         ``trace_context``, so a dispatch span joins the producer's trace.
 
-        ``publisher_module`` is the message's ``publisher_module`` header: the
-        module packages, comma-separated, whose process sent it. That process
-        already ran their listeners at publish, so they are skipped here; every
-        other listener runs. Without the header, every local listener runs.
+        ``publisher_module`` is the message's ``publisher_module`` header (see
+        ``publisher_modules``). The process that sent it already ran the
+        listeners it names, so they are skipped here; every other listener
+        runs. Without the header, every local listener runs.
 
         The cross-process consumers call this instead of ``bus.publish`` so a
         remotely-delivered event fires the same per-listener lifecycle hooks
@@ -1062,11 +1104,7 @@ class Runtime:
         handlers = self.local_listeners(bus.listeners_for(type(event)))
         if publisher_module:
             publishers = set(publisher_module.split(","))
-            handlers = [
-                h
-                for h in handlers
-                if self._listener_owners.get(h, self._hosted_module) not in publishers
-            ]
+            handlers = [h for h in handlers if self._publisher_name(h) not in publishers]
         if not handlers:
             return
         trace_context = {"traceparent": traceparent} if traceparent else None
@@ -1198,20 +1236,20 @@ class Runtime:
             annotation) — routed *regardless* of local listeners, so a fan-out
             event consumed both locally and remotely still reaches remote
             workers; OR
-          * it has no local listener — a cross-module event whose only consumer
-            lives in another worker process — routed under the default scheme.
+          * a process other than this one may consume it — a cross-module
+            event with no local listener, or one a local listener shares with a
+            module elsewhere — routed under the default scheme.
 
-        An event with a local listener and no externalization signal stays
-        in-process (no broker traffic), except in a worker hosting several
-        modules. That worker cannot tell which of its modules published, so it
-        routes such an event when a module in another process consumes it
-        (``host_module``'s ``remote_event_types``; every event when that is
-        unknown), and when ``listener_failed`` says a co-hosted listener raised
+        A process that hosts no module runs every listener itself, so only an
+        event with none leaves it. A worker sends an event with a local
+        listener too, unless it knows that nothing outside it consumes that
+        event (``host_module``'s ``remote_event_types``): not sending would
+        lose the event without a trace. A worker hosting several modules also
+        sends one when ``listener_failed`` says a co-hosted listener raised
         at a non-transactional publish, whose module's consumer then retries
-        it from the copy (see ``publisher_modules``). That route alone is
-        optional: an event with no JSON form stays in-process (see
-        ``_wire_payload``), as it would in a worker hosting only the
-        publisher. The destination is the
+        it from the copy (see ``publisher_modules``). The route of an event
+        with a local listener is optional: without a JSON form it stays
+        in-process (see ``_wire_payload``). The destination is the
         fully-qualified event name (module + qualname), matching the
         ``event_type`` header so a future consumer keys producer and consumer
         identically.
@@ -1233,17 +1271,16 @@ class Runtime:
         target = self._resolve_broker_target(event)
         optional = False
         if target is None:
-            # No externalization signal. Route only a listener-less event, by
-            # the default scheme; an in-process-only event isn't broker traffic.
-            # A worker hosting several modules also routes the events above:
-            # a local listener may be another module's than the publisher's,
-            # whose peers elsewhere would miss it.
+            # No externalization signal: the default scheme, unless every
+            # listener is known to run here.
             fqn = f"{type(event).__module__}.{type(event).__qualname__}"
             remote = self._remote_event_types
-            copied = bool(self._cohosted_modules) and (
-                listener_failed or remote is None or fqn in remote
+            crosses = self._hosted_module is not None and (
+                remote is None
+                or fqn in remote
+                or (listener_failed and bool(self._cohosted_modules))
             )
-            if has_local_handler and not copied:
+            if has_local_handler and not crosses:
                 return None
             optional = has_local_handler
             target = f"{cfg.broker}:{fqn}"
@@ -1285,29 +1322,28 @@ class Runtime:
                 self._warned_unroutable.add(event_type)
                 logger.warning(
                     "%s cannot be sent to the broker (%s), so only its listeners in "
-                    "this worker receive it. A worker hosting several modules sends "
-                    "an event across processes when a module in another process may "
-                    "listen to it, or to retry a listener here that failed, since it "
-                    "cannot tell which module published one; give the event a JSON form.",
+                    "this worker receive it. A worker sends an event it listens to "
+                    "itself when a module or service in another process may listen to "
+                    "it too; if one does, give the event a JSON form.",
                     event_type,
                     exc,
                 )
             return None
 
     async def _maybe_route_to_broker(
-        self, event: Any, *, has_local_handler: bool, failed_modules: Collection[str] = ()
+        self, event: Any, *, has_local_handler: bool, failed_listeners: Collection[str] = ()
     ) -> None:
         """Send an event to the broker when it crosses processes (direct path).
 
         Routing rules and failure modes live in ``_broker_route_target``.
         Used ONLY by the non-durable dispatch path — inside a transaction the
         runtime persists the route via ``outbox.persist_broker_route`` instead
-        and the send happens after commit (see ``publish``). ``failed_modules``
-        are the hosted modules whose listener just raised (see
+        and the send happens after commit (see ``publish``).
+        ``failed_listeners`` names the ones that just raised (see
         ``publisher_modules``).
         """
         route = self._broker_route_target(
-            event, has_local_handler=has_local_handler, listener_failed=bool(failed_modules)
+            event, has_local_handler=has_local_handler, listener_failed=bool(failed_listeners)
         )
         if route is None:
             return
@@ -1322,7 +1358,7 @@ class Runtime:
 
         event_type = f"{type(event).__module__}.{type(event).__qualname__}"
         headers = {"event_type": event_type, **trace_headers(_publish_trace_context())}
-        publishers = self.publisher_modules(failed_modules)
+        publishers = self.publisher_modules(failed_listeners, event_type=type(event))
         if publishers is not None:
             headers[_PUBLISHER_MODULE_HEADER] = publishers
         await registry.publish(target, payload, headers)

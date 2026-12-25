@@ -124,6 +124,23 @@ async def test_running_consumer_receives_event_published_after_start(
         await broker.close()
 
 
+async def test_subscriber_groups_names_every_group_of_each_target(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    broker = _broker(redis_url, redis_key_prefix)
+    try:
+        await broker.ensure_group("t.Shared", "modulith-orders")
+        await broker.ensure_group("t.Shared", "warehouse")
+        await broker.ensure_group("t.Unasked", "warehouse")
+        await broker.publish("t.Sent", b"{}")  # a stream no group reads
+
+        assert await broker.subscriber_groups(["t.Shared", "t.Sent", "t.Nobody"]) == {
+            "t.Shared": {"modulith-orders", "warehouse"}
+        }
+    finally:
+        await broker.close()
+
+
 # ---------------------------------------------------------------------------
 # Backlog: a message published before the group exists is still delivered
 # ---------------------------------------------------------------------------

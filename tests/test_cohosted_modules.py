@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -331,6 +332,31 @@ async def test_a_cohosted_listener_that_fails_at_publish_is_retried_from_the_bro
     await _deliver(path, "fakeapp.billing", target, payload, headers)
 
     assert billing.attempts == ["o-1", "o-1"]
+
+
+async def test_a_failed_listener_no_module_owns_is_retried_alone_from_the_broker_copy(
+    make_fake_app,
+) -> None:
+    orders, billing = _host_orders_and_billing(make_fake_app)
+    attempts: list[str] = []
+
+    async def audit(evt: Any) -> None:
+        attempts.append(evt.order_id)
+        if len(attempts) == 1:
+            raise RuntimeError("audit log down")
+
+    _runtime.register_listener(orders.OrderPlaced, audit)
+    fake = _register_fake_broker("testbroker")
+
+    with pytest.raises(RuntimeError, match="audit log down"):
+        await orders.place("o-1")
+    ((target, payload, headers),) = fake.published
+    assert headers is not None
+    assert headers[_PUBLISHER_MODULE_HEADER] == "fakeapp.orders,fakeapp.billing"
+
+    await _deliver("polling", "fakeapp.orders", target, payload, headers)
+
+    assert (attempts, billing.seen) == (["o-1", "o-1"], ["o-1"])
 
 
 def test_only_a_shared_worker_leaves_a_failed_module_out_of_the_header() -> None:

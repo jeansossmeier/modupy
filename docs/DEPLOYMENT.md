@@ -1194,7 +1194,9 @@ flowchart TD
 
 Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image`
 (default `<package>:latest`), `--namespace`, `--port` (default `8000`, valid
-range 1–65535), and `--host` (Ingress host). Deployment and Service object
+range 1–65535), and `--host` (Ingress host: a lower-case DNS name such as
+`shop.example.com` or `*.example.com`, without a scheme, port or path; anything
+else exits 1, since Kubernetes would refuse it). Deployment and Service object
 names are normalized to RFC-1123 labels (`myapp-order-items`); long names
 keep a readable prefix plus a stable hash, and invalid or colliding names
 fail generation. The Ingress path is **not** normalized — it is the raw
@@ -1207,10 +1209,17 @@ Each Deployment's `replicas` comes from that module's
 `[tool.modulith.workers]` count. Containers run
 `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0
 --port <port>`. The manifest sets module, package, topology, broker, and
-`MODULITH_CONTRACTS_MODULE` explicitly. It emits only database broker options
+`MODULITH_CONTRACTS_MODULE` explicitly, and `MODULITH_OUTBOX`,
+`MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_PRODUCTION`, `MODULITH_OBSERVABILITY`,
+`MODULITH_VERIFY_MANIFESTS` and `MODULITH_STRICT_BOUNDARIES` when you set them,
+in `pyproject.toml` or in the environment you run the generator in. It emits
+only database broker options
 with a supported `MODULITH_BROKER_*` contract and Redis options with their
-established `MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` names.
-Unknown or credential-like options are omitted.
+established `MODULITH_STREAM_PREFIX` and `MODULITH_STREAM_MAXLEN` names, from
+either place too. A setting with no environment variable (`outbox_options`,
+`subscriptions`, any other broker option) cannot be carried: the command names it
+on stderr and in the manifest's first comment, without its value, and the image
+must hold the `pyproject.toml` that sets it.
 The broker URL is never embedded: `MODULITH_BROKER_URL` (and `REDIS_URL` for
 Redis) reads key `url` from the generated `<package>-broker` Secret reference:
 
@@ -1467,7 +1476,7 @@ are deduplicated, but incompatible paths, components, top-level metadata,
 schema-key collisions, and duplicate operation IDs fail generation rather than
 discarding a definition. Install `modupy[fastapi]`; without FastAPI the command
 exits with that actionable installation instruction. Options: `--output`
-(default `openapi.json`), `--title` (default: the app package name), and
+(default `openapi.json`, `-` for stdout), `--title` (default: the app package name), and
 `--api-version` (default: `[project].version`, else `0.0.0`). Because generation
 imports application modules, run it only against trusted source. Alternatively,
 keep a checked-in schema generated from the single-process app.
@@ -1951,6 +1960,8 @@ sequenceDiagram
 
 The proxy gives its in-flight requests 30 s to finish and then cancels the rest, so a request waiting on a worker that never answers cannot hold up the stop. The supervisor then sends SIGTERM to every worker at once, and SIGKILL to any still running 30 s later.
 Within that window, in-flight requests and after-commit outbox deliveries run to completion, but a listener that a broker consumer is still running 1 s after its worker began to stop is cancelled, and its message is delivered again later. A plain `def` listener is the exception: it runs on an executor thread, so the stop cancels only the wait for it, the thread keeps running until the listener returns, and the worker does not exit before then unless SIGKILL ends it. Its message is delivered again later as well.
+Ctrl-C (SIGINT) runs the same sequence as SIGTERM: on POSIX the workers are in process groups of their own, so the terminal's Ctrl-C reaches only the supervisor, and they stay up until the proxy has finished. A second Ctrl-C ends everything at once, with SIGKILL to every worker and to the processes it started.
+Whatever signals the workers as well, such as systemd's default `KillMode=control-group`, makes them leave while the proxy still drains, and requests in flight then fail. The supervisor does not start them again during a shutdown. Set `KillMode=mixed` in the unit so that only the supervisor gets the SIGTERM. A Windows console sends Ctrl-C to every process, so there the workers stop at once.
 A pod from the generated Kubernetes manifests runs a worker alone, so it gets SIGTERM directly and skips the supervisor's steps.
 
 A database or SHM consumer's worst-case stop (41 s) is longer than that 30 s window, so SIGKILL can cut a slow stop short. The messages the consumer still held then come back through the reclaim described under [Recovering from Broker Failure](#recovering-from-broker-failure): after `reclaim_stale_seconds` on the database and SHM brokers, after `reclaim_min_idle_ms` on Redis.
@@ -1960,10 +1971,10 @@ In Kubernetes the pod's `terminationGracePeriodSeconds` takes the place of the s
 Windows has no signal delivery on `subprocess.Popen` (`terminate()`
 is an immediate `TerminateProcess`, with no softer step for a worker's
 lifespan to trap), and the `PDEATHSIG` orphan protection that stops a
-hard-killed supervisor from leaving workers behind is Linux-only. A worker
-that outlives its supervisor by 30 s, on Linux because its event loop is
-blocked and cannot act on that signal, or on macOS, exits on its own; on
-Windows it keeps running until it is killed.
+hard-killed supervisor from leaving workers behind is Linux-only. On macOS each
+worker notices within a second that its supervisor is gone and shuts itself
+down. On both, a worker that still runs 30 s later, its event loop blocked,
+exits without a shutdown. On Windows it keeps running until it is killed.
 
 ---
 
@@ -1993,7 +2004,9 @@ Windows it keeps running until it is killed.
    - Blocked (exit 1) by the module's own outbound boundary violations, tables it shares with another module, or a runtime import of another declared module from any copied file — `--force` overrides only these three and records what it overrode in the generated README; a non-empty `--output` directory is never overridable
    - Before publishing, imports the extracted module, its contracts module and its `_manifest` (as a worker does, tolerating only an absent contracts module or manifest) in a subprocess from the staged tree, and exits 1 naming the failing import if that fails, or if the import loads first-party code from the source tree outside the extracted copy (reachable through `PYTHONPATH` or an editable install), so the service's third-party dependencies must be installed where you run `extract`
    - Warns on stderr, and lists under "Extraction notes" in the generated README, each third-party distribution that import loaded but the generated dependencies and chosen extras do not cover; what a covered distribution's own code imports, such as an optional import inside it, is left out. The warning never fails the extraction
-   - Other modules keep sending events via the broker; the extracted service subscribes and acts. As in a worker, the service binds its outbox store from `MODULITH_OUTBOX_URL` (`[tool.modulith].outbox_url`) and refuses to start without a store when `MODULITH_OUTBOX` is not `memory`, because the app's `main.py` is not copied (see [Durable Single-Process](#durable-single-process-outbox-pattern)). The generated `.env.example` and README list `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL`
+   - Warns the same way about each installed modupy plugin (an entry point in the `modulith` group) those dependencies do not install, such as one your application registers itself: its hooks, event routing and tracing included, do not run in the service until you add it there
+   - Warns when the application's broker works on one host only (`memory`, `shm`, or `database` on SQLite), because no event then passes between the application and the service. The generated README says so first, and `.env.example` leaves `MODULITH_BROKER` empty for `memory` and `shm`. Set the same `database` or `redis-streams` broker on both sides
+   - Other modules keep sending events via the broker; the extracted service subscribes and acts. An event the application's own modules also listen to reaches it too: each worker of `modulith run` asks the broker for subscribers outside the application before it serves and every 5 seconds after, so start the service before you remove the module, and no event falls in between. As in a worker, the service binds its outbox store from `MODULITH_OUTBOX_URL` (`[tool.modulith].outbox_url`) and refuses to start without a store when `MODULITH_OUTBOX` is not `memory`, because the app's `main.py` is not copied (see [Durable Single-Process](#durable-single-process-outbox-pattern)). The generated `.env.example` and README list `MODULITH_OUTBOX` and `MODULITH_OUTBOX_URL`, and the README's `MODULITH_OUTBOX_URL=... modulith migrate` creates the tables there
    - How contracts, helpers, symlinks, namespace folders and first-party code are handled, and which dependencies the generated `pyproject.toml` declares: [What `modulith extract` copies and checks](#what-modulith-extract-copies-and-checks)
 
 This path is why modupy exists: **every module is a potential microservice, but you pay that cost only when it's profitable.**
@@ -2052,6 +2065,7 @@ stateDiagram-v2
 ```
 
 A process a dead worker started (a fork-started pool child, say) can outlive it and keep the worker's port. The supervisor never kills it: it kills no process group, so a dead worker's descendants keep running. If the port is still held after the wait, the respawn fails to bind and the give-up message says that port was still held by another process instead of telling you to fix the module. Stop that process, or move the workers with `--worker-port-base`, then restart the supervisor.
+A port that is already taken when the supervisor starts gets a WARNING at once, `worker orders: port 9002 is already in use, by another program or by a worker of an earlier run that is still stopping`. The other modules start normally, and this one answers when the port is free, or never if the program keeps it: `--worker-port-base` moves the whole range.
 
 1. Read the supervisor's output (the terminal running `modulith run`, or the container logs): it prefixes every worker line with the worker's name, such as `[orders]`
 2. Test the broker itself: connect to its URL with `psql` (without the `+asyncpg` driver suffix) or `redis-cli`, or read a worker's `/health`, which answers 503 while its broker consumer is not ready. `modulith doctor` does not do this: it reports on configuration, module boundaries and the outbox, and its Redis check skips the live query without failing when no server answers

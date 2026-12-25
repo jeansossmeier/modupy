@@ -257,14 +257,16 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 |---|---|---|
 | `APP_MODULE` | required | the ASGI app as `package.module:attribute`, for example `myapp.main:app` |
 | `--topology` | `[tool.modulith] topology`, else `single` | `processes` starts one worker per module behind a proxy |
-| `--isolate` | none | process topology with only this module started; the other modules' routes answer 404 |
-| `--reload/--no-reload` | `--reload` | uvicorn's reload; single process only |
+| `--isolate` | none | process topology with only this module started; the other modules' routes answer 404. Exit 1 with an explicit `--topology single` |
+| `--reload/--no-reload` | `--reload` | restart when a Python file of the project changes; under the process topology every worker restarts |
 | `--host` | `127.0.0.1` | bind address |
 | `--port` | `8000` | public port |
 | `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker |
-| `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology |
+| `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology; a single process ignores it with a warning |
 
+`dev` and `run` work from any directory inside the project: the nearest `pyproject.toml` going up names the root the app is imported from. From the directory above it they exit 1 with `... is a project directory, not the package ...`; `cd` into the project.
 Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.
+Process topology: a changed `.py` file prints `myapp/orders/api.py changed; restarting the workers`. Code that does not import prints its error and `not started; waiting for the next change`: fix the file and it starts again. Files other than `.py`, such as `pyproject.toml`, need a restart of the command.
 Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
 
 ### `modulith run`
@@ -279,10 +281,10 @@ Same options as `dev`, without `--isolate` and `--reload`, and with two differen
 | Option | Default | Effect |
 |---|---|---|
 | `--host` | `0.0.0.0` | bind address |
-| `--workers` | none | a JSON object such as `'{"orders": 4}'`; process topology only. It replaces the whole `[tool.modulith.workers]` table. Each key is a discovered module or `default`, each value a positive integer |
+| `--workers` | none | a JSON object such as `'{"orders": 4}'`; process topology only, a single process ignores it with a warning. It replaces the whole `[tool.modulith.workers]` table. Each key is a discovered module or `default`, each value a positive integer |
 
 `run` prints no boundary warnings. Single process prints `modulith run → myapp.main:app on http://0.0.0.0:8000` and becomes uvicorn.
-Under the process topology, `run` and `dev` print one line and then serve until SIGINT or SIGTERM, after which they exit 0:
+Under the process topology, `run` and `dev` print one line and then serve until SIGINT (Ctrl-C) or SIGTERM, after which they finish the requests in flight and exit 0. A second Ctrl-C ends everything at once:
 
 ```text
 $ modulith run myapp.main:app --topology processes --host 127.0.0.1
@@ -290,6 +292,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 ```
 
 - Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. Wait for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
+- `warning: there is no module 'myapp.mian'`: the app argument names a module that does not exist. The workers start without the app, so this is only a likely typo.
 - Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 
@@ -391,9 +394,9 @@ modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port
 | `--image` | `<package>:latest` | container image |
 | `--namespace` | none | namespace for every object |
 | `--port` | `8000` | container port every worker listens on |
-| `--host` | none | Ingress host |
+| `--host` | none | Ingress host: a DNS name such as `shop.example.com`, without a scheme, port or path |
 
-One Deployment and Service per module, plus one Ingress. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. See [deployment.md](deployment.md).
+One Deployment and Service per module, plus one Ingress. A `note:` on stderr names the settings that have no environment variable, which the image's `pyproject.toml` must hold. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. See [deployment.md](deployment.md).
 
 ### `modulith openapi`
 
@@ -403,7 +406,7 @@ modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION]
 
 | Option | Default |
 |---|---|
-| `--output` | `openapi.json` |
+| `--output` | `openapi.json`; `-` writes the document to stdout and the other lines to stderr |
 | `--title` | the package name |
 | `--api-version` | `[project] version`, else `0.0.0` |
 
