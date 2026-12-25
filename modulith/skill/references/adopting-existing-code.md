@@ -16,7 +16,7 @@ Contents: [Rules](#rules-for-the-whole-adoption) · [Audit](#step-1-audit) · [M
 4. Never add a new violation to the baseline to make it pass. The baseline holds the violations that existed when adoption began; it only shrinks.
 5. Keep `strict_boundaries` off until `modulith verify --fail-on-warnings` passes without a baseline.
 
-Install the command (`pip install 'modupy[cli]'`, or `uv add 'modupy[cli]'`), then name the import package. CLI commands otherwise take `[project] name` and fail when it differs (`error: the application package 'shop_api' failed to import (ModuleNotFoundError: No module named 'shop_api')`):
+Install modupy with its command (`pip install 'modupy[fastapi,cli]'`, or `uv add 'modupy[fastapi,cli]'`), then name the import package. CLI commands otherwise take `[project] name` and fail when it differs (`error: the application package 'shop_api' failed to import (ModuleNotFoundError: No module named 'shop_api')`):
 
 ```toml
 [tool.modulith]

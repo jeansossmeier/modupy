@@ -1380,7 +1380,7 @@ The first `publish()` bootstraps modupy ([§6.1](#61-lazy-bootstrap)): it discov
 
 ```bash
 # 1. Install (the CLI needs the cli extra)
-uv add 'modupy[cli]'
+uv add 'modupy[fastapi,cli]'
 
 # 2. Audit existing structure (writes MIGRATION.md by default; --output to change;
 #    --force to replace a file that already exists.

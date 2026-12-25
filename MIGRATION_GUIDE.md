@@ -23,11 +23,12 @@ are optional and gated on real need.
 ## Step 1 — Install and audit
 
 ```bash
-uv add 'modupy[cli]'           # or: pip install 'modupy[cli]'
+uv add 'modupy[fastapi,cli]'   # or: pip install 'modupy[fastapi,cli]'
 ```
 
-The `cli` extra brings the `modulith` command; `modupy` without it is only the
-library. Then name your package, the one you import, in `pyproject.toml`:
+The `cli` extra brings the `modulith` command, and `fastapi` what it needs to
+serve one process per module later on; `modupy` alone is only the library. Then
+name your package, the one you import, in `pyproject.toml`:
 
 ```toml
 [tool.modulith]
@@ -378,7 +379,7 @@ sync one your sessions use. Code that already owns its commit can bind its sessi
 itself with `bind_session`/`unbind_session`; see recipe 6 in
 [docs/COOKBOOK.md](docs/COOKBOOK.md).
 
-Start the outbox with your app:
+Start the outbox with your app. If it has a lifespan already, add these calls to it:
 
 ```python
 # app/main.py
