@@ -297,6 +297,21 @@ outbox tables and also the `broker_*` tables of the database broker. The chain
 records its revision in its own `modulith_alembic_version` table, so it can
 share a database with your application's Alembic history in `alembic_version`.
 
+`alembic revision --autogenerate` proposes to drop every table your metadata
+does not list, and dropping modupy's tables destroys every undelivered event.
+modupy registers an Alembic plugin that takes those drops out of the revision
+and logs `Kept modupy's tables: ...`, so on Alembic 1.18 and newer your
+`env.py` needs nothing. Older versions load no plugins: add this line to your
+`env.py`, or upgrade Alembic.
+
+```python
+import modulith  # keeps modupy's tables out of --autogenerate
+```
+
+`modulith migrate` and `modulith doctor` warn when an Alembic environment in
+your project is not protected, and when one of its revisions already drops a
+modupy table.
+
 On MySQL and MariaDB, run `modulith migrate` again after upgrading modupy if
 you already have the outbox tables. Revision `0009` widens their timestamp
 columns from `DATETIME` to `DATETIME(6)`; before it, those servers stored the

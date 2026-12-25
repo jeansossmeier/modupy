@@ -3030,6 +3030,8 @@ def migrate(
     async driver for the sync one the migrations use. The chain creates the
     outbox tables and the `broker_` tables of the database broker.
     """
+    from ._alembic import application_findings
+
     try:
         from alembic import command
         from alembic.config import Config
@@ -3065,6 +3067,9 @@ def migrate(
         typer.echo(f"error: migration failed: {exc}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"migrated {_masked_url(target)} to {revision}")
+    pyproject = _find_pyproject()
+    for finding in application_findings(pyproject.parent if pyproject else Path.cwd()):
+        typer.echo(f"warning: {finding}", err=True)
 
 
 # ---------------------------------------------------------------------------

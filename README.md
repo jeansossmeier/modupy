@@ -513,6 +513,10 @@ outbox_url = "postgresql+asyncpg://app@db/app"   # your business database, or MO
 modulith migrate   # creates the outbox tables in that database
 ```
 
+If your app has its own Alembic migrations, `--autogenerate` leaves these
+tables alone. Before Alembic 1.18, add `import modulith` to your `env.py` first,
+or it drops them together with every undelivered event.
+
 Publish inside your transaction:
 
 ```python

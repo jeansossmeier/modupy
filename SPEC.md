@@ -776,7 +776,7 @@ Output is Markdown, written to `MIGRATION.md` or the file `--output` names (`-` 
 - **Boundary health**: violation count, and drift from the ratchet baseline file that `--baseline=PATH` names (default `.modulith-baseline.json`, the same option and default as `modulith verify`): violations the baseline lists only warn, a violation it does not list is an error, and a missing file counts as an empty baseline
 - **Process-split readiness**: percentage of cross-module interactions that are events vs direct calls (the "are you ready to split this module?" metric), plus per-module counts of cross-module table references and of tables not prefixed with the module's name — table-only coupling reports a warning even when there are no import/event interactions, and the "microservice-ready" tier requires zero cross-module table references
 - **Schema drift**: events whose field definitions (name, annotation, default — fingerprinted via AST) changed since the last doctor run. The check is an unconditional fingerprint diff against a cache file (`.modulith-schemas.json`): it flags *every* definition change as the cue to version consciously — it does not read or compare any `schema_version` attribute
-- **Outbox health**: incomplete, completed, and dead-lettered counts
+- **Outbox health**: incomplete, completed, and dead-lettered counts, and whether the application's own Alembic would drop modupy's tables ([§10.1](#101-postgres-outbox-store))
 - **Listener registration coverage**: declared listeners vs actually-registered listeners
 - **SHM notifier**: whether each SHM broker's hint ring actually attached (a `shm_capacity` change on an existing hint file leaves the notifier dead — delivery still works, only slower)
 - **Actuator token**: under `topology = "processes"`, whether the actuator would start unmounted (`auto` mode, no `MODULITH_ACTUATOR_TOKEN`, non-loopback bind) or refuse to start (`token` mode, no token, reported as an error)
@@ -982,6 +982,17 @@ modulith migrate --url 'postgresql+psycopg://user:pass@localhost/mydb'
 The chain tracks its revision in `modulith_alembic_version`, not Alembic's
 default `alembic_version`, so it runs in a database that has its own Alembic
 history.
+
+An application's own `alembic revision --autogenerate` would propose to drop
+modupy's tables, since its metadata does not list them. The entry point
+`alembic.autogenerate.modupy` (group `alembic.plugins`, Alembic 1.18+) takes
+the drops of the outbox tables, the `broker_*` tables and
+`modulith_alembic_version` out of the revision, in any schema, and logs one
+INFO line. Older versions of Alembic load no plugins; there, importing
+`modulith` in `env.py` registers the same rule. `modulith migrate` and the
+outbox-health check of `modulith doctor` warn when the project's Alembic
+environment runs without the rule, and when one of its revisions already drops
+a modupy table.
 
 ### 10.2 Redis Streams Broker
 
@@ -1470,6 +1481,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `k8s.py` | ✅ | `modulith k8s-manifest`: a Deployment and Service per module plus one Ingress |
 | `openapi.py` | ✅ | `modulith openapi`: build each module's OpenAPI document and merge them |
 | `py.typed` | ✅ | PEP 561 marker: type checkers read the package's inline annotations |
+| `_alembic.py` | ✅ | Internal: the `alembic.plugins` entry point that keeps the application's `--autogenerate` from dropping modupy's tables, and the check behind the warnings about it |
 
 ### Built-in plugins: `modulith/builtin/`
 

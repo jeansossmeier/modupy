@@ -279,6 +279,12 @@ modulith = "modulith.cli:main"
 [project.entry-points."pytest11"]
 modulith = "modulith.testing"
 
+# Alembic plugin entry point (Alembic 1.18+). Keeps the application's own
+# `alembic revision --autogenerate` from dropping modupy's tables. The name
+# must stay inside `alembic.autogenerate.*`, the plugins Alembic runs by default.
+[project.entry-points."alembic.plugins"]
+"alembic.autogenerate.modupy" = "modulith._alembic:plugin"
+
 # ---------------------------------------------------------------------------
 # Tool configurations
 # ---------------------------------------------------------------------------

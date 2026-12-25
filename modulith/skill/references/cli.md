@@ -346,6 +346,8 @@ migrated sqlite:///myapp.db to head
 
 Exit 1: no URL (`error: no database URL to migrate. ...`), the drivers are missing, or the migration failed (`error: migration failed: ...`).
 
+A `warning:` about the app's own Alembic means its `--autogenerate` or one of its revisions drops modupy's tables, and every undelivered event with them. Apply the fix the warning names before running `alembic upgrade`; see [outbox.md](outbox.md).
+
 ### `modulith outbox`
 
 Every subcommand needs a durable outbox bound in the command's own process, which `outbox_url` does. With the default `memory` outbox each exits 1 with `no outbox store: ...`; that is not a fault in the app.

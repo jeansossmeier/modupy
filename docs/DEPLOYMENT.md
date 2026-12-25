@@ -176,11 +176,23 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
 
   The chain records its revision in its own table, `modulith_alembic_version`
   (in the migration schema when one is set), so it can share a database with
-  your application's Alembic history in `alembic_version`. After upgrading
-  modupy, run `modulith migrate` again before the new version starts: the
-  store maps each of its columns on every save, so against a table that lacks
-  one each publish fails, and with a bound session that takes the business
-  transaction down with it.
+  your application's Alembic history in `alembic_version`. Your own
+  `alembic revision --autogenerate` leaves modupy's tables alone: modupy
+  registers the Alembic plugin `alembic.autogenerate.modupy`, which takes their
+  drops out of the revision and logs `Kept modupy's tables: ...`. Two setups
+  need a line in your `env.py`: Alembic before 1.18 loads no plugins, so add
+  `import modulith`; and an `autogenerate_plugins` list passed to
+  `context.configure()` must keep `alembic.autogenerate.*` or name the plugin.
+  Without the plugin, autogenerate proposes `op.drop_table('event_publications')`,
+  which destroys every undelivered event; `modulith migrate` and
+  `modulith doctor` warn about both setups, and about a revision that already
+  drops one of the tables. To remove the tables on purpose, write the drops by
+  hand.
+
+  After upgrading modupy, run `modulith migrate` again before the new version
+  starts: the store maps each of its columns on every save, so against a table
+  that lacks one each publish fails, and with a bound session that takes the
+  business transaction down with it.
 - In a single-process app, call `modulith.bootstrap()` and then
   `outbox.start()` in the lifespan's startup half. Bootstrap binds the store,
   and it is lazy: without the explicit call it first runs at the first

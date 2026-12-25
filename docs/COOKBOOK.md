@@ -407,6 +407,11 @@ modulith migrate --schema orders          # Postgres only; see the per-module sc
 The chain also creates the `broker_*` tables of the database broker (recipe 8)
 in that database. They stay unused unless you select that broker.
 
+Your own Alembic history can live in the same database: `alembic revision
+--autogenerate` leaves modupy's tables alone. Before Alembic 1.18, add
+`import modulith` to your `env.py`; without it the revision drops them, and
+every undelivered event with them.
+
 Alembic's own command works as the alternative. modupy ships its alembic
 config inside the installed package, and `MODULITH_DB_URL` (a sync-driver URL)
 is the variable it reads:
