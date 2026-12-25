@@ -586,10 +586,13 @@ Your tables stay yours. A module that has none yet starts with a model and a ses
 
 ```python
 # myapp/orders/_storage.py, a new file
+import os
+
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-engine = create_async_engine("sqlite+aiosqlite:///myapp.db")  # the database of outbox_url
+# The database of outbox_url: the events are saved in it with your data.
+engine = create_async_engine(os.environ.get("MODULITH_OUTBOX_URL", "sqlite+aiosqlite:///myapp.db"))
 sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
 
 
@@ -659,7 +662,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 ```
 
-Listeners now run after the commit, in the background, so a test waits for the event instead of reading the result at once ([Cookbook](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#9-test-an-event-flow-with-the-pytest-plugin)).
+Listeners now run after the commit, in the background, so the tests you have need a database and have to wait for the result: [Test an app that uses the outbox](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#test-an-app-that-uses-the-outbox) shows how.
 Delivery is at least once, so make listeners safe to run twice.
 
 Watch delivery, and fix it when a listener keeps failing:

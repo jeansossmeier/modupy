@@ -33,6 +33,7 @@ already have, start with [MIGRATION_GUIDE.md](../MIGRATION_GUIDE.md) instead.
     - [No-subscriber and orphan-replay policies](#no-subscriber-and-orphan-replay-policies)
     - [Declaring broker destinations](#declaring-broker-destinations)
 9. [Test an event flow with the pytest plugin](#9-test-an-event-flow-with-the-pytest-plugin)
+    - [Test an app that uses the outbox](#test-an-app-that-uses-the-outbox)
 10. [Enforce boundaries in CI](#10-enforce-boundaries-in-ci)
 11. [Extend modupy with a plugin](#11-extend-modupy-with-a-plugin)
 
@@ -1341,6 +1342,49 @@ reloading), mark them `@pytest.mark.modulith_isolated` to run in a subprocess,
 with the same pytest options as the rest. To stop at a `breakpoint()` in one, run
 pytest with `-s`. pytest-cov does not measure these tests, so code that only they
 reach counts as not covered.
+
+### Test an app that uses the outbox
+
+With the outbox on, listeners run after the commit, in the background. Give each
+test a database of its own, start the app through its lifespan, and wait for the
+result:
+
+```python
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+from modulith.cli import app as cli
+from typer.testing import CliRunner
+
+
+@pytest.fixture
+def database(modulith_app, monkeypatch, tmp_path):
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
+    migrated = CliRunner().invoke(cli, ["migrate"])  # the outbox tables
+    assert migrated.exit_code == 0, migrated.output
+
+
+def test_an_order_is_fulfilled(database):
+    from myapp.main import app
+
+    with TestClient(app) as client:  # `with` runs the lifespan, which starts the outbox
+        order_id = client.post("/orders", json={"customer_id": "alice"}).json()["order_id"]
+        deadline = time.monotonic() + 5
+        while (answer := client.get(f"/orders/{order_id}/fulfilment")).status_code == 404:
+            assert time.monotonic() < deadline, "the order was not fulfilled within 5 s"
+            time.sleep(0.05)
+
+    assert answer.json() == {"order_id": order_id, "fulfilled": True}
+```
+
+- The app's own engine has to read `MODULITH_OUTBOX_URL` as well, or the test
+  writes to your development database.
+- `migrate` creates only modupy's tables. Create your own in the lifespan, as the
+  README does, or in the fixture, with your migrations.
+- For a test of what a listener does, not of its delivery, mark it
+  `@pytest.mark.modulith_no_outbox`: `publish()` then delivers in memory, before
+  it returns.
 
 ---
 
