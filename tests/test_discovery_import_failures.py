@@ -175,6 +175,29 @@ def test_sys_exit_on_import_is_an_import_failure(make_fake_app, file: str) -> No
     assert "calls sys.exit() when it is imported" in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("source", "first_line"),
+    [
+        ("import missing_library\n", ", line 1, in <module>\n    import missing_library"),
+        ("def broken(:\n", ", line 1\n    def broken(:"),
+    ],
+)
+@pytest.mark.parametrize("file", ["__init__.py", "_manifest.py"])
+def test_the_traceback_of_a_module_starts_in_the_application(
+    make_fake_app, caplog, source: str, first_line: str, file: str
+) -> None:
+    from modulith import configure, publish
+
+    configure(package=make_fake_app({"broken": ""}, extra_files={f"broken/{file}": source}))
+
+    with pytest.raises(ConfigurationError):
+        _run(publish(object()))
+
+    traceback = caplog.text.split("failed to import", 1)[1]
+    assert first_line in traceback
+    assert traceback.count('  File "') == 1, traceback
+
+
 def test_inspection_that_ends_early_is_an_error(make_fake_app, capsys) -> None:
     """The child that inspects the application for `modulith run` can end with code
     0 and no report, which reached the user as a FileNotFoundError traceback."""

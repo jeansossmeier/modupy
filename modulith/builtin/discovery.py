@@ -17,7 +17,7 @@ import importlib
 import importlib.util
 import logging
 import pkgutil
-from types import ModuleType
+from types import ModuleType, TracebackType
 
 from modulith import ConfigurationError, ModuleInfo, hookimpl
 from modulith.config import _find_pyproject
@@ -42,6 +42,18 @@ def _reason(exc: BaseException) -> str:
     if isinstance(exc, SystemExit):
         return f"{exc!r}: it calls sys.exit() when it is imported"
     return f"{type(exc).__name__}: {exc}"
+
+
+def _from_the_application(
+    exc: BaseException,
+) -> tuple[type[BaseException], BaseException, TracebackType | None]:
+    """``exc`` for ``exc_info``, without the lines of modulith and importlib that come first."""
+    trace = exc.__traceback__
+    while trace is not None and trace.tb_frame.f_code.co_filename.startswith(
+        (__file__, importlib.__file__, "<frozen importlib")
+    ):
+        trace = trace.tb_next
+    return type(exc), exc, trace
 
 
 def import_application_package(app_package: str) -> ModuleType:
@@ -70,7 +82,12 @@ def import_application_package(app_package: str) -> ModuleType:
         # Returning [] here would make `modulith verify`
         # print "✓ no boundary violations" and exit 0 on an unimportable
         # application package.
-        logger.exception("could not import application package %r: %s", app_package, _reason(exc))
+        logger.error(
+            "could not import application package %r: %s",
+            app_package,
+            _reason(exc),
+            exc_info=_from_the_application(exc),
+        )
         raise ConfigurationError(
             f"the application package {app_package!r} failed to import "
             f"({_reason(exc)}). Nothing can be discovered or "
@@ -152,7 +169,12 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
             importlib.import_module(package_name)
         except (Exception, SystemExit) as exc:
             imported_ok = False
-            logger.exception("module %r failed to import: %s", package_name, _reason(exc))
+            logger.error(
+                "module %r failed to import: %s",
+                package_name,
+                _reason(exc),
+                exc_info=_from_the_application(exc),
+            )
             _import_failures[package_name] = (
                 f"module {package_name!r} failed to import: {_reason(exc)}"
             )
@@ -173,7 +195,11 @@ def modulith_discover_modules(app_package: str) -> list[ModuleInfo]:
                 try:
                     importlib.import_module(manifest_name)
                 except (Exception, SystemExit) as exc:
-                    logger.exception("module %r failed to import its manifest", package_name)
+                    logger.error(
+                        "module %r failed to import its manifest",
+                        package_name,
+                        exc_info=_from_the_application(exc),
+                    )
                     # A broken _manifest.py never reaches declare_module(),
                     # so the module would be silently exempt from manifest
                     # verification — record it for bootstrap instead.
