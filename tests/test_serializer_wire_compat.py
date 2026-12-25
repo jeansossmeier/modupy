@@ -1066,6 +1066,10 @@ WIRE_CHANGES: dict[str, Change] = {
         "'!TypeError'",
         '0.13.2 consumers delivered this value unchanged, but this release decodes Optional[X] like X and raises on it, so serialize refuses the event at publish (the upgrade note lists it)',
     ),
+    'A_seq_item_other[0]': Change(
+        b'{"v":[{"__modulith_union_type__":"test_serializer_wire_compat.Item","value":{"price":"2","qty":1,"sku":"a"}},{"__modulith_union_type__":"test_serializer_wire_compat.Other","value":{"name":"n"}}]}',
+        'a dataclass in a union inside an abstract collection reached 0.13.2 consumers as a plain dict, and its bare fields can fit another member; it now carries the tag a list item already had, so a 0.13.2 consumer gets the tagged dict instead of the field dict',
+    ),
     'A_seq_special[0]': Change(
         b'{"v":[{"__modulith_union_type__":"test_serializer_wire_compat.SpecialItem","value":{"discount":"1","price":"2","qty":1,"sku":"a"}}]}',
         'a dataclass subclass value did not survive 0.13.2 (consumers got a plain dict); it now carries the subclass tag a nested dataclass field already used, so a 0.13.2 consumer gets the tagged dict instead of the field dict',
@@ -1587,7 +1591,7 @@ LOSSY: dict[str, str] = {
     'A_ordered[0]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_seq_any_bad[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'A_seq_any_dc[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
-    'A_seq_dec_str[1]': "union items inside an abstract collection carry no tag, as on 0.13.2: '1.5' takes the first member, str",
+    'A_seq_dec_str[1]': "scalar union items inside an abstract collection carry no tag, as on 0.13.2: '1.5' takes the first member, str",
     'A_seq_dict_any[0]': 'a position with no type to decode by (Any, object, a bare container, a TypeVar, a generic dataclass) gets the JSON form, as on 0.13.2',
     'A_seq_int[1]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",
     'A_seq_int[2]': "a container of another kind than its field decodes as the field's container, as on 0.13.2",

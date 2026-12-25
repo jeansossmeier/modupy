@@ -31,10 +31,13 @@ type where decode can convert it (a ``tuple`` in a ``list`` field as a list,
 ``Decimal("1.5")`` in a ``float`` field as ``1.5``, a ``date`` in a
 ``datetime`` field as midnight) and unchanged otherwise (a ``UUID`` in a
 ``str`` field as its string); union items inside an abstract collection,
-which carry no tag, as the first member that takes their JSON value
-unchanged, else the first that decodes it, built once: when that member's
-own code (its ``__post_init__``) refuses the value, the collection arrives as
-its parsed JSON, with a WARNING, and no other member is tried; a
+which carry no tag unless they are dataclasses (or dicts in a union with a
+dataclass), as the first member that takes their JSON value unchanged, else
+the first that decodes it (an Enum member or a ``date`` as an earlier member
+that has its string); a stored one that is an object with no tag, built once:
+when that member's own code (its ``__post_init__``) refuses the value, the
+collection arrives as its parsed JSON, with a WARNING, and no other member is
+tried; a
 key of a union-keyed dict, which JSON writes as a string, as the first key
 member that decodes that string (``"1"`` under ``dict[int | str, X]`` as
 ``1``, and ``1`` under ``dict[str | int, X]`` as ``"1"``), and as that
@@ -56,11 +59,11 @@ plain types, two dict keys its key type decodes as one such as ``"07"`` and
 too, a subclass of a declared dataclass that neither
 ``@dataclass`` decorated itself nor ``@event`` marks, in any container, a
 virtual subclass, an ``InitVar`` without a default, or a non-dataclass event
-whose constructor rejects its attributes. It also raises ``TypeError``,
-naming the event type and the field, for an event that nests lists and
-dicts more than 200 deep, its own dict counted, which a consumer is not sure
-to have the stack to decode. A few of these 0.13.2 sent and delivered;
-MIGRATION_GUIDE.md lists them.
+whose ``__init__``, one without ``**kwargs``, does not take its attributes. It
+also raises ``TypeError``, naming the event type and the field, for an event
+that nests lists and dicts more than 200 deep, its own dict counted, which a
+consumer is not sure to have the stack to decode. A few of these 0.13.2 sent
+and delivered; MIGRATION_GUIDE.md lists them.
 
 Applications that need a different format implement the
 :class:`modulith.protocols.EventSerializer` protocol (two methods) and
@@ -89,11 +92,12 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterable
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum, EnumType
 from typing import Any, Union
 from uuid import UUID
 
+from ._errors import exception_text
 from .config import (
     _MAX_PAYLOAD_BYTES_ENV,
     DEFAULT_MAX_PAYLOAD_BYTES,
@@ -112,8 +116,9 @@ _UNION_TAG = "__modulith_union_type__"
 
 # Abstract collection hints (and the dict subclasses decode cannot rebuild)
 # decode as these concrete containers. modulith 0.13.2 wrote them with no type
-# tags and handed them over as parsed JSON, so they keep that wire format and
-# a decoded value that already fits stays as is.
+# tags and handed them over as parsed JSON, so they keep that wire format except
+# where the item's class would be lost, and a decoded value that already fits stays
+# as is.
 _ABSTRACT_CONTAINERS: dict[Any, type] = {
     collections.abc.Sequence: list,
     collections.abc.MutableSequence: list,
@@ -396,7 +401,9 @@ _NEVER_ALIASES = frozenset(
 
 
 def _unwrap_alias(hint: Any) -> Any:
-    """Resolve ``NewType`` and ``type X = ...`` aliases to the type they name.
+    """Resolve ``NewType`` and ``type X = ...`` aliases to the type they name,
+    and an ``Annotated`` type, which ``get_type_hints`` strips anywhere but behind
+    an alias, to the type it annotates.
 
     Callers apply this to the hint itself, never to union members before
     ``_hint_tag``: stored union tags name a ``NewType`` member by its repr.
@@ -418,6 +425,8 @@ def _unwrap_alias(hint: Any) -> Any:
                 raise
             except Exception:
                 return hint
+        elif typing.get_origin(hint) is typing.Annotated:
+            hint = hint.__origin__
         else:
             return hint
     return hint
@@ -570,6 +579,8 @@ def _fits(obj: Any, hint: Any, seen: frozenset[int] = frozenset()) -> bool:
             member = members[members[0] is type(None)]
             hint = _unwrap_alias(member)
             continue
+        if _is_tagged(obj):  # its tag names its member: it is no dict member's own value
+            return False
         plan = _union_plan(members, True)  # an alias of a union: its members, no frame more
         for member in members if plan is None else plan[0]:
             if _fits(obj, member, seen):
@@ -1005,6 +1016,28 @@ def _encode_field(
         raise exc.at(field=name) from None
 
 
+def _alias_holds(member: Any, obj: Any) -> bool:
+    """Whether ``member`` is an alias of a union, one of whose members' classes ``obj`` has."""
+    plan = _union_plan((member,), False)
+    classes = [] if plan is None else map(_member_class, plan[0])
+    return any(cls is not None and _isinstance(obj, cls) for cls in classes)
+
+
+def _names_member(obj: Any, member: Any, classes: list[tuple[Any, type | None]]) -> bool:
+    """Whether ``obj`` carries the tag of its union ``member`` in an abstract collection
+    too: a dataclass, or a dict where another of the ``classes`` is a dataclass, since
+    another member could take its bare fields."""
+    cls = _member_class(member)
+    return (
+        cls is not None
+        and _isinstance(obj, cls)
+        and (
+            dataclasses.is_dataclass(cls)
+            or (isinstance(obj, dict) and any(dataclasses.is_dataclass(c) for _, c in classes))
+        )
+    )
+
+
 def _to_jsonable_typed(
     obj: Any,
     hint: Any,
@@ -1019,8 +1052,9 @@ def _to_jsonable_typed(
 
     Union members and subclass instances in a field declared as their base
     class are wrapped as ``{_UNION_TAG: <tag>, "value": ...}``. Inside an
-    abstract collection (``tag_unions`` false) union values carry no tag, the
-    bytes modulith 0.13.2 wrote there. Where decode raises on a value it
+    abstract collection (``tag_unions`` false) only the union values
+    ``_names_member`` names carry a tag, and the others are the bytes modulith
+    0.13.2 wrote there. Where decode raises on a value it
     cannot rebuild (``checked`` true), a value of another type than its
     annotation that decode would reject (``"abc"`` in an ``int`` field, a
     non-member in an Enum field, a dataclass whose fields its declared
@@ -1090,9 +1124,11 @@ def _to_jsonable_typed(
                 or next(
                     (m for m, cls in classes if cls is not None and _isinstance(obj, cls)), None
                 )
+                or next((m for m in members if _alias_holds(m, obj)), None)
                 or members[0]
             )
-            if not tag_unions:  # untagged: decode tries every member, so check them all
+            if not tag_unions and not _names_member(obj, member, classes):
+                # untagged: decode tries every member, so check them all
                 inner = member
                 if not isinstance(member, type):
                     if id(member) in seen:
@@ -1917,6 +1953,14 @@ def _coerce(value: Any, hint: Any, seen: frozenset[int] = frozenset()) -> Any:
                 if _hint_tag(member) == tag:
                     tagged_member = member
                     break
+            plan = _union_plan(members, False) if tagged_member is None else None
+            if plan is not None:
+                # an abstract collection's item names its member of an alias among these
+                members = plan[0]
+                for member in members:
+                    if _hint_tag(member) == tag:
+                        tagged_member = member
+                        break
             if tagged_member is not None:
                 cls = _member_class(tagged_member)
                 siblings = [
@@ -2251,13 +2295,19 @@ def _constructor_signature(cls: type) -> inspect.Signature | None:
 
 
 def _check_rebuildable(cls: type, attrs: dict[str, Any]) -> None:
-    """Refuse a non-dataclass event that ``deserialize``'s ``cls(**attrs)`` would reject."""
+    """Refuse a non-dataclass event that ``deserialize``'s ``cls(**attrs)`` would reject.
+
+    A signature can differ from what the constructor takes (pydantic's names aliases
+    and leaves out ignored extras), so it refuses nothing by itself.
+    """
     signature = _constructor_signature(cls)
     if signature is None:
         return
     try:
         signature.bind(**attrs)
     except TypeError as exc:
+        if not _refuses_keywords(cls, attrs):
+            return
         raise _RefusedValue(
             cls.__qualname__,
             f"deserialize rebuilds it as {cls.__qualname__}(**attributes), and its "
@@ -2287,6 +2337,21 @@ def _unbound_name(signature: inspect.Signature, attrs: dict[str, Any]) -> str | 
         ),
         None,
     )
+
+
+def _decode_error(
+    exc: Exception, event_type: str, field: str | None = None, hint: Any = None
+) -> Exception:
+    """The error ``deserialize`` raises for ``exc``: of its kind (``ValueError`` when it is
+    none of these), naming the event type and the field ``exc`` does not."""
+    kinds = (TypeError, ValueError, InvalidOperation, OverflowError, ArithmeticError)
+    kind = next((kind for kind in kinds if isinstance(exc, kind)), ValueError)
+    where = event_type if field is None else f"field {field!r} of {event_type}"
+    where += "" if hint is None else f" as {_hint_name(hint)}"
+    text = exception_text(exc)
+    if not isinstance(exc, (TypeError, ValueError)):  # its text alone can say little
+        text = f"{type(exc).__name__}: {text}"
+    return kind(f"cannot decode {where}: {text}")
 
 
 class JsonEventSerializer:
@@ -2367,7 +2432,7 @@ class JsonEventSerializer:
         Reads dataclass fields when the event is a dataclass (the
         documented ``@event @dataclass`` pattern), falling back to the
         instance attributes (``__dict__`` or ``__slots__``) otherwise, which
-        its constructor must accept by name. A value of the type its
+        its ``__init__`` must accept by name. A value of the type its
         annotation names decodes back equal; any other value is sent in its
         JSON form, as modulith 0.13.2 sent it, and ``TypeError`` means no
         consumer could decode the event (the module docstring lists both).
@@ -2441,6 +2506,10 @@ class JsonEventSerializer:
         ``max_payload_bytes``): its size is checked before ``decode``/
         ``json.loads`` ever run, so an oversized broker/outbox row is
         rejected instead of allocated and parsed in full.
+
+        A payload that does not decode raises an error naming ``event_type`` and
+        the field, with the original error as its cause: a ``TypeError``,
+        ``ValueError`` or ``ArithmeticError`` when that is one, else a ``ValueError``.
         """
         self.check_payload_size(data, "deserialize")
         if self._allowed_event_types is not None and event_type not in self._allowed_event_types:
@@ -2468,17 +2537,29 @@ class JsonEventSerializer:
             if self._allowed_event_types is None
             else _resolve_class(event_type)
         )
-        raw = json.loads(data.decode("utf-8"))
+        name = hint = None
         token = _subclass_memo.set({})
         memo_token = _decode_memo.set({})
         # also when a finalizer decodes during a dry run
         dry_token = _dry_run.set(False) if _dry_run.get() else None
         try:
             hints = _event_hints(cls)
-            kwargs = {key: _coerce(val, hints.get(key)) for key, val in raw.items()}
+            kwargs = {}
+            for name, value in json.loads(data.decode("utf-8")).items():
+                hint = hints.get(name)
+                kwargs[name] = _coerce(value, hint)
+        except RecursionError:
+            raise
+        except Exception as exc:
+            raise _decode_error(exc, event_type, name, hint) from exc
         finally:
             if dry_token is not None:
                 _dry_run.reset(dry_token)
             _decode_memo.reset(memo_token)
             _subclass_memo.reset(token)
-        return _build(cls, kwargs)
+        try:
+            return _build(cls, kwargs)
+        except RecursionError:
+            raise
+        except Exception as exc:
+            raise _decode_error(exc, event_type) from exc

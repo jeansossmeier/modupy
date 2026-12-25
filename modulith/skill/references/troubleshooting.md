@@ -26,6 +26,8 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 | Routes answer without a login | [A login check stopped guarding routes](#a-login-check-stopped-guarding-routes) |
 | `TypeError: cannot JSON-serialize ...` | [An event will not serialize](#an-event-will-not-serialize) |
 | `database is locked` | ["database is locked" on SQLite](#database-is-locked-on-sqlite) |
+| `outbox_url is set, but SQLAlchemy is not installed` | install `modupy[postgres]`, or `modupy[database]` for MySQL and SQLite |
+| `no broker adapter is registered for broker='...'` | use the broker name the message suggests, or install the plugin that registers it |
 | Dead letters pile up | [A dead-letter pile](#a-dead-letter-pile) |
 | `broker group ... is not derived by any module` | [A retired module's consumer group](#a-retired-modules-consumer-group) |
 | `modulith outbox ...` says `no outbox store:` | [Outbox commands find no store](#outbox-commands-find-no-store) |
@@ -148,7 +150,7 @@ modulith outbox status   # with the outbox on: does "completed" grow as you publ
 | Finding | Cause | Fix |
 |---|---|---|
 | `outbox: memory` | nothing is stored; an event dies with the process, and a failing listener is not retried | turn the outbox on ([outbox.md](outbox.md)) |
-| outbox on, but `completed` and `incomplete` stay 0 while the app publishes | `publish()` runs with no session bound, so it is delivered directly | `bind_session(session)` around the write, and commit after the publish |
+| outbox on, but `completed` and `incomplete` stay 0 while the app publishes | `publish()` runs with no session bound, so it is delivered directly (one WARNING per process, `... was published with no session bound`, names the first such event) | `bind_session(session)` around the write, and commit after the publish |
 | `discarded N outbox publication(s) ...` in the log | the session was rolled back, or closed with no commit after the publish | publish before the final commit |
 | rows sit in `incomplete` after a restart | `bootstrap()` and `outbox.start()` are missing from the lifespan, so nothing sweeps until the next publish | add both to the lifespan's startup |
 | process topology, `shm` broker, events gone after a redeploy | the store sat in the default directory, which depends on the install path (`SHM broker state_dir is not set: ...` at startup) | set `state_dir` under `[tool.modulith.broker_options]` |

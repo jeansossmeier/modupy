@@ -1072,7 +1072,8 @@ def test_run_tells_the_shared_worker_which_events_a_module_elsewhere_consumes(
         },
     )
     (tmp_path / "pyproject.toml").write_text(
-        '[tool.modulith]\npackage = "fakeapp"\nbroker = "testbroker"\nown_process = ["agent"]\n'
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "shm"\nown_process = ["agent"]\n'
+        '[tool.modulith.broker_options]\nstate_dir = "."\n'
     )
     monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
     captured: dict[str, object] = {}
@@ -2309,6 +2310,43 @@ def test_run_workers_json_non_object_is_clean_error(make_fake_app, monkeypatch) 
     assert result.exit_code == 1
     assert "invalid --workers JSON" in result.stderr
     assert not isinstance(result.exception, AttributeError)
+
+
+@pytest.mark.parametrize("command", ["run", "dev"])
+def test_an_unknown_broker_stops_the_process_topology_before_a_worker_starts(
+    make_fake_app, monkeypatch, command: str
+) -> None:
+    """``broker = "redis"`` started, then every worker with a listener crash-looped."""
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event, listener
+
+                @event
+                @dataclass
+                class OrderCreated:
+                    order_id: str
+
+                @listener
+                async def on_created(event: OrderCreated) -> None: ...
+            """,
+        }
+    )
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_BROKER", "redis")
+
+    async def fake_run_supervised(specs, host, port, **kwargs):
+        pytest.fail("must not spawn workers")
+
+    monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
+
+    result = runner.invoke(app, [command, "fakeapp:app", "--topology", "processes"])
+
+    assert result.exit_code == 1, result.output
+    (error,) = [line for line in result.stderr.splitlines() if line.startswith("error:")]
+    assert "no broker adapter is registered for broker='redis'" in error
+    assert "Did you mean 'redis-streams'?" in error
 
 
 def test_run_workers_json_unknown_module_is_clean_error(make_fake_app, monkeypatch) -> None:

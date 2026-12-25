@@ -19,9 +19,18 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import InitVar, dataclass, field, make_dataclass
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum, IntEnum
-from typing import TYPE_CHECKING, Any, NewType, Set, Tuple, TypedDict, cast  # noqa: UP035
+from typing import (  # noqa: UP035
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    NewType,
+    Set,
+    Tuple,
+    TypedDict,
+    cast,
+)
 from uuid import UUID, uuid4
 
 import pytest
@@ -989,6 +998,109 @@ def test_type_alias_field_deserializes_as_its_value() -> None:
 
     assert restored == original
     assert type(restored.at) is datetime
+
+
+Price = TypeAliasType("Price", Annotated[Decimal, "EUR"])
+Prices = TypeAliasType("Prices", list[Annotated[Decimal, "EUR"]])
+PriceOrDay = TypeAliasType("PriceOrDay", Annotated[Decimal | date, "either"])
+
+
+@dataclass(frozen=True)
+class AnnotatedAliases:
+    price: Price
+    maybe: Price | None
+    many: list[Price]
+    by_price: dict[Price, Price]
+    seen: Sequence[Price]
+    either: str | Price
+    inner: Prices
+    union: PriceOrDay
+
+
+def test_an_alias_of_an_annotated_type_decodes_as_that_type() -> None:
+    one = Decimal("1.50")
+    serializer = JsonEventSerializer(allowed_event_types=[AnnotatedAliases])
+    event = AnnotatedAliases(one, one, [one], {one: one}, [one], one, [one], date(2020, 1, 2))
+
+    restored = serializer.deserialize(serializer.serialize(event), _fqcn(AnnotatedAliases))
+
+    assert repr(restored) == repr(event)  # each value of its own class
+
+
+class ShippingState(Enum):
+    NEW = "new"
+
+
+class RejectedNote(Exception):
+    pass
+
+
+@dataclass
+class Note:
+    text: str
+
+    def __post_init__(self) -> None:
+        if not self.text:
+            raise RejectedNote("empty")
+
+
+@dataclass
+class DecodeFailures:
+    fee: Decimal = Decimal(0)
+    paid_at: datetime | None = None
+    state: ShippingState = ShippingState.NEW
+    note: Note | None = None
+    amount: int = 0
+
+    def __post_init__(self) -> None:
+        if self.amount < 0:
+            raise ValueError("negative")
+
+
+@pytest.mark.parametrize(
+    ("payload", "raised", "cause", "message"),
+    [
+        (
+            b'{"fee":""}',
+            InvalidOperation,
+            InvalidOperation,
+            r"cannot decode field 'fee' of {event} as Decimal: InvalidOperation: ",
+        ),
+        (
+            b'{"paid_at":1714953600}',
+            TypeError,
+            TypeError,
+            r"cannot decode field 'paid_at' of {event} as datetime\.datetime \| None: "
+            r"fromisoformat: argument must be str",
+        ),
+        (
+            b'{"state":"shipped"}',
+            ValueError,
+            ValueError,
+            r"cannot decode field 'state' of {event} as ShippingState: 'shipped' is not a valid ",
+        ),
+        (
+            b'{"note":{"text":""}}',
+            ValueError,
+            RejectedNote,
+            r"cannot decode field 'note' of {event} as .*Note \| None: RejectedNote: empty$",
+        ),
+        (b'{"amount":-1}', ValueError, ValueError, r"cannot decode {event}: negative$"),
+        (b'{"gone":1}', TypeError, TypeError, r"cannot decode {event}: .*argument 'gone'"),
+        (b"{", ValueError, json.JSONDecodeError, r"cannot decode {event}: Expecting "),
+    ],
+)
+def test_a_decode_error_names_the_event_type_and_the_field(
+    payload: bytes, raised: type[Exception], cause: type[Exception], message: str
+) -> None:
+    """A stored last_error read "[<class 'decimal.ConversionSyntax'>]", with no field."""
+    serializer = JsonEventSerializer(allowed_event_types=[DecodeFailures])
+    pattern = "^" + message.replace("{event}", re.escape(_fqcn(DecodeFailures)))
+
+    with pytest.raises(raised, match=pattern) as excinfo:
+        serializer.deserialize(payload, _fqcn(DecodeFailures))
+
+    assert type(excinfo.value.__cause__) is cause
 
 
 def _pep695_event(alias_source: str) -> type:

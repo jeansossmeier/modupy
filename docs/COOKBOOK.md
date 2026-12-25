@@ -60,9 +60,10 @@ async def reserve_stock(evt: OrderPlaced) -> None:
 ```
 
 The event type is inferred from the annotation, so `@listener` needs no
-arguments. Listeners may be `async def` (preferred) or plain `def` (recipe 4).
-Multiple listeners can subscribe to the same event; they run concurrently and
-one failing does not block the others. Once they have all finished, `publish()`
+arguments. The listener is called with the event alone: a required second
+parameter is a `TypeError` at import. Listeners may be `async def` (preferred)
+or plain `def` (recipe 4). Multiple listeners can subscribe to the same event;
+they run concurrently and one failing does not block the others. Once they have all finished, `publish()`
 re-raises the first failure, in registration order, to the publisher. That
 holds for the in-memory path; under the durable outbox (recipe 6) listeners run
 after commit, so a failure is retried and never reaches the publisher.

@@ -56,7 +56,7 @@ from modulith import configure
 configure(production=os.environ.get("DEPLOY_ENV") == "prod")
 ```
 
-- It accepts every `[tool.modulith]` key, the tables as dicts, plus `disable_plugins=[...]`.
+- It accepts every `[tool.modulith]` key, the tables as dicts, plus `disable_plugins=[...]`. Any other name raises `ConfigurationError: Unknown config keys: ...` at the call.
 - It affects only the process that calls it. A call in `main.py` never reaches the `modulith` commands or the workers, which do not run `main.py`; put shared settings in `pyproject.toml`.
 - After bootstrap (the first `publish()` or `bootstrap()`) it raises `configure() cannot be called after modulith has bootstrapped. Call it at application startup, before any @listener registration or publish() call.`
 
@@ -292,6 +292,7 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | `outbox_url = "postgresql://..."` | the store needs an async driver | `postgresql+asyncpg://`, `mysql+aiomysql://`, `sqlite+aiosqlite:///` |
 | `production = true` with `outbox` unset | refused by design | `outbox = "postgres"`, or `outbox = "memory"` on purpose |
 | `topology = "processes"` with `broker = "memory"` | refused | leave `broker` unset for `shm`, or name a real broker |
+| `broker = "redis"` | no broker has that name; `modulith run` and `modulith dev` stop with `no broker adapter is registered for broker='redis'` | `broker = "redis-streams"` |
 | Running `modulith doctor` from a subdirectory with its own `pyproject.toml` | that file is the one read | run from the project root |
 | Adding `[tool.modulith.verify] mode = "ratchet"` | ignored; only `disabled_rules` is read there | pass `--mode=ratchet` to `modulith verify` |
 

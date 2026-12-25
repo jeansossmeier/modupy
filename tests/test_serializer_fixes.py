@@ -39,6 +39,7 @@ from typing import (  # noqa: UP035
     Any,
     DefaultDict,
     Generic,
+    Literal,
     NamedTuple,
     Protocol,
     TypedDict,
@@ -47,6 +48,9 @@ from typing import (  # noqa: UP035
 from uuid import UUID
 
 import pytest
+from pydantic import BaseModel, ConfigDict
+from pydantic.alias_generators import to_camel
+from typing_extensions import TypeAliasType
 
 from modulith import event, serializers
 from modulith.serializers import JsonEventSerializer
@@ -131,6 +135,131 @@ def test_abstract_collection_wire_format_is_unchanged() -> None:
 @dataclass(frozen=True)
 class Basket:
     items: Sequence[Item]
+
+
+@dataclass(frozen=True)
+class Refund:
+    amount: Decimal
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Charge:
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class FeeCharge(Charge):
+    fee: Decimal = Decimal(0)
+
+
+@dataclass(frozen=True)
+class CardMove:
+    kind: Literal["card"]
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class CashMove:
+    kind: Literal["cash"]
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class Settlement:
+    move: Refund | Charge
+
+
+RefundOrCharge = TypeAliasType("RefundOrCharge", Refund | Charge)
+ChargeOrInt = TypeAliasType("ChargeOrInt", Charge | int)
+ChargeIntOrText = TypeAliasType("ChargeIntOrText", str | ChargeOrInt)
+
+
+class Moves(TypedDict):
+    first: Refund | dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Statement:
+    seq: Sequence[Refund | Charge] = ()
+    mapping: Mapping[str, Refund | Charge] = field(default_factory=dict)
+    maybe: Sequence[Refund | Charge | None] | None = None
+    literal: Sequence[CashMove | CardMove] = ()
+    nested: Sequence[Settlement] = ()
+    lists: Sequence[list[Refund | Charge]] = ()
+    aliased: Sequence[RefundOrCharge | int] = ()
+    maybe_aliased: Sequence[RefundOrCharge | None] = ()
+    alias_last: Sequence[Refund | ChargeIntOrText] = ()
+    list_alias_last: list[Refund | ChargeIntOrText] = field(default_factory=list)
+    or_dict: Sequence[Refund | dict[str, Any]] = ()
+    typed: Moves | None = None
+
+
+_FIVE = Decimal("5")
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("seq", [Charge(_FIVE), Refund(_FIVE), FeeCharge(_FIVE, Decimal(1))]),
+        ("mapping", {"a": Charge(_FIVE), "b": Refund(_FIVE)}),
+        ("maybe", [Charge(_FIVE), None]),
+        ("literal", [CardMove("card", _FIVE), CashMove("cash", _FIVE)]),
+        ("nested", [Settlement(Charge(_FIVE))]),
+        ("lists", [[Charge(_FIVE)]]),
+        ("aliased", [Charge(_FIVE), 3, FeeCharge(_FIVE)]),
+        ("maybe_aliased", [Charge(_FIVE), None]),
+        ("alias_last", [Charge(_FIVE), Refund(_FIVE), 3, "x"]),
+        ("or_dict", [Refund(_FIVE), {"a": 1}, {"amount": "5"}]),
+        ("or_dict", [Refund(_FIVE)]),
+        ("typed", {"first": Refund(_FIVE)}),
+        ("typed", {"first": {"amount": "5"}}),
+    ],
+)
+def test_a_union_item_of_an_abstract_collection_arrives_as_its_own_class(
+    name: str, value: Any
+) -> None:
+    """Such an item was written as its bare fields, so it arrived as the first member
+    they fit: a Charge as a Refund, or as a dict beside one."""
+    restored = getattr(_round_trip(Statement(**{name: value})), name)
+
+    assert repr(restored) == repr(value)  # each value of its own class
+
+
+def test_a_union_value_an_alias_after_another_member_holds_arrives_as_its_own_class() -> None:
+    """A value no member's own class matched took the first member, though a later one
+    was an alias of a union holding its class: a Charge arrived as a Refund, and an
+    ``int | Alias`` field refused the alias's strings."""
+    value: list[Any] = [Charge(_FIVE), Refund(_FIVE), 3, "x"]
+
+    assert _round_trip(Statement(list_alias_last=value)).list_alias_last == value
+
+
+def test_only_a_dataclass_or_dict_beside_a_dataclass_is_tagged_in_an_abstract_collection() -> None:
+    event = Statement(
+        maybe=[Charge(_FIVE), None], aliased=[Charge(_FIVE), 3], or_dict=[Refund(_FIVE), {"a": 1}]
+    )
+    tagged = {"__modulith_union_type__": _fqcn(Charge), "value": {"amount": "5"}}
+
+    wire = json.loads(JsonEventSerializer().serialize(event))
+
+    assert wire["maybe"] == [tagged, None]
+    assert wire["aliased"] == [tagged, 3]
+    assert wire["or_dict"] == [
+        {"__modulith_union_type__": _fqcn(Refund), "value": {"amount": "5", "reason": ""}},
+        {"__modulith_union_type__": "dict[str, typing.Any]", "value": {"a": 1}},
+    ]
+
+
+def test_an_item_0_13_2_wrote_with_no_tag_still_decodes_as_the_first_member_it_fits() -> None:
+    stored = b'{"seq":[{"amount":"5"},{"amount":"5","reason":"late"}],"or_dict":[{"amount":"5"}]}'
+
+    decoded = JsonEventSerializer(allowed_event_types=[Statement]).deserialize(
+        stored, _fqcn(Statement)
+    )
+
+    assert decoded.seq == [Refund(_FIVE), Refund(_FIVE, "late")]
+    assert decoded.or_dict == [{"amount": "5"}]
 
 
 def test_stored_row_with_an_untagged_subclass_in_an_abstract_collection_is_still_delivered(
@@ -480,6 +609,46 @@ def test_non_dataclass_event_its_constructor_cannot_rebuild_fails_at_serialize(
 ) -> None:
     with pytest.raises(TypeError, match=match):
         JsonEventSerializer().serialize(event)
+
+
+class PopulatedByName(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+    order_id: UUID
+    total: Decimal
+
+
+class ValidatedByName(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+    order_id: UUID
+
+
+class CachedTotal(BaseModel):
+    price: Decimal
+    quantity: int
+
+    @functools.cached_property
+    def total(self) -> Decimal:
+        return self.price * self.quantity
+
+
+def _with_total_read(order: CachedTotal) -> CachedTotal:
+    assert order.total == 5
+    return order
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        PopulatedByName.model_validate({"orderId": UUID(int=1), "total": Decimal("9.90")}),
+        ValidatedByName.model_validate({"orderId": UUID(int=1)}),
+        _with_total_read(CachedTotal(price=Decimal("2.50"), quantity=2)),
+    ],
+    ids=lambda event: type(event).__name__,
+)
+def test_pydantic_event_its_signature_misdescribes_round_trips(event: Any) -> None:
+    """pydantic's ``__signature__`` names aliases and leaves out ignored extras,
+    both of which the constructor takes."""
+    assert _round_trip(event) == event
 
 
 @dataclass(frozen=True)
@@ -2671,7 +2840,8 @@ def test_a_value_its_union_members_own_code_refuses_is_built_once_and_kept_as_pa
     refusal is now the value's error, so each class's code runs once for it, and an
     abstract collection that may hold a dataclass hands over its parsed JSON."""
     monkeypatch.setattr(serializers, "_kept_json_warned", set())
-    payload = _ENCODER.serialize(MarkingHolder(refused={"m": _marking()}))
+    marking = json.loads(_ENCODER.serialize(_marking()))
+    payload = json.dumps({"refused": {"m": marking}}).encode()  # untagged, as 0.13.2 wrote it
     _built.clear()
 
     with caplog.at_level(logging.WARNING, logger="modulith.serializers"):

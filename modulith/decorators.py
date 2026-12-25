@@ -82,6 +82,16 @@ def event(cls: type[T]) -> type[T]:
     return cls
 
 
+# A type checker that applies a class decorator's return type (pyright) would
+# turn the event class into ``Any`` from the implementation signature alone.
+@overload
+def externalized(cls: type[T], *, target: str | None = None) -> type[T]: ...
+
+
+@overload
+def externalized(*, target: str | None = None) -> Callable[[type[T]], type[T]]: ...
+
+
 def externalized(cls: type[T] | None = None, *, target: str | None = None) -> Any:
     """Mark an event as *externalized* — routed to the configured broker so
     workers in other processes can consume it (process-per-module topology).
@@ -152,6 +162,36 @@ def _annotation_globals(target: Callable[..., Any]) -> dict[str, Any]:
     return cast("dict[str, Any]", found)
 
 
+def _signature(target: Callable[..., Any], *, follow_wrapped: bool = True) -> inspect.Signature:
+    if sys.version_info >= (3, 14):
+        # Annotations are deferred (PEP 649) and evaluated all at once; FORWARDREF
+        # keeps an unresolvable name on another parameter from raising NameError.
+        return inspect.signature(
+            target,
+            follow_wrapped=follow_wrapped,
+            annotation_format=annotationlib.Format.FORWARDREF,
+        )
+    else:
+        return inspect.signature(target, follow_wrapped=follow_wrapped)
+
+
+def _refuse_extra_parameters(handler: Callable[..., Any]) -> None:
+    """Raise TypeError for a handler the event alone cannot call."""
+    if hasattr(handler, "__wrapped__"):
+        return  # a wrapper may supply the parameters it hides
+    extra = [
+        p.name
+        for p in list(_signature(handler, follow_wrapped=False).parameters.values())[1:]
+        if p.default is p.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+    ]
+    if extra:
+        raise TypeError(
+            f"@listener {getattr(handler, '__qualname__', repr(handler))!r} requires "
+            f"{', '.join(extra)} besides its first parameter, but modulith calls a listener "
+            "with the event alone. Give the rest defaults, or create them inside the listener."
+        )
+
+
 def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) -> type:
     """Resolve the event type from a listener's first parameter annotation.
 
@@ -169,13 +209,7 @@ def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) ->
     handlers, so functools.wraps chains don't hide the parameter list).
     """
     name = getattr(func, "__qualname__", repr(func))
-    if sys.version_info >= (3, 14):
-        # Annotations are deferred (PEP 649) and evaluated all at once; FORWARDREF
-        # keeps an unresolvable name on another parameter from raising NameError.
-        sig = inspect.signature(target, annotation_format=annotationlib.Format.FORWARDREF)
-    else:
-        sig = inspect.signature(target)
-    params = list(sig.parameters.values())
+    params = list(_signature(target).parameters.values())
     if not params:
         raise TypeError(f"@listener {name!r} must accept an event argument")
 
@@ -188,7 +222,11 @@ def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) ->
             f"Example: 'async def handler(event: OrderCreated)'"
         )
 
+    if sys.version_info >= (3, 14) and isinstance(annotation, annotationlib.ForwardRef):
+        annotation = annotation.__forward_arg__
+
     if isinstance(annotation, str):
+        written = annotation
         # PEP 563 stored the annotation as a string. Un-stringize it against
         # the function's module globals. Names defined only in local scope
         # (e.g. an event class nested in a function) are invisible here — that
@@ -207,10 +245,10 @@ def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) ->
         except (NameError, AttributeError, SyntaxError) as exc:
             raise TypeError(
                 f"@listener {name!r} annotates its event parameter "
-                f"as {first.annotation!r}, but modulith could not resolve that "
-                f"name to a class. Define the event type at module scope so its "
-                f"annotation resolves (classes in local scope are invisible "
-                f"under 'from __future__ import annotations')."
+                f"as {written!r}, but modulith could not resolve that "
+                f"name to a class. Import the event at module scope and outside "
+                f"'if TYPE_CHECKING:', which leaves the name undefined at run time; "
+                f"a class defined inside a function is not found either."
             ) from exc
 
     if not isinstance(annotation, type):
@@ -223,6 +261,24 @@ def _resolve_event_type(func: Callable[..., Any], target: Callable[..., Any]) ->
             f"annotation to a class (got {annotation!r})."
         )
     return annotation
+
+
+def _refuse_generator(handler: Callable[..., Any]) -> None:
+    """Raise TypeError for a handler whose call only builds a generator.
+
+    Nothing iterates it, so its body would never run while every dispatch
+    path counted the event as handled.
+    """
+    named = handler
+    while isinstance(named, functools.partial):
+        named = named.func
+    for function in (named, getattr(named, "__call__", None)):  # noqa: B004
+        if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
+            raise TypeError(
+                f"@listener {getattr(named, '__qualname__', repr(named))!r} contains a 'yield', "
+                "which makes it a generator function: calling it runs none of its body, so "
+                "it would never handle an event. Remove the 'yield'."
+            )
 
 
 def _normalize_listener_targets(targets: object) -> tuple[str, ...]:
@@ -342,14 +398,22 @@ def listener(
     listener rejects a timeout: its thread cannot be stopped, so the retried
     delivery would run alongside the call still running.
 
-    Errors in registration (missing annotation, a timeout on a sync listener,
-    etc.) raise TypeError with a message explaining what to fix; an
-    out-of-range timeout raises ValueError.
+    Errors in registration (missing annotation, a required parameter besides
+    the event, a timeout on a sync listener, etc.) raise TypeError with a
+    message explaining what to fix; an out-of-range timeout raises ValueError.
     """
     normalized_targets = _normalize_listener_targets(broker_targets)
     seconds = _validate_listener_timeout(timeout)
 
     def register(handler: F) -> F:
+        if isinstance(handler, type) or not callable(handler):
+            event_name = handler.__name__ if isinstance(handler, type) else "OrderCreated"
+            raise TypeError(
+                f"@listener got {handler!r}, not a function. It takes the event type from "
+                "the function's annotation: write a bare '@listener' above "
+                f"'async def handler(event: {event_name})'"
+            )
+        _refuse_generator(handler)
         # functools.wraps chains can hide an async target behind a sync wrapper.
         # The reverse holds too: an async wrapper over a sync function returns a
         # coroutine that the sync path would discard unawaited.
@@ -366,6 +430,7 @@ def listener(
                 target_is_async = True
                 resolve_target = call
         event_type = _resolve_event_type(handler, resolve_target)
+        _refuse_extra_parameters(handler)
         if seconds is not None and not target_is_async:
             raise TypeError(
                 f"listener {getattr(handler, '__qualname__', repr(handler))} is a plain "
@@ -509,7 +574,8 @@ def configure(**overrides: Any) -> None:
 
     Call this once at application startup, before any @listener
     decoration or publish() call. After bootstrap, configuration is
-    locked and configure() raises ConfigurationError.
+    locked and configure() raises ConfigurationError. It raises the same
+    for a key it does not know.
 
     Most projects don't need this — pyproject.toml and env vars cover
     the typical cases. Use configure() for runtime-computed values

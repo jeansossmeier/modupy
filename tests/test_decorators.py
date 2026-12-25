@@ -17,8 +17,10 @@ import inspect
 import subprocess
 import sys
 import textwrap
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -537,6 +539,154 @@ def test_listener_rejects_unannotated_event_arg() -> None:
             pass
 
 
+@pytest.mark.parametrize(
+    ("argument", "example"),
+    [(E, "async def handler(event: E)"), ("orders", "async def handler(event: OrderCreated)")],
+    ids=["event-class", "text"],
+)
+def test_listener_given_the_event_type_says_where_it_goes(argument: Any, example: str) -> None:
+    """``@listener(E)`` registered the event class itself as a handler for its
+    first field's type, so the function below it never ran."""
+    with pytest.raises(TypeError, match="not a function") as error:
+
+        @listener(argument)
+        async def handler(evt: E) -> None:
+            pass
+
+    assert str(error.value).startswith(f"@listener got {argument!r}, not a function.")
+    assert example in str(error.value)
+    assert _runtime._pending_listeners == []
+
+
+async def _needs_db(evt: E, db: str) -> None:
+    pass
+
+
+async def _needs_keyword_db(evt: E, *, db: str) -> None:
+    pass
+
+
+def _event_comes_second(db: E, evt: E) -> None:
+    pass
+
+
+class _Handlers:
+    async def needs_db(self, evt: E, db: str) -> None:
+        pass
+
+    async def on_event(self, evt: E) -> None:
+        pass
+
+
+class _CallableNeedsDb:
+    async def __call__(self, evt: E, db: str) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("handler", "missing"),
+    [
+        (_needs_db, "db"),
+        (_needs_keyword_db, "db"),
+        (_event_comes_second, "evt"),
+        (_Handlers().needs_db, "db"),
+        (_CallableNeedsDb(), "db"),
+        (functools.partial(_needs_db), "db"),
+    ],
+    ids=["positional", "keyword-only", "event-second", "bound-method", "callable", "partial"],
+)
+def test_listener_rejects_a_required_parameter_besides_the_event(
+    handler: Callable[..., Any], missing: str
+) -> None:
+    """A listener is called with the event alone, so this one passed ``verify``
+    and then failed on every delivery."""
+    with pytest.raises(TypeError, match=f"requires {missing} besides its first parameter"):
+        listener(handler)
+    assert _runtime._pending_listeners == []
+
+
+def _with_a_session(func: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(func)
+    async def wrapper(evt: E) -> Any:
+        return await func(evt, db="session")
+
+    return wrapper
+
+
+async def test_listener_accepts_every_form_callable_with_the_event_alone() -> None:
+    got: list[Any] = []
+
+    async def defaults(evt: E, db: str = "x", *, tag: str = "y") -> None:
+        got.append("defaults")
+
+    async def open_ended(evt: E, *args: Any, **kwargs: Any) -> None:
+        got.append("open-ended")
+
+    async def wants_db(evt: E, db: str) -> None:
+        got.append(db)
+
+    class Handlers:
+        @_with_a_session
+        async def wrapped(self, evt: E, db: str) -> None: ...
+
+        async def bound(self, evt: E) -> None:
+            got.append("bound")
+
+    listener(defaults)
+    listener(open_ended)
+    listener(functools.partial(wants_db, db="partial"))
+    listener(_with_a_session(wants_db))
+    listener(Handlers().bound)
+    await publish(E())
+
+    assert sorted(got) == ["bound", "defaults", "open-ended", "partial", "session"]
+
+
+class _YieldingHandler:
+    async def __call__(self, evt: E) -> AsyncIterator[None]:
+        yield
+
+    def on_event(self, evt: E) -> Iterator[None]:
+        yield
+
+
+async def _yielding_async(evt: E) -> AsyncIterator[None]:
+    yield
+
+
+def _yielding_sync(evt: E) -> Iterator[None]:
+    yield
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        _yielding_async,
+        _yielding_sync,
+        functools.partial(_yielding_async),
+        _YieldingHandler(),
+        _YieldingHandler().on_event,
+    ],
+    ids=["async", "sync", "partial", "callable-instance", "bound-method"],
+)
+def test_listener_rejects_a_generator_function(handler: Callable[..., Any]) -> None:
+    """Calling one only builds a generator: its body never ran, publish()
+    returned and the outbox marked the row delivered."""
+    with pytest.raises(TypeError, match=r"_[Yy]ielding.* contains a 'yield'"):
+        listener(handler)
+    assert _runtime._pending_listeners == []
+
+
+def test_listener_accepts_a_wrapper_that_drains_a_generator() -> None:
+    @functools.wraps(_yielding_sync)
+    def drain(evt: E) -> None:
+        for _ in _yielding_sync(evt):
+            pass
+
+    listener(drain)
+    assert [event_type for event_type, _ in _runtime._pending_listeners] == [E]
+
+
 # ---------------------------------------------------------------------------
 # @listener — static typing contract
 # ---------------------------------------------------------------------------
@@ -555,12 +705,9 @@ def test_listener_preserves_the_handler_signature_for_type_checkers(tmp_path: Pa
     inside ``modulith`` itself (which runs under the project's own, looser
     settings) must not leak into this file's output.
     """
-    pytest.importorskip("mypy")
-
-    probe = tmp_path / "probe.py"
-    probe.write_text(
-        textwrap.dedent(
-            """
+    output = _mypy(
+        tmp_path,
+        """
             from dataclasses import dataclass
 
             from modulith import event, listener
@@ -583,10 +730,41 @@ def test_listener_preserves_the_handler_signature_for_type_checkers(tmp_path: Pa
             async def main() -> None:
                 await on_placed("nope")
                 await on_placed2()
-            """
-        )
+        """,
     )
 
+    # The bare form keeps the parameter type: a str where the event goes is an error.
+    assert "[arg-type]" in output, output
+    # The parameterized form keeps the arity AND is itself typed.
+    assert "[call-arg]" in output, output
+    assert "untyped-decorator" not in output, output
+
+
+def test_externalized_preserves_the_event_class_for_type_checkers(tmp_path: Path) -> None:
+    """Pyright applies a class decorator's return type, so ``-> Any`` turned every
+    ``@externalized`` class into ``Any``: no completion, no argument checks."""
+    output = _mypy(
+        tmp_path,
+        """
+            from modulith import externalized
+
+
+            class Placed: ...
+
+
+            reveal_type(externalized(Placed))
+            reveal_type(externalized(target="shm:placed")(Placed))
+        """,
+    )
+
+    assert output.count('Revealed type is "type[probe.Placed]"') == 2, output
+
+
+def _mypy(tmp_path: Path, source: str) -> str:
+    """What ``mypy --strict`` prints for ``source``."""
+    pytest.importorskip("mypy")
+    probe = tmp_path / "probe.py"
+    probe.write_text(textwrap.dedent(source))
     result = subprocess.run(
         [
             sys.executable,
@@ -603,12 +781,7 @@ def test_listener_preserves_the_handler_signature_for_type_checkers(tmp_path: Pa
         capture_output=True,
         text=True,
     )
-
-    # The bare form keeps the parameter type: a str where the event goes is an error.
-    assert "[arg-type]" in result.stdout, result.stdout
-    # The parameterized form keeps the arity AND is itself typed.
-    assert "[call-arg]" in result.stdout, result.stdout
-    assert "untyped-decorator" not in result.stdout, result.stdout
+    return result.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -652,7 +825,7 @@ def test_externalized_rejects_target_without_scheme_or_destination(target: str) 
 )
 def test_externalized_rejects_non_string_target(target: object) -> None:
     with pytest.raises(ConfigurationError) as excinfo:
-        externalized(target=target)  # type: ignore[arg-type]
+        externalized(target=target)  # type: ignore[call-overload]
 
     message = str(excinfo.value)
     assert repr(target) in message

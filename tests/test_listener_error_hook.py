@@ -88,6 +88,74 @@ async def test_raising_error_hook_preserves_original_and_fires_complete() -> Non
     assert isinstance(plugin.complete_exceptions[0], ValueError)
 
 
+class _RaisingAfterPublishPlugin:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @hookimpl
+    def modulith_after_event_published(self, event: Any, publication: Any) -> None:
+        self.calls += 1
+        raise RuntimeError("metrics backend down")
+
+
+async def test_raising_after_publish_hook_does_not_fail_a_publish_whose_listeners_ran(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A caller that retries the publish it saw fail would run them twice."""
+    plugin = _RaisingAfterPublishPlugin()
+    configure(package="hooktest", auto_discover=False)
+    _runtime._extra_plugins.append(plugin)
+    ran: list[int] = []
+
+    @listener
+    async def ok(evt: Boom) -> None:
+        ran.append(evt.x)
+
+    await _runtime.publish(Boom(x=1))
+
+    assert (ran, plugin.calls) == ([1], 1)
+    assert "modulith_after_event_published hookimpl raised for 'Boom'" in caplog.text
+
+
+async def test_raising_after_publish_hook_does_not_hide_the_listeners_error() -> None:
+    plugin = _RaisingAfterPublishPlugin()
+    configure(package="hooktest", auto_discover=False)
+    _runtime._extra_plugins.append(plugin)
+
+    @listener
+    async def explode(evt: Boom) -> None:
+        raise ValueError("kaboom-original")
+
+    with pytest.raises(ValueError, match="kaboom-original"):
+        await _runtime.publish(Boom(x=1))
+    assert plugin.calls == 1
+
+
+async def test_raising_after_publish_hook_does_not_fail_a_transactional_publish() -> None:
+    """The rows are already in the caller's transaction, which must still commit."""
+    plugin = _RaisingAfterPublishPlugin()
+    configure(package="hooktest", auto_discover=False)
+    _runtime._extra_plugins.append(plugin)
+    saved: list[EventPublication] = []
+
+    class Store:
+        async def save(self, publication: EventPublication) -> None:
+            saved.append(publication)
+
+    @listener
+    async def ok(evt: Boom) -> None:
+        pass
+
+    outbox.configure(Store(), JsonEventSerializer(), start_loop=False)  # type: ignore[arg-type]
+    token = outbox.bind_session(object())
+    try:
+        await _runtime.publish(Boom(x=1))
+    finally:
+        outbox.unbind_session(token)
+
+    assert (len(saved), plugin.calls) == (1, 1)
+
+
 async def test_raising_error_hook_does_not_escape_durable_dispatch() -> None:
     """Durable-path twin site (outbox._dispatch_publication): a
     raising error hookimpl must not propagate out of the after-commit

@@ -9,6 +9,7 @@ locally-defined event classes, whose annotations must stay real objects.
 import asyncio
 import contextlib
 import logging
+import re
 import sys
 import threading
 from dataclasses import dataclass
@@ -518,6 +519,26 @@ async def test_unregistered_default_scheme_raises_config_error(make_fake_app, ca
 
     with pytest.raises(ConfigurationError, match="redis-stream"):
         await orders.place("o-1")
+
+
+@pytest.mark.parametrize(
+    ("broker", "suggested"),
+    [("redis", "redis-streams"), ("shn", "shm"), ("databse", "database"), ("rabbitmq", None)],
+)
+def test_an_unknown_broker_warning_names_the_ones_modupy_ships(
+    broker: str, suggested: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    configure(package="brokertest", auto_discover=False, topology="processes", broker=broker)
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        _runtime.ensure_bootstrapped()
+
+    (message,) = [r.getMessage() for r in caplog.records if "broker adapter" in r.getMessage()]
+    assert f"no broker adapter is registered for broker={broker!r}" in message
+    assert "modupy ships 'shm', 'database' and 'redis-streams'" in message
+    if suggested is None:
+        assert "Did you mean" not in message
+    else:
+        assert f"Did you mean {suggested!r}?" in message
 
 
 _EXPLICIT_TARGET_MODULE = """
@@ -1135,6 +1156,132 @@ async def test_broker_route_failure_does_not_swallow_listener_failure(caplog) ->
     )
 
 
+@pytest.mark.parametrize(
+    ("error", "logged"),
+    [(KeyError("missing"), "KeyError: 'missing'"), (TimeoutError(), "TimeoutError")],
+)
+async def test_a_failed_listener_is_logged_with_its_exception_type(
+    error: Exception, logged: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A KeyError was logged as ``'missing'``, with no word of what it was, on every
+    path: a direct publish, a broker delivery and the bus alone."""
+
+    @event
+    @dataclass(frozen=True)
+    class Opened:
+        n: int
+
+    @listener
+    async def triage(evt: Opened) -> None:
+        raise error
+
+    configure(package="logtype", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    bus = _runtime.event_bus
+    assert bus is not None
+
+    from modulith import publish
+
+    with caplog.at_level(logging.ERROR, logger="modulith"):
+        for run in (publish, lambda evt: _runtime.dispatch_local(evt, bus), bus.publish):
+            with pytest.raises(type(error)):
+                await run(Opened(n=1))
+
+    messages = [r.getMessage().partition("triage ")[2] for r in caplog.records]
+    assert messages == [f"failed for Opened: {logged}"] * 3
+
+
+def test_configure_refuses_an_unknown_key_at_the_call() -> None:
+    """It was recorded, and raised only by the first publish or bootstrap."""
+    with pytest.raises(ConfigurationError, match=r"\['brokr'\].*Did you mean: 'brokr' -> 'broker'"):
+        configure(package="keytest", brokr="redis-streams")
+    with pytest.raises(ConfigurationError, match="'disable_plugin' -> 'disable_plugins'"):
+        configure(disable_plugin=["modulith.builtin.docs"])
+
+    assert _runtime._config_overrides == {}
+    configure(package="keytest", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+
+
+# ---------------------------------------------------------------------------
+# A publish nothing can receive
+# ---------------------------------------------------------------------------
+
+
+@event
+@dataclass(frozen=True)
+class Announced:
+    n: int = 0
+
+
+@dataclass(frozen=True)
+class ConsumedElsewhere:
+    n: int = 0
+
+
+def test_publishing_the_event_class_is_refused() -> None:
+    """``publish(Announced)`` looked up listeners for ``type`` and did nothing."""
+    from modulith import publish, publish_sync
+
+    configure(package="classtest", auto_discover=False)
+    message = re.escape("got the class Announced, not an event: write publish(Announced(...))")
+    with pytest.raises(TypeError, match=message):
+        asyncio.run(publish(Announced))
+    with pytest.raises(TypeError, match=message):
+        publish_sync(Announced)
+
+
+async def test_an_object_that_is_no_event_and_has_no_listener_warns_once_per_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from modulith import publish
+
+    @dataclass(frozen=True)
+    class Unmarked:
+        n: int = 0
+
+    @dataclass(frozen=True)
+    class Heard:
+        n: int = 0
+
+    configure(package="unheardtest", auto_discover=False)
+
+    @listener
+    async def on_heard(evt: Heard) -> None: ...
+
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        await publish(Announced())
+        await publish(Heard())
+        await publish({"order_id": "o-1"})
+        await publish({"order_id": "o-2"})
+        await publish(Unmarked())
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert [m.partition(",")[0] for m in messages] == [
+        "publish() got a builtins.dict",
+        f"publish() got a {__name__}.{Unmarked.__qualname__}",
+    ]
+    assert "not an @event class and has no listener" in messages[0]
+
+
+async def test_an_unmarked_event_another_process_may_consume_does_not_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from modulith import publish
+
+    configure(package="unheardtest", auto_discover=False, topology="processes", broker="fake")
+    _runtime.ensure_bootstrapped()
+    broker = FakeBroker()
+    assert _runtime.broker_registry is not None
+    _runtime.broker_registry.register("fake", broker)
+
+    with caplog.at_level(logging.WARNING, logger="modulith"):
+        await publish(ConsumedElsewhere())
+
+    assert [target for target, _, _ in broker.published] == [f"{__name__}.ConsumedElsewhere"]
+    assert not [r for r in caplog.records if "@event" in r.getMessage()]
+
+
 # ---------------------------------------------------------------------------
 # The publish span must be closed on every escape from dispatch
 # ---------------------------------------------------------------------------
@@ -1186,6 +1333,36 @@ async def test_cancelled_in_memory_publish_fires_the_publish_error_hook() -> Non
 
     assert hooks.after == 0, "the after hook fired for a publish that never completed"
     assert [type(exc) for exc in hooks.errors] == [asyncio.CancelledError]
+
+
+async def test_a_listeners_own_cancelled_error_fails_the_publish_as_an_error() -> None:
+    """A listener can raise CancelledError itself, by awaiting a task something
+    else cancelled. Leaving publish() as a cancellation, it passed ``except
+    Exception`` and a TaskGroup dropped it, so a failed publish looked done."""
+
+    @event
+    @dataclass(frozen=True)
+    class HelperCancelled:
+        n: int
+
+    configure(package="canceltest", auto_discover=False)
+
+    @listener
+    async def awaits_a_cancelled_task(evt: HelperCancelled) -> None:
+        helper = asyncio.ensure_future(asyncio.sleep(30))
+        helper.cancel()
+        await helper
+
+    from modulith import publish
+
+    with pytest.raises(ExceptionGroup) as group:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(publish(HelperCancelled(n=1)))
+
+    (error,) = group.value.exceptions
+    assert isinstance(error, RuntimeError)
+    assert "awaits_a_cancelled_task raised CancelledError" in str(error)
+    assert isinstance(error.__cause__, asyncio.CancelledError)
 
 
 # ---------------------------------------------------------------------------

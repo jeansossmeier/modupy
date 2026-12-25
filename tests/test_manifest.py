@@ -229,6 +229,19 @@ class TestDeclareModule:
         assert "injected" not in manifest_module.all_manifests()
 
 
+@pytest.mark.parametrize("field", ["publishes", "consumes", "owns_tables", "declared_dependencies"])
+def test_a_bare_string_where_a_list_goes_is_refused_once(field: str) -> None:
+    """It was read as its letters, each reported as an event type of its own."""
+    with pytest.raises(ConfigurationError) as error:
+        _run_declare_in_fake_module("fakeapp.payments._manifest", **{field: "PaymentReceived"})
+
+    assert str(error.value) == (
+        f"declare_module({field}='PaymentReceived') must be a list: "
+        f"write {field}=['PaymentReceived']"
+    )
+    assert manifest_module.all_manifests() == {}
+
+
 # ---------------------------------------------------------------------------
 # T1.1.2 — verify_manifest()
 # ---------------------------------------------------------------------------
@@ -289,6 +302,32 @@ class TestVerifyManifest:
             assert "MissingEvent" in errors[0]
         finally:
             del sys.modules["fakeapp_events"]
+
+    @pytest.mark.parametrize(
+        ("declared", "hint"),
+        [
+            ("PaymentRecieved", ". Did you mean 'PaymentReceived'?"),
+            ("PAYMENT_LIMIT", ""),  # close to a constant only, which is no event
+            ("OrderShipped", ""),
+        ],
+    )
+    def test_an_undefined_event_name_suggests_a_close_class(self, declared: str, hint: str) -> None:
+        package = types.ModuleType("fakeapp_events")
+        package.PaymentReceived = type("PaymentReceived", (), {})  # type: ignore[attr-defined]
+        package.PAYMENT_LIMITS = 3  # type: ignore[attr-defined]
+        sys.modules["fakeapp_events"] = package
+        try:
+            errors = verify_manifest(
+                Manifest(package="fakeapp_events", publishes=(declared,)),
+                registered_listeners=set(),
+            )
+        finally:
+            del sys.modules["fakeapp_events"]
+
+        assert errors == [
+            f"event type {declared!r} declared in fakeapp_events "
+            f"but not defined in package namespace{hint}"
+        ]
 
     def test_skips_when_package_import_fails(self):
         """An ImportError on the package is silently skipped for event-type checks."""

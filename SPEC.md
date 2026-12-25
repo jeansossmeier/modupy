@@ -175,7 +175,7 @@ Defined in `modulith/hooks.py`. Each is a stable, versioned contract.
 
 4. `modulith_before_event_published(event: Any) -> None` — pre-publish validation/enrichment. Raising aborts publication.
 
-5. `modulith_after_event_published(event: Any, publication: EventPublication | EventPublishReceipt) -> None` — post-publish observability. `EventPublication` on the in-memory path, `EventPublishReceipt` wrapping the persisted rows on the durable path.
+5. `modulith_after_event_published(event: Any, publication: EventPublication | EventPublishReceipt) -> None` — post-publish observability. `EventPublication` on the in-memory path, `EventPublishReceipt` wrapping the persisted rows on the durable path. Observe-only: implementations that raise are logged and swallowed, never failing the publish or hiding a listener's error; raise in `modulith_before_event_published` to refuse one.
 
 6. `modulith_on_publish_error(event: Any, exception: BaseException) -> None` — fires when a publish fails between the two hooks above (outbox persist, event serialization, an inline broker route). `modulith_after_event_published` is scoped to a successful publish, so this is the paired hook for closing whatever `modulith_before_event_published` opened — a publish span, most notably. Observe-only: implementations that raise are logged and swallowed, never masking the original failure. The payload the in-memory path's publications carry, including those for an event a worker receives from another process, is best-effort, encoded only when a hookimpl outside modulith takes publications: whatever encoding it raises, a `BaseException` or a `CancelledError` user code raises included, empties that payload (`b""`), logged at DEBUG on the `modulith` logger with the event's qualified class name (`module.qualname`) and the error, and fails no publish or delivery, so this hook does not fire for it; only a `KeyboardInterrupt` or `SystemExit` raised there stops the publish, before any listener runs, and fires this hook.
 
@@ -270,7 +270,9 @@ not it is set (see the subclass tags below).
 Fields decode by their annotations:
 
 - A `NewType` and a non-generic `type` alias (a `TypeAliasType`, including
-  chains of them) decode as the type they name.
+  chains of them) decode as the type they name, and `Annotated[X, ...]`
+  decodes as `X`, behind an alias (`type Money = Annotated[Decimal, "EUR"]`)
+  as in a field.
 - A parameterized generic alias such as `Pair[datetime]` is not unwrapped, and
   an alias whose value cannot be evaluated at runtime (a `TYPE_CHECKING`-only
   name) or that refers back to itself is left opaque: those fields pass
@@ -307,8 +309,11 @@ Fields decode by their annotations:
   its own annotation: `Sequence`, `MutableSequence`, `Iterable` and
   `Collection` as `list`, `Set` (`AbstractSet`) as `frozenset`, `MutableSet`
   as `set`, and `Mapping`, `MutableMapping`, `defaultdict` and `OrderedDict`
-  as `dict`. Union members inside an abstract collection
-  carry no tag, as in 0.13.2, and decode like an untagged union value (below).
+  as `dict`. A dataclass in a union inside an abstract collection carries the
+  tag of its member (below), and so does a dict in a union that names a
+  dataclass. Any other union value there carries no tag, as in 0.13.2, and
+  decodes like an untagged union value (below): an Enum member or a `date`
+  arrives as an earlier member that takes its string.
   A container of another kind than its field decodes as the field's: a
   `tuple` in a `Sequence` field (such as the default `()`) or a `list` field
   decodes as a `list`, a `list` in a `tuple` field as a `tuple`. Where the
@@ -386,8 +391,8 @@ Fields decode by their annotations:
   of the class does not know, raises instead of reaching the listener in its
   JSON form. The one exception, kept from 0.13.2, is a string an
   `Optional[int]` or `Optional[float]` field cannot parse: it reaches the
-  listener unchanged. An untagged value in a multi-member union (an abstract
-  collection's item, which `serialize` writes with no tag, or any value in a
+  listener unchanged. An untagged value in a multi-member union (a scalar in
+  an abstract collection, any item of one that 0.13.2 wrote, or any value in a
   row written without union tags) decodes as the first member it decodes to
   with no string parsed into a number or `bool` (so `int | str` keeps `"7"` a
   string), else as the first member that decodes it, and raises when none
@@ -402,9 +407,8 @@ Fields decode by their annotations:
   a WARNING logged once per annotation per process, naming the annotation,
   and anywhere else (a row stored before 0.9.0, which wrote no union tags, or
   one any other writer left them out of) the error propagates and the
-  consumer dead-letters the row. Two classes with the same fields that only
-  their own code tells apart are told apart by their tag in a `list`, a
-  `dict`, a `TypedDict` or a union field.
+  consumer dead-letters the row. A dataclass this release wrote is told apart
+  from another with the same fields by its tag, in every container.
 - A `date` field holding a `datetime` (a `datetime` is a `date`) decodes as
   that `datetime`. An Enum member whose value JSON lacks (a tuple, a
   `Decimal`) is stored in that value's JSON form and decodes back to the
@@ -415,10 +419,17 @@ Fields decode by their annotations:
   outbox reads its own timestamps. So `serialize` refuses one in a
   `datetime` or `date` field, and a key of a `dict[datetime | str, X]` keeps
   it as its string. A `datetime` value is never written with hour 24.
+- A payload that does not decode raises an error naming the event type and the
+  field (`cannot decode field 'total' of myapp.contracts.OrderPaid as Decimal:
+  ...`), which an outbox row or a database dead letter keeps as its last error.
 - An event that is not a dataclass is stored as its instance attributes and
   rebuilt as `cls(**attributes)`, so `serialize` raises `TypeError` when its
-  constructor would not accept them by name: an attribute `__init__` does not
-  take, or a required parameter it does not store.
+  `__init__` would not accept them by name: an attribute `__init__` does not
+  take, or a required parameter it does not store. An event whose `__init__`
+  takes `**kwargs`, such as a pydantic model, is sent without that check, as is
+  one whose class defines `__new__`. A pydantic model with field aliases
+  therefore needs `populate_by_name` or `validate_by_name`: without either it is
+  sent, and decoding it raises.
 - Scalar fields decode as in 0.13.2: an `int`, `float` or `bool` field
   parses a string (`"7"`, `"1.5"`, `"true"`), an `int` field takes a float or
   decimal string equal to an int (`2.0`, `"5.00"`, from a `Decimal`
@@ -569,11 +580,11 @@ from modulith import event, listener, publish, configure
 
 **`@event`** — marks a class as a domain event. Sets `__modulith_event__ = True`. Beyond that, an event is a regular class (typically a frozen dataclass).
 
-**`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)).
+**`@listener`** — registers an async function as an event listener. Event type inferred from the first argument's annotation. Sync functions accepted with a wrapper (see [§5.2](#52-sync-vs-async)). Registration raises `TypeError` for what could never handle an event: an event class or other non-function (`@listener(OrderCreated)`), a generator function (calling it runs none of its body), and a function with a required parameter besides the event, which is all a listener is called with.
 
 **`publish(event)`** — async. Dispatches to all registered listeners.
 
-**`configure(**kwargs)`** — overrides defaults before bootstrap. Most users never call it.
+**`configure(**kwargs)`** — overrides defaults before bootstrap. A key modupy does not know raises `ConfigurationError` at the call. Most users never call it.
 
 Applications adopting the process-per-module topology (Part IX) use a fifth name:
 
@@ -807,7 +818,7 @@ With an outbox: publish writes to a database table in the same transaction as th
 1. Install the extra for the store, `modupy[postgres]` (`modupy[database]` for MySQL or SQLite), and `modupy[cli]` for the `modulith` command.
 2. Set `outbox = "postgres"` and `outbox_url` (or `MODULITH_OUTBOX_URL`) under `[tool.modulith]`.
 3. Run `modulith migrate` to create the tables.
-4. Publish inside a session bound with `bind_session`/`unbind_session`, both from `modulith.builtin.outbox`. A `publish()` outside a bound session is delivered directly and saves nothing.
+4. Publish inside a session bound with `bind_session`/`unbind_session`, both from `modulith.builtin.outbox`. A `publish()` outside a bound session is delivered directly and saves nothing; the first one in a process logs a WARNING that names its event type.
 5. In the app's lifespan, call `bootstrap()` and `outbox.start()` on startup and `await outbox.shutdown()` on exit.
 
 [README.md](README.md#2-never-lose-an-event), "2. Never lose an event", shows each step in code, and recipe 6 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the options.
@@ -1147,13 +1158,16 @@ Startup failure modes for the cross-process broker are deliberately loud:
 - A cross-process topology whose configured broker *scheme* has no registered
   adapter (typo, missing plugin, missing extra) logs a WARNING in the startup
   banner, and any cross-process publish in that state raises
-  `ConfigurationError` rather than dropping the event.
+  `ConfigurationError` rather than dropping the event. `modulith run` and
+  `modulith dev` stop with that error before they start a worker when any
+  module has a listener. Each message lists the brokers modupy ships and
+  suggests a close name (`redis` → `redis-streams`).
 
 ---
 
 ## Part X — Built-in Adapters
 
-Each adapter ships as an optional *extra* of the single `modupy` distribution so dependencies stay optional. `pip install 'modupy[postgres]'` pulls in the SQLAlchemy adapter; without it, the outbox can't use Postgres but everything else works. (Splitting adapters into separately-published packages remains a possible later move — see [Part XVI](#part-xvi--file-inventory) — but is not the shipped model.)
+Each adapter ships as an optional *extra* of the single `modupy` distribution so dependencies stay optional. `pip install 'modupy[postgres]'` pulls in the SQLAlchemy adapter; without it, the outbox can't use Postgres but everything else works, and a durable `outbox` with an `outbox_url` fails at startup with a `ConfigurationError` that names the extra to install. (Splitting adapters into separately-published packages remains a possible later move — see [Part XVI](#part-xvi--file-inventory) — but is not the shipped model.)
 
 ### 10.1 Postgres Outbox Store
 

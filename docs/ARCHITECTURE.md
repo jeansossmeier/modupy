@@ -296,12 +296,13 @@ the `disable` list) and entry-point plugins, and calls `pm.check_pending()` so a
 misspelled hook *name* fails at startup rather than silently never firing.
 
 The critical safety property here is the **observe-contract shield**. The
-per-listener observe hooks (`on_listener_dispatch` / `_complete` / `_error`)
-and `modulith_on_publish_error` are documented as observers that *never gate*
-dispatch. The manager enforces this: exceptions raised by those hook
-implementations, a plugin's own `wrapper=True` hookimpls included, are logged
-and swallowed. The shield is the outermost wrapper: its wrappers are
-`tryfirst` and it registers after every plugin the manager loads.
+per-listener observe hooks (`on_listener_dispatch` / `_complete` / `_error`),
+`modulith_after_event_published` and `modulith_on_publish_error` are
+documented as observers that *never gate* dispatch. The manager enforces this:
+exceptions raised by those hook implementations, a plugin's own `wrapper=True`
+hookimpls included, are logged and swallowed. The shield is the outermost
+wrapper: its wrappers are `tryfirst` and it registers after every plugin the
+manager loads.
 A failing span exporter or a broken alerting plugin can therefore never mask a
 listener's own outcome, and — crucially — can never kill the outbox retry loop:
 an unshielded observer exception propagating out of the retry task would stall
@@ -356,7 +357,10 @@ flowchart TD
    `on_listener_complete` either way).
    On the in-memory path the listeners run inside step 2, so these hooks fire
    before the after hook, which fires even when a listener raised;
-   `publish()` then re-raises the first listener error.
+   `publish()` then re-raises the first listener error. A `CancelledError` the
+   listener raised itself (it awaited something that was cancelled) becomes a
+   `RuntimeError` naming the listener; only a cancel of the publishing task
+   leaves `publish()` as a cancellation.
    On the durable path they fire after commit (§7.1).
 
 On the in-memory path, which is every publish under the memory outbox, the

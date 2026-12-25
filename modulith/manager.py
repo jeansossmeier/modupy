@@ -59,15 +59,16 @@ OBSERVE_SHIELD_NAME = "modulith.observe-shield"
 
 
 class _ObserveContractShield:
-    """Enforces the observe-only contract of the listener lifecycle hooks.
+    """Enforces the observe-only contract of the hooks around a delivery.
 
-    The hookspecs for ``modulith_on_listener_dispatch``,
-    ``modulith_on_listener_complete``, ``modulith_on_listener_error``, and
-    ``modulith_on_publish_error`` promise that they observe, they don't
-    gate: a plugin's failure must never prevent a listener from running,
-    mask the listener's own exception, or suppress the runtime's re-raise
-    (for the publish-error hook: never mask the original publish failure).
-    Enforcing that promise
+    The hookspecs for ``modulith_after_event_published``,
+    ``modulith_on_listener_dispatch``, ``modulith_on_listener_complete``,
+    ``modulith_on_listener_error``, and ``modulith_on_publish_error``
+    promise that they observe, they don't gate: a plugin's failure must
+    never prevent a listener from running, mask the listener's own
+    exception, or suppress the runtime's re-raise (for the after-publish
+    hook: never fail a publish that succeeded; for the publish-error hook:
+    never mask the original publish failure). Enforcing that promise
     here — as pluggy wrappers around each hook — covers every call site
     (in-memory dispatch, the durable outbox path, and any future one)
     instead of requiring each caller to remember a try/except.
@@ -95,6 +96,16 @@ class _ObserveContractShield:
             label,
             exc_info=exc,
         )
+
+    @hookimpl(wrapper=True, tryfirst=True)
+    def modulith_after_event_published(
+        self, event: Any
+    ) -> Generator[None, list[object], list[object]]:
+        try:
+            return (yield)
+        except Exception as exc:
+            self._swallow("modulith_after_event_published", type(event).__name__, exc)
+            return []
 
     @hookimpl(wrapper=True, tryfirst=True)
     def modulith_on_listener_dispatch(
@@ -244,8 +255,8 @@ def create_plugin_manager(
     for plugin in extra_plugins:
         pm.register(plugin)
 
-    # The observe-shield enforces the non-gating contract of the listener
-    # lifecycle hooks (see _ObserveContractShield). Registered after every
+    # The observe-shield enforces the non-gating contract of the hooks around
+    # a delivery (see _ObserveContractShield). Registered after every
     # other plugin, so its tryfirst wrappers are the outermost ones — under a
     # public name so ``disable`` can switch it off like any plugin.
     if OBSERVE_SHIELD_NAME not in disable:

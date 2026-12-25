@@ -15,7 +15,8 @@ The child does everything that needs the modules imported:
 * the dev-time boundary warnings;
 * the report of which modules serve HTTP;
 * which modules consume each event type (``_event_consumers``), from which the
-  supervisor tells a worker hosting several modules what to send to the broker;
+  supervisor tells a worker hosting several modules what to send to the broker,
+  and, when any does, the check that an adapter serves the configured broker;
 * the warning about what the app the command names sets up that no worker
   runs.
 
@@ -182,7 +183,12 @@ def main(argv: list[str]) -> int:
     names = discover_module_names(package, cfg.contracts_module)
     _log_http_surface(package, [name for name in names if name == isolate or not isolate])
     # Before the app import below, so listeners it registers count for none.
-    report = {"modules": names, "consumers": _event_consumers(rt, names)}
+    consumers = _event_consumers(rt, names)
+    if consumers and (missing := rt.missing_broker_adapter()):
+        # Every worker with a listener would refuse to start and be restarted.
+        typer.echo(f"error: {missing}", err=True)
+        return 1
+    report = {"modules": names, "consumers": consumers}
     Path(out).write_text(json.dumps(report), encoding="utf-8")
     watchdog = threading.Timer(_APP_CHECK_SECONDS, _skip_slow_check, (app_module,))
     watchdog.daemon = True

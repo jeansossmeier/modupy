@@ -131,7 +131,8 @@ async def charge(event: OrderCreated) -> None:
 
 Listener rules:
 
-- **The event type is the first parameter's annotation**, a class defined at module scope. Without it the module fails to import: `TypeError: @listener 'untyped' must annotate its event parameter so modulith knows which event type to route.`
+- **The event type is the first parameter's annotation**, a class defined at module scope. Without it the module fails to import: `TypeError: @listener 'untyped' must annotate its event parameter so modulith knows which event type to route.` So does an event imported only under `if TYPE_CHECKING:`.
+- **The decorator is a bare `@listener`, and the event is the listener's only required parameter.** `@listener(OrderCreated)`, `async def charge(event: OrderCreated, db: Session)` and a listener with a `yield` are each a `TypeError` at import. Give other parameters a default, or create what they hold inside the listener.
 - **A listener registers when its file is imported, and modupy imports only `__init__.py`** (and `_manifest.py`). A listener in `handlers.py` needs `from myapp.orders import handlers as handlers` in the module's `__init__.py`. Without it the listener never runs and nothing reports it: `modulith verify` passes and `publish()` raises nothing. If `handlers.py` imports from its own package, put that import at the bottom of `__init__.py` with `# noqa: E402`.
 - **Dispatch is by exact class.** A listener annotated with a base class does not receive subclass events.
 - **`async def` is preferred.** A plain `def` listener is accepted and runs on a worker thread.
@@ -209,7 +210,7 @@ declare_module(
 
 - `publishes` names must exist in the module package's namespace, so `__init__.py` imports each event it publishes.
 - `declared_dependencies` omitted leaves the dependency rule off. `[]` means "imports no other module". Entries are module names (`"shipping"`); `contracts` is always allowed.
-- A mismatch stops every command and the app's start: `error: Manifest verification failed:` followed by `[myapp.orders] event type 'OrderRefunded' declared in myapp.orders but not defined in package namespace (...)` or `[myapp.orders] listener on_payment (file:line) declared in myapp.orders but not registered against the event bus — module may have failed to import`. Fix the manifest or the code so they agree.
+- A mismatch stops every command and the app's start: `error: Manifest verification failed:` followed by `[myapp.orders] event type 'OrderRefunded' declared in myapp.orders but not defined in package namespace (...)` (plus `Did you mean 'OrderRefund'?` when the package has a class with a close name) or `[myapp.orders] listener on_payment (file:line) declared in myapp.orders but not registered against the event bus — module may have failed to import`. Fix the manifest or the code so they agree.
 - Call `declare_module` once per module. `modulith info` shows `[manifest]` beside the module.
 
 ## The boundary rules

@@ -747,6 +747,9 @@ events to the listener, with the value unchanged:
   0.13.2 consumers delivered the parsed JSON; this release decodes such a
   collection like a `list` or `dict` (see below), so its consumers raise on
   it.
+- Under a `type` alias of an `Annotated` type (`type Quantity =
+  Annotated[int, "units"]`), a value that type's decode rejects. This release
+  decodes such a field as the type (see below).
 - A dict two of whose keys would arrive as one: two JSON writes as one
   string, such as a `UUID` and its string, an Enum member and its value or a
   `date` and its ISO string, anywhere but directly under `Any` or in a bare
@@ -804,10 +807,10 @@ events to the listener, with the value unchanged:
   first. For a class
   that nests itself, 200 is the event and 199 more below it through an
   `Optional[Node]` field (a dict a level), 99 more through a `list`,
-  `Sequence`, `dict` or `Mapping` of it, also with a `Node | int` union in a
-  `Sequence` (a list or dict and the node's dict a level), and 66 more
-  through a `list[Node | int]` (a list, the union tag's dict and the node's
-  dict a level). 0.13.2 wrote events as deep as its stack went, up to 714
+  `Sequence`, `dict` or `Mapping` of it (a list or dict and the node's dict a
+  level), and 66 more through a `list` or `Sequence` of `Node | int` (a list,
+  the union tag's dict and the node's dict a level). 0.13.2 wrote events as
+  deep as its stack went, up to 714
   levels on Python 3.11 (about 495 for most shapes) and 993 on 3.12 to 3.14,
   and its consumers decoded them while their stack lasted, or failed every
   attempt. Decode sets no limit, so a row 0.13.2 wrote deeper still decodes
@@ -823,8 +826,11 @@ events to the listener, with the value unchanged:
 
 Every 0.13.2 consumer already failed to decode these, which are refused too:
 
-- A non-dataclass event whose constructor does not accept its stored
-  attributes by name.
+- A non-dataclass event whose `__init__` does not accept its stored attributes
+  by name. One whose `__init__` takes `**kwargs` is still sent, so pydantic
+  events keep working, with field aliases (given `populate_by_name` or
+  `validate_by_name`) and with a `cached_property` already read too. A pydantic
+  event that only takes its aliases is sent and dead-letters, as in 0.13.2.
 - A value its field's type would reject on decode: `Decimal("1.5")` or
   `"abc"` in an `int` field, a non-member in an Enum field, an unparseable
   string or a dict in a `datetime`, `date`, `UUID`, `Decimal`, `int` or
@@ -878,13 +884,26 @@ reads them differently:
   marks is refused under a declared dataclass (see "Find these before
   upgrading") and still sent untagged under a declared class that is not a
   dataclass, since no consumer builds it from its tag.
+- A dataclass in a union inside an abstract collection (a `Charge` in a
+  `Sequence[Refund | Charge]` or a `Mapping[str, Refund | Charge]`), and a dict
+  in one whose union names a dataclass (`Sequence[Item | dict]`), now carries
+  the tag of its member, as in a `list`:
+  `{"__modulith_union_type__": "<module>.Charge", "value": {...}}`. A 0.13.2
+  consumer hands its listener that tagged dict instead of the dict of fields.
 - In a union of members of one class, such as `list[int] | list[str]`, the
   tag names the member the items match, so `["1", "2"]` is tagged
   `list[str]`. A 0.13.2 consumer then decodes it as `["1", "2"]` instead of
   `[1, 2]`, and `["a"]` instead of failing.
+- A value under a `type` alias of an `Annotated` union (`type Reply =
+  Annotated[Accepted | Refused, "reply"]`) now carries the tag of its member,
+  as under the union itself, which 0.13.2 wrote without one. A 0.13.2 consumer
+  hands its listener the tagged dict.
 
 Rows already stored decode as before, except:
 
+- A field declared through a `type` alias of an `Annotated` type
+  (`type Money = Annotated[Decimal, "EUR"]`) decodes as that type, where 0.13.2
+  delivered the parsed JSON (`"1.50"`).
 - An abstract collection's elements decode by their annotation
   (`Sequence[Item]` or `Iterable[Item]` as `Item` instances, `Sequence[int]`
   holding `["7"]` as `[7]`, `Mapping[str, Decimal]` or
@@ -931,16 +950,21 @@ Rows already stored decode as before, except:
   an Enum's `_missing_`. When that member's own `__post_init__` or
   `__init__` refuses it (raises `ValueError`, `TypeError` or
   `ArithmeticError`), no other member is tried, where 0.13.2 built the next
-  one. Inside an abstract collection, whose union items `serialize` writes
-  with no tag, or a `TypedDict` in a row written without union tags, the
+  one. Inside an abstract collection, whose union items 0.13.2 wrote with no
+  tag, or a `TypedDict` in a row written without union tags, the
   collection reaches the listener as its parsed JSON, as 0.13.2 delivered
   it, with a WARNING logged once per annotation per process, naming the
   annotation. Anywhere else the consumer raises that error and dead-letters
   the row, whichever writer left the tags out: a row stored before 0.9.0,
   which wrote none (drain such rows on 0.13.2 before upgrading), or one
-  written by hand or by another producer. Two classes with the same fields
-  that only their own code tells apart are told apart by their tag in a
-  `list`, a `dict`, a `TypedDict` or a union field.
+  written by hand or by another producer.
+- A dataclass 0.13.2 wrote as an item of a union inside an abstract collection
+  has no tag, so it decodes as the first member its fields fit: a stored
+  `Charge(amount)` in a `Sequence[Refund | Charge]` arrives as a `Refund` when
+  `Refund`'s other fields have defaults, where 0.13.2 delivered the dict of its
+  fields. Declare the member with the fewest fields first, or drain such rows
+  on 0.13.2 before upgrading consumers if two members have the same fields.
+  Rows this release writes carry the class.
 - A value under `Optional[A]` or `A | None`, `A` an alias of a union, in a
   dataclass field or a `list`, `tuple`, `dict` or `TypedDict`, decodes as the
   member its tag names, where 0.13.2 raised `ValueError` ("names no

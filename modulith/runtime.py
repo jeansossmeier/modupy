@@ -12,6 +12,7 @@ doesn't construct anything; the framework constructs itself when needed.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import importlib.machinery
 import logging
 import os
@@ -20,7 +21,7 @@ import sys
 import threading
 from collections.abc import Callable, Collection
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import UTC, datetime
 from types import ModuleType
 from typing import Any
@@ -28,7 +29,7 @@ from uuid import uuid4
 
 import modulith
 
-from ._errors import exception_text
+from ._errors import exception_summary
 from .brokers import BrokerRegistry, ConsumerRegistry, _split_broker_target
 from .config import (
     Configuration,
@@ -36,6 +37,7 @@ from .config import (
     _redact_broker_url,
     _redact_urls,
     _sqlalchemy_url,
+    _unknown_keys_message,
     load_configuration,
 )
 from .discovery import detect_application_package
@@ -60,6 +62,15 @@ def _is_regular_package(module: Any) -> bool:
     spec = namespace.get("__spec__")
     return namespace.get("__path__") is not None and not isinstance(
         getattr(spec, "loader", None), importlib.machinery.NamespaceLoader
+    )
+
+
+def _broker_hint(scheme: str) -> str:
+    """What to configure instead of ``scheme``, which no adapter serves."""
+    close = difflib.get_close_matches(scheme, ("shm", "database", "redis-streams"), n=1, cutoff=0.5)
+    meant = f"Did you mean {close[0]!r}? " if close and close[0] != scheme else ""
+    return (
+        f"{meant}modupy ships 'shm', 'database' and 'redis-streams'; a plugin registers any other."
     )
 
 
@@ -232,6 +243,8 @@ class Runtime:
         # ``outbox_url``; shutdown() disposes both.
         self._owned_outbox: tuple[Any, Any] | None = None
         self._warned_missing_outbox_store = False
+        self._warned_unbound_session = False
+        self._warned_unheard: set[str] = set()
         self._warned_unroutable: set[str] = set()
 
         # Plugins injected programmatically (not via entry points), registered
@@ -321,6 +334,10 @@ class Runtime:
                     "Call it at application startup, before any @listener "
                     "registration or publish() call."
                 )
+            known = {field.name for field in fields(Configuration)} - {"explicit_keys"}
+            known.add("disable_plugins")
+            if unknown := overrides.keys() - known:
+                raise ConfigurationError(_unknown_keys_message("config keys", unknown, known))
             # Runtime-level (non-Configuration) override: plugin names to skip
             # at bootstrap. Validated here — a bare string would silently
             # iterate as characters, disabling nothing.
@@ -564,7 +581,13 @@ class Runtime:
                     ", ".join(sorted(tuning)),
                 )
             return
-        from sqlalchemy import event
+        try:
+            from sqlalchemy import event
+        except ImportError as exc:
+            raise ConfigurationError(
+                "outbox_url is set, but SQLAlchemy is not installed. Install "
+                "'modupy[postgres]', or 'modupy[database]' for MySQL and SQLite."
+            ) from exc
         from sqlalchemy.exc import SQLAlchemyError
         from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -589,7 +612,8 @@ class Runtime:
             raise ConfigurationError(
                 f"outbox_url {_redact_broker_url(cfg.outbox_url)} cannot be used "
                 f"({type(exc).__name__}: {_redact_urls(str(exc))}). Set an async "
-                "SQLAlchemy URL such as postgresql+asyncpg://... and install its driver."
+                "SQLAlchemy URL such as postgresql+asyncpg://... or "
+                "sqlite+aiosqlite:///./app.db, and install its driver."
             ) from exc
         if cfg.outbox_options.get("sqlite_wal") and engine.dialect.name == "sqlite":
             event.listen(engine.sync_engine, "connect", _set_journal_mode_wal)
@@ -637,9 +661,16 @@ class Runtime:
         outbox path (bind a session + durable store), where the send
         happens after commit with retry/dead-letter handling.
         """
+        if isinstance(event, type):
+            raise TypeError(
+                f"publish() got the class {event.__qualname__}, not an event: "
+                f"write publish({event.__qualname__}(...))"
+            )
         self.ensure_bootstrapped()
         assert self._plugin_manager is not None  # for type-checker
         pm = self._plugin_manager
+        if not getattr(type(event), "__modulith_event__", False):
+            self._warn_once_if_unheard(type(event))
 
         pm.hook.modulith_before_event_published(event=event)
 
@@ -690,37 +721,69 @@ class Runtime:
             pm.hook.modulith_after_event_published(event=event, publication=receipt)
             return
 
-        self._warn_once_if_outbox_store_missing()
+        self._warn_once_if_outbox_skipped(type(event))
         await self._dispatch_with_hooks(event)
 
-    def _warn_once_if_outbox_store_missing(self) -> None:
-        """Warn once per process that a bound session's publish skipped the outbox.
+    def _warn_once_if_unheard(self, event_type: type) -> None:
+        """Warn once per type that an object of no ``@event`` class reached no listener.
 
-        With a non-memory ``outbox`` and a session bound but no store bound
-        (``auto_discover = false`` skips the ``outbox_url`` binding), the event
-        is dispatched in memory right away: not durable, and before the
-        business commit. Bootstrap cannot refuse this, because an application
-        may still call ``outbox.configure()`` after it.
+        A dict or a wrong object is published by mistake. Only the single
+        topology knows that no other process listens for it.
+        """
+        assert self._event_bus is not None
+        name = f"{event_type.__module__}.{event_type.__qualname__}"
+        if (
+            name in self._warned_unheard
+            or self._config is None
+            or self._config.topology != "single"
+            or self._event_bus.listeners_for(event_type)
+        ):
+            return
+        self._warned_unheard.add(name)
+        logger.warning(
+            "publish() got a %s, which is not an @event class and has no listener, so "
+            "nothing received it. Publish an instance of the class a listener annotates.",
+            name,
+        )
+
+    def _warn_once_if_outbox_skipped(self, event_type: type) -> None:
+        """Warn once per process and reason that a publish went past the outbox.
+
+        The application set an outbox, but this event is dispatched in memory
+        right away: either no session is bound, or one is and no store is
+        (without an ``outbox_url``, or with ``auto_discover = false``, which
+        skips binding it). Neither is refused: publishing outside a
+        transaction is supported, and an application may still call
+        ``outbox.configure()`` after bootstrap.
         """
         from .builtin import outbox
 
         cfg = self._config
-        if (
-            self._warned_missing_outbox_store
-            or cfg is None
-            or cfg.outbox == "memory"
-            or outbox._store is not None
-            or outbox._bound_session() is None
-        ):
+        if cfg is None or (cfg.outbox == "memory" and outbox._store is None):
             return
-        self._warned_missing_outbox_store = True
-        logger.warning(
-            "outbox is %r but no outbox store is bound, so a publish with a "
-            "transaction session bound is dispatched in memory: not durable, and "
-            "before the transaction commits. Call outbox.configure(), or set "
-            "auto_discover = true so outbox_url binds a store at bootstrap.",
-            cfg.outbox,
-        )
+        if outbox._bound_session() is None:
+            if not self._warned_unbound_session:
+                self._warned_unbound_session = True
+                logger.warning(
+                    "%s was published with no session bound: it is delivered in memory "
+                    "and not saved to the outbox. To make it durable, call "
+                    "outbox.bind_session(session) first and publish before the commit. "
+                    "(Logged once per process.)",
+                    event_type.__qualname__,
+                )
+        elif not self._warned_missing_outbox_store:
+            self._warned_missing_outbox_store = True
+            logger.warning(
+                "outbox is %r but no outbox store is bound, so a publish with a "
+                "transaction session bound is dispatched in memory: not durable, and "
+                "before the transaction commits. %s",
+                cfg.outbox,
+                "Call outbox.configure(), or set auto_discover = true so outbox_url "
+                "binds a store at bootstrap."
+                if cfg.outbox_url
+                else "Set outbox_url in [tool.modulith] (or MODULITH_OUTBOX_URL), or call "
+                "outbox.configure().",
+            )
 
     def _outbox_owns_dispatch(self) -> bool:
         """True when the durable outbox path will dispatch this publish.
@@ -839,7 +902,9 @@ class Runtime:
         Behaviorally equivalent to ``InMemoryEventBus.publish`` (listeners
         run concurrently; every failure is logged; the first exception is
         re-raised after all complete) but additionally fires the
-        per-listener observability hooks and the post-publish hook.
+        per-listener observability hooks and the post-publish hook, and
+        raises a listener's own ``CancelledError`` as a ``RuntimeError``
+        from it, because nothing cancelled this publish.
 
         The one divergence: a fan-out broker route failing after the listeners
         ran propagates instead of the first listener error — the fail-loud
@@ -919,7 +984,16 @@ class Runtime:
         pm.hook.modulith_after_event_published(event=event, publication=publish_pub)
 
         if failures:
-            raise failures[0][1]
+            handler, error = failures[0]
+            if isinstance(error, asyncio.CancelledError):
+                # The listener's own: a cancel of this task raises out of
+                # _run_listeners. Re-raised, it would pass ``except Exception``
+                # and a TaskGroup would drop it.
+                raise RuntimeError(
+                    f"listener {getattr(handler, '__qualname__', repr(handler))} raised "
+                    "CancelledError: something it awaited was cancelled"
+                ) from error
+            raise error
 
     async def dispatch_local(
         self,
@@ -1042,7 +1116,7 @@ class Runtime:
                     "listener %s failed for %s: %s",
                     getattr(handler, "__qualname__", repr(handler)),
                     type(event).__name__,
-                    exception_text(result),
+                    exception_summary(result),
                 )
                 failures.append((handler, result))
         return failures
@@ -1171,7 +1245,7 @@ class Runtime:
                 f"topology={cfg.topology!r} this event crosses processes, so "
                 f"dropping it silently would lose it for every remote "
                 f"consumer. Install or register the broker adapter, or fix "
-                f"the configured scheme."
+                f"the configured scheme. {_broker_hint(scheme)}"
             )
         return f"{scheme}:{destination}"
 
@@ -1627,26 +1701,20 @@ class Runtime:
         else:
             logger.info("no modules discovered under %r", cfg.package)
         logger.info("outbox=%s, broker=%s, topology=%s", cfg.outbox, cfg.broker, cfg.topology)
-        registry = self._broker_registry
-        if (
-            cfg.topology != "single"
-            and registry is not None
-            and cfg.broker not in registry.schemes()
-        ):
+        missing = self.missing_broker_adapter()
+        if missing is not None:
             # A cross-process topology whose configured scheme has no adapter
             # is almost certainly a typo or a missing plugin. Publishing a
             # cross-process event in this state raises ConfigurationError
             # (see _maybe_route_to_broker); warn at startup too so the
             # mismatch is visible before the first publish. Not fatal here:
             # embedders and tests legitimately register brokers after
-            # bootstrap via runtime.broker_registry.
+            # bootstrap via runtime.broker_registry. ``modulith run`` and
+            # ``dev`` do refuse it, before they start a worker (_inspect.py).
             logger.warning(
-                "topology=%r but no broker adapter is registered for the "
-                "configured scheme %r (registered: %s) — cross-process "
-                "publishes will fail until one is registered",
+                "topology=%r: cross-process publishes will fail until an adapter is registered: %s",
                 cfg.topology,
-                cfg.broker,
-                registry.schemes() or "none",
+                missing,
             )
         if cfg.outbox == "memory" and not cfg.production:
             logger.info(
@@ -1656,6 +1724,21 @@ class Runtime:
                 '"Never lose an event" shows'
             )
         logger.info("ready")
+
+    def missing_broker_adapter(self) -> str | None:
+        """Why the configured cross-process broker cannot work, or None when it can."""
+        cfg, registry = self._config, self._broker_registry
+        if (
+            cfg is None
+            or registry is None
+            or cfg.topology == "single"
+            or cfg.broker in registry.schemes()
+        ):
+            return None
+        return (
+            f"no broker adapter is registered for broker={cfg.broker!r} "
+            f"(registered: {registry.schemes() or 'none'}). {_broker_hint(cfg.broker)}"
+        )
 
     # ----- Shutdown ---------------------------------------------------------
 
@@ -1763,6 +1846,8 @@ class Runtime:
         self._remote_event_types = None
         self._consumer_built = False
         self._warned_missing_outbox_store = False
+        self._warned_unbound_session = False
+        self._warned_unheard = set()
         self._warned_unroutable = set()
         if self._owned_outbox is not None:
             from .adapters import postgres_outbox
