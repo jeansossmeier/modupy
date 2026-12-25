@@ -20,6 +20,8 @@ _BACKOFF_CAP_S = 5.0
 _BACKOFF_MAX_EXPONENT = 7
 _IDLE_BACKOFF_CAP_S = 0.5
 _DEFAULT_PRUNE_INTERVAL_S = 300.0
+# Between two full prune batches, so publishes and claims get the write lock.
+_PRUNE_BATCH_PAUSE_S = 0.05
 # Must stay well under cli._LIVE_GROUP_WINDOW_S, the age after which the
 # retired-group check stops counting a subscription as served.
 SUBSCRIPTION_REFRESH_S = 3600.0
@@ -37,6 +39,8 @@ class PollingConsumer(DeliveryDispatch):
     _stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S
     _stop_drain_grace_s: float = 1.0
     _subscription_refresh_s: float = SUBSCRIPTION_REFRESH_S
+    # Rows one ``broker.prune`` call removes at most; ``None`` when unbounded.
+    _prune_batch_limit: int | None = None
 
     def __init__(
         self,
@@ -370,6 +374,17 @@ class PollingConsumer(DeliveryDispatch):
         delay = min(_BACKOFF_BASE_S * (2.0**exponent), _BACKOFF_CAP_S)
         await self._sleep_between_claims(asyncio.sleep(delay))
 
+    async def _prune(self) -> None:
+        """Prune until nothing expired is left, one batch at a time."""
+        while True:
+            pruned = await self._broker.prune(
+                retention_age_seconds=self._retention_age_seconds,
+                retention_count=self._retention_count,
+            )
+            if self._prune_batch_limit is None or pruned < self._prune_batch_limit:
+                return
+            await asyncio.sleep(_PRUNE_BATCH_PAUSE_S)
+
     async def _prune_loop(self) -> None:
         interval = self._prune_interval_s or _DEFAULT_PRUNE_INTERVAL_S
         while True:
@@ -377,10 +392,7 @@ class PollingConsumer(DeliveryDispatch):
             if self._should_stop():
                 return
             try:
-                await self._broker.prune(
-                    retention_age_seconds=self._retention_age_seconds,
-                    retention_count=self._retention_count,
-                )
+                await self._prune()
             except asyncio.CancelledError:
                 raise
             except Exception:
