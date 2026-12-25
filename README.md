@@ -153,7 +153,7 @@ It writes `.claude/skills/modupy` and `.agents/skills/modupy` next to your `pypr
 | [OpenCode](https://opencode.ai/docs/skills/) | `.agents/skills`, `.claude/skills` | `~/.agents/skills`, `~/.claude/skills` |
 
 `--user` installs it for all your projects, and `--dir PATH` writes to any other skills directory instead.
-Run the command again after upgrading modupy to replace the skill with the new version's; a `modupy` there that is not this skill is never overwritten.
+Run the command again after upgrading modupy to replace the skill's files with the new version's; files you added beside them stay, and a `modupy` there that is not this skill is never overwritten.
 
 ## The 30-second pitch
 
@@ -345,8 +345,9 @@ The core alone, `pip install modupy`, has one dependency: `pluggy`.
 ### Lay out your project
 
 `modulith init myapp` writes the example above and its tests into a new `myapp` directory, ready to run, with a `.gitignore` and the AI skill, and `modulith init myapp .` writes them into the current directory, such as a fresh repository.
-`--empty` leaves out the sample modules, `--install` creates `.venv` with the dependencies (`uv sync` when uv is installed, else pip), `--ci github` adds a GitHub Actions workflow that runs `modulith verify`, pytest and ruff, and `--no-skill` skips the skill.
-`modulith add module billing` then adds a module: its package with a router, a test, and the router's mount in `main.py`.
+With uv there is nothing to install first: `uvx --from 'modupy[cli]' modulith init myapp --install` writes the project and its `.venv`, and `uv run` starts everything in it, as in `uv run modulith dev myapp.main:app`.
+`--empty` leaves out the sample modules, `--install` creates `.venv` with the dependencies (`uv sync` when uv is installed, else pip), `--ci github` adds a GitHub Actions workflow that runs `modulith verify`, pytest and ruff, at the top of the repository also when the project is a directory in it, and `--no-skill` skips the skill.
+`modulith add module billing` then adds a module: its package with a router, a test, and the router's mount in `main.py`, where your own routes stay as they are.
 To lay a project out yourself:
 
 ```text

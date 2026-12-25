@@ -58,6 +58,7 @@ from uuid import UUID
 # typer is an optional dependency — only loaded when the CLI is invoked.
 try:
     import typer
+    from typer.core import TyperGroup
 except ImportError:
     print(
         "modulith CLI requires the 'cli' extra. Install with:\n  pip install 'modupy[cli]'",
@@ -1421,7 +1422,7 @@ def init(
     directory: Path | None = typer.Argument(
         None,
         help="Project directory; may exist, as `.` does, but must not hold a "
-        "pyproject.toml, NAME or tests (default: a new ./NAME)",
+        "pyproject.toml, NAME or tests (default: ./NAME, new or empty)",
     ),
     empty: bool = typer.Option(
         False, "--empty", help="Leave out the sample orders, payments and inventory modules."
@@ -1435,10 +1436,13 @@ def init(
         help="Create .venv with the dependencies: `uv sync` when uv is on PATH, else pip.",
     ),
     ci: str | None = typer.Option(
-        None, "--ci", help="Write a CI workflow running verify, pytest and ruff: github."
+        None,
+        "--ci",
+        help="Write a CI workflow running verify, pytest and ruff: github. It goes to the top "
+        "of the repository, also when the project is a directory in it.",
     ),
 ) -> None:
-    """Write a runnable starter project into a new ./NAME, or into DIRECTORY.
+    """Write a runnable starter project into ./NAME, or into DIRECTORY.
 
     The project is the quickstart example under your package name: three
     modules that talk through two events, a FastAPI app and its tests, with no
@@ -1446,9 +1450,11 @@ def init(
     .gitignore and the modupy skill in .claude/skills and .agents/skills,
     each kept as it is when it exists already. `modulith init myapp .` starts
     it in the current directory, such as a fresh repository. Nothing is
-    overwritten.
+    overwritten, and a project that cannot be written completely is removed
+    again.
     Exit codes: 0 on success, 1 when NAME cannot be the package name, a path
-    the project needs already exists, or `--install` fails.
+    the project needs already exists or cannot be written, or, with the project
+    in place, when the skill or `--install` fails.
     """
     from ._skill import NAME as SKILL
     from ._skill import _is_installed, install_skill
@@ -1474,48 +1480,100 @@ def init(
             name, root, existing_ok=directory is not None, empty=empty, github_ci=ci == "github"
         )
     except FileExistsError as exc:
-        taken = os.path.relpath(exc.filename or exc.args[0])
-        typer.echo(f"error: {taken} already exists; init never overwrites it", err=True)
+        taken = Path(exc.filename or exc.args[0])
+        typer.echo(
+            f"error: {_shown(taken)} already exists; init never overwrites it. "
+            + _init_elsewhere(name, root, taken),
+            err=True,
+        )
         raise typer.Exit(code=1) from None
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        typer.echo(f"error: {_unwritten(exc)}; no part of the project was kept", err=True)
+        raise typer.Exit(code=1) from None
+    except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(f"created {name} ({len(written)} file(s)):")
-    for rel in written:
-        typer.echo(f"  {rel}")
-    if ".gitignore" not in written:
+    project = [path.relative_to(root) for path in written if path.is_relative_to(root)]
+    typer.echo(f"created {name} ({len(project)} file(s)):")
+    for rel in project:
+        typer.echo(f"  {rel.as_posix()}")
+    if len(project) < len(written):
+        typer.echo(
+            f"created {_shown(written[-1])}, at the top of the repository: GitHub runs workflows "
+            "from nowhere else"
+        )
+    if root / ".gitignore" not in written:
         typer.echo("kept the existing .gitignore; have it ignore .venv/ and .modulith-schemas.json")
     for skills_dir in kept:
-        where = os.path.relpath(skills_dir / SKILL)
+        where = _shown(skills_dir / SKILL)
         typer.echo(
             f"kept the existing modupy skill in {where}; `modulith skill install` updates it"
         )
+    skill_failed = False
     try:
         new = [skills_dir for skills_dir in skills_dirs if skills_dir not in kept]
-        for target, _ in install_skill(new) if new else []:
-            typer.echo(f"installed the modupy skill in {os.path.relpath(target)}")
+        for installed in install_skill(new) if new else []:
+            typer.echo(f"installed the modupy skill in {_shown(installed.path)}")
     except OSError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=1) from None
-    cd = (
-        []
-        if root.resolve() == Path.cwd().resolve()
-        else [shlex.join(["cd", os.path.relpath(root)])]
-    )
+        skill_failed = True
+        typer.echo(
+            f"error: {_unwritten(exc)}; the project is written, without this skill", err=True
+        )
+    cd = _cd(root)
     if install:
         run, steps = _install_starter(root, requirements(), cd)
+    elif shutil.which("uv") and importlib.util.find_spec("pip") is None:
+        # Run through uvx, or from an environment uv made: there is no pip to call.
+        run, steps = "uv run ", ["uv sync"]
     else:
         run, steps = "", [shlex.join(["pip", "install", *requirements()])]
     steps = [
         *cd,
         *steps,
         f"{run}pytest",
-        f"{run}modulith dev {name}.main:app",
+        f"{run}modulith dev {name}.main:app  # then open http://127.0.0.1:8000/docs",
         f"{run}modulith add module NAME  # a new module with its routes and a test",
     ]
-    if not skill:
+    if not skill or skill_failed:
         steps.append(f"{run}modulith skill install  # teaches AI coding assistants modupy")
     typer.echo("next:\n" + "".join(f"  {step}\n" for step in steps), nl=False)
+    if skill_failed:
+        raise typer.Exit(code=1)
+
+
+def _cd(root: Path) -> list[str]:
+    """The step into ``root``; none when it is the current directory."""
+    if root.resolve() == Path.cwd().resolve():
+        return []
+    return [shlex.join(["cd", _shown(root)])]
+
+
+def _shown(path: Path) -> str:
+    """``path`` from the working directory, or whole when that is another Windows drive."""
+    try:
+        return os.path.relpath(path)
+    except ValueError:
+        return str(path)
+
+
+def _unwritten(exc: OSError) -> str:
+    """What a failed write says: the file, then why."""
+    return f"cannot write {exc.filename}: {exc.strerror}" if exc.filename else str(exc)
+
+
+def _init_elsewhere(name: str, root: Path, taken: Path) -> str:
+    """How to start the project although ``taken`` is in the way of ``root``."""
+    if ".github" in taken.parts:
+        return "To keep it, leave out `--ci`"
+    in_the_way = ("pyproject.toml", "__init__.py", name, f"{name}.py", "tests")
+    if taken == root and root.is_dir() and not any((root / rel).exists() for rel in in_the_way):
+        return (
+            f"To start the project in it: `{shlex.join(['modulith', 'init', name, _shown(root)])}`"
+        )
+    elsewhere = f"To start a new project in another directory: `modulith init {name} DIRECTORY`"
+    if taken == root and (root / "pyproject.toml").is_file():
+        return f"It holds a project already, so go on in it: `{_cd(root)[0]}`. {elsewhere}"
+    return elsewhere
 
 
 def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tuple[str, list[str]]:
@@ -1523,14 +1581,15 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
 
     Uses ``uv sync`` when uv is on PATH, else the venv module and pip. Returns
     the prefix that runs a tool in the environment (``uv run ``) and the step
-    that activates it, for the printed next steps. A failing command exits 1
-    and prints ``cd``, the step into ``root``, and the commands left to run;
-    the project files stay.
+    that activates it, for the printed next steps. A failing command exits 1,
+    and Ctrl-C ends it as it does any command; both print ``cd``, the step into
+    ``root``, and the commands left to run. The project files stay.
     """
     if shutil.which("uv"):
-        commands, run, steps = [["uv", "sync", "--extra", "test"]], "uv run ", []
+        commands, run, steps = [["uv", "sync"]], "uv run ", []
     else:
-        scripts = root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+        # Absolute: the commands run in ``root``, not in this process's directory.
+        scripts = root.absolute() / ".venv" / ("Scripts" if os.name == "nt" else "bin")
         commands = [
             [sys.executable, "-m", "venv", ".venv"],
             [str(scripts / "python"), "-m", "pip", "install", *requirements],
@@ -1541,14 +1600,17 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
         typer.echo(f"running: {shlex.join(command)}")
         try:
             subprocess.run(command, cwd=root, check=True)
-        except (OSError, subprocess.CalledProcessError) as exc:
+        except (OSError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
             left = [*cd, *(shlex.join(rest) for rest in commands[index:])]
+            reason = str(exc).rstrip(".") or "interrupted"
             typer.echo(
-                f"error: {str(exc).rstrip('.')}; the project is written, so install its "
+                f"error: {reason}; the project is written, so install its "
                 "dependencies yourself:\n" + "".join(f"  {step}\n" for step in left),
                 err=True,
                 nl=False,
             )
+            if isinstance(exc, KeyboardInterrupt):
+                raise
             raise typer.Exit(code=1) from None
     return run, steps
 
@@ -1557,7 +1619,17 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
 # modulith add — add code to a project
 # ---------------------------------------------------------------------------
 
-add_app = typer.Typer(help="Add code to a modupy project.")
+
+class _AddGroup(TyperGroup):
+    def resolve_command(self, ctx: Any, args: list[str]) -> Any:
+        if args[0] not in self.commands:
+            ctx.fail(
+                f"No such command {args[0]!r}. To add a module: `modulith add module {args[0]}`"
+            )
+        return super().resolve_command(ctx, args)
+
+
+add_app = typer.Typer(cls=_AddGroup, help="Add code to a modupy project.")
 app.add_typer(add_app, name="add")
 
 
@@ -1567,13 +1639,14 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
 
     Writes NAME/__init__.py and NAME/api.py in the application package, and
     tests/test_NAME.py, then mounts the router at /NAME in the package's
-    main.py when it builds `app = FastAPI(...)`. Imports no application code,
-    and overwrites nothing. Exit codes:
-    0 on success, also when main.py could not be changed (the lines to add are
-    printed), 1 when there is no project or package, NAME cannot be a module
-    name, or a path the module needs already exists.
+    main.py when it builds `app = FastAPI(...)` and does not use that path
+    yet. Imports no application code, and overwrites nothing. Exit codes:
+    0 on success, also when main.py was left as it is (the reason and the lines
+    to add are printed), 1, with nothing changed, when there is no project or
+    package, NAME cannot be a module name, main.py does not parse, or a path the
+    module needs already exists or cannot be written.
     """
-    from ._starter import mount_lines, write_module
+    from ._starter import write_module
 
     pyproject = _find_pyproject()
     if pyproject is None:
@@ -1596,32 +1669,32 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
         )
         raise typer.Exit(code=1)
     try:
-        written, main = write_module(
-            pyproject.parent, package, name, contracts=resolved.contracts_module
-        )
+        added = write_module(pyproject.parent, package, name, contracts=resolved.contracts_module)
     except FileExistsError as exc:
-        taken = os.path.relpath(exc.filename or exc.args[0])
+        taken = _shown(Path(exc.filename or exc.args[0]))
         typer.echo(f"error: {taken} already exists; add never overwrites it", err=True)
         raise typer.Exit(code=1) from None
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        typer.echo(f"error: {_unwritten(exc)}; the project is as it was", err=True)
+        raise typer.Exit(code=1) from None
+    except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
     typer.echo(f"created module {name}:")
-    for rel in written:
+    for rel in added.created:
         typer.echo(f"  {rel}")
-    if main is not None:
-        typer.echo(f"mounted its router at /{name} in {main}")
+    if added.main is not None:
+        typer.echo(f"mounted its router at /{name} in {added.main}")
     else:
+        lines = "\n".join(added.mount).splitlines()
         typer.echo(
-            "warning: no main.py in the package that could be changed builds "
-            "`app = FastAPI(...)` at top level, so the router is not mounted; add these "
-            "lines where your app is built:\n"
-            + "".join(f"  {line}\n" for line in mount_lines(package, name)),
+            f"warning: {added.not_mounted}:\n" + "".join(f"  {line}\n" for line in lines),
             err=True,
             nl=False,
         )
     run = "uv run " if (pyproject.parent / "uv.lock").is_file() else ""
-    typer.echo(f"next:\n  {run}pytest\n  {run}modulith verify")
+    steps = [*_cd(pyproject.parent), f"{run}pytest", f"{run}modulith verify"]
+    typer.echo("next:\n" + "".join(f"  {step}\n" for step in steps), nl=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1646,9 +1719,10 @@ def skill_install(
     Writes it as a `modupy` directory inside `.claude/skills` and
     `.agents/skills`, next to the nearest pyproject.toml (else in the current
     directory), or under your home directory with `--user`. Running it again
-    replaces the skill with this version's. Imports no application code. Exit
-    codes: 0 on success, 1 when a `modupy` that is not this skill is in the way;
-    nothing is written then.
+    replaces the skill's files with this version's and keeps any other file you
+    put beside them. Imports no application code. Exit codes: 0 on success, 1
+    when a `modupy` that is not this skill is in the way, and nothing is written
+    then, or when one cannot be written, which stays as it was.
     """
     from ._skill import install_skill
 
@@ -1660,12 +1734,13 @@ def skill_install(
         root = Path.home() if user else pyproject.parent if pyproject else Path.cwd()
         dirs = [root / ".claude" / "skills", root / ".agents" / "skills"]
     try:
-        written = install_skill(dirs)
+        for target, updated, kept in install_skill(dirs):
+            typer.echo(f"{'updated' if updated else 'installed'} {target}")
+            for rel in kept:
+                typer.echo(f"  kept {rel}, which is not part of the skill")
     except OSError as exc:
-        typer.echo(f"error: {exc}", err=True)
+        typer.echo(f"error: {_unwritten(exc)}", err=True)
         raise typer.Exit(code=1) from None
-    for target, updated in written:
-        typer.echo(f"{'updated' if updated else 'installed'} {target}")
 
 
 # ---------------------------------------------------------------------------

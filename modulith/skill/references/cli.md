@@ -78,14 +78,14 @@ Settings, their environment variables and their precedence are in [configuration
 modulith init NAME [DIR] [--empty] [--no-skill] [--install] [--ci github]
 ```
 
-Writes the starter project into a new `./NAME`, or into `DIR` (`.` for the current directory): three modules (`orders`, `payments`, `inventory`), a `contracts` package with `OrderCreated` and `PaymentReceived`, a FastAPI app and five tests, with no database or broker to set up. It adds a `.gitignore`, unless one exists, and installs this skill as `skill install` does.
+Writes the starter project into `./NAME`, new or empty, or into `DIR` (`.` for the current directory): three modules (`orders`, `payments`, `inventory`), a `contracts` package with `OrderCreated` and `PaymentReceived`, a FastAPI app and five tests, with no database or broker to set up. It adds a `.gitignore`, unless one exists, and installs this skill as `skill install` does.
 
 | Option | Effect |
 |---|---|
 | `--empty` | no sample modules: `main.py` with an app and no routers, an empty `contracts/events.py` and `tests/test_app.py`, one test |
 | `--no-skill` | does not install this skill |
-| `--install` | creates `.venv` and installs the dependencies: `uv sync --extra test` when `uv` is on `PATH`, else `python -m venv .venv` and pip; the `next:` steps then use `uv run`, or activate `.venv` |
-| `--ci github` | adds `.github/workflows/ci.yml`, which runs `uv sync --extra test`, `uv run modulith verify`, `uv run pytest`, `uvx ruff check NAME tests` and `uvx ruff format --check NAME tests` |
+| `--install` | creates `.venv` and installs the dependencies: `uv sync` when `uv` is on `PATH`, else `python -m venv .venv` and pip; the `next:` steps then use `uv run`, or activate `.venv` |
+| `--ci github` | adds `.github/workflows/ci.yml`, which runs `uv sync`, `uv run modulith verify`, `uv run pytest`, `uvx ruff check NAME tests` and `uvx ruff format --check NAME tests`. When the project is a directory of an existing repository, it writes `.github/workflows/NAME.yml` at the top of that repository instead, since GitHub runs workflows from nowhere else, and says so |
 
 ```text
 $ modulith init myapp
@@ -107,14 +107,16 @@ next:
   cd myapp
   pip install 'modupy[fastapi,cli]' pytest httpx2
   pytest
-  modulith dev myapp.main:app
+  modulith dev myapp.main:app  # then open http://127.0.0.1:8000/docs
   modulith add module NAME  # a new module with its routes and a test
 ```
 
 - `NAME` is the import package: lowercase letters, digits and `_`, starting with a letter. Without `DIR` the project root is `./NAME` and the package is `./NAME/NAME`.
+- pytest and `httpx2` are in the `dev` group under `[dependency-groups]`: a plain `uv sync` installs them, and `uv sync --no-dev` leaves them out of a production image. Without `--install`, the install step under `next:` is `uv sync`, and the others start with `uv run`, when `modulith` runs where there is no pip, as under `uvx`.
 - `DIR` may exist, such as a fresh repository holding `.git` and a README; it becomes the project root. When it is the current directory, the `next:` list has no `cd` line. A `.gitignore` already there is kept, and `init` says so: have it ignore `.venv/` and `.modulith-schemas.json`. An earlier install of this skill is kept too (``kept the existing modupy skill in .claude/skills/modupy; `modulith skill install` updates it``).
-- Exit 1, with nothing written: `./NAME` exists (`error: myapp already exists; init never overwrites it`); `DIR` holds a `pyproject.toml`, `NAME`, `tests` or, with `--ci github`, `.github/workflows/ci.yml`, or a file stands where one of the project's directories goes, such as `.github` (`error: <path> already exists; init never overwrites it`, naming the first of them, such as `error: tests already exists; ...`); a `modupy` in a skills directory is not this skill; the name is not a lowercase package name (`My-App`); the name is `tests` (`error: 'tests' is the project's test directory; pick another package name`), one of the starter's dependencies (`modupy`), or already importable, such as `json` or an installed package (`error: 'json' is already an importable module, which the project would hide`).
-- Exit 1 after writing the project: the `--install` command failed (`error: ...; the project is written, so install its dependencies yourself:`, then the `cd` and the commands still to run).
+- Exit 1, with nothing written: `./NAME` exists and is not empty (`error: myapp already exists; init never overwrites it.`, then the command that starts the project in it, or elsewhere when it holds code); `DIR` holds a `pyproject.toml`, `NAME`, `NAME.py`, `tests` or, with `--ci github`, the workflow, or a file stands where one of the project's directories goes, such as `.github` (`error: <path> already exists; init never overwrites it`, naming the first of them, such as `error: tests already exists; ...`); a `modupy` in a skills directory is not this skill; the name is not a lowercase package name (`error: 'my-app' is not a lowercase Python package name, such as 'my_app'`); the name is `tests` (`error: 'tests' is the project's test directory; pick another package name`), one of the starter's dependencies (`modupy`), or already importable, such as `json` or an installed package (`error: 'json' is already an importable module, which the project would hide`).
+- A file that cannot be written, such as on a full disk: exit 1 with `error: cannot write <path>: <reason>; no part of the project was kept`.
+- Exit 1 after writing the project: the `--install` command failed (`error: ...; the project is written, so install its dependencies yourself:`, then the `cd` and the commands still to run, also printed on Ctrl-C), or this skill could not be written (`error: ...; the project is written, without this skill`).
 - Run it when the user wants a new project. It never touches an existing one.
 
 ### `modulith add module`
@@ -123,7 +125,7 @@ next:
 modulith add module NAME
 ```
 
-Adds a module to the project of the nearest `pyproject.toml`: `NAME/__init__.py`, whose public function `status()` its router calls, and `NAME/api.py` with `router` and one route, `GET /NAME`, in the application package (`./PACKAGE` or `./src/PACKAGE`), and `tests/test_NAME.py`, which requests that route. When the package's `main.py` builds `app = FastAPI(...)` at top level, it mounts the router there, at `/NAME`, with the import where ruff's isort puts it; a line past 88 characters is split, with a trailing comma.
+Adds a module to the project of the nearest `pyproject.toml`: `NAME/__init__.py`, whose public function `status()` its router calls, and `NAME/api.py` with `router` and one route, `GET /NAME`, in the application package (`./PACKAGE` or `./src/PACKAGE`), and `tests/test_NAME.py`, which requests that route. When the package's `main.py` builds `app = FastAPI(...)` at top level, it mounts the router there, at `/NAME`, with the import where ruff's isort puts it; a line past 88 characters is split, with a trailing comma. The routes `main.py` already serves stay: the router is imported as `NAME_router`, or as `NAME_module_router` when `main.py` uses that name.
 
 ```text
 $ modulith add module shipping
@@ -139,8 +141,8 @@ next:
 
 - Replace `status()` and the route with the module's real code. Keep the router import as the last line of `__init__.py`: `api.py` imports from the package.
 - With a `uv.lock` beside the `pyproject.toml`, the `next:` steps are `uv run pytest` and `uv run modulith verify`.
-- When no `main.py` builds `app = FastAPI(...)` at top level (an app a factory builds included), or it is read-only, it still writes the module, exits 0, and prints on stderr the two lines to add where the app is built. `tests/test_NAME.py` then serves the router on an app of its own, so it passes before they are added.
-- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found, a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
+- It leaves `main.py` alone when that does not build `app = FastAPI(...)` at top level (an app a factory builds included), does not exist, is read-only or a symlink, or uses the path `/NAME` already, such as for routes you are about to move into the module. It then still writes the module, exits 0, and prints on stderr the reason and the two lines to add. `tests/test_NAME.py` then serves the router on an app of its own, so it passes before they are added.
+- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found, a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), `docs`, `redoc` or `health`, whose URLs FastAPI and the worker processes answer, a `main.py` that does not parse (`error: myapp/main.py does not parse (line 3: ...); fix it and run this again`), a file that cannot be written, or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
 - For a module that only listens and serves no routes, create the package by hand ([recipes.md](recipes.md#6-add-a-module-that-only-listens)).
 
 ### `modulith skill install`
@@ -157,7 +159,7 @@ Copies this skill to `<skills directory>/modupy`.
 | `--user` | off | writes the same two under the home directory, for every project |
 | `--dir PATH` | none | writes `PATH/modupy` only; repeatable; not with `--user` |
 
-It prints `installed <path>` or, when it replaced an earlier install, `updated <path>`, one line per directory.
+It prints `installed <path>` or, when it replaced an earlier install, `updated <path>`, one line per directory. An update replaces the skill's own files, edits included, and keeps any other file in the directory, with a line `kept <file>, which is not part of the skill`. One that fails leaves the earlier install as it was.
 Exit 1, with nothing written anywhere: a `modupy` path that is not this skill is in the way, or `--user` and `--dir` are both given.
 
 ### `modulith info`

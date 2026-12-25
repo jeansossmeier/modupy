@@ -190,6 +190,7 @@ def test_reinstall_leaves_exactly_what_this_version_ships(
     assert runner.invoke(app, ["skill", "install"]).exit_code == 0
     _write(tmp_path / ".claude/skills/modupy", {"SKILL.md": SHIPPED["SKILL.md"] + "edited\n"})
     # The next version drops one reference file and adds another.
+    monkeypatch.setattr(_skill, "_RETIRED", {"references/outbox.md"})
     (shipped / "references" / "outbox.md").unlink()
     _write(shipped, {"references/recipes.md": "# Recipes\n"})
 
@@ -300,25 +301,94 @@ def test_install_refuses_a_skills_directory_it_cannot_create_and_writes_nothing(
     assert _snapshot(tmp_path) == before
 
 
-def test_reinstall_removes_a_symlink_inside_the_skill_without_following_it(
+def test_reinstall_keeps_and_names_the_files_the_skill_did_not_bring(
     shipped: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     assert runner.invoke(app, ["skill", "install", "--dir", "skills"]).exit_code == 0
     _write(tmp_path, {"keep/notes.md": "mine\n"})
-    (tmp_path / "skills/modupy/linked").symlink_to(tmp_path / "keep", target_is_directory=True)
+    skill = tmp_path / "skills" / "modupy"
+    _write(skill, {"references/team.md": "ours\n", "notes/deep/more.md": "ours too\n"})
+    (skill / "linked").symlink_to(tmp_path / "keep", target_is_directory=True)
+    before = _snapshot(tmp_path)
 
     result = runner.invoke(app, ["skill", "install", "--dir", "skills"])
 
     assert result.exit_code == 0, result.output
-    assert _snapshot(tmp_path) == {
-        "keep": "<dir>",
-        "keep/notes.md": "mine\n",
-        "skills": "<dir>",
-        "skills/modupy": "<dir>",
-        "skills/modupy/references": "<dir>",
-        **_skill_in("skills"),
+    assert result.stdout.splitlines() == [
+        "updated skills/modupy",
+        "  kept linked, which is not part of the skill",
+        "  kept notes/deep/more.md, which is not part of the skill",
+        "  kept references/team.md, which is not part of the skill",
+    ]
+    assert _snapshot(tmp_path) == before
+
+
+def test_reinstall_refuses_a_kept_file_where_the_new_version_needs_a_directory(
+    shipped: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["skill", "install", "--dir", "skills"]).exit_code == 0
+    _write(tmp_path, {"skills/modupy/recipes": "mine\n"})
+    _write(shipped, {"recipes/one.md": "# One\n"})
+    before = _snapshot(tmp_path)
+
+    result = runner.invoke(app, ["skill", "install", "--dir", "skills"])
+
+    assert result.exit_code == 1
+    assert "error: skills/modupy/recipes is not part of the modupy skill and is in its way" in (
+        result.stderr
+    )
+    assert _snapshot(tmp_path) == before
+
+
+def test_an_update_that_fails_leaves_the_old_install_and_can_run_again(
+    shipped: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such as on Windows, where a file another program holds open blocks the rename."""
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["skill", "install", "--dir", "skills"]).exit_code == 0
+    _write(tmp_path, {"skills/modupy/notes.md": "mine\n"})
+    before = _snapshot(tmp_path)
+    _write(shipped, {"references/cli.md": "# CLI, second edition\n"})
+    rename = Path.rename
+
+    def blocked(self: Path, target: Path) -> Path:
+        if target == Path("skills/modupy") and self.name == "new":
+            raise PermissionError(13, "Permission denied", str(target))
+        return rename(self, target)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "rename", blocked)
+        failed = runner.invoke(app, ["skill", "install", "--dir", "skills"])
+
+    assert failed.exit_code == 1
+    assert "error: cannot write skills/modupy: Permission denied" in failed.stderr
+    assert _snapshot(tmp_path) == before
+
+    again = runner.invoke(app, ["skill", "install", "--dir", "skills"])
+
+    assert again.exit_code == 0, again.output
+    assert _files(tmp_path) == {
+        **_skill_in("skills", files=_files(shipped)),
+        "skills/modupy/notes.md": "mine\n",
     }
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a file mode the user cannot write through"
+)
+def test_an_update_replaces_a_read_only_directory_of_the_skill(
+    shipped: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(app, ["skill", "install", "--dir", "skills"]).exit_code == 0
+    (tmp_path / "skills" / "modupy" / "references").chmod(0o555)
+
+    result = runner.invoke(app, ["skill", "install", "--dir", "skills"])
+
+    assert result.exit_code == 0, result.output
+    assert _files(tmp_path) == _skill_in("skills")
 
 
 def test_user_and_dir_together_are_refused(
@@ -587,6 +657,33 @@ def test_skill_invocations_name_real_commands_and_options() -> None:
     )
 
     assert not problems, "\n".join(problems)
+
+
+def test_skill_shows_what_init_and_add_module_print(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each transcript is the whole output of its command, so an assistant that
+    compares the two sees no difference."""
+    monkeypatch.setenv("PATH", "")  # no uv
+    shown = {
+        command: [
+            block.body.removeprefix(f"$ {command}\n")
+            for doc in _documents()
+            for block in _blocks(doc)
+            if block.body.startswith(f"$ {command}\n")
+        ]
+        for command in ("modulith init myapp", "modulith add module shipping")
+    }
+    assert [len(transcripts) for transcripts in shown.values()] == [2, 2]
+    monkeypatch.chdir(tmp_path)
+
+    for command, transcripts in shown.items():
+        result = runner.invoke(app, command.split()[1:])
+
+        assert result.exit_code == 0, result.output
+        for transcript in transcripts:
+            assert transcript == result.stdout.rstrip("\n")
+        monkeypatch.chdir(tmp_path / "myapp")
 
 
 def test_skill_toml_blocks_show_only_real_settings() -> None:
