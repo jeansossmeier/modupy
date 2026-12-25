@@ -204,8 +204,8 @@ skipped (no router): payments
 ```
 
 - Merges every module's routes into one OpenAPI document, with paths under `/<module>` and each schema name prefixed with `<module>_`. Use it for API portals and client generators; under the process topology no running process serves a merged document.
-- Options: `--output` (default `openapi.json`), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`).
-- It imports your modules and needs FastAPI installed. It exits 1 when no module has a `router`, or when two modules cannot be merged (`error: could not merge OpenAPI documents: ...`).
+- Options: `--output` (default `openapi.json`, `-` for stdout), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`).
+- It imports your modules and needs FastAPI installed. It exits 1 when no module has a `router`, or when two modules cannot be merged (`error: could not merge OpenAPI documents: ...`). Two modules whose `HTTPBearer()` differ, by a `description` for example, each need a `scheme_name=`.
 - It reads each module's `router`, not `main.py`, so routes defined on the app itself are absent.
 
 ## Spreading across machines

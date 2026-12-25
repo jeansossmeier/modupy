@@ -1368,7 +1368,7 @@ are deduplicated, but incompatible paths, components, top-level metadata,
 schema-key collisions, and duplicate operation IDs fail generation rather than
 discarding a definition. Install `modupy[fastapi]`; without FastAPI the command
 exits with that actionable installation instruction. Options: `--output`
-(default `openapi.json`), `--title` (default: the app package name), and
+(default `openapi.json`, `-` for stdout), `--title` (default: the app package name), and
 `--api-version` (default: `[project].version`, else `0.0.0`). Because generation
 imports application modules, run it only against trusted source. Alternatively,
 keep a checked-in schema generated from the single-process app.

@@ -58,6 +58,8 @@ from ._worker import (
     LogTargetQueryFilter,
     install_access_log_filter,
     install_filter_once,
+    module_router,
+    unexported_router_hint,
 )
 
 if TYPE_CHECKING:
@@ -1405,17 +1407,21 @@ def _log_http_surface(package: str, names: list[str]) -> None:
     serves no HTTP at all behind the proxy and is unambiguously wrong, so it
     warns. One router-less module among others is ordinary (a listener-only
     module is a first-class shape), so it stays at INFO instead of training
-    operators to ignore the warning.
+    operators to ignore the warning. One whose ``router`` is its ``router.py``
+    is no such shape, and is named in a warning of its own.
     """
     inspected = [
         (name, sys.modules[f"{package}.{name}"])
         for name in names
         if f"{package}.{name}" in sys.modules
     ]
-    with_router = [name for name, mod in inspected if getattr(mod, "router", None) is not None]
-    without_router = [name for name, mod in inspected if getattr(mod, "router", None) is None]
+    with_router = [name for name, mod in inspected if module_router(mod) is not None]
+    without_router = [name for name, mod in inspected if module_router(mod) is None]
     if not without_router:
         return
+    for name, mod in inspected:
+        if hint := unexported_router_hint(mod):
+            logger.warning("every request to /%s will answer 404: %s", name, hint)
     if with_router:
         logger.info(
             "module(s) with no 'router' attribute serve no HTTP routes: %s (serving: %s)",

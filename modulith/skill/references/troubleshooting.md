@@ -169,7 +169,7 @@ Read the body first; it says who answered.
 
 **`{"detail":"Not Found"}` comes from the module's worker:** the worker has no such route.
 
-- The module package has no `router` attribute. Startup said: `module 'orders' exposes no 'router' attribute — this worker serves no HTTP routes, so every request to /orders/... returns 404.` Add `from myapp.orders.api import router as router` at the end of `myapp/orders/__init__.py`.
+- The module package has no `router` attribute. Startup said: `module 'orders' exposes no 'router' attribute — this worker serves no HTTP routes, so every request to /orders/... returns 404.` Add `from myapp.orders.api import router as router` at the end of `myapp/orders/__init__.py`. With the router in `orders/router.py`, the message says `myapp.orders.router is a submodule, not an APIRouter` until you re-export it the same way.
 - The router carries its own prefix, `APIRouter(prefix="/orders")`. The worker adds `/orders` again, giving `/orders/orders/...`. Remove the router's prefix and let `main.py` pass `prefix="/orders"`.
 - Several modules share a worker (`own_process`): only the first one serves API docs, so `/orders/docs` can be a 404 while `/inventory/docs` works.
 

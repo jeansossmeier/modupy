@@ -403,7 +403,7 @@ modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION]
 
 | Option | Default |
 |---|---|
-| `--output` | `openapi.json` |
+| `--output` | `openapi.json`; `-` writes the document to stdout and the other lines to stderr |
 | `--title` | the package name |
 | `--api-version` | `[project] version`, else `0.0.0` |
 

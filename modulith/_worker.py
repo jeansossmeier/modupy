@@ -44,6 +44,7 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -64,6 +65,29 @@ _HEALTH_SEVERITY = {
     status: rank
     for rank, status in enumerate(("failed", "stopped", "starting", "unknown", "degraded", "ready"))
 }
+
+
+def module_router(module: object) -> Any | None:
+    """The ``router`` a module package serves, or ``None``.
+
+    Python sets every imported submodule as an attribute of its package, so
+    ``orders/router.py`` shows up as ``orders.router`` when the package does not
+    re-export the ``APIRouter`` in it. That is no router.
+    """
+    router = getattr(module, "router", None)
+    return None if isinstance(router, ModuleType) else router
+
+
+def unexported_router_hint(module: ModuleType) -> str:
+    """How to serve a ``router.py`` that ``module`` does not re-export from, else ``""``."""
+    router = getattr(module, "router", None)
+    if not isinstance(router, ModuleType):
+        return ""
+    return (
+        f"{module.__name__}.router is a submodule, not an APIRouter: add "
+        f"'from {router.__name__} import router as router' to "
+        f"{module.__name__.replace('.', '/')}/__init__.py"
+    )
 
 
 def identity_proof(token: str, nonce: str, module: str, port: int) -> str:
@@ -485,7 +509,7 @@ def create_app() -> FastAPI:
     # registers its doc routes from setup(), which __init__ already called
     # while all three URLs were None — a no-op then, so this call registers
     # each of them exactly once.
-    routers = [getattr(module, "router", None) for module in modules]
+    routers = [module_router(module) for module in modules]
     docs_prefix = names[0]
     app.openapi_url = f"/{docs_prefix}/openapi.json"
     app.docs_url = f"/{docs_prefix}/docs"
@@ -508,7 +532,7 @@ def create_app() -> FastAPI:
         route for route in app.router.routes if getattr(route, "path", None) not in superseded
     ]
 
-    for name, package, router in zip(names, packages, routers, strict=True):
+    for name, package, module, router in zip(names, packages, modules, routers, strict=True):
         if router is not None:
             mounted = len(app.router.routes)
             app.include_router(router, prefix=f"/{name}")
@@ -550,11 +574,12 @@ def create_app() -> FastAPI:
             logger.warning(
                 "module %r exposes no 'router' attribute — this worker serves no "
                 "HTTP routes, so every request to /%s/... returns 404. Expected "
-                "for a listener-only module; otherwise re-export the APIRouter "
-                "from %s (e.g. 'from .api import router' in its __init__.py).",
+                "for a listener-only module; otherwise %s.",
                 name,
                 name,
-                package,
+                unexported_router_hint(module)
+                or f"re-export the APIRouter from {package} "
+                "(e.g. 'from .api import router' in its __init__.py)",
             )
 
     logger.info("worker app built for module %r (package %r)", module_name, app_package)

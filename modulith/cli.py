@@ -1811,7 +1811,7 @@ def _project_version() -> str | None:
 
 @app.command()
 def openapi(
-    output: Path = typer.Option(Path("openapi.json"), help="Where to write the merged spec"),
+    output: Path = typer.Option(Path("openapi.json"), help="Output path, or '-' for stdout"),
     title: str | None = typer.Option(None, help="Spec title (default: the app package name)"),
     api_version: str | None = typer.Option(
         None, help="Spec version (default: [project].version, else 0.0.0)"
@@ -1828,6 +1828,7 @@ def openapi(
     client-generation tooling.
     """
     from . import openapi as openapi_module
+    from ._worker import unexported_router_hint
 
     try:
         from fastapi.openapi.models import OpenAPI as FastAPIOpenAPI
@@ -1853,6 +1854,8 @@ def openapi(
         doc = openapi_module.build_module_openapi(info.name, module)
         if doc is None:
             skipped.append(info.name)
+            if hint := unexported_router_hint(module):
+                typer.echo(f"warning: {hint}", err=True)
             continue
         docs[info.name] = doc
 
@@ -1876,19 +1879,23 @@ def openapi(
         typer.echo(f"error: could not merge OpenAPI documents: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    try:
-        output.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
-    except OSError as exc:
-        typer.echo(
-            f"error: could not write OpenAPI document to {output} ({exc}). "
-            "Create the directory or pass a writable --output path.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from None
-
-    typer.echo(f"wrote OpenAPI for {len(docs)} module(s) to {output}")
+    document = json.dumps(merged, indent=2) + "\n"
+    to_stdout = str(output) == "-"
+    if to_stdout:
+        typer.echo(document, nl=False)
+    else:
+        try:
+            output.write_text(document, encoding="utf-8")
+        except OSError as exc:
+            typer.echo(
+                f"error: could not write OpenAPI document to {output} ({exc}). "
+                "Create the directory or pass a writable --output path.",
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
+        typer.echo(f"wrote OpenAPI for {len(docs)} module(s) to {output}")
     if skipped:
-        typer.echo(f"skipped (no router): {', '.join(skipped)}")
+        typer.echo(f"skipped (no router): {', '.join(skipped)}", err=to_stdout)
 
 
 # ---------------------------------------------------------------------------
