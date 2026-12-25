@@ -640,10 +640,12 @@ def requirements_problem(readme: Path, pyproject: Path) -> str:
     extras. An install of the project itself (``.`` or ``.[extra]``) stands for
     its ``[project].dependencies`` and the named extras' groups.
     """
-    project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+    document = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    project = document["project"]
     groups: dict[str, list[str]] = project.get("optional-dependencies", {})
     dependencies: list[str] = project.get("dependencies", [])
-    declared = {_normalized(r) for r in [*dependencies, *chain.from_iterable(groups.values())]}
+    optional = [*groups.values(), *document.get("dependency-groups", {}).values()]
+    declared = {_normalized(r) for r in [*dependencies, *chain.from_iterable(optional)]}
     installed: set[str] = set()
     for command in readme_commands(readme):
         words = shlex.split(command.text, comments=True)

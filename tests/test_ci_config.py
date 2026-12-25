@@ -733,11 +733,14 @@ def test_projects_using_the_starlette_test_client_declare_httpx2(project: Path) 
     StarletteDeprecationWarning, so ``-W error`` fails the import of any project that
     tests with it and does not install ``httpx2``."""
     with (project / "pyproject.toml").open("rb") as fh:
-        extras = tomllib.load(fh)["project"]["optional-dependencies"]
-    extra = "test-suite" if project == REPO_ROOT else "test"
-    names = {Requirement(req).name for req in extras[extra]}
+        document = tomllib.load(fh)
+    # The quickstart is what `modulith init` writes: its tests' tools are a dependency
+    # group, which uv installs by default.
+    groups = document["project"].get("optional-dependencies") or document["dependency-groups"]
+    group = next(name for name in ("test-suite", "test", "dev") if name in groups)
+    names = {Requirement(req).name for req in groups[group]}
     assert "httpx2" in names, (
-        f"{project.name}: the `{extra}` extra must declare httpx2, it declares {sorted(names)}"
+        f"{project.name}: the `{group}` group must declare httpx2, it declares {sorted(names)}"
     )
 
 

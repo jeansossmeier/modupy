@@ -1454,7 +1454,7 @@ def _install_starter(root: Path, requirements: list[str], cd: list[str]) -> tupl
     the project files stay.
     """
     if shutil.which("uv"):
-        commands, run, steps = [["uv", "sync", "--extra", "test"]], "uv run ", []
+        commands, run, steps = [["uv", "sync"]], "uv run ", []
     else:
         scripts = root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
         commands = [

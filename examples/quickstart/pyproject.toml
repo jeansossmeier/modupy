@@ -4,8 +4,8 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = ["modupy[fastapi,cli]"]
 
-[project.optional-dependencies]
-test = ["pytest", "httpx2"]
+[dependency-groups]
+dev = ["pytest", "httpx2"]
 
 [tool.modulith]
 package = "myapp"

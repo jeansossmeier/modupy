@@ -484,15 +484,15 @@ def test_init_ci_github_writes_a_workflow_that_checks_the_project(
     )
     runs = [step["run"] for step in workflow["jobs"]["check"]["steps"] if "run" in step]
     assert runs == [
-        "uv sync --extra test",
+        "uv sync",
         "uv run modulith verify",
         "uv run pytest",
         "uvx ruff check bakery tests",
         "uvx ruff format --check bakery tests",
     ]
-    # `uv sync --extra test` installs what the starter's pyproject names.
+    # `uv sync` installs what the starter's pyproject names.
     pyproject = tomllib.loads((tmp_path / "bakery" / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "test" in pyproject["project"]["optional-dependencies"]
+    assert "httpx2" in pyproject["dependency-groups"]["dev"]
 
 
 def test_init_ci_refuses_an_existing_workflow_and_an_unknown_provider(
@@ -558,7 +558,7 @@ def test_init_install_runs_uv_sync_and_points_the_next_steps_at_uv_run(
     result = runner.invoke(app, ["init", "bakery", "--install", "--no-skill"])
 
     assert result.exit_code == 0, result.output
-    assert record.read_text(encoding="utf-8") == f"{tmp_path / 'bakery'} sync --extra test\n"
+    assert record.read_text(encoding="utf-8") == f"{tmp_path / 'bakery'} sync\n"
     assert "next:\n  cd bakery\n  uv run pytest\n  uv run modulith dev bakery.main:app\n" in (
         result.stdout
     )
@@ -576,8 +576,7 @@ def test_init_install_failure_exits_1_and_keeps_the_project(
 
     assert result.exit_code == 1
     assert (
-        "the project is written, so install its dependencies yourself:\n"
-        "  cd bakery\n  uv sync --extra test\n"
+        "the project is written, so install its dependencies yourself:\n  cd bakery\n  uv sync\n"
     ) in result.stderr
     assert (tmp_path / "bakery" / "bakery" / "main.py").is_file()
 

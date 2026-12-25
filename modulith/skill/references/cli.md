@@ -84,8 +84,8 @@ Writes the starter project into a new `./NAME`, or into `DIR` (`.` for the curre
 |---|---|
 | `--empty` | no sample modules: `main.py` with an app and no routers, an empty `contracts/events.py` and `tests/test_app.py`, one test |
 | `--no-skill` | does not install this skill |
-| `--install` | creates `.venv` and installs the dependencies: `uv sync --extra test` when `uv` is on `PATH`, else `python -m venv .venv` and pip; the `next:` steps then use `uv run`, or activate `.venv` |
-| `--ci github` | adds `.github/workflows/ci.yml`, which runs `uv sync --extra test`, `uv run modulith verify`, `uv run pytest`, `uvx ruff check NAME tests` and `uvx ruff format --check NAME tests` |
+| `--install` | creates `.venv` and installs the dependencies: `uv sync` when `uv` is on `PATH`, else `python -m venv .venv` and pip; the `next:` steps then use `uv run`, or activate `.venv` |
+| `--ci github` | adds `.github/workflows/ci.yml`, which runs `uv sync`, `uv run modulith verify`, `uv run pytest`, `uvx ruff check NAME tests` and `uvx ruff format --check NAME tests` |
 
 ```text
 $ modulith init myapp

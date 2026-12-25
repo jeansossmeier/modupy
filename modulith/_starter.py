@@ -32,8 +32,8 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = ["modupy[fastapi,cli]"]
 
-[project.optional-dependencies]
-test = ["pytest", "httpx2"]
+[dependency-groups]
+dev = ["pytest", "httpx2"]
 
 [tool.modulith]
 package = "myapp"
@@ -328,7 +328,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
-      - run: uv sync --extra test
+      - run: uv sync
       - run: uv run modulith verify
       - run: uv run pytest
       - run: uvx ruff check myapp tests
@@ -419,9 +419,9 @@ def _refuse_existing(*paths: Path) -> None:
 
 
 def requirements() -> list[str]:
-    """The starter's dependencies and its ``test`` extra, as pip arguments."""
-    project = tomllib.loads(_FILES["pyproject.toml"])["project"]
-    return [*project["dependencies"], *project["optional-dependencies"]["test"]]
+    """The starter's dependencies and its ``dev`` group, as pip arguments."""
+    pyproject = tomllib.loads(_FILES["pyproject.toml"])
+    return [*pyproject["project"]["dependencies"], *pyproject["dependency-groups"]["dev"]]
 
 
 def write_starter(
