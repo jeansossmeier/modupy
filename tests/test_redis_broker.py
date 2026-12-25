@@ -1269,7 +1269,7 @@ async def test_read_accepts_the_resp3_map_reply(reply: dict[bytes, Any]) -> None
     messages = await broker.read("t", consumer="c1")
 
     assert messages == [(b"modulith.events.t", _ENTRIES)]
-    [(_script, _numkeys, keys_and_args)] = fake.eval_calls
+    _script, _numkeys, keys_and_args = fake.eval_calls[-1]
     assert keys_and_args[-2:] == (b"1-0", b"2-0")
 
 
@@ -1821,17 +1821,18 @@ def test_register_hook_rejects_an_invalid_dispatch_concurrency_env(
     "source", ["MODULITH_BROKER_URL", "REDIS_URL", "[tool.modulith.broker] url"]
 )
 @pytest.mark.parametrize(
-    "url",
+    "url, misread",
     [
-        "localhost:6379",
-        "postgres//app:s3cret@h/d",
-        "redis://app:s3cret@h:port/0",
-        "redis://app:s3cret#1@h/0",
-        "redis://app:s3cret@h/0?no_such_option=1",
+        ("localhost:6379", False),
+        ("postgres//app:s3cret@h/d", False),
+        # Refused when the configuration is read, before redis-py sees them.
+        ("redis://app:s3cret@h:port/0", True),
+        ("redis://app:s3cret#1@h/0", True),
+        ("redis://app:s3cret@h/0?no_such_option=1", False),
     ],
 )
 def test_a_malformed_url_is_one_error_line_naming_its_setting_without_the_password(
-    make_fake_app, monkeypatch, source: str, url: str
+    make_fake_app, monkeypatch, source: str, url: str, misread: bool
 ) -> None:
     from typer.testing import CliRunner
 
@@ -1850,7 +1851,12 @@ def test_a_malformed_url_is_one_error_line_naming_its_setting_without_the_passwo
     result = CliRunner().invoke(app, ["info"])
 
     assert result.exit_code == 1, result.output
-    assert f"{source} is not a valid Redis URL" in " ".join(result.output.split())
+    if misread:
+        setting = source if source.endswith("_URL") else "broker_options.url"
+        expected = f"{setting} cannot be read as written"
+    else:
+        expected = f"{source} is not a valid Redis URL"
+    assert expected in " ".join(result.output.split())
     assert "Traceback" not in result.output
     assert "s3cret" not in result.output
 

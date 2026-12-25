@@ -2270,8 +2270,10 @@ class _ReadOnlyFakeRedis(_DeadLetteringFakeRedis):
         self.claimed_at: list[float] = []
 
     def _refuse(self) -> None:
+        from redis.exceptions import ReadOnlyError
+
         if self.read_only:
-            raise RuntimeError("READONLY You can't write against a read only replica.")
+            raise ReadOnlyError("You can't write against a read only replica.")
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
         if "XAUTOCLAIM" in script:
@@ -2326,7 +2328,7 @@ async def test_a_reclaim_whose_claim_keeps_failing_backs_off_and_logs_one_traceb
         await consumer.stop()
 
     assert [(r.getMessage(), r.exc_info is not None) for r in errors] == [
-        (f"reclaim failed for {_POISON_TARGET}", True)
+        (f"could not confirm ownership of 1-0 on {_POISON_TARGET} — leaving it pending", True)
     ]
     # The third failure in a row backs off 0.2 s; at a steady 0.05 s the backoff never grew.
     assert fake.claimed_at[3] - fake.claimed_at[2] >= 0.15
@@ -2495,7 +2497,7 @@ async def test_a_removal_failure_whose_text_cannot_be_produced_is_still_logged(
 
     assert [r.getMessage() for r in caplog.records if "could not remove" in r.msg] == [
         "could not remove consumer 'orders:1' from group 'modulith-orders' on t: "
-        "_UnprintableError(7)"
+        "_UnprintableError: _UnprintableError(7)"
     ]
 
 

@@ -203,8 +203,8 @@ async def test_an_event_beside_an_idle_stream_does_not_wait_out_its_block(
 async def test_a_stream_that_lost_its_group_does_not_stall_the_others_for_good(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
-    """One XREADGROUP reads every stream, so NOGROUP on one fails the read of
-    all of them until the consumer re-creates the group."""
+    """One stream's reads answer NOGROUP until the consumer re-creates its
+    group, while the other stream delivers."""
     broker = _broker(redis_url, redis_key_prefix)
     received: list[int] = []
     consumer = BrokerConsumer(
@@ -237,8 +237,8 @@ async def test_a_stream_that_lost_its_group_does_not_stall_the_others_for_good(
 async def test_a_subscribed_key_that_is_no_stream_stops_only_its_own_delivery(
     redis_url, redis_client, redis_key_prefix
 ) -> None:
-    """One XREADGROUP read every stream, so a subscribed key replaced by a
-    string failed it with WRONGTYPE every round and no stream delivered."""
+    """A subscribed key replaced by a string fails every read of it with
+    WRONGTYPE; the other stream delivers."""
     broker = _broker(redis_url, redis_key_prefix)
     received: list[int] = []
     consumer = BrokerConsumer(
@@ -328,11 +328,8 @@ async def test_a_claim_a_read_only_redis_refuses_backs_off_and_logs_one_tracebac
         await consumer.stop()
         await broker.close()
 
-    messages = [message for _logger, message, _traceback in errors]
-    assert f"reclaim failed for {_TARGET}" in messages, errors
-    # Each failing call logs its traceback once; its summaries are a minute apart.
-    assert all(traceback for _logger, _message, traceback in errors), errors
-    assert len(set(messages)) == len(messages), errors
+    # Reads fail too: one outage, whichever call met it first, is one traceback.
+    assert [traceback for _logger, _message, traceback in errors] == [True], errors
     # The third failure in a row backs off 0.2 s; at a steady 0.05 s the backoff never grew.
     assert claimed_at[3] - claimed_at[2] >= 0.15, claimed_at
     assert received == [1]
