@@ -66,7 +66,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import pluggy
 
@@ -786,8 +786,7 @@ def _check_missing_initializers(all_modules: list[ModuleInfo]) -> list[Violation
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class TableClaim:
+class TableClaim(NamedTuple):
     """One ``owns_tables`` entry: ``items``, or ``orders.items`` with its schema."""
 
     module: str
@@ -1164,8 +1163,7 @@ class Baseline(dict[BaselineEntry, int]):
     list_format = False
 
 
-@dataclass(frozen=True)
-class BaselineComparison:
+class BaselineComparison(NamedTuple):
     """The current violations against a baseline."""
 
     new: list[Violation]

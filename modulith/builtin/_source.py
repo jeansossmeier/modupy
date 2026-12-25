@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from modulith.types import ModuleInfo
 
@@ -112,17 +113,16 @@ def _package_portions(package: str) -> list[Path]:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class SourceListing:
+class SourceListing(NamedTuple):
     """The ``.py`` files below a directory, and what was left out of them."""
 
-    files: list[Path] = field(default_factory=list)
+    files: list[Path]
 
     # Test directories, and symlinked directories: neither is descended into.
-    skipped: list[Path] = field(default_factory=list)
+    skipped: list[Path]
 
     # Directories the user cannot list.
-    unreadable: list[OSError] = field(default_factory=list)
+    unreadable: list[OSError]
 
 
 # Directories that hold Python but are never an application module.
@@ -168,7 +168,7 @@ def source_files(
     directories named in *skip_dirs*, and, unless *tests* is set, test suites —
     reaching across module boundaries is precisely what test code is allowed to do.
     """
-    listing = SourceListing()
+    listing = SourceListing([], [], [])
     for directory, dirnames, filenames in os.walk(root, onerror=listing.unreadable.append):
         here = Path(directory)
         descend = []
@@ -186,9 +186,9 @@ def source_files(
             else:
                 descend.append(name)
         dirnames[:] = descend
-        listing.files += [
+        listing.files.extend(
             here / name for name in filenames if name.endswith(".py") and name[0] != "."
-        ]
+        )
     listing.files.sort()
     return listing
 
@@ -266,8 +266,7 @@ class ImportRecord:
     from_own_package: bool = False
 
 
-@dataclass(frozen=True)
-class ModuleUse:
+class ModuleUse(NamedTuple):
     """``orders.store._rows``: names read off a name bound to a module."""
 
     module: str  # what the first name is bound to
@@ -276,8 +275,7 @@ class ModuleUse:
     runtime: bool  # False in an annotation, or in code that never runs
 
 
-@dataclass(frozen=True)
-class TableRef:
+class TableRef(NamedTuple):
     """A SQLAlchemy table named by a string literal."""
 
     name: str
@@ -333,13 +331,12 @@ class SourceFile:
     error_line: int | None = None
 
 
-@dataclass
-class ModuleScan:
+class ModuleScan(NamedTuple):
     """The scanned source of one application module."""
 
-    files: list[SourceFile] = field(default_factory=list)
-    unreadable: list[SourceFile] = field(default_factory=list)
-    skipped: list[str] = field(default_factory=list)
+    files: list[SourceFile]
+    unreadable: list[SourceFile]
+    skipped: list[str]
 
 
 def is_private(name: str) -> bool:
@@ -910,7 +907,7 @@ class SourceReader:
         if package not in self._modules:
             root = self._module_dir(package)
             self._modules[package] = (
-                ModuleScan() if root is None else self._scan_module(package, root)
+                ModuleScan([], [], []) if root is None else self._scan_module(package, root)
             )
         return self._modules[package]
 
@@ -921,9 +918,9 @@ class SourceReader:
             return path.relative_to(source_root).as_posix()
 
         if holds_tests(root):
-            return ModuleScan(skipped=[portable(root)])
+            return ModuleScan([], [], [portable(root)])
         listing = source_files(root, self._skip_dirs)
-        scan = ModuleScan(skipped=[portable(path) for path in listing.skipped])
+        scan = ModuleScan([], [], [portable(path) for path in listing.skipped])
         for path in listing.files:
             file = self.file(path, _file_package(root, package, path), portable(path))
             (scan.files if file.error is None else scan.unreadable).append(file)
