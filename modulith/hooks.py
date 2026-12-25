@@ -129,6 +129,11 @@ def modulith_after_event_published(
     payload for hook consumers). On the durable outbox path it is an
     ``EventPublishReceipt`` wrapping the actual persisted record(s) for
     this publish — never a fabricated placeholder.
+
+    Purely observational: the publish has succeeded, so an exception raised
+    by an implementation is logged and swallowed (the observe-shield
+    enforces this). It neither fails the publish nor hides a listener's
+    error. To refuse a publish, raise in ``modulith_before_event_published``.
     """
 
 
