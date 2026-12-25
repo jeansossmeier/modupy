@@ -435,14 +435,15 @@ def test_configure_in_the_package_reaches_the_supervisor_and_the_workers(run_app
                 from modulith.runtime import _runtime
 
                 package = cli._configure_process_runtime("shop.main:app")
-                names, _ = cli._inspect_application(
+                found = cli._inspect_application(
                     package, app_module="shop.main:app", log_level="error",
                     verify_warn=False, isolate=None,
                 )
+                _runtime.configure(**found.configured)
                 _runtime.configure(auto_discover=False)
                 _runtime.ensure_bootstrapped()
                 config = _runtime.config
-                print("supervisor", names, config.production, config.workers, config.topology)
+                print("supervisor", found.modules, config.production, config.workers, config.topology)
                 import sys
                 assert "shop" not in sys.modules
             """,
