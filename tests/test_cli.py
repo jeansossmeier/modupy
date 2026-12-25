@@ -4967,8 +4967,9 @@ def test_broker_dead_letter_reports_an_unreachable_redis_in_one_line(make_fake_a
 
     assert result.exit_code == 1, result.output
     [error] = result.stderr.splitlines()
-    assert error.startswith("error: cannot use the redis-streams broker")
-    assert address in error
+    assert error.startswith(
+        f"error: cannot use the redis-streams broker at redis://***@{address}/0: ConnectionError: "
+    )
     assert "s3cret" not in result.output
 
 
