@@ -994,13 +994,17 @@ def _published_by(cutoff: datetime, dialect: str) -> Any:
     )
 
 
-def _due_rows(backoff_seconds: Sequence[float], now: datetime, dialect: str) -> Any:
+def _due_rows(
+    backoff_seconds: Sequence[float], dead_after: int, now: datetime, dialect: str
+) -> Any:
     """Rows past their retry backoff. A row attempted ``k`` times waits
     ``backoff_seconds[k - 1]`` after its last attempt (or its publish), the
     last entry covering every higher count; a never-attempted row is due, and
     so is one with neither time. A stored value the store reads as unset is
     unset here too (``_readable``, ``_counted``), so a row is due exactly
-    when ``outbox._backoff_elapsed`` says so."""
+    when ``outbox._backoff_elapsed`` says so. One with ``dead_after`` attempts,
+    which a lowered limit leaves unflagged, is due at once, for the sweep to
+    dead-letter it."""
     anchor = func.coalesce(
         _readable(EventPublicationRow.last_attempt_at, dialect),
         _readable(EventPublicationRow.published_at, dialect),
@@ -1009,6 +1013,7 @@ def _due_rows(backoff_seconds: Sequence[float], now: datetime, dialect: str) -> 
     *counted, rest = backoff_seconds
     return or_(
         attempts == 0,
+        attempts >= dead_after,
         anchor.is_(None),
         *(
             and_(attempts == k, anchor <= now - timedelta(seconds=wait))
@@ -1682,6 +1687,7 @@ class PostgresPublicationStore:
         plugin's correctness properties).
         """
         now = datetime.now(UTC)
+        dialect = self._engine.dialect.name
         cutoff = now - older_than
         async with self._open_session() as s:
             stmt = (
@@ -1689,7 +1695,7 @@ class PostgresPublicationStore:
                 .where(
                     EventPublicationRow.completed_at.is_(None),
                     EventPublicationRow.is_dead_lettered.is_(False),
-                    _published_by(cutoff, self._engine.dialect.name),
+                    _published_by(cutoff, dialect),
                 )
                 .order_by(
                     func.coalesce(
@@ -1702,7 +1708,8 @@ class PostgresPublicationStore:
             if listeners is not None:
                 stmt = stmt.where(_hosted_rows(listeners))
             if backoff_seconds:
-                stmt = stmt.where(_due_rows(backoff_seconds, now, self._engine.dialect.name))
+                dead_after = self.dead_letter_after_attempts
+                stmt = stmt.where(_due_rows(backoff_seconds, dead_after, now, dialect))
             if self._supports_skip_locked:
                 stmt = stmt.with_for_update(skip_locked=True)
             rows = (await s.execute(stmt)).scalars().all()
@@ -2079,6 +2086,7 @@ class PostgresPublicationStore:
         rows still waiting never fill a batch and keep due rows out of it.
         """
         now = datetime.now(UTC)
+        dialect = self._engine.dialect.name
         cutoff = now - older_than
         until = now + timedelta(seconds=lease_seconds)
         stmt = (
@@ -2086,8 +2094,8 @@ class PostgresPublicationStore:
             .where(
                 EventPublicationRow.completed_at.is_(None),
                 EventPublicationRow.is_dead_lettered.is_(False),
-                _published_by(cutoff, self._engine.dialect.name),
-                _unleased(now, self._engine.dialect.name),
+                _published_by(cutoff, dialect),
+                _unleased(now, dialect),
             )
             .order_by(
                 func.coalesce(
@@ -2102,7 +2110,8 @@ class PostgresPublicationStore:
         if listeners is not None:
             stmt = stmt.where(_hosted_rows(listeners))
         if backoff_seconds:
-            stmt = stmt.where(_due_rows(backoff_seconds, now, self._engine.dialect.name))
+            dead_after = self.dead_letter_after_attempts
+            stmt = stmt.where(_due_rows(backoff_seconds, dead_after, now, dialect))
         if not self._supports_skip_locked:
             return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
         stmt = stmt.with_for_update(skip_locked=True)
