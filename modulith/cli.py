@@ -67,7 +67,7 @@ except ImportError:
     )
     sys.exit(1)
 
-from . import _events
+from . import _events, _schemas
 from ._error_text import masked_url as _masked_url
 from ._error_text import store_failure
 from .builtin import outbox, verifier
@@ -1423,7 +1423,7 @@ def init(
     for rel in written:
         typer.echo(f"  {rel}")
     if ".gitignore" not in written:
-        typer.echo("kept the existing .gitignore; have it ignore .venv/ and .modulith-schemas.json")
+        typer.echo("kept the existing .gitignore; have it ignore .venv/")
     for skills_dir in kept:
         where = os.path.relpath(skills_dir / SKILL)
         typer.echo(
@@ -1923,6 +1923,13 @@ def events(
         'function, location, status}], listeners: [the same and note}]}], "not_connected": '
         "[{problem, event, message, location, fix}]}",
     ),
+    update_schemas: bool = typer.Option(
+        False,
+        "--update-schemas",
+        help="Record the fields of every event in .modulith-schemas.json, here or beside "
+        "pyproject.toml. Commit it, and `modulith verify` fails on a change that stored events "
+        "cannot survive",
+    ),
 ) -> None:
     """Show who publishes each event, who listens to it, and what is not connected.
 
@@ -1933,6 +1940,12 @@ def events(
     Exit code 0, also with unconnected events; `modulith verify` is the check
     for CI. Exit code 1 for a name that is no event and no module.
     """
+    if update_schemas and (name is not None or as_json):
+        typer.echo(
+            "error: --update-schemas records every event and prints no list; use it alone",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     _mute_broker_default_announcements()  # this command uses no broker
     with suppress(ConfigurationError):  # _bootstrap_or_exit reports it
         if not _runtime.explicit_settings().get("auto_discover", True):
@@ -1944,6 +1957,9 @@ def events(
     rt = _bootstrap_or_exit(inspection=True)
     if not rt.modules:
         _exit_without_modules(rt)
+    if update_schemas:
+        _update_schemas_or_exit(rt)
+        return
     assert rt.config is not None
     flows = _events.event_flows(rt.modules, rt.config.contracts_module)
     gaps = _events.not_connected(flows)
@@ -1971,6 +1987,32 @@ def events(
         _echo_json(_each_from_cwd(rt, document))
         return
     typer.echo(_from_cwd(rt, _events.render(flows, gaps, summary)))
+
+
+def _update_schemas_or_exit(rt: Runtime) -> None:
+    """Record every event class as it is now, naming the breaking changes this accepts."""
+    path = _schemas.record_path()
+    try:
+        recorded = _schemas.load_record(path) or {}
+        classes = _schemas.event_classes(rt.modules)
+        _schemas.write_record(path, classes)
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    except OSError as exc:
+        typer.echo(f"error: could not write {path} ({exc}).", err=True)
+        raise typer.Exit(code=1) from None
+    if recorded:
+        for change in _schemas.compare(recorded, classes):
+            if change.breaking:
+                typer.echo(f"accepted: {change.message}")
+    typer.echo(f"recorded {len(classes)} event schema(s) in {path}. Commit it.")
+    ignore = path.parent / ".gitignore"
+    if ignore.is_file() and path.name in ignore.read_text(encoding="utf-8").split():
+        typer.echo(
+            f"warning: {ignore} lists {path.name}, so git leaves it out. Remove that line.",
+            err=True,
+        )
 
 
 # ---------------------------------------------------------------------------

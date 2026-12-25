@@ -84,7 +84,7 @@ modulith doctor
 
 ✓ boundary health — 0 violation(s)
 ✓ process-split readiness — 100% of cross-module interactions via events — microservice-ready
-✓ schema drift — 2 event schema(s) stable
+✓ schema drift — 2 event schema(s) as recorded
 ⚠ outbox health — 0 incomplete, 3 completed, 1 dead-lettered
 ✓ listener registration — 3 listener(s) registered
 ✓ shm notifier — no shm broker registered
@@ -104,7 +104,7 @@ overall: warn
 |---|---|---|---|
 | `boundary health` | no violation | only warnings; or errors that are all in the baseline file | an error-level violation that is not in the baseline. Fix with [modules-and-contracts.md](modules-and-contracts.md) |
 | `process-split readiness` | at least 80% of cross-module interactions are `publish()` calls rather than direct imports of another module | under 80%, or a shared table when no import or event links the modules; the details name the modules | never |
-| `schema drift` | event fields unchanged since the last run | an event's fields changed or an event was removed: plan a compatible rollout | the cache file is corrupt |
+| `schema drift` | every event class is as `.modulith-schemas.json` records it, or the project keeps no such record | a change stored events survive is not recorded yet: `modulith events --update-schemas` | a change that stored events or an old process cannot survive, with the safe way; or the record cannot be read |
 | `outbox health` | no dead letter, at most 1,000 incomplete | a dead letter, more than 1,000 incomplete, or a durable outbox with no store bound | more than 100 dead letters, or no answer in 10 s. See [outbox.md](outbox.md) |
 | `listener registration` | every file with listeners is imported, and every listener a manifest declares is registered | nothing imports a file with listeners, but a computed import may | nothing imports a file with listeners, or a declared listener was not registered |
 | `shm notifier` | the `shm` broker's notification file is attached | not attached: delivery still works, more slowly. Stop every worker and delete the file it names | never |
@@ -112,9 +112,9 @@ overall: warn
 | `single-host broker` | single process, a networked broker, or no container detected | `shm` or a SQLite `database` broker inside a container | the same under Kubernetes with `production = true` |
 | `redis retention` | not Redis, or `max_stream_len` at least 10,000 | `max_stream_len` below 10,000, or the live backlog is at least half of it | the live backlog is at least 90% of `max_stream_len` |
 
-Side effects to know:
+Good to know:
 
-- `schema drift` keeps a local cache, `.modulith-schemas.json`, in the working directory. The first run there records the events and reports nothing; each later run reports a change once and then updates the file. Add the file to `.gitignore`. On a fresh checkout, as in CI, this check therefore never reports drift.
+- `doctor` records nothing. To have `schema drift` compare the events, run `modulith events --update-schemas` once and commit `.modulith-schemas.json`; `modulith verify` then checks the same thing in CI ([cli.md](cli.md)). Do it as soon as the outbox or a broker is on: their rows and messages outlive a deploy.
 - A check that raises is reported as an error for that check; the others still run.
 - The Redis check queries the server when it can reach one and falls back to the configured values when it cannot. With a durable outbox, `outbox health` queries the outbox store, so an unreachable outbox database is an error. `doctor` does not otherwise test that a broker or database is reachable.
 

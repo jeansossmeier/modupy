@@ -8,7 +8,7 @@ Output sections:
 
   1. Boundary health — violation count, baseline drift
   2. Process-split readiness — % of cross-module interactions via events
-  3. Schema drift — events whose definitions changed since the last check
+  3. Schema drift — event changes that stored events cannot survive
   4. Outbox health — incomplete/dead-letter counts
   5. Listener registration — listeners no file imports, declared vs actually registered
   6. SHM notifier — whether each SHM broker's hint ring attached
@@ -24,8 +24,6 @@ so one broken check never hides the others.
 from __future__ import annotations
 
 import ast
-import hashlib
-import json
 import logging
 import os
 from collections.abc import Callable
@@ -41,10 +39,10 @@ from .types import Violation, ViolationSeverity
 logger = logging.getLogger("modulith.doctor")
 
 _BASELINE_PATH = Path(".modulith-baseline.json")
-_SCHEMA_CACHE_PATH = Path(".modulith-schemas.json")
 
-# The rule of ``modulith verify`` that a check of its own reports here.
+# Rules of ``modulith verify`` that a check of their own reports here.
 _UNIMPORTED = "listener-not-imported"
+_SCHEMA = "event-schema"
 
 # Outbox-health thresholds (operate on unbounded counts from the store).
 # A standing dead-letter pile this large is an outage; a large incomplete
@@ -118,7 +116,7 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH) -> HealthReport:
     checks_spec: list[tuple[str, Callable[[Runtime], HealthCheck]]] = [
         ("boundary health", partial(_check_boundary_health, baseline_path=baseline_path)),
         ("process-split readiness", _check_split_readiness),
-        ("schema drift", _check_schema_drift),
+        ("schema drift", partial(_check_schema_drift, baseline_path=baseline_path)),
         ("outbox health", _check_outbox_health),
         (
             "listener registration",
@@ -159,7 +157,7 @@ def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
     violations = [
         violation
         for violation in collect_violations(rt.modules, rt.plugin_manager)
-        if violation.rule != _UNIMPORTED
+        if violation.rule not in (_UNIMPORTED, _SCHEMA)
     ]
 
     errors = [v for v in violations if v.severity is ViolationSeverity.ERROR]
@@ -351,87 +349,27 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
     )
 
 
-def _event_fingerprints(rt: Runtime) -> dict[str, str]:
-    """Map ``module.EventClass`` -> a hash of its declared fields."""
-    from .builtin._source import _package_dir, parsed_sources
+def _check_schema_drift(rt: Runtime, baseline_path: Path) -> HealthCheck:
+    """Compare the event classes with the committed record of their schemas."""
+    from ._schemas import SCHEMAS_FILE, load_record, record_path
 
-    fingerprints: dict[str, str] = {}
-    for module in rt.modules:
-        root = _package_dir(module.package)
-        if root is None:
-            continue
-        for _path, tree in parsed_sources(root):
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ClassDef) and _has_event_decorator(node):
-                    fields = []
-                    for stmt in node.body:
-                        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                            # Capture the default too: `x: str` → `x: str = ""`
-                            # flips a field from required to optional — a real
-                            # wire-compatibility change the fingerprint must see.
-                            default = ast.unparse(stmt.value) if stmt.value is not None else None
-                            fields.append((stmt.target.id, ast.unparse(stmt.annotation), default))
-                    digest = hashlib.sha256(repr(sorted(fields)).encode("utf-8")).hexdigest()[:12]
-                    fingerprints[f"{module.name}.{node.name}"] = digest
-    return fingerprints
-
-
-def _has_event_decorator(node: ast.ClassDef) -> bool:
-    for decorator in node.decorator_list:
-        if isinstance(decorator, ast.Name) and decorator.id == "event":
-            return True
-        if isinstance(decorator, ast.Attribute) and decorator.attr == "event":
-            return True
-    return False
-
-
-def _check_schema_drift(rt: Runtime) -> HealthCheck:
-    """Warn when an event's fields changed since the last doctor run.
-
-    Fingerprints are cached in ``.modulith-schemas.json``. The first run
-    records the baseline; later runs compare and then refresh it, so each
-    change is surfaced exactly once (the cue to bump a schema version and
-    plan a compatible rollout).
-    """
-    current = _event_fingerprints(rt)
-
-    if not _SCHEMA_CACHE_PATH.exists():
-        _SCHEMA_CACHE_PATH.write_text(
-            json.dumps(current, indent=2, sort_keys=True), encoding="utf-8"
-        )
-        return HealthCheck("schema drift", "ok", f"recorded {len(current)} event schema(s)")
-
-    try:
-        cached = json.loads(_SCHEMA_CACHE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        # A corrupt cache is itself a finding, not silent noise — surface it
-        # and leave the file untouched so it can be inspected. Overwriting it
-        # here would destroy the evidence of whatever corrupted it.
+    changes = _violations(rt, {_SCHEMA}, baseline_path)
+    if changes:
+        errors = any(change.severity is ViolationSeverity.ERROR for change in changes)
         return HealthCheck(
             "schema drift",
-            "error",
-            f"cache at {_SCHEMA_CACHE_PATH} is corrupt and was left untouched",
-            [str(exc)],
+            "error" if errors else "warn",
+            f"{len(changes)} change(s) since {SCHEMAS_FILE} was recorded",
+            [change.message for change in changes[:5]],
         )
-
-    drifted = sorted(k for k, digest in current.items() if k in cached and cached[k] != digest)
-    removed = sorted(k for k in cached if k not in current)
-    _SCHEMA_CACHE_PATH.write_text(json.dumps(current, indent=2, sort_keys=True), encoding="utf-8")
-
-    if drifted or removed:
-        details = [f"{k} changed" for k in drifted[:5]] + [f"{k} removed" for k in removed[:5]]
-        summary_parts = []
-        if drifted:
-            summary_parts.append(f"{len(drifted)} event schema(s) changed")
-        if removed:
-            summary_parts.append(f"{len(removed)} event schema(s) removed")
+    recorded = load_record(record_path())
+    if recorded is None:
         return HealthCheck(
             "schema drift",
-            "warn",
-            " and ".join(summary_parts) + " since last check",
-            details,
+            "ok",
+            "not tracked; `modulith events --update-schemas` starts a record of the event schemas",
         )
-    return HealthCheck("schema drift", "ok", f"{len(current)} event schema(s) stable")
+    return HealthCheck("schema drift", "ok", f"{len(recorded)} event schema(s) as recorded")
 
 
 def _check_outbox_health(rt: Runtime) -> HealthCheck:

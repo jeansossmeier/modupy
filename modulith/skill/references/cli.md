@@ -113,7 +113,7 @@ next:
 ```
 
 - `NAME` is the import package: lowercase letters, digits and `_`, starting with a letter. Without `DIR` the project root is `./NAME` and the package is `./NAME/NAME`.
-- `DIR` may exist, such as a fresh repository holding `.git` and a README; it becomes the project root. When it is the current directory, the `next:` list has no `cd` line. A `.gitignore` already there is kept, and `init` says so: have it ignore `.venv/` and `.modulith-schemas.json`. An earlier install of this skill is kept too (``kept the existing modupy skill in .claude/skills/modupy; `modulith skill install` updates it``).
+- `DIR` may exist, such as a fresh repository holding `.git` and a README; it becomes the project root. When it is the current directory, the `next:` list has no `cd` line. A `.gitignore` already there is kept, and `init` says so: have it ignore `.venv/`. An earlier install of this skill is kept too (``kept the existing modupy skill in .claude/skills/modupy; `modulith skill install` updates it``).
 - Exit 1, with nothing written: `./NAME` exists (`error: myapp already exists; init never overwrites it`); `DIR` holds a `pyproject.toml`, `NAME`, `tests` or, with `--ci github`, `.github/workflows/ci.yml`, or a file stands where one of the project's directories goes, such as `.github` (`error: <path> already exists; init never overwrites it`, naming the first of them, such as `error: tests already exists; ...`); a `modupy` in a skills directory is not this skill; the name is not a lowercase package name (`My-App`); the name is `tests` (`error: 'tests' is the project's test directory; pick another package name`), one of the starter's dependencies (`modupy`), or already importable, such as `json` or an installed package (`error: 'json' is already an importable module, which the project would hide`).
 - Exit 1 after writing the project: the `--install` command failed (`error: ...; the project is written, so install its dependencies yourself:`, then the `cd` and the commands still to run).
 - Run it when the user wants a new project. It never touches an existing one.
@@ -224,7 +224,7 @@ payments:
 ### `modulith events`
 
 ```text
-modulith events [NAME] [--json]
+modulith events [NAME] [--json] [--update-schemas]
 ```
 
 Shows, for every event, each place that builds it (`from`) and each listener that receives it (`to`), with module, function and `file:line`. It reads the source and the listeners registered at startup, so it needs no manifest, database or broker.
@@ -233,6 +233,7 @@ Shows, for every event, each place that builds it (`from`) and each listener tha
 |---|---|---|
 | `NAME` | all events | only this event, or only the events this module publishes or receives |
 | `--json` | off | one JSON object on stdout: `events` (each with `name`, `type`, `location`, `externalized`, `publishers`, `listeners`) and `not_connected` (each with `problem`, `event`, `message`, `location`, `fix`) |
+| `--update-schemas` | off | records every event's fields in `.modulith-schemas.json`, here or beside `pyproject.toml`; commit it. Not with `NAME` or `--json` |
 
 ```text
 $ modulith events
@@ -251,11 +252,12 @@ PaymentReceived  myapp/contracts/events.py:14
     fix: add `from myapp.shipping import handlers as handlers  # noqa: E402` at the end of myapp/shipping/__init__.py
 ```
 
-- Exit 0 also when something is not connected: `modulith verify` is the check for CI, and it fails for a listener that never runs. Exit 1: `NAME` is no event and no module, or no module was found.
+- Exit 0 also when something is not connected: `modulith verify` is the check for CI, and it fails for a listener that never runs. Exit 1: `NAME` is no event and no module, no module was found, or the record of `--update-schemas` cannot be read or written.
 - `Not connected` also lists an event that is published but nobody listens to, one that has a listener but no publisher, and one that is neither. Nothing fails for these: an event may be there for later. An `@externalized` event is never listed, since its other end can be another application.
 - A listener that runs only once something imports its file, such as a worker script, shows `runs once scripts/worker.py:3 imports it`.
 - A publisher is a place that builds the event, `OrderCreated(...)`, also when another function publishes it. One built through a variable that holds the class, or with `dataclasses.replace`, can be missed.
 - Test suites inside modules neither publish nor listen here.
+- With a `.modulith-schemas.json`, `verify` and `doctor` report changes to event classes as `event-schema` ([modules-and-contracts.md](modules-and-contracts.md)). Running `--update-schemas` again accepts what changed and prints `accepted: ...` for each breaking change.
 
 ### `modulith doctor`
 
@@ -272,7 +274,7 @@ modulith doctor
 
 ✓ boundary health — 0 violation(s)
 ✓ process-split readiness — 100% of cross-module interactions via events — microservice-ready
-✓ schema drift — recorded 2 event schema(s)
+✓ schema drift — not tracked; `modulith events --update-schemas` starts a record of the event schemas
 ✓ outbox health — in-memory bus, no durable outbox
 ✓ listener registration — 3 listener(s) registered
 ✓ shm notifier — no shm broker registered
@@ -284,7 +286,7 @@ overall: ok
 ```
 
 - Exit 1 only when a check reports an error (`overall: error`). `overall: warn` exits 0.
-- It writes `.modulith-schemas.json` in the current directory: the first run records each event's fields, and a later run reports a changed or removed event once, as a warning, then records the new shape.
+- It records nothing, so it can run in a read-only container and reports the same thing twice in a row.
 - What each check means: [deployment.md](deployment.md).
 
 ### `modulith dev`

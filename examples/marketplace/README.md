@@ -179,7 +179,7 @@ modulith doctor
 ✓ boundary health — 0 violation(s)
 ✓ process-split readiness — 93% of cross-module interactions via events — process-split ready
     orders: 1 direct cross-module import(s)
-✓ schema drift — recorded 12 event schema(s)
+✓ schema drift — not tracked; `modulith events --update-schemas` starts a record of the event schemas
 ✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
 ✓ listener registration — 17 declared listener(s), all registered
 ✓ shm notifier — no shm broker registered

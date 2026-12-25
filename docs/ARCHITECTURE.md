@@ -754,7 +754,9 @@ there; a test that calls `serialize` runs both.
 The writer and the reader of an event can be different versions of the
 application, during a rolling deploy or after a rollback. A stored field the
 event class does not declare is therefore left out with a WARNING, and a missing
-one takes its default. SPEC §4.2 has the complete rules.
+one takes its default. SPEC §4.2 has the complete rules. `modulith verify`
+compares the classes with a committed record of their fields and fails on a
+change this cannot absorb (SPEC §8.6).
 
 ---
 
@@ -1249,8 +1251,9 @@ surfaces by cost (`modulith/manifest.py` module docstring):
   cross-module use of internals, no dependency cycles, cross-module imports
   match `declared_dependencies`, the contracts module is a sink, best-effort
   data-ownership (`owns_tables`), a warning when a module imports an
-  `own_process` module, and a file with listeners that nothing imports. One
-  scan feeds them all (`modulith/builtin/_source.py`):
+  `own_process` module, a file with listeners that nothing imports, and event
+  classes that no longer match the committed record of their fields. One scan
+  feeds them all (`modulith/builtin/_source.py`):
   `scan_module()` picks a module's files, parses each once and records its
   imports, uses of a module object, tables and ignore comments, and a file it
   cannot read is a finding. `shared_scan()` makes several checks share the

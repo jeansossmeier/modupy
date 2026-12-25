@@ -15,7 +15,7 @@ This guide covers scaling modupy from a single-process monolith to a distributed
 **Contents**
 
 - [Single-Process Monolith (Default)](#single-process-monolith-default)
-- [Durable Single-Process (Outbox Pattern)](#durable-single-process-outbox-pattern), with [Renaming or moving a listener](#renaming-or-moving-a-listener), [Reference: outbox details](#reference-outbox-details) and [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock)
+- [Durable Single-Process (Outbox Pattern)](#durable-single-process-outbox-pattern), with [Renaming or moving a listener](#renaming-or-moving-a-listener), [Changing an event](#changing-an-event), [Reference: outbox details](#reference-outbox-details) and [Postgres and PgBouncer settings for `advisory_lock`](#postgres-and-pgbouncer-settings-for-advisory_lock)
 - [Process-Per-Module Topology](#process-per-module-topology)
   - [Default Broker: `shm`](#default-broker-shm)
   - [A. SQLite Database Broker (Zero Infrastructure)](#a-sqlite-database-broker-zero-infrastructure)
@@ -377,6 +377,39 @@ without it, nothing is lost:
 If you removed a listener on purpose, its rows stay in `event_publications`, as
 dead letters or, with several processes, as incomplete rows, until you delete
 them.
+
+### Changing an event
+
+Rows in the outbox and messages in a broker were written by the version before
+the deploy, and during a rolling deploy both versions read each other's events.
+Let CI check that they still can. Record the events once, and commit the file:
+
+```bash
+modulith events --update-schemas    # writes .modulith-schemas.json
+```
+
+`modulith verify` then fails on a change that stored events cannot survive, and
+names the field and the safe way:
+
+```text
+[ERROR] event-schema: OrderCreated gained `currency` without a default: events stored before it cannot be read. Give `currency` a default. ...
+```
+
+- **Add a field:** give it a default. A new field of a dataclass nested in an
+  event, a new enum value and a new union member are read by the new version
+  only, so replace every process that receives the event before one publishes
+  the new form; `verify` warns about it.
+- **Rename a field:** add the new name with a default, keep the old one, and
+  fill both. Read the new one, and fall back to the old.
+- **Remove a field, or change its type:** a new type is a new field. Keep the
+  old field until no row or message written by the old version is left, dead
+  letters included (`modulith outbox status`, `modulith outbox dead-letter`,
+  `modulith broker dead-letter`).
+- **Move or rename an event class:** its dotted name is what a stored event is
+  looked up by, so keep the old class, and a listener for it, just as long.
+
+Then accept the change with `modulith events --update-schemas` and commit the
+file with it. The command prints each breaking change it accepts.
 
 ### Reference: outbox details
 

@@ -43,6 +43,8 @@ The default rules:
   8. A file with a ``@listener`` is imported by something, or the listener
      never registers. Like a cycle, this is a fact about the whole project
      and is checked once by ``collect_violations``.
+  9. An event class can still read what was stored before: it is compared with
+     the committed record of event schemas, if the project keeps one.
 
 Imports in code that never runs, such as ``if TYPE_CHECKING:`` blocks, are
 collected too (tagged ``type_only``) and checked by the boundary rules
@@ -74,9 +76,11 @@ from typing import TYPE_CHECKING, NamedTuple
 import pluggy
 
 from modulith import ModuleInfo, Violation, hookimpl
+from modulith.config import ConfigurationError
 from modulith.types import ViolationSeverity
 
 from .._events import unloaded_files
+from .._schemas import compare, event_classes, load_record, record_path
 from ._source import (
     NON_APPLICATION_DIRS,
     Ignore,
@@ -115,6 +119,7 @@ RULE_NAMES: frozenset[str] = frozenset(
         "own-process-import",
         "missing-init",
         "listener-not-imported",
+        "event-schema",
         "unused-ignore",
     }
 )
@@ -827,6 +832,50 @@ def _check_unimported_listeners(all_modules: list[ModuleInfo]) -> list[Violation
 
 
 # ---------------------------------------------------------------------------
+# Rule 9: event schemas
+# ---------------------------------------------------------------------------
+
+
+def _check_event_schemas(all_modules: list[ModuleInfo]) -> list[Violation]:
+    """What changed in the event classes since the record was written, if there is one."""
+    path = record_path()
+    nowhere = ModuleInfo(name=path.name, package="")
+    try:
+        recorded = load_record(path)
+    except ConfigurationError as exc:
+        return [
+            _finding(
+                nowhere,
+                rule="event-schema",
+                message=str(exc),
+                subjects=["unreadable record"],
+                location=path.name,
+                known=False,
+            )
+        ]
+    if recorded is None:
+        return []
+    update = "`modulith events --update-schemas`"
+    return [
+        _finding(
+            _owning_module(change.event, all_modules) or nowhere,
+            rule="event-schema",
+            message=change.message,
+            advice=(
+                f"If no such event is left, accept the change with {update}."
+                if change.breaking
+                else f"Run {update} and commit {path.name}."
+            ),
+            subjects=[change.subject],
+            severity=ViolationSeverity.ERROR if change.breaking else ViolationSeverity.WARNING,
+            location=change.location,
+            known=False,
+        )
+        for change in compare(recorded, event_classes(all_modules))
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Rule 5: data ownership (best-effort)
 # ---------------------------------------------------------------------------
 
@@ -1016,6 +1065,7 @@ def collect_violations(
         violations += _check_unknown_dependencies(modules)
         violations += _check_missing_initializers(modules)
         violations += _check_unimported_listeners(modules)
+        violations += _check_event_schemas(modules)
         violations = [v for v in violations if v.rule not in disabled]
 
         comments = _ignore_comments(modules)
@@ -1252,8 +1302,6 @@ def load_baseline(path: Path) -> Baseline:
     the path and the regeneration command — never a raw JSONDecodeError or
     KeyError traceback.
     """
-    from modulith.config import ConfigurationError
-
     baseline = Baseline()
     if not path.exists():
         return baseline

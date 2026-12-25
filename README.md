@@ -675,6 +675,7 @@ Every setting directly under `[tool.modulith]` can also come from an environment
 | `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module | CI, and AI agents |
 | `modulith info` | shows the detected package, modules and settings | finding your way |
 | `modulith events` | shows who publishes each event, who listens to it, and what is not connected; name an event or a module to see only that, or add `--json` | finding your way, and before you change an event |
+| `modulith events --update-schemas` | records every event's fields in `.modulith-schemas.json`; commit it, and `verify` fails on a change that events already stored cannot survive | once you use the outbox or a broker |
 | `modulith docs` | writes Mermaid diagrams and a page per module to `docs/modulith`, drawn from the events and imports in the code | onboarding |
 | `modulith doctor` | reports architecture and operations health | reviews and incidents |
 | `modulith migrate` | creates the outbox and database-broker tables | deploying |
