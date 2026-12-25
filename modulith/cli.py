@@ -283,21 +283,21 @@ def _settle_package_or_exit() -> str:
     so an installed copy still wins.
     """
     try:
-        package: str | None = _runtime.explicit_settings().get("package")
+        configured = _runtime.explicit_settings().get("package")
+        package: str | None = configured or _detect_from_pyproject_name()
     except ConfigurationError as exc:
         _fail(str(exc))
     if package is None:
-        package = _detect_from_pyproject_name()
-        if package is None:
-            where = (
-                "There is no pyproject.toml here or above: run this in your project's "
-                "directory, start a project with `modulith init myapp`, or set the "
-                "MODULITH_PACKAGE environment variable."
-                if _find_pyproject() is None
-                else "Set [tool.modulith].package or [project].name in pyproject.toml, "
-                "or the MODULITH_PACKAGE environment variable."
-            )
-            _fail(f"could not determine the application package. {where}")
+        where = (
+            "There is no pyproject.toml here or above: run this in your project's "
+            "directory, start a project with `modulith init myapp`, or set the "
+            "MODULITH_PACKAGE environment variable."
+            if _find_pyproject() is None
+            else "Set [tool.modulith].package or [project].name in pyproject.toml, "
+            "or the MODULITH_PACKAGE environment variable."
+        )
+        _fail(f"could not determine the application package. {where}")
+    if configured is None:
         _runtime.configure(package=package)
     src = _project_root() / "src"
     found = _project_package_dir(_project_root(), package)
@@ -1856,9 +1856,9 @@ def add_module(name: str = typer.Argument(..., help="Module name")) -> None:
         _fail("no pyproject.toml here or above; start a project with `modulith init`")
     try:
         resolved = load_configuration()
+        package = resolved.package or _detect_from_pyproject_name()
     except ConfigurationError as exc:
         _fail(str(exc))
-    package = resolved.package or _detect_from_pyproject_name()
     if package is None:
         _fail(
             "could not determine the application package. Set "
@@ -1958,8 +1958,6 @@ def dev(
     ),
     worker_port_base: int | None = typer.Option(
         None,
-        min=1,
-        max=65535,
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
     ),
@@ -2081,8 +2079,6 @@ def run(
     ),
     worker_port_base: int | None = typer.Option(
         None,
-        min=1,
-        max=65535,
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
     ),

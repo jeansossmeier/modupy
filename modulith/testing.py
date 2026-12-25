@@ -1328,7 +1328,7 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None) -> 
             os.unlink(result_path)
         if shows_output:
             # The terminal has the rest. A report file, such as junitxml, has only this.
-            stdout = "\n".join(r["longrepr"] for r in records if r["outcome"] == "failed")
+            stdout = "\n".join(str(r["longrepr"]) for r in records if r["outcome"] == "failed")
         if returncode != 0:
             raise AssertionError(
                 f"isolated subprocess for {item.nodeid} exited "

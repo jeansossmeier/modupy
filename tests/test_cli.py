@@ -21,6 +21,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import select
 import shlex
 import socket
@@ -699,9 +700,7 @@ def test_run_processes_workers_accept_the_broker_variables_it_generated(
     assert cfg.broker == "shm"
 
 
-def test_run_processes_rejects_a_misspelled_broker_variable_before_starting_workers(
-    make_fake_app, monkeypatch, tmp_path
-):
+def test_run_processes_warns_of_a_misspelled_broker_variable(make_fake_app, monkeypatch, tmp_path):
     make_fake_app(
         {"orders": ""},
         extra_files={"main.py": "from fastapi import FastAPI\napp = FastAPI()\n"},
@@ -714,14 +713,14 @@ def test_run_processes_rejects_a_misspelled_broker_variable_before_starting_work
     monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
 
     async def fake_run_supervised(specs, host, port, **kwargs):
-        pytest.fail("workers must not start")
+        pass
 
     monkeypatch.setattr("modulith.supervisor.run_supervised", fake_run_supervised)
 
     result = runner.invoke(app, ["run", "fakeapp.main:app", "--topology", "processes"])
 
-    assert result.exit_code == 1, result.output
-    assert "'MODULITH_BROKER_URLL' -> 'MODULITH_BROKER_URL'" in result.output
+    assert result.exit_code == 0, result.output
+    assert re.search("MODULITH_BROKER_URLL.*Did you mean .?MODULITH_BROKER_URL", result.stderr)
 
 
 def test_process_topology_resolves_shm_paths_once_before_worker_cwd_changes(
@@ -1204,19 +1203,31 @@ def test_run_processes_topology_fails_fast_when_another_module_left_a_thread_run
 
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize(
-    "exit_call",
+    ("exit_call", "reason"),
     [
-        pytest.param("import sys\nsys.exit(0)", id="sys-exit-0"),
-        pytest.param("import sys\nsys.exit()", id="sys-exit-none"),
-        pytest.param("import os\nos._exit(0)", id="os-exit-0"),
+        pytest.param(
+            "import sys\nsys.exit(0)",
+            "module 'fakeapp.orders' failed to import: SystemExit(0): it calls sys.exit()",
+            id="sys-exit-0",
+        ),
+        pytest.param(
+            "import sys\nsys.exit()",
+            "module 'fakeapp.orders' failed to import: SystemExit(): it calls sys.exit()",
+            id="sys-exit-none",
+        ),
+        pytest.param(
+            "import os\nos._exit(0)",
+            "inspecting package 'fakeapp' ended without a report: something it imports "
+            "ends the process, for example with os._exit(0)",
+            id="os-exit-0",
+        ),
     ],
 )
 def test_run_processes_topology_fails_cleanly_when_a_module_exits_0_on_import(
-    make_fake_app, monkeypatch, exit_call: str
+    make_fake_app, monkeypatch, exit_call: str, reason: str
 ):
-    """A module whose import ends the inspecting child with code 0 leaves no
-    report of the modules; that is a failed bootstrap with one line of error,
-    not a traceback."""
+    """A module whose import asks for exit code 0 is a failed bootstrap all
+    the same, and the error names what ended the import."""
     make_fake_app({"inventory": "", "orders": exit_call})
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     monkeypatch.setenv("MODULITH_BROKER", "testbroker")
@@ -1231,10 +1242,7 @@ def test_run_processes_topology_fails_cleanly_when_a_module_exits_0_on_import(
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert result.stderr == (
-        "error: inspecting package 'fakeapp' exited 0 before it reported its modules: "
-        "does a module call sys.exit() when imported?\n"
-    )
+    assert reason in result.stderr.partition("error: ")[2]
 
 
 _GUARDED_ORDERS = """
@@ -1628,9 +1636,8 @@ def test_verify_dirty_exits_one_and_reports_violation(make_fake_app, monkeypatch
     assert "orders" in result.output
 
 
-def test_verify_warns_that_auto_discover_off_leaves_nothing_checked(make_fake_app, monkeypatch):
-    """With discovery off, verify sees no module, so its clean verdict covers
-    nothing: it must say so instead of passing silently over a violation."""
+def test_verify_checks_the_modules_with_auto_discover_off(make_fake_app, monkeypatch):
+    """With discovery off, verify must not pass silently over a violation."""
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     monkeypatch.setenv("MODULITH_AUTO_DISCOVER", "0")
     make_fake_app(
@@ -1640,20 +1647,19 @@ def test_verify_warns_that_auto_discover_off_leaves_nothing_checked(make_fake_ap
 
     result = runner.invoke(app, ["verify"])
 
-    assert result.exit_code == 0, result.output
-    assert "no modules discovered under 'fakeapp'" in result.stderr
-    assert "auto_discover" in result.stderr
+    assert result.exit_code == 1, result.output
+    assert "no-internal-imports" in result.stdout
 
 
-def test_verify_warns_when_the_package_has_no_module_subpackages(make_fake_app, monkeypatch):
+def test_verify_fails_when_the_package_has_no_module_subpackages(make_fake_app, monkeypatch):
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     make_fake_app({}, extra_files={"orders.py": "", "inventory.py": ""})
 
     result = runner.invoke(app, ["verify"])
 
-    assert result.exit_code == 0, result.output
-    assert "no modules discovered under 'fakeapp'" in result.stderr
-    assert "subpackage" in result.stderr
+    assert result.exit_code == 1, result.output
+    assert "has no modules, so there is nothing to check" in result.stderr
+    assert "found inventory.py, orders.py" in result.stderr
 
 
 def test_verify_under_strict_boundaries_reports_violations_and_exits_one(

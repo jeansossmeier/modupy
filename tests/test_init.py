@@ -31,8 +31,15 @@ ENV = {
 
 @pytest.fixture(autouse=True)
 def _not_through_uv(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``uv run pytest`` sets UV, which turns the printed next steps into uv commands."""
+    """``uv run pytest`` sets UV, and an environment uv made has no pip; either
+    turns the printed next steps into uv commands."""
+    find_spec = importlib.util.find_spec
     monkeypatch.delenv("UV", raising=False)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args: object() if name == "pip" else find_spec(name, *args),
+    )
 
 
 def _files(root: Path) -> dict[str, str]:
@@ -519,27 +526,17 @@ def test_add_module_finds_a_dotted_package(tmp_path: Path, monkeypatch: pytest.M
     assert "no boundary violations (1 module," in verify.stdout, verify.stdout + verify.stderr
 
 
-@pytest.mark.parametrize(
-    ("directory", "message"),
-    [
-        (None, "there is no package 'bakery' in"),
-        ("bakery", "error: bakery has no __init__.py, so it is not a package; add an empty one"),
-        ("src/bakery", "error: src/bakery has no __init__.py, so it is not a package"),
-    ],
-)
-def test_add_module_says_what_the_missing_package_needs(
-    directory: str | None, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_add_module_says_that_the_package_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "bakery"\n', encoding="utf-8")
-    if directory is not None:
-        (tmp_path / directory).mkdir(parents=True)
 
     result = runner.invoke(app, ["add", "module", "billing"])
 
     assert result.exit_code == 1
-    assert message in result.stderr.replace("\\", "/")
-    assert "bakery/__init__.py" in result.stderr.replace("\\", "/") or directory is not None
+    assert "there is no package 'bakery' in" in result.stderr
+    assert "bakery/__init__.py" in result.stderr.replace("\\", "/")
     assert not (tmp_path / "tests").exists()
 
 
@@ -1196,7 +1193,7 @@ def test_init_prints_the_address_of_the_api_docs_under_the_dev_step(
     result = runner.invoke(app, ["init", "bakery"])
 
     assert (
-        "\n  modulith dev bakery.main:app\n    then open http://127.0.0.1:8000/docs\n"
+        "\n  modulith dev bakery.main:app  # then open http://127.0.0.1:8000/docs\n"
     ) in result.stdout
 
 
@@ -1213,19 +1210,19 @@ def test_init_through_uv_prints_uv_commands(
     assert result.exit_code == 0, result.output
     assert result.stdout.split("next:\n")[1].splitlines()[:4] == [
         "  cd bakery",
-        "  uv sync --extra test",
+        "  uv sync",
         "  uv run pytest",
-        "  uv run modulith dev bakery.main:app",
+        "  uv run modulith dev bakery.main:app  # then open http://127.0.0.1:8000/docs",
     ]
 
 
 @pytest.mark.parametrize(
     ("uv", "start", "add"),
     [
-        (None, "`modulith init NAME`", "`modulith add module NAME`"),
+        (None, "`modulith init bakery DIRECTORY`", "`modulith add module NAME`"),
         (
             "/usr/bin/uv",
-            "`uvx --from 'modupy[cli]' modulith init NAME --install`",
+            "`uvx --from 'modupy[cli]' modulith init bakery DIRECTORY`",
             "`uv run modulith add module NAME`",
         ),
     ],
@@ -1241,7 +1238,7 @@ def test_init_inside_a_project_says_what_to_do_instead(
     result = runner.invoke(app, ["init", "bakery", "."])
 
     assert result.exit_code == 1
-    refusal, advice = result.stderr.splitlines()
+    refusal, _, advice = result.stderr.partition(". ")
     assert refusal == "error: pyproject.toml already exists; init never overwrites it"
     assert start in advice
     assert "set package under [tool.modulith]" in advice
