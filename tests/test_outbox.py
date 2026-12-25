@@ -4431,29 +4431,33 @@ def test_an_outbox_url_without_sqlalchemy_names_the_extra_to_install(
 ) -> None:
     """Every command died with a traceback ending in ModuleNotFoundError."""
     _bootstrap_postgres_outbox_url_without_discovery(tmp_path)
-    monkeypatch.setitem(sys.modules, "sqlalchemy", None)
+    for name in [n for n in sys.modules if n.partition(".")[0] == "sqlalchemy"]:
+        monkeypatch.setitem(sys.modules, name, None)
 
     with pytest.raises(ConfigurationError) as error:
         _runtime.bind_configured_outbox()
 
     assert str(error.value) == (
-        "outbox_url is set, but SQLAlchemy is not installed. Install 'modupy[postgres]', "
-        "or 'modupy[database]' for MySQL and SQLite."
+        "the outbox needs SQLAlchemy with asyncio support, which is not installed. "
+        "Run: pip install 'modupy[database]'"
     )
 
 
-def test_an_unusable_outbox_url_error_shows_a_url_for_sqlite_too() -> None:
-    _runtime.configure(
-        package="outboxtest",
-        auto_discover=False,
-        outbox="postgres",
-        outbox_url="nosuchdialect:///./app.db",
-    )
+@pytest.mark.parametrize(
+    ("url", "reason", "advised"),
+    [
+        ("nosuchdialect:///./app.db", "which SQLAlchemy does not know", "postgresql+asyncpg://"),
+        ("sqlite:///./app.db", "a synchronous driver", "sqlite+aiosqlite://"),
+    ],
+)
+def test_an_unusable_outbox_url_error_names_a_url_that_works(
+    url: str, reason: str, advised: str
+) -> None:
+    _runtime.configure(package="outboxtest", auto_discover=False, outbox="postgres", outbox_url=url)
     _runtime.ensure_bootstrapped()
-    with pytest.raises(ConfigurationError, match="cannot be used") as error:
+    with pytest.raises(ConfigurationError, match=reason) as error:
         _runtime.bind_configured_outbox()
-    assert "postgresql+asyncpg://..." in str(error.value)
-    assert "sqlite+aiosqlite:///./app.db" in str(error.value)
+    assert f"Use {advised}" in str(error.value)
 
 
 def test_a_missing_store_warning_asks_for_the_url_that_binds_one(
@@ -4473,7 +4477,7 @@ def test_a_missing_store_warning_asks_for_the_url_that_binds_one(
         asyncio.run(scenario())
 
     (message,) = [m for m in _modulith_warnings(caplog) if "no outbox store is bound" in m]
-    assert "Set outbox_url in [tool.modulith] (or MODULITH_OUTBOX_URL)" in message
+    assert "set [tool.modulith].outbox_url (or MODULITH_OUTBOX_URL)" in message
     assert "auto_discover" not in message
 
 
@@ -4502,6 +4506,11 @@ def test_publish_past_a_configured_outbox_warns_once_and_names_the_event(
         outbox.configure(StubStore(), JsonEventSerializer(allowed_event_types=[OutboxEvent]))
     assert outbox._store is not None
 
+    async def on_event(event: OutboxEvent) -> None: ...
+
+    assert _runtime.event_bus is not None
+    _runtime.event_bus.register(OutboxEvent, on_event)
+
     async def scenario() -> None:
         await publish(OutboxEvent(1))
         await publish(OutboxEvent(2))
@@ -4511,8 +4520,9 @@ def test_publish_past_a_configured_outbox_warns_once_and_names_the_event(
         asyncio.run(scenario())
 
     (message,) = _modulith_warnings(caplog)
-    assert message.startswith("OutboxEvent was published with no session bound")
-    assert "outbox.bind_session(session)" in message
+    assert "test_outbox.OutboxEvent was not saved in the outbox" in message
+    assert "with no session bound" in message
+    assert "transaction(session_maker)" in message
 
 
 def test_publish_with_a_bound_session_and_the_memory_outbox_does_not_warn(
