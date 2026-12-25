@@ -115,7 +115,7 @@ class StubStore:
 
 
 @pytest.fixture(autouse=True)
-def _reset_outbox_state():
+def _reset_outbox_state(monkeypatch):
     """Keep outbox + runtime state isolated per test.
 
     ``make_fake_app`` resets the runtime singleton, but not the outbox
@@ -134,6 +134,7 @@ def _reset_outbox_state():
     from modulith.runtime import _runtime
 
     outbox._reset_for_testing()
+    monkeypatch.setattr("modulith.cli._check_single_process_launch", lambda *_: None)
     yield
     outbox._reset_for_testing()
     _runtime._reset_for_testing()
@@ -5681,7 +5682,7 @@ def test_a_store_whose_tables_the_user_may_not_read_is_a_one_line_error(
 
 
 # ---------------------------------------------------------------------------
-# modulith k8s-manifest / openapi — an existing --output needs --force
+# modulith k8s-manifest / openapi — where --output goes and what it may replace
 # ---------------------------------------------------------------------------
 
 _HAND_EDITED = "# hand-edited\n"
@@ -5726,6 +5727,77 @@ def test_generated_output_replaces_an_existing_file_with_force(
 
     assert result.exit_code == 0, result.output
     assert generated_output.read_text() != _HAND_EDITED
+
+
+def test_openapi_regenerates_its_own_document_without_force(generated_output: Path) -> None:
+    """As CI scripts do that were written when the command never refused."""
+    generated_output.write_text('{"openapi": "3.0.3", "info": {}, "paths": {"/old": {}}}')
+
+    result = runner.invoke(app, ["openapi", "--output", str(generated_output)])
+
+    assert result.exit_code == 0, result.output
+    assert list(json.loads(generated_output.read_text())["paths"]) == ["/orders/x"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"[]", b'{"name": "shop"}', b"openapi: 3.1.0\n", b"\xff\xfe", b"[" * 100_000],
+)
+def test_openapi_refuses_any_other_existing_file_without_force(
+    content: bytes, generated_output: Path
+) -> None:
+    generated_output.write_bytes(content)
+
+    result = runner.invoke(app, ["openapi", "--output", str(generated_output)])
+
+    assert result.exit_code == 1, result.output
+    assert "--force" in result.stderr
+    assert generated_output.read_bytes() == content
+
+
+def test_k8s_manifest_needs_force_to_replace_an_earlier_manifest(generated_output: Path) -> None:
+    first = runner.invoke(app, ["k8s-manifest", "--output", str(generated_output), "--force"])
+    assert first.exit_code == 0, first.output
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", str(generated_output)])
+
+    assert result.exit_code == 1, result.output
+    assert "--force" in result.stderr
+
+
+@pytest.mark.parametrize(("command", "starts"), [("k8s-manifest", "# "), ("openapi", "{")])
+def test_generated_stdout_holds_the_document_alone(
+    command: str, starts: str, make_fake_app, monkeypatch, tmp_path
+) -> None:
+    """What the application prints while it is imported is not part of it."""
+    make_fake_app(
+        {
+            "orders": "print('loading settings')\nfrom fastapi import APIRouter\n"
+            "router = APIRouter()\n\n@router.get('/x')\nasync def x() -> None: ...\n",
+            "listening": "",
+        }
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, [command, "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.startswith(starts)
+    assert "loading settings" not in result.stdout
+    assert "loading settings" in result.stderr
+    assert not (tmp_path / "-").exists()
+    if command == "openapi":
+        assert list(json.loads(result.stdout)["paths"]) == ["/orders/x"]
+
+
+def test_openapi_help_names_the_pyproject_field_the_version_comes_from() -> None:
+    result = runner.invoke(app, ["openapi", "--help"], env={"COLUMNS": "200"})
+
+    assert result.exit_code == 0, result.output
+    assert "[project].version" in result.stdout
 
 
 # ---------------------------------------------------------------------------

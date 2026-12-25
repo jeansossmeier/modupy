@@ -43,7 +43,8 @@ import tempfile
 import tomllib
 import traceback
 from collections import defaultdict
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
+from contextlib import contextmanager, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
@@ -68,6 +69,7 @@ from ._bootstrap_failure import (
 from .builtin import outbox, verifier
 from .config import (
     ConfigurationError,
+    _broker_url_in_secret,
     _find_pyproject,
     _read_pyproject_bytes,
     _redact_broker_url,
@@ -370,7 +372,7 @@ def _configure_process_runtime(app_module: str) -> str:
     if resolved.package is None:
         if not implied:
             typer.echo(
-                f"invalid app module {app_module!r}: expected 'package.module:app'",
+                f"error: invalid app module {app_module!r}: expected 'package.module:app'",
                 err=True,
             )
             raise typer.Exit(code=1)
@@ -386,6 +388,26 @@ def _configure_process_runtime(app_module: str) -> str:
     return resolved.package or implied
 
 
+@contextmanager
+def _unwinding_on_sigterm() -> Iterator[None]:
+    """Leave the ``with`` block, cleanup included, before SIGTERM ends this
+    process, which by default it does on the spot."""
+    received = False
+
+    def unwind(signum: int, _frame: object) -> NoReturn:
+        nonlocal received
+        received = True
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, unwind)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if received:
+            signal.raise_signal(signal.SIGTERM)
+
+
 def _inspect_application(
     package: str, *, app_module: str, log_level: str, verify_warn: bool, isolate: str | None
 ) -> tuple[list[str], dict[str, list[str]]]:
@@ -397,12 +419,13 @@ def _inspect_application(
     bootstrap run in this child, before any worker starts. The child's stderr
     is relayed line by line as it arrives, so a slow import shows its progress
     and a failure keeps its message. It gets this process's ``sys.path``,
-    which is how it finds the package the CLI made importable. A failed
+    which is how it finds the package the CLI made importable. It ends with
+    this process, on SIGTERM too. A failed
     bootstrap exits with the child's code, and a child that exits 0 without
     its report, as after ``sys.exit()`` in a module's import code, with 1.
     """
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
-    with tempfile.TemporaryDirectory() as scratch:
+    with _unwinding_on_sigterm(), tempfile.TemporaryDirectory() as scratch:
         out = Path(scratch) / "modules.json"
         command = [
             sys.executable,
@@ -503,7 +526,7 @@ def _validate_topology(topology: str) -> None:
     """
     if topology not in _TOPOLOGIES:
         typer.echo(
-            f"invalid --topology {topology!r}: expected 'single' or 'processes'",
+            f"error: invalid --topology {topology!r}: expected 'single' or 'processes'",
             err=True,
         )
         raise typer.Exit(code=1)
@@ -514,7 +537,7 @@ def _validate_ports(port: int, worker_port_base: int | None) -> None:
     uvicorn logs) and ``--worker-port-base``, when given, a TCP port."""
     for flag, value, lowest in (("--port", port, 0), ("--worker-port-base", worker_port_base, 1)):
         if value is not None and not lowest <= value <= 65535:
-            typer.echo(f"{flag} must be from {lowest} to 65535, got {value}", err=True)
+            typer.echo(f"error: {flag} must be from {lowest} to 65535, got {value}", err=True)
             raise typer.Exit(code=1)
 
 
@@ -545,7 +568,7 @@ def _configure_cli_logging(log_level: str) -> str:
     level = log_level.strip().lower()
     if level not in _LOG_LEVELS:
         typer.echo(
-            f"invalid --log-level {log_level!r}: expected one of {', '.join(_LOG_LEVELS)}",
+            f"error: invalid --log-level {log_level!r}: expected one of {', '.join(_LOG_LEVELS)}",
             err=True,
         )
         raise typer.Exit(code=1)
@@ -561,10 +584,67 @@ def _validate_app_module(app_module: str) -> None:
     """Reject empty app-module arguments with a clean CLI error."""
     if not app_module.strip():
         typer.echo(
-            f"invalid app module {app_module!r}: expected 'package.module:app'",
+            f"error: invalid app module {app_module!r}: expected 'package.module:app'",
             err=True,
         )
         raise typer.Exit(code=1)
+
+
+@contextmanager
+def _modulith_errors_only() -> Iterator[None]:
+    """Keep modulith's lines below ERROR out of the log while this process
+    resolves the configuration: the one that runs the application resolves it
+    again, and logs them."""
+    modulith_logger = logging.getLogger("modulith")
+    previous_level = modulith_logger.level
+    modulith_logger.setLevel(logging.ERROR)
+    try:
+        yield
+    finally:
+        modulith_logger.setLevel(previous_level)
+
+
+def _configured_topology() -> str:
+    """The configured topology, exiting 1 on an invalid configuration."""
+    try:
+        with _modulith_errors_only():
+            return load_configuration().topology
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _check_single_process_launch(app_module: str, host: str, port: int) -> None:
+    """Exit 1 for what uvicorn reports without a way out: an app argument with
+    no attribute, on which its reloader waits for ever, and a busy port."""
+    from .supervisor import _port_in_use_error, _proxy_port_in_use
+
+    module, _, attribute = app_module.partition(":")
+    if not module or not attribute:
+        example = f"{_package_from_app_module(app_module) or 'package'}.main:app"
+        typer.echo(
+            f"error: invalid app module {app_module!r}: expected 'package.module:app', "
+            f"such as {example!r}",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    if _proxy_port_in_use(host, port):
+        typer.echo(f"error: {_port_in_use_error(port)}", err=True)
+        raise typer.Exit(code=1)
+
+
+def _app_dir_from_below(app_module: str) -> str | None:
+    """The folder of the pyproject.toml above when the app is there and not in
+    the working directory, the only place uvicorn looks."""
+    pyproject = _find_pyproject()
+    top = _package_from_app_module(app_module)
+
+    def holds_app(folder: Path) -> bool:
+        return (folder / top).is_dir() or (folder / f"{top}.py").is_file()
+
+    if pyproject is None or holds_app(Path.cwd()) or not holds_app(pyproject.parent):
+        return None
+    return str(pyproject.parent)
 
 
 _DURATION_RE = re.compile(r"^(\d+)([dhms])$")
@@ -977,13 +1057,7 @@ def _run_process_topology(
     # guaranteed a package (explicit, or derived from app_module), so the
     # package-detection probe in _bootstrap_or_exit would re-read pyproject
     # and re-sweep the environment only to reach the same answer.
-    #
-    # The subprocess logs this configuration and its bootstrap, so below ERROR
-    # this process would only repeat those lines.
-    modulith_logger = logging.getLogger("modulith")
-    previous_level = modulith_logger.level
-    modulith_logger.setLevel(logging.ERROR)
-    try:
+    with _modulith_errors_only():
         package = _configure_process_runtime(app_module)
         names, consumers = _inspect_application(
             package,
@@ -996,8 +1070,6 @@ def _run_process_topology(
         # would import every module into the process that outlives them all.
         _runtime.configure(auto_discover=False)
         rt = _ensure_bootstrapped_or_exit()
-    finally:
-        modulith_logger.setLevel(previous_level)
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
 
@@ -1407,7 +1479,7 @@ def skill_install(
 
 @app.command()
 def dev(
-    app_module: str = typer.Argument(..., help="ASGI app, e.g. 'myapp:app'"),
+    app_module: str = typer.Argument(..., help="ASGI app, e.g. 'myapp.main:app'"),
     topology: str | None = typer.Option(
         None, help=r"single | processes (default: \[tool.modulith] topology, else single)"
     ),
@@ -1439,7 +1511,7 @@ def dev(
     per module behind a routing proxy on `(host, port)`. `--isolate
     MODULE` also selects this path but restricts it to MODULE only — every
     other discovered module is not started, and its routes 404 through the
-    proxy. (`--reload` does not apply to the process topology.)
+    proxy. The process topology does not reload: restart it to run your edits.
 
     `--log-level` sets this process's root log level and is passed on to
     uvicorn (and, under the process topology, to every worker subprocess), so
@@ -1451,16 +1523,18 @@ def dev(
     """
     _validate_ports(port, worker_port_base)
     if topology is None:
-        try:
-            topology = load_configuration().topology
-        except ConfigurationError as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(code=1) from None
+        topology = _configured_topology()
     _validate_topology(topology)
     _validate_app_module(app_module)
     level = _configure_cli_logging(log_level)
     if topology == "processes" or isolate is not None:
         os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
+        if reload:
+            typer.echo(
+                "modulith dev: the process topology does not reload on file changes; "
+                "restart it to run your edits",
+                err=True,
+            )
         _run_process_topology(
             app_module=app_module,
             workers_json=None,
@@ -1474,6 +1548,7 @@ def dev(
         return
 
     _warn_process_only_flags({"--worker-port-base": worker_port_base})
+    _check_single_process_launch(app_module, host, port)
     # Keep the marker across uvicorn's reload child for single-process dev.
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
     # The exec'd app resolves its own configuration; without this a
@@ -1481,8 +1556,13 @@ def dev(
     os.environ["MODULITH_TOPOLOGY"] = "single"
     _echo_dev_verify_warnings(app_module)
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
+    app_dir = _app_dir_from_below(app_module)
+    if app_dir is not None:
+        argv += ["--app-dir", app_dir]
     if reload:
         argv.append("--reload")
+        if app_dir is not None:
+            argv += ["--reload-dir", app_dir]
     typer.echo(
         f"modulith dev → {app_module} on http://{host}:{port} (reload={'on' if reload else 'off'})"
     )
@@ -1496,7 +1576,7 @@ def dev(
 
 @app.command()
 def run(
-    app_module: str = typer.Argument(...),
+    app_module: str = typer.Argument(..., help="ASGI app, e.g. 'myapp.main:app'"),
     topology: str | None = typer.Option(
         None, help=r"single | processes (default: \[tool.modulith] topology, else single)"
     ),
@@ -1542,11 +1622,7 @@ def run(
     """
     _validate_ports(port, worker_port_base)
     if topology is None:
-        try:
-            topology = load_configuration().topology
-        except ConfigurationError as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(code=1) from None
+        topology = _configured_topology()
     _validate_topology(topology)
     _validate_app_module(app_module)
     level = _configure_cli_logging(log_level)
@@ -1567,9 +1643,13 @@ def run(
     if workers:
         _parse_workers_json(workers)
     _warn_process_only_flags({"--workers": workers, "--worker-port-base": worker_port_base})
+    _check_single_process_launch(app_module, host, port)
     # As in dev: the exec'd app must run the topology this launcher chose.
     os.environ["MODULITH_TOPOLOGY"] = "single"
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
+    app_dir = _app_dir_from_below(app_module)
+    if app_dir is not None:
+        argv += ["--app-dir", app_dir]
     typer.echo(f"modulith run → {app_module} on http://{host}:{port}")
     _exec_uvicorn(argv)
 
@@ -1603,7 +1683,7 @@ def verify(
     # Argument validation precedes bootstrap: a typo'd mode would otherwise
     # fall through to strict semantics, ignoring the baseline.
     if mode not in ("strict", "ratchet"):
-        typer.echo(f"invalid --mode {mode!r}: expected 'strict' or 'ratchet'", err=True)
+        typer.echo(f"error: invalid --mode {mode!r}: expected 'strict' or 'ratchet'", err=True)
         raise typer.Exit(code=1)
 
     rt = _bootstrap_or_exit(inspection=True)
@@ -1929,17 +2009,30 @@ def k8s_manifest(
     One Deployment + Service per module discovered in the process-per-module
     topology, plus a single Ingress fanning out `/<module>` paths to each
     module's Service. The broker connection URL is never embedded in the
-    manifest — see the generated header comment for the `kubectl create
-    secret` commands to run once per cluster/namespace. Exits 1 without
-    writing when the --output file already exists, unless --force is passed.
+    manifest, nor needed to generate it — see the generated header comment for
+    the `kubectl create secret` commands to run once per cluster/namespace.
+    Exits 1 without writing when the --output file already exists, unless
+    --force is passed.
     """
     from . import k8s
 
     to_stdout = str(output) == "-"
     if not to_stdout and output.is_file() and not force:
         _exit_output_exists(output)
-    _runtime.configure(topology="processes")
-    rt = _bootstrap_or_exit()
+    url_in_secret = _broker_url_in_secret.set(True)
+    try:
+        load_configuration(topology="processes")
+    except ConfigurationError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    finally:
+        _broker_url_in_secret.reset(url_in_secret)
+    # Off once checked: the database broker refuses production without a URL
+    # too, and the manifest does not carry the setting.
+    _runtime.configure(topology="processes", production=False)
+    # An import that prints must not land in the manifest on stdout.
+    with redirect_stdout(sys.stderr):
+        rt = _bootstrap_or_exit()
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
 
@@ -2029,14 +2122,26 @@ def _project_version() -> str | None:
     return str(version) if version else None
 
 
+def _holds_openapi_document(path: Path) -> bool:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(document, dict) and "openapi" in document
+
+
 @app.command()
 def openapi(
-    output: Path = typer.Option(Path("openapi.json"), help="Where to write the merged spec"),
+    output: Path = typer.Option(
+        Path("openapi.json"), help="Where to write the merged spec, or '-' for stdout"
+    ),
     title: str | None = typer.Option(None, help="Spec title (default: the app package name)"),
     api_version: str | None = typer.Option(
-        None, help="Spec version (default: [project].version, else 0.0.0)"
+        None, help=r"Spec version (default: \[project].version, else 0.0.0)"
     ),
-    force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
+    force: bool = typer.Option(
+        False, "--force", help="Overwrite an --output file that holds no OpenAPI document"
+    ),
 ) -> None:
     """Aggregate every module's OpenAPI document into one build-time spec.
 
@@ -2046,13 +2151,17 @@ def openapi(
     offline: importing each module, generating its document in isolation,
     and merging them (schema names prefixed per module to avoid collisions)
     into one JSON file suitable for a gateway, an API portal, or
-    client-generation tooling. Exits 1 without writing when the --output
-    file already exists, unless --force is passed.
+    client-generation tooling. An --output file that holds an OpenAPI
+    document is replaced; for any other existing file it exits 1 without
+    writing, unless --force is passed.
     """
     from . import openapi as openapi_module
 
-    if output.is_file() and not force:
-        _exit_output_exists(output)
+    to_stdout = str(output) == "-"
+    if not to_stdout and output.is_file() and not force:
+        force = _holds_openapi_document(output)
+        if not force:
+            _exit_output_exists(output)
 
     try:
         from fastapi.openapi.models import OpenAPI as FastAPIOpenAPI
@@ -2065,21 +2174,22 @@ def openapi(
         )
         raise typer.Exit(code=1) from None
 
-    rt = _bootstrap_or_exit()
-    cfg = rt.config
-    assert cfg is not None  # ensure_bootstrapped guarantees this
-
     docs: dict[str, dict[str, Any]] = {}
     skipped: list[str] = []
-    for info in sorted(rt.modules, key=lambda m: m.name):
-        if info.name == cfg.contracts_module:
-            continue
-        module = importlib.import_module(info.package)
-        doc = openapi_module.build_module_openapi(info.name, module)
-        if doc is None:
-            skipped.append(info.name)
-            continue
-        docs[info.name] = doc
+    # An import that prints must not land in the document on stdout.
+    with redirect_stdout(sys.stderr):
+        rt = _bootstrap_or_exit()
+        cfg = rt.config
+        assert cfg is not None  # ensure_bootstrapped guarantees this
+        for info in sorted(rt.modules, key=lambda m: m.name):
+            if info.name == cfg.contracts_module:
+                continue
+            module = importlib.import_module(info.package)
+            doc = openapi_module.build_module_openapi(info.name, module)
+            if doc is None:
+                skipped.append(info.name)
+                continue
+            docs[info.name] = doc
 
     if not docs:
         typer.echo("error: no module exposes a router — nothing to document", err=True)
@@ -2101,11 +2211,14 @@ def openapi(
         typer.echo(f"error: could not merge OpenAPI documents: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    _write_output(output, json.dumps(merged, indent=2) + "\n", force=force, what="OpenAPI document")
-
-    typer.echo(f"wrote OpenAPI for {len(docs)} module(s) to {output}")
+    text = json.dumps(merged, indent=2) + "\n"
+    if to_stdout:
+        typer.echo(text, nl=False)
+    else:
+        _write_output(output, text, force=force, what="OpenAPI document")
+        typer.echo(f"wrote OpenAPI for {len(docs)} module(s) to {output}")
     if skipped:
-        typer.echo(f"skipped (no router): {', '.join(skipped)}")
+        typer.echo(f"skipped (no router): {', '.join(skipped)}", err=to_stdout)
 
 
 # ---------------------------------------------------------------------------

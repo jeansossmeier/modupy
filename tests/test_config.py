@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import tomllib
@@ -291,6 +292,35 @@ def test_default_broker_warning_fires_only_on_defaulted_path(caplog) -> None:
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="modulith.config"):
         load_configuration(topology="processes", broker="database")
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("source", ["option", "environment", "default"])
+def test_default_broker_warning_names_the_directory_the_broker_uses(
+    tmp_path: Path, monkeypatch, caplog, source: str
+) -> None:
+    """It named a "private per-user state directory" even with state_dir set."""
+    from modulith.adapters._state_path import default_state_directory
+
+    options = {"state_dir": "/srv/option"} if source != "default" else {}
+    if source == "environment":
+        monkeypatch.setenv("MODULITH_BROKER_STATE_DIR", "/srv/environment")
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        load_configuration(topology="processes", package="shop", broker_options=options)
+
+    [record] = caplog.records
+    expected = default_state_directory("shop") if source == "default" else f"/srv/{source}"
+    assert f"in {expected}," in record.getMessage()
+
+
+def test_a_supervised_worker_does_not_repeat_the_default_broker_warning(
+    monkeypatch, caplog
+) -> None:
+    """modulith run prints it before it starts a worker; each worker said it again."""
+    monkeypatch.setenv("MODULITH_SUPERVISOR_PID", str(os.getppid()))
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        assert load_configuration(topology="processes").broker == "shm"
+
     assert caplog.records == []
 
 
@@ -1451,8 +1481,22 @@ def test_scalar_and_subtable_outbox_collision_is_loud(tmp_path: Path) -> None:
         "[tool.modulith.outbox]\n"
         'completion_mode = "immediate"\n'
     )
-    with pytest.raises(ConfigurationError, match=r"pyproject\.toml"):
+    with pytest.raises(ConfigurationError, match=r"pyproject\.toml") as exc_info:
         load_configuration()
+    assert "[tool.modulith.outbox_options]" in str(exc_info.value)
+
+
+def test_a_toml_error_about_anything_else_carries_no_note_about_outbox_keys(
+    tmp_path: Path,
+) -> None:
+    """A missing quote used to come with advice about the outbox subtable."""
+    (tmp_path / "pyproject.toml").write_text("[tool.modulith]\nbroker = redis-streams\n")
+    with pytest.raises(ConfigurationError) as exc_info:
+        load_configuration()
+
+    message = str(exc_info.value)
+    assert message.endswith("Invalid value (at line 2, column 10)")
+    assert "outbox" not in message
 
 
 def test_broker_and_broker_options_subtables_together_raise(tmp_path: Path) -> None:
@@ -1750,8 +1794,58 @@ def test_configure_broker_options_are_checked_against_the_broker_pyproject_names
     through configure() must not slip it past the broker pyproject.toml names."""
     (tmp_path / "pyproject.toml").write_text('[tool.modulith]\nbroker = "database"\n')
 
-    with pytest.raises(ConfigurationError, match=r"for broker='database': \['hint_path'\]"):
-        load_configuration(broker_options={"url": "sqlite+aiosqlite:///b.db", "hint_path": "/x"})
+    with pytest.raises(ConfigurationError, match=r"for broker='database': \['pool_sze'\]"):
+        load_configuration(broker_options={"url": "sqlite+aiosqlite:///b.db", "pool_sze": 5})
+
+
+def test_an_option_of_another_builtin_broker_is_ignored_with_one_warning(
+    tmp_path: Path, caplog
+) -> None:
+    """The README sets state_dir for the default broker and then swaps in Redis,
+    so refusing every key Redis does not read stopped that app from starting."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\nbroker = "redis-streams"\n\n[tool.modulith.broker_options]\n'
+        'state_dir = "/srv/state"\nshm_capacity = 64\nstream_prefix = "app"\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        cfg = load_configuration()
+        load_configuration()
+
+    assert cfg.broker == "redis-streams"
+    [message] = [record.getMessage() for record in caplog.records]
+    assert "broker='redis-streams' ignores" in message
+    assert "'shm_capacity' (shm)" in message
+    assert "'state_dir' (database, shm)" in message
+    assert "stream_prefix" not in message
+
+
+@pytest.mark.parametrize("named", ["", 'broker = "redis-streams"\n'])
+def test_an_option_the_running_or_the_configured_broker_reads_is_not_reported(
+    tmp_path: Path, monkeypatch, caplog, named: str
+) -> None:
+    """One options table serves Redis in production and shm on a laptop."""
+    (tmp_path / "pyproject.toml").write_text(
+        f'[tool.modulith]\n{named}topology = "processes"\n\n[tool.modulith.broker_options]\n'
+        'state_dir = "/srv/state"\n' + ('stream_prefix = "app"\n' if named else "")
+    )
+    monkeypatch.setenv("MODULITH_BROKER", "shm")
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
+        assert load_configuration().broker == "shm"
+
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    ("broker", "typo"),
+    [("redis-streams", "poll_intervl_ms"), ("shm", "max_stream_lenn")],
+)
+def test_a_typo_of_another_broker_s_option_suggests_no_other_setting(
+    broker: str, typo: str
+) -> None:
+    """poll_block_ms was suggested for poll_interval_ms, a different setting."""
+    with pytest.raises(ConfigurationError, match=typo) as caught:
+        load_configuration(broker=broker, broker_options={typo: 50})
+    assert "Did you mean" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -1819,6 +1913,8 @@ def test_a_broker_env_typo_is_rejected_unless_the_supervisor_is_the_parent(
         ({"broker": "database"}, "MODULITH_BROKER_KAFKA_TOPIC", "events"),
         # Redis reads poll_block_ms from broker_options only, under any spelling
         ({"broker": "redis-streams"}, "MODULITH_BROKER_POLL_BLOCK_MSS", "50"),
+        # a typo of another broker's option is as harmless as the option itself
+        ({"broker": "shm"}, "MODULITH_BROKER_MAX_STREAM_LENN", "50"),
         # blank counts as unset
         ({"broker": "database"}, "MODULITH_BROKER_URLL", " "),
     ],
@@ -2655,6 +2751,19 @@ def _planted_project(root: Path) -> Path:
     return workdir
 
 
+def _fake_owners(monkeypatch, owners: dict[Path, tuple[int, int]]) -> None:
+    """Report each path as owned by its uid and gid; chown would need root."""
+    real_lstat = Path.lstat
+
+    def lstat(path: Path) -> os.stat_result:
+        info = real_lstat(path)
+        if path not in owners:
+            return info
+        return os.stat_result((*info[:4], *owners[path], *info[6:10]))
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_a_world_writable_ancestor_pyproject_is_refused(tmp_path: Path, monkeypatch) -> None:
     """Anyone could have written it, so the package it names is never imported."""
@@ -2674,12 +2783,15 @@ def test_a_world_writable_ancestor_pyproject_is_refused(tmp_path: Path, monkeypa
 def test_an_ancestor_pyproject_owned_by_another_user_is_refused(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Above a directory of the current user's own."""
     if os.geteuid() == 0:
         pytest.skip("the files this test writes are root's, which pass for every user")
     workdir = _planted_project(tmp_path)
     monkeypatch.chdir(workdir)
     # Seen from another account, the file this test wrote is foreign.
-    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+    me = os.getuid() + 1
+    _fake_owners(monkeypatch, {workdir: (me, me)})
+    monkeypatch.setattr(os, "geteuid", lambda: me)
 
     with pytest.raises(ConfigurationError, match="not the current user"):
         load_configuration()
@@ -2691,13 +2803,14 @@ def test_an_ancestor_pyproject_owned_by_another_user_is_refused(
 def test_root_refuses_an_ancestor_pyproject_another_user_owns_saying_what_to_do(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Docker's default user in a subdirectory of a bind-mounted project: root
-    gets no exemption, as for the broker state directory, because the files'
-    owner could otherwise choose the code root runs."""
+    """Root in a directory of its own inside another user's project gets no
+    exemption, as for the broker state directory: the files' owner could
+    otherwise choose the code root runs."""
     if os.getuid() == 0:
         pytest.skip("the files this test writes must belong to a user other than root")
     workdir = _planted_project(tmp_path)
     monkeypatch.chdir(workdir)
+    _fake_owners(monkeypatch, {workdir: (0, 0)})
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     owner = (tmp_path / "pyproject.toml").stat()
 
@@ -2710,6 +2823,38 @@ def test_root_refuses_an_ancestor_pyproject_another_user_owns_saying_what_to_do(
         message
     )
     assert not (tmp_path / "EXECUTED").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
+@pytest.mark.parametrize("through", ["file", "symlink", "group", "ACL"])
+def test_the_working_directory_s_owner_may_own_the_ancestor_pyproject(
+    through: str, tmp_path: Path, monkeypatch
+) -> None:
+    """Docker's default user in a subdirectory of a bind-mounted project: the
+    files' owner owns the directory modulith runs in too, and so already
+    chooses the code root runs."""
+    if os.getuid() == 0:
+        pytest.skip("the files this test writes must belong to a user other than root")
+    project = tmp_path / "project"
+    project.mkdir()
+    workdir = _planted_project(project)
+    pyproject = project / "pyproject.toml"
+    if through == "symlink":
+        pyproject.rename(project / "real.toml")
+        pyproject.symlink_to(project / "real.toml")
+    elif through == "group":
+        # The umask 002 layout, seen from root's own group.
+        for path in (project, workdir):
+            path.chmod(0o775)
+        pyproject.chmod(0o664)
+    elif through == "ACL":
+        _grant_write_by_acl(project, os.getuid())
+    monkeypatch.chdir(workdir)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    if through == "group":
+        monkeypatch.setattr(os, "getegid", lambda: 0)
+
+    assert load_configuration().package == "planted"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file ownership")
@@ -2779,12 +2924,62 @@ def test_an_ancestor_pyproject_writable_by_the_user_s_own_group_still_applies(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+@pytest.mark.parametrize(
+    ("workdir_mode", "refused"),
+    [
+        pytest.param(0o777, False, id="ci-clone-or-mounted-drive"),
+        pytest.param(0o1777, True, id="sticky-like-tmp"),
+        pytest.param(0o755, True, id="private"),
+    ],
+)
+def test_an_ancestor_every_user_may_write_is_refused_unless_the_workdir_is_as_open(
+    workdir_mode: int, refused: bool, tmp_path: Path, monkeypatch
+) -> None:
+    """A GitLab CI clone, or a drive mounted without metadata, gives every
+    user every file, the code in the working directory included. The sticky
+    bit protects that code from all but its owner."""
+    project = tmp_path / "project"
+    project.mkdir()
+    workdir = _planted_project(project)
+    (project / "pyproject.toml").chmod(0o666)
+    project.chmod(0o777)
+    workdir.chmod(workdir_mode)
+    monkeypatch.chdir(workdir)
+
+    if refused:
+        with pytest.raises(ConfigurationError, match="writable by every user"):
+            load_configuration()
+    else:
+        assert load_configuration().package == "planted"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_a_group_that_may_write_the_workdir_may_write_the_ancestor_pyproject(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workdir = _planted_project(tmp_path)
+    (tmp_path / "pyproject.toml").chmod(0o664)
+    workdir.chmod(0o775)
+    monkeypatch.chdir(workdir)
+    # Seen from a process whose group is another, the files' group is shared.
+    monkeypatch.setattr(os, "getegid", lambda: os.getgid() + 1)
+
+    assert load_configuration().package == "planted"
+
+    # The sticky bit leaves the group no way to replace the workdir's own code.
+    workdir.chmod(0o1775)
+    with pytest.raises(ConfigurationError, match="writable by the users of group"):
+        load_configuration()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_an_ancestor_pyproject_writable_by_another_group_is_refused(
     tmp_path: Path, monkeypatch
 ) -> None:
     """As for the broker state directory: the members of a shared group such
     as docker could rewrite it."""
     workdir = _planted_project(tmp_path)
+    workdir.chmod(0o755)
     (tmp_path / "pyproject.toml").chmod(0o664)
     monkeypatch.chdir(workdir)
     # Seen from a process whose group is another, the file's group is shared.
@@ -2859,14 +3054,7 @@ def test_a_symlink_in_the_middle_of_the_chain_is_checked_like_the_first(
     link = tmp_path / "pyproject.toml"
     link.symlink_to(middle)
     foreign = os.getuid() + 1
-    real_lstat = Path.lstat
-
-    def lstat(path: Path) -> os.stat_result:
-        # The middle link as another account owns it; chown -h would need root.
-        info = real_lstat(path)
-        return os.stat_result((*info[:4], foreign, *info[5:10])) if path == middle else info
-
-    monkeypatch.setattr(Path, "lstat", lstat)
+    _fake_owners(monkeypatch, {middle: (foreign, foreign)})
 
     with pytest.raises(ConfigurationError) as excinfo:
         _reject_untrusted_pyproject(link, os.stat(link))
@@ -2937,13 +3125,14 @@ def test_an_ancestor_pyproject_another_user_may_write_through_an_acl_is_refused(
 def test_root_is_not_told_to_take_a_file_over_when_its_directory_would_still_be_refused(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """In a subdirectory of a project another user owns, a root-owned file
+    """In root's subdirectory of a project another user owns, a root-owned file
     would still be refused for the directory that user owns, so the only
     remedy offered is running modulith as that user."""
     if os.getuid() == 0:
         pytest.skip("the files this test writes must belong to a user other than root")
     workdir = _planted_project(tmp_path)
     monkeypatch.chdir(workdir)
+    _fake_owners(monkeypatch, {workdir: (0, 0)})
     monkeypatch.setattr(os, "geteuid", lambda: 0)
 
     with pytest.raises(ConfigurationError) as excinfo:
@@ -2965,6 +3154,7 @@ def test_root_s_advice_for_a_file_every_user_may_write_also_says_to_chmod_it(
     pyproject = tmp_path / "pyproject.toml"
     pyproject.chmod(0o666)
     monkeypatch.chdir(workdir)
+    _fake_owners(monkeypatch, {workdir: (0, 0)})
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     owner = pyproject.stat()
 
@@ -2994,7 +3184,9 @@ def test_the_ownership_advice_names_every_symlink_file_and_directory_to_take_ove
     (project / "pyproject.toml").rename(target)
     (project / "pyproject.toml").symlink_to(target)
     monkeypatch.chdir(workdir)
-    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+    me = os.getuid() + 1
+    _fake_owners(monkeypatch, {workdir: (me, me)})
+    monkeypatch.setattr(os, "geteuid", lambda: me)
 
     with pytest.raises(ConfigurationError) as excinfo:
         load_configuration()
@@ -3024,6 +3216,7 @@ def test_root_s_advice_to_run_as_the_owner_checks_group_write_in_that_owner_s_gr
     tmp_path.chmod(0o775)
     monkeypatch.chdir(workdir)
     # Root, in the directory's group.
+    _fake_owners(monkeypatch, {workdir: (0, 0)})
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(os, "getegid", lambda: shared)
     owner = pyproject.stat()
@@ -3063,6 +3256,7 @@ def test_root_s_advice_to_run_as_the_owner_checks_acl_entries_for_that_owner(
     _grant_write_by_acl(tmp_path, shared, "g")
     monkeypatch.chdir(workdir)
     # Root, in the group the entry names.
+    _fake_owners(monkeypatch, {workdir: (0, 0)})
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(os, "getegid", lambda: shared)
     owner = pyproject.stat()
@@ -3099,24 +3293,18 @@ def test_root_is_never_told_to_own_another_user_s_directory(
     link = tmp_path / "pyproject.toml"
     link.symlink_to(target)
     mine, my_group, theirs = os.getuid(), os.getgid(), os.getuid() + 1
-    owners = {other: (theirs, theirs), target: (theirs, theirs)}
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    owners = {other: (theirs, theirs), target: (theirs, theirs), workdir: (0, 0)}
     if top_owner == "root":
         owners[tmp_path] = (0, 0)
-    real_lstat = Path.lstat
-
-    def lstat(path: Path) -> os.stat_result:
-        # As the accounts in ``owners`` own them; chown would need root.
-        info = real_lstat(path)
-        if path not in owners:
-            return info
-        return os.stat_result((*info[:4], *owners[path], *info[6:10]))
-
-    monkeypatch.setattr(Path, "lstat", lstat)
+    _fake_owners(monkeypatch, owners)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(os, "getegid", lambda: 0)
 
     with pytest.raises(ConfigurationError) as excinfo:
-        _reject_untrusted_pyproject(link, lstat(target))
+        _reject_untrusted_pyproject(link, target.lstat())
 
     message = str(excinfo.value)
     assert "make root own" not in message
@@ -3136,7 +3324,7 @@ def test_root_is_never_told_to_own_another_user_s_directory(
     ) in message
     monkeypatch.setattr(os, "geteuid", lambda: runner[0])
     monkeypatch.setattr(os, "getegid", lambda: runner[1])
-    _reject_untrusted_pyproject(link, lstat(target))
+    _reject_untrusted_pyproject(link, target.lstat())
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")

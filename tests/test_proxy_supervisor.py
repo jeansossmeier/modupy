@@ -1253,6 +1253,9 @@ async def test_proxy_server_trusts_forwarded_headers_only_from_forwarded_allow_i
     async def whoami(request: Request) -> list[str]:
         return [request.headers["x-forwarded-for"], request.headers["x-forwarded-proto"]]
 
+    @worker.get("/orders/items/")
+    async def items() -> None: ...
+
     worker_port, proxy_port = _free_port(), _free_port()
     worker_server, worker_task = await _serve(worker, worker_port, "h11")
     proxy_app = create_proxy_app([RoutingRule("/orders", f"http://127.0.0.1:{worker_port}")])
@@ -1268,16 +1271,18 @@ async def test_proxy_server_trusts_forwarded_headers_only_from_forwarded_allow_i
                     assert not proxy_task.done(), f"proxy died: {proxy_task.exception()!r}"
                     assert time.monotonic() < deadline, "the proxy never became reachable"
                     await asyncio.sleep(0.05)
-            resp = await client.get(
-                "/orders/whoami",
-                headers={"x-forwarded-for": "6.6.6.6", "x-forwarded-proto": "https"},
-            )
+            forwarded = {"x-forwarded-for": "6.6.6.6", "x-forwarded-proto": "https"}
+            resp = await client.get("/orders/whoami", headers=forwarded)
+            redirect = await client.get("/orders/items", headers=forwarded)
     finally:
         proxy_task.cancel()
         worker_server.should_exit = True
         await asyncio.gather(proxy_task, worker_task, return_exceptions=True)
 
     assert tuple(resp.json()) == worker_sees
+    # Starlette builds its trailing-slash redirect on the scheme it was told, so
+    # behind a TLS ingress the worker names itself https://127.0.0.1:<port>.
+    assert redirect.headers["location"] == "/orders/items/"
 
 
 # ---------------------------------------------------------------------------

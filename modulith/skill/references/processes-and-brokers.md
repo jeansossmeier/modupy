@@ -53,9 +53,10 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 - **One worker per module**, each a uvicorn process on `127.0.0.1`, on consecutive ports from `worker_port_base` in alphabetical module order. The contracts module gets no worker.
 - **A worker serves one thing over HTTP:** its module package's `router` attribute, mounted under `/<module>`. A module without a `router` (listener-only, like `payments`) still runs its listeners.
 - **The proxy** forwards `/<module>/...` unchanged to that module's worker and spreads requests across its replicas. Any other path answers `404 {"detail":"no worker route for '/docs'"}`. It forwards HTTP only, not WebSockets, and refuses a request body over 10 MiB with 413 (`MODULITH_PROXY_MAX_BODY_BYTES` raises the cap).
+- **Links:** in a worker `request.url_for(...)` and `request.base_url` give the worker's address, `http://127.0.0.1:9002/...`. The proxy corrects redirects (`Location`), not bodies or other headers. Return `request.url_for(...).path`, or put a public base URL from your settings in front of it.
 - **API docs** are per module, on the public port: `/<module>/docs`, `/<module>/redoc`, `/<module>/openapi.json`. `/docs` is a 404.
 - **Crashes:** the supervisor restarts a crashed worker after 1, 2, 4, 8, then 16 seconds (`worker orders exited with code 1; restarting in 2.0s`). After six crashes in a row it stops: `worker orders crashed 6 times in a row with no healthy run in between (last exit code 1) — giving up; not respawning.` A run of 60 seconds resets the count. Meanwhile the proxy answers `502 {"detail":"backend unreachable"}` for that module.
-- **Logs:** the supervisor prints every worker line with the worker's name in front, such as `[orders]`.
+- **Logs:** the supervisor prints every worker line with its level and the worker's name in front: `ERROR:  [orders] ERROR:    myapp.orders: ...`. `--log-level` applies to your modules' own loggers too. `INFO:  ready, every worker is up: http://0.0.0.0:8000` comes last, once every worker answers.
 - **Stop:** SIGTERM to the main process stops the proxy, then every worker; a worker still alive after 30 seconds is killed.
 
 ## What never reaches a worker
@@ -69,7 +70,7 @@ A worker builds its own app from the module's `router`. Nothing your `main.py` a
 | exception handlers | not run: the exception becomes a 500 | raise `HTTPException` in the module |
 | the lifespan | not run | outbox: set `outbox_url` ([outbox.md](outbox.md)); other resources: create them when the module is imported, or on first use |
 | routes defined on `app` itself, a prefix other than `/<module>` | do not exist | a module's `router` |
-| `logging.basicConfig(...)` | not run: a worker prints only WARNING and above from your own loggers | configure logging where the module is imported |
+| `logging.basicConfig(...)` | not run: a worker prints your loggers at `--log-level`, in uvicorn's format | nowhere, or in `myapp/__init__.py` for a format of your own; start it with `%(levelname)s:`, which is where the supervisor reads the level |
 
 ```python
 # myapp/auth.py: a plain file beside the modules, importable from any of them
@@ -109,7 +110,7 @@ The warning is only a warning: the workers start and serve the routes without th
 
 Two more startup lines to act on:
 
-- `module 'orders' exposes no 'router' attribute — this worker serves no HTTP routes, so every request to /orders/... returns 404.` Expected for a listener-only module; otherwise re-export the router as above.
+- `module 'orders' exposes no 'router' attribute — this worker serves no HTTP routes, so every request to /orders/... returns 404.` Expected for a listener-only module, whose worker says it at INFO; otherwise, at WARNING, re-export the router as above.
 - `no module exposes a 'router' attribute (...)`: nothing is served at all.
 
 ## Replicas and `own_process`
@@ -137,7 +138,12 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
 ## How an event crosses processes
 
 1. **An event with no listener in the publishing process goes to the broker automatically.** `orders` publishes `OrderCreated`; only `payments` and `inventory` listen; nothing to mark.
-2. **An event the publishing module also listens to stays in that process, unless it is marked `@externalized`.** Without the mark, the other modules' listeners never run and nothing warns.
+2. **An event the publishing module also listens to stays in that process, unless it is marked `@externalized`.** Without the mark, the other modules' listeners never run. Startup warns when it can see the publish (`publish(OrderCreated(...))` in the module's code, an event the module defines, or its manifest's `publishes`), not when the event reaches `publish()` through a variable:
+
+   ```text
+   WARNING:  an event stays in the worker of the module that publishes it when that module also listens to it:
+     myapp.contracts.events.OrderCreated from orders never reaches inventory, payments
+   ```
 
    ```python
    # myapp/contracts/events.py
@@ -224,9 +230,9 @@ A listener that raises on a broker delivery is retried by the broker, independen
 What the supervisor's output shows:
 
 ```text
-WARNING:  [inventory] listener reserve failed for OrderCreated: RuntimeError: warehouse offline
-WARNING:  [inventory] dispatch failed for cold:1:1 (attempt 1) -- warehouse offline
-WARNING:  [inventory] delivery cold:1:5 of myapp.contracts.events.OrderCreated on myapp.contracts.events.OrderCreated for group modulith-inventory dead-lettered after 5 attempt(s): warehouse offline
+ERROR:  [inventory] ERROR:    modulith: listener reserve failed for OrderCreated: RuntimeError: warehouse offline
+WARNING:  [inventory] WARNING:  modulith.adapters.shm: dispatch failed for cold:1:1 (attempt 1) -- warehouse offline
+ERROR:  [inventory] ERROR:    modulith.adapters.shm: delivery cold:1:5 of myapp.contracts.events.OrderCreated on myapp.contracts.events.OrderCreated for group modulith-inventory dead-lettered after 5 attempt(s): warehouse offline
 ```
 
 ```bash

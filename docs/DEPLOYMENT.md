@@ -796,6 +796,9 @@ Unset, the proxy trusts these headers from no address, 127.0.0.1 included
 (uvicorn's own default trusts it), so a client reaching the proxy through an
 SSH tunnel or `kubectl port-forward` cannot spoof them either; an nginx on the
 same host that sets them needs `FORWARDED_ALLOW_IPS=127.0.0.1`.
+The first `X-Forwarded-For` or `X-Forwarded-Proto` that arrives from an address
+it does not trust logs one WARNING, `ignored X-Forwarded-For/X-Forwarded-Proto
+from <address>`, once per process: when that address is your ingress, add it.
 Do not set it to `*`: that takes the first address in `X-Forwarded-For`, which
 the client itself writes when the ingress appends to the header, as nginx's
 `$proxy_add_x_forwarded_for` does.
@@ -809,11 +812,19 @@ port, not the public one the client used; build public URLs from
 `X-Forwarded-Proto` and `X-Forwarded-Host`. A `Host` header whose port is not a number from 0 to 65535 gets `400`
 on every path, the actuator included, and no worker sees the request.
 
+**Links a module builds.** In a worker `request.url_for(...)`, `request.base_url` and `request.url` name the worker's own address, `http://127.0.0.1:9002/orders/ord-1`, not the public one as with one process. The proxy corrects a `Location` header, so redirects work; it leaves response bodies and other headers such as `Link` and `Content-Location` as the module wrote them. Send the path, which a client resolves against the address it called, in either topology:
+
+```python
+request.url_for("read_order", order_id=order_id).path  # "/orders/ord-1"
+```
+
+Where the link needs a host, in an email or a webhook, put your public base URL from your own settings in front of that path.
+
 **Request targets.** The proxy forwards the path to the matched module's worker without decoding it, so an encoded `%2F` stays one segment. httpx percent-encodes a few characters on the way out (`"`, `<`, `>`, `` ` ``, `{`, `}`), which leaves the decoded path unchanged. The proxy answers `400` for a request-target, as the server's HTTP parser presented it, that does not start with `/` or that contains a `.` or `..` path segment, literal or percent-encoded, and contacts no worker for it. It connects to each worker's loopback port directly and ignores `HTTP_PROXY`, `ALL_PROXY` and related proxy variables in its environment.
 
 **WebSockets.** The proxy forwards HTTP only: a WebSocket handshake gets `403`. A module with WebSocket routes needs the single-process setup.
 
-**Query strings in logs.** The `modulith.proxy` logger never logs query strings, and neither do the other lines that name a request target. On the proxy and on every worker, each uvicorn access line (`INFO`) keeps the client, method, path, HTTP version and status and drops the request target from its first `?` on, so a token passed as a query parameter does not reach the logs. A WebSocket handshake line (`"WebSocket …" [accepted]`, `403` or a rejection status) loses its query string the same way. The proxy forwards through httpx, whose `HTTP Request: GET <url> "HTTP/1.1 200 OK"` line (`INFO`, one per forwarded request and per readiness probe) also loses its query string, in the process that runs the proxy. A worker the generated Kubernetes manifests or the Dockerfile from `modulith extract` start gets the same filters, because the worker app installs them itself. Without `--topology processes`, `modulith run` and `modulith dev` start plain uvicorn on your own application and leave its logs as they are. `modulith run --log-level warning` switches all of these lines off, together with every other `INFO` line.
+**Query strings in logs.** The `modulith.proxy` logger never logs query strings, and neither do the other lines that name a request target. On the proxy and on every worker, each uvicorn access line (`INFO`) keeps the client, method, path, HTTP version and status and drops the request target from its first `?` on, so a token passed as a query parameter does not reach the logs. A WebSocket handshake line (`"WebSocket …" [accepted]`, `403` or a rejection status) loses its query string the same way. The proxy forwards through httpx, whose `HTTP Request: GET <url> "HTTP/1.1 200 OK"` line (one per forwarded request and per readiness probe, naming the worker that answered) shows only with `--log-level debug` and also loses its query string, in the process that runs the proxy. A worker the generated Kubernetes manifests or the Dockerfile from `modulith extract` start gets the same filters, because the worker app installs them itself. Without `--topology processes`, `modulith run` and `modulith dev` start plain uvicorn on your own application and leave its logs as they are. `modulith run --log-level warning` switches all of these lines off, together with every other `INFO` line.
 
 **Connection pool.** The proxy holds one upstream connection per in-flight request until the response has finished streaming, so long-polls, server-sent events and slow downloads each occupy one for their whole duration. Each worker replica has a pool of its own, bounded by `MODULITH_PROXY_MAX_CONNECTIONS` (default `1000`), so a worker that stops answering fills only its own pool and requests to the other workers still go through. A client that disconnects before the response starts frees its connection at once, without waiting for the worker. A request that finds every connection to its worker busy for 5 seconds gets `503` `{"detail": "proxy connection pool exhausted"}`; the worker is not marked down, and `/_modulith/health` and identity probes use a separate pool, so a full request pool cannot fail readiness. That probe pool holds 100 connections, or one per worker replica when the deployment runs more than 100, so a readiness poll never queues behind it; polls that overlap share one probe per worker, so a stalled worker holds one probe connection however often the orchestrator polls. The warning it logs names the pool that ran out, `request` or `health-probe`. Raise the bound for many concurrent long-lived requests to one worker, keeping the proxy's open-file limit (`ulimit -n`) above it times the number of worker replicas.
 
@@ -1258,12 +1269,13 @@ drop privileges.
 
 Run `modulith` commands in the directory that holds `pyproject.toml`, the
 `WORKDIR` below. From a subdirectory, the CLI uses a `pyproject.toml` above it
-only when the current user or root owns it and every symlink on the way to it,
-and no other user can write to it or to the directories holding it and those
-symlinks, by mode bits or a Linux POSIX ACL entry. A source tree bind-mounted
-from the host belongs to your host user, so a root container refuses it there:
-keep the working directory at the project root, or run the container as that
-user (`--user 1000:1000`).
+unless that file, or a symlink or directory on the way to it, is less protected
+than the subdirectory itself: owned by a user who is neither the current user,
+root nor the subdirectory's owner, or writable by someone who cannot write to
+the subdirectory. A source tree bind-mounted from the host works in a root
+container, because your host user owns the subdirectory too. It is refused in a
+directory the container's root created inside that tree: run the container as
+the tree's owner there (`--user 1000:1000`).
 
 ### Single-Process
 
@@ -1449,7 +1461,7 @@ mkdir -p k8s   # k8s-manifest does not create the output directory
 modulith k8s-manifest --output k8s/modulith.yaml --image myapp:1.0.0 --namespace prod
 ```
 
-An existing `--output` file is not replaced: the command exits 1 without writing unless you pass `--force`, as `modulith audit` does. Regenerating into the same file therefore needs `--force`.
+An existing `--output` file is not replaced: the command exits 1 without writing unless you pass `--force`, as `modulith audit` does. Regenerating into the same file therefore needs `--force`. The machine that runs the command needs no broker URL, even with `production = true`: the pods read it from a Secret.
 
 Each pod runs one worker, so the Ingress and the Services do the routing that the proxy does under `modulith run`.
 
@@ -1689,7 +1701,7 @@ open http://localhost:8000/inventory/docs         # a different worker, same pub
 
 A worker that several modules share (`own_process`) serves one schema covering all of them, under its first module's prefix only: `/billing/openapi.json` and `/billing/docs` for a worker hosting `billing` and `orders`, while `/orders/docs` answers 404.
 
-The same URLs answer on each worker's **internal** port (9001+ by default; `--worker-port-base N` on `modulith run` or `modulith dev`, `[tool.modulith] worker_port_base = N` or `MODULITH_WORKER_PORT_BASE=N` moves the range, and each module takes one consecutive port per replica, so a base and replica counts that run past port 65535 are refused at startup), which is where `kubectl port-forward` reaches them — note the module prefix is part of the path there too: `http://127.0.0.1:9001/orders/docs`, not `/docs`. Give each deployment sharing a host its own range: `modulith run` refuses a `--port` inside its worker range, and the proxy checks a worker's identity before its first request, again after the worker was marked down or foreign, and again after its worker process exits, whether or not the supervisor restarts it. A worker answering for another deployment is marked foreign and gets no requests; the proxy answers 503 when no worker of its own serves the module, and readiness reports the module as `foreign deployment`. Each identity probe is bounded (30 s in total and 64 KiB of body); past the deadline the request gets 504 and the worker is not marked down, so a slow but healthy worker is not turned away. With several replicas of a module, a request whose replica is down, foreign, or past that deadline moves to the next replica it has not tried, so the 502, 503 or 504 comes only once every replica was tried. A request is moved only when nothing of it was sent: a failure after the request went out (a read timeout, a dropped connection) answers 502 at once, so the request never reaches a second replica. Requests arriving while a worker's identity check is in flight wait on that one check instead of starting their own, so a stalled worker holds a single probe connection however many requests queue for it. The deployment token is a secret that no worker response contains. Each identity probe sends a fresh random nonce in an `x-modulith-nonce` header, and the worker answers `/health` with a `"proof"`: an HMAC-SHA256, keyed by the token, over the nonce, the module name and the port the probe arrived on (read from the connection, never from a header). The proxy accepts only the proof it computes itself for that worker's module and port, so a listener that echoes a token, relays the probe to another live worker, or replays an earlier answer is marked foreign. A process that cannot read the workers' environment cannot answer the challenge, which tells this deployment's workers from another deployment's and from a process that took over a dead worker's port. A verified port stays trusted until the worker exits, is marked down, or fails a later probe; the check does not authenticate each connection, and a process running as the same user as the workers can read the token from their environment. The proxy stores no upstream cookie: a `Set-Cookie` reaches only the client that made the request, and each client's own `Cookie` header is forwarded unchanged.
+The same URLs answer on each worker's **internal** port (9001+ by default; `--worker-port-base N` on `modulith run` or `modulith dev`, `[tool.modulith] worker_port_base = N` or `MODULITH_WORKER_PORT_BASE=N` moves the range, and each module takes one consecutive port per replica, so a base and replica counts that run past port 65535 are refused at startup, as is a port another program already listens on), which is where `kubectl port-forward` reaches them — note the module prefix is part of the path there too: `http://127.0.0.1:9001/orders/docs`, not `/docs`. Give each deployment sharing a host its own range: `modulith run` refuses a `--port` inside its worker range, and the proxy checks a worker's identity before its first request, again after the worker was marked down or foreign, and again after its worker process exits, whether or not the supervisor restarts it. A worker answering for another deployment is marked foreign and gets no requests; the proxy answers 503 when no worker of its own serves the module, and readiness reports the module as `foreign deployment`. Each identity probe is bounded (30 s in total and 64 KiB of body); past the deadline the request gets 504 and the worker is not marked down, so a slow but healthy worker is not turned away. With several replicas of a module, a request whose replica is down, foreign, or past that deadline moves to the next replica it has not tried, so the 502, 503 or 504 comes only once every replica was tried. A request is moved only when nothing of it was sent: a failure after the request went out (a read timeout, a dropped connection) answers 502 at once, so the request never reaches a second replica. Requests arriving while a worker's identity check is in flight wait on that one check instead of starting their own, so a stalled worker holds a single probe connection however many requests queue for it. The deployment token is a secret that no worker response contains. Each identity probe sends a fresh random nonce in an `x-modulith-nonce` header, and the worker answers `/health` with a `"proof"`: an HMAC-SHA256, keyed by the token, over the nonce, the module name and the port the probe arrived on (read from the connection, never from a header). The proxy accepts only the proof it computes itself for that worker's module and port, so a listener that echoes a token, relays the probe to another live worker, or replays an earlier answer is marked foreign. A process that cannot read the workers' environment cannot answer the challenge, which tells this deployment's workers from another deployment's and from a process that took over a dead worker's port. A verified port stays trusted until the worker exits, is marked down, or fails a later probe; the check does not authenticate each connection, and a process running as the same user as the workers can read the token from their environment. The proxy stores no upstream cookie: a `Set-Cookie` reaches only the client that made the request, and each client's own `Cookie` header is forwarded unchanged.
 
 Three consequences worth knowing:
 
@@ -1706,10 +1718,11 @@ are deduplicated, but incompatible paths, components, top-level metadata,
 schema-key collisions, and duplicate operation IDs fail generation rather than
 discarding a definition. Install `modupy[fastapi]`; without FastAPI the command
 exits with that actionable installation instruction. Options: `--output`
-(default `openapi.json`), `--title` (default: the app package name),
-`--api-version` (default: `[project].version`, else `0.0.0`), and `--force`
-(replace an existing `--output` file, which the command otherwise refuses to
-overwrite, exiting 1). Because generation
+(default `openapi.json`, `-` for stdout), `--title` (default: the app package
+name), `--api-version` (default: `[project].version`, else `0.0.0`), and
+`--force`. An `--output` file that already holds an OpenAPI document is
+regenerated in place; any other existing file is refused with exit 1 unless you
+pass `--force`. Because generation
 imports application modules, run it only against trusted source. Alternatively,
 keep a checked-in schema generated from the single-process app.
 
@@ -2087,10 +2100,13 @@ crash charges only the message that caused it. A crash in the moment between
 a read and that reset still charges the batch once. A charge logs a WARNING,
 and a dead letter, by reclaim or by a failed last attempt, logs an ERROR, both
 naming the message, event type, target and group.
-Under `modulith run --topology processes` that ERROR prints as `WARNING:`
-unless your package configures logging when it is imported
-(`logging.basicConfig()` in `myapp/__init__.py`), so match alerts on
-`dead-lettered after`, not on the level.
+Under `modulith run --topology processes` it prints as
+`ERROR:  [inventory] ERROR:    modulith.adapters.shm: delivery … dead-lettered after 5 attempt(s): …`:
+the supervisor repeats the level each worker line starts with. A package that
+configures logging itself (`logging.basicConfig()` in `myapp/__init__.py`)
+keeps its own format, so start that format with `%(levelname)s:`; the
+supervisor prints a line that starts with no level as WARNING from stderr and
+as INFO from stdout.
 Messages of another module hosted in the
 same worker are not covered: a crash charges whatever that worker was running,
 so give a module whose events can kill the process `own_process`. Several event types can
@@ -2280,7 +2296,7 @@ This path is why modupy exists: **every module is a potential microservice, but 
 - **Package initializers.** The output's initializers are empty, so `extract` refuses an `__init__.py` it would rewrite (the app's root, its dotted ancestors, a helper's parents) when it holds anything but a docstring, `pass` or a `from __future__ import ...` line, which is inert once the file is empty. Any other statement (`__version__ = ...`, logging setup, an import) exits 1 naming the file, and `--force` does not override it; move that behavior into the module or an explicit startup hook.
 - **First-party code in the import check.** First-party code is anything under the directory that holds the app's top-level package. Modules under the interpreter's prefixes, standard library, site-packages, `DLLs` (Windows extension modules) and `src` (pip VCS checkouts) directories are exempt, except that a directory containing that source tree exempts nothing: a virtualenv inside the project stays exempt, and a project inside a virtualenv is still checked (on Windows, `site.getsitepackages()` lists the virtualenv root itself). A package beside the app, such as a sibling library of the same repository, is exempt when its installed distribution is named in the source project's `[project].dependencies`: the extracted service installs it instead of copying it. Otherwise the refusal tells you to move that code into the module or a helper, or declare it as a dependency. On Windows, paths compare case-insensitively.
 - **Installed copies.** `extract` prints `source package: <directory>` first, so you see which copy it reads, and warns on stderr when that directory lies in the interpreter's site-packages or user site: it then copies the installed version, not your working tree. When the app resolves to an installed copy in the interpreter's site-packages or user site (a plain or `--user` `pip install`), only the app's own top-level package counts as first-party there, and other installed distributions stay exempt. A directory the app was installed into with `pip install --target` or `--prefix` and reached through `PYTHONPATH`, a `.pth` file or any other `sys.path` entry is not one of the interpreter's library directories, so everything in it counts as first-party: `extract` reports the app's dependencies installed there and exits 1.
-- **The generated `pyproject.toml`.** Dependencies come from the source project's `[project].dependencies` only. Every requirement except `modupy` is copied; a requirement counts as `modupy` by its normalized name, so `Modupy[otel]>=0.10` is replaced by one pinned `modupy[...]` requirement that keeps its extras, while `modupy-extras` and `modupy_tools` are copied. When the source's `[project].dynamic` lists `dependencies`, or it has a `[tool.poetry]` table, nothing from there is read: `extract` says so under "Extraction notes" in the generated README, and you add those dependencies by hand. `verify_disabled_rules` is carried: when the source sets `[tool.modulith.verify] disabled_rules` to a non-empty list, the generated file has the same table; when it is unset or empty, the file has none.
+- **The generated `pyproject.toml`.** Dependencies come from the source project's `[project].dependencies` only. Every requirement except `modupy` is copied; a requirement counts as `modupy` by its normalized name, so `Modupy[otel]>=0.10` is replaced by one pinned `modupy[...]` requirement that keeps its extras, while `modupy-extras` and `modupy_tools` are copied. When the source's `[project].dynamic` lists `dependencies`, or it has a `[tool.poetry]` table, nothing from there is read: `extract` says so under "Extraction notes" in the generated README, and you add those dependencies by hand. `verify_disabled_rules` is carried: when the source sets `[tool.modulith.verify] disabled_rules` to a non-empty list, the generated file has the same table; when it is unset or empty, the file has none. `requires-python` is copied from the source's `[project]`, and the generated `Dockerfile` uses its lower bound (3.11 at least); without one, both name the Python version `extract` runs on.
 - **`--force`.** `--force` never overrides the import check, so a module-level import of another declared module fails even when forced; only a deferred one (inside a function) can be forced through.
 
 ---
@@ -2296,7 +2312,8 @@ Search this page for the words you see, without names and numbers.
 | `could not determine the application package`, `the application package '…' failed to import` | modupy took another name for your package, or runs outside the project | set `package = "myapp"` under `[tool.modulith]` and run from the project root |
 | `module discovery recorded import failure(s)` | a module raised while it was imported | fix the import the message names |
 | `boundary violations detected with strict_boundaries=True` | a violation or warning, with `strict_boundaries` on | `modulith verify --fail-on-warnings` lists them |
-| `Unknown config keys`, `Unknown broker_options keys`, `Unknown broker environment variables` | a typo, or a key only another broker reads | use the name the message suggests, or remove the key |
+| `Unknown config keys`, `Unknown broker_options keys`, `Unknown broker environment variables` | a typo | use the name the message suggests, or remove the key |
+| `broker='…' ignores these broker_options` | a key that only another built-in broker reads | nothing if another environment runs that broker; otherwise remove the key |
 | `… cannot be read as written` | a raw `@`, `/`, `?`, `#` or `[` in a connection URL | [percent-encode it](#durable-single-process-outbox-pattern) |
 | `Cannot start in production mode with the default in-memory outbox` | `production = true` without a durable outbox | [set `outbox`](#durable-single-process-outbox-pattern) |
 | `outbox_url is set, but SQLAlchemy is not installed` | the image lacks the database extra | install `modupy[postgres]`, or `modupy[database]` for MySQL and SQLite |
@@ -2314,15 +2331,18 @@ Search this page for the words you see, without names and numbers.
 | `SHM SQLite store is full` | the default broker reached its size cap | [Sizing the Default SHM Store](#sizing-the-default-shm-store) |
 | `could not create private … directory` | the service user cannot write its state directory | [Running as a Non-Root User](#running-as-a-non-root-user) |
 | `SHM broker state_dir is not set` | undelivered events sit in a default directory | [set `state_dir`](#default-broker-shm) |
+| `an event stays in the worker of the module that publishes it` | the publishing module also listens to the event, so the modules named never receive it | mark it [`@externalized`](COOKBOOK.md#8-go-process-per-module-and-externalize-an-event) |
 | `404` `no worker route for '/…'` | no module has that name, or `/_modulith/*` is not mounted | check `modulith info`; for `/_modulith/*` set [a token](#actuator-access-_modulith) |
 | `404` `Not Found`, `exposes no 'router' attribute` | the module's package does not re-export its router | add `from myapp.orders.api import router as router` to its `__init__.py` |
 | `sets up what no worker runs` | `main.py` holds middleware or checks that workers skip | move the check to [the module's `router`](#durable-single-process-outbox-pattern) |
 | `502` `backend unreachable`, `crashed N times in a row` | a worker is down | [Worker Crash Loop](#worker-crash-loop) |
 | `503` `proxy connection pool exhausted` | too many open requests to one worker | [raise `MODULITH_PROXY_MAX_CONNECTIONS`](#process-per-module-topology) |
 | `413` `request body too large` | the body is above the proxy's cap (10 MiB) | [raise `MODULITH_PROXY_MAX_BODY_BYTES`](#reference-supervisor-proxy-and-boundary-environment-variables); nginx has a cap of its own, 1 MB |
+| `ignored X-Forwarded-For/X-Forwarded-Proto from …` | the proxy does not trust that address, so workers see it as every client, and `http` | if it is your ingress, [set `FORWARDED_ALLOW_IPS`](#process-per-module-topology) |
 | `403` on a WebSocket | the proxy forwards HTTP only | [WebSockets](#process-per-module-topology) |
 | `broker group '…' is not derived by any module` | a removed or renamed module left its group behind | [Retiring a Module](#retiring-a-module) |
 | `port … is already in use` | another process holds the port | `--port` |
+| `worker port … is already in use` | another program, often a second modupy app, holds a worker's port | `--worker-port-base` |
 
 ### Events Not Delivered
 
@@ -2332,7 +2352,7 @@ Search this page for the words you see, without names and numbers.
    - The listener is annotated with another class. Events match by exact class, so import the same class from `contracts` on both sides.
    - With the outbox on, the log says `discarded N outbox publication(s)`: publish before the commit.
    - The listener fails: `modulith outbox failing`, `modulith outbox dead-letter` and `modulith broker dead-letter` print its last error.
-   - With one process per module, the publishing module also listens to the event, which keeps it in that process: mark it [`@externalized`](COOKBOOK.md#8-go-process-per-module-and-externalize-an-event). Nothing reports this either.
+   - With one process per module, the publishing module also listens to the event, which keeps it in that process: mark it [`@externalized`](COOKBOOK.md#8-go-process-per-module-and-externalize-an-event). Startup logs the WARNING `an event stays in the worker of the module that publishes it`, with the event and the modules that miss it, when it can see the publish: a `publish(OrderCreated(...))` in the module, an event the module defines, or one its manifest lists under `publishes`.
    - With one process per module, the listener ran in its own process while you read in-memory state in another. Read it through that module's routes, or store it in a database.
 3. Inspect broker state:
    - Database: `SELECT * FROM broker_message WHERE status IN ('pending','claimed')` for work still in flight, and `WHERE status = 'dead'` for the dead-letter view. The column only ever holds `pending`, `claimed`, `done`, or `dead`.
@@ -2366,7 +2386,7 @@ stateDiagram-v2
     end note
 ```
 
-A process a dead worker started (a fork-started pool child, say) can outlive it and keep the worker's port. The supervisor never kills it: it kills no process group, so a dead worker's descendants keep running. If the port is still held after the wait, the respawn fails to bind and the give-up message says that port was still held by another process instead of telling you to fix the module. Stop that process, or move the workers with `--worker-port-base`, then restart the supervisor.
+A process a dead worker started (a fork-started pool child, say) can outlive it and keep the worker's port, and another program can take the port while no worker holds it. The supervisor waits for the port and names it in a WARNING. It never kills the holder: it kills no process group, so a dead worker's descendants keep running. If the port is still held after the wait, the respawn fails to bind and the give-up message says that port was still held by another process instead of telling you to fix the module. Stop that process, or move the workers with `--worker-port-base`, then restart the supervisor.
 
 1. Read the supervisor's output (the terminal running `modulith run`, or the container logs): it prefixes every worker line with the worker's name, such as `[orders]`
 2. Test the broker itself: connect to its URL with `psql` (without the `+asyncpg` driver suffix) or `redis-cli`, or read a worker's `/health`, which answers 503 while its broker consumer is not ready. `modulith doctor` does not do this: it reports on configuration, module boundaries and the outbox, and its Redis check skips the live query without failing when no server answers

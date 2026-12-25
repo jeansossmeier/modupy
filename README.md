@@ -416,8 +416,9 @@ $ curl -sX POST localhost:8000/orders \
 ```
 
 Events now cross process boundaries, so give the order a moment: until `payments` has charged it, the fulfilment route answers 404.
-An event that its own publisher also listens to does not cross: mark it `@externalized` (`from modulith import externalized`), or no other module receives it here ([Cookbook](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#8-go-process-per-module-and-externalize-an-event)).
+An event that its own publisher also listens to does not cross: mark it `@externalized` (`from modulith import externalized`), or no other module receives it here and startup logs a WARNING ([Cookbook](https://github.com/jeansossmeier/modupy/blob/main/docs/COOKBOOK.md#8-go-process-per-module-and-externalize-an-event)).
 The proxy forwards HTTP only, so a WebSocket route answers 403 in this setup.
+In a worker `request.url_for(...)` names the worker's own address: send its `.path`, or put your public URL in front ([details](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology)).
 
 ```bash
 $ curl -s localhost:8000/orders/ord-1/fulfilment
@@ -628,7 +629,7 @@ modulith doctor                             # architecture and operations health
 ```
 
 `k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines).
-`k8s-manifest` and `openapi` refuse to replace an existing output file; pass `--force` to regenerate it.
+`k8s-manifest` refuses to replace an existing output file without `--force`; `openapi` replaces an OpenAPI document and refuses any other file.
 Install `modupy[otel]` and configure an OpenTelemetry tracer provider, and every publish and every listener call gets a span.
 
 ## Already have a codebase?
@@ -692,7 +693,7 @@ Every setting directly under `[tool.modulith]` except the `own_process` list can
 Commands that inspect your modules find your package through `[tool.modulith].package`, else `[project].name`.
 `disabled_rules = ["use-contracts"]` under `[tool.modulith.verify]` turns off boundary rules by their rule name, whether a built-in rule or one a plugin contributes, in `verify`, `doctor` and the `strict_boundaries` startup check; `parse-error` cannot be turned off.
 Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules, `verify` included, so run them only on code you trust and where your app's dependencies are installed.
-`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
+`modulith dev` and `modulith run` take `--log-level` (default `info`) for the supervisor and every worker, your own modules' loggers included unless your package configures logging itself; in one process they hand over to uvicorn, so modupy's startup banner shows only if your app configures logging, as `myapp/main.py` does.
 With `strict_boundaries = true`, `run --topology processes` and `dev --topology=processes` refuse to start on warnings too, while `verify` still needs `--fail-on-warnings` for that; a single-process `run` fails when the app first boots modupy, and single-process `modulith dev` stays warn-only by design.
 Exit codes: 0 for success, 1 for violations or bad input, 2 for an internal error or a CLI usage error.
 

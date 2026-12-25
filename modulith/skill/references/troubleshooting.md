@@ -54,7 +54,7 @@ Work down the list; stop at the first cause that matches.
    modulith outbox dead-letter
    ```
 
-6. **Under the process topology, the publishing module also listens to that event.** The event then stays in the publisher's worker and nothing warns. Mark the event `@externalized` ([processes-and-brokers.md](processes-and-brokers.md)).
+6. **Under the process topology, the publishing module also listens to that event.** The event then stays in the publisher's worker. Startup usually warns: `an event stays in the worker of the module that publishes it when that module also listens to it`. Mark the event `@externalized` ([processes-and-brokers.md](processes-and-brokers.md)).
 7. **Under the process topology, the listener's worker is down, or the delivery failed five times.** Read the supervisor's output for `[payments]` lines, then:
 
    ```bash
@@ -182,7 +182,7 @@ To see the routing table on a loopback bind: `curl http://127.0.0.1:8000/_moduli
 `502 {"detail":"backend unreachable"}` means the module's worker is not accepting connections. The proxy stays up while a worker crash-loops, so the cause is in the supervisor's output, in the lines prefixed with the module's name:
 
 ```text
-WARNING:  [orders] modulith.config.ConfigurationError: outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
+ERROR:  [orders] error: outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
 WARNING:  worker orders exited with code 1; restarting in 2.0s
 ```
 
@@ -192,6 +192,8 @@ WARNING:  worker orders exited with code 1; restarting in 2.0s
 | an `ImportError` or other traceback from your module | the module must import on its own: a worker imports only its module and the contracts, never `main.py` |
 | `worker orders crashed 6 times in a row with no healthy run in between ... giving up; not respawning.` | fix the cause, then restart `modulith run`; the supervisor will not try again |
 | `port 8000 is already in use; choose another --port` or `proxy port ... is also assigned to worker` | pick another `--port`, or move the workers with `--worker-port-base` |
+| `worker port 9001 (inventory) is already in use, perhaps by another modupy app` | two apps on one machine use the same default worker ports: give one `--worker-port-base 9101` |
+| `worker orders: port 9002 is in use, by another program or by a process the dead worker started` | stop that process (`ss -ltnp` names it), or move the workers with `--worker-port-base` |
 | nothing, and the worker simply hangs | set `worker_liveness_timeout_seconds` so the supervisor restarts a worker that stops answering |
 
 Other proxy answers: `503 {"detail":"no worker of this deployment serves /orders"}` (another program holds that worker's port), `503 {"detail":"proxy connection pool exhausted"}` (more than `MODULITH_PROXY_MAX_CONNECTIONS` requests in flight to one worker), `413 {"detail":"request body too large"}` (over `MODULITH_PROXY_MAX_BODY_BYTES`, 10 MiB by default).

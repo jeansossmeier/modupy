@@ -145,7 +145,7 @@ payments = ["database:refunds.requested"]   # read only with subscription_source
 
 ## `[tool.modulith.broker_options]`
 
-Read only by the broker that `broker` selects. With `shm`, `database` or `redis-streams` selected, a misspelled key or `MODULITH_BROKER_<KEY>` variable stops startup: `Unknown broker_options keys: ['state_dirr']. ... Did you mean: 'state_dirr' -> 'state_dir' (database, shm)?` `[tool.modulith.broker]` is accepted as another spelling, but it cannot sit beside `broker = "..."`: TOML forbids one key being both.
+Read only by the broker that `broker` selects. With `shm`, `database` or `redis-streams` selected, a misspelled key or `MODULITH_BROKER_<KEY>` variable stops startup: `Unknown broker_options keys: ['state_dirr']. ... Did you mean: 'state_dirr' -> 'state_dir' (database, shm)?` A correctly spelled key of another of these three brokers is ignored with one warning, so one table can serve `shm` on a laptop and `redis-streams` in production. `[tool.modulith.broker]` is accepted as another spelling, but it cannot sit beside `broker = "..."`: TOML forbids one key being both.
 
 Environment overrides:
 
@@ -199,7 +199,7 @@ Environment overrides:
 
 ## Settings that interact
 
-- `topology = "processes"` with `broker` unset picks `shm`, or `database` when `broker_options.url`/`dsn` or `MODULITH_BROKER_URL` is set, and logs `topology='processes' with no broker configured — defaulting to the durable SHM broker ...`. An explicit `broker = "memory"` there is refused: `topology='processes' requires a cross-process broker, but broker='memory' was explicitly configured.`
+- `topology = "processes"` with `broker` unset picks `shm`, or `database` when `broker_options.url`/`dsn` or `MODULITH_BROKER_URL` is set, and logs `topology='processes' with no broker configured — defaulting to the durable SHM broker ...`, once, with the state directory it uses. An explicit `broker = "memory"` there is refused: `topology='processes' requires a cross-process broker, but broker='memory' was explicitly configured.`
 - `production = true` with `outbox` unset: `Cannot start in production mode with the default in-memory outbox — events would be lost on restart.` Opt in with `outbox = "memory"` if that is really meant. With `broker = "database"` under `processes` and no URL: `Cannot start in production with broker='database' and no URL ...`.
 - `outbox` other than `"memory"` needs `outbox_url` (or `MODULITH_OUTBOX_URL`): workers refuse to start without it, and `modulith outbox ...` and `migrate` find nothing. With `auto_discover = false` the single process and the CLI bind no store from it.
 - In `outbox_url` and a broker URL, percent-encode `@`, `/`, `?`, `#` and `[` in the user name and password (`%40`, `%2F`, `%3F`, `%23`, `%5B`). A URL its driver would misread is refused at startup: `MODULITH_BROKER_URL cannot be read as written: ...`.
@@ -284,7 +284,7 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | `strict_boundaries = "true"` | a string is not a boolean; startup fails | `strict_boundaries = true` |
 | `[tool.modulith.outbox]` with `retry_interval_seconds` | `outbox` is the adapter name; the table is refused | `[tool.modulith.outbox_options]` |
 | `broker = "redis-streams"` plus a `[tool.modulith.broker]` table | TOML forbids one key as both; the file does not parse | `[tool.modulith.broker_options]` |
-| Setting a `broker_options` key that only another broker reads | startup stops: `Unknown broker_options keys for broker='shm': ['pool_size']`; as a `MODULITH_BROKER_<KEY>` variable it is ignored without a word | copy the key from the table of the broker that `broker` names |
+| Setting a `broker_options` key that only another broker reads | it does nothing: `broker='shm' ignores these broker_options, which only the brokers in parentheses read: 'pool_size' (database)`; as a `MODULITH_BROKER_<KEY>` variable it is ignored without a word | copy the key from the table of the broker that `broker` names |
 | `MODULITH_OWN_PROCESS=assistant` | `own_process` has no environment variable; it is ignored | `own_process = ["assistant"]` in `pyproject.toml` |
 | `configure(outbox_url=...)` in `main.py` | the CLI and every worker never run it | `outbox_url` in `pyproject.toml`, or `MODULITH_OUTBOX_URL` |
 | Leaving `package` unset because the CLI finds `[project] name` | the running app and tests detect the package from the call stack, not from that name | `package = "myapp"` |

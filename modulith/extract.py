@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from .runtime import Runtime
     from .types import Violation
 
-_PY_VERSION = "3.11"
+_OLDEST_PYTHON = (3, 11)  # modupy's own requires-python
 _CONFIG_TABLE_KEYS = (
     "contracts_module",
     "outbox",
@@ -581,7 +581,25 @@ def _dependencies(cfg: Configuration, source_deps: list[str]) -> list[str]:
     return dependencies
 
 
-def _render_pyproject(*, cfg: Configuration, module: str, source_deps: list[str]) -> str:
+def _image_python(requires_python: str | None) -> str:
+    """The ``X.Y`` the service's image runs: the source's lower bound, else the
+    version of this interpreter, which has just imported the extracted copy."""
+    floors = re.findall(r"(?:>=?|~=|===?)\s*(\d+)\.(\d+)", requires_python or "")
+    major, minor = (
+        max(_OLDEST_PYTHON, *((int(major), int(minor)) for major, minor in floors))
+        if floors
+        else sys.version_info[:2]
+    )
+    return f"{major}.{minor}"
+
+
+def _render_pyproject(
+    *,
+    cfg: Configuration,
+    module: str,
+    source_deps: list[str],
+    requires_python: str | None = None,
+) -> str:
     dependencies = _dependencies(cfg, source_deps)
     assert cfg.package is not None
     root_package = cfg.package.split(".", 1)[0]
@@ -593,7 +611,7 @@ def _render_pyproject(*, cfg: Configuration, module: str, source_deps: list[str]
         "[project]",
         f"name = {_toml_scalar(f'{module}-service')}",
         'version = "0.1.0"',
-        f'requires-python = ">={_PY_VERSION}"',
+        f"requires-python = {_toml_scalar(requires_python or f'>={_image_python(None)}')}",
         f"dependencies = {_toml_scalar(dependencies)}",
         "",
         "[tool.hatch.build.targets.wheel]",
@@ -603,7 +621,7 @@ def _render_pyproject(*, cfg: Configuration, module: str, source_deps: list[str]
         f"package = {_toml_scalar(cfg.package)}",
     ]
     for key in _CONFIG_TABLE_KEYS:
-        value = getattr(cfg, key)
+        value = _service_broker(cfg) if key == "broker" else getattr(cfg, key)
         if cfg.is_explicit(key) and value is not None:
             lines.append(f"{json.dumps(key)} = {_toml_scalar(value)}")
 
@@ -636,10 +654,10 @@ def _render_pyproject(*, cfg: Configuration, module: str, source_deps: list[str]
     return "\n".join(lines) + "\n"
 
 
-def _render_dockerfile(*, module: str, package: str) -> str:
+def _render_dockerfile(*, module: str, package: str, requires_python: str | None) -> str:
     root_package = package.split(".", 1)[0]
     return (
-        f"FROM python:{_PY_VERSION}-slim\n"
+        f"FROM python:{_image_python(requires_python)}-slim\n"
         "WORKDIR /app\n"
         "COPY pyproject.toml ./\n"
         f"COPY {root_package}/ ./{root_package}/\n"
@@ -652,11 +670,17 @@ def _render_dockerfile(*, module: str, package: str) -> str:
     )
 
 
+def _service_broker(cfg: Configuration) -> str | None:
+    """The broker to write for the service, or None for the in-memory one, which
+    a worker refuses."""
+    return None if cfg.broker == "memory" else cfg.broker
+
+
 def _render_env_example(*, cfg: Configuration, module: str, package: str) -> str:
     lines = [
         f"MODULITH_MODULE={module}",
         f"MODULITH_APP_PACKAGE={package}",
-        f"MODULITH_BROKER={cfg.broker}",
+        f"MODULITH_BROKER={_service_broker(cfg) or ''}",
         "MODULITH_BROKER_URL=",
     ]
     if cfg.broker == "redis-streams":
@@ -883,16 +907,18 @@ def _validate_package_initializers(package_dir: Path, package: str) -> None:
     _validate_initializers(_required_package_initializers(package_dir, package))
 
 
-def _source_dependencies() -> tuple[list[str], bool]:
-    """The source's ``[project].dependencies`` and whether it declares others elsewhere."""
+def _source_dependencies() -> tuple[list[str], bool, str | None]:
+    """The source's ``[project].dependencies``, whether it declares others
+    elsewhere, and its ``requires-python``."""
     pyproject_path = _find_pyproject()
     if pyproject_path is None:
-        return [], False
+        return [], False, None
     data = tomllib.loads(_read_pyproject_bytes(pyproject_path).decode())
     project = data.get("project", {})
     dependencies = [dep for dep in project.get("dependencies", []) if isinstance(dep, str)]
     outside = "dependencies" in project.get("dynamic", []) or "poetry" in data.get("tool", {})
-    return dependencies, outside
+    requires_python = project.get("requires-python")
+    return dependencies, outside, requires_python if isinstance(requires_python, str) else None
 
 
 def _write_generated_files(
@@ -904,13 +930,18 @@ def _write_generated_files(
     notes: list[str],
     dynamic_imports: list[str],
     source_deps: list[str],
+    requires_python: str | None,
     undeclared: list[str],
     dependencies_outside_project: bool,
 ) -> list[str]:
     assert cfg.package is not None
     generated = {
-        "pyproject.toml": _render_pyproject(cfg=cfg, module=module, source_deps=source_deps),
-        "Dockerfile": _render_dockerfile(module=module, package=cfg.package),
+        "pyproject.toml": _render_pyproject(
+            cfg=cfg, module=module, source_deps=source_deps, requires_python=requires_python
+        ),
+        "Dockerfile": _render_dockerfile(
+            module=module, package=cfg.package, requires_python=requires_python
+        ),
         ".env.example": _render_env_example(cfg=cfg, module=module, package=cfg.package),
         "README.md": _render_readme(
             cfg=cfg,
@@ -1005,7 +1036,7 @@ def write_extraction(
             output=staging,
             helpers=helpers,
         )
-        source_deps, dependencies_outside_project = _source_dependencies()
+        source_deps, dependencies_outside_project, requires_python = _source_dependencies()
         covered = _declared_distributions(_dependencies(cfg, source_deps))
         loaded = _check_imports(
             staging,
@@ -1033,6 +1064,7 @@ def write_extraction(
                 staging, staging.joinpath(*cfg.package.split(".")), cfg.package
             ),
             source_deps=source_deps,
+            requires_python=requires_python,
             undeclared=undeclared,
             dependencies_outside_project=dependencies_outside_project,
         )

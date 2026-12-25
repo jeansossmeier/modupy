@@ -921,7 +921,7 @@ HOP_BY_HOP_HEADERS = frozenset(
         "proxy-authenticate",
         "proxy-authorization",
         "te",
-        "trailers",
+        "trailer",
         "transfer-encoding",
         "upgrade",
     }
@@ -982,8 +982,9 @@ def _relativize_location(headers: list[tuple[str, str]], backend_url: str) -> li
     Workers see the loopback authority as their Host (the client's is dropped
     on the way in), so any absolute URL they generate — most commonly
     Starlette's default trailing-slash redirect, but also ``url_for`` and
-    OpenAPI ``servers`` — points at ``http://127.0.0.1:<worker port>``, which
-    the client cannot follow. The proxy forwards the full path including the
+    OpenAPI ``servers`` — points at ``http://127.0.0.1:<worker port>``, or at
+    ``https://...`` when an ingress terminated TLS and the worker takes the
+    scheme from ``X-Forwarded-Proto``, which the client cannot follow. The proxy forwards the full path including the
     module prefix, so the worker's path is already the public one: dropping
     scheme+authority yields a relative Location the client resolves against
     the authority it actually asked for. A redirect to anywhere else (an
@@ -994,12 +995,16 @@ def _relativize_location(headers: list[tuple[str, str]], backend_url: str) -> li
     which resolves to that same path on the client's authority, as it would
     served directly, instead of to ``host``.
     """
-    prefix = backend_url.rstrip("/")
+    authority = backend_url.rstrip("/").partition("://")[2]
+
+    def relative(url: str) -> str:
+        scheme, _, rest = url.partition("://")
+        if scheme in ("http", "https") and (rest == authority or rest.startswith(authority + "/")):
+            return _same_authority_path(rest[len(authority) :])
+        return url
+
     return [
-        (name, _same_authority_path(value[len(prefix) :]))
-        if name.lower() == "location" and (value == prefix or value.startswith(prefix + "/"))
-        else (name, value)
-        for name, value in headers
+        (name, relative(value) if name.lower() == "location" else value) for name, value in headers
     ]
 
 

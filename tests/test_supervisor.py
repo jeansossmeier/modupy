@@ -282,6 +282,23 @@ def test_worker_keep_alive_outlasts_the_proxy_idle_expiry_on_the_command_line() 
     assert float(command[flag + 1]) > _KEEPALIVE_EXPIRY + 5
 
 
+def test_a_worker_is_one_server_process_whatever_web_concurrency_says(monkeypatch) -> None:
+    """uvicorn's command line reads ``WEB_CONCURRENCY`` (set by several hosting
+    platforms). Two servers in one worker split a module's in-memory state, and
+    uvicorn's own restarts hide a crash loop from the supervisor's breaker."""
+    from uvicorn.main import main as uvicorn_command
+
+    from modulith.supervisor import _default_command
+
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    command = _default_command(WorkerSpec("orders", "fakeapp", 9001), 9001)
+    arguments = command[command.index("uvicorn") + 1 :]
+
+    parsed = uvicorn_command.make_context("uvicorn", arguments).params
+
+    assert parsed["workers"] == 1
+
+
 def test_rules_from_specs_carry_the_own_process_mark_to_each_prefix() -> None:
     specs = [
         WorkerSpec("agent", "app", 9001, own_process=True),
@@ -1620,6 +1637,9 @@ async def test_respawn_waits_for_a_descendant_to_release_the_workers_port(
         assert len(waits) == 1
         assert "orders" in waits[0]
         assert "10s" in waits[0]
+        # The holder need not be the dead worker's: another program can take the port.
+        assert "in use, by another program or by a process the dead worker started" in waits[0]
+        assert "--worker-port-base" in waits[0]
     finally:
         _kill_descendants(pid_file)
         await sup.stop()
@@ -1652,7 +1672,7 @@ async def test_a_port_held_past_the_wait_still_ends_in_the_crash_loop_give_up(
         assert len(_messages(caplog, "bind failed", logging.WARNING)) == 1
         assert len(_messages(caplog, "giving up", logging.ERROR)) == 1
         (give_up,) = _messages(caplog, "giving up", logging.ERROR)
-        assert f"Port {port} was still held by another process" in give_up
+        assert f"Port {port} was still held by another process, another program or" in give_up
         assert "Fix the module" not in give_up
     finally:
         _kill_descendants(pid_file)
@@ -2273,29 +2293,32 @@ async def test_proxy_access_log_hides_the_query_string(caplog, no_access_filters
 
 
 @pytest.fixture
-def no_httpx_filters() -> Iterator[None]:
-    """Start from an ``httpx`` logger without filters, and leave it as found."""
+def fresh_httpx_logger() -> Iterator[None]:
+    """Start from an ``httpx`` logger without filters or a level, and leave it as found."""
     logger = logging.getLogger("httpx")
-    filters = logger.filters[:]
+    filters, level = logger.filters[:], logger.level
     logger.filters.clear()
+    logger.setLevel(logging.NOTSET)
     yield
     logger.filters[:] = filters
+    logger.setLevel(level)
 
 
 @pytest.mark.real_process
-async def test_proxy_process_httpx_lines_hide_the_query_string(
-    caplog, no_httpx_filters: None
+@pytest.mark.parametrize(("level", "shown"), [(logging.DEBUG, 2), (logging.INFO, 0)])
+async def test_proxy_process_shows_httpx_lines_only_when_debugging_without_the_query_string(
+    caplog, fresh_httpx_logger: None, level: int, shown: int
 ) -> None:
     """httpx logs every request it sends at INFO with the full URL, and the proxy
-    forwards through it, so the process ``run_supervised`` serves the proxy from
-    must keep the query string out of those lines.
+    forwards through it: a second line for each request, next to the access line,
+    and one that must not carry the query string when it shows.
 
     The requests come from a real httpx client in that process, so the record
     has whatever shape the installed httpx gives it, not one this test assumes.
     """
     import httpx
 
-    caplog.set_level(logging.INFO)
+    caplog.set_level(level)
     httpx_logger = logging.getLogger("httpx")
     seen = _LogLines()
     httpx_logger.addHandler(seen)
@@ -2318,7 +2341,7 @@ async def test_proxy_process_httpx_lines_hide_the_query_string(
 
         assert resp.status_code == 200
         line = f'HTTP Request: GET http://127.0.0.1:{port}/_modulith/health "HTTP/1.1 200 OK"'
-        assert seen.lines == [line, line]
+        assert seen.lines == [line] * shown
     finally:
         httpx_logger.removeHandler(seen)
         task.cancel()

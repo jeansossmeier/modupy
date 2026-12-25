@@ -1101,9 +1101,8 @@ def test_module_without_router_warns_naming_module_and_attribute(
 ) -> None:
     """A module with no ``router`` attribute produced a worker that booted,
     reported healthy, and 404'd every request under its prefix without a word
-    anywhere. The worker must say what it looked for and where, at WARNING —
-    uvicorn leaves the root logger handler-less, so an INFO line would be
-    dropped in exactly the deployment that needs it."""
+    anywhere. The worker must say what it looked for and where, at WARNING:
+    this module has no listener either, so nothing it does explains the gap."""
     make_fake_app({"orders": ""})
     _set_worker_env(monkeypatch, "orders")
     caplog.set_level("WARNING", logger="modulith.worker")

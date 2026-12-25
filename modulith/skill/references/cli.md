@@ -258,14 +258,15 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `APP_MODULE` | required | the ASGI app as `package.module:attribute`, for example `myapp.main:app` |
 | `--topology` | `[tool.modulith] topology`, else `single` | `processes` starts one worker per module behind a proxy |
 | `--isolate` | none | process topology with only this module started; the other modules' routes answer 404 |
-| `--reload/--no-reload` | `--reload` | uvicorn's reload; single process only |
+| `--reload/--no-reload` | `--reload` | uvicorn's reload; single process only, and `--topology processes` says so |
 | `--host` | `127.0.0.1` | bind address |
 | `--port` | `8000` | public port |
-| `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker |
+| `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker, your modules' own loggers included |
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology |
 
 Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn.
-Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
+Works from the folder of `pyproject.toml` and from any folder below it.
+Exit 1 before starting: an invalid `--topology` or `--log-level`, an `APP_MODULE` without its `:app` (`error: invalid app module 'myapp': expected 'package.module:app', such as 'myapp.main:app'`; the process topology needs only the package), a port in use, a configuration error, or uvicorn not installed.
 
 ### `modulith run`
 
@@ -289,8 +290,9 @@ $ modulith run myapp.main:app --topology processes --host 127.0.0.1
 modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payments:9003], reverse proxy on http://127.0.0.1:8000
 ```
 
-- Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. Wait for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
+- Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. `INFO:  ready, every worker is up: http://127.0.0.1:8000` says when that is; a script waits for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
 - Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
+- A port that is taken stops `run` and `dev` before they start anything: `error: port 8000 is already in use; choose another --port`, and under the process topology `error: worker port 9001 (inventory) is already in use, ...`, which `--worker-port-base` solves.
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 
 ### `modulith docs`
@@ -394,7 +396,7 @@ modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port
 | `--host` | none | Ingress host |
 | `--force` | off | replace an existing output file |
 
-One Deployment and Service per module, plus one Ingress. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. Exit 1 too when the output file exists and `--force` is absent. See [deployment.md](deployment.md).
+One Deployment and Service per module, plus one Ingress. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. Exit 1 too when the output file exists and `--force` is absent. It needs no broker URL: the pods read it from a Secret. See [deployment.md](deployment.md).
 
 ### `modulith openapi`
 
@@ -404,12 +406,12 @@ modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION] [--forc
 
 | Option | Default |
 |---|---|
-| `--output` | `openapi.json` |
+| `--output` | `openapi.json` (`-` for stdout) |
 | `--title` | the package name |
 | `--api-version` | `[project] version`, else `0.0.0` |
-| `--force` | off: an existing output file is not replaced |
+| `--force` | off: an existing file is replaced only when it holds an OpenAPI document |
 
-Merges every module's routes into one OpenAPI file. It needs FastAPI, and exits 1 when no module exposes a `router`, or when the output file exists and `--force` is absent.
+Merges every module's routes into one OpenAPI file. It needs FastAPI, and exits 1 when no module exposes a `router`, or when the output file exists, holds anything but an OpenAPI document and `--force` is absent. It never prints your app's own import-time output to stdout, so `--output -` can be piped.
 
 ```text
 $ modulith openapi

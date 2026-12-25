@@ -18,7 +18,7 @@ import yaml
 from typer.testing import CliRunner
 
 from modulith.cli import app
-from modulith.config import Configuration, ConfigurationError
+from modulith.config import Configuration, ConfigurationError, load_configuration
 from modulith.k8s import k8s_name, render_manifests
 from modulith.supervisor import WorkerSpec
 
@@ -501,6 +501,39 @@ def test_k8s_manifest_cli_stdout_output_starts_with_comment_and_has_ingress(
     assert result.exit_code == 0, result.output
     assert result.output.startswith("# ")
     assert "kind: Ingress" in result.output
+
+
+def test_k8s_manifest_cli_needs_no_broker_url_in_production(make_fake_app, monkeypatch, tmp_path):
+    """The pods read it from a Secret, so the machine that writes the manifest
+    need not know it. Starting the application still does."""
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+        'production = true\noutbox = "memory"\n'
+    )
+    monkeypatch.delenv("MODULITH_BROKER_URL", raising=False)
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.count("kind: Deployment") == 1
+    assert "secretKeyRef" in result.stdout
+    with pytest.raises(ConfigurationError, match="broker='database' and no URL"):
+        load_configuration(topology="processes")
+
+
+def test_k8s_manifest_cli_still_refuses_what_production_pods_would(
+    make_fake_app, monkeypatch, tmp_path
+):
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\nproduction = true\n'
+    )
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 1
+    assert "default in-memory outbox" in result.stderr
 
 
 @pytest.mark.parametrize("password", ["SECa[b", "SECa]b"])

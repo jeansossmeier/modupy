@@ -39,7 +39,7 @@ modulith run → myapp.main:app on http://0.0.0.0:8000
 
 In one process this hands over to uvicorn with `--host 0.0.0.0 --port 8000 --log-level info`; `uvicorn myapp.main:app --host 0.0.0.0` is the same thing. With `--topology processes` (or `topology = "processes"` in `pyproject.toml`) it runs the supervisor, the proxy and one worker per module.
 
-Behind nginx, an ingress or a load balancer, set `FORWARDED_ALLOW_IPS` on the `modulith run` process to the address it connects from (`FORWARDED_ALLOW_IPS=127.0.0.1` for nginx on the same host). Unset, the process topology's proxy trusts `X-Forwarded-For` and `X-Forwarded-Proto` from no address, so the modules see the ingress as the client and `http` as the scheme.
+Behind nginx, an ingress or a load balancer, set `FORWARDED_ALLOW_IPS` on the `modulith run` process to the address it connects from (`FORWARDED_ALLOW_IPS=127.0.0.1` for nginx on the same host). Unset, the process topology's proxy trusts `X-Forwarded-For` and `X-Forwarded-Proto` from no address, so the modules see the ingress as the client and `http` as the scheme, and one WARNING says so: `ignored X-Forwarded-For/X-Forwarded-Proto from 127.0.0.1, which FORWARDED_ALLOW_IPS does not list`.
 
 `modulith dev` is for development only: it binds `127.0.0.1`, reloads on change in one process, and turns boundary violations into warnings.
 
@@ -160,7 +160,7 @@ pip install 'modupy[otel]'
 - A dispatch span is a child of its publish span, also after an outbox commit, on a retry and across processes. Spans your listener starts are children of the dispatch span.
 - `observability` under `[tool.modulith]` (or `MODULITH_OBSERVABILITY`): unset means on when OpenTelemetry is installed; `false` creates no spans; `true` makes startup fail when OpenTelemetry is missing: `observability = true needs OpenTelemetry, which is not installed.`
 - Under the process topology, a provider set up only in `main.py` does not exist in the workers. Set it up in code every module imports.
-- The proxy and the workers write uvicorn access lines without query strings. `--log-level warning` on `modulith run` silences INFO lines in every process.
+- The proxy and the workers write uvicorn access lines without query strings. `--log-level warning` on `modulith run` silences INFO lines in every process. A worker's ERROR prints as `ERROR:  [orders] ERROR:    ...`, so an alert can match on the level.
 
 ## `modulith k8s-manifest`
 
@@ -181,7 +181,7 @@ Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (de
 Before applying:
 
 1. Configure a broker that pods can share. With `shm`, `memory`, or a `sqlite` broker URL the command exits 1; for `shm` the message is `the 'shm' broker only works within a single process/host and cannot back a Kubernetes deployment ...`.
-2. Create the Secret the manifest reads the broker URL from. The URL is never written into the file:
+2. Create the Secret the manifest reads the broker URL from. The URL is never written into the file, and the command does not need it:
 
    ```bash
    kubectl create secret generic myapp-broker --from-literal=url=<broker connection URL> --namespace shop
@@ -206,7 +206,7 @@ skipped (no router): payments
 ```
 
 - Merges every module's routes into one OpenAPI document, with paths under `/<module>` and each schema name prefixed with `<module>_`. Use it for API portals and client generators; under the process topology no running process serves a merged document.
-- Options: `--output` (default `openapi.json`), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`), `--force` (replace an existing output file; without it the command exits 1).
+- Options: `--output` (default `openapi.json`, `-` for stdout), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`), `--force` (replace an existing output file that holds no OpenAPI document; without it the command exits 1 for one, and regenerates its own document in place).
 - It imports your modules and needs FastAPI installed. It exits 1 when no module has a `router`, or when two modules cannot be merged (`error: could not merge OpenAPI documents: ...`).
 - It reads each module's `router`, not `main.py`, so routes defined on the app itself are absent.
 
@@ -246,7 +246,7 @@ extracted 'payments' to payments-service (8 file(s)):
 
 **Before you run it**
 
-- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; it does not refuse a `memory` or `shm` configuration, it just writes a service that cannot receive anything (`MODULITH_BROKER=memory` in `.env.example`).
+- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; it does not refuse a `memory` or `shm` configuration, it just writes a service that receives nothing from the main app (for `memory`, `MODULITH_BROKER` is blank in `.env.example`, and the service starts on a local `shm` store of its own).
 - `modulith verify` is clean for that module and it shares no table with another module.
 - The module's third-party dependencies are installed where you run `extract`: it imports the extracted copy to check it.
 - `--output` (default `<module>-service`) does not exist or is empty, and is outside the package.
@@ -254,8 +254,8 @@ extracted 'payments' to payments-service (8 file(s)):
 **What it writes**
 
 - the module, the contracts package, and every package-level helper file they import (listed in the generated README under "Copied helper modules");
-- `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
-- `Dockerfile`: installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set;
+- `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies` and `requires-python`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
+- `Dockerfile`: starts from the oldest Python `requires-python` accepts (the version `extract` runs on when it names none), installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set;
 - `.env.example`: `MODULITH_BROKER`, `MODULITH_BROKER_URL`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and the other variables to fill in;
 - `README.md`: how to run it, and "Extraction notes" for anything you must finish by hand.
 
