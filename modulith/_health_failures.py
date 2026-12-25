@@ -62,7 +62,8 @@ class HealthFailures:
         key = (operation, target)
         if started_at is not None and started_at < self._recovered_at.get(key, -math.inf):
             return
-        self._failures[key] = _Failure(str(exc), time.monotonic(), message_id)
+        # Some exceptions, TimeoutError among them, usually have no text.
+        self._failures[key] = _Failure(str(exc) or repr(exc), time.monotonic(), message_id)
 
     def recover(self, operation: str, target: str) -> None:
         key = (operation, target)
