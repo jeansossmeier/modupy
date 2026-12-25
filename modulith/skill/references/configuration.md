@@ -220,7 +220,7 @@ name = "myapp"
 version = "0.1.0"
 
 [tool.modulith]
-package = "myapp"                     # the import package; also protects tests from mis-detection
+package = "myapp"                     # the import package
 contracts_module = "contracts"        # myapp/contracts/ holds the shared events
 outbox = "postgres"                   # store events in the same transaction as the data
 outbox_url = "postgresql+asyncpg://app@db/app"   # the business database; MODULITH_OUTBOX_URL wins
@@ -246,7 +246,7 @@ assistant = 2
 
 ## The smallest configuration for each setup
 
-**One process, in-memory events (the default).** Only `package = "myapp"` under `[tool.modulith]`: the app runs without it, but tests that publish from their own body then take the test file for the package (above).
+**One process, in-memory events (the default).** Only `package = "myapp"` under `[tool.modulith]`.
 
 **One process with the durable outbox.** Then run `modulith migrate` and wire the session and lifespan ([outbox.md](outbox.md)).
 

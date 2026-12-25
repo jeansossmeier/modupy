@@ -150,7 +150,7 @@ def test_shipping_an_order_publishes_order_shipped(scenario: Scenario) -> None:
 
 - Put on the event what listeners will need (ids and plain values), so they never call back into the publisher. From sync code use `publish_sync(event)` from `modulith`.
 - To change an existing event, add fields with a default: older processes ignore a field they do not declare, so a rolling deploy and a rollback keep delivering. Removing or renaming a field breaks events already stored by the outbox or a broker, and so does a new field on a dataclass nested in an event while older processes still run. In a project with a `.modulith-schemas.json`, `modulith verify` checks this; after a safe change, run `modulith events --update-schemas` and commit the file with it.
-- With the outbox on, publish inside the bound database session: [outbox.md](outbox.md).
+- With the outbox on, publish inside the `transaction()` block that saves the data: [outbox.md](outbox.md).
 
 ## 4. Add a listener
 
@@ -404,7 +404,7 @@ Import it inside the module with `from myapp.shipping._tracking import new_track
 
 1. Move the package and its tests: `mv myapp/notifications myapp/alerts` (`git mv` in a git repository).
 2. Update every import: `grep -rn --include='*.py' "myapp.notifications\|import notifications" myapp tests`.
-3. Update the places that name a module as a string: the `prefix="/notifications"` mount in `main.py`, `[tool.modulith.workers]` keys, `own_process`, and other manifests' `declared_dependencies`. Do not hand-edit `.modulith-baseline.json`: its entries hash messages that name the module, so mid-adoption regenerate it as rule 2 of [When the ratchet fails](adopting-existing-code.md#when-the-ratchet-fails) says.
+3. Update the places that name a module as a string: the `prefix="/notifications"` mount in `main.py`, `[tool.modulith.workers]` keys, `own_process`, and other manifests' `declared_dependencies`. Do not hand-edit `.modulith-baseline.json`: its entries name the module, so mid-adoption regenerate it as rule 2 of [When the ratchet fails](adopting-existing-code.md#when-the-ratchet-fails) says.
 4. With the outbox on, map each of its listeners' old path to the new one under `[tool.modulith.outbox_options.renamed_listeners]` (`"myapp.notifications.notify" = "myapp.alerts.notify"`), so that events saved before the deploy still arrive.
 5. Run `ruff check --fix myapp tests` (import order changes with the name), `modulith info`, `modulith verify`, `pytest`.
 
@@ -431,7 +431,6 @@ What the checks do not catch:
 | Importing `handlers` or `router` at the top of `__init__.py` when they import from the package | Put those imports at the bottom, with `# noqa: E402` |
 | Calling `payments.charge()` from `orders` to make a flow explicit | Publish an event and let `payments` listen |
 | Fixing the 404 from way 2 by sharing the dict through a root-level file | Each process still has its own copy; use way 1 or shared storage |
-| Publishing from the test body (`scenario.publish(...)`, `publish_sync(...)`, `await publish(...)`) in a project without `[tool.modulith] package` | Set `[tool.modulith] package = "myapp"` (recipe 1); otherwise the test file is taken for the application package and only modules the test imported have listeners. `scenario.call(module_function, ...)` works either way |
 | Declaring success because the exit code was 0 | Read the output: `✓ no boundary violations`, and a pytest line with a non-zero passed count |
 | Renaming a module by replacing imports only | Also update the string names in `main.py`, `[tool.modulith]` and manifests |
 
