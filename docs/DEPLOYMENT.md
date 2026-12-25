@@ -1770,7 +1770,12 @@ its next poll. A broker without dead-letter support, such as a custom one, exits
 On the Redis broker the command reads the `<stream_prefix>.<target>.dead`
 streams. Redis stores no error text for a dead letter, so `last_error` is
 `None`. `attempts` is how many times the consumer group delivered the message
-before it was dead-lettered. The creation time is the entry id's timestamp. `--retry-all` re-adds each entry to
+before it was dead-lettered. The creation time is the entry id's timestamp.
+Two deployments can share one Redis under different prefixes, even when one
+prefix extends the other (`shop` and `shop.staging`): each dead letter records
+its prefix, and the command leaves those of another prefix alone. Dead letters
+written before modupy recorded it do not say, so with such a pair, clear the
+longer prefix's dead letters first. `--retry-all` re-adds each entry to
 its target's stream and deletes it from the dead stream. Redis cannot address
 one consumer group, so a re-added message reaches every group on that stream:
 a target is resubmitted only when its stream has **one** consumer group. For a

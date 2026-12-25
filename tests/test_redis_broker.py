@@ -2209,3 +2209,54 @@ async def test_integration_a_burst_larger_than_the_connection_pool_waits(
         assert await redis_client.xlen(f"{redis_key_prefix}.burst") == 150
     finally:
         await broker.close()
+
+
+async def _dead_letter_one(broker: RedisStreamsBroker, target: str) -> None:
+    await broker.ensure_group(target)
+    await broker.publish(target, b"{}", {"event_type": target})
+    [(_stream, [(message_id, fields)])] = await broker.read(target, consumer="c1", block_ms=1000)
+    await broker.dead_letter(target, message_id.decode(), fields)
+
+
+@pytest.mark.integration
+async def test_integration_a_prefix_extending_another_keeps_its_dead_letters(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    shop, staging = (
+        RedisStreamsBroker(url=redis_url, stream_prefix=prefix, consumer_group="g")
+        for prefix in (redis_key_prefix, f"{redis_key_prefix}.staging")
+    )
+    try:
+        await _dead_letter_one(staging, "orders.Placed")
+        assert await shop.list_dead_letters() == []
+        assert await shop.retry_dead_letters() == 0
+        assert [dead.target for dead in await staging.list_dead_letters()] == ["orders.Placed"]
+
+        await _dead_letter_one(shop, "orders.Placed")
+        assert [dead.target for dead in await shop.list_dead_letters()] == ["orders.Placed"]
+        assert await shop.retry_dead_letters() == 1
+        assert await staging.retry_dead_letters() == 1
+        # The resubmitted entry is the one first published, without the bookkeeping fields.
+        [_first, (_id, again)] = await redis_client.xrange(f"{redis_key_prefix}.orders.Placed")
+        assert again == {b"data": b"{}", b"h:event_type": b"orders.Placed"}
+    finally:
+        await shop.close()
+        await staging.close()
+
+
+@pytest.mark.integration
+async def test_integration_a_dead_letter_without_a_recorded_prefix_is_still_retried(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    """Dead letters written before the prefix was recorded."""
+    broker = RedisStreamsBroker(url=redis_url, stream_prefix=redis_key_prefix, consumer_group="g")
+    try:
+        await broker.ensure_group("orders.Placed")
+        await redis_client.xadd(
+            f"{redis_key_prefix}.orders.Placed.dead",
+            {"data": "{}", "h:source_message_id": "1-0", "h:source_group": "g"},
+        )
+        assert [dead.target for dead in await broker.list_dead_letters()] == ["orders.Placed"]
+        assert await broker.retry_dead_letters() == 1
+    finally:
+        await broker.close()

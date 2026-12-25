@@ -125,7 +125,10 @@ _DEFAULT_GROUP = "modulith"
 _DEFAULT_MAXLEN = 10000
 _DLQ_DEDUP_TTL_SECONDS = 7 * 24 * 60 * 60
 _DEAD_SUFFIX = ".dead"
-_DEAD_ONLY_FIELDS = frozenset({b"h:source_message_id", b"h:source_group", b"h:attempts"})
+_DEAD_PREFIX_FIELD = b"h:stream_prefix"
+_DEAD_ONLY_FIELDS = frozenset(
+    {b"h:source_message_id", b"h:source_group", b"h:attempts", _DEAD_PREFIX_FIELD}
+)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SOCKET_TIMEOUT_MARGIN_S = 5.0
 # Connections one client opens before a call waits for a free one. redis-py 8's
@@ -739,6 +742,8 @@ class RedisStreamsBroker:
             message_id,
             "h:source_group",
             group_name,
+            _DEAD_PREFIX_FIELD,
+            self._stream_prefix,
         ]
         for key, value in fields.items():
             arguments.extend((key, value))
@@ -768,14 +773,22 @@ class RedisStreamsBroker:
     # ----- dead-letter inspection and retry ---------------------------------
 
     async def _dead_streams(self) -> list[str]:
-        """Every ``<prefix>.<target>.dead`` stream, found with SCAN (never KEYS)."""
+        """Every ``<prefix>.<target>.dead`` stream that holds a dead letter of
+        this prefix, found with SCAN (never KEYS).
+
+        One prefix may extend another (``shop`` and ``shop.staging``), and the
+        pattern of the shorter one matches the streams of both, so the prefix
+        recorded in a stream's newest dead letter decides. A dead letter
+        written before the prefix was recorded counts as this prefix's.
+        """
         pattern = f"{_glob_escape(self._stream_prefix)}.*{_DEAD_SUFFIX}"
-        return sorted(
-            [
-                _cursor_str(key)
-                async for key in self._client.scan_iter(match=pattern, _type="stream")
-            ]
-        )
+        streams: list[str] = []
+        async for key in self._client.scan_iter(match=pattern, _type="stream"):
+            newest = await self._client.xrevrange(key, count=1)
+            prefix = newest[0][1].get(_DEAD_PREFIX_FIELD) if newest else b""
+            if prefix is None or prefix == self._stream_prefix.encode():
+                streams.append(_cursor_str(key))
+        return sorted(streams)
 
     def _dead_target(self, dead_stream: str) -> str:
         return dead_stream.removeprefix(f"{self._stream_prefix}.").removesuffix(_DEAD_SUFFIX)
