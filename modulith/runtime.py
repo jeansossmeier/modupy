@@ -170,7 +170,7 @@ def _create_outbox_engine(
             "special characters in the password (@ is %40)"
         ) from None
     except TypeError:
-        if not sizes:
+        if not (pooled and sizes):
             raise
         raise ConfigurationError(
             f"outbox_options {', '.join(sizes)} do not apply to the {scheme}:// database "
@@ -764,9 +764,9 @@ class Runtime:
         ``configure()`` that raises leaves no store or engine behind. The
         serializer admits only the event types of this process's local
         listeners on ``bus`` (default: the installed bus), the only rows it
-        may deserialize; a listener registered later adds its own. The claim, retry, dead-letter, completion and
-        renaming settings of ``outbox_options`` are applied
-        by the same ``configure()`` call that
+        may deserialize; a listener registered later adds its own. The claim,
+        retry, dead-letter, completion and renaming settings of
+        ``outbox_options`` are applied by the same ``configure()`` call that
         binds the store, so no after-commit dispatch runs without them. That
         call also starts the retry loop when an event loop is running
         (``modulith.bootstrap()`` from a lifespan); otherwise the loop starts on
