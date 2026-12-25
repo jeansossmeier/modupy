@@ -7,6 +7,7 @@ import importlib.machinery
 import ntpath
 import os
 import py_compile
+import signal
 import site
 import subprocess
 import sys
@@ -165,7 +166,12 @@ def test_extract_interrupt_removes_the_staging_directory(make_fake_app, monkeypa
     )
     out_dir = tmp_path / "orders-service"
 
-    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+    # A shell starts a background job with SIGINT ignored.
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+    finally:
+        signal.signal(signal.SIGINT, before)
 
     assert result.exit_code != 0, result.output
     assert not out_dir.exists()

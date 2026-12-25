@@ -136,29 +136,28 @@ def _private_home(
         monkeypatch.setenv(name, home)
 
 
-def _free_port() -> int:
-    """Find a free TCP port by binding to port 0, then releasing it.
+_given_ports: set[int] = set()
 
-    TOCTOU-style: the port is released before return, so another process
-    could claim it. Callers should bind immediately after calling this.
-    """
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port: int = sock.getsockname()[1]
-    return port
+
+def _free_port() -> int:
+    """A free TCP port that no other call in this run has returned."""
+    return _free_port_block(1)
 
 
 def _free_port_block(size: int) -> int:
     """The first of ``size`` consecutive free TCP ports, all below 32768.
 
     A proxy plus its workers need adjacent ports, and the server binds them
-    seconds after this probe releases them. ``_free_port`` would land in the
-    ephemeral range (Linux 32768+, macOS and Windows 49152+), where any
+    seconds after this probe releases them. A port the system chooses would be
+    in the ephemeral range (Linux 32768+, macOS and Windows 49152+), where any
     outgoing connection in that window can take a worker's port, so the block
-    is drawn from below it.
+    is drawn from below it. Nor does the system remember which port it gave out
+    last, so a test that asks for two could get the same one twice.
     """
     while True:
         base = random.randrange(20000, 32768 - size)
+        if not _given_ports.isdisjoint(range(base, base + size)):
+            continue
         held: list[socket.socket] = []
         try:
             for port in range(base, base + size):
@@ -169,6 +168,7 @@ def _free_port_block(size: int) -> int:
         finally:
             for sock in held:
                 sock.close()
+        _given_ports.update(range(base, base + size))
         return base
 
 

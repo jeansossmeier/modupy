@@ -1971,12 +1971,12 @@ async def test_after_commit_is_quiet_when_a_sweep_already_removed_the_row(
 
 
 async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
-    engine: Any,
+    engine: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A process that dies mid-delivery leaves its after-commit claim behind.
     Once that lease expires, a sweep must be able to claim the row again."""
     store = PostgresPublicationStore(engine=engine)
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
+    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=600, start_loop=False)
     entered = asyncio.Event()
 
     async def hangs(event: G04Event) -> None:
@@ -1987,25 +1987,27 @@ async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
     pub = _pub(1, hangs)
     await store.save(pub)
 
+    async def claim_as_a_peer() -> list[Any]:
+        claimed = await store.claim_batch(
+            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
+        )
+        return [p.id for p in claimed]
+
+    async def never_reaches_the_database(*_: Any) -> bool:
+        raise ConnectionError("the process is gone")
+
     task = asyncio.create_task(store._dispatch_after_commit(pub.id))
     await entered.wait()
-    held = await store.claim_batch(
-        owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-    )
+    held = await claim_as_a_peer()
+    monkeypatch.setattr(store, "renew_claim", never_reaches_the_database)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    reclaimed: list[EventPublication] = []
-    deadline = asyncio.get_running_loop().time() + 5.0
-    while not reclaimed and asyncio.get_running_loop().time() < deadline:
-        await asyncio.sleep(0.05)
-        reclaimed = await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-
     assert held == []
-    assert [p.id for p in reclaimed] == [pub.id]
+    assert await claim_as_a_peer() == []
+    await _expire_claims(engine)
+    assert await claim_as_a_peer() == [pub.id]
 
 
 # ---------------------------------------------------------------------------
