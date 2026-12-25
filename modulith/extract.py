@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .config import _configured_broker_url, _find_pyproject
+from .k8s import single_host_broker
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -653,10 +654,16 @@ def _render_dockerfile(*, module: str, package: str) -> str:
 
 
 def _render_env_example(*, cfg: Configuration, module: str, package: str) -> str:
-    lines = [
-        f"MODULITH_MODULE={module}",
-        f"MODULITH_APP_PACKAGE={package}",
-        f"MODULITH_BROKER={cfg.broker}",
+    broker = single_host_broker(cfg)
+    lines = [f"MODULITH_MODULE={module}", f"MODULITH_APP_PACKAGE={package}"]
+    if broker is not None:
+        lines += [
+            f"# The application was extracted with {broker}, which connects processes on",
+            "# one host only. Give both sides the same networked broker: database or",
+            "# redis-streams, and its URL.",
+        ]
+    lines += [
+        f"MODULITH_BROKER={cfg.broker if broker is None or cfg.broker == 'database' else ''}",
         "MODULITH_BROKER_URL=",
     ]
     if cfg.broker == "redis-streams":
@@ -665,9 +672,6 @@ def _render_env_example(*, cfg: Configuration, module: str, package: str) -> str
         "MODULITH_BROKER_SCHEMA=",
         "MODULITH_OUTBOX=",
         "MODULITH_OUTBOX_URL=",
-        "# Alembic migrations only; the runtime outbox reads MODULITH_OUTBOX_URL.",
-        "MODULITH_DB_URL=",
-        "MODULITH_DB_SCHEMA=",
         "UVICORN_LOG_LEVEL=info",
     ]
     return "\n".join(lines) + "\n"
@@ -705,6 +709,23 @@ _DEPENDENCIES_OUTSIDE_PROJECT_NOTE = (
 )
 
 
+_PLUGINS_NOTE = (
+    "These modupy plugins are active in the source project, and the generated dependencies "
+    "do not install them, so their hooks (event routing, tracing, boundary rules) do not run "
+    "in this service. Add each plugin's distribution to `dependencies`, or copy the plugin "
+    'here and register it under `[project.entry-points."modulith"]`:'
+)
+
+
+def _uncovered_plugins(covered: set[str]) -> list[str]:
+    """README entries for the entry-point plugins that *covered* does not install."""
+    plugins = []
+    for plugin in importlib.metadata.entry_points(group="modulith"):
+        if plugin.dist is not None and _canonical_name(plugin.dist.name) not in covered:
+            plugins.append(f"`{plugin.name}` = `{plugin.value}`, from `{plugin.dist.name}`")
+    return sorted(set(plugins))
+
+
 def _render_readme(
     *,
     cfg: Configuration,
@@ -715,12 +736,26 @@ def _render_readme(
     dynamic_imports: Sequence[str] = (),
     undeclared: Sequence[str] = (),
     dependencies_outside_project: bool = False,
+    plugins: Sequence[str] = (),
 ) -> str:
     lines = [
         f"# {module}-service",
         "",
         f"Standalone service extracted from the `{module}` module of `{pkg_name}`.",
         "",
+    ]
+    if (broker := single_host_broker(cfg)) is not None:
+        lines += [
+            "## Choose a broker first",
+            "",
+            f"The application was extracted with {broker}, which connects processes on one host "
+            "only: until that changes, no event of the application reaches this service, and none "
+            "of its own gets out. Give both sides `MODULITH_BROKER=database` or "
+            "`MODULITH_BROKER=redis-streams` with the same `MODULITH_BROKER_URL`, and add "
+            "`modupy[database]` or `modupy[redis]` to the `dependencies` in `pyproject.toml`.",
+            "",
+        ]
+    lines += [
         "## Run locally",
         "",
         "```",
@@ -753,8 +788,6 @@ def _render_readme(
         "| `MODULITH_BROKER_SCHEMA` | Broker-side schema/prefix |",
         "| `MODULITH_OUTBOX` | Outbox adapter (`memory`, or a durable adapter such as `postgres`) |",
         "| `MODULITH_OUTBOX_URL` | Async SQLAlchemy URL of the database the outbox store binds to |",
-        "| `MODULITH_DB_URL` | Connection string the Alembic migrations read |",
-        "| `MODULITH_DB_SCHEMA` | Database schema for this module |",
         "| `UVICORN_LOG_LEVEL` | uvicorn log level |",
         "",
         "## Routes",
@@ -775,14 +808,16 @@ def _render_readme(
         "## Database migrations",
         "",
         "```",
-        "MODULITH_DB_URL=... alembic -c "
-        "\"$(python -c 'import modulith.adapters, pathlib; "
-        'print(pathlib.Path(modulith.adapters.__file__).parent / "alembic.ini")\')" '
-        f"-x schema={module} upgrade head",
+        "MODULITH_OUTBOX_URL=... modulith migrate",
         "```",
         "",
-        "PostgreSQL requires `psycopg[binary]`; it is included when the "
-        "configured database-broker URL uses PostgreSQL.",
+        "Run it before the first start with a durable outbox, and again after upgrading "
+        "modupy. It creates the outbox tables, and the `database` broker's, in the database "
+        "`MODULITH_OUTBOX_URL` names. A broker on another database needs "
+        "`modulith migrate --url <broker URL>` as well, unless the application already ran it "
+        "there. The command needs `modupy[postgres]`, or `modupy[database]` for MySQL and "
+        "SQLite, among the `dependencies` in `pyproject.toml`. PostgreSQL requires "
+        "`psycopg[binary]`, which `modupy[postgres]` installs.",
         "",
         "## Next steps",
         "",
@@ -804,7 +839,7 @@ def _render_readme(
         ]
         lines += [f"- `{helper}`" for helper in helpers]
 
-    if notes or dynamic_imports or undeclared or dependencies_outside_project:
+    if notes or dynamic_imports or undeclared or dependencies_outside_project or plugins:
         lines += ["", "## Extraction notes"]
     if dependencies_outside_project:
         lines += ["", _DEPENDENCIES_OUTSIDE_PROJECT_NOTE]
@@ -826,6 +861,9 @@ def _render_readme(
     if undeclared:
         lines += ["", _UNDECLARED_NOTE, ""]
         lines += [f"- `{name}`" for name in undeclared]
+    if plugins:
+        lines += ["", _PLUGINS_NOTE, ""]
+        lines += [f"- {plugin}" for plugin in plugins]
 
     return "\n".join(lines) + "\n"
 
@@ -905,6 +943,7 @@ def _write_generated_files(
     source_deps: list[str],
     undeclared: list[str],
     dependencies_outside_project: bool,
+    plugins: list[str],
 ) -> list[str]:
     assert cfg.package is not None
     generated = {
@@ -920,6 +959,7 @@ def _write_generated_files(
             dynamic_imports=dynamic_imports,
             undeclared=undeclared,
             dependencies_outside_project=dependencies_outside_project,
+            plugins=plugins,
         ),
     }
     for name, content in generated.items():
@@ -1022,6 +1062,21 @@ def write_extraction(
                 "in the README",
                 file=sys.stderr,
             )
+        plugins = _uncovered_plugins(covered)
+        if plugins:
+            print(
+                "warning: the generated dependencies do not install these modupy plugins, so "
+                f"the service runs without them: {'; '.join(plugins).replace('`', '')}; see "
+                "Extraction notes in the README",
+                file=sys.stderr,
+            )
+        if (broker := single_host_broker(cfg)) is not None:
+            print(
+                f"warning: {broker} connects processes on one host only, so no event passes "
+                "between the application and this service until both use a networked broker "
+                "(database or redis-streams); see the README",
+                file=sys.stderr,
+            )
         written += _write_generated_files(
             output=staging,
             cfg=cfg,
@@ -1034,6 +1089,7 @@ def write_extraction(
             source_deps=source_deps,
             undeclared=undeclared,
             dependencies_outside_project=dependencies_outside_project,
+            plugins=plugins,
         )
         if output.is_symlink():
             raise FileExistsError(f"--output {output} appeared during extraction")

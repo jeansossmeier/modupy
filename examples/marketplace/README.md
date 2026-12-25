@@ -368,8 +368,10 @@ extracted 'notifications' to build/notifications-service (12 file(s)):
 ```
 
 Serve the extracted service beside the platform. Its ports differ, because the
-platform holds 8000 and 9001 to 9008. It has no `main.py` either, yet it traces:
-the plugin installs a tracer provider named `marketplace-<module>` in every
+platform holds 8000 and 9001 to 9008. It has no `main.py` either, yet it traces,
+because it runs in the platform's environment, where the plugin is installed.
+`extract` warns that the service's own dependencies do not include that plugin:
+in an environment of its own you would add it to them first. The plugin installs a tracer provider named `marketplace-<module>` in every
 process, and `OTEL_TRACES_EXPORTER=console` prints each span. The worker's lines
 carry its name in brackets; the spans themselves also hold ids and times, which
 are left out. The two lines below appear once an event reaches the service, in

@@ -244,8 +244,9 @@ extracted 'payments' to payments-service (8 file(s)):
 
 **Before you run it**
 
-- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; it does not refuse a `memory` or `shm` configuration, it just writes a service that cannot receive anything (`MODULITH_BROKER=memory` in `.env.example`).
+- The main app already runs with `topology = "processes"` and a networked broker. `extract` copies the configured `broker` and `outbox` into the service and picks its dependencies from them; with `memory`, `shm` or a SQLite broker it still writes the service, and warns that no event passes between the two until both sides use the same networked broker.
 - `modulith verify` is clean for that module and it shares no table with another module.
+- A plugin your application registers itself under `[project.entry-points."modulith"]` is not copied; `extract` warns and lists it. Add its distribution to the service's dependencies, or its event routing and tracing are gone there.
 - The module's third-party dependencies are installed where you run `extract`: it imports the extracted copy to check it.
 - `--output` (default `<module>-service`) does not exist or is empty, and is outside the package.
 
@@ -255,7 +256,7 @@ extracted 'payments' to payments-service (8 file(s)):
 - `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
 - `Dockerfile`: installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set;
 - `.env.example`: `MODULITH_BROKER`, `MODULITH_BROKER_URL`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and the other variables to fill in;
-- `README.md`: how to run it, and "Extraction notes" for anything you must finish by hand.
+- `README.md`: how to run it, how to create its tables (`MODULITH_OUTBOX_URL=... modulith migrate`), and "Extraction notes" for anything you must finish by hand.
 
 `main.py` is not copied. The service serves the module's routes under `/<module>` and `/health` at the root.
 
