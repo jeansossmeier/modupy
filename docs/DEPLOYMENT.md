@@ -717,6 +717,8 @@ export MODULITH_BROKER_DLQ_MAX_STREAM_LEN=1000000  # dead-letter stream cap (def
 export MODULITH_BROKER_MAX_PAYLOAD_BYTES=1048576   # producer-side payload cap (default 16 MiB)
 ```
 
+A `REDIS_URL` that is not a valid Redis URL stops every command and worker with a `ConfigurationError` that names the setting it came from and never shows the password. With no URL set, modupy uses `redis://localhost:6379`, and a worker that finds no Redis there says so.
+
 The consumer-loop settings have no environment variable — set them in `pyproject.toml`. The two backoff values are the exception: `MODULITH_BROKER_RETRY_BACKOFF_BASE_SECONDS` and `MODULITH_BROKER_RETRY_BACKOFF_CAP_SECONDS` override them, as on the `shm` and `database` brokers.
 
 ```toml
@@ -729,6 +731,8 @@ retry_backoff_cap_seconds = 5      # longest extra wait
 ```
 
 The Redis client gets `socket_timeout = poll_block_ms / 1000 + 5` seconds (6 s by default) and `socket_keepalive = true`. `XREADGROUP BLOCK` is only a server-side timeout, so without these a hung server or a half-open connection would stall reads forever. Query options in `REDIS_URL` win over these defaults, for example `redis://cache:6379?socket_timeout=30&socket_keepalive=false`. Keep any `socket_timeout` you set above the block time, or every idle poll times out. With the timeout, a slow direct `publish()` raises `TimeoutError` instead of hanging.
+
+Each process opens up to 100 connections for publishes, acknowledgements and claims, and each worker one more per event type it consumes, for its blocking read. Past 100 calls in flight, a call waits up to 20 s for a free connection and then fails with `No connection available.` To change the 100, add `max_connections` to the URL (`redis://cache:6379?max_connections=300`; it then also caps the blocking reads, so keep it above the number of event types a worker consumes). Keep Redis's own `maxclients` above the sum over all processes.
 
 Read batch size and listener concurrency are not tunable on the Redis path; scale out with more workers per module (`[tool.modulith.workers]`) instead.
 

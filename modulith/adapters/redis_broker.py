@@ -88,9 +88,11 @@ Production hardening over the bare example (examples/redis_streams_broker.py):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
+import sys
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -109,6 +111,7 @@ from ..config import (
     DEFAULT_RETRY_BACKOFF_CAP_SECONDS,
     MAX_PAYLOAD_BYTES,
     MAX_REDIS_STREAM_LEN,
+    _redact_broker_url,
     _validate_retry_backoff,
 )
 from ._dead_letter import DeadLetter, DeadLetterRetryRefused
@@ -125,6 +128,11 @@ _DEAD_SUFFIX = ".dead"
 _DEAD_ONLY_FIELDS = frozenset({b"h:source_message_id", b"h:source_group", b"h:attempts"})
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SOCKET_TIMEOUT_MARGIN_S = 5.0
+# Connections one client opens before a call waits for a free one. redis-py 8's
+# own default pool raises MaxConnectionsError there instead; redis-py 7 and
+# earlier have no limit.
+_MAX_CONNECTIONS = 100
+_CONNECTION_WAIT_S = 20
 # Most of one consumer's pending entries examined per purge_trimmed_pending call.
 _PURGE_SCAN_LIMIT = 1000
 
@@ -181,6 +189,78 @@ def _retry_backoff(opts: dict[str, Any]) -> tuple[float, float]:
     )
 
 
+def _waiting_pool() -> Any:
+    """redis-py's pool whose callers wait for a free connection."""
+    from redis.asyncio import BlockingConnectionPool, ConnectionPool
+
+    plain_pool: Any = ConnectionPool
+    if hasattr(plain_pool, "get_available_connection"):
+        return BlockingConnectionPool
+
+    # redis-py 5.0.1 connects while it holds the lock that returning a
+    # connection needs, so a refused connect hangs the pool until its timeout.
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    class WaitingPool(BlockingConnectionPool):
+        async def get_connection(self, *args: Any, **options: Any) -> Any:
+            try:
+                async with asyncio.timeout(self.timeout), self._condition:
+                    await self._condition.wait_for(self.can_get_connection)
+            except TimeoutError:
+                raise RedisConnectionError("No connection available.") from None
+            # Takes its connection before the first await, so nobody gets in between.
+            return await plain_pool.get_connection(self, *args, **options)
+
+    return WaitingPool
+
+
+def _connect(
+    url: str,
+    poll_block_ms: int,
+    *,
+    setting: str = "url",
+    max_connections: int = _MAX_CONNECTIONS,
+) -> Any:
+    """A client for ``url``, which came from ``setting``. Connects on first use.
+
+    A call that finds ``max_connections`` busy waits for one. XREADGROUP BLOCK is
+    a server-side timeout: without a socket timeout, a hung server or half-open
+    connection stalls a read forever. Options in the URL's query string win
+    over all of these.
+    """
+    # Lazy import keeps redis a soft dependency.
+    try:
+        from redis.asyncio import Redis
+    except ImportError as exc:
+        # A bare ModuleNotFoundError('No module named redis') surfaces
+        # from whichever call first touched the broker and names neither
+        # the broker that needs it nor the extra that installs it.
+        raise ConfigurationError(
+            "The 'redis-streams' broker requires redis-py (async). "
+            "Install the extra: pip install 'modupy[redis]'"
+        ) from exc
+    try:
+        pool = _waiting_pool().from_url(
+            url,
+            max_connections=max_connections,
+            timeout=_CONNECTION_WAIT_S,
+            socket_timeout=max(poll_block_ms, 1) / 1000 + _SOCKET_TIMEOUT_MARGIN_S,
+            socket_keepalive=True,
+        )
+        # Opens nothing; an unknown option in the query string fails only here.
+        pool.connection_class(**pool.connection_kwargs)
+    except Exception:
+        # redis-py's text can quote a piece of the password (an unescaped "#" or
+        # "/" in it ends the host part early), so it is neither shown nor chained.
+        raise ConfigurationError(
+            f"{setting} is not a valid Redis URL: {_redact_broker_url(url)}. Expected "
+            "redis://[user:password@]host[:port][/db] (rediss:// for TLS, unix:///path for a "
+            "socket), with special characters in the password percent-encoded and only "
+            "options redis-py knows after the '?'"
+        ) from None
+    return Redis.from_pool(pool)
+
+
 def _glob_escape(text: str) -> str:
     """Escape SCAN MATCH glob metacharacters so ``text`` matches literally."""
     return re.sub(r"([\\*?\[\]])", r"\\\1", text)
@@ -217,28 +297,16 @@ class RedisStreamsBroker:
         poll_block_ms: int = 1000,
     ) -> None:
         if client is not None:
-            self._client = client
+            self._client = self._read_client = client
         else:
-            # Lazy import keeps redis a soft dependency.
-            try:
-                from redis.asyncio import Redis
-            except ImportError as exc:
-                # A bare ModuleNotFoundError('No module named redis') surfaces
-                # from whichever call first touched the broker and names neither
-                # the broker that needs it nor the extra that installs it.
-                raise ConfigurationError(
-                    "The 'redis-streams' broker requires redis-py (async). "
-                    "Install the extra: pip install 'modupy[redis]'"
-                ) from exc
-
-            # XREADGROUP BLOCK is a server-side timeout: without a socket
-            # timeout, a hung server or half-open connection stalls a read
-            # forever. redis-py lets query options in the URL override these.
-            self._client = Redis.from_url(
-                url or _DEFAULT_URL,
-                socket_timeout=max(poll_block_ms, 1) / 1000 + _SOCKET_TIMEOUT_MARGIN_S,
-                socket_keepalive=True,
+            self._client = _connect(url or _DEFAULT_URL, poll_block_ms)
+            # A blocking read holds its connection for the whole block, so reads
+            # have their own, one per stream, and never starve publishes and acks.
+            self._read_client = _connect(
+                url or _DEFAULT_URL, poll_block_ms, max_connections=sys.maxsize
             )
+        # Set when no setting named a URL, for the error of a failed connection.
+        self._url_is_default = False
         self._stream_prefix = stream_prefix
         self._consumer_group = consumer_group or _DEFAULT_GROUP
         self._max_stream_len = _positive_int(
@@ -317,6 +385,12 @@ class RedisStreamsBroker:
             await self._client.xgroup_create(stream, group_name, id="0", mkstream=True)
             logger.info("created consumer group %r on stream %s", group_name, stream)
         except Exception as exc:  # redis.exceptions.ResponseError on BUSYGROUP
+            if self._url_is_default and type(exc).__name__ == "ConnectionError":
+                raise ConfigurationError(
+                    f"no Redis answers at {_DEFAULT_URL}, the default used because no URL is "
+                    "set. Set REDIS_URL or [tool.modulith.broker] url to your Redis, or start "
+                    f"one there ({exc})"
+                ) from None
             if "BUSYGROUP" not in str(exc):
                 raise
             logger.debug("consumer group %r already exists on %s", group_name, stream)
@@ -342,7 +416,7 @@ class RedisStreamsBroker:
         """
         stream = self._stream_name(target)
         group_name = group or self._consumer_group
-        messages = await self._client.xreadgroup(
+        messages = await self._read_client.xreadgroup(
             group_name, consumer, {stream: ">"}, count=count, block=block_ms
         )
         for _stream, entries in messages or ():
@@ -815,6 +889,8 @@ class RedisStreamsBroker:
     async def close(self) -> None:
         """Disconnect from Redis. Idempotent-friendly (close-after-close ok)."""
         await self._client.aclose()
+        if self._read_client is not self._client:
+            await self._read_client.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -855,16 +931,23 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
     dlq_maxlen = _env("MODULITH_BROKER_DLQ_MAX_STREAM_LEN") or opts.get("dlq_max_stream_len")
     # Only the workers' consumers use it; checked here so a bad value stops the parent.
     _retry_backoff(opts)
+    poll_block_ms = opts.get("poll_block_ms", 1000)
+    env_url = as_worker_sees("REDIS_URL", "MODULITH_BROKER_URL")
+    url = env_url or opts.get("url") or _DEFAULT_URL
+    env_name = "REDIS_URL" if "REDIS_URL" in os.environ else "MODULITH_BROKER_URL"
+    # Raises under the name of the setting the URL came from.
+    _connect(url, poll_block_ms, setting=env_name if env_url else "[tool.modulith.broker] url")
     broker = RedisStreamsBroker(
-        url=as_worker_sees("REDIS_URL", "MODULITH_BROKER_URL") or opts.get("url") or _DEFAULT_URL,
+        url=url,
         stream_prefix=as_worker_sees("MODULITH_STREAM_PREFIX", "MODULITH_BROKER_STREAM_PREFIX")
         or opts.get("stream_prefix")
         or _DEFAULT_PREFIX,
         max_stream_len=maxlen_env or opts.get("max_stream_len", _DEFAULT_MAXLEN),
         dlq_max_stream_len=dlq_maxlen,
         max_payload_bytes=_resolve_max_payload_bytes(opts),
-        poll_block_ms=opts.get("poll_block_ms", 1000),
+        poll_block_ms=poll_block_ms,
     )
+    broker._url_is_default = not (env_url or opts.get("url"))
     registry.register(_REDIS_SCHEME, broker)
     logger.info("registered redis-streams broker (prefix=%s)", broker._stream_prefix)
 

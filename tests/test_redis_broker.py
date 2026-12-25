@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import socket
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -1410,7 +1411,7 @@ async def test_register_hook_default_group_ignores_consumer_group_settings(
         "_config",
         Configuration(package="fakeapp", broker="redis-streams", broker_options=options),
     )
-    monkeypatch.setattr(Redis, "from_url", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(Redis, "from_pool", lambda pool: fake)
 
     registry = BrokerRegistry()
     modulith_register_brokers(registry=registry)
@@ -1563,6 +1564,70 @@ def test_consumer_factory_reads_the_retry_backoff_from_options_and_environment(
 
     assert isinstance(consumer, BrokerConsumer)
     assert (consumer._retry_backoff_base_s, consumer._retry_backoff_cap_s) == (2.5, 40.0)
+
+
+@pytest.mark.parametrize(
+    "source", ["MODULITH_BROKER_URL", "REDIS_URL", "[tool.modulith.broker] url"]
+)
+@pytest.mark.parametrize(
+    "url",
+    [
+        "localhost:6379",
+        "postgres//app:s3cret@h/d",
+        "redis://app:s3cret@h:port/0",
+        "redis://app:s3cret#1@h/0",
+        "redis://app:s3cret@h/0?no_such_option=1",
+    ],
+)
+def test_a_malformed_url_is_one_error_line_naming_its_setting_without_the_password(
+    make_fake_app, monkeypatch, source: str, url: str
+) -> None:
+    from typer.testing import CliRunner
+
+    from modulith import configure
+    from modulith.cli import app
+
+    make_fake_app({"orders": ""})
+    monkeypatch.delenv("MODULITH_BROKER_URL", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    if source.endswith("_URL"):
+        monkeypatch.setenv(source, url)
+        configure(package="fakeapp", broker="redis-streams")
+    else:
+        configure(package="fakeapp", broker="redis-streams", broker_options={"url": url})
+
+    result = CliRunner().invoke(app, ["info"])
+
+    assert result.exit_code == 1, result.output
+    assert f"{source} is not a valid Redis URL" in " ".join(result.output.split())
+    assert "Traceback" not in result.output
+    assert "s3cret" not in result.output
+
+
+@pytest.mark.parametrize("url_set", [False, True])
+async def test_a_worker_that_cannot_reach_the_default_url_names_the_unset_setting(
+    make_fake_app, monkeypatch, url_set: bool
+) -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from modulith import configure
+    from modulith.runtime import _runtime
+
+    make_fake_app({"orders": ""})
+    monkeypatch.delenv("MODULITH_BROKER_URL", raising=False)
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379" if url_set else " ")
+    configure(package="fakeapp", broker="redis-streams")
+    _runtime.ensure_bootstrapped()
+    broker = _runtime.broker_registry.get("redis-streams")
+
+    async def refused(*args: Any, **kwargs: Any) -> None:
+        raise RedisConnectionError("Error 111 connecting to localhost:6379.")
+
+    monkeypatch.setattr(broker._client, "xgroup_create", refused)
+    with pytest.raises(RedisConnectionError if url_set else ConfigurationError) as raised:
+        await broker.ensure_group("t", "g")
+    assert ("Set REDIS_URL or [tool.modulith.broker] url" in str(raised.value)) is not url_set
+    assert "Error 111 connecting to localhost:6379." in str(raised.value)
 
 
 def test_register_hook_rejects_a_retry_backoff_base_above_its_cap(
@@ -1771,19 +1836,19 @@ def test_register_hook_whitespace_only_env_counts_as_unset(
         "_config",
         Configuration(package="fakeapp", broker="redis-streams", broker_options=options),
     )
-    urls: list[str] = []
+    servers: list[tuple[str, int]] = []
 
-    def from_url(url: str, **kwargs: object) -> FakeRedis:
-        urls.append(url)
+    def from_pool(pool: Any) -> FakeRedis:
+        servers.append((pool.connection_kwargs["host"], pool.connection_kwargs["port"]))
         return fake
 
-    monkeypatch.setattr(Redis, "from_url", from_url)
+    monkeypatch.setattr(Redis, "from_pool", from_pool)
 
     registry = BrokerRegistry()
     modulith_register_brokers(registry=registry)
     broker = registry.get("redis-streams")
 
-    assert urls == ["redis://from-options:6380"]
+    assert set(servers) == {("from-options", 6380)}
     assert (broker._stream_prefix, broker._max_stream_len, broker._dlq_max_stream_len) == (
         "from-options",
         500,
@@ -1891,6 +1956,20 @@ async def test_socket_options_in_the_url_win_over_defaults() -> None:
         assert kwargs["socket_keepalive"] is False
     finally:
         await broker.close()
+
+
+async def test_a_refused_connection_fails_instead_of_holding_the_pool() -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    with socket.socket() as not_listening:
+        not_listening.bind(("127.0.0.1", 0))
+        broker = RedisStreamsBroker(url=f"redis://127.0.0.1:{not_listening.getsockname()[1]}")
+        try:
+            async with asyncio.timeout(15):
+                with pytest.raises(RedisConnectionError, match="connecting to"):
+                    await broker.publish("orders.Placed", b"{}")
+        finally:
+            await broker.close()
 
 
 @event
@@ -2114,5 +2193,19 @@ async def test_integration_a_large_max_stream_len_still_dead_letters(
         assert [f[b"data"] for _id, f in dead] == [b'{"n": 1}']
         pending = await redis_client.xpending(f"{redis_key_prefix}.{stream}", "itest")
         assert pending["pending"] == 0
+    finally:
+        await broker.close()
+
+
+@pytest.mark.integration
+async def test_integration_a_burst_larger_than_the_connection_pool_waits(
+    redis_url, redis_client, redis_key_prefix
+) -> None:
+    # poll_block_ms sets the socket timeout too: a busy machine can need longer than
+    # the default 6 s to open 100 connections at once.
+    broker = RedisStreamsBroker(url=redis_url, stream_prefix=redis_key_prefix, poll_block_ms=60_000)
+    try:
+        await asyncio.gather(*(broker.publish("burst", b"{}") for _ in range(150)))
+        assert await redis_client.xlen(f"{redis_key_prefix}.burst") == 150
     finally:
         await broker.close()
