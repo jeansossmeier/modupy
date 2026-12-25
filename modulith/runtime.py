@@ -25,7 +25,7 @@ from dataclasses import fields, replace
 from datetime import UTC, datetime
 from functools import partial
 from types import ModuleType
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
 import modulith
@@ -50,8 +50,10 @@ from .event_bus import (
     log_listener_failure,
 )
 from .manager import create_plugin_manager
-from .serializers import JsonEventSerializer, _event_type_name
 from .types import EventPublication, EventPublishReceipt, ModuleInfo, Violation
+
+if TYPE_CHECKING:
+    from .serializers import JsonEventSerializer
 
 logger = logging.getLogger("modulith")
 
@@ -608,6 +610,8 @@ class Runtime:
         """Register on ``event_bus``, and let the outbox read the event's saved rows back."""
         event_bus.register(event_type, handler)
         if self._outbox_serializer is not None and self.local_listeners([handler]):
+            from .serializers import _event_type_name
+
             allowed = self._outbox_serializer._allowed_event_types
             assert allowed is not None  # bind_configured_outbox passed a list
             allowed.add(_event_type_name(event_type))
