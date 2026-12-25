@@ -13,7 +13,7 @@ Read this when:
 - [How the CLI finds the project and the package](#how-the-cli-finds-the-project-and-the-package)
 - [Which commands import your code](#which-commands-import-your-code)
 - [Exit codes](#exit-codes)
-- [Commands](#commands): [`init`](#modulith-init), [`add module`](#modulith-add-module), [`skill install`](#modulith-skill-install), [`info`](#modulith-info), [`verify`](#modulith-verify), [`doctor`](#modulith-doctor), [`dev`](#modulith-dev), [`run`](#modulith-run), [`docs`](#modulith-docs), [`audit`](#modulith-audit), [`migrate`](#modulith-migrate), [`outbox`](#modulith-outbox), [`broker`](#modulith-broker), [`extract`](#modulith-extract), [`k8s-manifest`](#modulith-k8s-manifest), [`openapi`](#modulith-openapi)
+- [Commands](#commands): [`init`](#modulith-init), [`add module`](#modulith-add-module), [`skill install`](#modulith-skill-install), [`info`](#modulith-info), [`verify`](#modulith-verify), [`events`](#modulith-events), [`doctor`](#modulith-doctor), [`dev`](#modulith-dev), [`run`](#modulith-run), [`docs`](#modulith-docs), [`audit`](#modulith-audit), [`migrate`](#modulith-migrate), [`outbox`](#modulith-outbox), [`broker`](#modulith-broker), [`extract`](#modulith-extract), [`k8s-manifest`](#modulith-k8s-manifest), [`openapi`](#modulith-openapi)
 - [Mistakes that look right](#mistakes-that-look-right)
 
 ## Run these, in this order
@@ -22,6 +22,7 @@ Read this when:
 |---|---|---|
 | First, in any project you did not just create | `modulith info` | the package, its modules, and `outbox` / `broker` / `topology`. Exit 1 means no package was found or it does not import: fix that first |
 | There is no project yet | `modulith init myapp .` in the directory you were given, or `modulith init myapp`, then `cd myapp`; add `--empty` when the user's domain is not orders and payments | a runnable project with tests; every later command runs from the project root, the directory with its `pyproject.toml` |
+| Before you change an event or a listener | `modulith events OrderCreated`, or `modulith events payments` for one module | who publishes it, who listens, and the file and line of each |
 | A new module | `modulith add module shipping` | the module with a router and its test, mounted in `main.py` |
 | After every change, before you call the work done | `modulith verify` | exit 0 and `✓ no boundary violations` |
 | At the same moment | `pytest` | exit 0 and the number of tests that ran, which must not be 0 |
@@ -56,10 +57,10 @@ Settings, their environment variables and their precedence are in [configuration
 
 | Import your modules (run them where the app's dependencies are installed, on code you trust) | Do not |
 |---|---|
-| `info`, `verify`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only, and imports the package just when `outbox_url` is set nowhere else) |
+| `info`, `verify`, `events`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only, and imports the package just when `outbox_url` is set nowhere else) |
 
 - A module that fails to import stops every command in the left column with exit 1 and the exception. Fix the import before anything else.
-- With `strict_boundaries = true`, a boundary violation (warnings included) stops `info`, `openapi`, `k8s-manifest`, the `outbox` and `broker` commands, and `run` / `dev` under the process topology, with exit 1 and `error: boundary violations detected with strict_boundaries=True:`. `verify`, `docs`, `doctor` and `extract` still run and report the violations themselves. Single-process `dev` only warns.
+- With `strict_boundaries = true`, a boundary violation (warnings included) stops `info`, `openapi`, `k8s-manifest`, the `outbox` and `broker` commands, and `run` / `dev` under the process topology, with exit 1 and `error: boundary violations detected with strict_boundaries=True:`. `verify`, `events`, `docs`, `doctor` and `extract` still run. Single-process `dev` only warns.
 
 ## Exit codes
 
@@ -116,7 +117,7 @@ next:
 
 - `NAME` is the import package: lowercase letters, digits and `_`, starting with a letter. Without `DIR` the project root is `./NAME` and the package is `./NAME/NAME`.
 - pytest and `httpx2` are in the `dev` group under `[dependency-groups]`: a plain `uv sync` installs them, and `uv sync --no-dev` leaves them out of a production image. Without `--install`, the install step under `next:` is `uv sync`, and the others start with `uv run`, when `modulith` runs where there is no pip, as under `uvx`.
-- `DIR` may exist, such as a fresh repository holding `.git` and a README; it becomes the project root. When it is the current directory, the `next:` list has no `cd` line. A `.gitignore` already there is kept, and `init` says so: have it ignore `.venv/` and `.modulith-schemas.json`. An earlier install of this skill is kept too (``kept the existing modupy skill in .claude/skills/modupy; `modulith skill install` updates it``).
+- `DIR` may exist, such as a fresh repository holding `.git` and a README; it becomes the project root. When it is the current directory, the `next:` list has no `cd` line. A `.gitignore` already there is kept, and `init` says so: have it ignore `.venv/`. An earlier install of this skill is kept too (``kept the existing modupy skill in .claude/skills/modupy; `modulith skill install` updates it``).
 - Exit 1, with nothing written: `./NAME` exists and is not empty (`error: myapp already exists; init never overwrites it.`, then the command that starts the project in it, or elsewhere when it holds code); `DIR` holds a `pyproject.toml`, `NAME`, `NAME.py`, `tests` or, with `--ci github`, the workflow, or a file stands where one of the project's directories goes, such as `.github` (`error: <path> already exists; init never overwrites it`, naming the first of them, such as `error: tests already exists; ...`); a `modupy` in a skills directory is not this skill; the name is not a lowercase package name (`error: 'my-app' is not a lowercase Python package name, such as 'my_app'`); the name is `tests` (`error: 'tests' is the project's test directory; pick another package name`), one of the starter's dependencies (`modupy`), or already importable, such as `json` or an installed package (`error: 'json' is already an importable module, which the project would hide`).
 - A file that cannot be written, such as on a full disk: exit 1 with `error: cannot write <path>: <reason>; no part of the project was kept`.
 - Exit 1 after writing the project: the `--install` command failed (`error: ...; the project is written, so install its dependencies yourself:`, then the `cd` and the commands still to run, also printed on Ctrl-C), or this skill could not be written (`error: ...; the project is written, without this skill`).
@@ -226,6 +227,44 @@ payments:
 - On stderr: `note: ... only a run can tell what ... imports` for a computed import, and `warning: this checks the installed copy in ...` when the application is installed and differs from the source in the project: `pip install -e .`.
 - Each rule and its fix: [modules-and-contracts.md](modules-and-contracts.md). Baselines and ratchet mode: [adopting-existing-code.md](adopting-existing-code.md).
 
+### `modulith events`
+
+```text
+modulith events [NAME] [--json] [--update-schemas]
+```
+
+Shows, for every event, each place that builds it (`from`) and each listener that receives it (`to`), with module, function and `file:line`. It reads the source and the listeners registered at startup, so it needs no manifest, database or broker.
+
+| Option | Default | Effect |
+|---|---|---|
+| `NAME` | all events | only this event, or only the events this module publishes or receives |
+| `--json` | off | one JSON object on stdout: `events` (each with `name`, `type`, `location`, `externalized`, `publishers`, `listeners`) and `not_connected` (each with `problem`, `event`, `message`, `location`, `fix`) |
+| `--update-schemas` | off | records every event's fields in `.modulith-schemas.json`, here or beside `pyproject.toml`; commit it. Not with `NAME` or `--json` |
+
+```text
+$ modulith events
+OrderCreated  myapp/contracts/events.py:8
+  from  orders     create_order  myapp/orders/__init__.py:12
+  to    inventory  reserve       myapp/inventory/__init__.py:12
+  to    payments   charge        myapp/payments/__init__.py:7
+
+PaymentReceived  myapp/contracts/events.py:14
+  from  payments   charge        myapp/payments/__init__.py:8
+  to    orders     on_payment    myapp/orders/__init__.py:21
+✗ to    shipping   ship          myapp/shipping/handlers.py:7  never runs: nothing imports this file
+
+2 events. Not connected (1):
+  shipping.ship never runs: nothing imports myapp/shipping/handlers.py
+    fix: add `from myapp.shipping import handlers as handlers  # noqa: E402` at the end of myapp/shipping/__init__.py
+```
+
+- Exit 0 also when something is not connected: `modulith verify` is the check for CI, and it fails for a listener that never runs. Exit 1: `NAME` is no event and no module, no module was found, or the record of `--update-schemas` cannot be read or written.
+- `Not connected` also lists an event that is published but nobody listens to, one that has a listener but no publisher, and one that is neither. Nothing fails for these: an event may be there for later. An `@externalized` event is never listed, since its other end can be another application.
+- A listener that runs only once something imports its file, such as a worker script, shows `runs once scripts/worker.py:3 imports it`.
+- A publisher is a place that builds the event, `OrderCreated(...)`, also when another function publishes it. One built through a variable that holds the class, or with `dataclasses.replace`, can be missed.
+- Test suites inside modules neither publish nor listen here.
+- With a `.modulith-schemas.json`, `verify` and `doctor` report changes to event classes as `event-schema` ([modules-and-contracts.md](modules-and-contracts.md)). Running `--update-schemas` again accepts what changed and prints `accepted: ...` for each breaking change.
+
 ### `modulith doctor`
 
 ```text
@@ -244,9 +283,9 @@ modulith doctor — myapp (topology single, broker memory, outbox memory)
 ✓ modules — 4 found: contracts, inventory, orders, payments
 ✓ outbox health — the outbox is off: events are delivered in memory, not saved
 ✓ boundary health — 0 violation(s)
-✓ listener registration — no manifests declared
+✓ listener registration — 3 listener(s) registered
 ✓ process-split readiness — 100% of cross-module interactions via events — microservice-ready
-✓ schema drift — recorded 2 event schema(s)
+✓ schema drift — not tracked; `modulith events --update-schemas` starts a record of the event schemas
 - not checked, does not apply here: workers, broker connection, shm notifier, actuator token, single-host broker, redis retention
 
 overall: ok
@@ -262,7 +301,7 @@ Problems come first, errors before warnings, and `→` says what to type or chan
 ```
 
 - Exit 1 only when a check reports an error (`overall: error`). `overall: warn` exits 0.
-- It writes `.modulith-schemas.json` in the current directory: the first run records each event's fields, and a later run reports a changed or removed event once, as a warning, then records the new shape.
+- It records nothing, so it can run in a read-only container and reports the same thing twice in a row.
 - What each check means: [deployment.md](deployment.md).
 
 ### `modulith dev`
@@ -332,7 +371,9 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 modulith docs [--output-dir PATH]
 ```
 
-Writes Mermaid diagrams and one page per module to `--output-dir` (default `docs/modulith`): `architecture.mmd`, `events.mmd` and `modules/<module>.md`. Exit 1 when the directory cannot be written.
+Writes Mermaid diagrams and one page per module to `--output-dir` (default `docs/modulith`): `architecture.mmd`, `events.mmd` and `modules/<module>.md`. The arrows are the events and imports in the code, manifests or not. Exit 1 when the directory cannot be written.
+
+The page of a module that is gone is removed: `removed modules/shipping.md: its module is gone`. A page that someone edited, or that `modulith docs` did not write, stays and is named on stderr.
 
 ### `modulith audit`
 

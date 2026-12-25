@@ -82,7 +82,7 @@ How to read it:
 - **Shared tables** are table names written as literals (`Table("orders", ...)`, `__tablename__`, `ForeignKey("orders.id")`) in more than one candidate. Each needs one owning module.
 - **Listener-shaped code** lists files with a function named `on_*`, `handle_*` or `process_*`, or decorated with a name containing `receiver`, `signal`, `listener`, `connect` or `subscribe`.
 - **Readiness score** = listener-shaped files ÷ (cross-module imports + listener-shaped files) × 100, and 100 when there are neither. Shared tables are not in it. Cross-module imports with no listener-shaped files score 0. It gates nothing; use it to compare runs.
-- **Recommended Next Steps** are the same in every report and start with the baseline. On code that is not yet in module packages, do step 2 first.
+- **Recommended Next Steps** start with the baseline, and advise turning imports into events only when there are cross-module imports. On code that is not yet in module packages, do step 2 of this file first.
 - The report has relative paths and no timestamp, so it can be committed and diffed.
 
 The score is `n/a` on the console (`not applicable` in the report) when there are fewer than two module candidates: a flat package with every file directly in it, a package with one subpackage, or `modulith audit .` above `src/`. It is also withheld when no import crosses candidates but some imports name packages below the audited directory that are not candidates. The console prints the reason as a `warning:` line:
@@ -271,7 +271,7 @@ async def on_order_created(event: OrderCreated) -> None:
 from myapp.inventory import handlers as handlers  # registers the listener
 ```
 
-Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith verify --update-baseline` (rule 2 or 3 above). Without the import in `inventory/__init__.py` the listener never registers and nothing reports it, so a test must prove the stock is reserved; the [recipes.md](recipes.md) flow tests show how. Leave the existing tests and `conftest.py` as they are: importing the app at the top works beside flow tests that import it inside the test function. `modulith doctor`'s process-split readiness rises as calls become events.
+Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith verify --update-baseline` (rule 2 or 3 above). Without the import in `inventory/__init__.py` the listener never registers and `verify` reports `listener-not-imported`. A test must still prove the stock is reserved; the [recipes.md](recipes.md) flow tests show how. Leave the existing tests and `conftest.py` as they are: importing the app at the top works beside flow tests that import it inside the test function. `modulith doctor`'s process-split readiness rises as calls become events.
 
 - In one process `publish()` waits for every listener and re-raises the first failure, as the direct call did.
 - A sync view cannot `await`; it calls `publish_sync(event)` from `modulith`.

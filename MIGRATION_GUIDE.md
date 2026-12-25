@@ -220,6 +220,8 @@ from app.inventory import handlers  # noqa: F401 — registers the @listeners
 That last import matters: module discovery imports each module *package*
 (its `__init__.py`), not every submodule — a `@listener` in `handlers.py`
 only registers if the package imports it (or a `_manifest.py` declares it).
+`modulith verify` fails on a file with listeners that nothing imports, and
+`modulith events` shows which listeners each event reaches.
 
 Solid arrows are imports, dotted arrows are the event at runtime:
 

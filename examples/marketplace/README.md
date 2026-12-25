@@ -91,6 +91,17 @@ rule runs each time the app starts, because `pyproject.toml` sets
 production.
 
 ```bash
+$ modulith events StockRejected
+StockRejected  marketplace/contracts/__init__.py:36
+  from  inventory  on_order_placed    marketplace/inventory/handlers.py:90
+  to    orders     on_stock_rejected  marketplace/orders/handlers.py:65
+1 of 12 events, all connected
+```
+
+`events` answers who publishes an event and who listens to it. Without a name
+it prints all 12, and what is not connected.
+
+```bash
 $ modulith docs --output-dir build/docs
 generated 10 file(s) in build/docs:
   architecture.mmd
@@ -172,7 +183,7 @@ modulith doctor — marketplace (topology single, broker database, outbox postgr
 ✓ listener registration — 17 declared listener(s), all registered
 ✓ process-split readiness — 93% of cross-module interactions via events — process-split ready
     orders: 1 direct cross-module import(s)
-✓ schema drift — recorded 12 event schema(s)
+✓ schema drift — not tracked; `modulith events --update-schemas` starts a record of the event schemas
 overall: ok
 ```
 

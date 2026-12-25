@@ -454,7 +454,7 @@ myapp/
 
 The verifier treats `myapp.contracts` (or whatever name `[tool.modulith].contracts_module` points at) as a sink: everyone may import from it; it may not import from any module. Schema changes there are intentional and visible.
 
-For the distributed case, `contracts` becomes versioned. Today the broker carries an `event_type` header (the fully-qualified class name) that consumers use to resolve and deserialize each message; arbitrary additional headers pass through the generic `headers` dict. A dedicated `schema_version` header is **planned, not yet provided** — until it lands, consumers that need version checks build them on the headers passthrough (and the doctor's schema-drift check flags event-definition changes as the cue to version consciously, see [§8.5](#85-the-doctor-command)).
+For the distributed case, `contracts` becomes versioned. Today the broker carries an `event_type` header (the fully-qualified class name) that consumers use to resolve and deserialize each message; arbitrary additional headers pass through the generic `headers` dict. A dedicated `schema_version` header is **planned, not yet provided** — until it lands, consumers that need version checks build them on the headers passthrough (and `modulith verify` compares the event classes with a committed record of their fields and fails on a change that stored events cannot survive, see [§8.6](#86-event-schemas)).
 
 ### 5.4 The Manifest File
 
@@ -500,7 +500,7 @@ myapp/
 └── main.py               # FastAPI app; includes each module's router
 ```
 
-Discovery imports each module *package* (its `__init__.py`), not every submodule: `@listener` functions in `handlers.py` register only if the package imports them (`from . import handlers`) or a `_manifest.py` declares them.
+Discovery imports each module *package* (its `__init__.py`), not every submodule: `@listener` functions in `handlers.py` register only if the package imports them (`from . import handlers`) or a `_manifest.py` declares them. `modulith verify` reports a file with listeners that nothing imports ([§8.1](#81-the-default-rules)).
 
 A module with routes re-exports its `router` from `__init__.py`, because a module running in its own process serves exactly that `router` under `/<module>`. Nothing mounts `api.py` by itself: in a single process `main.py` includes each router.
 
@@ -723,6 +723,8 @@ The built-in verifier in `modulith/builtin/verifier.py` ships these rules:
 5. **Module data ownership** (`data-ownership`) — when manifests declare `owns_tables=[...]`, a `Table(...)` definition, a `__tablename__` assignment or a `ForeignKey("table.col")` string literal that names a table another module owns is flagged, as is a table that two manifests both claim; a module with a non-empty `owns_tables` also gets a warning for any table it defines but omits from that list, so the manifest stays a complete inventory. The check is best-effort and reports warnings only ([§8.2](#82-the-ast-based-verifier))
 6. **Contracts is a sink** (`contracts-is-sink`) — every module may import from the contracts module, and the contracts module may not import any application module
 7. **No import of an `own_process` module** (`own-process-import`, a warning) — a module that imports, outside `if TYPE_CHECKING:`, a module `[tool.modulith] own_process` names loads that module's code into its own process too, which is what `own_process` keeps apart
+8. **Every file with a listener is imported** (`listener-not-imported`) — a `@listener` in a file that nothing imports never registers, and its events are dropped in silence. The message names the file, its listeners with their events, and the import line to add. Only a file that nothing can load is reported. Any import of it in the project counts, inside a function, under a condition or in `main.py` too; so does its dotted name in a string, in a Python file or in `pyproject.toml`, and so does a file that runs by itself: one with a `__main__` guard, or one that builds an application such as `FastAPI()`. Imports by tests do not count. When a computed import may load it, such as `import_module(name)`, it is a warning
+9. **Stored events stay readable** (`event-schema`) — in a project that keeps a record of its event schemas, a change to an event class that stored events or a process still running cannot survive ([§8.6](#86-event-schemas)). Without a record it reports nothing
 
 Three more findings are about the check itself. `parse-error` (an error, never disabled) names a file or directory that could not be read, because no other rule saw it. `missing-init` (a warning) names a directory beside the modules that holds Python files and no `__init__.py`: Python imports it, but it is no module, so nothing checks it. `unused-ignore` (a warning) names an ignore comment that silences nothing ([§8.3](#83-ratcheting-mode)).
 
@@ -730,7 +732,7 @@ Three more findings are about the check itself. `parse-error` (an error, never d
 
 ### 8.2 The AST-Based Verifier
 
-Implementation: one scan (`modulith/builtin/_source.py`), shared by `verify`, `doctor`, `audit`, `extract` and the strict start, decides which files belong to a module, parses each once with `ast.parse()` and records its imports, the uses of names read off a module object, the table names and the ignore comments, each with its line. The rules (`modulith/builtin/verifier.py`) compare those records and emit a `Violation` for each failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute.
+Implementation: one scan (`modulith/builtin/_source.py`), shared by `verify`, `doctor`, `events`, `docs`, `audit`, `extract` and the strict start, decides which files belong to a module, parses each once with `ast.parse()` and records its imports, the uses of names read off a module object, the table names and the ignore comments, each with its line. The rules (`modulith/builtin/verifier.py`) compare those records and emit a `Violation` for each failure. The verifier hookspec is aggregating, so multiple plugins (built-in + custom) all contribute.
 
 The scan leaves out hidden files and directories, caches, virtualenvs and test suites (a `tests/` or `test/` directory that holds test files): reaching across boundaries is what tests may do. It follows a name only while it is certainly bound to an application module, so a local variable that shares a module's name is never taken for it. What only a run can tell stays unseen: a target computed for `importlib.import_module()`, which `verify` lists on stderr, and `getattr(orders, "_rows")`. Files directly under the application package, such as `main.py`, belong to no module and are not checked.
 
@@ -762,7 +764,7 @@ An entry says what is coupled to what, by which rule, and in how many files: `pa
 
 A single justified exception needs no baseline: `# modulith: ignore[no-internal-imports]` at the end of a line drops that rule's violation on that line, and `ignore[rule-a, rule-b]` several. It works for every rule, plugin-contributed ones and `parse-error` included, wherever verification runs, the strict start too. On an import it also takes the import out of a cycle when it names `no-cyclic-dependency`. There is no form without a rule name and none for whole files.
 
-`strict_boundaries` ignores the baseline. It stops the start on any violation, warnings included, except for what 0.13.2 did not detect (such as uses through a module object, `missing-init`, `unused-ignore` and a declared dependency that is no module), which it logs in one warning: upgrading must not stop an app that starts.
+`strict_boundaries` ignores the baseline. It stops the start on any violation, warnings included, except for what 0.13.2 did not detect (such as uses through a module object, `missing-init`, `unused-ignore`, `listener-not-imported`, `event-schema` and a declared dependency that is no module), which it logs in one warning: upgrading must not stop an app that starts.
 
 Same pattern as `mypy --strict` rolling out gradually. The baseline diff in git review shows what got fixed and what got worse. This is the single biggest adoption lever — without it, modupy is "for new projects only."
 
@@ -787,13 +789,27 @@ Output is Markdown, written to `MIGRATION.md` or the file `--output` names (`-` 
 - **Broker connection**: whether an adapter is installed for `broker` and its server answers within 5 seconds; an error under `topology = "processes"`, a warning in one process, which sends nothing to it
 - **Boundary health**: violation count, and drift from the ratchet baseline file that `--baseline=PATH` names (default `.modulith-baseline.json`, the same option and default as `modulith verify`): violations the baseline lists only warn, a violation it does not list is an error, and a missing file counts as an empty baseline
 - **Process-split readiness**: percentage of cross-module interactions that are events vs direct calls (the "are you ready to split this module?" metric), plus per-module counts of cross-module table references and of tables not prefixed with the module's name — table-only coupling reports a warning even when there are no import/event interactions, and the "microservice-ready" tier requires zero cross-module table references
-- **Schema drift**: events whose field definitions (name, annotation, default — fingerprinted via AST) changed since the last doctor run. The check is an unconditional fingerprint diff against a cache file (`.modulith-schemas.json`): it flags *every* definition change as the cue to version consciously — it does not read or compare any `schema_version` attribute
+- **Schema drift**: what `verify` reports as `event-schema`, an error for a change that stored events cannot survive and a warning for one that is only not recorded yet. A project without a record gets one line that says how to start one
 - **Outbox health**: incomplete, completed, and dead-lettered counts, and whether the application's own Alembic would drop modupy's tables ([§10.1](#101-postgres-outbox-store)). No answer within 5 seconds, missing tables, and a durable outbox no worker could start with are errors; an `outbox_url` that nothing uses is a warning
-- **Listener registration coverage**: declared listeners vs actually-registered listeners
+- **Listener registration**: listeners in a file that nothing imports (`listener-not-imported`), and listeners a manifest declares that did not register
 - **SHM notifier**: whether each SHM broker's hint ring actually attached (a `shm_capacity` change on an existing hint file leaves the notifier dead — delivery still works, only slower)
 - **Actuator token**: under `topology = "processes"`, whether the actuator would start unmounted (`auto` mode, no `MODULITH_ACTUATOR_TOKEN`, non-loopback bind) or refuse to start (`token` mode, no token, reported as an error)
 - **Single-host broker**: a per-host broker (`shm`, or `database` on embedded SQLite) configured under a detected container runtime — a warning under Docker, an error under Kubernetes when `production = true`
 - **Redis retention**: a `redis-streams` `max_stream_len` below the safe minimum, tightened by a live pending+lag backlog query when a client is reachable
+
+It records nothing, so it runs in a read-only directory and reports the same thing twice in a row.
+
+### 8.6 Event Schemas
+
+An event outlives the code that published it: rows wait in the outbox, messages wait in a broker, and during a rolling deploy two versions of the application read each other's events. `modulith events --update-schemas` records the fields of every event class the application defines in `.modulith-schemas.json`, in the working directory or beside `pyproject.toml`. Commit the file. From then on `verify` and `doctor` compare the event classes with it, nested dataclasses, lists, unions, enums and typed dicts included:
+
+| Change | Result |
+|---|---|
+| a field removed or renamed; a new field without a default; a default removed; a changed type; `None`, an enum value or a union member no longer accepted; an event class removed or moved | error, with the field and the safe way to do it |
+| a new field with a default; `None`, an enum value or a union member newly accepted; a new event | warning until it is recorded. It adds which new forms a process still running the old version cannot read: a new enum value or union member, or a new field of a nested value |
+| field order, another default, a method, another name for the same type | nothing |
+
+Running `modulith events --update-schemas` again accepts the change, and prints each breaking one it accepts. The rule has the usual ways out: an ignore comment on the `class` line, the baseline and `disabled_rules`. The record is the opt-in: without the file nothing is compared, and the hashes that `doctor` kept in a file of this name up to 0.13 count as no record. An event class that another distribution defines is not recorded; that project keeps its own.
 
 ---
 
@@ -1148,11 +1164,13 @@ Extra: `modupy[otel]` (built-in plugin `modulith/builtin/observability.py`; a si
 
 `modulith/builtin/docs.py`. Generates:
 
-- `docs/modulith/architecture.mmd` — Mermaid flowchart of modules and their dependencies
+- `docs/modulith/architecture.mmd` — Mermaid flowchart of the modules, with an arrow for each event from its publisher to each listener and one for each import between modules. Imports of the contracts module are left out: every module has them
 - `docs/modulith/modules/<name>.md` — Application Module Canvas (public API, events published, events consumed, dependencies, owned tables, internal files)
-- `docs/modulith/events.mmd` — Sequence diagram of event flows
+- `docs/modulith/events.mmd` — Sequence diagram of event flows, in the order one event leads to the next
 
-A module with a `_manifest.py` gets the canvas's events, dependencies and owned tables from it. Without one, the canvas reads the source instead: the module's `@event` classes are listed under `## Events Published`, the event type annotated on the first parameter of each `@listener` under `## Events Consumed`, and dependencies and owned tables are left out. The configured contracts module (`[tool.modulith].contracts_module`) defines the shared event types and publishes none itself, so without a manifest its `@event` classes are listed under `## Events Defined` instead.
+The connections are those `modulith events` shows: found in the code, together with what a `_manifest.py` declares. A listener that never runs is not drawn. The public API is what the module's `__init__.py` exports. Dependencies and owned tables come from the manifest and are left out without one. The contracts module (`[tool.modulith].contracts_module`) lists its classes under `## Events Defined`.
+
+Each page ends with a comment that names the module and holds a hash of the page. When a module is gone, the next run removes its page, but only one whose hash still matches: a page that was edited, or that modupy did not write, stays, and the command names it on stderr.
 
 The default output directory is `docs/modulith`; `modulith docs --output-dir=DIR` redirects it.
 
@@ -1234,6 +1252,7 @@ modulith skill install [--user] [--dir=PATH]
 modulith dev APP_MODULE [--topology=single|processes] [--isolate=MODULE] [--reload/--no-reload] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT] [--events/--no-events]
 modulith run APP_MODULE [--topology=single|processes] [--workers=JSON] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT]
 modulith verify [--mode=strict|ratchet] [--baseline=PATH] [--update-baseline] [--fail-on-warnings] [--json]
+modulith events [NAME] [--json] [--update-schemas]
 modulith docs [--output-dir=DIR]
 modulith audit [PATH] [--output=FILE] [--force]
 modulith extract MODULE [--output=DIR] [--force]
@@ -1500,6 +1519,8 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `_starter.py` | ✅ | `modulith init`: the starter project, the quickstart example file for file; `modulith add module`: a new module |
 | `_skill.py` | ✅ | `modulith skill install`: copy the packaged skill into a skills directory |
 | `skill/` | ✅ | The Agent Skill that teaches AI coding assistants modupy: `SKILL.md` and its `references/` |
+| `_events.py` | ✅ | `modulith events`: who publishes each event, who listens, and which listeners never run |
+| `_schemas.py` | ✅ | The committed record of event schemas, and what a change to an event class breaks |
 | `extract.py` | ✅ | `modulith extract`: scaffold a standalone service from one module |
 | `k8s.py` | ✅ | `modulith k8s-manifest`: a Deployment and Service per module plus one Ingress |
 | `openapi.py` | ✅ | `modulith openapi`: build each module's OpenAPI document and merge them |
@@ -1514,7 +1535,7 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `__init__.py` | ✅ | Regular package: its docstring says the built-ins are ordinary first-party plugins with no special privileges |
 | `discovery.py` | ✅ | Default subpackage walker |
 | `verifier.py` | ✅ | AST-based boundary verification (Phase 1) |
-| `_source.py` | ✅ | Internal: the one source scan behind verify, doctor, audit and extract |
+| `_source.py` | ✅ | Internal: the one source scan behind verify, doctor, events, docs, audit and extract |
 | `outbox.py` | ✅ | Outbox plugin core, calls store adapter (Phase 1) |
 | `observability.py` | ✅ | OTel auto-instrumentation (Phase 2) |
 | `docs.py` | ✅ | Mermaid + canvas generation (Phase 1) |

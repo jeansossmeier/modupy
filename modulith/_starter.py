@@ -317,9 +317,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-
-# modulith doctor's local cache of event schemas
-.modulith-schemas.json
 """
 
 # Actions at the versions modupy's own CI runs.

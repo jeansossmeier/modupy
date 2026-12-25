@@ -148,7 +148,11 @@ topology) follows the same rule. With a store and a bound session its
 route is saved as a row and sent after the commit. Otherwise it is sent
 inline, and a broker failure propagates to the caller.
 
-A class or ``None`` in place of an event instance raises ``TypeError``.
+A class, ``None``, or a value of a builtin type that no listener takes, such
+as a dict, raises ``TypeError`` in place of an event instance. An event that
+is saved or sent to a broker is read back from JSON by importing its class,
+so a field without a JSON form and a class defined inside a function raise
+``TypeError`` too.
 
 Example::
 
@@ -208,8 +212,8 @@ a ``def`` route, and on the daemon-thread loop otherwise.
 Calling publish_sync() while modulith is bootstrapping on this same
 thread (module code imported by discovery) raises RuntimeError
 immediately instead of deadlocking against the bootstrap lock until the
-timeout expires. A class or ``None`` in place of an event instance raises
-TypeError.
+timeout expires. What ``publish()`` refuses with a TypeError, such as a class
+in place of an event instance, raises it here too.
 
 Example::
 
@@ -512,6 +516,7 @@ transformations) don't need to know them upfront.
 - `last_attempt_at: datetime | None` = `None`
 - `claim_token: str | None` = `None`
 - `trace_context: dict[str, str] | None` = `None`
+- `is_dead_lettered: bool` = `False`
 
 ### `ModuleInfo`
 

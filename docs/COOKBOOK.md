@@ -127,7 +127,9 @@ subclasses' events, so give each event type its own listener.
 
 > **Registration timing.** Discovery imports each module *package*, so keep
 > `@listener` functions reachable from the module's `__init__.py` (e.g.
-> `from . import handlers`). A listener that never imports never registers.
+> `from . import handlers`). A listener that never imports never registers:
+> `modulith verify` fails and prints the import to add (`listener-not-imported`),
+> and `modulith events` marks it `✗`.
 
 ---
 
@@ -176,6 +178,12 @@ The boundary verifier (recipe 10) treats the contracts module as a *sink* —
 every module may import from it, and it imports from no module. The default
 contracts module name is `contracts`; override it with
 `[tool.modulith].contracts_module` if your app names it differently.
+
+Events outlive a release: a row in the outbox or a message in a broker is read
+by the next version. Once you use either, run `modulith events --update-schemas`
+and commit `.modulith-schemas.json`; `modulith verify` then fails when a change
+to an event class would make stored events unreadable
+([Changing an event](DEPLOYMENT.md#changing-an-event)).
 
 ---
 

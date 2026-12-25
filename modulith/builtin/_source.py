@@ -2,9 +2,11 @@
 
 ``scan_module`` decides which files belong to a module, parses each one once
 and records what the rules compare: imports, names used at runtime, uses of a
-name through a module object, table references and ignore comments. A file or
-directory that cannot be read is part of the result (``ModuleScan.unreadable``),
-never skipped in silence. Source is parsed, never executed.
+name through a module object, table references and ignore comments, plus the
+classes, decorated functions and constructions ``modulith/_events.py`` connects
+events with. A file or directory that cannot be read is part of the result
+(``ModuleScan.unreadable``), never skipped in silence. Source is parsed, never
+executed.
 
 A command that needs the syntax trees themselves iterates ``parsed_sources``.
 """
@@ -323,6 +325,26 @@ class TableRef(NamedTuple):
     kind: str  # "define" | "reference"
 
 
+class Definition(NamedTuple):
+    """A class, or a function with a decorator."""
+
+    qualname: str  # as the object's ``__qualname__``
+    line: int
+    decorators: list[str]
+
+    # What a function's first parameter is annotated with, or None.
+    parameter: str | None = None
+
+
+class Construction(NamedTuple):
+    """A call of a class, or of a method on the class itself."""
+
+    target: str
+    line: int
+    function: str  # qualname of the function around it, "" at module level
+    passed_to: str | None  # the call it is the first argument of, or None
+
+
 @dataclass
 class Ignore:
     """One rule named by a ``# modulith: ignore[rule]`` comment."""
@@ -354,6 +376,12 @@ class SourceFile:
     # Each function with the last name of each of its decorators.
     functions: list[tuple[str, list[str]]] = field(default_factory=list)
 
+    # The names in these are dotted paths as the file's own imports resolve
+    # them: a name the file does not import is one of the file itself.
+    classes: list[Definition] = field(default_factory=list)
+    decorated: list[Definition] = field(default_factory=list)
+    constructions: list[Construction] = field(default_factory=list)
+
     # Module-level names: the module each is bound to, None for anything else.
     # A star import binds ``*``.
     bindings: dict[str, str | None] = field(default_factory=dict)
@@ -368,6 +396,12 @@ class SourceFile:
     # Why the file could not be read or parsed; every list above is then empty.
     error: str | None = None
     error_line: int | None = None
+
+    @property
+    def module(self) -> str:
+        """The dotted name the file is imported under."""
+        stem = self.path.stem
+        return self.package if stem == "__init__" else f"{self.package}.{stem}"
 
 
 class ModuleScan(NamedTuple):
@@ -393,19 +427,26 @@ class _Scope:
 
     A name maps to a dotted module only while every binding of it in the scope
     is an import of that same module; anything else that binds it maps it to
-    None. A lookup is therefore either certain or None.
+    None. A lookup is therefore either certain or None. ``origins`` maps a name
+    to the dotted path of whatever was imported, in the same way.
     """
 
-    __slots__ = ("in_class", "names", "parent", "schema")
+    __slots__ = ("in_class", "names", "origins", "parent", "qualname", "schema")
 
-    def __init__(self, parent: _Scope | None = None, *, in_class: bool = False) -> None:
+    def __init__(
+        self, parent: _Scope | None = None, qualname: str = "", *, in_class: bool = False
+    ) -> None:
         self.parent = parent
+        self.qualname = qualname
         self.in_class = in_class
         self.names: dict[str, str | None] = {}
+        self.origins: dict[str, str | None] = {}
         self.schema: str | None = None  # a class body's ``__table_args__`` schema
 
-    def bind(self, name: str, module: str | None = None) -> None:
+    def bind(self, name: str, module: str | None = None, origin: str | None = None) -> None:
         self.names[name] = module if self.names.get(name, module) == module else None
+        origin = origin or module
+        self.origins[name] = origin if self.origins.get(name, origin) == origin else None
 
     def module(self, name: str) -> str | None:
         scope: _Scope | None = self
@@ -416,6 +457,23 @@ class _Scope:
                 return scope.names[name]
             scope = scope.parent
         return None
+
+    def origin(self, names: list[str], module: str) -> str | None:
+        """The dotted path *names* stand for in the file imported as *module*.
+
+        None for a name local to a function that no import binds.
+        """
+        scope = self
+        while scope.parent is not None and names[0] not in scope.names:
+            scope = scope.parent
+        origin = scope.origins.get(names[0])
+        if origin is None and scope.parent is None:
+            origin = f"{module}.{names[0]}"
+        return origin and ".".join([origin, *names[1:]])
+
+    def nested(self, name: str) -> str:
+        """The ``__qualname__`` of what *name* defines in this scope."""
+        return f"{self.qualname}.{name}" if self.qualname else name
 
     def visible_to_functions(self) -> _Scope:
         """The scope a nested function or class looks names up in: never a class body."""
@@ -431,6 +489,10 @@ _SQLALCHEMY_TABLE_MODULES = frozenset({"schema", "sql"})
 # A node to visit: the node, its scope, whether it ever runs, and whether it
 # sits in an annotation.
 _Visit = tuple[ast.AST, _Scope, bool, bool]
+
+# A class or decorated function, the scope around it, and the annotation of a
+# function's first parameter.
+_Defined = tuple[_Scope, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, ast.expr | None]
 
 
 def _string_arg(call: ast.Call, index: int, keyword: str) -> str | None:
@@ -511,6 +573,10 @@ class _Scanner:
         self._submodules = submodules
         self._module = _Scope()
         self._chains: list[tuple[_Scope, str, tuple[str, ...], int, bool]] = []
+        self._classes: list[_Defined] = []
+        self._decorated: list[_Defined] = []
+        self._constructions: list[tuple[_Scope, list[str], int, list[str] | None]] = []
+        self._first_arguments: dict[int, list[str]] = {}
         self._declared_exports: list[str] | None = None
         self._type_checking = {"TYPE_CHECKING"}
         self._importlib: set[str] = set()
@@ -563,6 +629,35 @@ class _Scanner:
             module = scope.module(name)
             if module is not None and module.split(".")[0] == application:
                 file.uses.append(ModuleUse(module, names, line, runtime))
+        file.classes = [self._definition(*defined) for defined in self._classes]
+        file.decorated = [self._definition(*defined) for defined in self._decorated]
+        for scope, called, line, outer in self._constructions:
+            target = scope.origin(called, file.module)
+            if target is not None:
+                function = scope.qualname.removesuffix(".<locals>")
+                passed_to = scope.origin(outer, file.module) if outer else None
+                file.constructions.append(Construction(target, line, function, passed_to))
+
+    def _definition(
+        self,
+        scope: _Scope,
+        node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+        parameter: ast.expr | None,
+    ) -> Definition:
+        def origin(expression: ast.expr | None) -> str | None:
+            names = _dotted_name(expression) if expression is not None else None
+            return scope.origin(names, self.file.module) if names else None
+
+        decorators = [
+            decorator.func if isinstance(decorator, ast.Call) else decorator
+            for decorator in node.decorator_list
+        ]
+        return Definition(
+            scope.nested(node.name),
+            node.lineno,
+            [name for name in map(origin, decorators) if name is not None],
+            origin(_unquoted(parameter)),
+        )
 
     # -- imports ------------------------------------------------------------
 
@@ -621,7 +716,7 @@ class _Scanner:
                 scope.bind(local, f"{target}.{alias.name}")
                 self._record(alias.lineno, f"{target}.{alias.name}", [], live)
                 continue
-            scope.bind(local)
+            scope.bind(local, origin=f"{target}.{alias.name}")
             names.append(alias)
             if scope is self._module and f"{target}.".startswith(f"{self.file.package}."):
                 self._export(local)
@@ -652,6 +747,14 @@ class _Scanner:
             self._dynamic_import(node, live, relative=True)
         else:
             self._table_call(node, function)
+        if not live:
+            return
+        self._first_arguments[id(_argument(node, 0, "event"))] = function
+        # ``Placed(...)``, and ``Placed.of(...)`` where the class builds itself.
+        called = function if _names_class(function[-1]) else function[:-1]
+        if called and _names_class(called[-1]):
+            outer = self._first_arguments.get(id(node))
+            self._constructions.append((scope, called, node.lineno, outer))
 
     def _dynamic_import(self, node: ast.Call, live: bool, *, relative: bool) -> None:
         """Record the import *node* performs, or list it as unresolved.
@@ -666,9 +769,7 @@ class _Scanner:
             anchor = _argument(node, 1, "package")
             if isinstance(anchor, ast.Name) and anchor.id in ("__package__", "__name__"):
                 from_own_package = True
-                package = self.file.package
-                if anchor.id == "__name__" and self.file.path.stem != "__init__":
-                    package = f"{package}.{self.file.path.stem}"
+                package = self.file.module if anchor.id == "__name__" else self.file.package
             try:
                 target = importlib.util.resolve_name(target, package) if package else None
             except ImportError:
@@ -749,9 +850,12 @@ class _Scanner:
         decorators = [_decorator_name(decorator) for decorator in node.decorator_list]
         self.file.functions.append((node.name, decorators))
         self._define(node.name, scope, exported="listener" not in decorators)
-        body = _Scope(scope.visible_to_functions())
+        body = _Scope(scope.visible_to_functions(), f"{scope.nested(node.name)}.<locals>")
         args = node.args
         parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+        if live and decorators:
+            event = parameters[0].annotation if parameters else None
+            self._decorated.append((scope, node, event))
         parameters += [arg for arg in (args.vararg, args.kwarg) if arg is not None]
         for parameter in parameters:
             body.bind(parameter.arg)
@@ -766,7 +870,9 @@ class _Scanner:
 
     def _class(self, node: ast.ClassDef, scope: _Scope, live: bool, typed: bool) -> list[_Visit]:
         self._define(node.name, scope, exported=True)
-        body = _Scope(scope.visible_to_functions(), in_class=True)
+        if live:
+            self._classes.append((scope, node, None))
+        body = _Scope(scope.visible_to_functions(), scope.nested(node.name), in_class=True)
         body.schema = _table_args_schema(node.body)
         return [
             *((child, scope, live, False) for child in node.decorator_list),
@@ -865,6 +971,21 @@ class _Scanner:
         name = node.rest if isinstance(node, ast.MatchMapping) else node.name
         if name is not None:
             scope.bind(name)
+
+
+def _names_class(name: str) -> bool:
+    """Whether *name* reads as a class: its first letter is not lowercase."""
+    return not name.lstrip("_")[:1].islower()
+
+
+def _unquoted(annotation: ast.expr | None) -> ast.expr | None:
+    """The expression a quoted annotation holds, else *annotation* itself."""
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        try:
+            return ast.parse(annotation.value, mode="eval").body
+        except SyntaxError:
+            return None
+    return annotation
 
 
 def _decorator_name(decorator: ast.expr) -> str:

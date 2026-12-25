@@ -12,9 +12,9 @@ The checks:
   4. Broker connection — whether the configured broker answers
   5. Outbox health — whether its database answers, incomplete/dead-letter counts
   6. Boundary health — violation count, baseline drift
-  7. Listener registration — declared vs actually registered
+  7. Listener registration — listeners no file imports, declared vs actually registered
   8. Process-split readiness — % of cross-module interactions via events
-  9. Schema drift — events whose definitions changed since the last check
+  9. Schema drift — event changes that stored events cannot survive
  10. SHM notifier — whether each SHM broker's hint ring attached
  11. Actuator token — missing bearer token on a multi-process actuator proxy
  12. Single-host broker — a per-host broker (shm/sqlite) under a container runtime
@@ -31,8 +31,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import hashlib
-import json
 import logging
 import os
 import textwrap
@@ -48,12 +46,15 @@ from typing import Any, TypeVar
 from ._error_text import error_text, is_store_error, masked_url, store_failure
 from .builtin._source import shared_scan
 from .runtime import Runtime
-from .types import Violation
+from .types import Violation, ViolationSeverity
 
 logger = logging.getLogger("modulith.doctor")
 
 _BASELINE_PATH = Path(".modulith-baseline.json")
-_SCHEMA_CACHE_PATH = Path(".modulith-schemas.json")
+
+# Rules of ``modulith verify`` that a check of their own reports here.
+_UNIMPORTED = "listener-not-imported"
+_SCHEMA = "event-schema"
 
 # Outbox-health thresholds (operate on unbounded counts from the store).
 # A standing dead-letter pile this large is an outage; a large incomplete
@@ -188,9 +189,12 @@ def run_doctor(baseline_path: Path = _BASELINE_PATH, warnings: Iterable[str] = (
         ("broker connection", _check_broker_connection),
         ("outbox health", _check_outbox_health),
         ("boundary health", partial(_check_boundary_health, baseline_path=baseline_path)),
-        ("listener registration", _check_listener_registration),
+        (
+            "listener registration",
+            partial(_check_listener_registration, baseline_path=baseline_path),
+        ),
         ("process-split readiness", _check_split_readiness),
-        ("schema drift", _check_schema_drift),
+        ("schema drift", partial(_check_schema_drift, baseline_path=baseline_path)),
         ("shm notifier", _check_shm_notifier),
         ("actuator token", _check_actuator_token),
         ("single-host broker", _check_single_host_broker),
@@ -515,11 +519,14 @@ def _check_broker_connection(rt: Runtime) -> HealthCheck:
 def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
     """Run the verifier; report violation count and drift from ``baseline_path``."""
     from .builtin.verifier import collect_violations, filter_against_baseline, load_baseline
-    from .types import ViolationSeverity
 
     if not rt.modules:
         return HealthCheck("boundary health", "ok", "no modules found", applies=False)
-    violations = collect_violations(rt.modules, rt.plugin_manager)
+    violations = [
+        violation
+        for violation in collect_violations(rt.modules, rt.plugin_manager)
+        if violation.rule not in (_UNIMPORTED, _SCHEMA)
+    ]
 
     errors = [v for v in violations if v.severity is ViolationSeverity.ERROR]
     warnings = [v for v in violations if v.severity is ViolationSeverity.WARNING]
@@ -561,6 +568,16 @@ def _violation_lines(violations: list[Violation]) -> list[str]:
     if len(violations) > 5:
         lines.append(f"and {len(violations) - 5} more: `modulith verify` lists them all")
     return lines
+
+
+def _violations(rt: Runtime, rules: set[str], baseline_path: Path) -> list[Violation]:
+    """The violations of *rules* that the baseline does not cover."""
+    from .builtin.verifier import collect_violations, filter_against_baseline, load_baseline
+
+    found = [v for v in collect_violations(rt.modules, rt.plugin_manager) if v.rule in rules]
+    if found and baseline_path.exists():
+        found = filter_against_baseline(found, load_baseline(baseline_path))
+    return found
 
 
 def _count_publish_calls(rt: Runtime, module: Any) -> int:
@@ -707,87 +724,27 @@ def _check_split_readiness(rt: Runtime) -> HealthCheck:
     )
 
 
-def _event_fingerprints(rt: Runtime) -> dict[str, str]:
-    """Map ``module.EventClass`` -> a hash of its declared fields."""
-    from .builtin._source import _package_dir, parsed_sources
+def _check_schema_drift(rt: Runtime, baseline_path: Path) -> HealthCheck:
+    """Compare the event classes with the committed record of their schemas."""
+    from ._schemas import SCHEMAS_FILE, load_record, record_path
 
-    fingerprints: dict[str, str] = {}
-    for module in rt.modules:
-        root = _package_dir(module.package)
-        if root is None:
-            continue
-        for _path, tree in parsed_sources(root):
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ClassDef) and _has_event_decorator(node):
-                    fields = []
-                    for stmt in node.body:
-                        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                            # Capture the default too: `x: str` → `x: str = ""`
-                            # flips a field from required to optional — a real
-                            # wire-compatibility change the fingerprint must see.
-                            default = ast.unparse(stmt.value) if stmt.value is not None else None
-                            fields.append((stmt.target.id, ast.unparse(stmt.annotation), default))
-                    digest = hashlib.sha256(repr(sorted(fields)).encode("utf-8")).hexdigest()[:12]
-                    fingerprints[f"{module.name}.{node.name}"] = digest
-    return fingerprints
-
-
-def _has_event_decorator(node: ast.ClassDef) -> bool:
-    for decorator in node.decorator_list:
-        if isinstance(decorator, ast.Name) and decorator.id == "event":
-            return True
-        if isinstance(decorator, ast.Attribute) and decorator.attr == "event":
-            return True
-    return False
-
-
-def _check_schema_drift(rt: Runtime) -> HealthCheck:
-    """Warn when an event's fields changed since the last doctor run.
-
-    Fingerprints are cached in ``.modulith-schemas.json``. The first run
-    records the baseline; later runs compare and then refresh it, so each
-    change is surfaced exactly once (the cue to bump a schema version and
-    plan a compatible rollout).
-    """
-    current = _event_fingerprints(rt)
-
-    if not _SCHEMA_CACHE_PATH.exists():
-        _SCHEMA_CACHE_PATH.write_text(
-            json.dumps(current, indent=2, sort_keys=True), encoding="utf-8"
-        )
-        return HealthCheck("schema drift", "ok", f"recorded {len(current)} event schema(s)")
-
-    try:
-        cached = json.loads(_SCHEMA_CACHE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        # A corrupt cache is itself a finding, not silent noise — surface it
-        # and leave the file untouched so it can be inspected. Overwriting it
-        # here would destroy the evidence of whatever corrupted it.
+    changes = _violations(rt, {_SCHEMA}, baseline_path)
+    if changes:
+        errors = any(change.severity is ViolationSeverity.ERROR for change in changes)
         return HealthCheck(
             "schema drift",
-            "error",
-            f"cache at {_SCHEMA_CACHE_PATH} is corrupt and was left untouched",
-            [str(exc)],
+            "error" if errors else "warn",
+            f"{len(changes)} change(s) since {SCHEMAS_FILE} was recorded",
+            [change.message for change in changes[:5]],
         )
-
-    drifted = sorted(k for k, digest in current.items() if k in cached and cached[k] != digest)
-    removed = sorted(k for k in cached if k not in current)
-    _SCHEMA_CACHE_PATH.write_text(json.dumps(current, indent=2, sort_keys=True), encoding="utf-8")
-
-    if drifted or removed:
-        details = [f"{k} changed" for k in drifted[:5]] + [f"{k} removed" for k in removed[:5]]
-        summary_parts = []
-        if drifted:
-            summary_parts.append(f"{len(drifted)} event schema(s) changed")
-        if removed:
-            summary_parts.append(f"{len(removed)} event schema(s) removed")
+    recorded = load_record(record_path())
+    if recorded is None:
         return HealthCheck(
             "schema drift",
-            "warn",
-            " and ".join(summary_parts) + " since last check",
-            details,
+            "ok",
+            "not tracked; `modulith events --update-schemas` starts a record of the event schemas",
         )
-    return HealthCheck("schema drift", "ok", f"{len(current)} event schema(s) stable")
+    return HealthCheck("schema drift", "ok", f"{len(recorded)} event schema(s) as recorded")
 
 
 def _check_outbox_health(rt: Runtime) -> HealthCheck:
@@ -921,8 +878,8 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
     return HealthCheck("outbox health", "ok", summary)
 
 
-def _check_listener_registration(rt: Runtime) -> HealthCheck:
-    """Compare manifest-declared listeners to actually-registered ones."""
+def _check_listener_registration(rt: Runtime, baseline_path: Path) -> HealthCheck:
+    """Find listeners no file imports, and manifest-declared ones that did not register."""
     from . import manifest as manifest_module
 
     bus = rt.event_bus
@@ -931,20 +888,27 @@ def _check_listener_registration(rt: Runtime) -> HealthCheck:
         for handlers in bus._handlers.values():
             registered.update(handlers)
 
-    manifests = manifest_module.all_manifests()
-    if not manifests:
-        return HealthCheck("listener registration", "ok", "no manifests declared")
+    unimported = _violations(rt, {_UNIMPORTED}, baseline_path)
+    certain = any(violation.severity is ViolationSeverity.ERROR for violation in unimported)
 
+    manifests = manifest_module.all_manifests()
     errors: list[str] = []
     for pkg, m in manifests.items():
         errors.extend(f"[{pkg}] {e}" for e in manifest_module.verify_manifest(m, registered))
 
-    if errors:
-        return HealthCheck("listener registration", "error", f"{len(errors)} issue(s)", errors[:5])
+    if errors or unimported:
+        findings = [*(violation.message for violation in unimported), *errors]
+        status = "error" if errors or certain else "warn"
+        return HealthCheck(
+            "listener registration", status, f"{len(findings)} issue(s)", findings[:5]
+        )
     declared = sum(len(m.listeners) for m in manifests.values())
-    return HealthCheck(
-        "listener registration", "ok", f"{declared} declared listener(s), all registered"
+    summary = (
+        f"{declared} declared listener(s), all registered"
+        if manifests
+        else f"{len(registered)} listener(s) registered"
     )
+    return HealthCheck("listener registration", "ok", summary)
 
 
 def _check_shm_notifier(rt: Runtime) -> HealthCheck:

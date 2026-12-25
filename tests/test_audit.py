@@ -315,6 +315,21 @@ def test_render_report_contains_key_sections(tmp_path: Path) -> None:
     assert "Next Steps" in report
 
 
+def test_next_steps_advise_converting_imports_only_when_there_are_some(tmp_path: Path) -> None:
+    coupled = _make_codebase(tmp_path)
+    _write(tmp_path, "tidy/orders/service.py", "def create(): ...\n")
+    _write(tmp_path, "tidy/inventory/stock.py", "def reserve(): ...\n")
+
+    with_imports = render_report(audit_codebase(coupled))
+    without = render_report(audit_codebase(tmp_path / "tidy"))
+
+    assert "2. Convert the top cross-module import patterns above into events." in with_imports
+    assert "3. Add a `_manifest.py` to each module" in with_imports
+    assert "None — no cross-module imports detected." in without
+    assert "Convert the top" not in without
+    assert "2. Add a `_manifest.py` to each module" in without
+
+
 # ---------------------------------------------------------------------------
 # CLI wiring
 # ---------------------------------------------------------------------------
