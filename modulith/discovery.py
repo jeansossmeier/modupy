@@ -32,7 +32,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, NamedTuple
 
-from .config import ConfigurationError, _directories_to_search
+from .config import ConfigurationError, _pyproject_candidates, _read_pyproject_bytes
 
 # Resolved at module load so detection doesn't pay the cost on every call.
 # Used to identify and skip frames inside the modulith package itself.
@@ -69,6 +69,21 @@ class _Code(NamedTuple):
     def is_own(self) -> bool:
         """Whether this is the project's own code, tests aside."""
         return not self.is_test and not self.is_installed
+
+
+def _project_package_dir(root: Path, package: str) -> Path | None:
+    """The directory of *package* in the project at *root*, or in its ``src``.
+
+    Found by its path, without importing anything or asking whether it could be
+    imported. As in an import, a directory with ``__init__.py`` wins over one
+    without.
+    """
+    found = [
+        directory
+        for base in (root, root / "src")
+        if (directory := base.joinpath(*package.split("."))).is_dir()
+    ]
+    return next((d for d in found if (d / "__init__.py").is_file()), found[0] if found else None)
 
 
 def detect_application_package(seen_modules: Iterable[str] = ()) -> str:
@@ -157,14 +172,14 @@ def _detect_from_caller_stack() -> _Code | None:
 
 
 def _detect_from_pyproject_name() -> str | None:
-    """Read [project].name from pyproject.toml. Returns None if absent."""
-    for directory in _directories_to_search():
-        candidate = directory / "pyproject.toml"
-        if not candidate.is_file():
-            continue
+    """Read [project].name from pyproject.toml. Returns None if absent.
+
+    Raises ConfigurationError for an untrusted pyproject.toml above the cwd,
+    as configuration loading does.
+    """
+    for candidate in _pyproject_candidates():
         try:
-            with candidate.open("rb") as f:
-                data = tomllib.load(f)
+            data = tomllib.loads(_read_pyproject_bytes(candidate).decode())
         except (OSError, tomllib.TOMLDecodeError):
             # Unreadable/malformed pyproject — keep walking up the parent chain
             # rather than abandoning detection at the first bad file.
