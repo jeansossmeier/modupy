@@ -8,7 +8,7 @@ Find the symptom below, run the diagnostic command, match the message, apply the
 ```bash
 modulith info      # package, discovered modules, outbox, broker, topology
 modulith verify    # boundary violations
-modulith doctor    # the nine health checks; exit 1 on an error
+modulith doctor    # can it start, do broker and outbox answer, is it healthy; exit 1 on an error
 ```
 
 The same three facts appear in the startup log as `discovered 4 module(s): contracts, inventory, orders, payments` and `outbox=memory, broker=memory, topology=single`.
@@ -33,7 +33,7 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 
 ## A listener never fires
 
-Work down the list; stop at the first cause that matches.
+Start `modulith dev myapp.main:app`, repeat the request and read the `event:` line it prints ([cli.md](cli.md#modulith-dev)). No line: nothing was published. `nobody listens`: causes 1 to 3. `FAILED`: the listener ran and raised at the line it names. Otherwise work down the list; stop at the first cause that matches.
 
 1. **The file holding the `@listener` is never imported.** A module's `__init__.py` must import it; discovery imports only the package itself.
 
@@ -302,7 +302,7 @@ WARNING:  broker group 'modulith-inventory' is not derived by any module of this
   ```
 
 - `error: 'modulith-inventory' belongs to a module of the current deployment or a consumer served it in the last 24 h. ...`: the module still exists, or it ran within the last day. For a module you just retired, add `--force` once nothing runs it any more.
-- `error: no shm broker store at ...; nothing was removed.`: the command ran with a different `state_dir` or user than the service.
+- `error: no shm broker store at ...; nothing was removed.`: the service never started with `--topology processes`, whose first start makes the store, or the command ran with a different `state_dir` or user than the service.
 - `error: cannot read the shm broker store at ...: Permission denied; ...`: the store belongs to the user the service runs as. Run the command as that user, for example `sudo -u <service user> modulith broker dead-letter`.
 - The startup warning appears only under the process topology (`modulith run` or `modulith dev`), and only 24 hours after the group was last served. Do not wait for it: drop the group as part of retiring the module.
 - If the module is only switched off for a while, do nothing: it receives its backlog when it returns.

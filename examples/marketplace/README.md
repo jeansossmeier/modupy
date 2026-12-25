@@ -164,17 +164,15 @@ migrated postgresql+psycopg://marketplace:***@localhost:55432/marketplace to hea
 $ python -m marketplace.schema
 $ python -m marketplace.catalog SKU-MUG "Stoneware mug" 1200 10
 $ modulith doctor
-modulith doctor
+modulith doctor — marketplace (topology single, broker database, outbox postgres)
+✓ modules — 8 found: catalog, contracts, inventory, notifications, orders, payments, reporting, shipping
+✓ broker connection — database answers at postgresql+asyncpg://marketplace:***@localhost:55432/marketplace (unused while topology is 'single')
+✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
 ✓ boundary health — 0 violation(s)
+✓ listener registration — 17 declared listener(s), all registered
 ✓ process-split readiness — 93% of cross-module interactions via events — process-split ready
     orders: 1 direct cross-module import(s)
 ✓ schema drift — recorded 12 event schema(s)
-✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
-✓ listener registration — 17 declared listener(s), all registered
-✓ shm notifier — no shm broker registered
-✓ actuator token — single-process topology, no actuator proxy
-✓ single-host broker — single-process topology
-✓ redis retention — broker is not redis-streams
 overall: ok
 ```
 

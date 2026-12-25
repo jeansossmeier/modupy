@@ -417,7 +417,7 @@ Import it inside the module with `from myapp.shipping._tracking import new_track
 
 What the checks do not catch:
 
-- `modulith verify` and `modulith doctor` pass with a stale name in `workers` or `own_process`. It fails only when the process topology starts: `error: workers names 'notifications', which is not a module of package 'myapp'; discovered modules: alerts, inventory, orders, payments, shipping`. A stale import in `tests/` shows up in `pytest` as `ModuleNotFoundError`, not in `verify`.
+- `modulith verify` passes with a stale name in `workers` or `own_process`. `modulith doctor` names it, as an error under `topology = "processes"` and as a warning otherwise, and the process topology does not start: `error: workers names 'notifications', which is not a module of package 'myapp'; discovered modules: alerts, inventory, orders, payments, shipping`. A stale import in `tests/` shows up in `pytest` as `ModuleNotFoundError`, not in `verify`.
 - The module's name is its URL prefix. A rename changes `/notifications/...` to `/alerts/...` for clients.
 - With a broker in use, queued events belong to the consumer group of the module's old name. Let them drain before renaming or removing a module that listens: [processes-and-brokers.md](processes-and-brokers.md). With the outbox, let the rows of a listener you remove drain too: [outbox.md](outbox.md).
 

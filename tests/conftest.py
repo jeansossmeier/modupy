@@ -36,7 +36,7 @@ from uuid import uuid4
 
 import pytest
 
-from modulith.config import _announced_broker_defaults
+from modulith.config import _announced
 
 FENCE = re.compile(r"^```(\S*)\s*$")
 
@@ -96,15 +96,15 @@ def fenced_blocks(path: Path) -> list[Block]:
 def _fresh_broker_announcements() -> Iterator[None]:
     """Give each test the clean slate a freshly-started process would have.
 
-    ``load_configuration`` announces an auto-selected broker once per process
-    and remembers the decision in module-global state. Without this, the first
-    test anywhere in the suite that defaults a broker silences the warning for
-    every test that runs after it, so whether a test asserting on the
-    announcement passes depends on which files ran before it.
+    ``load_configuration`` warns about an auto-selected broker, and about a
+    setting nothing reads, once per process and remembers it in module-global
+    state. Without this, the first test anywhere in the suite that triggers one
+    of these warnings silences it for every test that runs after it, so whether
+    a test asserting on the warning passes depends on which files ran before it.
     """
-    _announced_broker_defaults.clear()
+    _announced.clear()
     yield
-    _announced_broker_defaults.clear()
+    _announced.clear()
 
 
 @pytest.fixture(autouse=True)

@@ -86,7 +86,7 @@ modulith
     outbox:        postgres
     broker:        memory
     topology:      single
-    observability: None
+    observability: auto
     production:    False
 $ modulith verify
 ✓ no boundary violations (5 modules, 11 files)

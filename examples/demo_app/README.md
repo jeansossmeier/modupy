@@ -51,7 +51,7 @@ modulith
     outbox:        memory
     broker:        memory
     topology:      single
-    observability: None
+    observability: auto
     production:    False
 $ modulith verify
 ✓ no boundary violations (4 modules, 12 files)
@@ -213,11 +213,13 @@ incomplete:    0
 completed:     2
 dead-lettered: 0
 $ modulith doctor
-modulith doctor
+modulith doctor — shop (topology single, broker memory, outbox postgres)
 
-✓ boundary health — 0 violation(s)
+✓ modules — 4 found: contracts, inventory, notifications, orders
 ✓ outbox health — 0 incomplete, 2 completed, 0 dead-lettered
+✓ boundary health — 0 violation(s)
 ✓ listener registration — 2 declared listener(s), all registered
+
 overall: ok
 ```
 

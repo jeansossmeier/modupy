@@ -34,9 +34,9 @@ from .brokers import BrokerRegistry, ConsumerRegistry, _split_broker_target
 from .config import (
     Configuration,
     ConfigurationError,
-    _read_env_vars,
-    _read_pyproject,
+    _merge_sources,
     _validate,
+    broker_name_advice,
     load_configuration,
 )
 from .discovery import detect_application_package, find_module_spec
@@ -410,6 +410,9 @@ class Runtime:
         self._warned_no_event: set[type] = set()
         self._warned_unsaved: set[type] = set()
         self._warned_unroutable: set[str] = set()
+
+        # The event log of ``modulith dev``, None everywhere else.
+        self._dev_events: ModuleType | None = None
 
         # Plugins injected programmatically (not via entry points), registered
         # at bootstrap. Embedding contexts — most notably the pytest plugin's
@@ -1479,6 +1482,8 @@ class Runtime:
             headers[_PUBLISHER_MODULE_HEADER] = publishers
         await registry.publish(target, payload, headers)
         logger.debug("routed %s to broker target %s", event_type, target)
+        if self._dev_events is not None:
+            self._dev_events.sent(event, target)
 
     def ensure_bootstrapped(self, event_type: type | None = None) -> None:
         """Run bootstrap if not yet done. Safe to call repeatedly.
@@ -1551,8 +1556,8 @@ class Runtime:
         """
         with self._lock:
             overrides = dict(self._config_overrides)
-        settings = {**_read_pyproject(), **_read_env_vars(), **overrides}
-        _validate({**settings, "production": False})
+        settings, origins = _merge_sources(overrides)
+        _validate({**settings, "production": False}, origins)
         return settings
 
     def import_application_package(self, package: str) -> None:
@@ -1636,8 +1641,11 @@ class Runtime:
                     "observability = true needs OpenTelemetry, which is not installed. "
                     "Install it with: pip install 'modupy[otel]'"
                 )
+        dev_events: ModuleType | None = None
+        if os.environ.get("MODULITH_DEV_EVENTS") and not config.production:
+            from . import _dev_events as dev_events
         plugin_manager = create_plugin_manager(
-            extra_plugins=self._extra_plugins,
+            extra_plugins=[*self._extra_plugins, *([dev_events] if dev_events else [])],
             disable=disabled_plugins,
         )
 
@@ -1805,6 +1813,7 @@ class Runtime:
                     self._listener_owners[handler] = owner
             self._queued_listener_modules.clear()
             self._plugin_manager = plugin_manager
+            self._dev_events = dev_events
             self._event_bus = event_bus
             self._broker_registry = broker_registry
             self._consumer_registry = consumer_registry
@@ -1929,10 +1938,11 @@ class Runtime:
             logger.warning(
                 "topology=%r but no broker adapter is registered for the "
                 "configured scheme %r (registered: %s) — cross-process "
-                "publishes will fail until one is registered",
+                "publishes will fail until one is registered. %s",
                 cfg.topology,
                 cfg.broker,
                 registry.schemes() or "none",
+                broker_name_advice(cfg.broker),
             )
         if cfg.outbox_url and cfg.outbox == "memory" and not cfg.is_explicit("outbox"):
             logger.warning(
@@ -2063,6 +2073,7 @@ class Runtime:
         self._config_overrides = {}
         self._config = None
         self._plugin_manager = None
+        self._dev_events = None
         self._event_bus = None
         self._broker_registry = None
         self._consumer_registry = None

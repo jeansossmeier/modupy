@@ -15,6 +15,10 @@ Covers three failure modes of modulith/builtin/discovery.py:
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -171,6 +175,29 @@ def test_sys_exit_on_import_is_an_import_failure(make_fake_app, file: str) -> No
     assert "calls sys.exit() when it is imported" in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("source", "first_line"),
+    [
+        ("import missing_library\n", ", line 1, in <module>\n    import missing_library"),
+        ("def broken(:\n", ", line 1\n    def broken(:"),
+    ],
+)
+@pytest.mark.parametrize("file", ["__init__.py", "_manifest.py"])
+def test_the_traceback_of_a_module_starts_in_the_application(
+    make_fake_app, caplog, source: str, first_line: str, file: str
+) -> None:
+    from modulith import configure, publish
+
+    configure(package=make_fake_app({"broken": ""}, extra_files={f"broken/{file}": source}))
+
+    with pytest.raises(ConfigurationError):
+        _run(publish(object()))
+
+    traceback = caplog.text.split("failed to import", 1)[1]
+    assert first_line in traceback
+    assert traceback.count('  File "') == 1, traceback
+
+
 def test_inspection_that_ends_early_is_an_error(make_fake_app, capsys) -> None:
     """The child that inspects the application for `modulith run` can end with code
     0 and no report, which reached the user as a FileNotFoundError traceback."""
@@ -232,3 +259,28 @@ def test_commands_see_the_modules_with_auto_discover_off(
 
     assert expected in result.output, result.output
     assert result.exit_code == exit_code, result.output
+
+
+@pytest.mark.parametrize("wrong", ["shopp", "shop.api", "my-shop", "./shop", ""])
+def test_a_wrong_package_name_is_one_line_that_lists_the_packages_there_are(
+    tmp_path: Path, wrong: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(f'[tool.modulith]\npackage = "{wrong}"\n')
+    for package in ("shop", "tests"):
+        (tmp_path / package).mkdir()
+        (tmp_path / package / "__init__.py").write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MODULITH_")}
+
+    result = subprocess.run(
+        [sys.executable, "-m", "modulith", "info"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 1
+    (line,) = result.stderr.splitlines()
+    assert line.startswith(f"error: the application package {wrong!r} failed to import (")
+    assert line.endswith(f"Packages in {tmp_path}: shop.")

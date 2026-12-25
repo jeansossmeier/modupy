@@ -323,6 +323,13 @@ $ curl -sX POST localhost:8000/orders \
 
 The order fanned out through events: `payments` charged it and published `PaymentReceived`, which marked it fulfilled, while `inventory` reserved the stock.
 
+Start it with `modulith dev myapp.main:app` instead of `uvicorn`, and the terminal says so, one line per event, with what failed and how long each listener took:
+
+```text
+event:    OrderCreated from orders → inventory.reserve 2 ms, payments.charge 14 ms
+event:      PaymentReceived from payments → orders.on_payment 1 ms
+```
+
 ```bash
 $ curl -s localhost:8000/orders/ord-1/fulfilment
 {"order_id":"ord-1","fulfilled":true}
@@ -631,7 +638,7 @@ The rest of the app keeps publishing the same events through the broker, and the
 ```bash
 modulith k8s-manifest --image myapp:1.0.0   # a Deployment and a Service per module, plus one Ingress
 modulith openapi --output openapi.json      # one OpenAPI spec covering every module
-modulith doctor                             # architecture and operations health checks
+modulith doctor                             # what is wrong with the setup, and how to fix it
 ```
 
 `k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines).
@@ -668,7 +675,7 @@ default = 1
 reports = 4
 ```
 
-Every setting directly under `[tool.modulith]` can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`.
+Every single-value setting under `[tool.modulith]` can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`. `own_process` and the tables (`outbox_options`, `broker_options`, `workers`, `subscriptions`) come from `pyproject.toml` only. A misspelled variable or broker option changes nothing, so modupy logs a warning that names it and the nearest real one.
 [API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists every setting and its default, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
 
 ## CLI
@@ -678,18 +685,18 @@ Every setting directly under `[tool.modulith]` can also come from an environment
 | `modulith init myapp` | writes the quickstart project, with its tests, a `.gitignore` and the AI skill, into a new `myapp` directory, or with `.` into the current one; `--empty` without the sample modules, `--install` with a ready `.venv`, `--ci github` with a CI workflow | starting a project |
 | `modulith add module billing` | adds a module with a router and its test, and mounts the router in `main.py` | growing a project |
 | `modulith skill install` | copies the modupy skill for AI coding assistants into `.claude/skills` and `.agents/skills` | starting a project, and after each upgrade |
-| `modulith dev myapp.main:app` | runs with auto-reload, also with `--topology processes`, and prints boundary warnings at startup | local development |
+| `modulith dev myapp.main:app` | runs with auto-reload, also with `--topology processes`, prints boundary warnings at startup, and one line per published event: which listeners ran, how long they took, what failed (`--no-events` turns that off) | local development |
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
-| `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module | CI, and AI agents |
-| `modulith info` | shows the detected package, modules and settings | finding your way |
+| `modulith verify` | checks module boundaries, says how many modules and files it read, and exits 1 on a violation or when it finds no module; `--json` for scripts | CI, and AI agents |
+| `modulith info` | shows the detected package, modules and settings; `--json` for scripts | finding your way |
 | `modulith docs` | writes Mermaid diagrams of your modules to `docs/modulith` | onboarding |
-| `modulith doctor` | reports architecture and operations health | reviews and incidents |
+| `modulith doctor` | says whether `modulith run` can start with this configuration, whether the broker and the outbox database answer, and how healthy the boundaries and events are; `--json` for scripts | before a deploy, in reviews and incidents |
 | `modulith migrate` | creates the outbox and database-broker tables | deploying |
 | `modulith outbox status` | counts incomplete, completed and dead-lettered events | operations |
 | `modulith outbox log [text]` | shows what happened to recent events, or to those about one order id, event or listener: delivered, pending, failing or dead-lettered, with the last error | support and incidents |
 | `modulith outbox failing` | lists events that are failing but not yet dead-lettered, with their last error and next retry time | incidents |
 | `modulith outbox dead-letter` | lists dead-lettered events, or replays them with `--retry-all` and says how each went; `--event` and `--listener` narrow both | incidents |
-| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group) | incidents |
+| `modulith broker dead-letter` | lists dead-lettered broker deliveries, or resubmits them with `--retry-all` (database, shm and redis-streams brokers; redis-streams resubmits only targets with one consumer group); `--json` for scripts | incidents |
 | `modulith broker drop-group <group>` | removes a retired module's consumer group | operations |
 | `modulith extract <module>` | turns one module into a standalone service | splitting a service off |
 | `modulith k8s-manifest` | writes Kubernetes manifests, one Deployment per module | deploying |

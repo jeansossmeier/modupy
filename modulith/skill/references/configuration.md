@@ -33,17 +33,18 @@ Rules that decide what is actually read:
 
 - **One file.** The nearest `pyproject.toml` at or above the current working directory, and only that one, even when it has no `[tool.modulith]`. A `pyproject.toml` in a subdirectory you `cd` into hides the project's. Run the app and the CLI from the project root. Tests read the nearest one at or above their own file, wherever you start pytest ([testing.md](testing.md#setup)).
 - **Every process reads it again.** The app, each `modulith` command and each worker of the process topology resolve configuration on their own. `modulith run --topology processes` also hands its workers `MODULITH_BROKER`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and every `broker_options` key as `MODULITH_BROKER_<KEY>`; a value already in the environment wins.
-- **Environment variables.** An empty or whitespace-only value counts as unset. Booleans accept `1`, `true`, `yes` and `0`, `false`, `no` in any case; anything else stops the start: `MODULITH_PRODUCTION='ture' is not a valid boolean. Use one of 1/true/yes for true or 0/false/no for false, or unset the variable.` Only the scalar keys have one; the tables, and `own_process`, do not.
+- **Environment variables.** An empty or whitespace-only value counts as unset. Booleans accept `1`, `true`, `yes` and `0`, `false`, `no` in any case; anything else stops the start: `MODULITH_PRODUCTION='ture' is not a valid boolean. Use one of 1/true/yes for true or 0/false/no for false, or unset the variable.` Only the single-value keys have one; the tables, and `own_process`, do not.
 - **Typos fail.** An unknown key, a wrong type or a value outside its range raises at startup, in every command that loads configuration:
 
   ```text
-  Unknown config keys: ['topolgy']. Valid keys: [...]. Did you mean: 'topolgy' -> 'topology'?
-  strict_boundaries must be bool, got str: 'true'
+  Unknown config keys: ['topolgy']. Did you mean: 'topolgy' -> 'topology'? Valid keys: [...]. (set by /srv/myapp/pyproject.toml)
+  invalid topology 'proceses' (set by MODULITH_TOPOLOGY); expected one of: single, processes. Did you mean 'processes'?
+  strict_boundaries must be bool, got str: 'true' (set by /srv/myapp/pyproject.toml)
   Unknown config subtable [tool.modulith.worker] — did you mean [tool.modulith.workers]? ...
   [tool.modulith.outbox] is not a valid subtable: `outbox` is the scalar adapter name (e.g. outbox = "postgres"). Put outbox tuning in [tool.modulith.outbox_options] instead.
   ```
 
-  Not checked, so a typo there is ignored without a word: the keys inside `[tool.modulith.broker_options]`, every key of `[tool.modulith.verify]` except `disabled_rules`, and a subtable name close to no known one. A `pyproject.toml` that does not parse is an error, never a silent fallback to defaults.
+  Some typos only warn, because an app with one still starts, on the default: a key of `[tool.modulith.broker_options]`, a key of `[tool.modulith.verify]`, and a `MODULITH_*` variable. The WARNING, which `modulith doctor` repeats, says what to write: `broker_options.state_dirr in /srv/myapp/pyproject.toml is ignored: the 'shm' broker has no such option. Did you mean 'state_dir'?` A key of `[tool.modulith]` written below `[tool.modulith.verify]` or `[tool.modulith.broker_options]` belongs to that table in TOML; the WARNING says so. Treat each one as an error. Nothing warns about a subtable or variable that resembles no known one, which a plugin may own; `modulith doctor` lists them under `configuration`. A `pyproject.toml` that does not parse is an error, never a silent fallback to defaults.
 
 `configure()` is for values computed at startup:
 
@@ -127,7 +128,7 @@ Applied to the store modupy builds from `outbox_url`. An application that calls 
 | `max_overflow` | `10` | integer of 0 or more: connections it may add under load |
 | `sqlite_wal` | `false` | `true` or `false`; SQLite only, ignored elsewhere |
 
-Any other key fails: `Unknown outbox_options keys: ['retry_interval']. Valid keys: [...]. Did you mean: 'retry_interval' -> 'retry_interval_seconds'?`
+Any other key fails: `Unknown outbox_options keys: ['retry_interval']. Did you mean: 'retry_interval' -> 'retry_interval_seconds'? Valid keys: [...].`
 
 ## `[tool.modulith.workers]`, `verify`, `subscriptions`
 
@@ -144,12 +145,12 @@ payments = ["database:refunds.requested"]   # read only with subscription_source
 ```
 
 - **`workers`**: module name to a positive integer. Applies only under `topology = "processes"`; `modulith run --workers '{"payments": 2}'` replaces the whole table for that run. A name that is not a module passes every check until the process topology starts, then exits 1: `workers names 'notifications', which is not a module of package 'myapp'; discovered modules: ...`.
-- **`verify`**: only `disabled_rules` is read, as a list of rule names; any other key here is ignored. Disabling a rule is not a fix ([modules-and-contracts.md](modules-and-contracts.md)).
+- **`verify`**: only `disabled_rules` is read, as a list of rule names; any other key here is ignored with a WARNING. Disabling a rule is not a fix ([modules-and-contracts.md](modules-and-contracts.md)).
 - **`subscriptions`**: module name to a list of `scheme:destination` targets the module's worker also consumes. A target without a scheme fails: `subscriptions targets must be non-empty 'scheme:destination' strings; ...`. The scheme must be the configured `broker`.
 
 ## `[tool.modulith.broker_options]`
 
-Read only by the broker that `broker` selects. **Keys are not validated as names: a misspelled key is silently ignored.** Copy names from the tables below. `[tool.modulith.broker]` is accepted as another spelling, but it cannot sit beside `broker = "..."`: TOML forbids one key being both.
+Read only by the broker that `broker` selects. **A key that broker does not read changes nothing**: a misspelled one, or one of another broker, logs a WARNING that names it and `modulith doctor` reports it. Copy names from the tables below. `[tool.modulith.broker]` is accepted as another spelling, but it cannot sit beside `broker = "..."`: TOML forbids one key being both.
 
 Environment overrides:
 
@@ -197,6 +198,7 @@ Environment overrides:
 | `MODULITH_PROXY_MAX_BODY_BYTES` | largest request body the proxy forwards; default 10 MiB, larger gets 413 and a warning in the log |
 | `MODULITH_PROXY_MAX_CONNECTIONS` | concurrent proxied requests per worker replica; default 1000 |
 | `MODULITH_DB_SCHEMA` | schema the packaged migrations and the `database` broker use on PostgreSQL when none is given |
+| `MODULITH_CONTAINER_RUNTIME` | `kubernetes` or `docker`: where the app runs, for the `single-host broker` check of `modulith doctor` when it cannot detect the container |
 | `MODULITH_MODULE`, `MODULITH_APP_PACKAGE` | which module(s) a worker started with `uvicorn modulith._worker:create_app --factory` hosts, and the package; `modulith run`, `k8s-manifest` and `extract` set them |
 
 ## Settings that interact
@@ -285,8 +287,8 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | `strict_boundaries = "true"` | a string is not a boolean; startup fails | `strict_boundaries = true` |
 | `[tool.modulith.outbox]` with `retry_interval_seconds` | `outbox` is the adapter name; the table is refused | `[tool.modulith.outbox_options]` |
 | `broker = "redis-streams"` plus a `[tool.modulith.broker]` table | TOML forbids one key as both; the file does not parse | `[tool.modulith.broker_options]` |
-| Trusting a `broker_options` key because startup passed | names there are not checked; `state_dirr` is ignored | copy the key from the tables above, then read the startup log |
-| `MODULITH_OWN_PROCESS=assistant` | `own_process` has no environment variable; it is ignored | `own_process = ["assistant"]` in `pyproject.toml` |
+| Trusting a `broker_options` key because the app started | a wrong name there only warns; `state_dirr` is ignored | read the startup log or run `modulith doctor` |
+| `MODULITH_OWN_PROCESS=assistant` | `own_process` has no environment variable; it is ignored, with a WARNING | `own_process = ["assistant"]` in `pyproject.toml` |
 | `configure(outbox_url=...)` in `main.py` | the CLI and every worker never run it | `outbox_url` in `pyproject.toml`, `MODULITH_OUTBOX_URL`, or the same call at the top of `myapp/__init__.py` |
 | Leaving `package` unset when the import package is not `[project] name` | the CLI looks for a package that does not exist, and the running app has to guess | `package = "myapp"` |
 | Putting the database password in `outbox_url` or `broker_options.url` in the file | it is committed with the code | `MODULITH_OUTBOX_URL`, `MODULITH_BROKER_URL`, `REDIS_URL` at run time |
@@ -294,6 +296,6 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | `production = true` with `outbox` unset | refused by design | `outbox = "postgres"`, or `outbox = "memory"` on purpose |
 | `topology = "processes"` with `broker = "memory"` | refused | leave `broker` unset for `shm`, or name a real broker |
 | Running `modulith doctor` from a subdirectory with its own `pyproject.toml` | that file is the one read | run from the project root |
-| Adding `[tool.modulith.verify] mode = "ratchet"` | ignored; only `disabled_rules` is read there | pass `--mode=ratchet` to `modulith verify` |
+| Adding `[tool.modulith.verify] mode = "ratchet"` | ignored, with a WARNING; only `disabled_rules` is read there | pass `--mode=ratchet` to `modulith verify` |
 
 Depth: [ARCHITECTURE.md section 3](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md#3-configuration-resolution) (how settings resolve) and [API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration).

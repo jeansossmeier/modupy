@@ -678,10 +678,10 @@ def test_retry_backoff_options_leave_the_base_and_cap_comparison_to_the_broker(
     assert cfg.broker_options == options
 
 
-def test_shm_slot_size_is_silently_ignored_as_unknown_option(
+def test_shm_slot_size_is_reported_as_unread_and_the_app_starts(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """shm_slot_size is no longer recognized and is silently ignored like any other unknown option."""
+    """shm_slot_size is no longer recognized: like any other unknown option, it changes nothing."""
     import logging
 
     with caplog.at_level(logging.WARNING, logger="modulith.config"):
@@ -691,7 +691,8 @@ def test_shm_slot_size_is_silently_ignored_as_unknown_option(
             broker_options={"shm_slot_size": "any-value"},
         )
 
-    assert not any("shm_slot_size" in record.getMessage() for record in caplog.records)
+    (record,) = caplog.records
+    assert "broker_options.shm_slot_size in configure() is ignored" in record.getMessage()
     assert cfg.broker == "shm"
 
 

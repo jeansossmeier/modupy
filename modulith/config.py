@@ -21,10 +21,11 @@ import math
 import os
 import re
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ._claims import VALID_CLAIM_STRATEGIES
@@ -93,12 +94,14 @@ def _validate_contracts_module(value: object) -> str:
 # Valid values for enum-like fields. Adapter names beyond the built-in set
 # are accepted; we only validate against this list when no entry-point
 # adapter is registered for the given name (checked at bootstrap, not here).
-# "subinterpreters" is a *reserved* spelling: it parses as a known topology
-# so the error message can say "not yet implemented" instead of the generic
-# "invalid topology", but resolution rejects it (see _validate).
-_VALID_TOPOLOGIES = ("single", "processes", "subinterpreters")
-_VALID_SUBSCRIPTION_SOURCES = ("manifest", "config", "listener")
-_VALID_ACTUATOR_MODES = ("auto", "token", "open", "disabled")
+# "subinterpreters" is a *reserved* spelling of topology: _validate rejects it
+# with "not yet implemented" instead of the generic "invalid topology", and no
+# message offers it.
+_CHOICES = {
+    "topology": ("single", "processes"),
+    "subscription_source": ("manifest", "config", "listener"),
+    "actuator_mode": ("auto", "token", "open", "disabled"),
+}
 
 # Filenames used inside the package-namespaced per-user state directory.
 # They remain centralized so configuration warnings and adapters agree.
@@ -209,28 +212,33 @@ class Configuration:
         return key in self.explicit_keys
 
 
-# Broker defaults already announced in this process. One boot resolves the
-# same configuration more than once — the CLI resolves it to place the topology
-# and Runtime.ensure_bootstrapped() resolves it again — so announcing on every
-# call would repeat one decision before the first worker starts. The key is the
-# decision, not the call, so a reload that lands somewhere different is still
-# announced.
-_announced_broker_defaults: set[str] = set()
+# What this process already warned about. One boot resolves the same
+# configuration more than once — the CLI resolves it to place the topology and
+# Runtime.ensure_bootstrapped() resolves it again — so warning on every call
+# would repeat one finding before the first worker starts. The key is the
+# finding, not the call, so a reload that lands somewhere different still warns.
+_announced: set[str] = set()
 _ALL_BROKER_DEFAULTS = "*"
 
 
 def _mute_broker_default_announcements() -> None:
     """For a CLI command that sets ``topology="processes"`` itself: the warning
     would name a setting the user never wrote."""
-    _announced_broker_defaults.add(_ALL_BROKER_DEFAULTS)
+    _announced.add(_ALL_BROKER_DEFAULTS)
 
 
 def _announce_broker_default(decision: str, message: str, *args: object) -> None:
     """Warn about an auto-selected broker the first time it is selected."""
-    if not _announced_broker_defaults.isdisjoint((decision, _ALL_BROKER_DEFAULTS)):
-        return
-    _announced_broker_defaults.add(decision)
-    logger.warning(message, *args)
+    if _ALL_BROKER_DEFAULTS not in _announced:
+        _warn_once(decision, message, *args)
+
+
+def _warn_once(finding: str, message: str, *args: object) -> None:
+    # The supervisor already said it for its workers, which also get every broker
+    # option as a MODULITH_BROKER_* variable the user never set.
+    if finding not in _announced and _env_str("MODULITH_SUPERVISOR_PID") is None:
+        _announced.add(finding)
+        logger.warning(message, *args)
 
 
 def load_configuration(**overrides: Any) -> Configuration:
@@ -240,16 +248,12 @@ def load_configuration(**overrides: Any) -> Configuration:
     caller's explicit overrides. Validates the result and raises
     ConfigurationError with a helpful message on any problem.
     """
-    # Collect explicitly-set values from every source.
-    explicit: dict[str, Any] = {}
-    explicit.update(_read_pyproject())
-    explicit.update(_read_env_vars())
-    explicit.update(overrides)
+    explicit, origins = _merge_sources(overrides)
     if isinstance(explicit.get("broker"), str):
         explicit["broker"] = explicit["broker"].strip()
 
     # Validate before constructing — fail fast on typos and bad values.
-    _validate(explicit)
+    _validate(explicit, origins)
     for list_field in ("verify_disabled_rules", "own_process"):
         if list_field in explicit:
             explicit[list_field] = tuple(explicit[list_field])
@@ -277,7 +281,21 @@ def load_configuration(**overrides: Any) -> Configuration:
                 "[tool.modulith].broker explicitly to silence this warning.",
                 DEFAULT_SHM_BROKER_DB_FILENAME,
             )
-    return Configuration(**explicit, explicit_keys=explicit_keys)
+    config = Configuration(**explicit, explicit_keys=explicit_keys)
+    for note in unused_settings(config).ignored:
+        _warn_once(note, "%s", note)
+    return config
+
+
+def _merge_sources(overrides: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Every explicitly-set value, and for an error message the place that set it."""
+    pyproject, environment = _read_pyproject(), _read_env_vars()
+    origins = (
+        dict.fromkeys(pyproject, str(_find_pyproject()))
+        | {key: f"MODULITH_{key.upper()}" for key in environment}
+        | dict.fromkeys(overrides, "configure() or the command line")
+    )
+    return {**pyproject, **environment, **overrides}, origins
 
 
 def _redact_broker_url(url: object) -> str:
@@ -335,15 +353,25 @@ def _looks_like_connection_url(value: str) -> bool:
     return bool(parsed.scheme and "://" in value)
 
 
+def _option_label(options: dict[str, Any], name: str) -> str:
+    """How an error names a broker option: with the variable its value came from, if one did."""
+    variable = f"MODULITH_BROKER_{name.upper()}"
+    if _env_str(variable) is not None and options.get(name) == os.environ[variable]:
+        return f"{name} ({variable})"
+    return f"broker_options.{name}"
+
+
 def _validate_shm_broker_options(options: dict[str, Any]) -> None:
     """Validate every built-in SHM option before adapter construction."""
     for name in ("state_dir", "sqlite_path", "hint_path", "shm_name", "url"):
         if name in options and (not isinstance(options[name], str) or not options[name].strip()):
-            raise ConfigurationError(f"broker_options.{name} must be a non-empty filesystem path")
+            raise ConfigurationError(
+                f"{_option_label(options, name)} must be a non-empty filesystem path"
+            )
     for name in ("sqlite_path", "hint_path"):
         if name in options and "://" in options[name]:
             raise ConfigurationError(
-                f"broker_options.{name} must be a filesystem path, not a URL. "
+                f"{_option_label(options, name)} must be a filesystem path, not a URL. "
                 "Use state_dir to choose the directory, or broker='database' with "
                 "broker_options.url for a database URL."
             )
@@ -412,13 +440,14 @@ def _validate_shm_broker_options(options: dict[str, Any]) -> None:
         value = options["sqlite_synchronous"]
         if type(value) is not str or value.upper() not in _SHM_SYNCHRONOUS_MODES:
             raise ConfigurationError(
-                f"broker_options.sqlite_synchronous must be NORMAL or FULL, got {value!r}"
+                f"{_option_label(options, 'sqlite_synchronous')} must be NORMAL or FULL, "
+                f"got {value!r}"
             )
     if "completion_mode" in options:
         value = options["completion_mode"]
         if type(value) is not str or value not in _SHM_COMPLETION_MODES:
             raise ConfigurationError(
-                "broker_options.completion_mode must be one of "
+                f"{_option_label(options, 'completion_mode')} must be one of "
                 f"{sorted(_SHM_COMPLETION_MODES)}, got {value!r}"
             )
 
@@ -465,22 +494,15 @@ def _validate_shm_int_option(
     if name not in options:
         return
     value = options[name]
+    number = 0
     if type(value) is int:
         number = value
     elif type(value) is str:
-        try:
+        with suppress(ValueError):
             number = int(value)
-        except ValueError as exc:
-            raise ConfigurationError(
-                f"broker_options.{name} must be an integer from 1 to {maximum}, got {value!r}"
-            ) from exc
-    else:
-        raise ConfigurationError(
-            f"broker_options.{name} must be an integer from 1 to {maximum}, got {value!r}"
-        )
     if not 1 <= number <= maximum:
         raise ConfigurationError(
-            f"broker_options.{name} must be an integer from 1 to {maximum}, got {value!r}"
+            f"{_option_label(options, name)} must be an integer from 1 to {maximum}, got {value!r}"
         )
 
 
@@ -489,7 +511,7 @@ def _validate_retry_backoff_options(options: dict[str, Any]) -> None:
     # brokers' constructors compare base and cap (_validate_retry_backoff).
     for name in ("retry_backoff_base_seconds", "retry_backoff_cap_seconds"):
         if name in options:
-            _retry_backoff_seconds(options[name], f"broker_options.{name}")
+            _retry_backoff_seconds(options[name], _option_label(options, name))
 
 
 def _retry_backoff_seconds(value: object, name: str) -> float:
@@ -539,7 +561,7 @@ def _validate_shm_float_option(
     if not math.isfinite(number) or not minimum_valid:
         qualifier = "non-negative" if allow_zero else "positive"
         raise ConfigurationError(
-            f"broker_options.{name} must be a finite {qualifier} number, got {value!r}"
+            f"{_option_label(options, name)} must be a finite {qualifier} number, got {value!r}"
         )
 
 
@@ -562,12 +584,10 @@ _SUBTABLE_FIELD = {
     "subscriptions": "subscriptions",
 }
 
-# Subtables reserved for future modulith versions. These are the ONLY
-# subtable names that are dropped silently — a documented no-op so a
-# future-compatible pyproject still bootstraps on today's modulith.
-# "verify" is a partial exception: its disabled_rules key is already wired
-# to Configuration.verify_disabled_rules (see _read_pyproject); every other
-# key in that subtable (mode, baseline, ...) remains a silent no-op.
+# "verify" fills no table-valued field: its one key, disabled_rules, fills
+# Configuration.verify_disabled_rules (see _read_pyproject). Its other keys are
+# reserved for later versions, so they never stop a start; unused_settings
+# reports them.
 _RESERVED_SUBTABLES = frozenset({"verify"})
 
 
@@ -600,11 +620,27 @@ def _read_pyproject() -> dict[str, Any]:
         ``workers``) raises with a "did you mean" hint; a subtable naming
         a scalar option raises too.
 
-    Only genuinely unknown subtables — plus the reserved ``verify`` table
-    (see ``_RESERVED_SUBTABLES``) — are dropped silently: the bootstrap must
-    succeed against a future-compatible pyproject even if the running
-    modulith version doesn't yet recognize every option.
+    Genuinely unknown subtables are dropped: the bootstrap must succeed against
+    a future-compatible pyproject, or one where a plugin keeps its own table.
     """
+    result: dict[str, Any] = {}
+    for key, value in _pyproject_table().items():
+        if not isinstance(value, dict):
+            # Scalar: pass through. _validate catches unknown scalar keys.
+            result[key] = value
+            continue
+        if key == "verify":
+            if "disabled_rules" in value:
+                result["verify_disabled_rules"] = value["disabled_rules"]
+            continue
+        field_name = _resolve_subtable(key, already_mapped=set(result))
+        if field_name is not None:
+            result[field_name] = value
+    return result
+
+
+def _pyproject_table() -> dict[str, Any]:
+    """The [tool.modulith] table as written, or {} without one."""
     path = _find_pyproject()
     if path is None:
         return {}
@@ -633,33 +669,14 @@ def _read_pyproject() -> dict[str, Any]:
         raise ConfigurationError(
             f"[tool.modulith] must be a table, got {type(raw).__name__}: {raw!r}"
         )
-    if not raw:
-        return {}
-
-    result: dict[str, Any] = {}
-    for key, value in raw.items():
-        if not isinstance(value, dict):
-            # Scalar: pass through. _validate catches unknown scalar keys.
-            result[key] = value
-            continue
-        if key == "verify":
-            # Reserved subtable (see _RESERVED_SUBTABLES), but disabled_rules
-            # is the one key already wired to a Configuration field — everything
-            # else in [tool.modulith.verify] stays a silent forward-compat no-op.
-            if "disabled_rules" in value:
-                result["verify_disabled_rules"] = value["disabled_rules"]
-            continue
-        field_name = _resolve_subtable(key, already_mapped=set(result))
-        if field_name is not None:
-            result[field_name] = value
-    return result
+    return raw
 
 
 def _resolve_subtable(key: str, *, already_mapped: set[str]) -> str | None:
     """Map one [tool.modulith.<key>] subtable to its Configuration field.
 
     Returns the dict-typed field name to assign, None for the documented
-    silent drops (reserved + genuinely unknown subtables), and raises
+    drops (reserved + genuinely unknown subtables), and raises
     ConfigurationError for everything a user plausibly meant but got wrong
     (an ``outbox`` subtable, colliding spellings, a scalar option
     written as a table, a typo of a real subtable).
@@ -682,7 +699,6 @@ def _resolve_subtable(key: str, *, already_mapped: set[str]) -> str | None:
         return field_name
 
     if key in _RESERVED_SUBTABLES:
-        # Reserved for a future modulith version — documented no-op.
         return None
 
     scalar_fields = {f.name for f in fields(Configuration) if f.name not in _DICT_FIELDS} - {
@@ -793,40 +809,43 @@ def _env_bool(name: str) -> bool | None:
     )
 
 
+_STRING_SETTINGS = (
+    "package",
+    "contracts_module",
+    "outbox",
+    "outbox_url",
+    "topology",
+    "broker",
+    "subscription_source",
+    "actuator_mode",
+)
+_BOOLEAN_SETTINGS = (
+    "production",
+    "auto_discover",
+    "observability",
+    "verify_manifests",
+    "strict_boundaries",
+)
+
+
 def _read_env_vars() -> dict[str, Any]:
     """Read MODULITH_* environment variables.
 
     Standard 12-factor pattern: every *scalar* Configuration field has a
     matching env var. A variable set to the empty string is treated as
-    unset (see _env_str). Booleans are parsed strictly: 1/true/yes and
-    0/false/no (case-insensitive, stripped); any other non-empty value
-    raises ConfigurationError (see _env_bool). The dict-typed fields
-    (outbox_options, broker_options, workers, subscriptions) have no env
-    var — they come from the [tool.modulith.*] subtables in pyproject.toml.
+    unset (see _env_str), and whitespace around a value, which an env file can
+    leave there, is dropped. Booleans are parsed strictly: 1/true/yes and
+    0/false/no (case-insensitive); any other non-empty value
+    raises ConfigurationError (see _env_bool). The list and dict-typed fields
+    (own_process, outbox_options, broker_options, workers, subscriptions) have
+    no env var — they come from pyproject.toml.
     """
     result: dict[str, Any] = {}
-    string_vars = (
-        ("MODULITH_PACKAGE", "package"),
-        ("MODULITH_CONTRACTS_MODULE", "contracts_module"),
-        ("MODULITH_OUTBOX", "outbox"),
-        ("MODULITH_OUTBOX_URL", "outbox_url"),
-        ("MODULITH_TOPOLOGY", "topology"),
-        ("MODULITH_BROKER", "broker"),
-        ("MODULITH_SUBSCRIPTION_SOURCE", "subscription_source"),
-        ("MODULITH_ACTUATOR_MODE", "actuator_mode"),
-    )
-    for env_name, field_name in string_vars:
-        if (val := _env_str(env_name)) is not None:
-            result[field_name] = val
-    bool_vars = (
-        ("MODULITH_PRODUCTION", "production"),
-        ("MODULITH_AUTO_DISCOVER", "auto_discover"),
-        ("MODULITH_OBSERVABILITY", "observability"),
-        ("MODULITH_VERIFY_MANIFESTS", "verify_manifests"),
-        ("MODULITH_STRICT_BOUNDARIES", "strict_boundaries"),
-    )
-    for env_name, field_name in bool_vars:
-        if (flag := _env_bool(env_name)) is not None:
+    for field_name in _STRING_SETTINGS:
+        if (val := _env_str(f"MODULITH_{field_name.upper()}")) is not None:
+            result[field_name] = val.strip()
+    for field_name in _BOOLEAN_SETTINGS:
+        if (flag := _env_bool(f"MODULITH_{field_name.upper()}")) is not None:
             result[field_name] = flag
     if (port_base := _env_str("MODULITH_WORKER_PORT_BASE")) is not None:
         try:
@@ -1065,23 +1084,298 @@ def _validate_database_broker_options(options: dict[str, Any]) -> None:
             )
 
 
+# Every option the built-in brokers read from [tool.modulith.broker_options].
+_BROKER_OPTION_KEYS = {
+    "shm": frozenset(
+        {
+            "batch_size",
+            "completion_mode",
+            "dispatch_concurrency",
+            "hint_path",
+            "max_delivery_attempts",
+            "max_payload_bytes",
+            "max_store_bytes",
+            "orphan_retention_seconds",
+            "poll_interval_ms",
+            "prune_interval_seconds",
+            "reclaim_stale_seconds",
+            "retention_age_seconds",
+            "retry_backoff_base_seconds",
+            "retry_backoff_cap_seconds",
+            "shm_capacity",
+            "shm_name",
+            "sqlite_path",
+            "sqlite_synchronous",
+            "state_dir",
+            "url",
+        }
+    ),
+    "database": frozenset(
+        {
+            "batch_size",
+            "busy_timeout_ms",
+            "completion_mode",
+            "dispatch_concurrency",
+            "dsn",
+            "expected_consumer_groups",
+            "max_delivery_attempts",
+            "max_overflow",
+            "max_payload_bytes",
+            "no_subscriber_policy",
+            "no_subscriber_wait_poll_interval_ms",
+            "no_subscriber_wait_timeout_seconds",
+            "orphan_replay_policy",
+            "orphan_retention_seconds",
+            "poll_interval_ms",
+            "pool_size",
+            "prune_interval_seconds",
+            "reclaim_stale_seconds",
+            "retention_age_seconds",
+            "retention_count",
+            "retry_backoff_base_seconds",
+            "retry_backoff_cap_seconds",
+            "schema",
+            "sqlite_synchronous",
+            "state_dir",
+            "url",
+        }
+    ),
+    "redis-streams": frozenset(
+        {
+            "dispatch_concurrency",
+            "dlq_max_stream_len",
+            "max_delivery_attempts",
+            "max_payload_bytes",
+            "max_stream_len",
+            "poll_block_ms",
+            "reclaim_min_idle_ms",
+            "retry_backoff_base_seconds",
+            "retry_backoff_cap_seconds",
+            "stream_prefix",
+            "url",
+        }
+    ),
+}
+# The redis-streams options with no MODULITH_BROKER_* variable.
+_REDIS_PYPROJECT_ONLY = frozenset({"max_delivery_attempts", "poll_block_ms", "reclaim_min_idle_ms"})
+
+# The variables modupy reads or sets besides one per setting and one per broker option.
+_OTHER_VARIABLES = frozenset(
+    {
+        "MODULITH_ACTUATOR_TOKEN",
+        "MODULITH_APP_PACKAGE",
+        "MODULITH_CONTAINER_RUNTIME",
+        "MODULITH_DB_SCHEMA",
+        "MODULITH_DB_URL",
+        "MODULITH_DEPLOYMENT_TOKEN",
+        "MODULITH_DEV_EVENTS",
+        "MODULITH_DEV_WARN_ONLY",
+        "MODULITH_EVENT_CONSUMERS",
+        "MODULITH_ISOLATED_RESULT_FILE",
+        "MODULITH_ISOLATED_SUBPROCESS",
+        "MODULITH_MODULE",
+        "MODULITH_PROXY_MAX_BODY_BYTES",
+        "MODULITH_PROXY_MAX_CONNECTIONS",
+        "MODULITH_REMOTE_EVENT_TYPES",
+        "MODULITH_ROOT",
+        "MODULITH_STREAM_MAXLEN",
+        "MODULITH_STREAM_PREFIX",
+        "MODULITH_SUPERVISOR_PID",
+        "MODULITH_WORKER_LIVENESS_TIMEOUT_SECONDS",
+        "MODULITH_WORKER_PORT_BASE",
+    }
+)
+
+
+# Every name starts with MODULITH_, so two unrelated ones already look alike.
+_VARIABLE_CUTOFF = 0.88
+
+
+def _known_variables() -> set[str]:
+    return {f"MODULITH_{name.upper()}" for name in _STRING_SETTINGS + _BOOLEAN_SETTINGS} | {
+        *_OTHER_VARIABLES
+    }
+
+
+def _pyproject_only_variables() -> dict[str, str]:
+    """Variable names someone would try, and the place that setting is read from instead."""
+    places = {f"MODULITH_{name.upper()}": f"[tool.modulith.{name}]" for name in _DICT_FIELDS}
+    places["MODULITH_OWN_PROCESS"] = "own_process under [tool.modulith]"
+    places["MODULITH_VERIFY_DISABLED_RULES"] = "disabled_rules under [tool.modulith.verify]"
+    for key in _OUTBOX_OPTION_KEYS:
+        places[f"MODULITH_OUTBOX_{key.upper()}"] = f"{key} under [tool.modulith.outbox_options]"
+    return places
+
+
+class UnusedSettings(NamedTuple):
+    """The configured names modupy does not read."""
+
+    # One sentence each: the name, where it is, and what to write instead.
+    ignored: list[str]
+    # Names that resemble nothing modupy reads, which a plugin or the application may.
+    unknown: list[str]
+
+
+def unused_settings(cfg: Configuration) -> UnusedSettings:
+    """Every configured name modupy does not read.
+
+    None of them stops a start: an application that runs with one keeps running.
+    The options of a broker modupy does not ship are left out.
+    """
+    pyproject = str(_find_pyproject())
+    table = _pyproject_table()
+    notes: list[str] = []
+    unknown = [
+        f"[tool.modulith.{key}]"
+        for key, value in table.items()
+        if isinstance(value, dict) and key not in {*_SUBTABLE_FIELD, *_RESERVED_SUBTABLES}
+    ]
+
+    verify = table.get("verify")
+    for key in sorted(set(verify if isinstance(verify, dict) else ()) - {"disabled_rules"}):
+        hint = (
+            _home_of(key)
+            or _did_you_mean(key, {"disabled_rules"})
+            or " The only key there is 'disabled_rules'."
+        )
+        notes.append(f"[tool.modulith.verify] {key} in {pyproject} is ignored.{hint}")
+
+    written = table.get("broker_options", table.get("broker"))
+    place = pyproject if written == cfg.broker_options else "configure()"
+    for key in sorted(map(str, cfg.broker_options)):
+        if reason := _unread_broker_option(cfg.broker, key):
+            notes.append(f"broker_options.{key} in {place} is ignored: {reason}")
+
+    known = _known_variables()
+    elsewhere = _pyproject_only_variables()
+    for variable in sorted(os.environ):
+        if not variable.startswith("MODULITH_") or variable in known or not _env_str(variable):
+            continue
+        if variable in elsewhere:
+            reason = f"set {elsewhere[variable]} in pyproject.toml; no variable is read for it."
+        elif variable.startswith("MODULITH_BROKER_"):
+            key = variable.removeprefix("MODULITH_BROKER_").lower()
+            reason = _unread_broker_option(cfg.broker, key, variable=True)
+            if not reason and key in _BROKER_OPTION_KEYS.get(cfg.broker, ()):
+                continue
+        else:
+            hint = _did_you_mean(variable, known, cutoff=_VARIABLE_CUTOFF)
+            reason = hint and f"modupy reads no such variable.{hint}"
+        if reason:
+            notes.append(f"{variable} is ignored: {reason}")
+        elif cfg.broker in _BROKER_OPTION_KEYS or not variable.startswith("MODULITH_BROKER_"):
+            unknown.append(variable)
+    return UnusedSettings(notes, unknown)
+
+
+def unknown_subscriptions(cfg: Configuration, modules: Collection[str]) -> list[str]:
+    """One sentence for each ``[tool.modulith.subscriptions]`` key that names no module."""
+    if cfg.subscription_source != "config":
+        return []
+    return [
+        f"[tool.modulith.subscriptions] names {name!r}, which is not a module of "
+        f"{cfg.package!r}, so nothing consumes {', '.join(targets)}."
+        f"{_did_you_mean(name, modules) or ' Its modules: ' + ', '.join(modules)}"
+        for name, targets in sorted(cfg.subscriptions.items())
+        if name not in modules
+    ]
+
+
+def _unread_broker_option(broker: str, key: str, *, variable: bool = False) -> str:
+    """Why the built-in ``broker`` does not read ``key``, from pyproject.toml or, with
+    ``variable``, from the environment. "" when it does, when modupy does not ship that
+    broker, and for a variable that resembles none of its own."""
+    known = _BROKER_OPTION_KEYS.get(broker)
+    if known is None:
+        return ""
+    if key in known:
+        if variable and broker == "redis-streams" and key in _REDIS_PYPROJECT_ONLY:
+            return (
+                f"the 'redis-streams' broker reads {key} from [tool.modulith.broker_options] "
+                "in pyproject.toml only."
+            )
+        return ""
+    owners = [repr(name) for name, keys in _BROKER_OPTION_KEYS.items() if key in keys]
+    if owners:
+        return f"it is an option of the {' and '.join(owners)} broker, and broker is {broker!r}."
+    if variable:
+        names = [f"MODULITH_BROKER_{name.upper()}" for name in known]
+        hint = _did_you_mean(f"MODULITH_BROKER_{key.upper()}", names, cutoff=_VARIABLE_CUTOFF)
+        return hint and f"the {broker!r} broker has no such option.{hint}"
+    hint = (
+        _home_of(key)
+        or _did_you_mean(key, known)
+        or f" Its options are {', '.join(sorted(known))}."
+    )
+    return f"the {broker!r} broker has no such option.{hint}"
+
+
+def broker_name_advice(name: str) -> str:
+    """What to write instead of a ``broker`` no installed adapter answers to."""
+    aliases = dict.fromkeys(("postgres", "postgresql", "mysql", "sqlite", "db"), "database")
+    built_in = set(_BROKER_OPTION_KEYS)
+    meant = aliases.get(name.lower())
+    hint = f" Did you mean {meant!r}?" if meant else _did_you_mean(name, built_in, cutoff=0.5)
+    return f"modupy ships 'shm', 'database' and 'redis-streams'.{hint}"
+
+
+def _did_you_mean(name: str, known: Iterable[str], *, cutoff: float = 0.6) -> str:
+    """ " Did you mean 'x'?" for the nearest known spelling of ``name``, or ""."""
+    lowered = {candidate.lower(): candidate for candidate in sorted(known)}
+    close = difflib.get_close_matches(name.lower(), lowered, n=1, cutoff=cutoff)
+    return f" Did you mean {lowered[close[0]]!r}?" if close else ""
+
+
+def _home_of(key: str, subject: str = "It") -> str:
+    """ " It belongs in [table]." for a key that a table of pyproject.toml reads, or ""."""
+    settings = {f.name for f in fields(Configuration)} - {"explicit_keys", *_DICT_FIELDS}
+    homes: dict[str, Collection[str]] = {
+        "[tool.modulith]: write it above the first [tool.modulith.<name>] line": settings,
+        "[tool.modulith.broker_options]": frozenset().union(*_BROKER_OPTION_KEYS.values()),
+        "[tool.modulith.outbox_options]": _OUTBOX_OPTION_KEYS,
+        "[tool.modulith.verify]": {"disabled_rules"},
+    }
+    places = [place for place, keys in homes.items() if key in keys]
+    return f" {subject} belongs in {' or '.join(places)}." if places else ""
+
+
 def _unknown_keys_message(label: str, unknown: set[str], known: set[str] | frozenset[str]) -> str:
     suggestions = []
+    homes = ""
     for key in sorted(unknown):
-        close = difflib.get_close_matches(key, sorted(known), n=1)
-        if close:
+        if home := _home_of(key, repr(key)):
+            homes += home
+        elif close := difflib.get_close_matches(key, sorted(known), n=1):
             suggestions.append(f"{key!r} -> {close[0]!r}")
     guidance = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
-    return f"Unknown {label}: {sorted(unknown)}. Valid keys: {sorted(known)}.{guidance}"
+    return f"Unknown {label}: {sorted(unknown)}.{guidance}{homes} Valid keys: {sorted(known)}."
 
 
-def _validate(data: dict[str, Any]) -> None:
-    """Validate config values, raising ConfigurationError with guidance."""
+def _validate(data: dict[str, Any], origins: Mapping[str, str]) -> None:
+    """Validate config values, raising ConfigurationError with guidance.
+
+    ``origins`` holds the place each value was set, which every error names.
+    """
+
+    def where(*keys: str) -> str:
+        places = dict.fromkeys(origins[key] for key in keys if key in origins)
+        return f" (set by {', '.join(places)})" if places else ""
+
+    def check_options(field_name: str, check: Callable[[dict[str, Any]], None]) -> None:
+        try:
+            check(data.get(field_name) or {})
+        except ConfigurationError as exc:
+            # The other messages name the variable that holds the value.
+            if not str(exc).startswith((f"{field_name}.", "Unknown ", "renamed_listeners")):
+                raise
+            raise ConfigurationError(f"{exc}{where(field_name)}") from None
+
     # Catch typos — unknown keys would silently fail otherwise.
     known = {f.name for f in fields(Configuration)} - {"explicit_keys"}
     unknown = set(data.keys()) - known
     if unknown:
-        raise ConfigurationError(_unknown_keys_message("config keys", unknown, known))
+        message = _unknown_keys_message("config keys", unknown, known)
+        raise ConfigurationError(f"{message}{where(*sorted(unknown))}")
 
     scalar_types: dict[str, tuple[type, ...]] = {
         "package": (str, type(None)),
@@ -1105,19 +1399,23 @@ def _validate(data: dict[str, Any]) -> None:
             expected = " or ".join(expected_type.__name__ for expected_type in expected_types)
             raise ConfigurationError(
                 f"{field_name} must be {expected}, got "
-                f"{type(data[field_name]).__name__}: {data[field_name]!r}"
+                f"{type(data[field_name]).__name__}: {data[field_name]!r}{where(field_name)}"
             )
     if "contracts_module" in data:
-        _validate_contracts_module(data["contracts_module"])
+        try:
+            _validate_contracts_module(data["contracts_module"])
+        except ConfigurationError as exc:
+            raise ConfigurationError(f"{exc}{where('contracts_module')}") from None
     if "worker_port_base" in data and not 1 <= data["worker_port_base"] <= 65535:
         raise ConfigurationError(
             f"worker_port_base must be a TCP port (1-65535), got {data['worker_port_base']}"
+            f"{where('worker_port_base')}"
         )
     liveness = data.get("worker_liveness_timeout_seconds")
     if liveness is not None and not 0 < liveness < float("inf"):
         raise ConfigurationError(
             "worker_liveness_timeout_seconds must be a finite number of seconds greater "
-            f"than 0, got {liveness!r}"
+            f"than 0, got {liveness!r}{where('worker_liveness_timeout_seconds')}"
         )
 
     # Dict-typed fields must actually be tables. A scalar here is a natural
@@ -1129,25 +1427,24 @@ def _validate(data: dict[str, Any]) -> None:
             raise ConfigurationError(
                 f"{dict_field} must be a table of options (e.g. "
                 f"[tool.modulith.{dict_field}] in pyproject.toml), got "
-                f"{type(data[dict_field]).__name__}: {data[dict_field]!r}"
+                f"{type(data[dict_field]).__name__}: {data[dict_field]!r}{where(dict_field)}"
             )
 
-    outbox_options = data.get("outbox_options")
-    if outbox_options is not None:
-        _validate_outbox_options(outbox_options)
+    check_options("outbox_options", _validate_outbox_options)
 
     broker_options = data.get("broker_options")
-    if data.get("broker", "memory") == "redis-streams" and broker_options is not None:
-        _validate_redis_broker_options(broker_options)
     selected_broker = data.get("broker")
     if selected_broker is None and data.get("topology") == "processes":
         selected_broker = (
             "database" if _configured_broker_url(broker_options) is not None else "shm"
         )
-    if selected_broker == "shm":
-        _validate_shm_broker_options(broker_options or {})
-    if selected_broker == "database" and broker_options is not None:
-        _validate_database_broker_options(broker_options)
+    check_broker_options = {
+        "shm": _validate_shm_broker_options,
+        "database": _validate_database_broker_options,
+        "redis-streams": _validate_redis_broker_options,
+    }.get(selected_broker or "")
+    if check_broker_options is not None:
+        check_options("broker_options", check_broker_options)
     payload_cap_maximum = _SHM_MAX_PAYLOAD_BYTES if selected_broker == "shm" else MAX_PAYLOAD_BYTES
     _validate_max_payload_bytes(
         os.environ.get(_MAX_PAYLOAD_BYTES_ENV),
@@ -1156,7 +1453,9 @@ def _validate(data: dict[str, Any]) -> None:
     )
     if broker_options is not None:
         _validate_max_payload_bytes(
-            broker_options.get("max_payload_bytes"), maximum=payload_cap_maximum
+            broker_options.get("max_payload_bytes"),
+            source=", ".join(("broker_options", *filter(None, [origins.get("broker_options")]))),
+            maximum=payload_cap_maximum,
         )
 
     workers = data.get("workers")
@@ -1165,7 +1464,7 @@ def _validate(data: dict[str, Any]) -> None:
             if type(module_name) is not str or type(count) is not int or count <= 0:
                 raise ConfigurationError(
                     "workers must map string module names to positive integer "
-                    f"counts; got {module_name!r}: {count!r}"
+                    f"counts; got {module_name!r}: {count!r}{where('workers')}"
                 )
 
     if "verify_disabled_rules" in data:
@@ -1175,7 +1474,7 @@ def _validate(data: dict[str, Any]) -> None:
         ):
             raise ConfigurationError(
                 "[tool.modulith.verify].disabled_rules must be a list of rule-name "
-                f"strings, got {disabled_rules!r}"
+                f"strings, got {disabled_rules!r}{where('verify_disabled_rules')}"
             )
 
     if "own_process" in data:
@@ -1185,11 +1484,13 @@ def _validate(data: dict[str, Any]) -> None:
         ):
             raise ConfigurationError(
                 f"own_process must be a list of module names, got {own_process!r}"
+                f"{where('own_process')}"
             )
         repeated = sorted({name for name in own_process if own_process.count(name) > 1})
         if repeated:
             raise ConfigurationError(
                 f"own_process names {', '.join(repr(n) for n in repeated)} more than once"
+                f"{where('own_process')}"
             )
 
     subscriptions = data.get("subscriptions")
@@ -1198,35 +1499,22 @@ def _validate(data: dict[str, Any]) -> None:
             if type(module_name) is not str or type(targets) is not list:
                 raise ConfigurationError(
                     "subscriptions must map string module names to lists of "
-                    f"broker targets; got {module_name!r}: {targets!r}"
+                    f"broker targets; got {module_name!r}: {targets!r}{where('subscriptions')}"
                 )
             if any(not _is_broker_target(target) for target in targets):
                 raise ConfigurationError(
                     "subscriptions targets must be non-empty "
                     f"'scheme:destination' strings; got {module_name!r}: {targets!r}"
+                    f"{where('subscriptions')}"
                 )
 
-    # Topology must be one of the known modes.
-    if "topology" in data and data["topology"] not in _VALID_TOPOLOGIES:
-        raise ConfigurationError(
-            f"invalid topology {data['topology']!r}; "
-            f"expected one of: {', '.join(_VALID_TOPOLOGIES)}"
-        )
-
-    if (
-        "subscription_source" in data
-        and data["subscription_source"] not in _VALID_SUBSCRIPTION_SOURCES
-    ):
-        raise ConfigurationError(
-            f"invalid subscription_source {data['subscription_source']!r}; "
-            f"expected one of: {', '.join(_VALID_SUBSCRIPTION_SOURCES)}"
-        )
-
-    if "actuator_mode" in data and data["actuator_mode"] not in _VALID_ACTUATOR_MODES:
-        raise ConfigurationError(
-            f"invalid actuator_mode {data['actuator_mode']!r}; "
-            f"expected one of: {', '.join(_VALID_ACTUATOR_MODES)}"
-        )
+    for key, choices in _CHOICES.items():
+        reserved = key == "topology" and data.get(key) == "subinterpreters"
+        if key in data and data[key] not in choices and not reserved:
+            raise ConfigurationError(
+                f"invalid {key} {data[key]!r}{where(key)}; expected one of: "
+                f"{', '.join(choices)}.{_did_you_mean(data[key], choices)}"
+            )
 
     # Cross-field: a multi-process topology needs a real cross-process broker.
     # An absent broker is fine — load_configuration defaults it to "database"
@@ -1236,9 +1524,9 @@ def _validate(data: dict[str, Any]) -> None:
     if effective_topology in ("processes", "subinterpreters") and data.get("broker") == "memory":
         raise ConfigurationError(
             f"topology={effective_topology!r} requires a cross-process broker, but "
-            "broker='memory' was explicitly configured. Set [tool.modulith].broker "
-            "to a real adapter (e.g. 'shm', 'database', or 'redis-streams'); "
-            "broker='memory' is only valid for topology='single'."
+            f"broker='memory' was explicitly configured{where('topology', 'broker')}. Set "
+            "[tool.modulith].broker to a real adapter (e.g. 'shm', 'database', or "
+            "'redis-streams'); broker='memory' is only valid for topology='single'."
         )
 
     # Production + explicit database broker still needs a URL — otherwise
@@ -1250,14 +1538,16 @@ def _validate(data: dict[str, Any]) -> None:
         and _configured_broker_url(data.get("broker_options")) is None
     ):
         raise ConfigurationError(
-            "Cannot start in production with broker='database' and no URL — "
+            f"Cannot start in production{where('production')} with broker='database' and no URL — "
             "an implicit embedded SQLite file is not durable across hosts. "
             "Set [tool.modulith.broker_options].url or MODULITH_BROKER_URL."
         )
 
     # Blank / whitespace-only broker names are never valid schemes.
     if "broker" in data and isinstance(data["broker"], str) and not data["broker"].strip():
-        raise ConfigurationError(f"broker must be a non-empty adapter name, got {data['broker']!r}")
+        raise ConfigurationError(
+            f"broker must be a non-empty adapter name, got {data['broker']!r}{where('broker')}"
+        )
 
     # "subinterpreters" is reserved but unshipped (SPEC §9.1 option C;
     # ROADMAP Phase 4). Accepting it would route the app through the real
@@ -1266,7 +1556,7 @@ def _validate(data: dict[str, Any]) -> None:
     # a broker misconfiguration reports its own error first.
     if effective_topology == "subinterpreters":
         raise ConfigurationError(
-            "topology='subinterpreters' is not yet implemented (reserved for "
+            f"topology='subinterpreters'{where('topology')} is not yet implemented (reserved for "
             "a future release — see ROADMAP Phase 4). Use 'single' or "
             "'processes'."
         )
@@ -1275,7 +1565,7 @@ def _validate(data: dict[str, Any]) -> None:
     # Refuse to start unless the user explicitly opted in.
     if data.get("production") and "outbox" not in data:
         raise ConfigurationError(
-            "Cannot start in production mode with the default in-memory "
+            f"Cannot start in production mode{where('production')} with the default in-memory "
             "outbox — events would be lost on restart. Either set "
             "[tool.modulith].outbox = 'postgres' (or another durable store), "
             "or explicitly opt in by setting outbox = 'memory'."

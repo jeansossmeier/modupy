@@ -547,7 +547,7 @@ In `modulith/config.py`. Resolution order (highest priority first):
 3. `[tool.modulith]` section in pyproject.toml
 4. Hardcoded defaults
 
-Every *scalar* `Configuration` field has a `MODULITH_<KEY>` env var equivalent: `MODULITH_PACKAGE`, `MODULITH_CONTRACTS_MODULE`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_ACTUATOR_MODE`, `MODULITH_WORKER_PORT_BASE` (an integer), `MODULITH_WORKER_LIVENESS_TIMEOUT_SECONDS` (a number of seconds), `MODULITH_PRODUCTION`, `MODULITH_AUTO_DISCOVER`, `MODULITH_OBSERVABILITY`, `MODULITH_VERIFY_MANIFESTS`, `MODULITH_STRICT_BOUNDARIES`. Booleans accept `1`/`true`/`yes` and `0`/`false`/`no` (case-insensitive); any other non-empty value raises `ConfigurationError`. The dict-typed fields (`outbox_options`, `broker_options`, `workers`, `subscriptions`) have **no generic** env var — they come from the `[tool.modulith.*]` subtables in pyproject.toml, listed below. Adapter-specific env vars are separate contracts: SHM and database options use `MODULITH_BROKER_<KEY>`, Redis Streams reads `REDIS_URL`, `MODULITH_STREAM_PREFIX`, `MODULITH_STREAM_MAXLEN`, `MODULITH_BROKER_DLQ_MAX_STREAM_LEN`, and `MODULITH_BROKER_MAX_PAYLOAD_BYTES`, and the packaged alembic runner reads `MODULITH_DB_URL`.
+Every *scalar* `Configuration` field has a `MODULITH_<KEY>` env var equivalent: `MODULITH_PACKAGE`, `MODULITH_CONTRACTS_MODULE`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_SUBSCRIPTION_SOURCE`, `MODULITH_ACTUATOR_MODE`, `MODULITH_WORKER_PORT_BASE` (an integer), `MODULITH_WORKER_LIVENESS_TIMEOUT_SECONDS` (a number of seconds), `MODULITH_PRODUCTION`, `MODULITH_AUTO_DISCOVER`, `MODULITH_OBSERVABILITY`, `MODULITH_VERIFY_MANIFESTS`, `MODULITH_STRICT_BOUNDARIES`. Booleans accept `1`/`true`/`yes` and `0`/`false`/`no` (case-insensitive); any other non-empty value raises `ConfigurationError`. The list and dict-typed fields (`own_process`, `outbox_options`, `broker_options`, `workers`, `subscriptions`) have **no generic** env var — they come from pyproject.toml, the tables from the `[tool.modulith.*]` subtables listed below. Adapter-specific env vars are separate contracts: SHM and database options use `MODULITH_BROKER_<KEY>`, Redis Streams reads `REDIS_URL`, `MODULITH_STREAM_PREFIX`, `MODULITH_STREAM_MAXLEN`, `MODULITH_BROKER_DLQ_MAX_STREAM_LEN`, and `MODULITH_BROKER_MAX_PAYLOAD_BYTES`, and the packaged alembic runner reads `MODULITH_DB_URL`.
 
 Each subtable fills one `Configuration` field:
 
@@ -557,11 +557,13 @@ Each subtable fills one `Configuration` field:
 | `[tool.modulith.broker_options]`, or its alias `[tool.modulith.broker]` | `broker_options` | broker connection settings ([§10.2](#102-redis-streams-broker), [§10.2a](#102a-durable-local-shm-broker)); writing both spellings raises `ConfigurationError` |
 | `[tool.modulith.workers]` | `workers` | worker count per module ([§9.5](#95-topology-configuration)) |
 | `[tool.modulith.subscriptions]` | `subscriptions` | broker targets per module, read when `subscription_source = "config"` |
-| `[tool.modulith.verify]` | `verify_disabled_rules` | only `disabled_rules` is read ([§8.3](#83-ratcheting-mode)); the other keys are ignored |
+| `[tool.modulith.verify]` | `verify_disabled_rules` | only `disabled_rules` is read ([§8.3](#83-ratcheting-mode)); any other key is ignored, with a WARNING |
 
 A subtable spelled close to a real one (`worker` for `workers`) raises with a suggestion, and any other unrecognised subtable is ignored.
 
-Validation happens before construction. Unknown keys raise `ConfigurationError` with the list of valid keys (catches typos). Production mode + default memory outbox raises (forces explicit opt-in for unsafe defaults). Process topology defaults to local `shm`; an URL/DSN without an explicit broker selects `database`. Explicit `shm` accepts filesystem paths only and rejects DSNs and SQLAlchemy/network URLs. SQL schema names must be portable unquoted identifiers at every entry point: loaded configuration, broker environment overrides, direct `DatabaseBroker` construction, `MODULITH_DB_SCHEMA`, and Alembic `-x schema=...`.
+A name that changes nothing is reported, never fatal, so an application that starts keeps starting: one WARNING per process, with the nearest valid name, for a `broker_options` key the selected built-in broker does not read, for another key of `[tool.modulith.verify]`, and for a `MODULITH_*` variable that is a near miss of a real one or named after a setting without one. A broker modupy does not ship owns its options, so they are not checked.
+
+Validation happens before construction, and every message ends with the place the value was set (the `pyproject.toml` path, the variable, or `configure()`). Unknown keys raise `ConfigurationError` with the list of valid keys (catches typos). Production mode + default memory outbox raises (forces explicit opt-in for unsafe defaults). Process topology defaults to local `shm`; an URL/DSN without an explicit broker selects `database`. Explicit `shm` accepts filesystem paths only and rejects DSNs and SQLAlchemy/network URLs. SQL schema names must be portable unquoted identifiers at every entry point: loaded configuration, broker environment overrides, direct `DatabaseBroker` construction, `MODULITH_DB_SCHEMA`, and Alembic `-x schema=...`.
 
 The `explicit_keys: frozenset[str]` field tracks which values were set vs defaulted. Used by the production safety check.
 
@@ -777,12 +779,16 @@ Output is Markdown, written to `MIGRATION.md` or the file `--output` names (`-` 
 
 ### 8.5 The Doctor Command
 
-`modulith doctor` reports operational and architectural health:
+`modulith doctor` reports operational and architectural health, problems first, each with what to do about it. A check with nothing to look at in this configuration is listed as not applying. `--json` prints `{status, application, checks}` instead, each check with its name, status, summary, details, fix and whether it applies.
 
+- **Configuration**: where the settings were read from, and every `[tool.modulith]` name and `MODULITH_*` variable modupy does not read
+- **Modules**: the modules found, and what modupy warned about while it imported them
+- **Workers**: under `topology = "processes"`, whether `modulith run` accepts the configuration and each worker can start with it, checked with the code that starts them: names in `workers`, `own_process` and `subscriptions`, ports, broker targets. In one process, a `workers` or `own_process` name that `run --topology processes` would refuse is a warning
+- **Broker connection**: whether an adapter is installed for `broker` and its server answers within 5 seconds; an error under `topology = "processes"`, a warning in one process, which sends nothing to it
 - **Boundary health**: violation count, and drift from the ratchet baseline file that `--baseline=PATH` names (default `.modulith-baseline.json`, the same option and default as `modulith verify`): violations the baseline lists only warn, a violation it does not list is an error, and a missing file counts as an empty baseline
 - **Process-split readiness**: percentage of cross-module interactions that are events vs direct calls (the "are you ready to split this module?" metric), plus per-module counts of cross-module table references and of tables not prefixed with the module's name — table-only coupling reports a warning even when there are no import/event interactions, and the "microservice-ready" tier requires zero cross-module table references
 - **Schema drift**: events whose field definitions (name, annotation, default — fingerprinted via AST) changed since the last doctor run. The check is an unconditional fingerprint diff against a cache file (`.modulith-schemas.json`): it flags *every* definition change as the cue to version consciously — it does not read or compare any `schema_version` attribute
-- **Outbox health**: incomplete, completed, and dead-lettered counts, and whether the application's own Alembic would drop modupy's tables ([§10.1](#101-postgres-outbox-store))
+- **Outbox health**: incomplete, completed, and dead-lettered counts, and whether the application's own Alembic would drop modupy's tables ([§10.1](#101-postgres-outbox-store)). No answer within 5 seconds, missing tables, and a durable outbox no worker could start with are errors; an `outbox_url` that nothing uses is a warning
 - **Listener registration coverage**: declared listeners vs actually-registered listeners
 - **SHM notifier**: whether each SHM broker's hint ring actually attached (a `shm_capacity` change on an existing hint file leaves the notifier dead — delivery still works, only slower)
 - **Actuator token**: under `topology = "processes"`, whether the actuator would start unmounted (`auto` mode, no `MODULITH_ACTUATOR_TOKEN`, non-loopback bind) or refuse to start (`token` mode, no token, reported as an error)
@@ -1225,15 +1231,15 @@ modulith_isolated_timeout = "120"
 modulith init NAME [DIR] [--empty] [--skill/--no-skill] [--install] [--ci=github]
 modulith add module NAME
 modulith skill install [--user] [--dir=PATH]
-modulith dev APP_MODULE [--topology=single|processes] [--isolate=MODULE] [--reload/--no-reload] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT]
+modulith dev APP_MODULE [--topology=single|processes] [--isolate=MODULE] [--reload/--no-reload] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT] [--events/--no-events]
 modulith run APP_MODULE [--topology=single|processes] [--workers=JSON] [--host=HOST] [--port=PORT] [--log-level=LEVEL] [--worker-port-base=PORT]
-modulith verify [--mode=strict|ratchet] [--baseline=PATH] [--update-baseline] [--fail-on-warnings]
+modulith verify [--mode=strict|ratchet] [--baseline=PATH] [--update-baseline] [--fail-on-warnings] [--json]
 modulith docs [--output-dir=DIR]
 modulith audit [PATH] [--output=FILE] [--force]
 modulith extract MODULE [--output=DIR] [--force]
 modulith k8s-manifest [--output=FILE] [--image=IMAGE] [--namespace=NAME] [--port=PORT] [--host=HOST]
 modulith openapi [--output=FILE] [--title=TITLE] [--api-version=VERSION]
-modulith doctor [--baseline=PATH]
+modulith doctor [--baseline=PATH] [--json]
 modulith migrate [REVISION] [--url=URL] [--schema=SCHEMA]
 modulith outbox status [--json]
 modulith outbox log [TEXT] [--since=DURATION] [--limit=N] [--payload] [--json]
@@ -1241,9 +1247,9 @@ modulith outbox retry <id>
 modulith outbox purge --older-than=DURATION [--dry-run]
 modulith outbox dead-letter [--list|--retry-all] [--event=NAME] [--listener=NAME] [--json]
 modulith outbox failing [--json]
-modulith broker dead-letter [--list|--retry-all]
+modulith broker dead-letter [--list|--retry-all] [--json]
 modulith broker drop-group GROUP [--target=TARGET] [--force] [--yes]
-modulith info  # show detected config, modules, plugins
+modulith info [--json]  # show detected config, modules, plugins
 ```
 
 `init` takes a required positional `NAME`, a lowercase package name, and writes the quickstart project (`examples/quickstart`, file for file, under that name) into `./NAME`, new or empty, or into the optional `DIR` (`.` for the current directory, such as a fresh repository), then prints the commands that install, test and run it: with `uv` when it is on `PATH` and the running environment has no pip, as under `uvx`, else with pip. `--empty` writes its `pyproject.toml` with an app that mounts no router, an empty `contracts/events.py` and one test instead. A `.gitignore` is written unless `DIR` holds one, and the skill is installed as `skill install` does into the project root, unless `--no-skill` or `DIR` holds an earlier install of it, which is kept. `--install` then creates `.venv` with the project's dependencies, through `uv sync` (pytest and `httpx2` are in the `dev` dependency group, which it installs by default) when `uv` is on `PATH`, else `python -m venv` and pip; when that fails or is interrupted, the files stay and the commands still to run are printed. `--ci=github` adds `.github/workflows/ci.yml`, which runs `modulith verify`, pytest and ruff through uv; when the project is a directory of an existing repository, the workflow is `.github/workflows/NAME.yml` at the top of that repository, the only place GitHub runs it from, with the project as its working directory. It imports no application code, refuses `tests`, a name that is already importable (`modulith`, `json`) and the name of one of the starter's dependencies (`modupy`), and never overwrites: before writing anything it refuses a `./NAME` that is not empty, a `DIR` that already holds a `pyproject.toml`, `NAME`, `NAME.py` or `tests`, with `--ci` an existing workflow, a file where one of the project's directories goes, and a `modupy` in a skills directory that is not the skill. A refusal says how to start the project anyway. When a file cannot be written, such as on a full disk, it removes what it wrote, names the file and exits 1; when only the skill cannot, the project stays and the exit code is 1.
@@ -1281,12 +1287,15 @@ Uniform across every command:
 
 `modulith verify` exits 0 when no ERROR-severity violations are reported (strict) or none are new relative to the baseline (ratchet), and 1 when the package holds no module to check; `--fail-on-warnings` opts in to failing on WARNING-severity findings too. `modulith doctor` exits 1 only when a check reports an error, so both drop into CI as a single line.
 
+With `--json`, stdout holds exactly one JSON document, or nothing when the command could not run; notes, warnings and what the application prints while it is imported go to stderr, and the exit code is the same as without it. `--help` of each command shows the document's keys. A later version may add keys.
+
 ### `modulith dev` semantics
 
 `modulith dev` is *almost* `uvicorn --reload` with quality-of-life additions:
 - Prints the discovered module list at startup
 - Runs the boundary verifier at startup and echoes violations as **non-fatal warnings** on stderr — the "warnings in dev, hard checks via `modulith verify` in CI" promise of [§3.2](#32-defaults-so-good-you-dont-change-them). A dev server must start even when the project is half-configured, so a failing check downgrades to a note; it never blocks the launch
 - Shows a friendly banner with topology and detected adapters
+- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
 - Under `--topology=processes`, restarts every worker when a Python file of the project changes (uvicorn's reloader watches one process only). Code that does not import stops the workers, prints the error, and waits for the next change
 
 **It is not a different way to run the app; it's a nicer way.** Users with muscle memory for `uvicorn` keep using `uvicorn`. The CLI is a progressive enhancement.
@@ -1484,6 +1493,8 @@ What each file is. [ROADMAP.md](ROADMAP.md) holds the live delivery status, and 
 | `__main__.py` | ✅ | `python -m modulith`, the same entry point as the `modulith` command |
 | `_claims.py` | ✅ | Claim strategies (`lease`, `advisory_lock`, `none`) and the store capabilities the outbox sweep checks for |
 | `_health_failures.py` | ✅ | Broker-operation failures that hold a consumer's health at `degraded` |
+| `_dev_events.py` | ✅ | The event log of `modulith dev`: one line per published event |
+| `_terminal.py` | ✅ | Prints marks such as ✓ where the output is not UTF-8 |
 | `_error_text.py` | ✅ | Listener and store errors as one line: safe to store in any database, without secrets |
 | `_shutdown.py` | ✅ | Bounded cancellation for consumer shutdown |
 | `_starter.py` | ✅ | `modulith init`: the starter project, the quickstart example file for file; `modulith add module`: a new module |

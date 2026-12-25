@@ -36,6 +36,7 @@ pip install 'modupy[fastapi,cli]'   # cli: the command; fastapi: FastAPI and uvi
 
 - `modulith ...` and `python -m modulith ...` are the same program. Use the second when the script is not on `PATH`, for example with a virtualenv that is not activated: `.venv/bin/python -m modulith verify`.
 - `modulith --version` prints `modulith <version>`. `modulith --help` and `modulith <command> --help` print the options below.
+- Where the output is not UTF-8 (`LC_ALL=C`, a Windows code page), the marks `✓ ⚠ ✗ →` print as `[ok] [!] [x] ->`.
 - The distribution is `modupy`. `pip install modulith` installs an unrelated project.
 
 ## How the CLI finds the project and the package
@@ -67,6 +68,8 @@ Settings, their environment variables and their precedence are in [configuration
 | 0 | success; warnings may have been printed | read the output for `[WARNING]` and `⚠` lines |
 | 1 | a violation, an invalid value for an option, a configuration error, or nothing to act on | read the message; it names the key, file or module |
 | 2 | a usage error (missing argument, unknown option), or an internal error with a traceback | fix the command line; a traceback is a bug to report, not a boundary violation |
+
+With `--json` (`verify`, `doctor`, `info`, `broker dead-letter`), stdout holds one JSON document, or nothing when the command could not run. Notes and warnings go to stderr, and the exit code is the same.
 
 `modulith dev` and single-process `modulith run` replace themselves with uvicorn, so after a successful start their exit code is uvicorn's.
 
@@ -165,10 +168,10 @@ Exit 1, with nothing written anywhere: a `modupy` path that is not this skill is
 ### `modulith info`
 
 ```text
-modulith info
+modulith info [--json]
 ```
 
-No options. Prints the package, each module with `[manifest]` or `[no manifest]`, the resolved `outbox`, `broker`, `topology`, `observability` and `production`, the loaded plugins and the registered broker schemes.
+Prints the package, each module with `[manifest]` or `[no manifest]`, the resolved `outbox`, `broker`, `topology`, `observability` and `production`, the loaded plugins and the registered broker schemes. `--json` prints `{"package", "modules": [{"name", "package", "manifest"}], "configuration": {...}, "plugins": [...], "brokers": [...]}`.
 
 ```text
 $ modulith info
@@ -185,7 +188,7 @@ modulith
     outbox:        memory
     broker:        memory
     topology:      single
-    observability: None
+    observability: auto
     production:    False
 ```
 
@@ -194,7 +197,7 @@ A module you expected and do not see is not a package directly under the applica
 ### `modulith verify`
 
 ```text
-modulith verify [--mode strict|ratchet] [--baseline PATH] [--update-baseline] [--fail-on-warnings]
+modulith verify [--mode strict|ratchet] [--baseline PATH] [--update-baseline] [--fail-on-warnings] [--json]
 ```
 
 | Option | Default | Effect |
@@ -203,6 +206,7 @@ modulith verify [--mode strict|ratchet] [--baseline PATH] [--update-baseline] [-
 | `--baseline` | `.modulith-baseline.json`, here or beside `pyproject.toml` | the baseline file `ratchet` reads and `--update-baseline` writes |
 | `--update-baseline` | off | records every current violation as accepted and exits 0, whatever was found |
 | `--fail-on-warnings` | off | also exit 1 when only `[WARNING]` violations are reported |
+| `--json` | off | prints `{"status": "ok\|warn\|error", "modules", "files", "not_checked": [...], "errors", "warnings", "baselined", "violations": [{"rule", "severity", "module", "message", "file", "line"}]}` with the same exit code |
 
 ```text
 $ modulith verify
@@ -225,27 +229,36 @@ payments:
 ### `modulith doctor`
 
 ```text
-modulith doctor [--baseline PATH]
+modulith doctor [--baseline PATH] [--json]
 ```
 
 `--baseline` (default `.modulith-baseline.json`, here or beside `pyproject.toml`) is the file boundary health compares against.
-Runs nine checks: boundary health, process-split readiness, schema drift, outbox health, listener registration, shm notifier, actuator token, single-host broker, redis retention.
+`--json` prints `{"status": "ok|warn|error", "application": {...}, "checks": [{"name", "status", "summary", "details", "fix", "applies"}]}` on stdout, with the same exit code.
+Says whether `modulith run` can start with this configuration, whether the broker and the outbox database answer (it waits 5 seconds for each), and how healthy the boundaries and events are.
 
 ```text
 $ modulith doctor
-modulith doctor
+modulith doctor — myapp (topology single, broker memory, outbox memory)
 
+✓ configuration — read from /srv/myapp/pyproject.toml
+✓ modules — 4 found: contracts, inventory, orders, payments
+✓ outbox health — the outbox is off: events are delivered in memory, not saved
 ✓ boundary health — 0 violation(s)
+✓ listener registration — no manifests declared
 ✓ process-split readiness — 100% of cross-module interactions via events — microservice-ready
 ✓ schema drift — recorded 2 event schema(s)
-✓ outbox health — in-memory bus, no durable outbox
-✓ listener registration — no manifests declared
-✓ shm notifier — no shm broker registered
-✓ actuator token — single-process topology, no actuator proxy
-✓ single-host broker — single-process topology
-✓ redis retention — broker is not redis-streams
+- not checked, does not apply here: workers, broker connection, shm notifier, actuator token, single-host broker, redis retention
 
 overall: ok
+```
+
+Problems come first, errors before warnings, and `→` says what to type or change:
+
+```text
+✗ broker connection — cannot use the redis-streams broker at redis://***@127.0.0.1:6379/0: ConnectionError: Error 111 connecting to 127.0.0.1:6379. Connect call failed ('127.0.0.1', 6379).
+    → start it, or correct the URL: [tool.modulith.broker_options] url, or REDIS_URL or MODULITH_BROKER_URL
+⚠ configuration — 1 setting modupy does not read
+    MODULITH_TOPOLGY is ignored: modupy reads no such variable. Did you mean 'MODULITH_TOPOLOGY'?
 ```
 
 - Exit 1 only when a check reports an error (`overall: error`). `overall: warn` exits 0.
@@ -257,6 +270,7 @@ overall: ok
 ```text
 modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--reload/--no-reload]
                         [--host HOST] [--port PORT] [--log-level LEVEL] [--worker-port-base PORT]
+                        [--events/--no-events]
 ```
 
 | Option | Default | Effect |
@@ -269,6 +283,16 @@ modulith dev APP_MODULE [--topology single|processes] [--isolate MODULE] [--relo
 | `--port` | `8000` | public port |
 | `--log-level` | `info` | `debug`, `info`, `warning`, `error` or `critical`, for this process and every worker |
 | `--worker-port-base` | `[tool.modulith] worker_port_base`, else `9001` | first worker port under the process topology; a single process ignores it with a warning |
+| `--events/--no-events` | `--events` | one line per published event, at `--log-level` info or debug |
+
+Send a request and read the `event:` lines to see which listeners ran. An event's line comes when its last listener is done; the events published meanwhile are indented below it:
+
+```text
+event:    OrderCreated from orders → payments.charge 14 ms, inventory.reserve FAILED after 2 ms: KeyError at myapp/inventory/__init__.py:18
+event:      PaymentReceived from payments → nobody listens
+```
+
+`nobody listens`: no imported file has a listener for it. `saved in the outbox for payments.charge`: the delivery follows the commit and prints `OrderCreated from the outbox → ...`. `sent to the shm broker`: the line continues in the output of the worker that receives it, `[payments] event: OrderCreated from the broker → ...`. The lines never hold the content of an event or the text of an exception.
 
 `dev` and `run` work from any directory inside the project: the nearest `pyproject.toml` going up names the root the app is imported from. From the directory above it they exit 1 with `... is a project directory, not the package ...`; `cd` into the project.
 Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Ctrl-C and a reload end requests that are still open, such as an event stream, after 3 seconds. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.
@@ -379,11 +403,11 @@ Every subcommand needs a durable outbox bound in the command's own process, whic
 Both subcommands act on the configured broker as the process topology uses it.
 
 ```text
-modulith broker dead-letter [--list] [--retry-all]
+modulith broker dead-letter [--list] [--retry-all] [--json]
 modulith broker drop-group GROUP [--target TARGET]... [--force] [--yes]
 ```
 
-- `dead-letter` lists the deliveries the broker gave up on, or resubmits them with `--retry-all`, on the `shm`, `database` and `redis-streams` brokers. On `redis-streams`, `--retry-all` skips a target whose stream has several consumer groups and exits 1 naming it.
+- `dead-letter` lists the deliveries the broker gave up on, or resubmits them with `--retry-all`, on the `shm`, `database` and `redis-streams` brokers. On `redis-streams`, `--retry-all` skips a target whose stream has several consumer groups and exits 1 naming it. `--json` prints `{"dead_letters": [{"id", "event_type", "target", "consumer_group", "attempts", "last_error", "created_at"}]}`, or `{"resubmitted": N}` with `--retry-all`.
 - `drop-group` deletes a retired module's consumer group (`modulith-<module>`) with its subscriptions and undelivered messages, on `shm` and `database` only. It asks for confirmation unless `--yes` (`-y`), refuses a group a current module or a recent consumer uses unless `--force`, and with `--target` (repeatable) removes only those targets. It is destructive: run it only when the user asked for it.
 - Exit 1: the broker's local store does not exist, the broker cannot be reached, the broker does not support the command, the drop was refused or declined, or nothing was removed.
 

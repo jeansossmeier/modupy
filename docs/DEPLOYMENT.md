@@ -1960,6 +1960,7 @@ The `shm` and `database` defaults retry five times within about a second, which 
 ```bash
 modulith broker dead-letter               # list them, with attempts and last error (--list is the default)
 modulith broker dead-letter --retry-all   # resubmit every one, with attempts reset
+modulith broker dead-letter --json        # the list for a script: {"dead_letters": [...]}
 ```
 
 A delivery is dead-lettered after `max_delivery_attempts` failed dispatches or
@@ -2194,7 +2195,7 @@ A process a dead worker started (a fork-started pool child, say) can outlive it 
 A port that is already taken when the supervisor starts gets a WARNING at once, `worker orders: port 9002 is already in use, by another program or by a worker of an earlier run that is still stopping`. The other modules start normally, and this one answers when the port is free, or never if the program keeps it: `--worker-port-base` moves the whole range.
 
 1. Read the supervisor's output (the terminal running `modulith run`, or the container logs): it prefixes every worker line with the worker's name, such as `[orders]`
-2. Test the broker itself: connect to its URL with `psql` (without the `+asyncpg` driver suffix) or `redis-cli`, or read a worker's `/health`, which answers 503 while its broker consumer is not ready. `modulith doctor` does not do this: it reports on configuration, module boundaries and the outbox, and its Redis check skips the live query without failing when no server answers
+2. Test the broker itself: run `modulith doctor` with the environment of the deployment and read its `broker connection` line, which names the URL it tried and what it answered. A worker's `/health` answers 503 while its broker consumer is not ready
 3. Check disk space (SQLite needs it)
 
 ### High Latency
@@ -2224,6 +2225,8 @@ sync-driver URL the raw Alembic command reads, and `modulith migrate` reads
 | `MODULITH_WORKER_LIVENESS_TIMEOUT_SECONDS` | unset (off) | `[tool.modulith] worker_liveness_timeout_seconds`. Seconds a worker under `modulith run` may leave its `/health` unanswered, once its port accepts connections, before the supervisor kills it and restarts it as after a crash. Any HTTP answer, a 503 included, counts. Must be a finite number greater than 0. See [Liveness Probe](#liveness-probe-is-the-proxy-running). |
 | `UVICORN_TIMEOUT_KEEP_ALIVE` | `75`; `620` in generated manifests and extracted images | uvicorn's own variable. Seconds an idle connection from a client or load balancer stays open: `modulith run`, `modulith dev` in one process, and the proxy read it. Must be longer than the load balancer's idle timeout. |
 | `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` | `30` for `modulith run` in one process, `3` for `modulith dev` in one process; `20` in generated manifests and extracted images | uvicorn's own variable. Seconds open requests get to finish after the signal to stop. The proxy always gives them 30. |
+| `MODULITH_CONTAINER_RUNTIME` | detected | `kubernetes` (or `k8s`), or `docker` (or `podman`, `containerd`). Read by `modulith doctor` only: tells its `single-host broker` check where the application runs when it detects nothing (rootless and cgroup-v2 containers can leave no trace) or detects the wrong one. |
+| `MODULITH_DEV_EVENTS` | unset | Set by `modulith dev` only, for the process that serves and for each worker: one line per published event is then printed (`color` or `plain`). `modulith run` clears it and `production = true` ignores it. Do not set it in a deployment. |
 | `MODULITH_DEV_WARN_ONLY` | unset | Set to `1` by single-process `modulith dev` only. Under `strict_boundaries = true`, boundary violations then log a warning instead of aborting the boot, keeping interactive development usable. Process topology and `modulith run` ignore the marker. It is an environment variable rather than an in-process flag because it has to survive uvicorn's `--reload` fork. Do not set it in a deployment. |
 
 ---

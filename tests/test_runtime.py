@@ -510,7 +510,9 @@ async def test_unregistered_default_scheme_raises_config_error(make_fake_app, ca
         _runtime.ensure_bootstrapped()
 
     assert any(
-        "no broker adapter is registered" in record.getMessage() for record in caplog.records
+        "no broker adapter is registered" in record.getMessage()
+        and "Did you mean 'redis-streams'?" in record.getMessage()
+        for record in caplog.records
     )
 
     import fakeapp.orders as orders

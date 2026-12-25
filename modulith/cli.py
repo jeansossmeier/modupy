@@ -49,10 +49,11 @@ import traceback
 from collections import defaultdict
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO, TypeVar
 from uuid import UUID
 
 # typer is an optional dependency — only loaded when the CLI is invoked.
@@ -83,6 +84,7 @@ from ._outbox_cli import (
     retry_one,
     store_location,
 )
+from ._terminal import make_printable
 from ._uvicorn import KEEP_ALIVE_S, timeout_options
 from .builtin import outbox, verifier
 from .builtin._source import scan_module, shared_scan, source_files
@@ -91,6 +93,7 @@ from .config import (
     ConfigurationError,
     _find_pyproject,
     _mute_broker_default_announcements,
+    broker_name_advice,
     load_configuration,
 )
 from .discovery import _detect_from_pyproject_name
@@ -189,6 +192,9 @@ def _bootstrap_or_exit(*, inspection: bool = False, list_modules: bool = False) 
     would exit 0 without ever scanning the real app. Resolve the package up
     front instead: explicit configuration wins, then pyproject
     ``[project].name``, otherwise exit 1 with actionable guidance.
+
+    What the application prints while it is imported goes to stderr: stdout is
+    the command's own, and a script may be reading it.
     """
     if not _runtime._bootstrapped:
         _settle_package_or_exit()
@@ -196,7 +202,8 @@ def _bootstrap_or_exit(*, inspection: bool = False, list_modules: bool = False) 
             _runtime.configure(auto_discover=True)
     token = _inspection_bootstrap.set(inspection)
     try:
-        rt = _ensure_bootstrapped_or_exit()
+        with contextlib.redirect_stdout(sys.stderr):
+            rt = _ensure_bootstrapped_or_exit()
     finally:
         _inspection_bootstrap.reset(token)
     if inspection:
@@ -425,8 +432,8 @@ class _Inspection(NamedTuple):
     """What ``modulith._inspect`` reports about an application."""
 
     modules: list[str]
-    # Event type name -> the modules that consume it.
-    consumers: dict[str, list[str]]
+    # Event type name -> the modules that consume it; None when that is unknown.
+    consumers: dict[str, list[str]] | None
     # The ``configure()`` values the application package ended up with.
     configured: dict[str, Any]
 
@@ -437,8 +444,13 @@ def _run_inspection(*arguments: str) -> int:
         [sys.executable, "-m", "modulith._inspect", *arguments],
         stdin=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        text=True,
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)},
+        encoding="utf-8",
+        errors="replace",
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry),
+            "PYTHONIOENCODING": "utf-8",
+        },
     )
     try:
         assert child.stderr is not None  # stderr=PIPE
@@ -633,13 +645,18 @@ def _configure_cli_logging(log_level: str) -> str:
 
 
 def _validate_app_module(app_module: str) -> None:
-    """Reject empty app-module arguments with a clean CLI error."""
-    if not app_module.strip():
-        typer.echo(
-            f"invalid app module {app_module!r}: expected 'package.module:app'",
-            err=True,
-        )
-        raise typer.Exit(code=1)
+    """Reject an app module uvicorn cannot import, before its reloader waits on it forever."""
+    module, _, attribute = app_module.strip().partition(":")
+    if module and attribute:
+        return
+    example = ""
+    if module:
+        example = f", such as {module if '.' in module else f'{module}.main'}:app"
+    typer.echo(
+        f"invalid app module {app_module!r}: expected 'package.module:app'{example}",
+        err=True,
+    )
+    raise typer.Exit(code=1)
 
 
 _DURATION_RE = re.compile(r"^(\d+)([dhms])$")
@@ -703,6 +720,21 @@ def _from_cwd(rt: Runtime, text: str) -> str:
     return re.sub(r"\w+(?:/[\w.-]+)+", shown, text)
 
 
+def _violation_record(rt: Runtime, violation: Violation) -> dict[str, Any]:
+    """*violation* as ``verify --json`` prints it."""
+    location = _from_cwd(rt, violation.location or "")
+    file, _, line = location.rpartition(":")
+    has_line = bool(file) and line.isdigit()
+    return {
+        "rule": violation.rule,
+        "severity": violation.severity.value,
+        "module": violation.module,
+        "message": _from_cwd(rt, violation.message),
+        "file": (file if has_line else location) or None,
+        "line": int(line) if has_line else None,
+    }
+
+
 def _print_violations(rt: Runtime, violations: list[Violation], coverage: str) -> None:
     """Print violations grouped by module, mirroring Spring Modulith's report."""
     if not violations:
@@ -725,18 +757,29 @@ def _print_violations(rt: Runtime, violations: list[Violation], coverage: str) -
     typer.echo(f"\n{errors} error(s), {warnings} warning(s) {coverage}")
 
 
-def _coverage(rt: Runtime) -> str:
-    """What the boundary check read: ``(4 modules, 12 files)``, and what it did not."""
+def _coverage(rt: Runtime) -> dict[str, Any]:
+    """What the boundary check read, and what it did not."""
     scans = [scan_module(module) for module in rt.modules]
-    files = sum(len(scan.files) for scan in scans)
     left_out = [name for scan in scans for name in scan.skipped]
     left_out += [file.location for scan in scans for file in scan.unreadable]
-    modules = "1 module" if len(scans) == 1 else f"{len(scans)} modules"
-    text = f"{modules}, 1 file" if files == 1 else f"{modules}, {files} files"
+    return {
+        "modules": len(scans),
+        "files": sum(len(scan.files) for scan in scans),
+        "not_checked": [_from_cwd(rt, name) for name in left_out],
+    }
+
+
+def _coverage_text(coverage: dict[str, Any], baselined: int | None) -> str:
+    """``(4 modules, 12 files)``, and what was not read or is in the baseline."""
+    modules, files, left_out = coverage.values()
+    text = "1 module" if modules == 1 else f"{modules} modules"
+    text += ", 1 file" if files == 1 else f", {files} files"
     if left_out:
         more = f" and {len(left_out) - 5} more" if len(left_out) > 5 else ""
         text += f"; not checked: {', '.join(left_out[:5])}{more}"
-    return f"({_from_cwd(rt, text)})"
+    return (
+        f"({text})" if baselined is None else f"beyond the baseline ({text}; {baselined} baselined)"
+    )
 
 
 def _exit_without_modules(rt: Runtime) -> NoReturn:
@@ -768,7 +811,9 @@ def _baseline_path(baseline: Path | None) -> Path:
     return pyproject.parent / default
 
 
-def _write_baseline_or_exit(baseline: Path, violations: list[Violation]) -> None:
+def _write_baseline_or_exit(
+    baseline: Path, violations: list[Violation], *, to_stderr: bool
+) -> None:
     """Record the current violation set as the accepted ratchet baseline.
 
     A --baseline path in a nonexistent directory (or otherwise unwritable)
@@ -784,7 +829,9 @@ def _write_baseline_or_exit(baseline: Path, violations: list[Violation]) -> None
             err=True,
         )
         raise typer.Exit(code=1) from None
-    typer.echo(f"baseline updated: {len(violations)} violation(s) recorded in {baseline}")
+    typer.echo(
+        f"baseline updated: {len(violations)} violation(s) recorded in {baseline}", err=to_stderr
+    )
 
 
 def _collect_violations(rt: Runtime) -> list[Violation]:
@@ -1162,6 +1209,7 @@ def _run_process_topology(
     warn_default_state_dir: bool = False,
     worker_port_base: int | None = None,
     reload: bool = False,
+    events: str | None = None,
 ) -> None:
     """Spin up the process topology: the workers + the supervisor and proxy.
 
@@ -1173,7 +1221,8 @@ def _run_process_topology(
     module. Blocks until a shutdown signal arrives. With ``verify_warn``
     (``modulith dev``), the subprocess echoes boundary violations as non-fatal
     warnings. With ``reload``, a change to a Python file of the project stops
-    everything and starts again from the inspection.
+    everything and starts again from the inspection. ``events`` is the
+    MODULITH_DEV_EVENTS of the workers, None for no event log.
 
     ``log_level`` is both this process's root log level (already installed by
     the caller) and the level forwarded to every worker subprocess, so one
@@ -1238,7 +1287,10 @@ def _run_process_topology(
     # one of its options from a UVICORN_-prefixed environment variable, so this
     # is how --log-level reaches them: filtered at the source in the worker
     # rather than in the supervisor after the bytes have already crossed a pipe.
-    worker_env: dict[str, str] = {"UVICORN_LOG_LEVEL": log_level}
+    # The supervisor reads a worker's output as UTF-8.
+    worker_env: dict[str, str] = {"UVICORN_LOG_LEVEL": log_level, "PYTHONIOENCODING": "utf-8"}
+    if events is not None:
+        worker_env["MODULITH_DEV_EVENTS"] = events
     if cfg.is_explicit("broker"):
         worker_env["MODULITH_BROKER"] = cfg.broker
     # Workers bind their outbox store from these; a value already in the
@@ -1772,6 +1824,11 @@ def dev(
         help=r"First worker port under --topology processes (default: \[tool.modulith] "
         "worker_port_base, else 9001); replicas take the following ports",
     ),
+    events: bool = typer.Option(
+        True,
+        help="Print one line per published event: which listeners ran, how long each took and "
+        "what failed (at --log-level info and debug). Never the event's content",
+    ),
 ) -> None:
     """Run the application in development mode.
 
@@ -1792,6 +1849,9 @@ def dev(
     uvicorn (and, under the process topology, to every worker subprocess), so
     the whole deployment's verbosity comes from one flag.
 
+    Every published event prints one line, unless `--no-events`, a
+    `--log-level` above info or `production = true`.
+
     Exit codes: 0 on a clean launch (dev-time verifier warnings never fail
     the command), 1 on invalid arguments or configuration errors, 2 on
     unexpected internal errors.
@@ -1809,6 +1869,8 @@ def dev(
     _validate_app_module(app_module)
     _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
+    os.environ.pop("MODULITH_DEV_EVENTS", None)
+    events = events and level in ("debug", "info")
     if topology == "processes" or isolate is not None:
         os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
         _run_process_topology(
@@ -1821,6 +1883,8 @@ def dev(
             verify_warn=True,
             worker_port_base=worker_port_base,
             reload=reload,
+            # The supervisor logs what the workers print.
+            events=_event_log_style(sys.stderr) if events else None,
         )
         return
 
@@ -1829,6 +1893,8 @@ def dev(
     # Keep the marker across uvicorn's reload child for single-process dev.
     os.environ["MODULITH_DEV_WARN_ONLY"] = "1"
     _echo_dev_verify_warnings(app_module)
+    if events:
+        os.environ["MODULITH_DEV_EVENTS"] = _event_log_style(sys.stdout)
     argv = ["uvicorn", app_module, "--host", host, "--port", str(port), "--log-level", level]
     # An open stream would otherwise hold up Ctrl-C, and every reload, until its client leaves.
     argv += timeout_options(graceful_shutdown=3)
@@ -1839,6 +1905,11 @@ def dev(
         f"modulith dev → {app_module} on http://{host}:{port} (reload={'on' if reload else 'off'})"
     )
     _exec_uvicorn(argv)
+
+
+def _event_log_style(stream: TextIO) -> str:
+    """The value of MODULITH_DEV_EVENTS for a log read on *stream*."""
+    return "color" if stream.isatty() and not os.environ.get("NO_COLOR") else "plain"
 
 
 # ---------------------------------------------------------------------------
@@ -1899,6 +1970,7 @@ def run(
     _exit_if_above_the_project(app_module)
     level = _configure_cli_logging(log_level)
     os.environ.pop("MODULITH_DEV_WARN_ONLY", None)
+    os.environ.pop("MODULITH_DEV_EVENTS", None)
     if topology == "processes":
         _run_process_topology(
             app_module=app_module,
@@ -1949,6 +2021,13 @@ def verify(
         "--fail-on-warnings",
         help="Also exit 1 when WARNING-severity violations are reported.",
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"status": "ok|warn|error", "modules", "files", "not_checked", "errors", '
+        '"warnings", "baselined", "violations": [{"rule", "severity", "module", "message", '
+        '"file", "line"}]}.',
+    ),
 ) -> None:
     """Run boundary verification.
 
@@ -1990,24 +2069,35 @@ def verify(
                         err=True,
                     )
 
+    baselined: int | None = None
     if update_baseline:
-        _write_baseline_or_exit(baseline, violations)
-        return
+        _write_baseline_or_exit(baseline, violations, to_stderr=as_json)
+        if not as_json:
+            return
+        violations, baselined = [], len(violations)
+    elif mode == "ratchet":
+        violations, baselined = _against_baseline(baseline, violations)
 
-    if mode == "ratchet":
-        violations, coverage = _against_baseline(baseline, violations, coverage)
-    _print_violations(rt, violations, coverage)
-
-    if any(v.severity is ViolationSeverity.ERROR for v in violations):
+    errors = sum(v.severity is ViolationSeverity.ERROR for v in violations)
+    if as_json:
+        _echo_json(
+            {
+                "status": "error" if errors else "warn" if violations else "ok",
+                **coverage,
+                "errors": errors,
+                "warnings": len(violations) - errors,
+                "baselined": baselined or 0,
+                "violations": [_violation_record(rt, v) for v in violations],
+            }
+        )
+    else:
+        _print_violations(rt, violations, _coverage_text(coverage, baselined))
+    if errors or (fail_on_warnings and violations):
         raise typer.Exit(code=1)
-    if fail_on_warnings and violations:
-        raise typer.Exit(code=1)
 
 
-def _against_baseline(
-    baseline: Path, violations: list[Violation], coverage: str
-) -> tuple[list[Violation], str]:
-    """The violations *baseline* does not cover, and *coverage* with what it does."""
+def _against_baseline(baseline: Path, violations: list[Violation]) -> tuple[list[Violation], int]:
+    """The violations *baseline* does not cover, and how many it does."""
     try:
         recorded = verifier.load_baseline(baseline)
     except ConfigurationError as exc:
@@ -2042,7 +2132,7 @@ def _against_baseline(
             "cannot come back unnoticed",
             err=True,
         )
-    return result.new, f"beyond the baseline {coverage[:-1]}; {result.grandfathered} baselined)"
+    return result.new, result.grandfathered
 
 
 # ---------------------------------------------------------------------------
@@ -2422,21 +2512,43 @@ def doctor(
         help="Ratchet baseline file that boundary health compares violations against "
         "(default: .modulith-baseline.json, here or beside pyproject.toml)",
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Print the report as JSON: {status, application, checks: [{name, status, summary, "
+        "details, fix, applies}]}",
+    ),
 ) -> None:
-    """Report architectural and operational health.
+    """Say what is wrong with the application, and what to type about it.
 
-    Runs nine checks — boundary health, process-split readiness, schema
-    drift, outbox health, listener registration, the SHM notifier, actuator
-    token, single-host broker, and redis retention — and prints a report.
+    Checks the configuration, that `modulith run` could start with it, that
+    the broker and the outbox database answer (giving up after 5 seconds
+    each), and the health of the boundaries, the events and the deployment.
+    Reads pyproject.toml and the environment, not the options you give `run`:
+    MODULITH_TOPOLOGY=processes checks what `run --topology processes` needs.
     Boundary health reads the baseline file `verify --baseline` writes.
+
     Exits 1 if any check reports an error, so it doubles as a CI gate
     (warnings are reported but pass); 2 on unexpected internal errors.
     """
-    from .doctor import render_report, run_doctor
+    from .doctor import render_report, run_doctor, startup_warnings
 
-    _bootstrap_or_exit(inspection=True)
-    report = run_doctor(_baseline_path(baseline))
-    typer.echo(render_report(report))
+    with startup_warnings() as warnings:
+        rt = _bootstrap_or_exit(inspection=True)
+    report = run_doctor(_baseline_path(baseline), warnings)
+    for check in report.checks:
+        check.details = [_from_cwd(rt, detail) for detail in check.details]
+    if as_json:
+        _echo_json(
+            {
+                "status": report.overall_status,
+                "application": report.application,
+                "checks": [asdict(check) for check in report.checks],
+            }
+        )
+    else:
+        width = shutil.get_terminal_size().columns if sys.stdout.isatty() else None
+        typer.echo(render_report(report, width=width))
     if report.overall_status == "error":
         raise typer.Exit(code=1)
 
@@ -2606,8 +2718,9 @@ def _exit_unless_local_store_exists(outcome: str = "nothing was removed") -> Non
         )
         raise typer.Exit(code=1) from None
     typer.echo(
-        f"error: no {resolved.broker} broker store at {path}; {outcome}. Run this with "
-        f"the service's broker configuration ({hint}).",
+        f"error: no {resolved.broker} broker store at {path}; {outcome}. The first start with "
+        "--topology processes makes it. If the service runs elsewhere, run this with its "
+        f"broker configuration ({hint}).",
         err=True,
     )
     raise typer.Exit(code=1)
@@ -2868,12 +2981,34 @@ def _dead_letter_broker(rt: Runtime, scheme: str) -> Any | None:
     return None
 
 
+def _dead_letter_record(entry: Any) -> dict[str, Any]:
+    # SQLite and MySQL hand back a UTC time without its offset.
+    created_at = entry.created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    return {
+        "id": entry.id,
+        "event_type": entry.event_type,
+        "target": entry.target,
+        "consumer_group": entry.consumer_group,
+        "attempts": entry.attempts,
+        "last_error": entry.last_error,
+        "created_at": created_at.isoformat(),
+    }
+
+
 @broker_app.command("dead-letter")
 def broker_dead_letter(
     retry_all: bool = typer.Option(
         False, "--retry-all", help="Resubmit every dead-lettered message."
     ),
     list_dead: bool = typer.Option(False, "--list", help="List dead-lettered messages (default)."),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"dead_letters": [{"id", "event_type", "target", "consumer_group", '
+        '"attempts", "last_error", "created_at"}]}, or {"resubmitted": N} with --retry-all.',
+    ),
 ) -> None:
     """List dead-lettered broker deliveries for inspection, or resubmit them all.
 
@@ -2929,6 +3064,13 @@ def broker_dead_letter(
             after = page[-1].cursor
 
     outcome = _run_broker_command(broker, cfg.broker, run())
+    if as_json:
+        _echo_json(
+            {"resubmitted": outcome}
+            if isinstance(outcome, int)
+            else {"dead_letters": [_dead_letter_record(entry) for entry in outcome]}
+        )
+        return
     if isinstance(outcome, int):
         typer.echo(f"resubmitted {outcome} dead-lettered message(s)")
         return
@@ -3195,7 +3337,15 @@ def outbox_failing(
 
 
 @app.command()
-def info() -> None:
+def info(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help='Print {"package", "modules": [{"name", "package", "manifest"}], "configuration": '
+        '{"outbox", "broker", "topology", "observability", "production"}, "plugins": [...], '
+        '"brokers": [...]}.',
+    ),
+) -> None:
     """Print detected configuration, modules, and active plugins.
 
     Useful for debugging "why isn't my plugin loading" / "what package
@@ -3204,39 +3354,59 @@ def info() -> None:
     rt = _bootstrap_or_exit(list_modules=True)
     cfg = rt.config
     assert cfg is not None  # ensure_bootstrapped guarantees this
-    modules = rt.modules
-    pm = rt.plugin_manager
+    modules = [
+        {"name": m.name, "package": m.package, "manifest": get_manifest(m.package) is not None}
+        for m in sorted(rt.modules, key=lambda m: m.name)
+    ]
+    settings = ("outbox", "broker", "topology", "observability", "production")
+    configuration = {name: getattr(cfg, name) for name in settings}
+    plugins = sorted(name for name, _ in rt.plugin_manager.list_name_plugin())
     registry = rt.broker_registry
+    schemes = registry.schemes() if registry is not None else []
+    if as_json:
+        _echo_json(
+            {
+                "package": cfg.package,
+                "modules": modules,
+                "configuration": configuration,
+                "plugins": plugins,
+                "brokers": schemes,
+            }
+        )
+        return
 
     typer.echo("modulith")
     typer.echo(f"  package: {cfg.package}")
     typer.echo("")
 
     typer.echo(f"  modules ({len(modules)}):")
-    if modules:
-        for module in sorted(modules, key=lambda m: m.name):
-            manifest = "manifest" if get_manifest(module.package) else "no manifest"
-            typer.echo(f"    - {module.name}  ({module.package})  [{manifest}]")
-    else:
+    for module in modules:
+        manifest = "manifest" if module["manifest"] else "no manifest"
+        typer.echo(f"    - {module['name']}  ({module['package']})  [{manifest}]")
+    if not modules:
         typer.echo("    (none discovered)")
     typer.echo("")
 
+    if cfg.broker not in ("memory", *schemes):
+        configuration["broker"] += (
+            f"  (no adapter is registered for it: {broker_name_advice(cfg.broker)})"
+        )
+    if cfg.observability is None:
+        configuration["observability"] = "auto"
     typer.echo("  configuration:")
-    typer.echo(f"    outbox:        {cfg.outbox}")
-    typer.echo(f"    broker:        {cfg.broker}")
-    typer.echo(f"    topology:      {cfg.topology}")
-    typer.echo(f"    observability: {cfg.observability}")
-    typer.echo(f"    production:    {cfg.production}")
+    for name, value in configuration.items():
+        typer.echo(f"    {name + ':':<14} {value}")
     typer.echo("")
 
-    plugins = sorted(name for name, _ in pm.list_name_plugin())
     typer.echo(f"  plugins ({len(plugins)}):")
     for name in plugins:
         typer.echo(f"    - {name}")
     typer.echo("")
 
-    schemes = registry.schemes() if registry is not None else []
-    typer.echo(f"  brokers: {', '.join(schemes) if schemes else '(none registered)'}")
+    none = "(none registered)"
+    if cfg.broker == "memory":
+        none = "(none needed: events stay in this process)"
+    typer.echo(f"  brokers: {', '.join(schemes) or none}")
 
 
 # ---------------------------------------------------------------------------
@@ -3363,6 +3533,8 @@ def main() -> None:
     option exits 2 per click's convention, which the CLI deliberately
     follows.
     """
+    for stream in (sys.stdout, sys.stderr):
+        make_printable(stream)
     try:
         _add_project_root_to_syspath()
         app()
