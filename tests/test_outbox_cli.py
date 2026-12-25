@@ -333,7 +333,12 @@ def test_json_status_is_one_object_of_counts(shop: Shop) -> None:
     result = shop.outbox("status", "--json")
 
     assert result.exit_code == 0, result.stderr
-    assert _document(result) == {"incomplete": 1, "completed": 0, "dead_lettered": 1}
+    assert _document(result) == {
+        "incomplete": 1,
+        "completed": 0,
+        "dead_lettered": 1,
+        "no_listener": {},
+    }
 
 
 def test_json_lists_hold_one_object_per_publication(shop: Shop) -> None:
