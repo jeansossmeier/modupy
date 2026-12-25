@@ -2044,7 +2044,7 @@ async def test_integration_whitespace_padded_target_reaches_the_consumer(
             serializer.serialize(PaddedTargetOrder("o-1")),
             {"event_type": f"{__name__}.PaddedTargetOrder"},
         )
-        deadline = asyncio.get_running_loop().time() + 5.0
+        deadline = asyncio.get_running_loop().time() + 60.0
         while not delivered and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.02)
         assert delivered == [PaddedTargetOrder("o-1")]

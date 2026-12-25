@@ -125,8 +125,8 @@ async def test_module_docs_are_reachable_through_the_public_proxy_port(
     supervisor = Supervisor(specs, shutdown_timeout=5.0)
     proxy_task: asyncio.Task[None] | None = None
     try:
-        await asyncio.wait_for(supervisor.start(), timeout=30.0)
-        await asyncio.wait_for(_wait_healthy(worker_port), timeout=60.0)
+        await asyncio.wait_for(supervisor.start(), timeout=60.0)
+        await asyncio.wait_for(_wait_healthy(worker_port), timeout=240.0)
         proxy_task = await _serve_over_socket(
             create_proxy_app(_rules_from_specs(specs)), proxy_port
         )

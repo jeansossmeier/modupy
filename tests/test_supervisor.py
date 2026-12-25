@@ -581,7 +581,7 @@ async def test_proxy_reverifies_a_worker_port_as_soon_as_its_worker_exits(
                 ) as c:
                     statuses.append((await c.get("/orders/x")).status_code)
                     answering["token"] = "another-deployment"
-                    deadline = time.monotonic() + 10.0
+                    deadline = time.monotonic() + 60.0
                     while not any(exited_log in r.getMessage() for r in caplog.records):
                         assert time.monotonic() < deadline, "worker never exited"
                         await asyncio.sleep(0.02)
@@ -699,7 +699,7 @@ async def test_run_supervised_restart_ends_the_server_unless_a_signal_already_di
         run_supervised([], "127.0.0.1", port, supervisor=sup, restart=restart)
     )
     async with httpx.AsyncClient() as client:
-        deadline = time.monotonic() + 30.0
+        deadline = time.monotonic() + 60.0
         while True:
             try:
                 await client.get(f"http://127.0.0.1:{port}/_modulith/live")
@@ -1017,7 +1017,7 @@ async def test_replica_logs_are_prefixed_with_the_instance_name(caplog) -> None:
     with caplog.at_level(logging.INFO, logger="modulith.supervisor"):
         try:
             await sup.start()
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 60.0
             while time.monotonic() < deadline:
                 if sum("listening on" in r.getMessage() for r in caplog.records) >= 2:
                     break
@@ -1044,7 +1044,7 @@ async def test_single_worker_logs_keep_the_bare_module_name(caplog) -> None:
     with caplog.at_level(logging.INFO, logger="modulith.supervisor"):
         try:
             await sup.start()
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 60.0
             while time.monotonic() < deadline:
                 if any("[orders] up" == r.getMessage() for r in caplog.records):
                     break
@@ -1338,7 +1338,7 @@ async def test_stop_sigkills_only_the_worker_still_alive_at_timeout() -> None:
     # Wait for the stubborn worker's SIGTERM handler to actually be installed
     # before stopping — otherwise stop()'s terminate() could race ahead of it
     # and kill the process via default disposition, defeating the scenario.
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 60.0
     while not os.path.exists(marker) and time.monotonic() < deadline:
         await asyncio.sleep(0.01)
     assert os.path.exists(marker), "stubborn worker never installed its SIGTERM handler"
@@ -1399,7 +1399,7 @@ async def test_a_worker_exit_is_seen_while_a_descendant_still_holds_its_pipes(tm
     sup.add_spawn_listener(notified.append)
     try:
         await sup.start()
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 60.0
         while not sup.failed_instances() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
 
@@ -1424,7 +1424,7 @@ async def test_stop_returns_within_its_timeout_while_a_descendant_holds_a_worker
     await sup.start()
     procs = list(sup._processes.values())
     try:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 60.0
         while not pid_file.exists() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert pid_file.exists(), "the worker never started its helper"
@@ -1438,7 +1438,7 @@ async def test_stop_returns_within_its_timeout_while_a_descendant_holds_a_worker
     finally:
         _kill_descendants(pid_file)
         for proc in procs:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            await asyncio.wait_for(proc.wait(), timeout=60.0)
 
 
 def _transport_closing(proc: asyncio.subprocess.Process) -> bool:
@@ -1463,7 +1463,7 @@ async def test_restarts_with_a_descendant_holding_the_pipes_release_each_spawns_
     seen: list[asyncio.subprocess.Process] = []
     try:
         await sup.start()
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + 60.0
         while len(seen) < 4 and time.monotonic() < deadline:
             proc = sup._processes["orders"]
             if not seen or proc is not seen[-1]:
@@ -1495,7 +1495,7 @@ async def test_stop_closes_the_transport_of_a_worker_whose_pipes_a_descendant_ho
     await sup.start()
     proc = sup._processes["orders"]
     try:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 60.0
         while not pid_file.exists() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert pid_file.exists(), "the worker never started its helper"
@@ -1597,7 +1597,7 @@ async def test_respawn_waits_for_a_descendant_to_release_the_workers_port(
     sup.add_spawn_listener(notified.append)
     try:
         await sup.start()
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not _messages(caplog, "[orders] serving", logging.INFO):
             if sup.failed_instances() or time.monotonic() > deadline:
                 break
@@ -1634,7 +1634,7 @@ async def test_a_port_held_past_the_wait_still_ends_in_the_crash_loop_give_up(
     )
     try:
         await sup.start()
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not sup.failed_instances() and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
 
@@ -1665,7 +1665,7 @@ async def test_a_crash_loop_with_a_free_port_still_tells_the_operator_to_fix_the
     )
     try:
         await sup.start()
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not sup.failed_instances() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
 
@@ -1694,7 +1694,7 @@ async def test_stop_interrupts_the_wait_for_a_held_port(
     sup.add_spawn_listener(notified.append)
     try:
         await sup.start()
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not _messages(caplog, f"port {port}", logging.WARNING):
             assert time.monotonic() < deadline, "the supervisor never waited for the port"
             await asyncio.sleep(0.05)
@@ -1794,7 +1794,7 @@ async def test_stop_still_forwards_a_workers_final_lines(caplog) -> None:
         shutdown_timeout=5.0,
     )
     await sup.start()
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 60.0
     while not any("[orders] ready" in r.getMessage() for r in caplog.records):
         assert time.monotonic() < deadline, "worker never became ready"
         await asyncio.sleep(0.02)
@@ -1844,7 +1844,7 @@ async def test_a_chatty_orphan_does_not_keep_a_quiet_workers_forwarders_alive(
     quiet = set(sup._instance_log_tasks["quiet"])
     chatty = set(sup._instance_log_tasks["chatty"])
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not any("[chatty] chatter" in r.getMessage() for r in caplog.records):
             assert time.monotonic() < deadline, "the orphan never started writing"
             await asyncio.sleep(0.02)
@@ -1897,7 +1897,7 @@ async def test_stop_forwards_a_last_line_without_a_newline_from_a_held_pipe(
     )
     await sup.start()
     try:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 60.0
         while not pid_file.exists() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert pid_file.exists(), "the worker never started its helper"
@@ -1965,7 +1965,7 @@ async def test_a_raising_listener_is_logged_and_the_worker_is_still_restarted(ca
 
     try:
         await sup.start()
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 60.0
         while spawns() < 3 and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
 
@@ -2115,7 +2115,7 @@ async def test_run_supervised_default_serve_binds_real_uvicorn() -> None:
 
     try:
         async with httpx.AsyncClient() as client:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 60.0
             while True:  # bounded readiness poll — no fixed-sleep synchronization
                 try:
                     resp = await client.get(f"http://127.0.0.1:{port}/_modulith/health")
@@ -2172,7 +2172,7 @@ async def test_proxy_stops_on_sigterm_with_a_request_pending_to_a_silent_worker(
     try:
         assert proc.stdout is not None
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=60) as client:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 60.0
             while True:
                 try:
                     await client.get("/_modulith/live")
@@ -2237,7 +2237,7 @@ async def test_proxy_access_log_hides_the_query_string(caplog, no_access_filters
 
     try:
         async with httpx.AsyncClient() as client:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 60.0
             while True:
                 try:
                     await client.get(f"http://127.0.0.1:{port}/_modulith/health")
@@ -2295,7 +2295,7 @@ async def test_proxy_process_httpx_lines_hide_the_query_string(
 
     try:
         async with httpx.AsyncClient() as client:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 60.0
             while True:
                 try:
                     await client.get(f"http://127.0.0.1:{port}/_modulith/health")

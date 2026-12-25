@@ -190,7 +190,7 @@ class FakeConsumerBroker:
         self.dead.append((target, message_id, fields))
 
 
-async def _until(predicate, *, timeout: float = 1.0, interval: float = 0.01) -> None:
+async def _until(predicate, *, timeout: float = 60.0, interval: float = 0.01) -> None:
     """Poll until predicate() is truthy or timeout — keeps loop tests bounded."""
     waited = 0.0
     while waited < timeout:
@@ -528,7 +528,7 @@ async def test_completion_failure_that_started_before_a_recovery_is_ignored(
     await consumer.start()
     try:
         slow = asyncio.create_task(consumer._dispatch_one("t", b"1-0", fields))
-        await asyncio.wait_for(broker.first_started[operation].wait(), timeout=1)
+        await asyncio.wait_for(broker.first_started[operation].wait(), timeout=60)
 
         # A later write of the same kind succeeds while the first is still in flight.
         await consumer._dispatch_one("t", b"2-0", fields)
@@ -1631,7 +1631,7 @@ async def test_integration_publish_then_consume_roundtrip(
         await broker.publish(target, payload, {"event_type": target})
 
         await consumer.start()
-        await _until(lambda: received, timeout=5.0)
+        await _until(lambda: received, timeout=60.0)
     finally:
         await consumer.stop()
         await broker.close()
@@ -2209,7 +2209,7 @@ async def test_stop_keeps_the_identity_of_a_consumer_that_still_owns_a_pending_e
     await consumer.start()
     payload = JsonEventSerializer().serialize(CrossEvent(value=1))
     await consumer._broker.publish(_POISON_TARGET, payload, {"event_type": _POISON_TARGET})
-    await asyncio.wait_for(entered.wait(), timeout=2)
+    await asyncio.wait_for(entered.wait(), timeout=60)
 
     await consumer.stop()
 

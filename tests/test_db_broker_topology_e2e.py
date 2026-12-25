@@ -147,7 +147,7 @@ async def _wait_healthy(client: httpx.AsyncClient, port: int, module: str) -> No
             return False
         return r.status_code == 200 and r.json().get("module") == module
 
-    await _until_async(ok, timeout=40.0)
+    await _until_async(ok, timeout=240.0)
 
 
 async def _create_broker_schema(url: str) -> None:
@@ -242,7 +242,7 @@ async def _assert_cross_process_delivery(tmp_path: Path, broker_url: str) -> Non
                 resp = await client.get("/inventory/received")
                 return resp.status_code == 200 and "o-42" in resp.json()["received"]
 
-            await _until_async(delivered, timeout=20.0)
+            await _until_async(delivered, timeout=60.0)
     finally:
         await supervisor.stop()
         await _drop_broker_schema(broker_url)

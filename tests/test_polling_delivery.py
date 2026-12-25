@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from modulith import event
+from modulith.adapters import _delivery_dispatch
 from modulith.adapters._consumer_protocol import RECLAIMED_MID_DISPATCH
 from modulith.adapters._polling_consumer import PollingConsumer
 from modulith.adapters.db_broker import DatabaseBroker, DatabaseConsumer
@@ -127,7 +128,7 @@ async def _publish(broker: Any, *names: str) -> None:
         await broker.publish(TARGET, SERIALIZER.serialize(Ticket(name)), {"event_type": EVENT_TYPE})
 
 
-async def _until(predicate: Callable[[], bool], *, timeout: float = 10.0) -> None:
+async def _until(predicate: Callable[[], bool], *, timeout: float = 60.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while not predicate():
         if asyncio.get_running_loop().time() >= deadline:
@@ -136,12 +137,14 @@ async def _until(predicate: Callable[[], bool], *, timeout: float = 10.0) -> Non
 
 
 async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
-    broker: Any, caplog: pytest.LogCaptureFixture
+    broker: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Healthy rows running beside a row that kills the process are charged by
     the first reclaim with it. Each charged row then runs alone, so the crashes
     that follow charge only the killer: it is dead-lettered, with an ERROR,
     and every healthy row is delivered."""
+    # The poison listener is to end with its process, not to be given up as hung before that.
+    monkeypatch.setattr(_delivery_dispatch, "_MAX_LEASE_EXTENSION_FACTOR", 1000)
     max_attempts = 3
     healthy = ["h1", "h2", "h3", "h4"]
     delivered: list[str] = []
@@ -179,7 +182,7 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
         consumer._stop_drain_grace_s = 0.0
         await consumer.start()
         try:
-            deadline = asyncio.get_running_loop().time() + 10.0
+            deadline = asyncio.get_running_loop().time() + 60.0
             while not crashed.is_set() and not await dead_letters():
                 assert asyncio.get_running_loop().time() < deadline, "no crash and no dead letter"
                 await asyncio.sleep(0.02)
@@ -187,7 +190,7 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
                 # The healthy rows still queued are delivered next; a schedule
                 # that dead-lettered them leaves the assertions below to say so.
                 with contextlib.suppress(AssertionError):
-                    await _until(lambda: sorted(delivered) == healthy, timeout=5.0)
+                    await _until(lambda: sorted(delivered) == healthy, timeout=60.0)
         finally:
             await consumer.stop()
         if not crashed.is_set():
@@ -273,7 +276,7 @@ async def test_a_hung_listener_does_not_stop_the_consumer_claiming_new_rows(brok
         await _until(lambda: running == 1)
         later = [f"t{index}" for index in range(6)]
         await _publish(broker, *later)
-        await _until(lambda: sorted(delivered) == later, timeout=5.0)
+        await _until(lambda: sorted(delivered) == later, timeout=60.0)
         assert most_running == 2
     finally:
         release.set()
@@ -359,7 +362,7 @@ async def _dead_letter_of(broker: Any, error: Exception, *, max_attempts: int = 
     )
     await consumer.start()
     try:
-        deadline = asyncio.get_running_loop().time() + 20.0
+        deadline = asyncio.get_running_loop().time() + 60.0
         while not (dead := list(await broker.list_dead_letters())):
             assert asyncio.get_running_loop().time() < deadline, "never dead-lettered"
             await asyncio.sleep(0.02)

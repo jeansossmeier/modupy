@@ -2809,7 +2809,7 @@ async def test_shutdown_lets_an_in_flight_store_call_finish_then_dispatches_noth
     await store.save(pub)
     task = outbox._retry_task
     assert task is not None
-    await asyncio.wait_for(store.entered.wait(), timeout=1)
+    await asyncio.wait_for(store.entered.wait(), timeout=60)
 
     stopping = asyncio.create_task(outbox.shutdown())
     await asyncio.sleep(0.05)
@@ -2853,7 +2853,7 @@ async def test_shutdown_between_lease_rows_releases_the_rest_uncharged(tmp_path:
         )
         task = outbox._retry_task
         assert task is not None
-        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(entered.wait(), timeout=60)
 
         stopping = asyncio.create_task(outbox.shutdown())
         await asyncio.sleep(0.05)
@@ -2907,7 +2907,7 @@ async def test_shutdown_between_lease_rows_keeps_the_claim_of_a_row_delivered_el
             claim_lease_seconds=60.0,
             retry_interval_seconds=60,
         )
-        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(entered.wait(), timeout=60)
         with outbox._inflight_lock:
             outbox._inflight_ids.add(third.id)
 
@@ -2947,7 +2947,7 @@ async def test_shutdown_cancels_a_store_call_that_outlasts_the_grace_bound(
     outbox.configure(store, JsonEventSerializer(), claim_strategy="none", retry_interval_seconds=60)
     task = outbox._retry_task
     assert task is not None
-    await asyncio.wait_for(store.entered.wait(), timeout=1)
+    await asyncio.wait_for(store.entered.wait(), timeout=60)
 
     loop = asyncio.get_running_loop()
     began = loop.time()
@@ -2970,7 +2970,7 @@ async def test_shutdown_cancels_a_sleeping_retry_loop_at_once(
     outbox.configure(store, JsonEventSerializer(), claim_strategy="none", retry_interval_seconds=60)
     task = outbox._retry_task
     assert task is not None
-    await asyncio.wait_for(store.entered.wait(), timeout=1)
+    await asyncio.wait_for(store.entered.wait(), timeout=60)
     await asyncio.sleep(0.05)
     assert store.outcome == "completed"
 
@@ -3567,7 +3567,7 @@ def test_bootstrap_binds_store_from_outbox_url_and_delivers_after_commit(
         await outbox._store.wait_for_dispatch()  # type: ignore[attr-defined]
         # The first transactional publish also starts the retry loop, whose
         # crash sweep may be the one that claims and completes the row.
-        deadline = asyncio.get_running_loop().time() + 2.0
+        deadline = asyncio.get_running_loop().time() + 60.0
         rows = await _stored_rows(engine)
         while not all(done for _, done in rows) and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.01)

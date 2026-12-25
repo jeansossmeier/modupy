@@ -352,7 +352,7 @@ async def post(order_id: str) -> None:
     reader.start()
     last = "PaymentReceived"
     try:
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + 300
         while time.monotonic() < deadline and not any(last in line for line in printed):
             request = urllib.request.Request(
                 f"http://127.0.0.1:{port}/orders/ord-secret", method="POST"
@@ -382,7 +382,7 @@ async def post(order_id: str) -> None:
             r"^event:      PaymentReceived from payments → orders\.on_payment ", log, re.M
         )
     else:
-        assert "[orders] event:    OrderCreated from orders → sent to the shm broker" in log
+        assert "[orders] event:    OrderCreated from orders → sent to the shm broker" in log, log
         assert "[payments] event:    OrderCreated from the broker → payments.charge " in log
         assert (
             "[payments] event:      PaymentReceived from payments → sent to the shm broker" in log

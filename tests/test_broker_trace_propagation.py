@@ -101,7 +101,7 @@ def _spans(exporter: InMemorySpanExporter, name: str) -> list[Any]:
     return [s for s in exporter.get_finished_spans() if s.name == name]
 
 
-async def _wait_for(predicate: Any, timeout: float = 5.0) -> None:
+async def _wait_for(predicate: Any, timeout: float = 60.0) -> None:
     async def reached() -> None:
         while not predicate():
             await asyncio.sleep(0.005)

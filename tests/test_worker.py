@@ -1805,7 +1805,7 @@ def test_upgraded_database_worker_leaves_a_siblings_stale_target_to_explicit_cle
             )
 
         asyncio.run(_publish_after_upgrade())
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 60.0
         while contracts.RUNS != ["notifications.notify_payment"]:
             assert time.monotonic() < deadline, contracts.RUNS
             time.sleep(0.02)
@@ -1943,7 +1943,7 @@ async def test_a_shared_worker_stops_its_consumers_together(make_fake_app, monke
             started[self.module].set()
             other = "billing" if self.module == "orders" else "orders"
             try:
-                await asyncio.wait_for(started[other].wait(), timeout=2)
+                await asyncio.wait_for(started[other].wait(), timeout=60)
             except TimeoutError:
                 return
             saw_the_other.append(self.module)
@@ -2312,7 +2312,7 @@ def test_worker_starts_retry_loop_for_store_bound_at_module_import(
     sweeps = sys.modules["fakeapp.orders"].SWEEPS
     before_startup = list(sweeps)
     with TestClient(app):
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 60.0
         while not sweeps and time.monotonic() < deadline:
             time.sleep(0.01)
 

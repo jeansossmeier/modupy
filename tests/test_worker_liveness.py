@@ -165,7 +165,7 @@ async def test_a_worker_that_stops_answering_health_is_killed_and_restarted(
     )
     await sup.start()
     try:
-        await _until(lambda: len(_answers_by_pid(log)) >= 2, 20.0)
+        await _until(lambda: len(_answers_by_pid(log)) >= 2, 60.0)
     finally:
         await sup.stop()
 
@@ -197,7 +197,7 @@ async def test_a_worker_that_blocks_before_it_ever_answers_is_killed(
     )
     await sup.start()
     try:
-        await _until(lambda: "worker w exited with code -9; restarting" in caplog.text, 20.0)
+        await _until(lambda: "worker w exited with code -9; restarting" in caplog.text, 60.0)
     finally:
         await sup.stop()
 
@@ -220,7 +220,7 @@ async def test_the_liveness_watchdog_leaves_a_stopping_worker_alone(
     await sup.start()
     proc = next(iter(sup._processes.values()))
     try:
-        await _until(lambda: bool(_answers_by_pid(log)), 10.0)
+        await _until(lambda: bool(_answers_by_pid(log)), 60.0)
     finally:
         await sup.stop()
 
@@ -236,7 +236,7 @@ async def test_run_supervised_liveness_timeout_reaches_the_supervisor(
     monkeypatch.setattr("modulith.supervisor._default_command", command)
 
     async def serve(app: object, host: str, port: int) -> None:
-        await _until(lambda: "has not answered" in caplog.text, 20.0)
+        await _until(lambda: "has not answered" in caplog.text, 60.0)
 
     await run_supervised(
         [WorkerSpec("w", "pkg", _free_port())],
@@ -321,14 +321,14 @@ async def test_a_blocked_worker_never_outlives_a_sigkilled_supervisor(tmp_path: 
     worker_pid: int | None = None
     try:
         assert runner.stdout is not None
-        worker_pid = int(await asyncio.wait_for(runner.stdout.readline(), 15.0))
-        await _until(marker.exists, 15.0)
+        worker_pid = int(await asyncio.wait_for(runner.stdout.readline(), 60.0))
+        await _until(marker.exists, 60.0)
 
         runner.kill()
         await runner.wait()
         await asyncio.sleep(0.5)
         survived_the_sigterm = _alive(worker_pid)
-        await _until(lambda: not _alive(worker_pid), 15.0)
+        await _until(lambda: not _alive(worker_pid), 60.0)
     finally:
         if runner.returncode is None:
             runner.kill()

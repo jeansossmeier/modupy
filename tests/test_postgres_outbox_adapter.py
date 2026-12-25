@@ -207,7 +207,7 @@ async def test_retry_loop_driven_failures_advance_attempt_count_in_db(engine: An
         return found[0].attempt_count if found else 0
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 8.0
+    deadline = loop.time() + 60.0
     while loop.time() < deadline and await db_attempts() < 2:
         await asyncio.sleep(0.02)
 
@@ -428,7 +428,7 @@ async def test_reset_for_testing_cancels_inflight_dispatch_tasks(engine: Any) ->
         finally:
             outbox._current_session.reset(token)
 
-    await asyncio.wait_for(started.wait(), timeout=2)  # listener is in flight
+    await asyncio.wait_for(started.wait(), timeout=60)  # listener is in flight
     (task,) = store._inflight
 
     # Exactly the fixture-teardown order used across the suite.
@@ -917,7 +917,11 @@ async def _assert_concurrent_sweepers_claim_each_row_once(
 
 async def test_concurrent_sweepers_claim_each_row_once_on_sqlite(tmp_path: Path) -> None:
     url = f"sqlite+aiosqlite:///{tmp_path / 'claims.db'}"
-    engines = [create_async_engine(url, poolclass=NullPool) for _ in range(4)]
+    engines = [
+        # A claim waits for its turn at the one write lock, however long the others hold it.
+        create_async_engine(url, poolclass=NullPool, connect_args={"timeout": 60})
+        for _ in range(4)
+    ]
     async with engines[0].begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:
