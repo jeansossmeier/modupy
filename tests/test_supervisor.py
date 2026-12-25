@@ -726,7 +726,7 @@ async def test_run_supervised_restart_ends_the_server_unless_a_signal_already_di
 
     sup = _FakeSupervisor()
     held: list[str] = []
-    sup.hold_restarts = lambda: held.append("held")  # type: ignore[attr-defined]
+    sup.hold_restarts = lambda: held.append("held")  # type: ignore[method-assign]
     port = _free_port()
     restart = asyncio.Event()
     serving = asyncio.create_task(
