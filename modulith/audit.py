@@ -589,17 +589,21 @@ def render_report(result: AuditResult) -> str:
     lines.append("")
 
     # Next steps
-    lines += [
-        "## Recommended Next Steps",
-        "",
-        "1. Run `modulith verify --mode=ratchet --update-baseline` to grandfather "
-        "existing violations.",
-        "2. Convert the top cross-module import patterns above into events. See the "
-        "migration guide.",
-        "3. Add a `_manifest.py` to each module declaring its published/consumed "
-        "events, listeners, and owned tables.",
-        "",
+    steps = [
+        "Run `modulith verify --mode=ratchet --update-baseline` to grandfather existing violations."
     ]
+    if result.cross_module_imports:
+        steps.append(
+            "Convert the top cross-module import patterns above into events. See the "
+            "migration guide."
+        )
+    steps.append(
+        "Add a `_manifest.py` to each module declaring its published/consumed events, "
+        "listeners, and owned tables."
+    )
+    lines += ["## Recommended Next Steps", ""]
+    lines += [f"{number}. {step}" for number, step in enumerate(steps, 1)]
+    lines.append("")
 
     return "\n".join(lines) + "\n"
 
