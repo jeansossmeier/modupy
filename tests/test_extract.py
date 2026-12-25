@@ -1105,6 +1105,28 @@ def test_extract_copies_helper_imported_from_bare_package(make_fake_app, monkeyp
     assert "- `fakeapp`\n" not in readme
 
 
+def test_extract_copies_a_helper_only_the_tests_of_the_module_import(
+    make_fake_app, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    make_fake_app(
+        {"orders": ""},
+        extra_files={
+            "orders/tests/__init__.py": "",
+            "orders/tests/test_orders.py": "from fakeapp.factories import make_order\n",
+            "factories.py": "def make_order(): ...\n",
+            "contracts/__init__.py": "",
+        },
+    )
+    out_dir = tmp_path / "orders-service"
+
+    result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
+
+    assert result.exit_code == 0, result.output
+    assert (out_dir / "fakeapp" / "orders" / "tests" / "test_orders.py").is_file()
+    assert (out_dir / "fakeapp" / "factories.py").is_file()
+
+
 def test_extract_blocks_import_of_another_declared_module_and_force_overrides(
     make_fake_app, monkeypatch, tmp_path
 ):

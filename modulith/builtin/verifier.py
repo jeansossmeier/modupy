@@ -1,27 +1,32 @@
 """Built-in boundary verifier.
 
-Walks every ``.py`` file under each application module with ``ast.parse()``,
-collects imports (and table references), and emits ``Violation``s for any
-cross-module access that breaks the rules. Source is parsed, never executed.
+Compares what each application module's source does (``_source.py`` scans it,
+each file once) with the rules below, and emits a ``Violation`` for any
+cross-module access that breaks one. Source is parsed, never executed.
 ``importlib.import_module(<literal>)`` and ``__import__(<literal>)`` calls
-are collected alongside static imports. ``from <pkg> import <name>`` (and
-the relative ``from .. import <name>``) counts as an import of ``<pkg>.<name>``
-when that is a module or package on disk, so ``from myapp import orders``
-breaks the same rules ``import myapp.orders`` does; a plain attribute
-stays an import of ``<pkg>``. A dynamically computed target
-(a variable, a call result) cannot be resolved statically and is an
-undetected residual limitation, not a guarantee.
+count as imports. ``from <pkg> import <name>`` (and the relative ``from ..
+import <name>``) counts as an import of ``<pkg>.<name>`` when that is a module
+or package on disk, so ``from myapp import orders`` breaks the same rules
+``import myapp.orders`` does; a plain attribute stays an import of ``<pkg>``.
+A name bound to a module is followed: after either spelling,
+``orders._orders`` is private access like ``from myapp.orders import _orders``.
+A dynamically computed target (a variable, a call result) cannot be resolved
+statically and is an undetected residual limitation, not a guarantee;
+``modulith verify`` lists each such call.
 
-The six default rules:
+The default rules:
   1. No cross-module *private* imports — ``myapp.orders`` cannot import from
-     ``myapp.inventory._internal`` (or any other ``_``-prefixed subpackage).
+     ``myapp.inventory._internal`` (or any other ``_``-prefixed subpackage),
+     nor a ``_``-prefixed name from any of its files. Gettext's ``_`` and
+     dunder names are not private.
   2. No cyclic dependencies — the module dependency graph must be a DAG
      (``detect_cycles``, run once over all modules by the CLI).
   3. Declared dependencies match observed — when a manifest declares
      ``declared_dependencies`` (any value other than None), only those
      modules (plus ``contracts``) may be imported. A manifest that never
      declares the field (None) leaves the rule off; an explicit empty
-     tuple means "depends on nothing".
+     tuple means "depends on nothing". A declared name that is no module is
+     a warning.
   4. Cross-module *type* imports must come from the ``contracts`` module, not
      another module's package (uppercase-name heuristic). Wildcard
      cross-module imports are flagged outright — they cannot be resolved to
@@ -33,35 +38,58 @@ The six default rules:
      table) are surfaced as their own warning.
   6. Contracts is a sink — everyone may import from the contracts module;
      it may not import from any application module (SPEC 5.3).
+  7. A module that runs in a process of its own (``own_process``) is not
+     imported at runtime by another (warning only).
 
-``if TYPE_CHECKING:`` imports are collected too (tagged ``type_only``) and
-checked by the boundary rules (1, 3, 4) — wrapping an import in the guard
-must not bypass encapsulation. They are exempt only from cycle detection
-(rule 2): a type-only import imposes no runtime dependency and is the
-sanctioned idiom for breaking a runtime import cycle.
+Imports in code that never runs, such as ``if TYPE_CHECKING:`` blocks, are
+collected too (tagged ``type_only``) and checked by the boundary rules
+(1, 3, 4) — wrapping an import in the guard must not bypass encapsulation.
+They are exempt only from cycle detection (rule 2): a type-only import imposes
+no runtime dependency and is the sanctioned idiom for breaking a runtime
+import cycle.
 
-Ratcheting mode: existing violations get grandfathered via a baseline file;
-only new violations fail the build.
+A ``# modulith: ignore[<rule>]`` comment drops that rule's violation on its
+line. Ratcheting mode: existing violations get grandfathered via a baseline
+file; only new violations fail the build.
 """
 
 from __future__ import annotations
 
-import ast
 import difflib
 import hashlib
-import importlib.util
 import itertools
 import json
 import logging
-from collections import Counter
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
+import os
+from collections import Counter, defaultdict
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
 
 import pluggy
 
 from modulith import ModuleInfo, Violation, hookimpl
 from modulith.types import ViolationSeverity
+
+from ._source import (
+    NON_APPLICATION_DIRS,
+    Ignore,
+    ImportRecord,
+    SourceFile,
+    TableRef,
+    _find_package_dir,
+    holds_tests,
+    is_private,
+    scan_module,
+    shared_scan,
+)
+from ._source import _package_dir as _package_dir
+from ._source import _parse_source as _parse_source
+
+if TYPE_CHECKING:
+    from modulith.config import Configuration
 
 logger = logging.getLogger("modulith.verifier")
 
@@ -81,48 +109,86 @@ RULE_NAMES: frozenset[str] = frozenset(
         "contracts-is-sink",
         "no-cyclic-dependency",
         "own-process-import",
+        "missing-init",
+        "unused-ignore",
     }
 )
 
 
-def _configured_contracts_module() -> str:
-    """The configured contracts-module name, or the default convention.
+@dataclass(frozen=True)
+class _Finding(Violation):
+    """A built-in rule's violation, with what the ratchet compares."""
 
-    Read lazily from the runtime config (mirrors observability.py) so the
-    rules honor ``[tool.modulith].contracts_module`` without the hookspec
-    needing to carry config. Falls back to the default when the runtime
-    isn't bootstrapped — e.g. when a rule function is called directly in a
-    unit test.
+    # What is coupled to what, as ``(module, subject)`` pairs. Free of file
+    # names, line numbers and the other names in the same statement, so moving
+    # code or fixing part of a violation leaves the rest recognizable.
+    couplings: tuple[tuple[str, str], ...] = ()
+
+    # Yields the ``(module, message)`` pairs under which a list-format baseline
+    # may have recorded this violation. None when the versions that wrote that
+    # format did not detect it.
+    former: Callable[[], Iterable[tuple[str, str]]] | None = field(default=None, compare=False)
+
+
+def _finding(
+    module: ModuleInfo,
+    *,
+    rule: str,
+    message: str,
+    subjects: Iterable[str],
+    location: str | None = None,
+    severity: ViolationSeverity = ViolationSeverity.ERROR,
+    advice: str = "",
+    former: Callable[[], Iterable[str]] | None = None,
+    known: bool = True,
+) -> _Finding:
+    """A finding whose list-format messages are *former*, by default *message*."""
+    messages = former if former is not None else lambda: [message]
+    return _Finding(
+        rule=rule,
+        message=f"{message} {advice}" if advice else message,
+        module=module.name,
+        severity=severity,
+        location=location,
+        couplings=tuple((module.name, subject) for subject in subjects),
+        former=(lambda: ((module.name, text) for text in messages())) if known else None,
+    )
+
+
+def refuses_start(violation: Violation) -> bool:
+    """Whether ``strict_boundaries`` stops the app from starting on *violation*.
+
+    False for what list-format baselines never recorded: an app that starts
+    must not stop starting because the verifier sees more of its source.
     """
-    try:
-        from ..runtime import _runtime
-
-        cfg = _runtime.config
-    except Exception:  # pragma: no cover - defensive; runtime import is stable
-        return CONTRACTS_MODULE
-    return cfg.contracts_module if cfg is not None else CONTRACTS_MODULE
+    return not isinstance(violation, _Finding) or violation.former is not None
 
 
-def _disabled_rules_from_config() -> frozenset[str]:
-    try:
-        from ..runtime import _runtime
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
 
-        cfg = _runtime.config
-    except Exception:  # pragma: no cover - defensive; runtime import is stable
-        return frozenset()
-    if cfg is None:
-        return frozenset()
-    return frozenset(cfg.verify_disabled_rules)
+
+def _config() -> Configuration | None:
+    """The runtime's configuration, or None when it isn't bootstrapped.
+
+    Read lazily from the runtime (mirrors observability.py) so the rules honor
+    ``pyproject.toml`` without the hookspec needing to carry config.
+    """
+    from ..runtime import _runtime
+
+    return _runtime.config
+
+
+def _configured_contracts_module() -> str:
+    """The configured contracts-module name, or the default convention."""
+    config = _config()
+    return config.contracts_module if config is not None else CONTRACTS_MODULE
 
 
 def _configured_own_process() -> frozenset[str]:
-    try:
-        from ..runtime import _runtime
-
-        cfg = _runtime.config
-    except Exception:  # pragma: no cover - defensive; runtime import is stable
-        return frozenset()
-    return frozenset(cfg.own_process) if cfg is not None else frozenset()
+    config = _config()
+    return frozenset(config.own_process) if config is not None else frozenset()
 
 
 def _looks_like_rule_typo(name: str) -> bool:
@@ -163,13 +229,16 @@ def _looks_like_rule_typo(name: str) -> bool:
 def _configured_disabled_rules() -> frozenset[str]:
     """The rule names disabled via runtime config, or none.
 
-    Mirrors ``_configured_contracts_module``: read lazily from the runtime
-    config so ``[tool.modulith.verify].disabled_rules`` is honored.
     Plugin rules are legitimate names this module cannot know, so only a
-    name that nearly matches a built-in rule — a typo — draws a warning.
+    name that nearly matches a built-in rule — a typo — draws a warning,
+    once per scan.
     """
-    disabled = _disabled_rules_from_config()
-    typos = sorted(name for name in disabled - RULE_NAMES if _looks_like_rule_typo(name))
+    config = _config()
+    disabled = frozenset(config.verify_disabled_rules) if config is not None else frozenset()
+    with shared_scan() as reader:
+        unreported = disabled - RULE_NAMES - reader.reported
+        typos = sorted(name for name in unreported if _looks_like_rule_typo(name))
+        reader.reported.update(typos)
     if typos:
         known_str = ", ".join(sorted(RULE_NAMES))
         logger.warning(
@@ -195,414 +264,46 @@ def modulith_verify_module(
     and runs once via ``detect_cycles`` — not here, to avoid N-fold
     duplication across per-module calls.
 
-    Each rule (other than the parse-error diagnostic) is skipped when its
-    name is in ``_configured_disabled_rules()`` — see that function's
-    docstring for the config surface this honors.
+    A rule (other than the parse-error diagnostic) reports nothing when its
+    name is in ``_configured_disabled_rules()``.
     """
-    violations: list[Violation] = []
-    parse_errors: list[tuple[Path, str]] = []
-    imports = _collect_imports(module, parse_errors)
     contracts_module = _configured_contracts_module()
-    disabled_rules = _configured_disabled_rules()
-
-    violations.extend(_check_parse_errors(module, parse_errors))
-    if "no-internal-imports" not in disabled_rules:
-        violations.extend(_check_no_internal_imports(module, imports, all_modules))
-    if "use-contracts" not in disabled_rules:
-        violations.extend(
-            _check_uses_contracts_module(module, imports, all_modules, contracts_module)
-        )
-    if "undeclared-dependency" not in disabled_rules:
-        violations.extend(
-            _check_declared_dependencies(module, imports, all_modules, contracts_module)
-        )
-    if "data-ownership" not in disabled_rules:
-        violations.extend(_check_data_ownership(module, all_modules))
-    if "contracts-is-sink" not in disabled_rules:
-        violations.extend(_check_contracts_is_sink(module, imports, all_modules, contracts_module))
-    if "own-process-import" not in disabled_rules:
-        violations.extend(
-            _check_own_process_imports(module, imports, all_modules, _configured_own_process())
-        )
-
-    return violations
+    disabled_rules = _configured_disabled_rules() - {"parse-error"}
+    with shared_scan():
+        scan = scan_module(module)
+        imports = [record for file in scan.files for record in file.imports]
+        violations = [
+            *_check_parse_errors(module, scan.unreadable),
+            *_check_no_internal_imports(module, imports, all_modules),
+            *_check_uses_contracts_module(module, imports, all_modules, contracts_module),
+            *_check_module_uses(module, scan.files, all_modules, contracts_module),
+            *_check_declared_dependencies(module, imports, all_modules, contracts_module),
+            *_check_data_ownership(module, all_modules),
+            *_check_contracts_is_sink(module, imports, all_modules, contracts_module),
+            *_check_own_process_imports(module, imports, all_modules, _configured_own_process()),
+        ]
+    return [violation for violation in violations if violation.rule not in disabled_rules]
 
 
-# ---------------------------------------------------------------------------
-# AST walking — collect imports from a module's source files
-# ---------------------------------------------------------------------------
+def _collect_imports(module: ModuleInfo) -> list[ImportRecord]:
+    """Every import in the module's source, for commands that report on it themselves.
 
-
-@dataclass
-class ImportRecord:
-    """One observed import statement."""
-
-    source_file: Path
-    line: int
-    target_module: str  # full dotted path being imported
-    imported_names: list[str]  # names brought in (empty for "import x")
-
-    # Locally-bound names, parallel to imported_names (``asname or name``).
-    # Rule 4 matches runtime usage against these so an aliased import
-    # (``from x import Y as Z``) is tracked under the name the file
-    # actually uses.
-    local_names: list[str] = field(default_factory=list)
-
-    # True when the import sits inside an ``if TYPE_CHECKING:`` block.
-    # Boundary rules (1, 3, 4) still check these; cycle detection (rule 2)
-    # skips them — a type-only import imposes no runtime dependency and is
-    # the sanctioned idiom for breaking a runtime cycle.
-    type_only: bool = False
-
-
-_unresolved_reported: set[str] = set()
-
-
-def _package_dir(package: str) -> Path | None:
-    """The directory of an application package, or None.
-
-    Every caller skips a package it cannot read, so a clean result would
-    look the same whether that package was checked or not. None is therefore
-    logged as a warning, once per package. ``_is_submodule`` probes arbitrary
-    import targets, where None is routine, and uses the silent
-    ``_find_package_dir`` instead.
+    A file that cannot be read contributes no imports. ``modulith verify``
+    reports it as a ``parse-error``; here it is logged.
     """
-    directory = _find_package_dir(package)
-    if directory is None and package not in _unresolved_reported:
-        _unresolved_reported.add(package)
-        logger.warning(
-            "no source directory found on sys.path for package %s; checks that read "
-            "its source skip it, so a clean result does not cover it",
-            package,
-        )
-    return directory
+    scan = scan_module(module)
+    for file in scan.unreadable:
+        logger.warning("skipping %s: it %s", file.path, file.error)
+    return [record for file in scan.files for record in file.imports]
 
 
-def _find_package_dir(package: str) -> Path | None:
-    """Resolve a package's on-disk directory without executing its code.
-
-    A package spread over several portions resolves to the first; see
-    ``_package_portions`` for the full list.
-    """
-    portions = _package_portions(package)
-    return portions[0] if portions else None
-
-
-def _package_portions(package: str) -> list[Path]:
-    """Every directory the import system would combine into *package*.
-
-    One directory for a regular package; a PEP 420 namespace package yields one
-    per portion that holds it, in ``sys.path`` order.
-
-    ``find_spec`` on a dotted name (e.g. ``"myapp.orders"``) imports every
-    ancestor package for real to read its ``__path__`` — a genuine
-    execution the module docstring's "never executed" guarantee must not
-    permit. A top-level name has no ancestor, so resolving only the first
-    segment via ``find_spec`` is side-effect free; every remaining dotted
-    segment is then just a directory name checked on disk, no import
-    machinery involved.
-
-    A PEP 420 namespace root lists one location per portion, in ``sys.path``
-    order, and the portion holding the package need not be the first: an
-    editable install's ``.pth`` entry lands after site-packages, where other
-    installed portions of the same root live. So every portion is searched,
-    in the import system's own order, for the full dotted path. As in the
-    path finder, a directory holding ``__init__.py`` wins over a directory
-    without one wherever it sits, and is then the only portion; with no such
-    regular package, every namespace directory is returned.
-    """
-    parts = package.split(".")
-    try:
-        spec = importlib.util.find_spec(parts[0])
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return []
-    if spec is None or not spec.submodule_search_locations:
-        return []
-    namespace_dirs: list[Path] = []
-    for location in spec.submodule_search_locations:
-        directory = Path(location).joinpath(*parts[1:])
-        if (directory / "__init__.py").is_file():
-            return [directory]
-        if directory.is_dir():
-            namespace_dirs.append(directory)
-    return namespace_dirs
-
-
-def _is_submodule(package: str, name: str) -> bool:
-    """True when ``from <package> import <name>`` binds a submodule on disk.
-
-    A plain attribute stays an import of *package*. A ``_``-prefixed name is
-    never split off: application modules are never private, and rule 1 already
-    reads such names from the import statement itself.
-    """
-    if name == "*" or name.startswith("_"):
-        return False
-    directory = _find_package_dir(package)
-    if directory is None:
-        return False
-    return (directory / name).is_dir() or (directory / f"{name}.py").is_file()
-
-
-def _is_type_checking(test: ast.expr, aliases: Collection[str] = ("TYPE_CHECKING",)) -> bool:
-    """True for ``if TYPE_CHECKING:`` guards.
-
-    Recognizes the bare name, any ``<mod>.TYPE_CHECKING`` attribute, and —
-    via *aliases* — names bound by ``from typing import TYPE_CHECKING as TC``
-    (an unresolved alias makes the guard invisible, and guarded imports are
-    then treated as unconditional runtime imports).
-    """
-    if isinstance(test, ast.Name):
-        return test.id in aliases
-    if isinstance(test, ast.Attribute):
-        return test.attr == "TYPE_CHECKING"
-    return False
-
-
-def _type_checking_aliases(node: ast.ImportFrom) -> list[str]:
-    """Aliases bound to ``typing.TYPE_CHECKING`` by this import, if any."""
-    if node.level or node.module != "typing":
-        return []
-    return [a.asname for a in node.names if a.name == "TYPE_CHECKING" and a.asname]
-
-
-def _file_package(root: Path, root_package: str, path: Path) -> str:
-    """The package containing ``path`` (base for resolving relative imports)."""
-    rel_parts = path.relative_to(root).parts
-    dir_parts = rel_parts[:-1]  # drop the filename
-    if dir_parts:
-        return ".".join([root_package, *dir_parts])
-    return root_package
-
-
-def _string_arg(call: ast.Call, index: int, keyword: str) -> str | None:
-    """The string literal passed as positional *index* or as *keyword*, else None."""
-    arg = call.args[index] if len(call.args) > index else None
-    if arg is None:
-        arg = next((kw.value for kw in call.keywords if kw.arg == keyword), None)
-    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-        return arg.value
-    return None
-
-
-class _ImportCollector(ast.NodeVisitor):
-    """Collect Import/ImportFrom records, tagging TYPE_CHECKING-guarded ones.
-
-    Imports inside ``if TYPE_CHECKING:`` blocks are collected with
-    ``type_only=True`` so the boundary rules (1, 3, 4) still see them —
-    wrapping an import in the guard must not bypass encapsulation
-    — while cycle detection (rule 2) can skip them. The body of a
-    constant-false ``if`` (``if False:``, ``if 0:``) is tagged the same way:
-    it never runs. Any other guard, such as a ``sys.version_info`` check, is
-    treated as runtime code.
-
-    ``importlib.import_module(<literal>)`` and ``__import__(<literal>)``
-    calls (plain, attribute, or aliased form) are also recorded, tagged the
-    same as a static ``import <literal>`` — a dynamic import is otherwise
-    invisible to every boundary rule. A relative
-    ``import_module(".x", package="<literal>")`` is resolved against that
-    package. A target the source cannot name (a variable, a call result, a
-    relative name without a literal package) produces no ImportRecord;
-    ``unresolved`` lists each such call outside type-only code as
-    ``(line, source)`` so a caller can report what the scan did not follow.
-    """
-
-    def __init__(self, source_file: Path, file_package: str) -> None:
-        self.records: list[ImportRecord] = []
-        self.unresolved: list[tuple[int, str]] = []
-        self.source_file = source_file
-        self.file_package = file_package
-        self._tc_aliases: set[str] = {"TYPE_CHECKING"}
-        self._type_only_depth = 0
-        self._importlib_aliases: set[str] = set()
-        self._import_module_aliases: set[str] = set()
-
-    def visit_If(self, node: ast.If) -> None:
-        if _is_type_checking(node.test, self._tc_aliases) or (
-            isinstance(node.test, ast.Constant) and not node.test.value
-        ):
-            self._type_only_depth += 1
-            for child in node.body:
-                self.visit(child)
-            self._type_only_depth -= 1
-            for child in node.orelse:  # the else-branch is still runtime code
-                self.visit(child)
-            return
-        self.generic_visit(node)
-
-    def visit_Import(self, node: ast.Import) -> None:
-        for alias in node.names:
-            if alias.name == "importlib" or alias.name.startswith("importlib."):
-                self._importlib_aliases.add(alias.asname or alias.name.split(".", 1)[0])
-            self.records.append(
-                ImportRecord(
-                    self.source_file,
-                    node.lineno,
-                    alias.name,
-                    [],
-                    local_names=[],
-                    type_only=self._type_only_depth > 0,
-                )
-            )
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        self._tc_aliases.update(_type_checking_aliases(node))
-        if not node.level and node.module == "importlib":
-            for alias in node.names:
-                if alias.name == "import_module":
-                    self._import_module_aliases.add(alias.asname or alias.name)
-        target = self._resolve(node)
-        type_only = self._type_only_depth > 0
-        remaining = []
-        for alias in node.names:
-            if _is_submodule(target, alias.name):
-                self.records.append(
-                    ImportRecord(
-                        self.source_file,
-                        node.lineno,
-                        f"{target}.{alias.name}",
-                        [],
-                        local_names=[],
-                        type_only=type_only,
-                    )
-                )
-            else:
-                remaining.append(alias)
-        if remaining:
-            self.records.append(
-                ImportRecord(
-                    self.source_file,
-                    node.lineno,
-                    target,
-                    [a.name for a in remaining],
-                    local_names=[a.asname or a.name for a in remaining],
-                    type_only=type_only,
-                )
-            )
-
-    def visit_Call(self, node: ast.Call) -> None:
-        if self._is_dynamic_import(node.func):
-            target = self._dynamic_import_target(node)
-            if target is None:
-                if self._type_only_depth == 0:
-                    self.unresolved.append((node.lineno, ast.unparse(node)))
-            else:
-                self.records.append(
-                    ImportRecord(
-                        self.source_file,
-                        node.lineno,
-                        target,
-                        [],
-                        local_names=[],
-                        type_only=self._type_only_depth > 0,
-                    )
-                )
-        self.generic_visit(node)
-
-    def _is_dynamic_import(self, func: ast.expr) -> bool:
-        return (
-            isinstance(func, ast.Name)
-            and (func.id == "__import__" or func.id in self._import_module_aliases)
-        ) or (
-            isinstance(func, ast.Attribute)
-            and func.attr == "import_module"
-            and isinstance(func.value, ast.Name)
-            and func.value.id in self._importlib_aliases
-        )
-
-    def _dynamic_import_target(self, node: ast.Call) -> str | None:
-        """The dotted module a dynamic import names, or None when only a run could tell.
-
-        A relative ``import_module(".x", package="<literal>")`` resolves against
-        that package, as ``importlib.util.resolve_name`` does at runtime.
-        """
-        name = _string_arg(node, 0, "name")
-        if name is None:
-            return None
-        if not name.startswith(".") or not self._is_import_module(node.func):
-            return name
-        package = _string_arg(node, 1, "package")
-        if package is None:
-            return None
-        try:
-            return importlib.util.resolve_name(name, package)
-        except ImportError:
-            return None
-
-    def _is_import_module(self, func: ast.expr) -> bool:
-        return not (isinstance(func, ast.Name) and func.id == "__import__")
-
-    def _resolve(self, node: ast.ImportFrom) -> str:
-        if not node.level:  # absolute import
-            return node.module or ""
-        base_parts = self.file_package.split(".")
-        if node.level > 1:
-            base_parts = base_parts[: -(node.level - 1)]
-        base = ".".join(base_parts)
-        return f"{base}.{node.module}" if node.module else base
-
-
-def _parse_source(path: Path) -> ast.Module:
-    """Parse the ``.py`` file at *path* the way the interpreter reads it.
-
-    The bytes go to ``ast.parse`` undecoded, so a UTF-8 BOM and a PEP 263
-    coding line are honored; decoding as UTF-8 first rejects both. Any source
-    the interpreter cannot read, undecodable bytes included, raises
-    ``SyntaxError``.
-    """
-    return ast.parse(path.read_bytes(), filename=str(path))
-
-
-def _collect_imports(
-    module: ModuleInfo, parse_errors: list[tuple[Path, str]] | None = None
-) -> list[ImportRecord]:
-    """Parse every ``.py`` file under the module's package; return imports.
-
-    A file that fails to parse contributes no imports and is skipped — but
-    that silently blinds every rule to whatever it would have imported,
-    so verification could pass while missing real violations. When
-    *parse_errors* is given, each failure is appended as ``(path, message)``
-    so the caller can surface it as its own violation (``_check_parse_errors``).
-    """
-    root = _package_dir(module.package)
-    if root is None:
-        return []
-
-    records: list[ImportRecord] = []
-    for path in sorted(root.rglob("*.py")):
-        try:
-            tree = _parse_source(path)
-        except SyntaxError as exc:
-            logger.warning("skipping unparseable file %s: %s", path, exc)
-            if parse_errors is not None:
-                parse_errors.append((path, str(exc)))
-            continue
-        collector = _ImportCollector(path, _file_package(root, module.package, path))
-        collector.visit(tree)
-        records.extend(collector.records)
-    return records
-
-
-def _check_parse_errors(
-    module: ModuleInfo, parse_errors: list[tuple[Path, str]]
-) -> list[Violation]:
-    """A file that fails to parse must surface as an ERROR, not be silently
-    skipped — a syntax/encoding error hides that file's imports from every
-    other rule, so verification could pass while blind to real violations."""
-    violations: list[Violation] = []
-    for path, message in parse_errors:
-        # The message is hashed into the baseline fingerprint, so it carries
-        # the portable path: an absolute one differs in every checkout.
-        location = _portable_path(path, module)
-        violations.append(
-            Violation(
-                rule="parse-error",
-                message=f"{location} could not be parsed: {message}",
-                module=module.name,
-                location=location,
-                severity=ViolationSeverity.ERROR,
-            )
-        )
-    return violations
+def _collect_table_refs(module: ModuleInfo) -> list[tuple[str, str, str]]:
+    """Best-effort SQLAlchemy references as ``(bare name, location, kind)`` tuples."""
+    return [
+        (table.name, f"{file.location}:{table.line}", table.kind)
+        for file in scan_module(module).files
+        for table in file.tables
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -612,52 +313,93 @@ def _check_parse_errors(
 
 def _owning_module(target: str, all_modules: list[ModuleInfo]) -> ModuleInfo | None:
     """The application module a dotted import path belongs to, if any."""
-    best: ModuleInfo | None = None
-    for mod in all_modules:
-        if target == mod.package or target.startswith(mod.package + "."):
-            # Prefer the most specific (longest) package match.
-            if best is None or len(mod.package) > len(best.package):
-                best = mod
-    return best
+    return _owner(target, {module.package: module for module in all_modules})
 
 
-def _project_root(module: ModuleInfo) -> Path | None:
-    """The directory containing the top-level application package.
-
-    Ratchet-baseline locations must be relative to this directory, not
-    absolute — an absolute path like ``/home/alice/proj/...`` never matches
-    a teammate's checkout or a CI runner's (``/home/runner/...``), silently
-    reopening every grandfathered violation the moment the baseline is
-    regenerated on a different machine.
-
-    The module's own package is resolved and walked up, rather than the
-    top-level name: for a PEP 420 namespace root the first portion on
-    ``sys.path`` may be another installed distribution, not the project.
-    """
-    root = _package_dir(module.package)
-    if root is None:
-        return None
-    return root.parents[module.package.count(".")]
+def _owner(target: str, packages: Mapping[str, ModuleInfo]) -> ModuleInfo | None:
+    while target and target not in packages:
+        target = target.rpartition(".")[0]
+    return packages.get(target)
 
 
-def _portable_path(path: Path, module: ModuleInfo) -> str:
-    """*path* relative to the application's source root when resolvable."""
-    project_root = _project_root(module)
-    if project_root is not None:
-        try:
-            return path.relative_to(project_root).as_posix()
-        except ValueError:
-            pass
-    return str(path)
-
-
-def _location(record: ImportRecord, module: ModuleInfo) -> str:
-    return f"{_portable_path(record.source_file, module)}:{record.line}"
+def _crossings(
+    module: ModuleInfo, imports: Iterable[ImportRecord], all_modules: list[ModuleInfo]
+) -> Iterator[tuple[ImportRecord, ModuleInfo]]:
+    """The imports that name another application module, each with that module."""
+    packages = {other.package: other for other in all_modules}
+    for record in imports:
+        owner = _owner(record.target_module, packages)
+        if owner is not None and owner.package != module.package:
+            yield record, owner
 
 
 # ---------------------------------------------------------------------------
 # Rule implementations
 # ---------------------------------------------------------------------------
+
+
+def _check_parse_errors(module: ModuleInfo, unreadable: list[SourceFile]) -> list[Violation]:
+    """A file that cannot be read must surface as an ERROR, not be silently
+    skipped — a syntax/encoding error hides that file's imports from every
+    other rule, so verification could pass while blind to real violations."""
+    return [
+        _finding(
+            module,
+            rule="parse-error",
+            message=f"{file.location} {file.error}",
+            advice="No other rule saw its imports.",
+            subjects=["unreadable source"],
+            location=f"{file.location}:{file.error_line}" if file.error_line else file.location,
+            known=file.path.suffix == ".py",
+        )
+        for file in unreadable
+    ]
+
+
+def _private_access(module: ModuleInfo, owner: ModuleInfo, access: str) -> str:
+    return (
+        f"{module.name} {access}, reaching into {owner.name}'s private package. "
+        f"Cross-module access must go through {owner.name}'s public API."
+    )
+
+
+def _private_names(module: ModuleInfo, owner: ModuleInfo, names: str) -> str:
+    return _private_access(module, owner, f"imports {names} from {owner.name}")
+
+
+def _former_messages(
+    wording: Callable[[str], str],
+    name: str,
+    statement: list[str],
+    names: list[str],
+    arrange: Callable[[list[str], int], Iterable[tuple[str, ...]]],
+) -> Iterator[str]:
+    """What the list format may have said about *name*, the likeliest first.
+
+    It put all names of a statement in one message. They may have been split,
+    merged, reordered or added to since, so any selection of the *names* that
+    the file imports from the same module counts. Past six names, only the
+    whole list and the *statement* as it stands do.
+    """
+    yield wording(", ".join(names))
+    yield wording(", ".join(statement))
+    for size in range(1, len(names) + 1) if len(names) <= 6 else ():
+        for group in arrange(names, size):
+            if name in group:
+                yield wording(", ".join(group))
+
+
+def _public_alternative(owner: ModuleInfo) -> str:
+    """What to import from *owner* instead of something private."""
+    with shared_scan() as reader:
+        initializer = reader.initializer(owner.package)
+    if not initializer.exports:
+        return f"Add a public function to {initializer.location} and import that."
+    names = ", ".join(initializer.exports[:8]) + (", ..." if len(initializer.exports) > 8 else "")
+    return (
+        f"{owner.name} exposes {names}. If that is not enough, add a public function to "
+        f"{initializer.location}."
+    )
 
 
 def _check_no_internal_imports(
@@ -667,128 +409,73 @@ def _check_no_internal_imports(
 ) -> list[Violation]:
     """Rule 1: cannot import another module's private (``_``-prefixed) package."""
     violations: list[Violation] = []
-    for record in imports:
-        owner = _owning_module(record.target_module, all_modules)
-        if owner is None or owner.package == module.package:
-            continue
-        remainder = record.target_module[len(owner.package) + 1 :]
-        # Any ``_``-prefixed segment makes the whole path private, not just
-        # the first: ``owner.models._priv`` reaches into a private subpackage
+    crossings = list(_crossings(module, imports, all_modules))
+    names: dict[tuple[Path, str], list[str]] = defaultdict(list)
+    for record, owner in crossings:
+        names[record.source_file, owner.name] += _underscored(record)
+    for record, owner in crossings:
+        # Any private segment makes the whole path private, not just the
+        # first: ``owner.models._priv`` reaches into a private subpackage
         # exactly as ``owner._internal`` does.
-        if any(seg.startswith("_") for seg in remainder.split(".") if seg):
+        segments = record.target_module[len(owner.package) + 1 :].split(".")
+        if any(is_private(segment) for segment in segments):
             violations.append(
-                Violation(
+                _finding(
+                    module,
                     rule="no-internal-imports",
-                    message=(
-                        f"{module.name} imports {record.target_module!r}, reaching into "
-                        f"{owner.name}'s private package. Cross-module access must go "
-                        f"through {owner.name}'s public API."
-                    ),
-                    module=module.name,
-                    location=_location(record, module),
+                    message=_private_access(module, owner, f"imports {record.target_module!r}"),
+                    advice=_public_alternative(owner),
+                    subjects=[
+                        f"{owner.name}.{name}" for name in record.imported_names or segments[-1:]
+                    ],
+                    location=f"{record.location}:{record.line}",
+                    known=not record.from_own_package,
                 )
             )
             continue
         # The imported *names* carry the same convention as the path
-        # segments, and the check above never sees them: `from <owner-pkg>
-        # import <name>` (including the relative `from . import <name>`
-        # spelling from inside the owner's own root __init__) resolves
-        # target_module to the owner package itself, and `from
-        # <owner-pkg>.models import <name>` resolves it to a public
-        # submodule. Either way `<name>` may be the private part.
-        private_names = sorted(n for n in record.imported_names if n.startswith("_"))
-        if private_names:
-            violations.append(
-                Violation(
-                    rule="no-internal-imports",
-                    message=(
-                        f"{module.name} imports {', '.join(private_names)} from "
-                        f"{owner.name}, reaching into {owner.name}'s private package. "
-                        f"Cross-module access must go through {owner.name}'s public API."
-                    ),
-                    module=module.name,
-                    location=_location(record, module),
+        # segments: `from <owner-pkg> import <name>` resolves target_module to
+        # the owner package itself, and `from <owner-pkg>.models import <name>`
+        # to a public submodule. Either way `<name>` may be the private part.
+        wording = partial(_private_names, module, owner)
+        for name, line in zip(record.imported_names, record.name_lines, strict=True):
+            if is_private(name):
+                violations.append(
+                    _finding(
+                        module,
+                        rule="no-internal-imports",
+                        message=wording(name),
+                        advice=_public_alternative(owner),
+                        former=partial(
+                            _former_messages,
+                            wording,
+                            name,
+                            _underscored(record),
+                            sorted(names[record.source_file, owner.name]),
+                            itertools.combinations,
+                        ),
+                        subjects=[f"{owner.name}.{name}"],
+                        location=f"{record.location}:{line}",
+                    )
                 )
-            )
     return violations
 
 
-class _NameUsageCollector(ast.NodeVisitor):
-    """Separate names used in *runtime* positions from those in annotations.
-
-    A name appearing only in a type annotation (``x: PaymentStatus``) — or
-    imported but unused — is a *type* import. A name loaded at runtime (raised,
-    compared, instantiated, ``Status.PAID``) is a runtime value. Rule 4 should
-    flag the former and leave the latter alone.
-    """
-
-    def __init__(self) -> None:
-        self.runtime_names: set[str] = set()
-        self._tc_aliases: set[str] = {"TYPE_CHECKING"}
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        # Track TYPE_CHECKING aliases so visit_If recognizes guarded blocks.
-        self._tc_aliases.update(_type_checking_aliases(node))
-
-    def visit_If(self, node: ast.If) -> None:
-        # Code inside ``if TYPE_CHECKING:`` never executes, so names
-        # referenced there are NOT runtime uses — counting them would let an
-        # unrelated guarded reference exempt a real annotation-only import
-        # from rule 4. The else-branch is runtime code.
-        if _is_type_checking(node.test, self._tc_aliases):
-            for child in node.orelse:
-                self.visit(child)
-            return
-        self.generic_visit(node)
-
-    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        # Argument/return annotations are NOT runtime uses — skip them so an
-        # annotation-only type still gets flagged. Everything else is runtime.
-        for decorator in node.decorator_list:
-            self.visit(decorator)
-        args = node.args
-        for default in (*args.defaults, *args.kw_defaults):
-            if default is not None:
-                self.visit(default)
-        for stmt in node.body:
-            self.visit(stmt)
-
-    visit_FunctionDef = _visit_function
-    visit_AsyncFunctionDef = _visit_function
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        # The annotation is a type position; the assigned value (if any) is runtime.
-        if node.value is not None:
-            self.visit(node.value)
-
-    def visit_Name(self, node: ast.Name) -> None:
-        if isinstance(node.ctx, ast.Load):
-            self.runtime_names.add(node.id)
+def _underscored(record: ImportRecord) -> list[str]:
+    return sorted(name for name in record.imported_names if name.startswith("_"))
 
 
-def _runtime_loaded_names_by_file(module: ModuleInfo) -> dict[Path, set[str]]:
-    """Names each file in the module loads at runtime, outside type-annotation
-    positions — keyed per file, not aggregated across the whole module.
+def _shared_type(module: ModuleInfo, owner: ModuleInfo, contracts_module: str, names: str) -> str:
+    return (
+        f"{module.name} imports type(s) {names} from {owner.name}. Shared types must live in "
+        f"the {contracts_module!r} module so modules depend on contracts, not each other's "
+        f"internals."
+    )
 
-    Rule 4 must check a candidate import against runtime usage in the *same
-    file* that imports it. Aggregating across the module would let an unrelated
-    file's runtime use of a same-named local binding falsely exempt a real
-    annotation-only import elsewhere in the module.
-    """
-    root = _package_dir(module.package)
-    if root is None:
-        return {}
-    names_by_file: dict[Path, set[str]] = {}
-    for path in sorted(root.rglob("*.py")):
-        try:
-            tree = _parse_source(path)
-        except SyntaxError:
-            continue
-        # Fresh collector per file: TYPE_CHECKING aliases are file-scoped.
-        collector = _NameUsageCollector()
-        collector.visit(tree)
-        names_by_file[path] = collector.runtime_names
-    return names_by_file
+
+def _contracts_alternative(name: str, owner: ModuleInfo, contracts_module: str) -> str:
+    contracts = f"{owner.package.rpartition('.')[0]}.{contracts_module}".lstrip(".")
+    return f"Move {name} there and write `from {contracts} import {name}`."
 
 
 def _check_uses_contracts_module(
@@ -806,23 +493,23 @@ def _check_uses_contracts_module(
     only in annotations, or is imported but unused. A name raised, compared, or
     instantiated is a runtime value, not a shared type, and is left alone.
 
-    Runtime usage is matched against the *locally-bound* name (``asname or
-    name``) so aliased imports are classified by the name the file actually
-    uses. Wildcard imports cannot be resolved to specific names, so the
+    Runtime usage is matched per file, against the *locally-bound* name
+    (``asname or name``), so an aliased import is classified by the name the
+    file actually uses and an unrelated file's use of the same name exempts
+    nothing. Wildcard imports cannot be resolved to specific names, so the
     ``import *`` itself is flagged.
     """
     violations: list[Violation] = []
-    # Computed lazily on first candidate, keyed per file (not aggregated
-    # across the module) so runtime usage is checked against the file that
-    # actually imports the candidate.
-    names_by_file: dict[Path, set[str]] | None = None
-    for record in imports:
-        owner = _owning_module(record.target_module, all_modules)
-        if owner is None or owner.package == module.package or owner.name == contracts_module:
+    statements: list[tuple[ModuleInfo, ImportRecord, list[tuple[str, int]]]] = []
+    names: dict[tuple[Path, str], list[str]] = defaultdict(list)
+    runtime_names = {file.path: file.runtime_names for file in scan_module(module).files}
+    for record, owner in _crossings(module, imports, all_modules):
+        if owner.name == contracts_module:
             continue
         if "*" in record.imported_names:
             violations.append(
-                Violation(
+                _finding(
+                    module,
                     rule="use-contracts",
                     message=(
                         f"{module.name} imports * from {owner.name}. Wildcard "
@@ -830,35 +517,95 @@ def _check_uses_contracts_module(
                         f"explicitly, with shared types coming from the "
                         f"{contracts_module!r} module."
                     ),
-                    module=module.name,
-                    location=_location(record, module),
+                    subjects=[f"{owner.name}.*"],
+                    location=f"{record.location}:{record.line}",
                 )
             )
             continue
-        pairs = (
-            list(zip(record.imported_names, record.local_names, strict=True))
-            if len(record.local_names) == len(record.imported_names)
-            else [(n, n) for n in record.imported_names]
-        )
-        candidates = [(orig, local) for orig, local in pairs if orig[:1].isupper()]
-        if not candidates:
-            continue
-        if names_by_file is None:
-            names_by_file = _runtime_loaded_names_by_file(module)
-        runtime_names = names_by_file.get(record.source_file, set())
-        type_names = [orig for orig, local in candidates if local not in runtime_names]
-        if type_names:
+        used = runtime_names.get(record.source_file, set())
+        types = [
+            (name, line)
+            for name, local, line in zip(
+                record.imported_names, record.local_names, record.name_lines, strict=True
+            )
+            if name[:1].isupper() and local not in used
+        ]
+        statements.append((owner, record, types))
+        names[record.source_file, owner.name] += [name for name, _line in types]
+
+    for owner, record, types in statements:
+        wording = partial(_shared_type, module, owner, contracts_module)
+        for name, line in types:
             violations.append(
-                Violation(
+                _finding(
+                    module,
                     rule="use-contracts",
-                    message=(
-                        f"{module.name} imports type(s) {', '.join(type_names)} from "
-                        f"{owner.name}. Shared types must live in the "
-                        f"{contracts_module!r} module so modules depend on contracts, "
-                        f"not each other's internals."
+                    message=wording(name),
+                    advice=_contracts_alternative(name, owner, contracts_module),
+                    former=partial(
+                        _former_messages,
+                        wording,
+                        name,
+                        [other for other, _line in types],
+                        names[record.source_file, owner.name],
+                        itertools.permutations,
                     ),
-                    module=module.name,
-                    location=_location(record, module),
+                    subjects=[f"{owner.name}.{name}"],
+                    location=f"{record.location}:{line}",
+                )
+            )
+    return violations
+
+
+def _check_module_uses(
+    module: ModuleInfo,
+    files: list[SourceFile],
+    all_modules: list[ModuleInfo],
+    contracts_module: str,
+) -> list[Violation]:
+    """Rules 1 and 4 for names read off a module object, such as ``orders._orders``."""
+    violations: list[Violation] = []
+    packages = {other.package: other for other in all_modules}
+    for file in files:
+        types: dict[tuple[str, str], list[tuple[int, bool]]] = defaultdict(list)
+        for use in file.uses:
+            with shared_scan() as reader:
+                reached = reader.follow(use)
+            owner = _owner(reached[0], packages) if reached is not None else None
+            if reached is None or owner is None or owner.package == module.package:
+                continue
+            target, name = reached
+            path = f"{target}.{name}"
+            if name[:1].isupper() and owner.name != contracts_module:
+                types[path, owner.package].append((use.line, use.runtime))
+            # An import of the private path itself is reported where it stands.
+            if is_private(name) and not any(
+                f"{record.target_module}.".startswith(f"{path}.") for record in file.imports
+            ):
+                violations.append(
+                    _finding(
+                        module,
+                        rule="no-internal-imports",
+                        message=_private_access(module, owner, f"uses {path!r}"),
+                        advice=_public_alternative(owner),
+                        subjects=[f"{owner.name}.{name}"],
+                        location=f"{file.location}:{use.line}",
+                        known=False,
+                    )
+                )
+        for (path, package), uses in types.items():
+            if any(runtime for _line, runtime in uses):
+                continue
+            owner, name = packages[package], path.rpartition(".")[2]
+            violations.append(
+                _finding(
+                    module,
+                    rule="use-contracts",
+                    message=_shared_type(module, owner, contracts_module, name),
+                    advice=_contracts_alternative(name, owner, contracts_module),
+                    subjects=[f"{owner.name}.{name}"],
+                    location=f"{file.location}:{uses[0][0]}",
+                    known=False,
                 )
             )
     return violations
@@ -875,35 +622,56 @@ def _check_declared_dependencies(
     The rule only applies when the manifest *declared* the field. The separate
     ``dependencies_declared`` flag keeps the public dependency tuple iterable
     while preserving omitted versus explicit-empty semantics.
-
-    The violation message deliberately does NOT embed the module's current
-    declared_dependencies list: the ratchet baseline hashes the message, so
-    embedding module-wide state would reopen every grandfathered rule-3
-    violation whenever any one dependency is added.
     """
     from modulith.manifest import get_manifest
 
     manifest = get_manifest(module.package)
     if manifest is None or not manifest.dependencies_declared:
         return []
+    allowed = {*manifest.declared_dependencies, contracts_module}
+    return [
+        _finding(
+            module,
+            rule="undeclared-dependency",
+            message=(
+                f"{module.name} imports from {owner.name}, which is not in its "
+                f"declared_dependencies. Add {owner.name!r} to the manifest or "
+                f"remove the import."
+            ),
+            subjects=[owner.name],
+            location=f"{record.location}:{record.line}",
+        )
+        for record, owner in _crossings(module, imports, all_modules)
+        if owner.name not in allowed
+    ]
 
-    allowed = set(manifest.declared_dependencies) | {contracts_module}
+
+def _check_unknown_dependencies(all_modules: list[ModuleInfo]) -> list[Violation]:
+    """A declared dependency that names no module permits nothing: a typo, or a
+    module that was renamed since."""
+    from modulith.manifest import get_manifest
+
+    names = {module.name for module in all_modules} | {_configured_contracts_module()}
     violations: list[Violation] = []
-    for record in imports:
-        owner = _owning_module(record.target_module, all_modules)
-        if owner is None or owner.package == module.package:
-            continue
-        if owner.name not in allowed:
+    for module in all_modules:
+        manifest = get_manifest(module.package)
+        for name in manifest.declared_dependencies if manifest is not None else ():
+            if name in names:
+                continue
+            close = difflib.get_close_matches(name, names, n=1)
+            advice = f"Did you mean {close[0]!r}?" if close else "Correct it or remove it."
             violations.append(
-                Violation(
+                _finding(
+                    module,
                     rule="undeclared-dependency",
                     message=(
-                        f"{module.name} imports from {owner.name}, which is not in its "
-                        f"declared_dependencies. Add {owner.name!r} to the manifest or "
-                        f"remove the import."
+                        f"{module.name} lists {name!r} in declared_dependencies, but no "
+                        f"module has that name."
                     ),
-                    module=module.name,
-                    location=_location(record, module),
+                    advice=advice,
+                    subjects=[f"{name} (no such module)"],
+                    severity=ViolationSeverity.WARNING,
+                    known=False,
                 )
             )
     return violations
@@ -922,271 +690,23 @@ def _check_own_process_imports(
     apart. A warning, since the process topology still works; type-only
     imports load nothing and are not flagged.
     """
-    violations: list[Violation] = []
-    for record in imports:
-        owner = _owning_module(record.target_module, all_modules)
-        if (
-            record.type_only
-            or owner is None
-            or owner.package == module.package
-            or owner.name not in own_process
-        ):
-            continue
-        violations.append(
-            Violation(
-                rule="own-process-import",
-                message=(
-                    f"{module.name} imports {record.target_module!r}, but {owner.name} runs "
-                    f"in a process of its own (own_process): the import loads "
-                    f"{owner.name}'s code into {module.name}'s process too. Share the "
-                    f"events through the contracts module instead."
-                ),
-                module=module.name,
-                severity=ViolationSeverity.WARNING,
-                location=_location(record, module),
-            )
+    return [
+        _finding(
+            module,
+            rule="own-process-import",
+            message=(
+                f"{module.name} imports {record.target_module!r}, but {owner.name} runs "
+                f"in a process of its own (own_process): the import loads "
+                f"{owner.name}'s code into {module.name}'s process too. Share the "
+                f"events through the contracts module instead."
+            ),
+            subjects=[owner.name],
+            severity=ViolationSeverity.WARNING,
+            location=f"{record.location}:{record.line}",
         )
-    return violations
-
-
-# ---------------------------------------------------------------------------
-# Rule 5: data ownership (best-effort)
-# ---------------------------------------------------------------------------
-
-
-_SQLALCHEMY_TABLE_SYMBOLS = frozenset({"Table", "ForeignKey", "ForeignKeyConstraint"})
-_SQLALCHEMY_TABLE_MODULES = frozenset({"schema", "sql"})
-
-
-def _dotted_ast_name(node: ast.expr) -> list[str] | None:
-    if isinstance(node, ast.Name):
-        return [node.id]
-    if isinstance(node, ast.Attribute):
-        prefix = _dotted_ast_name(node.value)
-        return [*prefix, node.attr] if prefix is not None else None
-    return None
-
-
-def _literal_strings(node: ast.expr | None) -> list[str]:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [node.value]
-    if isinstance(node, ast.List | ast.Tuple | ast.Set):
-        return [value for element in node.elts for value in _literal_strings(element)]
-    return []
-
-
-class _TableRefCollector(ast.NodeVisitor):
-    def __init__(self) -> None:
-        self.refs: list[tuple[str, int, str]] = []
-        self.module_aliases: dict[str, str] = {}
-        self.symbol_aliases: dict[str, str] = {}
-
-    def visit_Import(self, node: ast.Import) -> None:
-        for alias in node.names:
-            if alias.name == "sqlalchemy" or alias.name.startswith("sqlalchemy."):
-                local_name = alias.asname or alias.name.split(".", 1)[0]
-                imported_module = alias.name if alias.asname else "sqlalchemy"
-                self.module_aliases[local_name] = imported_module
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        if (
-            node.level
-            or not node.module
-            or not (node.module == "sqlalchemy" or node.module.startswith("sqlalchemy."))
-        ):
-            return
-        for alias in node.names:
-            if alias.name in _SQLALCHEMY_TABLE_SYMBOLS:
-                self.symbol_aliases[alias.asname or alias.name] = alias.name
-            elif node.module == "sqlalchemy" and alias.name in _SQLALCHEMY_TABLE_MODULES:
-                self.module_aliases[alias.asname or alias.name] = f"sqlalchemy.{alias.name}"
-
-    def _resolved_symbol(self, node: ast.expr) -> str | None:
-        parts = _dotted_ast_name(node)
-        if not parts:
-            return None
-        if len(parts) == 1:
-            return self.symbol_aliases.get(parts[0])
-        imported_module = self.module_aliases.get(parts[0])
-        if imported_module is None:
-            return None
-        resolved = ".".join((imported_module, *parts[1:]))
-        symbol = resolved.rsplit(".", 1)[-1]
-        return symbol if symbol in _SQLALCHEMY_TABLE_SYMBOLS else None
-
-    @staticmethod
-    def _argument(node: ast.Call, index: int, keyword: str) -> ast.expr | None:
-        if len(node.args) > index:
-            return node.args[index]
-        return next((item.value for item in node.keywords if item.arg == keyword), None)
-
-    def _append(self, table: str, node: ast.Call | ast.Assign | ast.AnnAssign, kind: str) -> None:
-        self.refs.append((table, node.lineno, kind))
-
-    def visit_Call(self, node: ast.Call) -> None:
-        symbol = self._resolved_symbol(node.func)
-        if symbol == "Table":
-            for table in _literal_strings(self._argument(node, 0, "name")):
-                self._append(table, node, "define")
-        elif symbol == "ForeignKey":
-            for target in _literal_strings(self._argument(node, 0, "column")):
-                parts = target.split(".")
-                if len(parts) >= 2:
-                    self._append(parts[-2], node, "reference")
-        elif symbol == "ForeignKeyConstraint":
-            for target in _literal_strings(self._argument(node, 1, "refcolumns")):
-                parts = target.split(".")
-                if len(parts) >= 2:
-                    self._append(parts[-2], node, "reference")
-        self.generic_visit(node)
-
-    def visit_Assign(self, node: ast.Assign) -> None:
-        if any(
-            isinstance(target, ast.Name) and target.id == "__tablename__" for target in node.targets
-        ):
-            for table in _literal_strings(node.value):
-                self._append(table, node, "define")
-        self.generic_visit(node)
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        if isinstance(node.target, ast.Name) and node.target.id == "__tablename__":
-            for table in _literal_strings(node.value):
-                self._append(table, node, "define")
-        self.generic_visit(node)
-
-
-def _table_refs_from_tree(tree: ast.Module) -> list[tuple[str, int, str]]:
-    """Return table references as ``(name, line, kind)`` without importing source."""
-    collector = _TableRefCollector()
-    collector.visit(tree)
-    return collector.refs
-
-
-def _collect_table_refs(module: ModuleInfo) -> list[tuple[str, str, str]]:
-    """Return best-effort SQLAlchemy references as ``(name, location, kind)`` tuples."""
-    root = _package_dir(module.package)
-    if root is None:
-        return []
-    refs: list[tuple[str, str, str]] = []
-    for path in sorted(root.rglob("*.py")):
-        try:
-            tree = _parse_source(path)
-        except SyntaxError:
-            continue
-        portable_path: str | None = None
-        for table, line, kind in _table_refs_from_tree(tree):
-            if portable_path is None:
-                portable_path = _portable_path(path, module)
-            refs.append((table, f"{portable_path}:{line}", kind))
-    return refs
-
-
-def _table_owners(all_modules: list[ModuleInfo]) -> dict[str, set[str]]:
-    """Table name -> set of module names declaring ownership via manifest.
-
-    Two manifests claiming the same table is a manifest-authoring conflict
-    that must be surfaced, not silently resolved last-write-wins — hence a
-    *set* of claimants per table rather than a single owner.
-    """
-    from modulith.manifest import all_manifests
-
-    owners_of: dict[str, set[str]] = {}
-    pkg_to_name = {m.package: m.name for m in all_modules}
-    for pkg, manifest in all_manifests().items():
-        owner_name = pkg_to_name.get(pkg, pkg.rsplit(".", 1)[-1])
-        for table in manifest.owns_tables:
-            owners_of.setdefault(table, set()).add(owner_name)
-    return owners_of
-
-
-def _check_data_ownership(
-    module: ModuleInfo,
-    all_modules: list[ModuleInfo],
-) -> list[Violation]:
-    """Rule 5: flag references to tables owned by another module (warning).
-
-    A module that co-declared ownership of a conflicted table is never
-    flagged for referencing it; the conflict itself is reported instead.
-
-    A module that declares a non-empty ``owns_tables`` is also held to it: any
-    table it *defines* but does not list is flagged, so the manifest stays a
-    complete inventory of the module's data. Modules with an empty
-    ``owns_tables`` opted out and get no such warning.
-    """
-    from modulith.manifest import get_manifest
-
-    owners_of = _table_owners(all_modules)
-    if not owners_of:
-        # No manifest anywhere declares owns_tables, so neither check can fire.
-        return []
-
-    violations: list[Violation] = []
-    for table, claimants in sorted(owners_of.items()):
-        if len(claimants) > 1 and module.name in claimants:
-            names = ", ".join(sorted(claimants))
-            violations.append(
-                Violation(
-                    rule="data-ownership",
-                    message=(
-                        f"table {table!r} is declared in owns_tables by multiple "
-                        f"modules: {names}. Exactly one module may own a table — "
-                        f"resolve the manifest conflict."
-                    ),
-                    module=module.name,
-                    severity=ViolationSeverity.WARNING,
-                )
-            )
-
-    manifest = get_manifest(module.package)
-    declared: frozenset[str] = (
-        frozenset(manifest.owns_tables) if manifest is not None else frozenset()
-    )
-
-    for table, location, kind in _collect_table_refs(module):
-        if declared and kind == "define" and table not in declared:
-            violations.append(
-                Violation(
-                    rule="data-ownership",
-                    message=(
-                        f"{module.name} defines table {table!r} but does not declare it "
-                        f"in owns_tables. Declare it or move it to its owning module."
-                    ),
-                    module=module.name,
-                    severity=ViolationSeverity.WARNING,
-                    location=location,
-                )
-            )
-        owners = owners_of.get(table)
-        if owners is None or module.name in owners:
-            continue
-        owner_text = " and ".join(sorted(owners))
-        if kind == "define":
-            message = (
-                f"{module.name} defines table {table!r}, which is already owned by "
-                f"{owner_text}'s manifest. Rename or remove the duplicate definition, "
-                f"or coordinate ownership between the modules."
-            )
-        else:
-            message = (
-                f"{module.name} references table {table!r}, owned by {owner_text}. "
-                f"Access another module's data through its events or public API "
-                f"(best-effort static check)."
-            )
-        violations.append(
-            Violation(
-                rule="data-ownership",
-                message=message,
-                module=module.name,
-                severity=ViolationSeverity.WARNING,
-                location=location,
-            )
-        )
-    return violations
-
-
-# ---------------------------------------------------------------------------
-# Rule 6: contracts is an import sink
-# ---------------------------------------------------------------------------
+        for record, owner in _crossings(module, imports, all_modules)
+        if not record.type_only and owner.name in own_process
+    ]
 
 
 def _check_contracts_is_sink(
@@ -1207,29 +727,224 @@ def _check_contracts_is_sink(
     """
     if module.name != contracts_module:
         return []
+    return [
+        _finding(
+            module,
+            rule="contracts-is-sink",
+            message=(
+                f"{contracts_module} imports from {owner.name}. The contracts "
+                f"module is a dependency sink: any module may import from it, "
+                f"but it may not import from application modules — move the "
+                f"shared code into {contracts_module!r} or invert the dependency."
+            ),
+            subjects=[owner.name],
+            location=f"{record.location}:{record.line}",
+        )
+        for record, owner in _crossings(module, imports, all_modules)
+    ]
+
+
+def _check_missing_initializers(all_modules: list[ModuleInfo]) -> list[Violation]:
+    """A directory beside the modules that Python imports but discovery skips.
+
+    Without an ``__init__.py`` it is no module, so no rule covers it.
+    """
+    known = {module.package for module in all_modules}
+    parents = {package.rpartition(".")[0] for package in known}
+    application = parents.pop() if len(parents) == 1 else ""
+    root = _find_package_dir(application) if application else None
+    if root is None:
+        return []
+    return [
+        _finding(
+            ModuleInfo(name=child.name, package=f"{application}.{child.name}"),
+            rule="missing-init",
+            message=(
+                f"{child.name} holds Python files but no __init__.py, so it is not a module "
+                f"and no rule checks it. Add an empty __init__.py, or start the directory's "
+                f"name with an underscore if it is not meant to be a module."
+            ),
+            subjects=["no __init__.py"],
+            severity=ViolationSeverity.WARNING,
+            location=child.relative_to(root.parents[application.count(".")]).as_posix(),
+            known=False,
+        )
+        for child in sorted(root.iterdir())
+        if child.name.isidentifier()
+        and not child.name.startswith("_")
+        and child.name not in NON_APPLICATION_DIRS
+        and f"{application}.{child.name}" not in known
+        and child.is_dir()
+        and not os.path.exists(child / "__init__.py")
+        and any(child.glob("[!.]*.py"))
+        and not holds_tests(child)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Rule 5: data ownership (best-effort)
+# ---------------------------------------------------------------------------
+
+
+class TableClaim(NamedTuple):
+    """One ``owns_tables`` entry: ``items``, or ``orders.items`` with its schema."""
+
+    module: str
+    entry: str
+
+    # The schemas the entry stands for; None for any. An entry without a schema
+    # takes the ones its module defines the table with, so two modules can each
+    # own an ``items`` table in a schema of their own.
+    schemas: frozenset[str | None] | None
+
+    def covers(self, table: TableRef) -> bool:
+        """Whether *table*, named in another module, is certainly the claimed one."""
+        return self.entry.rpartition(".")[2] == table.name and (
+            self.schemas is None or table.schema in self.schemas
+        )
+
+    def clashes(self, other: TableClaim) -> bool:
+        if self.entry.rpartition(".")[2] != other.entry.rpartition(".")[2]:
+            return False
+        if self.schemas is None or other.schemas is None:
+            return None in (self.schemas or {None}) and None in (other.schemas or {None})
+        return bool((self.schemas & other.schemas) - {None})
+
+
+def table_claims(all_modules: list[ModuleInfo]) -> list[TableClaim]:
+    """Every manifest's ``owns_tables`` entries.
+
+    Two manifests claiming the same table is a manifest-authoring conflict
+    that must be surfaced, not silently resolved last-write-wins — hence all
+    claims rather than a single owner per table.
+    """
+    from modulith.manifest import all_manifests
+
+    modules = {module.package: module for module in all_modules}
+    claims: list[TableClaim] = []
+    for package, manifest in all_manifests().items():
+        module = modules.get(package)
+        defined: dict[str, set[str | None]] = defaultdict(set)
+        for file in scan_module(module).files if module and manifest.owns_tables else ():
+            for table in file.tables:
+                if table.kind == "define" and table.schema is not None:
+                    defined[table.name] |= {None, table.schema}
+        for entry in manifest.owns_tables:
+            schema, _dot, name = entry.rpartition(".")
+            schemas = {schema} if schema else defined.get(name)
+            claims.append(
+                TableClaim(
+                    module.name if module else package.rsplit(".", 1)[-1],
+                    entry,
+                    None if schemas is None else frozenset(schemas),
+                )
+            )
+    return claims
+
+
+def _check_data_ownership(
+    module: ModuleInfo,
+    all_modules: list[ModuleInfo],
+) -> list[Violation]:
+    """Rule 5: flag references to tables owned by another module (warning).
+
+    A module that co-declared ownership of a conflicted table is never
+    flagged for referencing it; the conflict itself is reported instead.
+
+    A module that declares a non-empty ``owns_tables`` is also held to it: any
+    table it *defines* but does not list is flagged, so the manifest stays a
+    complete inventory of the module's data. Modules with an empty
+    ``owns_tables`` opted out and get no such warning.
+    """
+    claims = table_claims(all_modules)
+    if not claims:
+        # No manifest anywhere declares owns_tables, so neither check can fire.
+        return []
+
     violations: list[Violation] = []
-    for record in imports:
-        owner = _owning_module(record.target_module, all_modules)
-        if owner is None or owner.package == module.package:
-            continue
+
+    def warn(
+        message: str,
+        subject: str,
+        location: str | None = None,
+        *,
+        former: str | None = None,
+        known: bool = True,
+    ) -> None:
         violations.append(
-            Violation(
-                rule="contracts-is-sink",
-                message=(
-                    f"{contracts_module} imports from {owner.name}. The contracts "
-                    f"module is a dependency sink: any module may import from it, "
-                    f"but it may not import from application modules — move the "
-                    f"shared code into {contracts_module!r} or invert the dependency."
-                ),
-                module=module.name,
-                location=_location(record, module),
+            _finding(
+                module,
+                rule="data-ownership",
+                message=message,
+                subjects=[subject],
+                severity=ViolationSeverity.WARNING,
+                location=location,
+                former=None if former is None else lambda: [former],
+                known=known,
             )
         )
+
+    own = [claim for claim in claims if claim.module == module.name]
+    for claim in sorted(own, key=lambda claim: claim.entry):
+        rivals = {c.module: c.entry for c in claims if c.module != module.name and claim.clashes(c)}
+        if rivals:
+            names = ", ".join(sorted({module.name, *rivals}))
+            message = (
+                f"table {claim.entry!r} is declared in owns_tables by multiple "
+                f"modules: {names}. Exactly one module may own a table — "
+                f"resolve the manifest conflict."
+            )
+            known = claim.entry in rivals.values()
+            warn(message, f"{claim.entry} (also declared by {names})", known=known)
+
+    for file in scan_module(module).files:
+        for table in file.tables:
+            location = f"{file.location}:{table.line}"
+            label = f"{table.schema}.{table.name}" if table.schema else table.name
+            listed = [c for c in own if c.entry.rpartition(".")[2] == table.name]
+            if (
+                own
+                and table.kind == "define"
+                and not any(c.covers(table) or table.schema is None for c in listed)
+            ):
+                text = (
+                    f"{module.name} defines table {{!r}} but does not declare it "
+                    f"in owns_tables. Declare it or move it to its owning module."
+                )
+                warn(
+                    text.format(label),
+                    f"{label} (undeclared)",
+                    location,
+                    former=text.format(table.name),
+                )
+            owners = [claim for claim in claims if claim.covers(table)]
+            if not owners or any(claim.module == module.name for claim in owners):
+                continue
+            owner_text = " and ".join(sorted({claim.module for claim in owners}))
+            if table.kind == "define":
+                text = (
+                    f"{module.name} defines table {{!r}}, which is already owned by "
+                    f"{owner_text}'s manifest. Rename or remove the duplicate definition, "
+                    f"or coordinate ownership between the modules."
+                )
+            else:
+                text = (
+                    f"{module.name} references table {{!r}}, owned by {owner_text}. "
+                    f"Access another module's data through its events or public API "
+                    f"(best-effort static check)."
+                )
+            warn(
+                text.format(label),
+                f"{table.name} of {owner_text}",
+                location,
+                former=text.format(table.name),
+                known=any(claim.entry == table.name for claim in owners),
+            )
     return violations
 
 
 # ---------------------------------------------------------------------------
-# Cycle detection (Rule 2) — Tarjan's strongly connected components
+# Collecting every rule
 # ---------------------------------------------------------------------------
 
 
@@ -1241,104 +956,183 @@ def collect_violations(
     The single collection point for ``modulith verify``, ``modulith doctor`` and
     the strict_boundaries bootstrap. Violations of a rule named in
     ``[tool.modulith.verify].disabled_rules`` are dropped here, whichever plugin
-    emitted them; ``parse-error`` is never dropped.
+    emitted them, and so are violations on a line with an ignore comment for
+    their rule. ``parse-error`` cannot be disabled, only ignored line by line.
     """
+    with shared_scan():
+        disabled = _configured_disabled_rules() - {"parse-error"}
+        violations: list[Violation] = []
+        for module in modules:
+            for result in plugin_manager.hook.modulith_verify_module(
+                module=module, all_modules=modules
+            ):
+                violations.extend(result)
+        violations += detect_cycles(modules)
+        violations += _check_unknown_dependencies(modules)
+        violations += _check_missing_initializers(modules)
+        violations = [v for v in violations if v.rule not in disabled]
+
+        comments = _ignore_comments(modules)
+        kept = [v for v in violations if not _ignored(comments.get(v.location or "", ()), v.rule)]
+        if "unused-ignore" not in disabled:
+            kept += _check_unused_ignores(modules, disabled)
+        return kept
+
+
+def _ignore_comments(modules: list[ModuleInfo]) -> dict[str, list[Ignore]]:
+    """Every ignore comment by the ``path:line`` it applies to."""
+    comments: dict[str, list[Ignore]] = {}
+    for module in modules:
+        scan = scan_module(module)
+        for file in (*scan.files, *scan.unreadable):
+            for line, ignores in file.ignores.items():
+                # A plugin may report the absolute path instead of the portable one.
+                comments[f"{file.location}:{line}"] = ignores
+                comments[f"{file.path}:{line}"] = ignores
+    return comments
+
+
+def _ignored(comments: Iterable[Ignore], rule: str) -> bool:
+    """Whether a comment names *rule*; remembers that the comment was needed."""
+    matching = [comment for comment in comments if comment.rule == rule]
+    for comment in matching:
+        comment.used = True
+    return bool(matching)
+
+
+def _check_unused_ignores(modules: list[ModuleInfo], disabled: frozenset[str]) -> list[Violation]:
+    """An ignore comment that suppresses nothing: fixed code, or a wrong rule name."""
     violations: list[Violation] = []
     for module in modules:
-        for result in plugin_manager.hook.modulith_verify_module(
-            module=module, all_modules=modules
-        ):
-            violations.extend(result)
-    violations.extend(detect_cycles(modules))
-    disabled = _disabled_rules_from_config() - {"parse-error"}
-    return [v for v in violations if v.rule not in disabled]
+        scan = scan_module(module)
+        for file in (*scan.files, *scan.unreadable):
+            for line, ignores in sorted(file.ignores.items()):
+                for ignore in ignores:
+                    if ignore.used or ignore.line != line or ignore.rule in disabled:
+                        continue
+                    message = (
+                        f"`# modulith: ignore[{ignore.rule}]` suppresses nothing on this line."
+                        if ignore.rule
+                        else "`# modulith: ignore` without a rule name suppresses nothing."
+                    )
+                    close = difflib.get_close_matches(ignore.rule, RULE_NAMES, n=1, cutoff=0.8)
+                    if not ignore.rule:
+                        advice = "Name the rule: `# modulith: ignore[no-internal-imports]`."
+                    elif close and ignore.rule not in RULE_NAMES:
+                        advice = f"Did you mean {close[0]!r}?"
+                    else:
+                        advice = "Remove it."
+                    violations.append(
+                        _finding(
+                            module,
+                            rule="unused-ignore",
+                            message=message,
+                            advice=advice,
+                            subjects=[ignore.rule],
+                            severity=ViolationSeverity.WARNING,
+                            location=f"{file.location}:{line}",
+                            known=False,
+                        )
+                    )
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# Cycle detection (Rule 2)
+# ---------------------------------------------------------------------------
 
 
 def detect_cycles(all_modules: list[ModuleInfo]) -> list[Violation]:
     """Find cyclic dependencies in the module graph (one Violation per cycle)."""
-    names = {m.name for m in all_modules}
-    graph: dict[str, set[str]] = {m.name: set() for m in all_modules}
-    for mod in all_modules:
-        for record in _collect_imports(mod):
-            if record.type_only:
-                # TYPE_CHECKING-guarded imports impose no runtime dependency
-                # and are the sanctioned way to break a runtime cycle — no
-                # graph edge (they ARE still checked by rules 1, 3, 4).
-                continue
-            owner = _owning_module(record.target_module, all_modules)
-            if owner is not None and owner.name != mod.name and owner.name in names:
-                graph[mod.name].add(owner.name)
+    edges: dict[tuple[str, str], list[ImportRecord]] = defaultdict(list)
+    with shared_scan():
+        comments = _ignore_comments(all_modules)
+        for module in all_modules:
+            imports = [record for file in scan_module(module).files for record in file.imports]
+            for record, owner in _crossings(module, imports, all_modules):
+                # A type-only import imposes no runtime dependency and is the
+                # sanctioned way to break a runtime cycle (it IS still checked
+                # by rules 1, 3, 4).
+                if not record.type_only:
+                    edges[module.name, owner.name].append(record)
 
-    sccs = _tarjan_scc(graph)
-    violations: list[Violation] = []
-    for scc in sccs:
-        if len(scc) > 1:
-            members = ", ".join(sorted(scc))
-            violations.append(
-                Violation(
-                    rule="no-cyclic-dependency",
-                    message=(
-                        f"cyclic dependency among modules: {members}. The module "
-                        f"dependency graph must be acyclic — break the cycle by moving "
-                        f"shared types to contracts or inverting a dependency via events."
-                    ),
-                    module=sorted(scc)[0],
-                )
+    # An ignored import only counts as needed when it closes a cycle.
+    for source, target in _cyclic_edges(edges):
+        edges[source, target] = [
+            record
+            for record in edges[source, target]
+            if not _ignored(
+                comments.get(f"{record.location}:{record.line}", ()), "no-cyclic-dependency"
             )
+        ]
+    edges = {edge: records for edge, records in edges.items() if records}
+
+    formerly_seen = _cycles(
+        edge for edge, records in edges.items() if not all(r.from_own_package for r in records)
+    )
+    violations: list[Violation] = []
+    for members in _cycles(edges):
+        inside = sorted(edge for edge in edges if members.issuperset(edge))
+        listing = "".join(
+            f"\n      {source} -> {target}  ({edges[source, target][0].location}:"
+            f"{edges[source, target][0].line})"
+            for source, target in inside
+        )
+        known = next((cycle for cycle in formerly_seen if cycle <= members), None)
+        violations.append(
+            _Finding(
+                rule="no-cyclic-dependency",
+                message=_cycle_message(members) + listing,
+                module=min(members),
+                couplings=tuple(inside),
+                former=partial(_former_cycles, known, all_modules) if known is not None else None,
+            )
+        )
     return violations
 
 
-def _tarjan_scc(graph: dict[str, set[str]]) -> list[set[str]]:
-    """Tarjan's SCC algorithm (iterative to avoid recursion limits)."""
-    index_counter = 0
-    indices: dict[str, int] = {}
-    lowlink: dict[str, int] = {}
-    on_stack: set[str] = set()
-    stack: list[str] = []
-    result: list[set[str]] = []
+def _cycle_message(members: Iterable[str]) -> str:
+    return (
+        f"cyclic dependency among modules: {', '.join(sorted(members))}. The module "
+        f"dependency graph must be acyclic — break the cycle by moving "
+        f"shared types to contracts or inverting a dependency via events."
+    )
 
-    for start in graph:
-        if start in indices:
-            continue
-        # work stack of (node, iterator over successors)
-        work: list[tuple[str, list[str]]] = [(start, sorted(graph[start]))]
-        indices[start] = lowlink[start] = index_counter
-        index_counter += 1
-        stack.append(start)
-        on_stack.add(start)
 
-        while work:
-            node, successors = work[-1]
-            progressed = False
-            while successors:
-                succ = successors.pop(0)
-                if succ not in indices:
-                    indices[succ] = lowlink[succ] = index_counter
-                    index_counter += 1
-                    stack.append(succ)
-                    on_stack.add(succ)
-                    work.append((succ, sorted(graph[succ])))
-                    progressed = True
-                    break
-                if succ in on_stack:
-                    lowlink[node] = min(lowlink[node], indices[succ])
-            if progressed:
-                continue
-            # all successors processed — finalize this node
-            work.pop()
-            if work:
-                parent = work[-1][0]
-                lowlink[parent] = min(lowlink[parent], lowlink[node])
-            if lowlink[node] == indices[node]:
-                component: set[str] = set()
-                while True:
-                    w = stack.pop()
-                    on_stack.discard(w)
-                    component.add(w)
-                    if w == node:
-                        break
-                result.append(component)
-    return result
+def _former_cycles(members: set[str], all_modules: list[ModuleInfo]) -> Iterator[tuple[str, str]]:
+    """The cycles *members* may be left of: the same one, or one with up to two
+    more modules. List-format baselines hold only a hash of the member list."""
+    others = sorted({module.name for module in all_modules} - members)
+    for more in range(3):
+        for extra in itertools.combinations(others, more):
+            cycle = {*members, *extra}
+            yield min(cycle), _cycle_message(cycle)
+
+
+def _cyclic_edges(edges: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    edges = list(edges)
+    return [edge for cycle in _cycles(edges) for edge in edges if cycle.issuperset(edge)]
+
+
+def _cycles(edges: Iterable[tuple[str, str]]) -> list[set[str]]:
+    """Each group of modules that can all reach one another."""
+    targets: dict[str, set[str]] = defaultdict(set)
+    for source, target in edges:
+        targets[source].add(target)
+    reachable: dict[str, set[str]] = {}
+    for start in targets:
+        pending, seen = [start], set[str]()
+        while pending:
+            for target in targets.get(pending.pop(), ()):
+                if target not in seen:
+                    seen.add(target)
+                    pending.append(target)
+        reachable[start] = seen
+    cycles: list[set[str]] = []
+    for name in sorted(targets):
+        if name in reachable[name] and not any(name in cycle for cycle in cycles):
+            cycles.append({other for other in reachable[name] if name in reachable.get(other, ())})
+    return cycles
 
 
 # ---------------------------------------------------------------------------
@@ -1348,12 +1142,34 @@ def _tarjan_scc(graph: dict[str, set[str]]) -> list[set[str]]:
 
 @dataclass(frozen=True)
 class BaselineEntry:
-    """A grandfathered violation, identified by a stable hash."""
+    """A grandfathered violation.
+
+    ``subject`` identifies it; an entry of a list-format file, which earlier
+    versions wrote, has ``message_hash`` instead.
+    """
 
     rule: str
     module: str
     location: str  # source file only — line stripped, see _normalize_location
-    message_hash: str  # first 8 chars of sha256(message)
+    message_hash: str = ""  # first 8 chars of sha256(message)
+    subject: str = ""
+
+
+class Baseline(dict[BaselineEntry, int]):
+    """Grandfathered violations with their counts."""
+
+    # Read from a list-format file, which cannot tell what an entry was
+    # coupled to, nor hold what the versions that wrote it did not detect.
+    list_format = False
+
+
+class BaselineComparison(NamedTuple):
+    """The current violations against a baseline."""
+
+    new: list[Violation]
+    grandfathered: int
+    gone: int  # recorded violations that no longer occur
+    unrecordable: int  # accepted because the list format could not hold them
 
 
 def _normalize_location(location: str | None) -> str:
@@ -1362,7 +1178,6 @@ def _normalize_location(location: str | None) -> str:
     The exact line is presentation metadata, not identity: any unrelated
     edit above a grandfathered violation shifts its line, and a line-exact
     fingerprint would resurrect it as a "new" failing violation.
-    Identity therefore uses the file path only.
     """
     if not location:
         return ""
@@ -1372,61 +1187,63 @@ def _normalize_location(location: str | None) -> str:
     return location
 
 
-def _entry_for(violation: Violation) -> BaselineEntry:
-    digest = hashlib.sha256(violation.message.encode("utf-8")).hexdigest()[:8]
-    return BaselineEntry(
-        rule=violation.rule,
-        module=violation.module,
-        location=_normalize_location(violation.location),
-        message_hash=digest,
-    )
+def _message_hash(message: str) -> str:
+    return hashlib.sha256(message.encode("utf-8")).hexdigest()[:8]
 
 
-def load_baseline(path: Path) -> dict[BaselineEntry, int]:
-    """Read the baseline file; return grandfathered fingerprints with counts.
+_BASELINE_VERSION = 2
 
-    The ratchet is count-aware: each fingerprint maps to the
-    number of violations grandfathered under it, so a NEW violation that is
-    identical to a baselined one (same rule/module/file/message, different
-    line) still fails the build. Entries written by older versions carry no
-    ``count`` and read as an allowance of exactly one; duplicate fingerprints
-    in one file accumulate.
+
+def load_baseline(path: Path) -> Baseline:
+    """Read the baseline file; return grandfathered violations with counts.
+
+    Both formats are read: the current object with a ``version``, and the list
+    earlier versions wrote. List entries without a ``count`` read as an
+    allowance of exactly one, their ``file:line`` locations are normalized,
+    and duplicate entries accumulate.
 
     A corrupted or schema-mismatched file raises ConfigurationError naming
     the path and the regeneration command — never a raw JSONDecodeError or
-    KeyError traceback. Legacy entries carrying ``file:line``
-    locations are normalized on load so old baselines keep matching.
+    KeyError traceback.
     """
     from modulith.config import ConfigurationError
 
+    baseline = Baseline()
     if not path.exists():
-        return {}
+        return baseline
     hint = "regenerate it with `modulith verify --mode=ratchet --update-baseline`"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise ConfigurationError(f"baseline file {path} is not valid JSON ({exc}); {hint}") from exc
-    if not isinstance(data, list):
+    baseline.list_format = isinstance(data, list)
+    items = data
+    if isinstance(data, dict):
+        version = data.get("version")
+        if isinstance(version, int) and version > _BASELINE_VERSION:
+            raise ConfigurationError(
+                f"baseline file {path} has format version {version}, written by a newer "
+                f"modupy; upgrade modupy here, or {hint}"
+            )
+        items = data.get("violations")
+    if not isinstance(items, list):
         raise ConfigurationError(
             f"baseline file {path} must contain a JSON list of entries, "
             f"got {type(data).__name__}; {hint}"
         )
-    entries: dict[BaselineEntry, int] = {}
-    for item in data:
+    identity = "message_hash" if baseline.list_format else "subject"
+    for item in items:
         if not isinstance(item, dict):
             raise ConfigurationError(
                 f"baseline file {path} contains a non-object entry {item!r}; {hint}"
             )
         try:
-            rule = item["rule"]
-            module = item["module"]
-            location = item["location"]
-            message_hash = item["message_hash"]
+            fields = {key: item[key] for key in ("rule", "module", "location", identity)}
         except KeyError as exc:
             raise ConfigurationError(
                 f"baseline file {path} has an entry missing key {exc}; {hint}"
             ) from exc
-        if not all(isinstance(v, str) for v in (rule, module, location, message_hash)):
+        if not all(isinstance(value, str) for value in fields.values()):
             raise ConfigurationError(
                 f"baseline file {path} has an entry with non-string fields; {hint}"
             )
@@ -1436,59 +1253,154 @@ def load_baseline(path: Path) -> dict[BaselineEntry, int]:
                 f"baseline file {path} has an entry with an invalid count "
                 f"{count!r} (expected a positive integer); {hint}"
             )
-        entry = BaselineEntry(
-            rule=rule,
-            module=module,
-            location=_normalize_location(location),
-            message_hash=message_hash,
+        fields["location"] = _normalize_location(fields["location"])
+        entry = BaselineEntry(**fields)
+        baseline[entry] = baseline.get(entry, 0) + count
+    return baseline
+
+
+def compare_with_baseline(
+    violations: list[Violation], baseline: Mapping[BaselineEntry, int]
+) -> BaselineComparison:
+    """Split the current violations into grandfathered and new ones.
+
+    A built-in rule's violation is recognized by what it couples to what, and
+    by how many files do so: it may move to another file or line, but one more
+    file with the same coupling is new. A plugin's violation is recognized by
+    its message, each occurrence counted. A violation in a file the baseline
+    names takes its allowance before one elsewhere, so the one reported is the
+    one that was added.
+
+    A list-format baseline is matched by the message its writer gave each
+    statement. When none of the messages it may have had is recorded — some of
+    its names were fixed — a recorded violation of the same rule in the same
+    file that no longer occurs stands in for it.
+    """
+    list_format = isinstance(baseline, Baseline) and baseline.list_format
+    recorded: dict[tuple[str, str, str], list[BaselineEntry]] = defaultdict(list)
+    for entry in baseline:
+        recorded[entry.rule, entry.module, entry.message_hash or entry.subject].append(entry)
+    taken: dict[tuple[str, str, str], set[Hashable]] = defaultdict(set)
+
+    def keys(violation: Violation) -> list[tuple[str, str, str]]:
+        pairs: Iterable[tuple[str, str]] = [(violation.module, violation.message)]
+        if isinstance(violation, _Finding):
+            pairs = violation.couplings
+            if list_format:
+                pairs = violation.former() if violation.former is not None else ()
+        return [
+            (violation.rule, module, _message_hash(text) if list_format else text)
+            for module, text in pairs
+        ]
+
+    def admitted(index: int, key: tuple[str, str, str]) -> bool:
+        violation = violations[index]
+        place: Hashable = index
+        allowance = sum(baseline[entry] for entry in recorded.get(key, ()))
+        if isinstance(violation, _Finding):
+            place = _normalize_location(violation.location)
+            allowance = len(recorded.get(key, ()))
+        if place not in taken[key] and len(taken[key]) >= allowance:
+            return False
+        taken[key].add(place)
+        return True
+
+    candidates = [keys(violation) for violation in violations]
+
+    def moved(index: int) -> bool:
+        file = _normalize_location(violations[index].location)
+        return not any(
+            entry.location == file for key in candidates[index] for entry in recorded.get(key, ())
         )
-        entries[entry] = entries.get(entry, 0) + count
-    return entries
+
+    reported: dict[int, Violation] = {}
+    unrecordable = 0
+    for index in sorted(range(len(violations)), key=moved):
+        violation = violations[index]
+        if list_format:
+            if not candidates[index]:
+                unrecordable += 1
+            elif not any(admitted(index, key) for key in candidates[index]):
+                reported[index] = violation
+            continue
+        added = [key for key in candidates[index] if not admitted(index, key)]
+        if added:
+            if len(added) < len(candidates[index]):
+                names = ", ".join(f"{module} -> {subject}" for _rule, module, subject in added)
+                violation = replace(
+                    violation, message=f"{violation.message}\n      not in the baseline: {names}"
+                )
+            reported[index] = violation
+
+    if list_format:
+        spare = Counter[tuple[str, str]]()
+        for key, entries in recorded.items():
+            for entry in entries if not taken.get(key) else ():
+                spare[entry.rule, entry.location] += baseline[entry]
+        stood_in = set()
+        for index, violation in sorted(reported.items()):
+            file = _normalize_location(violation.location)
+            if not isinstance(violation, _Finding) or not file:
+                continue
+            statement = (file, candidates[index][0])
+            if statement not in stood_in and spare[violation.rule, file] > 0:
+                spare[violation.rule, file] -= 1
+                stood_in.add(statement)
+            if statement in stood_in:
+                del reported[index]
+        gone = spare.total()
+    else:
+        gone = sum(
+            max(0, sum(baseline[entry] for entry in entries) - len(taken.get(key, ())))
+            for key, entries in recorded.items()
+        )
+    return BaselineComparison(
+        new=[reported[index] for index in sorted(reported)],
+        grandfathered=len(violations) - len(reported) - unrecordable,
+        gone=gone,
+        unrecordable=unrecordable,
+    )
 
 
 def filter_against_baseline(
     violations: list[Violation],
     baseline: Mapping[BaselineEntry, int],
 ) -> list[Violation]:
-    """Return the violations beyond the baseline's per-fingerprint allowance.
+    """Return the violations beyond the baseline's allowance.
 
-    Each grandfathered fingerprint admits at most its baselined count; every
-    violation past that allowance is reported. Fewer violations
-    than baselined is an improvement and passes — the ratchet only tightens.
+    Fewer violations than baselined is an improvement and passes — the
+    ratchet only tightens.
     """
-    remaining = dict(baseline)
-    reported: list[Violation] = []
-    for v in violations:
-        entry = _entry_for(v)
-        if remaining.get(entry, 0) > 0:
-            remaining[entry] -= 1
-        else:
-            reported.append(v)
-    return reported
+    return compare_with_baseline(violations, baseline).new
 
 
 def write_baseline(path: Path, violations: list[Violation]) -> None:
-    """Write the current violation set as a new baseline (stable JSON).
-
-    One entry per fingerprint with its ``count``, so the
-    multiplicity of identical violations is part of the ratchet.
-    """
-    counts = Counter(_entry_for(v) for v in violations)
-    entries = sorted(
-        counts,
-        key=lambda e: (e.rule, e.module, e.location, e.message_hash),
-    )
-    payload = [
-        {
-            "rule": e.rule,
-            "module": e.module,
-            "location": e.location,
-            "message_hash": e.message_hash,
-            "count": counts[e],
-        }
-        for e in entries
-    ]
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    """Write the current violation set as a new baseline (stable JSON)."""
+    counts: Counter[BaselineEntry] = Counter()
+    for violation in violations:
+        location = _normalize_location(violation.location)
+        if isinstance(violation, _Finding):
+            for module, subject in violation.couplings:
+                counts[BaselineEntry(violation.rule, module, location, subject=subject)] = 1
+        else:
+            entry = BaselineEntry(
+                violation.rule, violation.module, location, subject=violation.message
+            )
+            counts[entry] += 1
+    payload = {
+        "version": _BASELINE_VERSION,
+        "violations": [
+            {
+                "rule": entry.rule,
+                "module": entry.module,
+                "subject": entry.subject,
+                "location": entry.location,
+                "count": counts[entry],
+            }
+            for entry in sorted(counts, key=lambda e: (e.rule, e.module, e.subject, e.location))
+        ],
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 __all__ = [

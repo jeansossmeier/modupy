@@ -89,7 +89,7 @@ modulith
     observability: None
     production:    False
 $ modulith verify
-✓ no boundary violations
+✓ no boundary violations (5 modules, 11 files)
 ```
 
 ## Run its tests

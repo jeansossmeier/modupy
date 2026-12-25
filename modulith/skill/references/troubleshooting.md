@@ -118,9 +118,9 @@ Every command except `init`, `add module`, `skill install`, `audit` and `migrate
 $ modulith verify
 
 payments:
-  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API.  (myapp/payments/__init__.py:4)
+  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API. orders exposes create_order, is_fulfilled, router. If that is not enough, add a public function to myapp/orders/__init__.py.  (myapp/payments/__init__.py:4)
 
-1 error(s), 0 warning(s)
+1 error(s), 0 warning(s) (4 modules, 6 files)
 ```
 
 It exits 1 on any `[ERROR]`. Fix the code at the location shown: use the other module's public function, or an event from the contracts module. Each rule and its fix is in [modules-and-contracts.md](modules-and-contracts.md). Do not silence a rule or widen the baseline to make a new violation pass; the baseline is for adopting existing code ([adopting-existing-code.md](adopting-existing-code.md)).
@@ -132,7 +132,7 @@ error: boundary violations detected with strict_boundaries=True:
   - [ERROR] payments: no-internal-imports: payments imports _orders from orders, ... (myapp/payments/__init__.py:4)
 ```
 
-- **Cause:** `strict_boundaries = true` (or `MODULITH_STRICT_BOUNDARIES=true`) stops the start on **any** violation, warnings included.
+- **Cause:** `strict_boundaries = true` (or `MODULITH_STRICT_BOUNDARIES=true`) stops the start on **any** violation, warnings included. What modupy 0.13.2 did not detect, such as `orders._orders` through a module object or `missing-init`, is logged as `boundary violations that do not stop the app from starting` instead.
 - **Where it appears:** `modulith run --topology processes`, `modulith dev --topology processes`, a single-process app at its first `bootstrap()` or `publish()`, and the commands `info`, `openapi`, `k8s-manifest`, `outbox ...` and `broker ...`.
 - **What still runs:** `modulith verify`, `doctor`, `docs`, `extract` and `migrate`. Single-process `modulith dev` only logs the violations.
 - **Fix:** run `modulith verify`, fix what it lists, start again. With warning-level violations use `modulith verify --fail-on-warnings`: plain `verify` exits 0 on warnings, while the boot refuses them.

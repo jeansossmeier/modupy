@@ -223,41 +223,47 @@ declare_module(
 $ modulith verify
 
 payments:
-  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API.  (myapp/payments/__init__.py:1)
+  [ERROR] no-internal-imports: payments imports _orders from orders, reaching into orders's private package. Cross-module access must go through orders's public API. orders exposes create_order, is_fulfilled, router. If that is not enough, add a public function to myapp/orders/__init__.py.  (myapp/payments/__init__.py:1)
 
-1 error(s), 0 warning(s)
+1 error(s), 0 warning(s) (4 modules, 6 files)
 ```
 
-Exit code 1 when any `[ERROR]` is reported, else 0. Warnings pass unless you add `--fail-on-warnings`. A clean run prints `✓ no boundary violations`. In a project with a `.modulith-baseline.json`, run `modulith verify --mode=ratchet` instead ([adopting-existing-code.md](adopting-existing-code.md)).
+Exit code 1 when any `[ERROR]` is reported, else 0. Warnings pass unless you add `--fail-on-warnings`. A clean run prints `✓ no boundary violations (4 modules, 6 files)`; read the counts, and what follows `not checked:` when it is there. A package without modules exits 1. In a project with a `.modulith-baseline.json`, run `modulith verify --mode=ratchet` instead ([adopting-existing-code.md](adopting-existing-code.md)).
 
 | Rule | Level | Fires when a module... |
 |---|---|---|
-| `no-internal-imports` | ERROR | imports a `_` name, or a path with a `_` segment, from another module |
+| `no-internal-imports` | ERROR | imports a `_` name, or a path with a `_` segment, from another module, or reads one off it (`orders._orders`) |
 | `use-contracts` | ERROR | imports a Capitalized name from another module and uses it only in annotations or not at all, or imports `*` from it |
-| `undeclared-dependency` | ERROR | has a manifest with `declared_dependencies` and imports a module not listed there |
+| `undeclared-dependency` | ERROR | has a manifest with `declared_dependencies` and imports a module not listed there; WARNING when it lists a name that is no module |
 | `contracts-is-sink` | ERROR | is the contracts package and imports any module |
 | `no-cyclic-dependency` | ERROR | is part of a loop of runtime imports between modules |
 | `data-ownership` | WARNING | defines or references a table another module's `owns_tables` lists, or defines one its own non-empty `owns_tables` omits |
 | `own-process-import` | WARNING | imports, at runtime, a module named in `[tool.modulith] own_process` |
-| `parse-error` | ERROR | contains a `.py` file that does not parse; cannot be disabled |
+| `parse-error` | ERROR | contains a `.py` file or directory that cannot be read or parsed; cannot be disabled |
+| `missing-init` | WARNING | is no module: a directory in the package that holds Python files and no `__init__.py`, so nothing checks it |
+| `unused-ignore` | WARNING | has a `# modulith: ignore[...]` comment that silences nothing |
 
 Messages and correct fixes:
 
-- **`no-internal-imports`**: `payments imports _orders from orders, reaching into orders's private package. ...` or `payments imports 'myapp.shipping._tracking', reaching into shipping's private package. ...`. Fix: use what the owner already exposes. If nothing fits, add a public function to the owner's `__init__.py` that returns the answer, not the private object, or get the data from an event.
-- **`use-contracts`**: `payments imports type(s) Shipment from shipping. Shared types must live in the 'contracts' module so modules depend on contracts, not each other's internals.` or `payments imports * from shipping. Wildcard cross-module imports hide which names are shared ...`. Fix: move the class into `myapp/contracts/` and import it from there in both modules; replace `*` with the names you use.
-- **`undeclared-dependency`**: `payments imports from shipping, which is not in its declared_dependencies. Add 'shipping' to the manifest or remove the import.` Fix: if the dependency is intended, add it to that module's manifest; otherwise remove the import and use an event.
+- **`no-internal-imports`**: `payments imports _orders from orders, reaching into orders's private package. ...` `payments imports 'myapp.shipping._tracking', reaching into shipping's private package. ...` or `payments uses 'myapp.orders._orders', reaching into ...`. The message goes on with what the owner exposes. Fix: use what the owner already exposes. If nothing fits, add a public function to the owner's `__init__.py` that returns the answer, not the private object, or get the data from an event.
+- **`use-contracts`**: `payments imports type(s) Shipment from shipping. Shared types must live in the 'contracts' module so modules depend on contracts, not each other's internals. Move Shipment there and write `from myapp.contracts import Shipment`.` or `payments imports * from shipping. Wildcard cross-module imports hide which names are shared ...`. Fix: move the class into `myapp/contracts/` and import it from there in both modules; replace `*` with the names you use.
+- **`undeclared-dependency`**: `payments imports from shipping, which is not in its declared_dependencies. Add 'shipping' to the manifest or remove the import.` Fix: if the dependency is intended, add it to that module's manifest; otherwise remove the import and use an event. `payments lists 'shiping' in declared_dependencies, but no module has that name. Did you mean 'shipping'?` is a typo or a module renamed since.
 - **`contracts-is-sink`**: `contracts imports from orders. The contracts module is a dependency sink: ...`. Fix: move the shared code into contracts, or delete the import. When the imported module imports contracts back, as every module that uses an event does, a runtime import never reaches this rule: discovery stops first with `error: module discovery recorded import failure(s):` and `cannot import name ... from partially initialized module ... (most likely due to a circular import)`.
-- **`no-cyclic-dependency`**: `cyclic dependency among modules: orders, shipping. The module dependency graph must be acyclic — break the cycle by moving shared types to contracts or inverting a dependency via events.` It has no file location and is listed under the first member by name. Fix: replace one direction of the loop with an event.
-- **`data-ownership`**: `payments references table 'orders_order', owned by orders. Access another module's data through its events or public API (best-effort static check).`, `payments defines table 'orders_order', which is already owned by orders's manifest. ...`, `orders defines table 'orders_audit' but does not declare it in owns_tables. Declare it or move it to its owning module.`, or `table 'x' is declared in owns_tables by multiple modules: ...`. Fix: drop the foreign key or copy of the table and keep a plain id column; list every table a module defines in its `owns_tables`. The rule sees only SQLAlchemy `Table("name", ...)`, `__tablename__ = "name"` and `ForeignKey("table.col")` literals, never raw SQL.
+- **`no-cyclic-dependency`**: `cyclic dependency among modules: orders, shipping. The module dependency graph must be acyclic — break the cycle by moving shared types to contracts or inverting a dependency via events.` Each direction follows on a line of its own with the import that makes it: `orders -> shipping  (myapp/orders/__init__.py:3)`. It is listed under the first member by name. Fix: replace one direction of the loop with an event.
+- **`data-ownership`**: `payments references table 'orders_order', owned by orders. Access another module's data through its events or public API (best-effort static check).`, `payments defines table 'orders_order', which is already owned by orders's manifest. ...`, `orders defines table 'orders_audit' but does not declare it in owns_tables. Declare it or move it to its owning module.`, or `table 'x' is declared in owns_tables by multiple modules: ...`. Fix: drop the foreign key or copy of the table and keep a plain id column; list every table a module defines in its `owns_tables`, as `items` or with its database schema as `orders.items`. The rule sees only SQLAlchemy `Table("name", ...)`, `__tablename__ = "name"` and `ForeignKey("table.col")` literals, never raw SQL.
 - **`own-process-import`**: `orders imports 'myapp.shipping', but shipping runs in a process of its own (own_process): the import loads shipping's code into orders's process too. Share the events through the contracts module instead.` Fix: replace the import with an event.
-- **`parse-error`**: `myapp/payments/broken.py could not be parsed: invalid syntax (broken.py, line 1)`. Fix the syntax; until then no rule sees that file.
+- **`parse-error`**: `myapp/payments/broken.py could not be parsed: invalid syntax (broken.py, line 1) No other rule saw its imports.` or `... could not be read: Permission denied ...`. Fix the syntax or the file.
+- **`missing-init`**: `billing holds Python files but no __init__.py, so it is not a module and no rule checks it. ...` Fix: add an empty `__init__.py`; `verify` then checks the module, and may find more.
+- **`unused-ignore`**: `` `# modulith: ignore[use-contracts]` suppresses nothing on this line. Remove it.`` The code was fixed, or the comment names another rule than the one reported on that line.
+
+One accepted exception, which the user decides on, is written on the reported line and names the rule: `from myapp.orders import _orders  # modulith: ignore[no-internal-imports]`. It covers that rule on that line only, plugin rules and the `strict_boundaries` start included. There is no form without a rule name.
 
 Wrong fixes. Each makes the report green and leaves the coupling in place:
 
 - Adding the rule to `[tool.modulith.verify] disabled_rules`. That turns it off for the whole project, in `verify`, `doctor` and the `strict_boundaries` start check.
-- Running `modulith verify --update-baseline` or editing `.modulith-baseline.json` so a violation you just introduced is accepted.
+- Running `modulith verify --update-baseline`, editing `.modulith-baseline.json` or adding `# modulith: ignore[...]` so a violation you just introduced is accepted.
 - Wrapping the import in `if TYPE_CHECKING:`. `no-internal-imports`, `use-contracts`, `undeclared-dependency` and `contracts-is-sink` still report it.
-- Hiding the access: `from myapp import orders` then `orders._orders`, a computed `importlib.import_module(name)`, or a helper in `main.py` that reaches in. The verifier cannot see these, and they break the same way.
+- Hiding the access: `getattr(orders, "_orders")`, a computed `importlib.import_module(name)`, or a helper in `main.py` that reaches in. The verifier cannot see these (it lists a computed import on stderr as `note: ... only a run can tell what ... imports`), and they break the same way.
 - Renaming `_orders` to `orders_store` so the import is "public". Expose a function that answers the question instead of the state itself.
 - Copying the private code into your module, or moving logic into `contracts`.
 

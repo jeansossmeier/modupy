@@ -15,7 +15,7 @@ Output sections (in priority order):
 
   1. Executive summary: readiness score, biggest issues
   2. Proposed module structure: based on directory layout
-  3. Cross-module imports that would become violations
+  3. Cross-module imports, and how many of them ``modulith verify`` flags
   4. Shared database tables that need ownership decisions
   5. Listener-shaped patterns already in the code (for events conversion)
   6. Recommended migration steps
@@ -23,22 +23,27 @@ Output sections (in priority order):
 
 from __future__ import annotations
 
-import ast
-import logging
+import itertools
 import sys
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from .builtin._source import (
+    NON_APPLICATION_DIRS,
+    ImportRecord,
+    SourceFile,
+    SourceReader,
+    _file_package,
+    shared_scan,
+    source_files,
+)
 from .builtin.verifier import (
     CONTRACTS_MODULE,
-    _file_package,
-    _ImportCollector,
-    _parse_source,
-    _table_refs_from_tree,
+    _check_no_internal_imports,
+    _check_uses_contracts_module,
 )
-
-logger = logging.getLogger("modulith.audit")
+from .types import ModuleInfo
 
 # Directories that never contain application source worth auditing.
 #
@@ -49,35 +54,7 @@ logger = logging.getLogger("modulith.audit")
 # cross-module import that would become a boundary violation — pure noise that
 # also drags the readiness score down, because reaching across module
 # boundaries is precisely what test code is allowed to do.
-_SKIP_DIRS = frozenset(
-    {
-        "__pycache__",
-        ".venv",
-        "venv",
-        ".git",
-        ".tox",
-        "build",
-        "dist",
-        "node_modules",
-        ".mypy_cache",
-        "tests",
-        "test",
-    }
-)
-
-# Top-level directories that hold Python but are never the application package.
-# Only consulted when deciding whether a project root wraps a single package.
-_NON_APPLICATION_DIRS = _SKIP_DIRS | {
-    "docs",
-    "doc",
-    "scripts",
-    "examples",
-    "example",
-    "migrations",
-    "alembic",
-    "env",
-    "site-packages",
-}
+_SKIP_DIRS = frozenset({"venv", "build", "dist", "tests", "test"})
 
 # Function-name prefixes that suggest an event-handler shape.
 _LISTENER_PREFIXES = ("on_", "handle_", "process_")
@@ -104,6 +81,10 @@ class AuditResult:
     # Each: (source_module, target_module, count, sample_file)
     cross_module_imports: list[tuple[str, str, int, Path]]
 
+    # How many of the imports from one module to another ``modulith verify``
+    # flags: private names, and types that live outside contracts.
+    flagged_imports: dict[tuple[str, str], int] = field(default_factory=dict, kw_only=True)
+
     # Tables referenced from more than one proposed module
     shared_tables: list[str]
 
@@ -126,6 +107,10 @@ class AuditResult:
     # candidates.
     audited_root: Path | None = None
 
+    # Files directly under an audited package. They belong to no module: a
+    # ``main.py`` may import every module's router.
+    root_files: list[Path] = field(default_factory=list)
+
     # Packages below the audited root that imports name but that are not
     # module candidates (``shopkit`` when auditing above ``src/shopkit``).
     # Those imports cannot be attributed to a candidate and are dropped.
@@ -146,25 +131,37 @@ class AuditResult:
         return bool(self.cross_module_imports) or not self.unresolved_packages
 
     @property
+    def has_candidates(self) -> bool:
+        """Whether the audited path held any module candidate at all."""
+        return bool(self._module_candidates)
+
+    @property
     def _module_candidates(self) -> list[str]:
         """Proposed modules that can hold a boundary.
 
-        Leaves out a root package holding only its ``__init__.py`` and a
-        directory of loose scripts (no ``__init__.py``, no subdirectories
-        with Python), such as ``tools/`` beside the application package.
+        Beside an application package, a directory of loose scripts (no
+        ``__init__.py``, no subdirectories with Python), such as ``tools/``,
+        is not one; inside a package it is a module that misses its
+        ``__init__.py``. A package whose code all lies directly under it is a
+        single candidate itself.
         """
         root = self.audited_root
         if root is None:
             return sorted(self.proposed_modules)
-        return sorted(
+        inside_package = _is_package(root)
+        candidates = sorted(
             module
             for module, files in self.proposed_modules.items()
-            if not (
-                module == root.name
-                and all(f.parent == root and f.name == "__init__.py" for f in files)
-            )
-            and not all(f.parent == root / module and f.name != "__init__.py" for f in files)
+            if inside_package
+            or not all(f.parent == root / module and f.name != "__init__.py" for f in files)
         )
+        if not candidates and any(f.name != "__init__.py" for f in self.root_files):
+            return [root.name]
+        return candidates
+
+
+def _is_package(directory: Path) -> bool:
+    return (directory / "__init__.py").exists()
 
 
 def find_audit_root(path: Path) -> Path:
@@ -181,17 +178,17 @@ def find_audit_root(path: Path) -> Path:
     root (``manage.py``) are not audited once it descends.
     """
     root = path.resolve()
-    if (root / "__init__.py").exists():
+    if _is_package(root):
         return root
     candidates = _application_dirs(root)
     src = root / "src"
-    if src in candidates and not (src / "__init__.py").exists():
+    if src in candidates and not _is_package(src):
         inner = _application_dirs(src)
         if len(inner) == 1:
             return inner[0]
         if len(candidates) == 1:
             return src
-    packages = [child for child in candidates if (child / "__init__.py").exists()]
+    packages = [child for child in candidates if _is_package(child)]
     if len(packages) == 1:
         return packages[0]
     if len(candidates) == 1:
@@ -202,7 +199,10 @@ def find_audit_root(path: Path) -> Path:
 
 def _is_script_dir(directory: Path) -> bool:
     """No ``__init__.py`` and every ``.py`` file directly inside: loose scripts."""
-    return all(f.parent == directory and f.name != "__init__.py" for f in _iter_py_files(directory))
+    return all(
+        f.parent == directory and f.name != "__init__.py"
+        for f in source_files(directory, _SKIP_DIRS).files
+    )
 
 
 def _application_dirs(root: Path) -> list[Path]:
@@ -214,10 +214,10 @@ def _is_application_dir(child: Path) -> bool:
         return (
             child.is_dir()
             and not child.name.startswith(".")
-            and child.name not in _NON_APPLICATION_DIRS
+            and child.name not in NON_APPLICATION_DIRS
             and not child.name.endswith(".egg-info")
             and not (child / "pyvenv.cfg").exists()
-            and bool(_iter_py_files(child))
+            and bool(source_files(child, _SKIP_DIRS).files)
         )
     except OSError:
         # A directory the user cannot search (a bind-mounted ``pgdata/``)
@@ -249,91 +249,71 @@ def audit_codebase(root: Path, contracts_module: str = CONTRACTS_MODULE) -> Audi
     score.
     """
     root = root.resolve()
-    files = _iter_py_files(root)
-    parsed, failures = _split_by_parseability(files)
-    proposed = _propose_module_structure(root, parsed)
-    cross = _find_cross_module_imports(root, parsed, proposed, contracts_module)
-    shared = _find_shared_tables(root, parsed, contracts_module)
-    listeners = _find_listener_candidates(parsed)
-    score = _compute_readiness_score(cross, listeners)
-    unresolved = _find_unresolved_packages(root, parsed, set(proposed))
+    listing = source_files(root, _SKIP_DIRS)
+    reader = SourceReader(lambda package: _audited_dir(root, package), _SKIP_DIRS)
+    files: list[SourceFile] = []
+    failures = [Path(error.filename) for error in listing.unreadable]
+    for path in listing.files:
+        file = reader.file(
+            path, _file_package(root, root.name, path), path.relative_to(root).as_posix()
+        )
+        if file.error is None:
+            files.append(file)
+        else:
+            failures.append(path)
+
+    proposed: dict[str, list[Path]] = defaultdict(list)
+    root_files: list[Path] = []
+    for file in files:
+        if file.path.parent == root and _is_package(root):
+            root_files.append(file.path)
+        else:
+            proposed[_module_of(root, file.path)].append(file.path)
+
+    crossing = _find_cross_module_imports(root, files, set(proposed), contracts_module)
+    cross = [(*pair, len(found), found[0].source_file) for pair, found in crossing.items()]
+    cross.sort(key=lambda edge: (-edge[2], edge[0], edge[1]))
+    with shared_scan(reader):
+        flagged = _count_flagged(root, crossing, set(proposed), contracts_module)
+    listeners = [file.path for file in files if _holds_listener_shape(file)]
     return AuditResult(
-        unresolved_packages=unresolved,
-        readiness_score=score,
-        proposed_modules=proposed,
+        readiness_score=_compute_readiness_score(cross, listeners),
+        proposed_modules=dict(proposed),
         cross_module_imports=cross,
-        shared_tables=shared,
+        flagged_imports=flagged,
+        shared_tables=_find_shared_tables(root, files, contracts_module),
         listener_candidates=listeners,
-        files_scanned=len(parsed),
+        files_scanned=len(files),
         parse_failures=failures,
         audited_root=root,
+        root_files=root_files,
+        unresolved_packages=_find_unresolved_packages(root, files, set(proposed)),
     )
 
 
-def _split_by_parseability(files: list[Path]) -> tuple[list[Path], list[Path]]:
-    """Partition files into (successfully parseable, failed).
+def _audited_dir(root: Path, package: str) -> Path | None:
+    """The directory of a dotted package inside the audited tree, never outside it.
 
-    Computed once up front so ``files_scanned``/``parse_failures`` reflect
-    reality — every downstream stage already skips unparseable files on its
-    own independent parse attempt, but silently, with no accounting.
+    Modules are importable as ``root.child``, and as plain ``child`` when the
+    root is a directory of packages rather than a package.
     """
-    parsed: list[Path] = []
-    failures: list[Path] = []
-    for path in files:
-        if _parse(path) is None:
-            failures.append(path)
-        else:
-            parsed.append(path)
-    return parsed, failures
-
-
-# ---------------------------------------------------------------------------
-# File discovery + module mapping
-# ---------------------------------------------------------------------------
-
-
-def _iter_py_files(root: Path) -> list[Path]:
-    """All ``.py`` files under ``root``, skipping vendored/build dirs."""
-    files: list[Path] = []
-    for path in sorted(root.rglob("*.py")):
-        if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
-            continue
-        files.append(path)
-    return files
+    first, *rest = package.split(".")
+    directories = [root.joinpath(*rest)] if first == root.name else []
+    if not _is_package(root):
+        directories.append(root.joinpath(first, *rest))
+    return next((directory for directory in directories if directory.is_dir()), None)
 
 
 def _module_of(root: Path, path: Path) -> str:
-    """The proposed module a file belongs to.
-
-    A top-level directory under ``root`` is a module candidate; files
-    directly under ``root`` are attributed to the root package itself.
-    """
-    rel = path.relative_to(root)
-    if len(rel.parts) > 1:
-        return rel.parts[0]
-    return root.name
-
-
-def _parse(path: Path) -> ast.Module | None:
-    """Parse a file to an AST, returning None on unreadable/invalid source."""
-    try:
-        return _parse_source(path)
-    except (SyntaxError, OSError) as exc:
-        logger.debug("skipping unparseable file %s: %s", path, exc)
-        return None
+    """The top-level directory under ``root`` holding *path*; the root's own
+    name for a file directly inside it."""
+    first, *rest = path.relative_to(root).parts
+    return first if rest else root.name
 
 
 # ---------------------------------------------------------------------------
 # Analysis pipeline stages
 # ---------------------------------------------------------------------------
-
-
-def _propose_module_structure(root: Path, files: list[Path]) -> dict[str, list[Path]]:
-    """Group files by their top-level directory under ``root``."""
-    modules: dict[str, list[Path]] = defaultdict(list)
-    for path in files:
-        modules[_module_of(root, path)].append(path)
-    return dict(modules)
 
 
 def _target_module(
@@ -363,136 +343,110 @@ def _target_module(
     return candidate if candidate in module_names else None
 
 
-def _find_unresolved_packages(root: Path, files: list[Path], module_names: set[str]) -> list[str]:
+def _find_unresolved_packages(
+    root: Path, files: list[SourceFile], module_names: set[str]
+) -> list[str]:
     """Directories below a non-package ``root`` that absolute imports name
     but that are not module candidates, so ``_target_module`` drops them."""
-    if (root / "__init__.py").exists():
+    if _is_package(root):
         return []
-    nested = {part for path in files for part in path.relative_to(root).parts[:-1]}
+    nested = {part for file in files for part in file.path.relative_to(root).parts[:-1]}
     nested -= module_names
-    found: set[str] = set()
-    for path in files:
-        tree = _parse(path)
-        if tree is None:
-            continue
-        collector = _ImportCollector(path, _file_package(root, root.name, path))
-        collector.visit(tree)
-        found.update(
-            head
-            for record in collector.records
-            if (head := record.target_module.split(".")[0]) in nested
-        )
-    return sorted(found)
+    heads = {record.target_module.split(".")[0] for file in files for record in file.imports}
+    return sorted(heads & nested)
 
 
 def _find_cross_module_imports(
     root: Path,
-    files: list[Path],
-    modules: dict[str, list[Path]],
+    files: list[SourceFile],
+    module_names: set[str],
     contracts_module: str = CONTRACTS_MODULE,
-) -> list[tuple[str, str, int, Path]]:
-    """Find imports that cross proposed module boundaries.
+) -> dict[tuple[str, str], list[ImportRecord]]:
+    """The imports that cross proposed module boundaries, by source and target.
 
-    Returns ``(source_module, target_module, count, sample_file)`` tuples,
-    worst offenders (highest count) first.
+    Files directly under an audited package are left out: they are no module.
+    The conventional contracts module is the sanctioned shared dependency that
+    survives a process split — importing it is the prescribed pattern, so it
+    must not count as coupling (mirrors the verifier's rule-4 exemption and the
+    doctor readiness metric).
     """
-    module_names = set(modules)
-    counts: dict[tuple[str, str], int] = defaultdict(int)
-    samples: dict[tuple[str, str], Path] = {}
-    root_is_package = (root / "__init__.py").exists()
-
-    for path in files:
-        tree = _parse(path)
-        if tree is None:
+    crossing: dict[tuple[str, str], list[ImportRecord]] = defaultdict(list)
+    root_is_package = _is_package(root)
+    for file in files:
+        if file.path.parent == root and root_is_package:
             continue
-        source_module = _module_of(root, path)
-        collector = _ImportCollector(path, _file_package(root, root.name, path))
-        collector.visit(tree)
-        for record in collector.records:
+        source = _module_of(root, file.path)
+        for record in file.imports:
             target = _target_module(record.target_module, root.name, module_names, root_is_package)
-            if target is None or target == source_module:
-                continue
-            # The conventional contracts module is the sanctioned shared
-            # dependency that survives a process split — importing it is the
-            # prescribed pattern, so it must not count as coupling (mirrors the
-            # verifier's rule-4 exemption and the doctor readiness metric).
-            # Honors a codebase's already-configured contracts_module name
-            # instead of always assuming the "contracts" default.
-            if target == contracts_module:
-                continue
-            key = (source_module, target)
-            counts[key] += 1
-            samples.setdefault(key, path)
-
-    edges = [(src, tgt, count, samples[(src, tgt)]) for (src, tgt), count in counts.items()]
-    edges.sort(key=lambda e: (-e[2], e[0], e[1]))
-    return edges
+            if target is not None and target not in (source, contracts_module):
+                crossing[source, target].append(record)
+    return crossing
 
 
-def _string_table_refs(tree: ast.Module) -> set[str]:
-    return {name for name, _line, _kind in _table_refs_from_tree(tree)}
+def _count_flagged(
+    root: Path,
+    crossing: dict[tuple[str, str], list[ImportRecord]],
+    module_names: set[str],
+    contracts_module: str,
+) -> dict[tuple[str, str], int]:
+    """How many imports of each pair ``modulith verify`` would report."""
+    modules = {name: ModuleInfo(name, f"{root.name}.{name}") for name in module_names}
+    everything = list(modules.values())
+
+    def is_flagged(source: ModuleInfo, record: ImportRecord) -> bool:
+        if not record.target_module.startswith(f"{root.name}."):
+            record = replace(record, target_module=f"{root.name}.{record.target_module}")
+        return bool(
+            _check_no_internal_imports(source, [record], everything)
+            or _check_uses_contracts_module(source, [record], everything, contracts_module)
+        )
+
+    return {
+        (source, target): sum(is_flagged(modules[source], record) for record in records)
+        for (source, target), records in crossing.items()
+    }
 
 
 def _find_shared_tables(
-    root: Path, files: list[Path], contracts_module: str = CONTRACTS_MODULE
+    root: Path, files: list[SourceFile], contracts_module: str = CONTRACTS_MODULE
 ) -> list[str]:
     """Tables referenced from more than one proposed module.
 
-    The contracts module is excluded from the sharing computation, mirroring
-    the exemption ``_find_cross_module_imports`` already gives contracts
-    imports: extraction always copies the contracts module alongside the
-    extracted module (``extract.py``'s ``_populate_extraction``), so a table
-    defined/referenced only in contracts is never actually left behind.
+    The same name in two different schemas is two tables; a reference that
+    states no schema may mean either. The contracts module is excluded from
+    the sharing computation, mirroring the exemption
+    ``_find_cross_module_imports`` already gives contracts imports: extraction
+    always copies the contracts module alongside the extracted module
+    (``extract.py``'s ``_populate_extraction``), so a table defined/referenced
+    only in contracts is never actually left behind.
     """
-    table_modules: dict[str, set[str]] = defaultdict(set)
-    for path in files:
-        tree = _parse(path)
-        if tree is None:
-            continue
-        module = _module_of(root, path)
-        if module == contracts_module:
-            continue
-        for table in _string_table_refs(tree):
-            table_modules[table].add(module)
-    return sorted(t for t, mods in table_modules.items() if len(mods) > 1)
+    schemas: dict[str, dict[str, set[str | None]]] = defaultdict(lambda: defaultdict(set))
+    for file in files:
+        module = _module_of(root, file.path)
+        if module != contracts_module:
+            for table in file.tables:
+                schemas[table.name][module].add(table.schema)
+    return sorted(
+        name
+        for name, by_module in schemas.items()
+        if any(
+            None in ours or None in theirs or ours & theirs
+            for ours, theirs in itertools.combinations(by_module.values(), 2)
+        )
+    )
 
 
-def _is_listener_shaped(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """True if a function name or decorator suggests an event-handler shape."""
-    if node.name.startswith(_LISTENER_PREFIXES):
-        return True
-    for decorator in node.decorator_list:
-        name = _decorator_name(decorator).lower()
-        if any(fragment in name for fragment in _LISTENER_DECORATORS):
-            return True
-    return False
-
-
-def _decorator_name(decorator: ast.expr) -> str:
-    """Best-effort dotted/attr name of a decorator expression."""
-    if isinstance(decorator, ast.Name):
-        return decorator.id
-    if isinstance(decorator, ast.Attribute):
-        return decorator.attr
-    if isinstance(decorator, ast.Call):
-        return _decorator_name(decorator.func)
-    return ""
-
-
-def _find_listener_candidates(files: list[Path]) -> list[Path]:
-    """Files containing at least one listener-shaped function."""
-    matches: set[Path] = set()
-    for path in files:
-        tree = _parse(path)
-        if tree is None:
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _is_listener_shaped(
-                node
-            ):
-                matches.add(path)
-                break
-    return sorted(matches)
+def _holds_listener_shape(file: SourceFile) -> bool:
+    """True if a function's name or decorator suggests an event-handler shape."""
+    return any(
+        name.startswith(_LISTENER_PREFIXES)
+        or any(
+            fragment in decorator.lower()
+            for decorator in decorators
+            for fragment in _LISTENER_DECORATORS
+        )
+        for name, decorators in file.functions
+    )
 
 
 def _compute_readiness_score(
@@ -593,16 +547,27 @@ def render_report(result: AuditResult) -> str:
         for module in sorted(result.proposed_modules):
             file_count = len(result.proposed_modules[module])
             lines.append(f"- `{module}` ({file_count} file{'s' if file_count != 1 else ''})")
+        if result.root_files:
+            names = ", ".join(f"`{path.name}`" for path in result.root_files)
+            lines += ["", f"Application root, not a module: {names}"]
     else:
         lines.append("None — no Python modules detected.")
     lines.append("")
 
-    # Cross-module violations
-    lines += ["## Cross-Module Imports (would become violations)", ""]
+    # Cross-module imports
+    lines += ["## Cross-Module Imports", ""]
     if result.cross_module_imports:
-        lines += ["| From | To | Count | Sample |", "| --- | --- | --- | --- |"]
+        lines += [
+            "`modulith verify` flags an import of a private name, and of a type that lives "
+            "outside the contracts module. It allows an import of another module's public "
+            "function, which still ties the two modules together when you split them.",
+            "",
+            "| From | To | Count | Flagged by `verify` | Sample |",
+            "| --- | --- | --- | --- | --- |",
+        ]
         for src, tgt, count, sample in result.cross_module_imports:
-            lines.append(f"| `{src}` | `{tgt}` | {count} | `{shown(sample)}` |")
+            flagged = result.flagged_imports.get((src, tgt), 0)
+            lines.append(f"| `{src}` | `{tgt}` | {count} | {flagged} | `{shown(sample)}` |")
     else:
         lines.append("None — no cross-module imports detected.")
     lines.append("")

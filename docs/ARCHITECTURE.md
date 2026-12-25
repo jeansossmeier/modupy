@@ -1245,17 +1245,23 @@ surfaces by cost (`modulith/manifest.py` module docstring):
 - **The AST boundary verifier** (`modulith/builtin/verifier.py`, run via
   `modulith verify` in CI / pre-commit, and at bootstrap when
   `strict_boundaries = true`): the rules that need static analysis — no
-  cross-module imports of internals, no dependency cycles, cross-module imports
+  cross-module use of internals, no dependency cycles, cross-module imports
   match `declared_dependencies`, the contracts module is a sink, best-effort
   data-ownership (`owns_tables`), and a warning when a module imports an
-  `own_process` module. It supports a **ratcheting baseline**
-  (count-aware): grandfather existing violations by a stable hash so you can
-  adopt modupy on a messy codebase and enforce "no new violations" while paying
-  down the old ones. `strict_boundaries` is off by default, because the scan
-  parses every source file under every module. With it on, bootstrap runs the
-  same checks after manifest verification and raises `ConfigurationError` on any
-  violation, warnings included, so a violating app cannot start; the baseline
-  does not apply to this check, and single-process `modulith dev` only warns.
+  `own_process` module. One scan feeds them all (`modulith/builtin/_source.py`):
+  `scan_module()` picks a module's files, parses each once and records its
+  imports, uses of a module object, tables and ignore comments, and a file it
+  cannot read is a finding. `shared_scan()` makes several checks share the
+  result; `parsed_sources()` yields the trees for a check that needs more.
+  It supports a **ratcheting baseline**: grandfather existing violations by what
+  they couple, so you can adopt modupy on a messy codebase and enforce "no new
+  violations" while paying down the old ones. `strict_boundaries` is off by
+  default, because the scan parses every source file under every module. With it
+  on, bootstrap runs the same checks after manifest verification and raises
+  `ConfigurationError` on any violation, warnings included, so a violating app
+  cannot start; findings that 0.13.2 did not make are logged instead, so that an
+  upgrade does not stop an app. The baseline does not apply to this check, and
+  single-process `modulith dev` only warns.
 
 `consumes` is descriptive only (drives docs/audit) — no single process knows
 every publisher, so it isn't cross-validated at bootstrap.
@@ -1402,7 +1408,7 @@ for the full contract.
 | Brokers | `brokers.py`, `adapters/redis_broker.py`, `adapters/db_broker.py`, `adapters/shm_broker.py`, `adapters/_shm_*.py`, `_consumer.py`, `adapters/_state_path.py` (private per-user paths for local broker state), `adapters/_dead_letter.py` (the shape `modulith broker dead-letter` reads) |
 | Consumer internals | `adapters/_polling_consumer.py`, `adapters/_delivery_dispatch.py` and `adapters/_consumer_protocol.py` (the lifecycle, delivery and contract the database and SHM consumers share), `adapters/_stream_dispatch.py` (the same delivery for the Redis consumer), `_health_failures.py` and `_shutdown.py` (consumer health and bounded shutdown, shared with the Redis consumer) |
 | Process topology | `_worker.py`, `supervisor.py`, `proxy.py` |
-| Verification & tooling | `builtin/verifier.py`, `builtin/docs.py`, `audit.py`, `doctor.py`, `cli.py`, `__main__.py` (`python -m modulith`) |
+| Verification & tooling | `builtin/verifier.py`, `builtin/_source.py`, `builtin/docs.py`, `audit.py`, `doctor.py`, `cli.py`, `__main__.py` (`python -m modulith`) |
 | Extraction & deployment output | `extract.py` (`modulith extract`), `k8s.py` (`modulith k8s-manifest`), `openapi.py` (`modulith openapi`) |
 | Observability & testing | `builtin/observability.py`, `testing.py` |
 

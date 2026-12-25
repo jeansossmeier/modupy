@@ -80,7 +80,7 @@ notice naming it.
 
 ```bash
 $ modulith verify
-✓ no boundary violations
+✓ no boundary violations (8 modules, 37 files)
 ```
 
 `verify` applies modupy's own boundary rules, and one of the team's:

@@ -48,6 +48,7 @@ import tomllib
 import traceback
 from collections import defaultdict
 from collections.abc import Coroutine
+from contextlib import suppress
 from datetime import timedelta
 from importlib.machinery import ModuleSpec, PathFinder
 from pathlib import Path
@@ -67,6 +68,7 @@ except ImportError:
 from ._error_text import masked_url as _masked_url
 from ._error_text import store_failure
 from .builtin import outbox, verifier
+from .builtin._source import scan_module, shared_scan, source_files
 from .config import (
     Configuration,
     ConfigurationError,
@@ -177,9 +179,58 @@ def _bootstrap_or_exit(*, inspection: bool = False, list_modules: bool = False) 
             _runtime.configure(auto_discover=True)
     token = _inspection_bootstrap.set(inspection)
     try:
-        return _ensure_bootstrapped_or_exit()
+        rt = _ensure_bootstrapped_or_exit()
     finally:
         _inspection_bootstrap.reset(token)
+    if inspection:
+        _warn_about_stale_copy(rt)
+    return rt
+
+
+def _project_package_dir(package: str) -> Path | None:
+    """Where the project itself keeps *package*: beside pyproject.toml, or in ``src/``."""
+    pyproject = _find_pyproject()
+    project = pyproject.parent if pyproject is not None else Path.cwd()
+    for source_root in (project, project / "src"):
+        directory = source_root.joinpath(*package.split("."))
+        if directory.is_dir():
+            return directory
+    return None
+
+
+def _warn_about_stale_copy(rt: Runtime) -> None:
+    """Say so when the installed application differs from the project's source."""
+    from .extract import installed_copy_location
+
+    assert rt.config is not None and rt.config.package is not None
+    package = rt.config.package
+    installed, working = verifier._package_dir(package), _project_package_dir(package)
+    if installed is None or installed_copy_location(installed) is None:
+        return
+    if working is None:
+        pyproject = _find_pyproject()
+        if pyproject is not None:
+            typer.echo(
+                f"warning: this checks the installed package in {installed}; {pyproject.parent} "
+                f"holds no {package!r} package. If this is the wrong package, set "
+                "[tool.modulith] package in pyproject.toml.",
+                err=True,
+            )
+        return
+
+    def sources(root: Path) -> dict[Path, bytes]:
+        contents = {}
+        for path in source_files(root).files:
+            with suppress(OSError):
+                contents[path.relative_to(root)] = path.read_bytes()
+        return contents
+
+    if working.resolve() != installed.resolve() and sources(working) != sources(installed):
+        typer.echo(
+            f"warning: this checks the installed copy in {installed}, which differs from "
+            f"{working}. Run `pip install -e .` to check your working tree.",
+            err=True,
+        )
 
 
 def _settle_package_or_exit() -> str:
@@ -581,10 +632,32 @@ def _parse_duration(text: str) -> timedelta:
         raise ValueError(f"duration {text!r} is too large") from None
 
 
-def _print_violations(violations: list[Violation]) -> None:
+def _from_cwd(rt: Runtime, text: str) -> str:
+    """*text* with the paths of source files as they open from the working directory.
+
+    Violations carry paths relative to the directory holding the application
+    package, which is ``src/`` in a ``src`` layout.
+    """
+    assert rt.config is not None and rt.config.package is not None
+    package_dir = verifier._package_dir(rt.config.package)
+    if package_dir is None:
+        return text
+    source_root = package_dir.resolve().parents[rt.config.package.count(".")]
+
+    def shown(match: re.Match[str]) -> str:
+        path = source_root / match[0]
+        if not path.exists():
+            return match[0]
+        cwd = Path.cwd()
+        return (path.relative_to(cwd) if path.is_relative_to(cwd) else path).as_posix()
+
+    return re.sub(r"\w+(?:/[\w.-]+)+", shown, text)
+
+
+def _print_violations(rt: Runtime, violations: list[Violation], coverage: str) -> None:
     """Print violations grouped by module, mirroring Spring Modulith's report."""
     if not violations:
-        typer.echo("✓ no boundary violations")
+        typer.echo(f"✓ no boundary violations {coverage}")
         return
 
     by_module: dict[str, list[Violation]] = defaultdict(list)
@@ -596,11 +669,54 @@ def _print_violations(violations: list[Violation]) -> None:
         for v in by_module[module]:
             severity = v.severity.value.upper()
             location = f"  ({v.location})" if v.location else ""
-            typer.echo(f"  [{severity}] {v.rule}: {v.message}{location}")
+            typer.echo(_from_cwd(rt, f"  [{severity}] {v.rule}: {v.message}{location}"))
 
     errors = sum(1 for v in violations if v.severity is ViolationSeverity.ERROR)
     warnings = len(violations) - errors
-    typer.echo(f"\n{errors} error(s), {warnings} warning(s)")
+    typer.echo(f"\n{errors} error(s), {warnings} warning(s) {coverage}")
+
+
+def _coverage(rt: Runtime) -> str:
+    """What the boundary check read: ``(4 modules, 12 files)``, and what it did not."""
+    scans = [scan_module(module) for module in rt.modules]
+    files = sum(len(scan.files) for scan in scans)
+    left_out = [name for scan in scans for name in scan.skipped]
+    left_out += [file.location for scan in scans for file in scan.unreadable]
+    modules = "1 module" if len(scans) == 1 else f"{len(scans)} modules"
+    text = f"{modules}, 1 file" if files == 1 else f"{modules}, {files} files"
+    if left_out:
+        more = f" and {len(left_out) - 5} more" if len(left_out) > 5 else ""
+        text += f"; not checked: {', '.join(left_out[:5])}{more}"
+    return f"({_from_cwd(rt, text)})"
+
+
+def _exit_without_modules(rt: Runtime) -> NoReturn:
+    """A check of zero modules is a misconfiguration, never a clean result."""
+    assert rt.config is not None and rt.config.package is not None
+    directory = verifier._package_dir(rt.config.package)
+    found = [] if directory is None else sorted(directory.iterdir())
+    names = [f"{path.name}/" for path in found if path.is_dir() and path.name[0] not in "._"]
+    names += [path.name for path in found if path.suffix == ".py" and path.name != "__init__.py"]
+    typer.echo(
+        f"error: package {rt.config.package!r} ({directory}) has no modules, so there is "
+        "nothing to check. A module is a directory with an __init__.py inside the package; "
+        f"found {', '.join(names) or 'none'}. If this is the wrong package, set "
+        "[tool.modulith] package in pyproject.toml.",
+        err=True,
+    )
+    raise typer.Exit(code=1)
+
+
+def _baseline_path(baseline: Path | None) -> Path:
+    """The ratchet baseline to use: *baseline*, else the default file name in the
+    working directory or, when it is not there, beside pyproject.toml."""
+    default = Path(".modulith-baseline.json")
+    if baseline is not None or default.exists():
+        return baseline or default
+    pyproject = _find_pyproject()
+    if pyproject is None or pyproject.parent == Path.cwd():
+        return default
+    return pyproject.parent / default
 
 
 def _write_baseline_or_exit(baseline: Path, violations: list[Violation]) -> None:
@@ -638,10 +754,8 @@ def _echo_violation_warnings(violations: list[Violation]) -> None:
     )
     for v in violations:
         location = f" ({v.location})" if v.location else ""
-        typer.echo(
-            f"  [{v.severity.value.upper()}] {v.module}: {v.rule}: {v.message}{location}",
-            err=True,
-        )
+        line = f"  [{v.severity.value.upper()}] {v.module}: {v.rule}: {v.message}{location}"
+        typer.echo(_from_cwd(_runtime, line), err=True)
 
 
 def _echo_dev_verify_warnings(app_module: str) -> None:
@@ -1645,8 +1759,16 @@ def run(
 @app.command()
 def verify(
     mode: str = typer.Option("strict", help="strict | ratchet"),
-    baseline: Path = typer.Option(Path(".modulith-baseline.json")),
-    update_baseline: bool = typer.Option(False, "--update-baseline"),
+    baseline: Path | None = typer.Option(
+        None,
+        help="Baseline file for --mode=ratchet and --update-baseline (default: "
+        ".modulith-baseline.json, here or beside pyproject.toml)",
+    ),
+    update_baseline: bool = typer.Option(
+        False,
+        "--update-baseline",
+        help="Accept every violation present now: write them to the baseline file and exit 0",
+    ),
     fail_on_warnings: bool = typer.Option(
         False,
         "--fail-on-warnings",
@@ -1659,7 +1781,8 @@ def verify(
     none are new relative to the baseline (ratchet) — WARNING-severity
     violations are printed but pass unless `--fail-on-warnings` is set.
     Exit code 1 on violations or invalid usage; 2 on unexpected internal
-    errors. Designed to drop into CI as a single line. `--update-baseline`
+    errors. A package without modules is an error, not a clean result.
+    Designed to drop into CI as a single line. `--update-baseline`
     records the current violation set as the accepted baseline and exits 0.
     """
     # Argument validation precedes bootstrap: a typo'd mode would otherwise
@@ -1668,33 +1791,83 @@ def verify(
         typer.echo(f"invalid --mode {mode!r}: expected 'strict' or 'ratchet'", err=True)
         raise typer.Exit(code=1)
 
+    if baseline is not None and mode == "strict" and not update_baseline:
+        typer.echo(
+            "warning: --baseline has no effect in strict mode. Add --mode=ratchet to check "
+            "against that file, or --update-baseline to write it.",
+            err=True,
+        )
+
     rt = _bootstrap_or_exit(inspection=True)
-    violations = _collect_violations(rt)
+    if not rt.modules:
+        _exit_without_modules(rt)
+    baseline = _baseline_path(baseline)
+    with shared_scan():
+        violations = _collect_violations(rt)
+        coverage = _coverage(rt)
+        for module in rt.modules:
+            for file in scan_module(module).files:
+                for line, call in file.unresolved:
+                    where = _from_cwd(rt, f"{file.location}:{line}")
+                    typer.echo(
+                        f"note: {where}: only a run can tell what `{call}` imports, so it is "
+                        "not checked",
+                        err=True,
+                    )
 
     if update_baseline:
         _write_baseline_or_exit(baseline, violations)
         return
 
     if mode == "ratchet":
-        try:
-            grandfathered = verifier.load_baseline(baseline)
-        except ConfigurationError as exc:
-            # A corrupt/schema-mismatched baseline is a user error: surface
-            # load_baseline's actionable message (it names the path and the
-            # regeneration command) and exit 1 — never the raw traceback +
-            # exit 2 reserved for internal bugs.
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(code=1) from None
-        reported = verifier.filter_against_baseline(violations, grandfathered)
-    else:
-        reported = violations
+        violations, coverage = _against_baseline(baseline, violations, coverage)
+    _print_violations(rt, violations, coverage)
 
-    _print_violations(reported)
+    if any(v.severity is ViolationSeverity.ERROR for v in violations):
+        raise typer.Exit(code=1)
+    if fail_on_warnings and violations:
+        raise typer.Exit(code=1)
 
-    if any(v.severity is ViolationSeverity.ERROR for v in reported):
-        raise typer.Exit(code=1)
-    if fail_on_warnings and reported:
-        raise typer.Exit(code=1)
+
+def _against_baseline(
+    baseline: Path, violations: list[Violation], coverage: str
+) -> tuple[list[Violation], str]:
+    """The violations *baseline* does not cover, and *coverage* with what it does."""
+    try:
+        recorded = verifier.load_baseline(baseline)
+    except ConfigurationError as exc:
+        # A corrupt/schema-mismatched baseline is a user error: surface
+        # load_baseline's actionable message (it names the path and the
+        # regeneration command) and exit 1 — never the raw traceback +
+        # exit 2 reserved for internal bugs.
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    result = verifier.compare_with_baseline(violations, recorded)
+    rewrite = "modulith verify --update-baseline"
+    if baseline.name != ".modulith-baseline.json":
+        rewrite += f" --baseline {baseline}"
+    if not baseline.exists():
+        typer.echo(f"note: baseline {baseline} not found: nothing is grandfathered", err=True)
+    elif recorded.list_format:
+        unrecordable = (
+            f", which could not record {result.unrecordable} of the violations found now; "
+            "they are accepted"
+            if result.unrecordable
+            else ""
+        )
+        typer.echo(
+            f"note: {baseline} was written by an earlier version of modupy{unrecordable}. "
+            f"Once this command passes, run `{rewrite}` to rewrite it",
+            err=True,
+        )
+    elif result.gone and not result.new:
+        typer.echo(
+            f"note: {result.gone} entr{'y' if result.gone == 1 else 'ies'} of {baseline} no longer "
+            f"occur{'s' if result.gone == 1 else ''}. Run `{rewrite}` so that a fixed violation "
+            "cannot come back unnoticed",
+            err=True,
+        )
+    return result.new, f"beyond the baseline {coverage[:-1]}; {result.grandfathered} baselined)"
 
 
 # ---------------------------------------------------------------------------
@@ -1894,17 +2067,19 @@ def audit(
         help="Directory whose subdirectories are the module candidates "
         "(default: the application package under the current directory)",
     ),
-    output: Path = typer.Option(Path("MIGRATION.md")),
+    output: Path = typer.Option(
+        Path("MIGRATION.md"), help="Where to write the report, or '-' for stdout"
+    ),
     force: bool = typer.Option(False, "--force", help="Overwrite an existing --output file"),
 ) -> None:
     """Analyze an existing codebase for modulith readiness.
 
     Non-destructive — only reads files (parsed via `ast`, never imported).
     Produces a Markdown report with the proposed module structure, the
-    cross-module imports that would become violations, shared tables that
-    need ownership decisions, and a 0-100 readiness score. Exits 1 without
-    writing when the --output file (default MIGRATION.md) already exists,
-    unless --force is passed.
+    cross-module imports and how many of them `modulith verify` flags, shared
+    tables that need ownership decisions, and a 0-100 readiness score. Exits 1
+    without writing when the --output file (default MIGRATION.md) already
+    exists, unless --force is passed, or when PATH holds no Python packages.
     """
     from .audit import audit_codebase, find_audit_root, render_report, single_module_warning
 
@@ -1916,7 +2091,8 @@ def audit(
         raise typer.Exit(code=1)
     # is_file, not exists: a directory is not overwritable and a device such as
     # /dev/null (a way to discard the report) holds nothing to lose.
-    if output.is_file() and not force:
+    to_stdout = str(output) == "-"
+    if output.is_file() and not force and not to_stdout:
         _exit_output_exists(output)
 
     try:
@@ -1925,15 +2101,26 @@ def audit(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
-    root = find_audit_root(Path(".")) if path is None else path
+    configured = _project_package_dir(cfg.package) if cfg.package is not None else None
+    root = path or configured or find_audit_root(Path("."))
     result = audit_codebase(root, contracts_module=cfg.contracts_module)
+    if not result.has_candidates:
+        typer.echo(
+            f"error: no Python packages under {result.audited_root}. Pass the directory whose "
+            "subdirectories are your modules: `modulith audit <dir>`",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     report = render_report(result)
     # Exclusive create closes the window between the is_file check above and
     # the write; an existing non-file (a device) still opens for writing.
     mode = "w" if force or (output.exists() and not output.is_file()) else "x"
     try:
-        with output.open(mode, encoding="utf-8") as report_file:
-            report_file.write(report)
+        if to_stdout:
+            typer.echo(report, nl=False)
+        else:
+            with output.open(mode, encoding="utf-8") as report_file:
+                report_file.write(report)
     except FileExistsError:
         _exit_output_exists(output)
     except OSError as exc:
@@ -1947,19 +2134,23 @@ def audit(
             err=True,
         )
         raise typer.Exit(code=1) from None
-    typer.echo(f"audited {result.audited_root}")
+    typer.echo(f"audited {result.audited_root}", err=to_stdout)
     warning = single_module_warning(result)
     if warning is not None:
         typer.echo(f"warning: {warning}", err=True)
     if result.score_applicable:
-        typer.echo(f"readiness score: {result.readiness_score}/100")
+        typer.echo(f"readiness score: {result.readiness_score}/100", err=to_stdout)
     else:
-        typer.echo("readiness score: n/a (no module boundaries to score; see the warning)")
+        typer.echo(
+            "readiness score: n/a (no module boundaries to score; see the warning)", err=to_stdout
+        )
     typer.echo(
         f"{len(result.cross_module_imports)} cross-module import pattern(s), "
-        f"{len(result.shared_tables)} shared table(s)"
+        f"{len(result.shared_tables)} shared table(s)",
+        err=to_stdout,
     )
-    typer.echo(f"wrote audit report to {output}")
+    if not to_stdout:
+        typer.echo(f"wrote audit report to {output}")
 
 
 # ---------------------------------------------------------------------------
@@ -2046,9 +2237,10 @@ def k8s_manifest(
 
 @app.command()
 def doctor(
-    baseline: Path = typer.Option(
-        Path(".modulith-baseline.json"),
-        help="Ratchet baseline file that boundary health compares violations against.",
+    baseline: Path | None = typer.Option(
+        None,
+        help="Ratchet baseline file that boundary health compares violations against "
+        "(default: .modulith-baseline.json, here or beside pyproject.toml)",
     ),
 ) -> None:
     """Report architectural and operational health.
@@ -2063,7 +2255,7 @@ def doctor(
     from .doctor import render_report, run_doctor
 
     _bootstrap_or_exit(inspection=True)
-    report = run_doctor(baseline)
+    report = run_doctor(_baseline_path(baseline))
     typer.echo(render_report(report))
     if report.overall_status == "error":
         raise typer.Exit(code=1)

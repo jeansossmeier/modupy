@@ -58,13 +58,13 @@ def extraction_blockers(rt: Runtime, module: str, violations: list[Violation]) -
     ``--force`` never overrides them.
     """
     from .audit import audit_codebase
-    from .builtin.verifier import _collect_table_refs, _package_dir
+    from .builtin.verifier import _collect_table_refs, _package_dir, refuses_start
 
     blockers = [
         f"[{v.severity.value.upper()}] {v.rule}: {v.message}"
         + (f" ({v.location})" if v.location else "")
         for v in violations
-        if v.module == module
+        if v.module == module and refuses_start(v)
     ]
 
     _helpers, siblings = _closure(rt, module)
@@ -144,13 +144,8 @@ def _closure(rt: Runtime, module: str) -> tuple[list[str], dict[str, str]]:
     ``target_module`` alone names only ``pkg``. Type-only imports of another
     module are not reported: they never execute.
     """
-    from .builtin.verifier import (
-        _file_package,
-        _ImportCollector,
-        _owning_module,
-        _package_dir,
-        _parse_source,
-    )
+    from .builtin._source import SourceReader, _file_package, source_files
+    from .builtin.verifier import _owning_module, _package_dir
 
     cfg = rt.config
     target = next((m for m in rt.modules if m.name == module), None)
@@ -163,6 +158,7 @@ def _closure(rt: Runtime, module: str) -> tuple[list[str], dict[str, str]]:
     contracts = f"{package}.{cfg.contracts_module}"
     source_root = package_dir.parents[len(package.split(".")) - 1]
 
+    reader = SourceReader()
     helpers: set[str] = set()
     siblings: dict[str, tuple[str, int]] = {}
     pending = [target.package, contracts]
@@ -178,16 +174,13 @@ def _closure(rt: Runtime, module: str) -> tuple[list[str], dict[str, str]]:
             source = _source_path(package_dir, package, name)
         if source is None:
             continue
-        for path in sorted(source.rglob("*.py")) if source.is_dir() else [source]:
+        # The copy takes the module's tests along, so what they import counts.
+        for path in source_files(source, tests=True).files if source.is_dir() else [source]:
             if path.suffix != ".py":
                 continue  # a compiled module has no source to scan
-            try:
-                tree = _parse_source(path)
-            except SyntaxError:
-                continue
-            collector = _ImportCollector(path, _file_package(package_dir, package, path))
-            collector.visit(tree)
-            for record in collector.records:
+            location = path.relative_to(source_root).as_posix()
+            file = reader.file(path, _file_package(package_dir, package, path), location)
+            for record in file.imports:
                 submodules = [
                     f"{record.target_module}.{imported}" for imported in record.imported_names
                 ]
@@ -202,7 +195,7 @@ def _closure(rt: Runtime, module: str) -> tuple[list[str], dict[str, str]]:
                     owner = _owning_module(candidate, rt.modules)
                     if owner is not None:
                         if owner.name != module and not record.type_only:
-                            where = (path.relative_to(source_root).as_posix(), record.line)
+                            where = (location, record.line)
                             siblings[owner.name] = min(siblings.get(owner.name, where), where)
                         continue
                     # Importing a.b.c runs a/__init__.py and a/b/__init__.py too, so
@@ -679,18 +672,14 @@ def _render_env_example(*, cfg: Configuration, module: str, package: str) -> str
 
 def _unresolved_dynamic_imports(output: Path, dest_pkg: Path, package: str) -> list[str]:
     """README bullets for each dynamic import in the copied sources the scan could not resolve."""
-    from .builtin.verifier import _file_package, _ImportCollector, _parse_source
+    from .builtin._source import SourceReader, _file_package, source_files
 
+    reader = SourceReader()
     entries: list[str] = []
-    for path in sorted(dest_pkg.rglob("*.py")):
-        try:
-            tree = _parse_source(path)
-        except SyntaxError:
-            continue
-        collector = _ImportCollector(path, _file_package(dest_pkg, package, path))
-        collector.visit(tree)
+    for path in source_files(dest_pkg, tests=True).files:
         where = path.relative_to(output).as_posix()
-        entries += [f"`{where}:{line}` `{call}`" for line, call in collector.unresolved]
+        file = reader.file(path, _file_package(dest_pkg, package, path), where)
+        entries += [f"`{where}:{line}` `{call}`" for line, call in file.unresolved]
     return entries
 
 
@@ -969,7 +958,7 @@ def _write_generated_files(
 
 def refuse_split_package(package: str) -> None:
     """Raise ``ValueError`` naming every directory when *package* spans more than one."""
-    from .builtin.verifier import _package_portions
+    from .builtin._source import _package_portions
 
     portions = _package_portions(package)
     if len(portions) > 1:

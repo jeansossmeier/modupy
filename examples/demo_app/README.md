@@ -54,7 +54,7 @@ modulith
     observability: None
     production:    False
 $ modulith verify
-✓ no boundary violations
+✓ no boundary violations (4 modules, 12 files)
 $ modulith docs
 generated 6 file(s) in docs/modulith:
   architecture.mmd

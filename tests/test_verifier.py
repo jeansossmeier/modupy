@@ -332,9 +332,10 @@ def test_baseline_roundtrip(tmp_path: Path) -> None:
     assert entry.rule == "no-internal-imports"
     assert entry.module == "orders"
 
-    # Stable JSON (sorted keys) so git diffs are clean.
+    # A version tells the format apart from the list earlier versions wrote.
     data = json.loads(path.read_text())
-    assert isinstance(data, list)
+    assert data["version"] == 2
+    assert isinstance(data["violations"], list)
 
 
 def test_load_baseline_missing_file_returns_empty(tmp_path: Path) -> None:
@@ -588,9 +589,7 @@ def test_table_ref_collection_resolves_sqlalchemy_aliases_constraints_and_annota
     assert all(location.startswith("fakeapp/orders/__init__.py:") for _, location, _ in refs)
 
 
-def test_table_ref_collection_ignores_unrelated_same_named_callables_without_path_work(
-    make_fake_app, monkeypatch
-) -> None:
+def test_table_ref_collection_ignores_unrelated_same_named_callables(make_fake_app) -> None:
     make_fake_app(
         {
             "orders": """
@@ -602,11 +601,6 @@ def test_table_ref_collection_ignores_unrelated_same_named_callables_without_pat
             """
         }
     )
-
-    def fail_if_called(*_args, **_kwargs):
-        raise AssertionError("portable paths are only computed for SQLAlchemy matches")
-
-    monkeypatch.setattr(verifier, "_portable_path", fail_if_called)
 
     assert verifier._collect_table_refs(_module("orders")) == []
 
@@ -1039,7 +1033,7 @@ def test_baseline_location_is_relative_when_other_namespace_portion_precedes_pro
     result = CliRunner().invoke(app, ["verify", "--update-baseline", "--baseline", str(baseline)])
 
     assert result.exit_code == 0, result.output
-    locations = [entry["location"] for entry in json.loads(baseline.read_text())]
+    locations = [entry["location"] for entry in json.loads(baseline.read_text())["violations"]]
     assert locations == ["company/shop/orders/__init__.py"]
 
 

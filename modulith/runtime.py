@@ -47,7 +47,7 @@ from .event_bus import (
 )
 from .manager import create_plugin_manager
 from .serializers import JsonEventSerializer, _event_type_name
-from .types import EventPublication, EventPublishReceipt, ModuleInfo
+from .types import EventPublication, EventPublishReceipt, ModuleInfo, Violation
 
 logger = logging.getLogger("modulith")
 
@@ -1604,17 +1604,27 @@ class Runtime:
             # Single-process `modulith dev` uses this marker so it survives
             # uvicorn's reload child. It must not weaken process topology.
             # The inspection commands (`verify`, `docs`, `doctor`, `extract`)
-            # skip the abort entirely: they report findings themselves.
-            if config.strict_boundaries:
+            # skip the block entirely: they report findings themselves.
+            if config.strict_boundaries and not _inspection_bootstrap.get():
                 from .builtin import verifier
 
-                violations = verifier.collect_violations(modules, plugin_manager)
-                if violations and not _inspection_bootstrap.get():
-                    details = "\n  - ".join(
+                def listed(found: list[Violation]) -> str:
+                    return "\n  - ".join(
                         f"[{v.severity.value.upper()}] {v.module}: {v.rule}: {v.message}"
                         + (f" ({v.location})" if v.location else "")
-                        for v in violations
+                        for v in found
                     )
+
+                found = verifier.collect_violations(modules, plugin_manager)
+                violations = [v for v in found if verifier.refuses_start(v)]
+                advisory = [v for v in found if not verifier.refuses_start(v)]
+                if advisory:
+                    logger.warning(
+                        "boundary violations that do not stop the app from starting:\n  - %s",
+                        listed(advisory),
+                    )
+                if violations:
+                    details = listed(violations)
                     warn_only = (
                         config.topology == "single"
                         and os.environ.get("MODULITH_DEV_WARN_ONLY") == "1"

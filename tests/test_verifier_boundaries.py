@@ -151,9 +151,8 @@ def test_write_baseline_records_fingerprint_counts(tmp_path: Path) -> None:
     second = replace(first, location="fakeapp/orders/__init__.py:99")
     write_baseline(path, [first, second])
 
-    data = json.loads(path.read_text(encoding="utf-8"))
-    assert len(data) == 1
-    assert data[0]["count"] == 2
+    (entry,) = json.loads(path.read_text(encoding="utf-8"))["violations"]
+    assert entry["count"] == 2
 
 
 def test_old_baseline_without_count_defaults_to_one(tmp_path: Path) -> None:
