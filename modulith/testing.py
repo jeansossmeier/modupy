@@ -34,8 +34,10 @@ Plus markers:
 from __future__ import annotations as _annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import dataclasses
+import functools
 import importlib
 import inspect
 import json
@@ -52,12 +54,16 @@ import unittest.mock
 import pytest
 
 from . import manifest, markers
+from ._error_text import error_text as _error_text
+from .types import EventPublishReceipt as _EventPublishReceipt
 
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterator
-    from concurrent.futures import Future
     from pathlib import Path
-    from typing import Any
+    from typing import Any, Self
+
+    _E = typing.TypeVar("_E")
+    _P = typing.ParamSpec("_P")
 
 # ---------------------------------------------------------------------------
 # Fixture: modulith_app — fresh runtime per test
@@ -74,8 +80,10 @@ class ModulithTestApp:
 
     published_events: list[Any] = dataclasses.field(default_factory=list)
     listener_calls: list[tuple[str, Any]] = dataclasses.field(default_factory=list)
+    # By the id of the delivery's publication, in the order they began.
+    _deliveries: dict[Any, _Delivery] = dataclasses.field(default_factory=dict, repr=False)
 
-    def published_events_of_type(self, event_type: type) -> list[Any]:
+    def published_events_of_type(self, event_type: type[_E]) -> list[_E]:
         """Return only events of the given type — useful for assertions."""
         return [e for e in self.published_events if isinstance(e, event_type)]
 
@@ -83,6 +91,20 @@ class ModulithTestApp:
         """Clear all captured state."""
         self.published_events.clear()
         self.listener_calls.clear()
+        self._deliveries.clear()
+
+
+_DONE = "done"
+_FAILED = "failed"
+
+
+@dataclasses.dataclass
+class _Delivery:
+    """An event on its way to one listener, for the message of a failed scenario."""
+
+    event: Any
+    listener: str
+    outcome: str
 
 
 class _SpyPlugin:
@@ -98,12 +120,31 @@ class _SpyPlugin:
         self._app = app
 
     @markers.hookimpl
-    def modulith_after_event_published(self, event: Any) -> None:
+    def modulith_after_event_published(self, event: Any, publication: Any) -> None:
         self._app.published_events.append(event)
+        if isinstance(publication, _EventPublishReceipt):
+            for record in publication.records:
+                self._app._deliveries[record.id] = _Delivery(
+                    event, str(record.listener), "saved in the outbox, not delivered yet"
+                )
 
     @markers.hookimpl
-    def modulith_on_listener_dispatch(self, listener_name: str, event: Any) -> None:
+    def modulith_on_listener_dispatch(
+        self, listener_name: str, event: Any, publication: Any
+    ) -> None:
         self._app.listener_calls.append((listener_name, event))
+        self._app._deliveries[publication.id] = _Delivery(event, listener_name, "still running")
+
+    @markers.hookimpl
+    def modulith_on_listener_complete(
+        self, publication: Any, exception: BaseException | None
+    ) -> None:
+        delivery = self._app._deliveries.get(publication.id)
+        # Cancelled is what within() does to a listener that is still running.
+        if delivery is not None and not isinstance(exception, asyncio.CancelledError):
+            delivery.outcome = (
+                _DONE if exception is None else f"{_FAILED} with {_cut(_error_text(exception))}"
+            )
 
 
 def _application_package() -> str | None:
@@ -319,55 +360,79 @@ class Scenario:
     Each method returns self for chaining. ``.within()`` is the terminal
     operation — it triggers the publish/call, then polls the test app's
     captured ``published_events`` for the expected event, raising on miss.
+
+    A call after ``.within()`` begins the next step, which starts empty: it
+    takes nothing over from the one before. Without a trigger of its own, it
+    looks at what the last trigger published.
     """
 
     def __init__(self, app: ModulithTestApp) -> None:
         self._app = app
-        self._initial_event: Any = None
-        self._initial_call: Callable[..., Any] | None = None
-        self._initial_call_args: tuple[Any, ...] = ()
-        self._initial_call_kwargs: dict[str, Any] = {}
+        self._event: Any = None
+        self._call: Callable[[], Any] | None = None
         self._expected_type: type | None = None
         self._predicate: Callable[[Any], bool] | None = None
+        # Whether within() ran the step the builder calls describe; None
+        # without a step that still has to run.
+        self._step_ran: bool | None = None
+        # How many events and deliveries the test app held at the last trigger.
+        self._since: tuple[int, int] | None = None
 
-    def publish(self, event: Any) -> Scenario:
+    def _edit_step(self) -> None:
+        if self._step_ran:
+            self._event = self._call = self._expected_type = self._predicate = None
+        self._step_ran = False
+
+    def publish(self, event: object) -> Self:
         """Publish an event as the trigger.
 
         The event is stored and actually published in ``within()`` so the
         rest of the chain (and any test setup) completes first.
         """
-        self._initial_event = event
+        from .runtime import _require_event_instance
+
+        _require_event_instance(event, "scenario.publish")
+        self._edit_step()
+        self._event, self._call = event, None
         return self
 
-    def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Scenario:
+    def call(self, fn: Callable[_P, Any], *args: _P.args, **kwargs: _P.kwargs) -> Self:
         """Call a function as the trigger (alternative to publish)."""
-        self._initial_call = fn
-        self._initial_call_args = args
-        self._initial_call_kwargs = kwargs
+        self._edit_step()
+        self._event, self._call = None, functools.partial(fn, *args, **kwargs)
         return self
 
-    def expect_event(self, event_type: type) -> Scenario:
+    def expect_event(self, event_type: type[_E]) -> _ScenarioOf[_E]:
         """Set the expected event type to wait for."""
+        try:
+            isinstance(None, event_type)
+        except TypeError:
+            self._step_ran = None
+            raise TypeError(
+                f"expect_event() needs an event class, got {_short(event_type)}"
+            ) from None
+        self._edit_step()
         self._expected_type = event_type
-        return self
+        return typing.cast("_ScenarioOf[_E]", self)
 
-    def matching(self, predicate: Callable[[Any], bool]) -> Scenario:
+    def matching(self, predicate: Callable[[Any], bool]) -> Self:
         """Add a predicate that the expected event must satisfy."""
+        self._edit_step()
         self._predicate = predicate
         return self
 
     def within(self, seconds: float) -> Any:
         """Terminal: trigger and poll for the expected event.
 
-        The trigger phase and the poll phase share ONE ``seconds`` budget:
-        the deadline is computed before the trigger fires, a ``publish``
-        trigger is bounded via ``publish_sync(..., timeout=seconds)``, and a
-        coroutine ``call`` trigger gets the remaining budget. A trigger that
-        overruns the budget is cancelled (best-effort — the cancellation
+        The trigger phase and the poll phase share ONE ``seconds`` budget,
+        which does not run while modulith starts: the first test of a process
+        would otherwise pay for the import of the whole application. A trigger
+        that overruns the budget is cancelled (best-effort — the cancellation
         lands at the coroutine's next await point) so it cannot keep running
         on the shared daemon loop and dispatch into a later test's runtime;
         events captured before the overrun are still checked. A miss always
-        raises the documented ``AssertionError``, never a bare TimeoutError.
+        raises the documented ``AssertionError``, never a bare TimeoutError. It
+        names the events published, who received them, and the likely cause.
 
         ``publish_sync`` (and any synchronous trigger function) blocks until
         all listeners — and the events they publish in turn — have been
@@ -375,9 +440,13 @@ class Scenario:
         its first pass. The timeout is a safety net for genuinely async
         fan-out and a clean failure mode when the event never arrives.
         """
+        from .runtime import _runtime
+
+        self._step_ran = None
         if self._expected_type is None:
             raise ValueError("call expect_event(...) before within(...)")
-        if self._initial_event is None and self._initial_call is None:
+        triggers = self._event is not None or self._call is not None
+        if not triggers and self._since is None:
             raise ValueError("call publish(...) or call(...) before within(...)")
         if not math.isfinite(seconds) or seconds < 0:
             # A NaN budget makes every `>=` comparison against the deadline
@@ -386,26 +455,34 @@ class Scenario:
             # budgets are equally nonsensical. Reject before firing anything.
             raise ValueError(f"seconds must be a finite, non-negative number, got {seconds!r}")
 
-        mark = len(self._app.published_events)
-        deadline = time.monotonic() + seconds
-        self._fire_trigger(seconds, deadline)
+        self._step_ran = True
+        published, deliveries = self._app.published_events, self._app._deliveries
+        if triggers or self._since is None:
+            self._since = len(published), len(deliveries)
+        # The test may have called ModulithTestApp.reset() since the trigger.
+        self._since = min(self._since[0], len(published)), min(self._since[1], len(deliveries))
+        if self._event is not None:
+            _runtime.ensure_bootstrapped(type(self._event))
+        budget = _Budget(seconds)
+        overran = triggers and not self._fire_trigger(budget)
 
         while True:
-            for event in self._app.published_events[mark:]:
+            for event in published[self._since[0] :]:
                 if isinstance(event, self._expected_type) and (
                     self._predicate is None or self._predicate(event)
                 ):
                     return event
-            if time.monotonic() >= deadline:
+            if not budget.left():
                 break
             time.sleep(0.01)
 
         raise AssertionError(
-            f"expected event {self._expected_type.__name__} not seen within {seconds}s"
+            f"expected event {_name_of(self._expected_type)} not seen within {seconds}s\n"
+            + self._explain_miss(overran)
         )
 
-    def _fire_trigger(self, seconds: float, deadline: float) -> None:
-        """Fire the publish/call trigger, bounded by the shared budget.
+    def _fire_trigger(self, budget: _Budget) -> bool:
+        """Fire the publish/call trigger; whether it finished within the budget.
 
         ONLY the scenario's own budget overrun is swallowed:
         the trigger is cancelled and ``within()`` falls through to its poll
@@ -415,76 +492,207 @@ class Scenario:
         listener — is a real failure and propagates; swallowing it would
         produce false-green tests.
         """
-        from .sync import PublishSyncTimeout, publish_sync
+        from .sync import PublishSyncTimeout, _get_or_create_loop, publish_sync
 
-        if self._initial_event is not None:
+        if self._call is None:
             try:
-                publish_sync(self._initial_event, timeout=seconds)
+                publish_sync(self._event, timeout=budget.left())
             except PublishSyncTimeout:
-                # The trigger overran the shared budget; publish_sync already
-                # cancelled the abandoned dispatch. An application-raised
-                # TimeoutError is NOT this type and propagates.
-                pass
-            return
-
-        assert self._initial_call is not None
-        result_box: dict[str, Any] = {}
-
-        def _invoke() -> None:
-            try:
-                result_box["result"] = self._initial_call(  # type: ignore[misc]
-                    *self._initial_call_args, **self._initial_call_kwargs
-                )
-            except BaseException as exc:  # re-raised on the calling thread below
-                result_box["error"] = exc
+                # publish_sync already cancelled the abandoned dispatch. An
+                # application-raised TimeoutError is NOT this type and propagates.
+                return False
+            return True
 
         # A plain synchronous trigger runs on a background thread so it is
         # bounded by the shared budget like every other trigger kind — called
         # directly on this thread, a stalled trigger would hang within() forever.
-        # Python threads can't be force-killed, so an overrun is swallowed
-        # (best-effort, matching the coroutine trigger's cancellation) and the
-        # thread is left to finish in the background as a daemon.
-        thread = threading.Thread(target=_invoke, daemon=True)
-        thread.start()
-        thread.join(timeout=max(0.0, deadline - time.monotonic()))
-
-        if thread.is_alive():
-            return
-        if "error" in result_box:
-            raise result_box["error"]
-        result = result_box.get("result")
+        # Python threads can't be force-killed, so an overrun leaves the
+        # thread to finish in the background as a daemon.
+        called: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        threading.Thread(target=_resolve, args=(called, self._call), daemon=True).start()
+        if not budget.covers(called):
+            return False
+        result = called.result()
         if inspect.iscoroutine(result):
-            self._await_call_trigger(result, deadline)
+            task = asyncio.run_coroutine_threadsafe(result, _get_or_create_loop())
+            if not budget.covers(task):
+                # Left running, it would dispatch into a later test's runtime.
+                task.cancel()
+                return False
+            task.result()
+        return True
 
-    @staticmethod
-    def _await_call_trigger(coro: Any, deadline: float) -> None:
-        """Block on a coroutine trigger, swallowing ONLY the budget overrun.
+    def _explain_miss(self, overran: bool) -> str:
+        """Why the expected event is missing, and the events published instead."""
+        assert self._since is not None
+        events = self._app.published_events[self._since[0] :]
+        deliveries = list(self._app._deliveries.values())[self._since[1] :]
+        received: dict[str, list[str]] = {}
+        for delivery in deliveries:
+            receivers = received.setdefault(_short(delivery.event), [])
+            receivers.append(f"    -> {delivery.listener}: {delivery.outcome}")
+        for event in events:
+            received.setdefault(_short(event), [])
 
-        A budget overrun cancels the trigger so it cannot outlive this test
-        on the shared daemon loop and dispatch into a later test's runtime.
-        A TimeoutError raised by the coroutine itself is an application
-        failure and propagates.
-        """
-        from .sync import _get_or_create_loop
+        lines = [f"likely cause: {self._likely_cause(overran, events, deliveries, received)}"]
+        if received:
+            lines.append("events published:")
+        for text, receivers in list(received.items())[:_MAX_LISTED]:
+            lines.append(f"  {text}")
+            lines += receivers[:_MAX_LISTED] or ["    -> no listener"]
+        if len(received) > _MAX_LISTED:
+            lines.append(f"  and {len(received) - _MAX_LISTED} more")
+        return "\n".join(lines)
 
-        future: Future[Any] = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
-        try:
-            future.result(timeout=max(0.0, deadline - time.monotonic()))
-        except TimeoutError:
-            if future.done() and future.exception() is not None:
-                # future.result() re-raised a TimeoutError from the app
-                # coroutine itself, not the budget mechanism
-                # (concurrent.futures.TimeoutError is an alias of
-                # TimeoutError on Python >= 3.11) — a real application
-                # failure; surface it.
-                raise
-            future.cancel()
+    def _likely_cause(
+        self,
+        overran: bool,
+        events: list[Any],
+        deliveries: list[_Delivery],
+        received: dict[str, list[str]],
+    ) -> str:
+        from .runtime import _runtime
+
+        expected: Any = self._expected_type
+        name = _name_of(expected)
+        if refused := sum(isinstance(event, expected) for event in events):
+            which = "the" if refused == 1 else f"each of the {refused}"
+            return f"matching(...) returned False for {which} {name} published"
+        for event in events:
+            cls = type(event)
+            if cls.__name__ == name and cls.__module__ != expected.__module__:
+                return (
+                    f"the {name} that was published is {cls.__module__}.{cls.__qualname__}, "
+                    f"not {expected.__module__}.{expected.__qualname__}"
+                )
+            if cls.__name__ == name:
+                return (
+                    f"the {name} that was published is of another copy of {cls.__module__}, "
+                    "which was imported twice. Import the application inside the test function, "
+                    "and not in a module or fixture that keeps it from one test to the next"
+                )
+        if overran:
+            trigger = (
+                f"the publish of {_short(self._event)}"
+                if self._call is None
+                else f"{_name_of(self._call.func)}()"  # type: ignore[attr-defined]
+            )
+            return (
+                f"{trigger} was still running. Give within() more seconds, or look at what it "
+                "waits for"
+            )
+        for delivery in deliveries:
+            if delivery.outcome.startswith(_FAILED):
+                return (
+                    f"{delivery.listener} failed on {_short(delivery.event)} "
+                    f"{delivery.outcome.removeprefix(_FAILED).lstrip()}"
+                )
+        for delivery in deliveries:
+            if delivery.outcome != _DONE:
+                return (
+                    f"{delivery.listener} has not finished with {_short(delivery.event)}: "
+                    f"{delivery.outcome}. Give within() more seconds"
+                )
+        if not received:
+            return "the trigger published no event"
+        unheard = next((text for text, receivers in received.items() if not receivers), None)
+        package = _runtime.config.package if _runtime.config else None
+        modules = ", ".join(module.name for module in _runtime.modules)
+        return (
+            f"no listener received {unheard}. If you wrote one, "
+            if unheard
+            else "none of the listeners below published it. If one is missing, "
+        ) + (
+            "import its file in the __init__.py of its module. modulith found "
+            f"{f'these modules in {package!r}: {modules}' if modules else f'no module in {package!r}'}"
+        )
+
+
+if typing.TYPE_CHECKING:
+
+    class _ScenarioOf(Scenario, typing.Generic[_E]):
+        """A scenario that knows the class of the event it expects."""
+
+        def matching(self, predicate: Callable[[_E], bool]) -> Self: ...
+
+        def within(self, seconds: float) -> _E: ...
+
+
+# A miss lists this many events, and this many listeners of each.
+_MAX_LISTED = 10
+
+
+def _short(value: object) -> str:
+    try:
+        return _cut(repr(value))
+    except Exception:
+        return f"<{type(value).__name__}: its repr() failed>"
+
+
+def _cut(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= 200 else f"{text[:200]}..."
+
+
+def _name_of(thing: Any) -> str:
+    return getattr(thing, "__name__", None) or _short(thing)
+
+
+def _resolve(future: concurrent.futures.Future[Any], fn: Callable[[], Any]) -> None:
+    try:
+        future.set_result(fn())
+    except BaseException as exc:  # raised again on the thread that waits
+        future.set_exception(exc)
+
+
+class _Budget:
+    """A number of seconds, not counting those in which modulith starts."""
+
+    def __init__(self, seconds: float) -> None:
+        self._looked = time.monotonic()
+        self._deadline = self._looked + seconds
+
+    def left(self) -> float:
+        from .runtime import _runtime
+
+        now = time.monotonic()
+        if _runtime._bootstrapping_thread is not None:
+            self._deadline += now - self._looked
+        self._looked = now
+        return max(0.0, self._deadline - now)
+
+    def covers(self, future: concurrent.futures.Future[Any]) -> bool:
+        """Wait for ``future``; whether it was done before the time was up."""
+        while not future.done():
+            if not (left := self.left()):
+                return False
+            concurrent.futures.wait([future], timeout=min(left, 0.05))
+        return True
+
+
+_SCENARIO = pytest.StashKey[Scenario]()
 
 
 @pytest.fixture
-def scenario(modulith_app: ModulithTestApp) -> Scenario:
-    """Provide a fresh Scenario builder bound to the test app."""
-    return Scenario(modulith_app)
+def scenario(modulith_app: ModulithTestApp, request: pytest.FixtureRequest) -> Scenario:
+    """Provide a fresh Scenario builder bound to the test app.
+
+    A test that sets up a step and never runs it with ``within()`` fails.
+    """
+    scenario = request.node.stash[_SCENARIO] = Scenario(modulith_app)
+    return scenario
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_call(item: pytest.Item) -> None:
+    """Fail a test that passed without running its scenario."""
+    scenario = item.stash.get(_SCENARIO, None)
+    if scenario is not None and scenario._step_ran is False:
+        pytest.fail(
+            "The scenario never ran: end the chain with .within(seconds=...), "
+            "which fires the trigger and waits for the event.",
+            pytrace=False,
+        )
 
 
 # ---------------------------------------------------------------------------

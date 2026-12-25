@@ -940,6 +940,42 @@ def test_type_checkers_see_event_classes_and_configure_keys(tmp_path: Path) -> N
     assert "probe.py:29: " in errors[1] and "package" in errors[1], output
 
 
+def test_type_checkers_see_events_through_the_test_fixtures(tmp_path: Path) -> None:
+    output = _run_mypy(
+        """
+        from typing import assert_type
+
+        from modulith.testing import ModulithTestApp, Scenario
+
+
+        class Paid:
+            order_id: str
+
+
+        async def pay(order_id: str) -> None: ...
+
+
+        def test_ok(scenario: Scenario, modulith_app: ModulithTestApp) -> None:
+            paid = scenario.call(pay, "1").expect_event(Paid).within(seconds=2)
+            assert_type(paid, Paid)
+            step = scenario.expect_event(Paid).publish(Paid()).matching(lambda e: e.order_id == "1")
+            assert_type(step.within(2), Paid)
+            assert_type(modulith_app.published_events_of_type(Paid), list[Paid])
+            scenario.within(2)
+
+
+        def test_wrong(scenario: Scenario) -> None:
+            scenario.call(pay, 1)  # line 24
+            scenario.expect_event(Paid).matching(lambda e: e.order_idd == "1")  # line 25
+            scenario.expect_event(Paid())  # line 26
+        """,
+        tmp_path,
+    )
+
+    errors = [line for line in output.splitlines() if ": error:" in line]
+    assert [line.split(":")[1] for line in errors] == ["24", "25", "26"], output
+
+
 # ---------------------------------------------------------------------------
 # @externalized — target validation
 # ---------------------------------------------------------------------------

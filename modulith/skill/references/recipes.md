@@ -184,7 +184,7 @@ from myapp.shipping import handlers as handlers  # noqa: E402
 
 ## 5. Test an event flow
 
-A listener is not done until a test proves it fires. Without the `__init__.py` import from recipe 4, `modulith verify` still passes and only this test fails, with `AssertionError: expected event OrderShipped not seen within 2s`.
+A listener is not done until a test proves it fires. Without the `__init__.py` import from recipe 4, `modulith verify` still passes and only this test fails, with `AssertionError: expected event OrderShipped not seen within 2s` and a list of who received `PaymentReceived`, where `shipping` is missing.
 
 ```python
 # tests/test_shipping_flow.py, add at the end

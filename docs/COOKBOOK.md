@@ -1275,7 +1275,21 @@ start every test with an unconfigured runtime.
 
 `.within()` is the terminal step: it fires the trigger, then polls the captured
 events for a match, raising `AssertionError` on a miss (never a bare
-`TimeoutError`). For tests that need full process isolation (import-time state,
+`TimeoutError`). The time modulith needs to start is not counted. The failure
+says what happened instead:
+
+```text
+AssertionError: expected event StockReserved not seen within 2s
+likely cause: myapp.inventory.reserve_stock failed on OrderPlaced(order_id='o-1') with KeyError: 'sku'
+events published:
+  OrderPlaced(order_id='o-1')
+    -> myapp.inventory.reserve_stock: failed with KeyError: 'sku'
+```
+
+One `scenario` runs as many steps as you need, each ending in `.within()` and
+none taking over the trigger or the filter of the one before. A step without a
+trigger, `scenario.expect_event(ReceiptSent).within(2)`, looks at what the last
+trigger published. A test that leaves out `.within()` fails. For tests that need full process isolation (import-time state,
 module reloading), mark them `@pytest.mark.modulith_isolated` to run in a
 subprocess.
 

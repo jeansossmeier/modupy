@@ -3,7 +3,7 @@
 Read this when:
 
 - you are writing or fixing tests for code that publishes events or has `@listener` functions;
-- a test passes alone and fails in the full run, or `expected event X not seen within Ns` makes no sense;
+- a test passes alone and fails in the full run, or a scenario fails with `expected event X not seen within Ns`;
 - you need to test HTTP routes, the outbox, one module as a worker, or a listener that fails or times out.
 
 ## Contents
@@ -96,12 +96,25 @@ def test_a_payment_fulfils_the_order(scenario: Scenario) -> None:
 | `.publish(event)` | the trigger: publishes `event` as if from the test (needs `package` set) |
 | `.expect_event(EventType)` | required: the event type to wait for |
 | `.matching(predicate)` | optional: the event must also satisfy `predicate` |
-| `.within(seconds)` | fires the trigger, then waits for a matching event published after it; returns that event. One budget covers both |
+| `.within(seconds)` | required: fires the trigger, then waits for a matching event published after it; returns that event. One budget covers both; the time modupy needs to start is not counted |
 
-- On a miss: `AssertionError: expected event PaymentReceived not seen within 2s`.
+- **Read the whole failure**: it names the likely cause, the events published, and what became of each in every listener:
+
+  ```text
+  AssertionError: expected event OrderShipped not seen within 2s
+  likely cause: none of the listeners below published it. If one is missing, import its file in the __init__.py of its module. modulith found these modules in 'myapp': contracts, inventory, orders, payments
+  events published:
+    OrderCreated(order_id='ord-1')
+      -> myapp.inventory.reserve: done
+      -> myapp.payments.charge: done
+    PaymentReceived(order_id='ord-1')
+      -> myapp.orders.on_payment: done
+  ```
+
+- **Several steps**: after `.within()`, start the next chain on the same `scenario`. It takes nothing over from the last one. A chain without a trigger, `scenario.expect_event(PaymentReceived).within(seconds=2)`, looks at what the last trigger published.
 - An exception from the trigger or from a listener is raised as is, never turned into that `AssertionError`.
-- `within()` without `expect_event` raises `ValueError: call expect_event(...) before within(...)`; without a trigger, `ValueError: call publish(...) or call(...) before within(...)`.
-- The trigger runs only inside `within()`, so nothing happens if you leave `within()` off.
+- `within()` without `expect_event` raises `ValueError: call expect_event(...) before within(...)`; without any trigger so far, `ValueError: call publish(...) or call(...) before within(...)`.
+- The trigger runs only inside `within()`. A test that leaves `within()` off fails with `The scenario never ran`.
 
 ## What was published, and what was not
 

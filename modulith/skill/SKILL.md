@@ -206,7 +206,7 @@ def test_posting_an_order(modulith_app: ModulithTestApp) -> None:
     assert client.get("/orders/ord-1/fulfilment").status_code == 200
 ```
 
-`.call(fn, *args)` runs your function, `.publish(event)` publishes from the test, `.matching(predicate)` filters, and a miss raises `AssertionError: expected event PaymentReceived not seen within 2s`.
+`.call(fn, *args)` runs your function, `.publish(event)` publishes from the test, `.matching(predicate)` filters, and a miss raises `AssertionError: expected event PaymentReceived not seen within 2s` with the likely cause, every event published and what became of it in each listener.
 
 ## Which reference to open
 
