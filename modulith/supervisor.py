@@ -1172,9 +1172,9 @@ async def _serve_uvicorn(
     try:
         await server.serve()
     except SystemExit as exc:
-        # uvicorn exits 3 for a failed bind and for a failed app startup alike;
-        # a port still in use afterwards says which one it was.
-        if exc.code == 3 and _proxy_port_in_use(host, port):
+        # uvicorn exits 3 for a failed bind and for a failed app startup alike,
+        # and older versions 1; a port still in use afterwards says which one it was.
+        if exc.code in (1, 3) and _proxy_port_in_use(host, port):
             raise _port_in_use_error(port) from None
         raise
     finally:
