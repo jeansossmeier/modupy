@@ -1124,6 +1124,11 @@ def test_a_url_its_driver_reads_whole_is_accepted(overrides: dict[str, object]) 
             {**_PROCESSES_REDIS, "broker_options": {"url": "rediss://app:SECa"}},
             {},
         ),
+        (  # The advice on how to write the URL must not repeat what stands for its scheme.
+            "broker_options.url",
+            {**_PROCESSES_REDIS, "broker_options": {"url": "app:SECa://cache:x/0"}},
+            {},
+        ),
     ],
 )
 def test_a_url_whose_port_is_not_a_number_is_refused_without_showing_it(
