@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import tomllib
 from pathlib import Path, PurePosixPath
@@ -14,7 +15,12 @@ from typer.testing import CliRunner
 from modulith import ConfigurationError
 from modulith.adapters.shm_broker import ShmBroker, _effective_shm_options
 from modulith.cli import app
-from modulith.config import _redact_broker_url, load_configuration
+from modulith.config import (
+    Configuration,
+    _redact_broker_url,
+    load_configuration,
+    unused_settings,
+)
 
 runner = CliRunner()
 
@@ -29,6 +35,11 @@ def _isolate_cwd(tmp_path, monkeypatch):
         if key.startswith("MODULITH_"):
             monkeypatch.delenv(key)
     yield
+
+
+def _ignored(cfg: Configuration) -> str:
+    """What the start says about the names it does not read."""
+    return "\n".join(unused_settings(cfg).ignored)
 
 
 # ----- Defaults --------------------------------------------------------------
@@ -1679,21 +1690,20 @@ def test_redis_stream_caps_are_bounded_by_redis_integer_range(option: str) -> No
         ("redis-streams", "max_stream_length", "max_stream_len"),
     ],
 )
-def test_misspelled_builtin_broker_option_is_rejected_with_a_hint(
+def test_misspelled_builtin_broker_option_is_reported_with_a_hint(
     tmp_path: Path, broker: str, typo: str, suggestion: str
 ) -> None:
-    """A misspelled key would otherwise be dropped and the broker would run on
-    its default, as outbox_options already guards against."""
+    """A misspelled key is dropped and the broker runs on its default, so the start
+    says which key and what it resembles."""
     (tmp_path / "pyproject.toml").write_text(
         f'[tool.modulith]\nbroker = "{broker}"\n\n[tool.modulith.broker_options]\n{typo} = "x"\n'
     )
-    with pytest.raises(ConfigurationError, match=rf"{typo}.*Did you mean.*'{suggestion}'"):
-        load_configuration()
+    assert re.search(rf"{typo}.*Did you mean '{suggestion}'", _ignored(load_configuration()))
 
 
-def test_inferred_shm_broker_rejects_a_misspelled_option() -> None:
-    with pytest.raises(ConfigurationError, match="state_dirr"):
-        load_configuration(topology="processes", broker_options={"state_dirr": "/tmp/x"})
+def test_inferred_shm_broker_reports_a_misspelled_option() -> None:
+    cfg = load_configuration(topology="processes", broker_options={"state_dirr": "/tmp/x"})
+    assert "state_dirr" in _ignored(cfg)
 
 
 def test_third_party_broker_options_are_not_checked() -> None:
@@ -1747,14 +1757,13 @@ def test_broker_options_naming_no_broker_are_checked_against_every_builtin_one(
     tmp_path: Path, monkeypatch
 ) -> None:
     """Options whose own source selects no broker cannot be checked against the
-    broker they were written for, so a key no built-in broker reads fails."""
+    broker they were written for, so a key no built-in broker reads is reported."""
     (tmp_path / "pyproject.toml").write_text(
         '[tool.modulith.broker_options]\nhint_path = "b.hints"\nstate_dirr = "/tmp/s"\n'
     )
     monkeypatch.setenv("MODULITH_TOPOLOGY", "processes")
 
-    with pytest.raises(ConfigurationError, match=r"state_dirr.*Did you mean.*'state_dir'"):
-        load_configuration()
+    assert re.search(r"state_dirr.*Did you mean 'state_dir'", _ignored(load_configuration()))
 
 
 @pytest.mark.parametrize(
@@ -1792,7 +1801,7 @@ def test_redis_options_load_when_pyproject_sets_processes_topology_but_no_broker
     assert load_configuration(**overrides).broker == "redis-streams"
 
 
-def test_misspelled_option_fails_when_pyproject_sets_processes_topology_but_no_broker(
+def test_misspelled_option_is_reported_when_pyproject_sets_processes_topology_but_no_broker(
     tmp_path: Path, monkeypatch
 ) -> None:
     (tmp_path / "pyproject.toml").write_text(
@@ -1801,22 +1810,21 @@ def test_misspelled_option_fails_when_pyproject_sets_processes_topology_but_no_b
     )
     monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
 
-    with pytest.raises(ConfigurationError, match=r"stream_prefx.*Did you mean.*'stream_prefix'"):
-        load_configuration()
+    assert re.search(r"stream_prefx.*Did you mean 'stream_prefix'", _ignored(load_configuration()))
 
 
 def test_configure_broker_options_are_checked_against_the_broker_pyproject_names(
     tmp_path: Path,
 ) -> None:
-    """The same key in pyproject.toml's own broker_options fails, so passing it
+    """The same key in pyproject.toml's own broker_options is reported, so passing it
     through configure() must not slip it past the broker pyproject.toml names."""
     (tmp_path / "pyproject.toml").write_text('[tool.modulith]\nbroker = "database"\n')
 
-    with pytest.raises(ConfigurationError, match=r"for broker='database': \['pool_sze'\]"):
-        load_configuration(broker_options={"url": "sqlite+aiosqlite:///b.db", "pool_sze": 5})
+    cfg = load_configuration(broker_options={"url": "sqlite+aiosqlite:///b.db", "pool_sze": 5})
+    assert re.search(r"pool_sze in configure\(\).*Did you mean 'pool_size'", _ignored(cfg))
 
 
-def test_an_option_of_another_builtin_broker_is_ignored_with_one_warning(
+def test_each_option_of_another_builtin_broker_is_ignored_with_one_warning(
     tmp_path: Path, caplog
 ) -> None:
     """The README sets state_dir for the default broker and then swaps in Redis,
@@ -1830,11 +1838,9 @@ def test_an_option_of_another_builtin_broker_is_ignored_with_one_warning(
         load_configuration()
 
     assert cfg.broker == "redis-streams"
-    [message] = [record.getMessage() for record in caplog.records]
-    assert "broker='redis-streams' ignores" in message
-    assert "'shm_capacity' (shm)" in message
-    assert "'state_dir' (database, shm)" in message
-    assert "stream_prefix" not in message
+    capacity, state_dir = [record.getMessage() for record in caplog.records]
+    assert "broker_options.shm_capacity" in capacity
+    assert "broker_options.state_dir" in state_dir
 
 
 @pytest.mark.parametrize("named", ["", 'broker = "redis-streams"\n'])
@@ -1861,9 +1867,9 @@ def test_a_typo_of_another_broker_s_option_suggests_no_other_setting(
     broker: str, typo: str
 ) -> None:
     """poll_block_ms was suggested for poll_interval_ms, a different setting."""
-    with pytest.raises(ConfigurationError, match=typo) as caught:
-        load_configuration(broker=broker, broker_options={typo: 50})
-    assert "Did you mean" not in str(caught.value)
+    ignored = _ignored(load_configuration(broker=broker, broker_options={typo: 50}))
+    assert typo in ignored
+    assert "Did you mean" not in ignored
 
 
 @pytest.mark.parametrize(
@@ -1891,33 +1897,31 @@ def test_documented_builtin_broker_options_load(broker: str, options: dict[str, 
         ({"broker": "database"}, "MODULITH_BROKER_url", "MODULITH_BROKER_URL"),
     ],
 )
-def test_misspelled_builtin_broker_env_var_is_rejected_with_a_hint(
+def test_misspelled_builtin_broker_env_var_is_reported_with_a_hint(
     monkeypatch, overrides: dict[str, str], typo: str, suggestion: str
 ) -> None:
     """Built-in brokers read each option from MODULITH_BROKER_<OPTION>, so a
-    misspelled name was dropped and the broker ran on its default."""
+    misspelled name is dropped and the broker runs on its default."""
     monkeypatch.setenv(typo, "sqlite+aiosqlite:///b.db")
 
-    with pytest.raises(ConfigurationError, match=rf"'{typo}' -> '{suggestion}'"):
-        load_configuration(**overrides)
+    ignored = _ignored(load_configuration(**overrides))
+    assert re.search(rf"{typo} is ignored.*Did you mean '{suggestion}'", ignored)
 
 
 @pytest.mark.parametrize("marker", ["1", "0", " ", "not-a-pid", "parent"])
-def test_a_broker_env_typo_is_rejected_unless_the_supervisor_is_the_parent(
-    monkeypatch, marker: str
+def test_a_broker_env_typo_is_reported_unless_the_supervisor_is_the_parent(
+    monkeypatch, caplog, marker: str
 ) -> None:
-    """Only a worker that ``modulith run`` started skips the check; the marker
+    """Only a worker that ``modulith run`` started leaves it out; the marker
     leaking into another process (one a worker spawns, a shell opened from it)
     must not silence a typo there."""
     monkeypatch.setenv("MODULITH_BROKER_URLL", "sqlite+aiosqlite:///b.db")
     parent = str(os.getppid())
     monkeypatch.setenv("MODULITH_SUPERVISOR_PID", parent if marker == "parent" else marker)
 
-    if marker == "parent":
+    with caplog.at_level(logging.WARNING, logger="modulith.config"):
         assert load_configuration(broker="database").broker == "database"
-    else:
-        with pytest.raises(ConfigurationError, match="'MODULITH_BROKER_URLL'"):
-            load_configuration(broker="database")
+    assert ("MODULITH_BROKER_URLL" in caplog.text) == (marker != "parent")
 
 
 @pytest.mark.parametrize(
@@ -1946,45 +1950,42 @@ def test_broker_env_vars_that_are_no_builtin_typo_load(
 
 
 @pytest.mark.parametrize("broker", ["database", "shm", "redis-streams"])
-def test_consumer_group_env_var_is_rejected_as_removed(monkeypatch, broker: str) -> None:
+def test_consumer_group_env_var_is_reported_as_removed(monkeypatch, broker: str) -> None:
     """The hint pointed to MODULITH_BROKER_EXPECTED_CONSUMER_GROUPS, a
     database-only option with another meaning, instead of saying that 0.11.0
     removed consumer_group."""
     monkeypatch.setenv("MODULITH_BROKER_CONSUMER_GROUP", "workers")
 
-    with pytest.raises(ConfigurationError, match=r"CONSUMER_GROUP.*removed in 0\.11\.0") as caught:
-        load_configuration(broker=broker)
-    assert "EXPECTED_CONSUMER_GROUPS" not in str(caught.value)
+    ignored = _ignored(load_configuration(broker=broker))
+    assert re.search(r"CONSUMER_GROUP.*removed in 0\.11\.0", ignored)
+    assert "EXPECTED_CONSUMER_GROUPS" not in ignored
 
 
-def test_consumer_group_broker_option_is_rejected_as_removed(tmp_path: Path) -> None:
+def test_consumer_group_broker_option_is_reported_as_removed(tmp_path: Path) -> None:
     (tmp_path / "pyproject.toml").write_text(
         '[tool.modulith]\nbroker = "database"\n\n'
         '[tool.modulith.broker_options]\nconsumer_group = "workers"\n'
     )
 
-    with pytest.raises(
-        ConfigurationError, match=r"consumer_group was removed in 0\.11\.0"
-    ) as caught:
-        load_configuration()
-    assert "Did you mean" not in str(caught.value)
+    ignored = _ignored(load_configuration())
+    assert re.search(r"consumer_group.*removed in 0\.11\.0", ignored)
+    assert "Did you mean" not in ignored
 
 
-def test_hint_for_options_naming_no_broker_says_which_brokers_read_it(
+def test_options_naming_no_broker_get_no_hint_the_running_broker_would_ignore(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """The broker those options were written for is unknown, so a hint may name
-    an option the running broker ignores; it says whose option it is."""
+    """The broker those options were written for is unknown, so poll_interval_ms,
+    which the running one does not read, is no advice."""
     (tmp_path / "pyproject.toml").write_text(
         '[tool.modulith]\ntopology = "processes"\n\n'
         "[tool.modulith.broker_options]\npoll_intervl_ms = 50\n"
     )
     monkeypatch.setenv("MODULITH_BROKER", "redis-streams")
 
-    with pytest.raises(
-        ConfigurationError, match=r"'poll_intervl_ms' -> 'poll_interval_ms' \(database, shm\)"
-    ):
-        load_configuration()
+    ignored = _ignored(load_configuration())
+    assert "poll_intervl_ms" in ignored
+    assert "Did you mean" not in ignored
 
 
 @pytest.mark.parametrize(

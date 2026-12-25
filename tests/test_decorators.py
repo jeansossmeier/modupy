@@ -750,21 +750,21 @@ def test_listener_on_a_callable_class_asks_for_an_instance() -> None:
                 pass
 
 
-def _yielding() -> Callable[..., Any]:
+def _build_yielding() -> Callable[..., Any]:
     async def handler(evt: E) -> AsyncIterator[E]:
         yield evt
 
     return handler
 
 
-def _yielding_sync() -> Callable[..., Any]:
+def _build_yielding_sync() -> Callable[..., Any]:
     def handler(evt: E) -> Iterator[E]:
         yield evt
 
     return handler
 
 
-def _yielding_instance() -> Callable[..., Any]:
+def _build_yielding_instance() -> Callable[..., Any]:
     class Handler:
         async def __call__(self, evt: E) -> AsyncIterator[E]:
             yield evt
@@ -772,7 +772,7 @@ def _yielding_instance() -> Callable[..., Any]:
     return Handler()
 
 
-@pytest.mark.parametrize("build", [_yielding, _yielding_sync, _yielding_instance])
+@pytest.mark.parametrize("build", [_build_yielding, _build_yielding_sync, _build_yielding_instance])
 def test_listener_rejects_a_generator(build: Callable[[], Callable[..., Any]]) -> None:
     """Calling a generator function runs none of its body, so the event would be lost."""
     with pytest.raises(TypeError, match="yield") as excinfo:
@@ -904,18 +904,19 @@ async def test_listener_resolves_a_quoted_annotation_under_the_future_import() -
 
 
 @pytest.mark.asyncio
-async def test_a_plain_def_listener_that_returns_a_coroutine_fails() -> None:
-    """Nothing awaits the coroutine, so the work it stands for would be lost in silence."""
+async def test_a_plain_def_listener_that_returns_a_generator_fails() -> None:
+    """Nothing iterates the generator, so the work it stands for would be lost in silence."""
     ran: list[E] = []
 
-    async def work(evt: E) -> None:
+    def work(evt: E) -> Iterator[None]:
         ran.append(evt)
+        yield
 
     @listener
     def handler(evt: E) -> Any:
         return work(evt)
 
-    with pytest.raises(TypeError, match="async def") as excinfo:
+    with pytest.raises(TypeError, match="Loop over it") as excinfo:
         await publish(E())
 
     assert "handler" in str(excinfo.value)

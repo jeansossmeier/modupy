@@ -468,8 +468,8 @@ def _run_in_listener_context(func: Callable[..., Any], event: Any) -> Any:
     if inspect.isgenerator(result) or inspect.isasyncgen(result):
         raise TypeError(
             f"listener {_listener_name(func)} returned a "
-            f"{type(result).__name__} that nothing runs, so its work would be lost. Make it "
-            "'async def' and await the call."
+            f"{type(result).__name__} that nothing runs, so its work would be lost. Loop "
+            "over it inside the listener."
         )
     return result
 
