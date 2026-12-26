@@ -84,7 +84,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - One commit's events are delivered at most `pool_size` at a time (5 unless set). A commit with hundreds of events used to open a connection for each, and some listeners then ran twice
 - The startup banner is three lines: the modules, then `package=myapp, outbox=memory, broker=memory, topology=single`, and a line about the outbox when it is off. `ready` is no longer logged
 - A test suite inside the application package (`myapp/tests/`) is no longer imported at startup or given a worker. A module that is only named `tests` stays one
-- Storing an event of 20 dataclasses takes a twentieth of the CPU time it did, and reading it back about a thirteenth (Python 3.13)
+- Storing an event that holds a list of 20 dataclasses takes a twentieth of the CPU time it did, and reading it back about a thirteenth (Python 3.13)
 
 #### Verifier and tools
 
@@ -132,7 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A session that went away without `unbind_session()` kept taking the events published after it, and `session.expunge_all()` before the commit removed the events but kept the rows
 - Events saved through a synchronous SQLAlchemy session are delivered right after the commit, instead of up to a minute later
 - The outbox retry loop no longer stops at an error text, a timestamp or a trace context it cannot store or read, nor when a listener raises `asyncio.CancelledError`. It works off a backlog without a pause, where it delivered at most 100 events per 30 seconds, and neither older events that wait for their retry nor another module's events hold up one that is due
-- An event with a field the running version does not declare is delivered without that field and with a WARNING, instead of failing during a rolling deploy or after a rollback
+- An event with a field the running version does not declare is delivered without that field and with a WARNING, instead of failing during a rolling deploy or after a rollback. A new field in a class inside the event still fails, so update the processes that listen first
 - Stored values that could never be read back now arrive: a `Literal` beside another type, an enum with values of different types, a `datetime` in a `date` field, a union behind a `type` alias. Retry such dead letters with `modulith outbox retry`
 - `modulith outbox retry` and `dead-letter --retry-all` reach an event that died under a lower `dead_letter_after_attempts` than today's, and one whose process died, as soon as its claim has ended (60 seconds). They never deliver an event a second time because another process has just retried it
 - `modulith outbox purge` deletes 5,000 rows at a time. Publishers waited for as long as one large delete took, up to 28 seconds on MySQL, and failed on SQLite
@@ -146,7 +146,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `publish_sync()` calls no longer block one another under load, and one listener that called `sys.exit()` no longer breaks every later call. On Python 3.11, a `def` listener whose `next()` found nothing made `publish()` wait for ever
 - Two event loops can share an outbox, as `publish_sync()` beside `await publish()` does. On asyncpg and the MySQL drivers that failed with `attached to a different loop` or crashed the process
 - A child of `os.fork()`, such as a fork-started `multiprocessing` worker, no longer uses its parent's database connections, which broke the next call of both
-- A database server that accepts connections but does not answer no longer blocks `publish()` on the `database` broker for ever: it raises `TimeoutError` after 60 seconds, and the worker's `/health` reports `degraded` after 30
+- A PostgreSQL or MySQL server that stops answering no longer blocks a `publish()` on the `database` broker, or the outbox's retry loop, for ever: the call fails with `TimeoutError` after 60 seconds, and a worker's `/health` reports `degraded` after 30
 - A `redis-streams` worker opens its port at once and works off its backlog afterwards, and stopping it hands unfinished events back without counting a delivery, so repeated deploys no longer dead-letter a healthy event
 - With redis-py 8, more than 100 publishes at the same time no longer fail with `Too many connections`, and a URL with `?protocol=3` delivers events at once instead of a minute later
 - An `async def` listener stuck in a call without a timeout no longer keeps the server from stopping: it is cancelled after 10 seconds, and its event is delivered again after the restart. Python cannot stop a plain `def` listener, so give calls that can hang a timeout of their own
@@ -193,7 +193,7 @@ From 0.13.2. Steps 1 to 5 run in a branch and change no data.
 pip install -U 'modupy[fastapi,cli]'   # with the extras you use; uv: uv sync --upgrade-package modupy
 ```
 
-**2. Check that it starts**, with the settings and environment variables of production:
+**2. Check that it starts:**
 
 ```bash
 modulith doctor
@@ -205,7 +205,7 @@ modulith doctor
 - a `@listener` that could never run
 - a `pyproject.toml` or state directory that another user controls
 
-A WARNING about an unknown option or variable means that it never did anything. Correct the name, or delete it.
+A WARNING about an unknown option or variable means that it never did anything. Correct the name, or delete it. An option of the broker shows up only with that broker configured, so run this with the settings of production, not of your laptop.
 
 **3. Check the boundaries**, first without the baseline:
 
@@ -213,12 +213,12 @@ A WARNING about an unknown option or variable means that it never did anything. 
 modulith verify
 ```
 
-Read `listener-not-imported` first: those listeners never ran, and adding the import starts them. Do not leave this to `--mode=ratchet`. It stays green with a baseline that 0.13.2 wrote, and only a note says how many violations are new. For a line you want to keep, end it with `# modulith: ignore[<rule>]`.
+Read `listener-not-imported` first: those listeners never ran, and adding the import starts them. Do not leave this to `--mode=ratchet`. It stays green with a baseline that 0.13.2 wrote, and only a note says how many violations are new. For a line you want to keep, end it with `# modulith: ignore[<rule>]`. With `auto_discover = false`, or a package in which it found no module, 0.13.2 checked nothing and passed; both are checked now.
 
 **4. Check your event fields**, if you use the outbox or a broker:
 
 ```bash
-grep -rnE 'Sequence\[|Mapping\[|Iterable\[|Set\[|TypedDict|NamedTuple' myapp/contracts
+grep -rnE 'Sequence\[|Mapping\[|Iterable\[|Set\[|TypedDict|NamedTuple|^type ' myapp/contracts*
 ```
 
 Change each listener that reads such a field as JSON: `line["price"]` becomes `line.price`. [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md#from-0132-event-values) has the full table, and a script that finds stored events which this release cannot read. Let 0.13.2 deliver those before you deploy.
@@ -245,7 +245,7 @@ modulith events --update-schemas    # only with the outbox or a broker; commit .
 rm -f .modulith-schemas.json        # the cache of the old doctor
 ```
 
-**Going back to 0.13.2.** It runs on the migrated tables and delivers the events that wait there, except those that hold one of the [new forms](MIGRATION_GUIDE.md#from-0132-event-values). Restore `.modulith-baseline.json` from git. Only its `modulith migrate` fails, with `Can't locate revision identified by '0010_outbox_sqlite_pending'`. If your deploy runs it, run this SQL first:
+**Going back to 0.13.2.** It runs on the migrated tables and delivers the events that wait there, except those that hold one of the [new forms](MIGRATION_GUIDE.md#from-0132-event-values). Restore `.modulith-baseline.json` and the listeners you changed in step 4 from git. Only its `modulith migrate` fails, with `Can't locate revision identified by '0010_outbox_sqlite_pending'`. If your deploy runs it, run this SQL first (after `modulith migrate --schema orders`, the table is `orders.modulith_alembic_version`):
 
 ```sql
 UPDATE modulith_alembic_version SET version_num = '0009_outbox_ts_microseconds';
@@ -257,7 +257,7 @@ When you upgrade again, `modulith migrate` is all it takes.
 
 Scripts and pipelines
 
-- These exit 1 where they exited 0: `modulith doctor` when the app would not start or cannot reach its database or broker, `modulith outbox retry` and `dead-letter --retry-all` when a listener failed again, `modulith migrate <revision>` on a database already past it, and `modulith dev --isolate` with `--topology single`. `modulith broker` commands that cannot reach the broker exit 1 instead of 2
+- These exit 1 where they exited 0: `modulith doctor` when the app would not start or cannot reach its database or broker, `modulith outbox retry` and `dead-letter --retry-all` when a listener failed again, `modulith migrate <revision>` on a database already past it, and `modulith verify` for a package without modules. `modulith broker` commands that cannot reach the broker exit 1 instead of 2
 - Add `--force` to scripts that write `modulith k8s-manifest --output` over a file
 - `outbox.force_retry()` returns `"failed"` instead of `"retried"` for a listener that failed again
 

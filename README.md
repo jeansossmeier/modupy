@@ -19,7 +19,7 @@ The outbox needs a `transaction()` around each write, and splitting what modules
 When a model hangs or crashes, its module can run in a process of its own, and the rest of the app keeps answering: [measured here](#keep-a-misbehaving-ai-feature-from-taking-the-api-down).
 modupy is not an AI framework; it is the backend your AI framework runs in.
 
-[See it work](#see-it-work) · [Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
+[See it work](#see-it-work) · [Is it right for you?](#is-modupy-right-for-you) · [Quickstart](#quickstart) · [How it grows](#how-it-grows-with-your-company) · [Ready for AI](#ready-for-ai) · [Examples](#examples) · [Docs](#documentation)
 
 > Pre-1.0 alpha: breaking changes can land in 0.x releases. See [Status](#status).
 
@@ -34,7 +34,7 @@ uv run modulith dev myapp.main:app
 ```
 
 That is a FastAPI app with three modules, their tests, and a [skill](#keep-ai-coding-assistants-inside-the-lines) that teaches your AI assistant modupy.
-Place an order at `http://127.0.0.1:8000/docs`, and the terminal shows where it went:
+Place an order at <http://127.0.0.1:8000/docs>, and the terminal shows where it went:
 
 ```text
 event:    OrderCreated from orders → inventory.reserve <1 ms, payments.charge 1 ms
@@ -384,7 +384,7 @@ $ curl -s localhost:8000/inventory/ord-1
 ### Install
 
 ```bash
-pip install 'modupy[fastapi,cli]'
+pip install 'modupy[fastapi,cli]'   # or: uv add 'modupy[fastapi,cli]'
 ```
 
 `fastapi` brings FastAPI and uvicorn, and `cli` adds the `modulith` command.
@@ -480,6 +480,7 @@ $ curl -s localhost:8000/inventory/ord-1
 ```
 
 `contracts` only defines events, so it gets no process of its own.
+Two things do change: each module serves its own API docs, at `/orders/docs` and `/inventory/docs`, and WebSocket routes answer 403, because the proxy forwards HTTP only.
 The warnings at startup are about the default broker's production settings, which [step 3](#3-give-busy-modules-their-own-processes) covers.
 
 ### Test it
@@ -655,7 +656,7 @@ Delivery is at least once, so make listeners safe to run twice.
 Watch delivery, and fix it when a listener keeps failing:
 
 ```bash
-modulith outbox status                    # incomplete, completed and dead-lettered counts
+modulith outbox status                    # how many events wait, are delivered, gave up, or lost their listener
 modulith outbox log <order id>            # what happened to one order, listener by listener
 modulith outbox dead-letter --retry-all   # replay the events whose listeners gave up
 ```
@@ -725,7 +726,8 @@ modulith openapi --output openapi.json      # one OpenAPI spec covering every mo
 
 Events that wait in the outbox or a broker outlive a deploy, so once you commit `.modulith-event-schemas.json`, `modulith verify` fails on a change to an event that those could not survive, and says how to make it safely.
 
-`k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines).
+`k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines), and `--force` to replace the file it wrote before.
+Behind an ingress or nginx, set `FORWARDED_ALLOW_IPS` to its address where `modulith run` or the pods start, or your app sees the proxy as the client and `http` as the scheme.
 Install `modupy[otel]` and configure an OpenTelemetry tracer provider, and every publish and every listener call gets a span.
 
 ## Already have a codebase?
@@ -759,8 +761,8 @@ default = 1
 reports = 4
 ```
 
-Every single-value setting under `[tool.modulith]` can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`. `own_process` and the tables (`outbox_options`, `broker_options`, `workers`, `subscriptions`) come from `pyproject.toml` only. A misspelled variable or broker option changes nothing, so modupy logs a warning that names it and the nearest real one.
-[API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists every setting and its default, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
+Every single-value setting under `[tool.modulith]` can also come from an environment variable, such as `MODULITH_OUTBOX_URL` or `MODULITH_BROKER`. `own_process` and the tables (`outbox_options`, `broker_options`, `workers`, `subscriptions`) come from `pyproject.toml` only, except that most broker options have a variable of their own, such as `MODULITH_BROKER_STATE_DIR`. A misspelled variable or broker option changes nothing, so modupy logs a warning that names it and the nearest real one.
+[API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md#configuration) lists every setting and its default, [the settings reference](https://github.com/jeansossmeier/modupy/blob/main/modulith/skill/references/configuration.md) every outbox and broker option, [ARCHITECTURE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md) explains how settings resolve (§3), outbox retries (§7) and brokers (§8), and [DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#actuator-access-_modulith) covers securing the actuator endpoints.
 
 ## CLI
 
@@ -778,7 +780,7 @@ Every single-value setting under `[tool.modulith]` can also come from an environ
 | `modulith run myapp.main:app` | runs for production; add `--topology processes` for one process per module | deploying |
 | `modulith migrate` | creates or updates the outbox and database-broker tables | deploying, and after each upgrade |
 | `modulith outbox log [text]` | shows what happened to recent events, or to those of one order, event or listener | support and incidents |
-| `modulith outbox status` | counts incomplete, completed and dead-lettered events | operations |
+| `modulith outbox status` | counts incomplete, completed and dead-lettered events, and those whose listener no longer exists | operations |
 | `modulith outbox failing` | lists events still being retried, with their last error | incidents |
 | `modulith outbox dead-letter` | lists the events whose listeners gave up; `--retry-all` replays them, `--event` and `--listener` narrow it | incidents |
 | `modulith outbox retry <id>` | retries one publication now | incidents |
@@ -848,9 +850,9 @@ Every pull request and every push to `main` runs more than 5,000 hermetic tests 
 - [docs/DEPLOYMENT.md](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md): Docker and Kubernetes, scaling, health probes and operations
 - [docs/API_REFERENCE.md](https://github.com/jeansossmeier/modupy/blob/main/docs/API_REFERENCE.md): the public API, generated from docstrings
 - [docs/STABILITY.md](https://github.com/jeansossmeier/modupy/blob/main/docs/STABILITY.md): what is guaranteed across 0.x releases
-- [MIGRATION_GUIDE.md](https://github.com/jeansossmeier/modupy/blob/main/MIGRATION_GUIDE.md): adopting modupy in an existing codebase
+- [MIGRATION_GUIDE.md](https://github.com/jeansossmeier/modupy/blob/main/MIGRATION_GUIDE.md): adopting modupy in an existing codebase, and upgrading an app that uses it
 - [ROADMAP.md](https://github.com/jeansossmeier/modupy/blob/main/ROADMAP.md): what comes next
-- [CHANGELOG.md](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md): what changed in each release
+- [CHANGELOG.md](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md): what changed in each release, with an [upgrade checklist](https://github.com/jeansossmeier/modupy/blob/main/CHANGELOG.md#upgrade-checklist)
 
 ## Contributing
 
