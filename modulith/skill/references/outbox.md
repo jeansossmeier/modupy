@@ -145,7 +145,7 @@ Why each lifespan line is there:
 - `outbox.start()` must run inside the server's event loop, which is why it sits in the lifespan and not at module scope.
 - `outbox.shutdown()` gives deliveries in flight 10 seconds, then cancels them; their rows are delivered again after the restart. A plain `def` listener cannot be cancelled, so the process exits only when it returns, and another process may run it again meanwhile: give its blocking calls a timeout. `shutdown()` is final for the process: do not start a second lifespan in the same process.
 
-**5. Record the event schemas.** From now on events wait in the database across deploys. Run `modulith events --update-schemas` and commit `.modulith-schemas.json`: `modulith verify` then fails on a change to an event that a saved one could not survive, and names the safe way.
+**5. Record the event schemas.** From now on events wait in the database across deploys. Run `modulith events --update-schemas` and commit `.modulith-event-schemas.json`: `modulith verify` then fails on a change to an event that a saved one could not survive, and names the safe way.
 
 ## What "published inside a transaction" means
 

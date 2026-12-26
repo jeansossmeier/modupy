@@ -12,17 +12,22 @@ code: a class whose file was not imported goes by the name its import spells.
 
 from __future__ import annotations
 
+import os
 import re
 import sys
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from weakref import WeakSet
 
 from .builtin._source import (
+    _IMPORTERS_BY_NAME,
+    _LOADERS,
     _TEST_FILE,
     Definition,
+    ModuleScan,
     SourceFile,
     SourceReader,
     _find_package_dir,
@@ -62,6 +67,16 @@ def _loaded(path: str) -> object:
     return None
 
 
+# The modules imported after startup, to read an event class in them.
+late_modules: WeakSet[ModuleType] = WeakSet()
+
+
+def _loaded_at_startup(module: str) -> bool:
+    """Whether importing the application's modules imported this one too."""
+    loaded = sys.modules.get(module)
+    return loaded is not None and not (isinstance(loaded, ModuleType) and loaded in late_modules)
+
+
 def _means(path: str, function: Callable[..., Any]) -> bool:
     """Whether *path* is modulith's own *function*, under any name."""
     return _loaded(path) is function
@@ -91,6 +106,39 @@ def _is_event(cls: type | None) -> bool:
     return cls is not None and (
         hasattr(cls, "__modulith_event__") or hasattr(cls, "__modulith_externalized__")
     )
+
+
+def defined_events(files: list[SourceFile]) -> dict[str, bool]:
+    """Every event class *files* define, by its dotted name, and whether it is externalized.
+
+    A class whose file was not imported is known by its decorators and by those
+    of the classes it derives from.
+    """
+    definitions = {
+        f"{file.module}.{definition.qualname}": definition
+        for file in files
+        for definition in file.classes
+    }
+
+    def externalized(name: str, below: tuple[str, ...] = ()) -> bool | None:
+        """None for a class that is no event."""
+        cls = _loaded(name)
+        if isinstance(cls, type):
+            return hasattr(cls, "__modulith_externalized__") if _is_event(cls) else None
+        if name not in definitions or name in below:
+            return None
+        definition = definitions[name]
+        marks = [externalized(base, (*below, name)) for base in definition.bases]
+        marks += [
+            _means(decorator, _externalized)
+            for decorator in definition.decorators
+            if _means(decorator, _externalized) or _means(decorator, _event)
+        ]
+        found = [mark for mark in marks if mark is not None]
+        return any(found) if found else None
+
+    marked = {name: externalized(name) for name in definitions}
+    return {name: mark for name, mark in marked.items() if mark is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -146,56 +194,81 @@ def _application(modules: list[ModuleInfo]) -> str:
     return modules[0].package.rpartition(".")[0] if modules else ""
 
 
-def _application_files(modules: list[ModuleInfo], reader: SourceReader) -> list[SourceFile]:
-    """Every scanned file of the application, those outside its modules included."""
+def _is_test(file: SourceFile) -> bool:
+    return _TEST_FILE.fullmatch(file.path.name) is not None and not _loaded_at_startup(file.module)
+
+
+def application_scans(modules: list[ModuleInfo], reader: SourceReader) -> list[ModuleScan]:
+    """The scans that cover the application, its files outside the modules included."""
     packages = [module.package for module in modules]
     application = _application(modules)
     if application and _find_package_dir(application) is not None:
         packages.append(application)
-    files = {file.path: file for package in packages for file in reader.module(package).files}
-    return [
-        file
-        for path, file in files.items()
-        if not _TEST_FILE.fullmatch(path.name) or file.module in sys.modules
-    ]
+    return [reader.module(package) for package in packages]
 
 
-def _pyproject(application: str) -> Path | None:
-    """The ``pyproject.toml`` around the application package, directly or as ``src/``."""
-    package_dir = _find_package_dir(application) if application else None
-    if package_dir is None:
-        return None
-    beside = package_dir.parents[application.count(".")]
-    found = (directory / "pyproject.toml" for directory in (beside, beside.parent))
-    return next((path for path in found if path.is_file()), None)
+def _scanned_files(modules: list[ModuleInfo], reader: SourceReader) -> list[SourceFile]:
+    scans = application_scans(modules, reader)
+    return list({file.path: file for scan in scans for file in scan.files}.values())
 
 
-def _project_files(application: str, reader: SourceReader, stems: set[str]) -> list[SourceFile]:
-    """The project's files outside the application package that mention one of *stems*.
+def application_files(modules: list[ModuleInfo], reader: SourceReader) -> list[SourceFile]:
+    """The files of the application that are no tests."""
+    return [file for file in _scanned_files(modules, reader) if not _is_test(file)]
 
-    Without a ``pyproject.toml``, only the files beside the package are read:
-    nothing says how far the project reaches.
+
+def _project_root(directory: Path) -> Path | None:
+    """The repository around *directory*, or else the project."""
+    # Neither is a project, even when it holds one of these files.
+    whole = (Path(directory.anchor), Path(os.path.expanduser("~")))
+    for names in ((".git",), ("pyproject.toml", "setup.cfg", "setup.py")):
+        for around in (directory, *directory.parents):
+            if around not in whole and any((around / name).exists() for name in names):
+                return around
+    return None
+
+
+def _project_files(
+    application: str, reader: SourceReader, stems: set[str]
+) -> tuple[list[SourceFile], list[Path]]:
+    """What the project holds outside the application package that can load a file of it.
+
+    The Python files that mention one of *stems* or a loader, and the files
+    that declare entry points. Outside any project only the packages around the
+    application and what is beside them is read: nothing says how far to look.
     """
     package_dir = _find_package_dir(application) if application else None
     if package_dir is None:
-        return []
-    pyproject = _pyproject(application)
-    root = pyproject.parent if pyproject else package_dir.parents[application.count(".")]
+        return [], []
+    source_root = package_dir.parents[application.count(".")]
+    root = _project_root(source_root) or _project_root(Path.cwd())
     paths = (
         source_files(root, ("build", "dist", "site-packages")).files
-        if pyproject
-        else sorted(root.glob("*.py"))
+        if root is not None
+        else [
+            *sorted(source_root.glob("*.py")),
+            *source_files(source_root / application.partition(".")[0]).files,
+        ]
     )
-    mentions = re.compile("|".join(map(re.escape, sorted(stems))).encode())
-    return [
-        reader.file(
-            path, ".".join(path.relative_to(root).parts[:-1]), path.relative_to(root).as_posix()
-        )
-        for path in paths
-        if not path.is_relative_to(package_dir)
-        and not _TEST_FILE.fullmatch(path.name)
-        and mentions.search(_source(path))
+    stems = {*stems, *(path.stem for path in paths if _TEST_FILE.fullmatch(path.name))}
+    words = {word.encode() for word in stems | _LOADERS | _IMPORTERS_BY_NAME}
+    words |= {b"import_module", b"__import__"}
+    files = []
+    for path in paths:
+        if not path.is_relative_to(package_dir) and words & set(_WORD.findall(_source(path))):
+            inside = path.is_relative_to(source_root)
+            relative = path.relative_to(source_root if inside or root is None else root)
+            files.append(reader.file(path, ".".join(relative.parts[:-1]), relative.as_posix()))
+    directories = [source_root]
+    if root is not None:
+        directories += [above for above in source_root.parents if above.is_relative_to(root)]
+        directories.append(root)
+    metadata = [
+        directory / name
+        for directory in dict.fromkeys(directories)
+        for name in ("pyproject.toml", "setup.cfg", "setup.py")
     ]
+    return files, [path for path in metadata if path.is_file()]
 
 
 def _source(path: Path) -> bytes:
@@ -217,86 +290,94 @@ def _starts_by_itself(file: SourceFile) -> bool:
 def unloaded_files(modules: list[ModuleInfo]) -> list[UnloadedFile]:
     """The files whose listeners do not run just because their module is imported.
 
-    A file counts as used when any other file of the project that is not a test
-    imports it, at any depth and under any condition, or when that file or
-    ``pyproject.toml`` spells its dotted name in a string, as a script's entry
-    point does. A module that was not imported itself is left out: nothing is
-    known about it.
+    A file counts as used when any other file of the project imports it, at any
+    depth and under any condition, or when that file or the project's metadata
+    spells its dotted name, as a script's entry point does. A test counts only
+    if something else imports it. A module that was not imported itself is left
+    out: nothing is known about it.
     """
     with shared_scan() as reader:
         candidates = {
             file.module: UnloadedFile(file, module, listeners)
             for module in modules
-            if module.package in sys.modules
+            if _loaded_at_startup(module.package)
             for file in reader.module(module.package).files
-            if file.module not in sys.modules and not _TEST_FILE.fullmatch(file.path.name)
+            if not _loaded_at_startup(file.module) and not _is_test(file)
             if (listeners := [d for d in file.decorated if _is_listener(d)])
         }
         if not candidates:
             return []
-        stems = {name.rpartition(".")[2] for name in candidates}
-        application = _application(modules)
-        files = [
-            *_application_files(modules, reader),
-            *_project_files(application, reader, stems),
-        ]
-        started = {
+        scanned = _scanned_files(modules, reader)
+        waiting = {file.module: file for file in scanned if _is_test(file)}
+        waiting |= {name: found.file for name, found in candidates.items()}
+        stems = {name.rpartition(".")[2] for name in waiting}
+        others, metadata = _project_files(_application(modules), reader, stems)
+        waiting = {file.module: file for file in others if _is_test(file)} | waiting
+        imported = {
             name: found.file.location
             for name, found in candidates.items()
             if _starts_by_itself(found.file)
         }
-        if pyproject := _pyproject(application):
-            for name, line in _quoted(_source(pyproject), candidates):
-                started.setdefault(name, f"{pyproject.name}:{line}")
-        return _with_importers(candidates, files, started)
+        for path in metadata:
+            for name, line in _named(_DOTTED, _source(path), candidates):
+                imported.setdefault(name, f"{path.name}:{line}")
+        running = [file for file in (*scanned, *others) if file.module not in waiting]
+        running += [waiting[name] for name in imported]
 
-
-def _with_importers(
-    candidates: dict[str, UnloadedFile], files: list[SourceFile], imported: dict[str, str]
-) -> list[UnloadedFile]:
-    """*candidates* with what imports each, reading *files* that may run.
-
-    *imported* holds those already known to run, and takes the others found.
-    """
-    pending = [file for file in files if file.module not in candidates or file.module in imported]
-    computed: list[tuple[str, str]] = []
-    while pending:
-        file = pending.pop()
-        computed += [(f"{file.location}:{line}", call) for line, call in file.unresolved]
-        for name, line in _imports(file, candidates):
-            if name not in imported:
-                imported[name] = f"{file.location}:{line}"
-                pending.append(candidates[name].file)
+        computed: list[tuple[str, str]] = []
+        while running:
+            file = running.pop()
+            computed += [(f"{file.location}:{line}", call) for line, call in file.unresolved]
+            for name, line in _imports(file, waiting, reader):
+                if name not in imported:
+                    imported[name] = f"{file.location}:{line}"
+                    running.append(waiting[name])
     result = []
     for name, found in candidates.items():
-        stem = name.rpartition(".")[2]
-        at = imported.get(name) or next((where for where, call in computed if stem in call), None)
+        stem = re.compile(rf"\b{re.escape(name.rpartition('.')[2])}\b")
+        at = imported.get(name) or next((at for at, call in computed if stem.search(call)), None)
         may = computed[0][0] if at is None and computed else None
         result.append(UnloadedFile(found.file, found.module, found.listeners, at, may))
     return sorted(result, key=lambda found: found.file.location)
 
 
-def _imports(file: SourceFile, candidates: Iterable[str]) -> Iterator[tuple[str, int]]:
-    """Each of *candidates* that *file* imports or quotes, with the line."""
-    wanted = set(candidates)
+def _imports(
+    file: SourceFile, names: Collection[str], reader: SourceReader
+) -> Iterator[tuple[str, int]]:
+    """Each of *names* that *file* imports or quotes, with the line."""
     for record in file.imports:
         if record.type_only:
             continue
-        # Importing ``a.b.c`` runs ``a.b`` too.
-        names = ("", *(f".{name}" for name in record.imported_names))
-        targets = [f"{record.target_module}{name}." for name in names]
-        for name in wanted:
-            if any(target.startswith(f"{name}.") for target in targets):
-                yield name, record.line
-    yield from _quoted(_source(file.path), wanted - {file.module})
+        package, imported = record.target_module, record.imported_names
+        if imported == ["*"] and any(name.startswith(f"{package}.") for name in names):
+            imported = reader.initializer(package).exports
+        for target in (package, *(f"{package}.{name}" for name in imported)):
+            yield from ((name, record.line) for name in _and_parents(target) if name in names)
+    for name, line in _named(_QUOTED, _source(file.path), names):
+        if name != file.module:
+            yield name, line
 
 
-def _quoted(source: bytes, names: Iterable[str]) -> Iterator[tuple[str, int]]:
-    """Each of *names* that starts a string in *source*, with the line."""
-    for name in names:
-        found = re.search(rb"""["']""" + re.escape(name).encode() + rb"\b", source)
-        if found is not None:
-            yield name, source.count(b"\n", 0, found.start()) + 1
+def _and_parents(dotted: str) -> Iterator[str]:
+    """``a.b.c``, ``a.b`` and ``a``: importing the first runs the others too."""
+    while dotted:
+        yield dotted
+        dotted = dotted.rpartition(".")[0]
+
+
+_WORD = re.compile(rb"[\w\x80-\xff]+")
+_DOTTED = re.compile(rb"(?<![\w.\x80-\xff-])([\w\x80-\xff]+(?:\.[\w\x80-\xff]+)+)")
+_QUOTED = re.compile(rb"""["']""" + _DOTTED.pattern)
+
+
+def _named(
+    pattern: re.Pattern[bytes], source: bytes, names: Collection[str]
+) -> Iterator[tuple[str, int]]:
+    """Each of *names* among the dotted names *pattern* finds in *source*, with the line."""
+    for found in pattern.finditer(source):
+        for name in _and_parents(found[1].decode("utf-8", "replace")):
+            if name in names:
+                yield name, source.count(b"\n", 0, found.start()) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +467,7 @@ class _Collector:
     def __init__(self, modules: list[ModuleInfo], reader: SourceReader, contracts: str) -> None:
         self.modules = modules
         self.contracts = contracts
-        self.files = _application_files(modules, reader)
+        self.files = application_files(modules, reader)
         self.unloaded = {found.file.path: found for found in unloaded_files(modules)}
         self.flows: dict[str, EventFlow] = {}
         self.source_root = self._source_root()
@@ -443,7 +524,9 @@ class _Collector:
                     renamed.append((name, file, definition))
         for name, file, definition in renamed:
             same = [
-                key for key, site in live.items() if key[0] == name and file.module in sys.modules
+                key
+                for key, site in live.items()
+                if key[0] == name and _loaded_at_startup(file.module)
             ]
             if same:
                 live.pop(same[0])
@@ -514,9 +597,12 @@ class _Collector:
             )
             if accepted:
                 return self._site(file, definition, "conditional", "nothing imports it (accepted)")
+            if found.may_be_imported_at is not None:
+                note = f"runs only if the computed import at {found.may_be_imported_at} loads it"
+                return self._site(file, definition, "conditional", note)
             note = "never runs: nothing imports this file"
             return self._site(file, definition, "never_runs", note, found.fix)
-        if file.module in sys.modules:
+        if _loaded_at_startup(file.module):
             return self._site(file, definition, "conditional", "not registered at startup")
         if self._module(file.module) is None:
             return self._site(
@@ -527,20 +613,13 @@ class _Collector:
     # -- definitions and publishers -----------------------------------------
 
     def _definitions(self) -> None:
+        events = defined_events(self.files)
         for file in self.files:
             for definition in file.classes:
                 name = f"{file.module}.{definition.qualname}"
-                cls = _loaded(name)
-                marked = (
-                    _is_event(cls)
-                    if isinstance(cls, type)
-                    else any(
-                        _means(decorator, _event) or _means(decorator, _externalized)
-                        for decorator in definition.decorators
-                    )
-                )
-                if marked or name in self.flows:
-                    flow = self._flow(name, cls if isinstance(cls, type) else None)
+                if name in events or name in self.flows:
+                    flow = self._flow(name)
+                    flow.externalized = flow.externalized or events.get(name, False)
                     flow.location = f"{file.location}:{definition.line}"
 
     def _publishers(self) -> None:

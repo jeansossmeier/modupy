@@ -723,7 +723,7 @@ modulith k8s-manifest --image myapp:1.0.0   # a Deployment and a Service per mod
 modulith openapi --output openapi.json      # one OpenAPI spec covering every module
 ```
 
-Events that wait in the outbox or a broker outlive a deploy, so once you commit `.modulith-schemas.json`, `modulith verify` fails on a change to an event that those could not survive, and says how to make it safely.
+Events that wait in the outbox or a broker outlive a deploy, so once you commit `.modulith-event-schemas.json`, `modulith verify` fails on a change to an event that those could not survive, and says how to make it safely.
 
 `k8s-manifest` needs the shared broker from [step 4](#4-spread-across-machines).
 Install `modupy[otel]` and configure an OpenTelemetry tracer provider, and every publish and every listener call gets a span.

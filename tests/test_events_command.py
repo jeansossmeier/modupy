@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
+from modulith.builtin import _source
 from modulith.cli import app
 from modulith.runtime import _runtime
 
@@ -353,6 +354,26 @@ def test_an_externalized_event_may_be_connected_in_another_application(shop) -> 
     assert "all connected" in result.stdout
 
 
+def test_an_event_in_a_file_startup_does_not_import_keeps_its_marks(shop) -> None:
+    exports = (
+        "from dataclasses import dataclass\n\nfrom modulith import event, externalized\n\n\n"
+        "@event\n@externalized(target='shipments')\n@dataclass\nclass Shipped:\n    id: str\n\n\n"
+        "@dataclass\nclass Returned(Shipped): ...\n"
+    )
+    api = (
+        "from modulith import publish\n\nfrom fakeapp.contracts.exports import Returned, Shipped\n"
+        "\n\nasync def ship():\n    await publish(Shipped('1'))\n    await publish(Returned('1'))\n"
+    )
+    shop.write({"fakeapp/contracts/exports.py": exports, "fakeapp/orders/api.py": api})
+
+    flows = shop.flows()
+
+    assert flows["Shipped"]["externalized"] is flows["Returned"]["externalized"] is True
+    assert flows["Shipped"]["location"] == "fakeapp/contracts/exports.py:9"
+    assert _problems(shop.run("events", "--json")) == {}
+    assert "fakeapp.contracts.exports" not in sys.modules
+
+
 def test_two_classes_of_one_name_are_told_apart(shop) -> None:
     """The publisher and the listener each use their own ``Placed``, so they never meet."""
     own = "\n\n@event\nclass Placed: ...\n\n\n@listener\ndef email(event: Placed): ...\n"
@@ -521,7 +542,22 @@ IMPORTED_ELSEWHERE = {
         "fakeapp/main.py": "from importlib import import_module\n\nfrom fakeapp.settings import "
         "PLUGINS\n\n\ndef start():\n    for name in PLUGINS:\n        import_module(name)\n",
     },
+    "star": {
+        "fakeapp/mail/__init__.py": "__all__ = ['handlers']\n",
+        "fakeapp/main.py": "from fakeapp.mail import *\n",
+    },
+    "star-in-between": {
+        "fakeapp/mail/public.py": "from .handlers import *\n",
+        "fakeapp/main.py": "import fakeapp.mail.public\n",
+    },
+    "named-like-a-test": {
+        "fakeapp/mail/speed_test.py": "from fakeapp.mail import handlers\n",
+        "fakeapp/main.py": "import fakeapp.mail.speed_test\n",
+    },
     "entry-point": {"fakeapp/settings.py": "RUN = 'fakeapp.mail.handlers:email'\n"},
+    "installed-entry-point": {
+        "setup.cfg": "[options.entry_points]\nfakeapp.plugins =\n    mail = fakeapp.mail.handlers\n"
+    },
     "project-script": {
         "pyproject.toml": '[project]\nname = "fakeapp"\n\n[project.scripts]\n'
         'mail-worker = "fakeapp.mail.handlers:main"\n'
@@ -561,44 +597,124 @@ def test_events_says_what_imports_a_file_that_startup_does_not(shop) -> None:
     assert "all connected" in result.stdout
 
 
-def test_a_source_layout_reads_the_whole_project(monkeypatch, make_fake_app, tmp_path) -> None:
-    """The package is in ``src/``; the program that imports the file is beside it."""
-    (tmp_path / "pyproject.toml").write_text('[tool.modulith]\npackage = "fakeapp"\n')
-    (tmp_path / "tools").mkdir()
-    (tmp_path / "tools" / "run.py").write_text("from fakeapp.mail import handlers\n")
-    package = tmp_path / "src" / "fakeapp"
-    for module, source in {"contracts": CONTRACTS, "mail": ""}.items():
-        (package / module).mkdir(parents=True)
-        (package / module / "__init__.py").write_text(source)
-    (package / "__init__.py").write_text("")
-    (package / "mail" / "handlers.py").write_text(HANDLERS)
-    monkeypatch.syspath_prepend(str(tmp_path / "src"))
-    monkeypatch.chdir(tmp_path)
-    try:
-        used = CliRunner().invoke(app, ["verify"])
-        (tmp_path / "tools" / "run.py").unlink()
-        unused = CliRunner().invoke(app, ["verify"])
-    finally:
-        _runtime._reset_for_testing()
-        for name in [n for n in sys.modules if n.partition(".")[0] == "fakeapp"]:
-            del sys.modules[name]
+@pytest.fixture
+def project(monkeypatch, tmp_path: Path):
+    """Runs ``modulith verify`` on a project with the application package at a path of its own."""
+
+    def verify(package: str, source_root: str, files: dict[str, str]):
+        directory = f"{source_root}/{package.replace('.', '/')}"
+        contracts = CONTRACTS.replace("fakeapp", package)
+        application = {
+            f"{directory}/__init__.py": "",
+            f"{directory}/contracts/__init__.py": contracts,
+            f"{directory}/mail/__init__.py": "",
+            f"{directory}/mail/handlers.py": HANDLERS.replace("fakeapp", package),
+        }
+        for name, source in (application | files).items():
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        monkeypatch.setenv("MODULITH_PACKAGE", package)
+        monkeypatch.syspath_prepend(str(tmp_path / source_root))
+        monkeypatch.chdir(tmp_path)
+        try:
+            return CliRunner().invoke(app, ["verify"])
+        finally:
+            _runtime._reset_for_testing()
+            for name in [n for n in sys.modules if n.partition(".")[0] == "fakeapp"]:
+                del sys.modules[name]
+
+    return verify
+
+
+PYPROJECT = {"pyproject.toml": '[project]\nname = "fakeapp"\n'}
+
+
+@pytest.mark.parametrize(
+    ("package", "source_root", "files"),
+    [
+        # The program that imports the file is beside ``src/``, or inside it.
+        ("fakeapp", "src", PYPROJECT | {"tools/run.py": "from fakeapp.mail import handlers\n"}),
+        ("fakeapp", "src", PYPROJECT | {"src/run.py": "from fakeapp.mail import handlers\n"}),
+        # It is outside the application package, and says so with a relative import.
+        (
+            "fakeapp.modules",
+            "src",
+            PYPROJECT | {"src/fakeapp/main.py": "from .modules.mail import handlers\n"},
+        ),
+        ("fakeapp.modules", ".", {"fakeapp/main.py": "from .modules.mail import handlers\n"}),
+        # One repository holds several projects.
+        (
+            "fakeapp",
+            "services/shop/src",
+            {
+                ".git/HEAD": "ref: refs/heads/main\n",
+                "services/shop/pyproject.toml": PYPROJECT["pyproject.toml"],
+                "deploy/worker.py": "from fakeapp.mail import handlers\n",
+            },
+        ),
+    ],
+    ids=["beside-src", "in-src", "relative-in-src", "relative-flat", "monorepo"],
+)
+def test_the_whole_project_is_read_for_what_imports_a_file(
+    project, tmp_path: Path, package: str, source_root: str, files: dict[str, str]
+) -> None:
+    used = project(package, source_root, files)
+    (tmp_path / list(files)[-1]).unlink()
+    unused = project(package, source_root, {})
 
     assert used.exit_code == 0, used.output
     assert unused.exit_code == 1
-    assert "nothing imports src/fakeapp/mail/handlers.py" in unused.stdout
+    handlers = Path(source_root, *package.split("."), "mail", "handlers.py").as_posix()
+    assert f"nothing imports {handlers}" in unused.stdout
+    initializer = handlers.replace("handlers.py", "__init__.py")
+    assert f"at the end of {initializer}. If" in unused.stdout
 
 
-def test_a_computed_import_that_may_load_the_file_makes_it_a_warning(shop) -> None:
-    main = (
+COMPUTED = {
+    "import_module": (
         "from importlib import import_module\n\n\ndef start(names):\n"
         "    for name in names:\n        import_module(name)\n"
-    )
+    ),
+    "resolve_name": (
+        "import pkgutil\n\n\ndef start(names):\n"
+        "    for name in names:\n        pkgutil.resolve_name(f'fakeapp.{name}')\n"
+    ),
+    "loader": (
+        "from importlib.util import module_from_spec\n\n\ndef start(specs):\n"
+        "    for spec in specs:\n        spec.loader.exec_module(module_from_spec(spec))\n"
+    ),
+    "entry points": (
+        "from importlib.metadata import entry_points\n\n\ndef start():\n"
+        "    # Whatever is installed.\n"
+        "    for plugin in entry_points(group='fakeapp.plugins'):\n        plugin.load()\n"
+    ),
+    "task autodiscovery": (
+        "from celery import Celery\n\n\ndef start(celery: Celery):\n"
+        "    # Imports the ``handlers`` module of each package.\n"
+        "    celery.autodiscover_tasks(['fakeapp.mail'], related_name=None)\n"
+    ),
+}
 
-    result = shop.run("verify", files=DEAD | {"fakeapp/main.py": main})
+
+@pytest.mark.parametrize("name", COMPUTED)
+def test_a_computed_import_that_may_load_the_file_makes_it_a_warning(shop, name: str) -> None:
+    result = shop.run("verify", files=DEAD | {"fakeapp/main.py": COMPUTED[name]})
 
     assert result.exit_code == 0, result.output
     assert "[WARNING] listener-not-imported: nothing imports" in result.stdout
     assert "unless the computed import at fakeapp/main.py:6 loads it" in result.stdout
+    [email] = [s for s in shop.flows()["Placed"]["listeners"] if s["module"] == "mail"]
+    assert email["note"] == "runs only if the computed import at fakeapp/main.py:6 loads it"
+
+
+def test_a_call_that_imports_nothing_keeps_it_an_error(shop) -> None:
+    main = (
+        "import importlib.util\n\n\ndef start(name):\n"
+        "    return importlib.util.resolve_name(name, 'fakeapp')\n"
+    )
+
+    assert shop.run("verify", files=DEAD | {"fakeapp/main.py": main}).exit_code == 1
 
 
 def test_an_ignore_comment_accepts_the_file(shop) -> None:
@@ -653,6 +769,28 @@ def test_an_application_that_does_not_import_its_modules_is_told_so(shop, monkey
 
     assert "all connected" in result.stdout
     assert "auto_discover = false" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["events"], ["events", "--update-schemas"], ["verify"], ["doctor"], ["docs"]],
+    ids=" ".join,
+)
+def test_a_command_parses_each_file_once(shop, monkeypatch, command: list[str]) -> None:
+    parsed: list[str] = []
+
+    def parse(source: bytes, path: Path):
+        parsed.append(path.as_posix())
+        return original(source, path)
+
+    original = _source._parse
+    monkeypatch.setattr(_source, "_parse", parse)
+
+    result = shop.run(*command, files={"pyproject.toml": PYPROJECT["pyproject.toml"]})
+
+    assert result.exit_code == 0, result.output
+    assert any(path.endswith("fakeapp/orders/__init__.py") for path in parsed)
+    assert sorted(parsed) == sorted(set(parsed))
 
 
 def test_a_file_that_cannot_be_read_is_named(shop) -> None:

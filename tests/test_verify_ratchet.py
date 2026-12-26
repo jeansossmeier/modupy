@@ -256,6 +256,42 @@ def test_an_empty_list_baseline_accepts_only_what_its_writer_could_not_see(
     assert "payments/refunds.py:1" in refused.output
 
 
+def _same_import_in_two_files(edit, path: Path) -> None:
+    """The baseline 0.13.2 writes when two files have the same statement."""
+    entries = json.loads(LIST_FORMAT)
+    twins = [
+        entry | {"location": "fakeapp/payments/refunds.py"}
+        for entry in entries
+        if entry["rule"] == "no-internal-imports"
+    ]
+    path.write_text(json.dumps([*entries, *twins]))
+    edit({"payments/refunds.py": "from fakeapp.orders import _orders, _other\n"})
+
+
+@pytest.mark.parametrize("name", ["service.py", "refunds.py"])
+def test_a_list_baseline_accepts_a_name_fixed_in_one_of_two_files(
+    edit, tmp_path: Path, name: str
+) -> None:
+    _same_import_in_two_files(edit, tmp_path / ".modulith-baseline.json")
+    assert _verify("--mode=ratchet").exit_code == 0
+
+    source = (tmp_path / "fakeapp" / "payments" / name).read_text(encoding="utf-8")
+    edit({f"payments/{name}": source.replace("_orders, _other", "_other")})
+
+    assert _verify("--mode=ratchet").exit_code == 0
+
+
+def test_a_list_baseline_still_reports_one_import_more_than_it_holds(edit, tmp_path: Path) -> None:
+    _same_import_in_two_files(edit, tmp_path / ".modulith-baseline.json")
+    edit({"payments/third.py": "from fakeapp.orders import _other\n"})
+
+    result = _verify("--mode=ratchet")
+
+    assert result.exit_code == 1
+    assert "payments/third.py:1" in result.output
+    assert "1 error(s)" in result.output
+
+
 def test_a_rewritten_list_baseline_holds_everything(edit, tmp_path: Path) -> None:
     path = tmp_path / ".modulith-baseline.json"
     path.write_text(LIST_FORMAT)
