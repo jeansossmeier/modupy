@@ -823,11 +823,13 @@ async def test_a_cancel_requested_while_encoding_the_retry_copy_still_cancels_th
 
 @pytest.mark.parametrize("ending", ["listeners-succeed", "one-fails", "cancelled"])
 async def test_a_publish_frees_its_event_at_once_when_its_retry_copy_failed_to_encode(
-    make_fake_app, ending: str
+    make_fake_app, caplog: pytest.LogCaptureFixture, ending: str
 ) -> None:
     """The kept encode error's traceback reaches the publish's own frames, so a
     frame still holding the error would keep the event alive until a gc cycle;
     0.13.2 freed it at once."""
+    # pytest keeps each record, and the failed listener's holds a traceback to the event.
+    caplog.set_level(logging.CRITICAL, logger="modulith")
     orders, _ = _host_encode_error_orders(make_fake_app)
     if ending == "one-fails":
         orders.failing.append(True)
