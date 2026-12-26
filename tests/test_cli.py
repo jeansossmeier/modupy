@@ -1973,7 +1973,11 @@ def test_outbox_failing_without_store_errors(make_fake_app, monkeypatch):
     result = runner.invoke(app, ["outbox", "failing"])
 
     assert result.exit_code == 1
-    assert "no outbox store" in result.output
+    assert result.stderr.splitlines() == [
+        "no outbox store: the outbox is off, and the default 'memory' outbox persists nothing.",
+        'To turn it on, set [tool.modulith].outbox to "postgres" and outbox_url to the URL of '
+        "your database.",
+    ]
 
 
 def test_outbox_dead_letter_retry_all_redispatches(make_fake_app, monkeypatch):

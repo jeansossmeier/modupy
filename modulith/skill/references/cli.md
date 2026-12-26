@@ -424,7 +424,7 @@ A `warning:` about the app's own Alembic means its `--autogenerate` or one of it
 
 ### `modulith outbox`
 
-Every subcommand needs a durable outbox bound in the command's own process, which `outbox_url` does. With the default `memory` outbox each exits 1 with `no outbox store: ...`; that is not a fault in the app.
+Every subcommand needs a durable outbox bound in the command's own process, which `outbox_url` does. With the default `memory` outbox each exits 1 with `no outbox store: the outbox is off, ...` and the two settings that turn it on; that is not a fault in the app.
 
 | Command | Does | Exit 1 when |
 |---|---|---|

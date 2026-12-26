@@ -314,7 +314,8 @@ WARNING:  broker group 'modulith-inventory' is not derived by any module of this
 ## Outbox commands find no store
 
 ```text
-no outbox store: [tool.modulith].outbox is 'postgres' but no store is bound in this process. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
+no outbox store: outbox is 'postgres', but no store is bound in this process.
+Set outbox_url (MODULITH_OUTBOX_URL), or call outbox.configure(...) where a module is imported: main.py does not run here.
 ```
 
 Each `modulith outbox` command is its own process and sees only configuration, never a store that `main.py` wired in a lifespan. Set `outbox_url`, or export `MODULITH_OUTBOX_URL` in the shell that runs the command. With `the default 'memory' outbox persists nothing` in the message, the outbox is simply off.

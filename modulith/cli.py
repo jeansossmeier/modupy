@@ -979,35 +979,28 @@ def _require_outbox_store() -> None:
     if outbox._store is not None:
         return
     cfg = _runtime.config
-    configured = cfg.outbox if cfg is not None else "memory"
-    if configured == "memory":
+    if cfg is None or cfg.outbox == "memory":
+        cause = "the outbox is off, and the default 'memory' outbox persists nothing"
+        remedy = (
+            'To turn it on, set [tool.modulith].outbox to "postgres" and outbox_url to the URL '
+            "of your database."
+        )
+    elif not cfg.auto_discover:
         cause = (
-            "the default 'memory' outbox persists nothing, so there is nothing "
-            "to inspect — set [tool.modulith].outbox to a durable adapter "
-            "(e.g. 'postgres')"
+            "auto_discover is off, so bootstrap itself imports none of your modules and binds none"
+        )
+        remedy = (
+            "Run the command with MODULITH_AUTO_DISCOVER=true"
+            f"{'' if cfg.outbox_url else ' and MODULITH_OUTBOX_URL set'}, or bind the store from "
+            "an entry-point plugin's import."
         )
     else:
-        cause = f"[tool.modulith].outbox is {configured!r} but no store is bound in this process"
-    if cfg is not None and not cfg.auto_discover:
+        cause = f"outbox is {cfg.outbox!r}, but no store is bound in this process"
         remedy = (
-            "auto_discover is off, so bootstrap itself imports none of your modules "
-            "and binds no store here. Either run the command with auto_discover on "
-            "(env MODULITH_AUTO_DISCOVER=true) and outbox_url set (env "
-            "MODULITH_OUTBOX_URL), and bootstrap binds the store from outbox_url, "
-            "or bind the store from an entry-point plugin's import, which bootstrap "
-            "loads in every process."
+            "Set outbox_url (MODULITH_OUTBOX_URL), or call outbox.configure(...) where a module "
+            "is imported: main.py does not run here."
         )
-    else:
-        remedy = (
-            "Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) to the "
-            "outbox database's async SQLAlchemy URL and bootstrap binds a store in "
-            "every process, this one included. Otherwise a store is bound only by "
-            "calling modulith.builtin.outbox.configure(store=..., serializer=...) — "
-            "and the outbox commands run in their own process, seeing only what "
-            "bootstrap imports, so that call has to run at module import time "
-            "rather than solely in an ASGI lifespan/startup hook."
-        )
-    typer.echo(f"no outbox store: {cause}. {remedy}", err=True)
+    typer.echo(f"no outbox store: {cause}.\n{remedy}", err=True)
     raise typer.Exit(code=1)
 
 

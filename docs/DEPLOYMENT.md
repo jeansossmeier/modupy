@@ -395,7 +395,9 @@ same database the server writes to, as they do in the durable stages of
 imports via `[tool.modulith]` — calls `outbox.configure()` at import time. An
 app that wires the outbox only inside a FastAPI lifespan gets "no outbox store"
 from the CLI even while the server is up, and the message names the remedy;
-inspect that outbox through the running app, or set `outbox_url`.
+inspect that outbox through the running app, or set `outbox_url`. With the
+default `memory` outbox there is nothing to inspect, and the message names the
+two settings that turn the outbox on.
 
 ### Renaming or moving a listener
 

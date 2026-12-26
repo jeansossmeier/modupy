@@ -235,7 +235,7 @@ What to know before running them:
 - The commands that change something first print `outbox database: ...`. Check that it is the one you mean.
 - `log` finds an order only when the events carry its id. It does not print the stored data unless you add `--payload`, because that may be personal. A row marked `sent` went to the broker; failures in the workers behind it are in `modulith broker dead-letter`.
 - In a script, add `--json` to `status`, `log`, `failing` or `dead-letter`.
-- With no store bound the commands exit 1 with a message that starts `no outbox store:`. The usual cause is a missing `outbox_url`.
+- With no store bound the commands exit 1 with a message that starts `no outbox store:` and names the setting to add.
 - `completed` stays 0 under `completion_mode = "delete"`, and `log` then shows only undelivered events.
 
 ## Listeners must be safe to run twice
