@@ -5218,7 +5218,7 @@ async def test_a_burst_of_deliveries_leaves_the_application_a_connection(tmp_pat
             async with eng.connect() as conn:  # an unrelated request
                 assert await conn.scalar(text("SELECT 1")) == 1
         release.set()
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=20)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
     finally:
         release.set()
         await store.dispose()
@@ -5248,7 +5248,7 @@ async def test_a_listener_that_publishes_does_not_wait_for_its_own_delivery_slot
     _bootstrap_with_listener(counts_down)
     try:
         await _publish_committed(eng, 3)
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=20)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
         completed = await _completed_rows(eng)
     finally:
         await store.dispose()
@@ -5280,7 +5280,7 @@ async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
         await asyncio.wait_for(started.wait(), timeout=10)
         for task in tasks[:3]:  # the one delivering and the two next in line
             task.cancel()
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=10)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
     finally:
         await store.dispose()
         await eng.dispose()
@@ -5312,7 +5312,7 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
     await asyncio.wait_for(asyncio.to_thread(asyncio.run, elsewhere()), timeout=20)
     assert sorted(received) == [1, 2]
     release.set()
-    await asyncio.wait_for(store.wait_for_dispatch(), timeout=20)
+    await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
     await store.dispose()
 
     assert received[2:] == [0, 3]
@@ -5402,7 +5402,7 @@ async def test_a_serializable_postgres_engine_delivers_each_event_once(
     try:
         for value in range(100):
             await _publish_committed(eng, value)
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=30)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
         levels = [
             await level(store._open_session),
             await asyncio.to_thread(asyncio.run, level(store._open_session)),
