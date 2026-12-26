@@ -279,6 +279,21 @@ _SCALARS: dict[int, _Scalar] = {
 
 _FLOAT_INT = int(sys.float_info.max)
 
+_TIMES = (datetime, date)
+
+
+def _unfrozen(hint: Any) -> Any:
+    """``hint``, or the class that freezegun has put its own in the place of.
+
+    Each of the two passes for a subclass of the other. A shape outlives the test
+    that froze the time.
+    """
+    if isinstance(hint, type):
+        for cls in _TIMES:
+            if issubclass(hint, cls) and issubclass(cls, hint):
+                return cls
+    return hint
+
 
 # ---------------------------------------------------------------------------
 # Values with no annotation to go by
@@ -1350,7 +1365,7 @@ class _Shape:
         aliases = {} if aliases is None else aliases
         if id(hint) in aliases:
             return aliases[id(hint)]
-        named = _unwrap_alias(hint)
+        hint, named = _unfrozen(hint), _unfrozen(_unwrap_alias(hint))
         kind, named_cls = _kind_of(named)
         shape = object.__new__(kind)
         shape.hint = shape.shown = hint
@@ -3092,20 +3107,23 @@ class JsonEventSerializer:
         code of its own when it is built (an ``__init__`` or ``__post_init__``)
         is built once more here to find that out.
         """
-        data = self._encode(event)
-        cls = type(event)
-        if "<locals>" in cls.__qualname__:
+        event_type = _event_type_name(type(event))
+        writer = _Writer(event_type)
+        data = self._encode(event, writer)
+        if writer.unsure or writer.rebuilds:
+            self._read_back(event, event_type, data, writer)
+        if "<locals>" in type(event).__qualname__:
             raise TypeError(
-                f"cannot JSON-serialize {_event_type_name(cls)}: the class is defined inside a "
+                f"cannot JSON-serialize {event_type}: the class is defined inside a "
                 "function, so nothing can import it to read the event back. Move it to the top "
                 "level of a module, such as the contracts package"
             )
         return data
 
-    def _encode(self, event: Any) -> bytes:
-        """``serialize``, also for a class that no reader could import."""
+    def _encode(self, event: Any, writer: _Writer | None = None) -> bytes:
+        """``serialize`` without its check that a listener can rebuild the event."""
         event_type = _event_type_name(type(event))
-        writer = _Writer(event_type)
+        writer = writer or _Writer(event_type)
         try:
             wire = writer.event(event)
             data = _dumps(wire).encode("utf-8")
@@ -3129,8 +3147,6 @@ class JsonEventSerializer:
             raise TypeError(
                 f"cannot JSON-serialize {event_type}{where}: {error_text(exc)}"
             ) from exc
-        if writer.unsure or writer.rebuilds:
-            self._read_back(event, event_type, data, writer)
         return data
 
     def _read_back(self, event: Any, event_type: str, data: bytes, writer: _Writer) -> None:
