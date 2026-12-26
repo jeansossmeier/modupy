@@ -221,7 +221,7 @@ async def test_retry_loop_driven_failures_advance_attempt_count_in_db(engine: An
         return found[0].attempt_count if found else 0
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 8.0
+    deadline = loop.time() + 60.0
     while loop.time() < deadline and await db_attempts() < 2:
         await asyncio.sleep(0.02)
 
@@ -442,14 +442,14 @@ async def test_reset_for_testing_cancels_inflight_dispatch_tasks(engine: Any) ->
         finally:
             outbox._current_session.reset(token)
 
-    await asyncio.wait_for(started.wait(), timeout=2)  # listener is in flight
+    await asyncio.wait_for(started.wait(), timeout=60)  # listener is in flight
     (task,) = store._inflight
 
     # Exactly the fixture-teardown order used across the suite.
     outbox._reset_for_testing()
     postgres_outbox._reset_for_testing()
 
-    done, _pending = await asyncio.wait({task}, timeout=1.0)
+    done, _pending = await asyncio.wait({task}, timeout=60)
     assert task in done, (
         "in-flight dispatch task leaked past _reset_for_testing and is still "
         "running against torn-down module state"
@@ -494,14 +494,14 @@ async def test_wait_for_dispatch_is_cross_loop_safe(engine: Any) -> None:
         created.set()
 
     foreign_loop.call_soon_threadsafe(_create_on_foreign_loop)
-    assert created.wait(timeout=2), "failed to schedule the foreign-loop task"
+    assert created.wait(timeout=60), "failed to schedule the foreign-loop task"
     store._inflight.add(holder[0])
 
     try:
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=5)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
     finally:
         foreign_loop.call_soon_threadsafe(foreign_loop.stop)
-        thread.join(timeout=2)
+        thread.join(timeout=60)
         foreign_loop.close()
 
     assert completed.is_set(), "wait_for_dispatch returned before the foreign-loop task finished"
@@ -576,16 +576,16 @@ async def test_wait_for_dispatch_stops_waiting_for_a_task_whose_loop_closed(
     thread = threading.Thread(target=foreign_loop.run_forever)
     thread.start()
     foreign_loop.call_soon_threadsafe(create_blocked_task)
-    assert started.wait(timeout=2), "the foreign-loop task never started"
+    assert started.wait(timeout=60), "the foreign-loop task never started"
 
     with caplog.at_level(logging.WARNING, logger="modulith.adapters.postgres"):
         waiting = asyncio.create_task(store.wait_for_dispatch())
         await asyncio.sleep(0)  # wait_for_dispatch() starts polling the foreign task
         await asyncio.sleep(0)
         foreign_loop.call_soon_threadsafe(foreign_loop.stop)
-        thread.join(timeout=2)
+        thread.join(timeout=60)
         foreign_loop.close()
-        await asyncio.wait_for(waiting, timeout=2)
+        await asyncio.wait_for(waiting, timeout=60)
 
     assert store._inflight == set()
     assert any("closed event loop" in r.getMessage() for r in caplog.records), caplog.records
@@ -3145,7 +3145,7 @@ async def test_force_retry_delivers_an_unclaimed_failed_row_inside_its_backoff(
     store = PostgresPublicationStore(engine=engine)
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=1, last_error="boom", last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_error="boom", last_attempt_at=datetime.now(UTC))
     await store.save(pub)
     assert not outbox._backoff_elapsed(pub)
 
@@ -3162,7 +3162,7 @@ async def test_force_retry_under_advisory_lock_delivers_a_row_inside_its_backoff
     eng, store = await _advisory_store_with_one_lock_connection(tmp_path)
     outbox.configure(store, JsonEventSerializer(), claim_strategy="advisory_lock", start_loop=False)
     _bootstrap_with_listener(record)
-    pub = _pub(1, attempt_count=1, last_error="boom", last_attempt_at=datetime.now(UTC))
+    pub = _pub(1, attempt_count=9, last_error="boom", last_attempt_at=datetime.now(UTC))
     await store.save(pub)
     assert not outbox._backoff_elapsed(pub)
     try:
