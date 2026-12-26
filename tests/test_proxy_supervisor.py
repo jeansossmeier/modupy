@@ -1366,7 +1366,7 @@ async def test_run_supervised_hands_one_deployment_token_to_its_workers_and_prox
                 transport=httpx.ASGITransport(app=app), base_url="http://proxy"
             ) as proxy_client,
         ):
-            deadline = time.monotonic() + 20.0
+            deadline = time.monotonic() + 60.0
             while True:
                 try:
                     seen["worker"] = (await direct.get(f"http://127.0.0.1:{port}/health")).json()

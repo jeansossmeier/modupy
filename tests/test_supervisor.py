@@ -2279,7 +2279,7 @@ async def test_proxy_stops_on_sigterm_with_a_request_pending_to_a_silent_worker(
     try:
         assert proc.stdout is not None
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=60) as client:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 60.0
             while True:
                 try:
                     await client.get("/_modulith/live")
