@@ -2590,31 +2590,13 @@ def fresh_httpx_logger() -> Iterator[None]:
 
 
 @pytest.mark.real_process
-<<<<<<< HEAD
 @pytest.mark.parametrize(("level", "shown"), [(logging.DEBUG, 2), (logging.INFO, 0)])
 async def test_proxy_process_shows_httpx_lines_only_when_debugging_without_the_query_string(
     caplog, fresh_httpx_logger: None, level: int, shown: int
-||||||| 26ac8f8
-async def test_proxy_process_httpx_lines_hide_the_query_string(
-    caplog, no_httpx_filters: None
-=======
-@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
-async def test_proxy_process_httpx_lines_are_for_debugging_and_hide_the_query_string(
-    caplog, no_httpx_filters: None, level: int
->>>>>>> 081e4a9
 ) -> None:
     """httpx logs every request it sends at INFO with the full URL, and the proxy
-<<<<<<< HEAD
     forwards through it: a second line for each request, next to the access line,
     and one that must not carry the query string when it shows.
-||||||| 26ac8f8
-    forwards through it, so the process ``run_supervised`` serves the proxy from
-    must keep the query string out of those lines.
-=======
-    forwards through it, so the process ``run_supervised`` serves the proxy from
-    must keep the query string out of those lines, and show them only at DEBUG:
-    the proxy's access line already is the one line of the request.
->>>>>>> 081e4a9
 
     The requests come from a real httpx client in that process, so the record
     has whatever shape the installed httpx gives it, not one this test assumes.
@@ -2644,13 +2626,7 @@ async def test_proxy_process_httpx_lines_are_for_debugging_and_hide_the_query_st
 
         assert resp.status_code == 200
         line = f'HTTP Request: GET http://127.0.0.1:{port}/_modulith/health "HTTP/1.1 200 OK"'
-<<<<<<< HEAD
         assert seen.lines == [line] * shown
-||||||| 26ac8f8
-        assert seen.lines == [line, line]
-=======
-        assert seen.lines == ([line, line] if level == logging.DEBUG else [])
->>>>>>> 081e4a9
     finally:
         httpx_logger.removeHandler(seen)
         task.cancel()

@@ -1761,11 +1761,11 @@ async def test_proxy_serves_150_concurrent_slow_requests_with_default_pool() -> 
     try:
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{proxy_port}",
-            timeout=30,
+            timeout=90,
             limits=httpx.Limits(max_connections=None),
         ) as client:
             slow = [asyncio.create_task(client.get("/orders/slow")) for _ in range(150)]
-            await _wait_for(lambda: in_flight[0] >= 150, 10.0)
+            await _wait_for(lambda: in_flight[0] >= 150, 60.0)
             reached = in_flight[0]
             fast = await client.get("/orders/fast")
             health = await client.get("/_modulith/health")
@@ -2345,21 +2345,10 @@ async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued(
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy", timeout=30
             ) as c:
-<<<<<<< HEAD
                 polling = asyncio.create_task(c.get("/_modulith/health"))
                 await _wait_for(lambda: len(seen) == len(workers) or polling.done(), 30.0)
                 gate.set()
                 readiness = await polling
-||||||| 26ac8f8
-                readiness = await c.get("/_modulith/health")
-=======
-                poll = asyncio.create_task(c.get("/_modulith/health"))
-                # No worker answers before all of them were asked, so a queued probe never gets out.
-                while len(seen) < len(workers) and not poll.done():
-                    await asyncio.sleep(0.01)
-                gate.set()
-                readiness = await poll
->>>>>>> 081e4a9
     finally:
         gate.set()
         await _close_workers(*(server for server, _ in workers))

@@ -794,7 +794,6 @@ def test_k8s_manifest_cli_stdout_output_starts_with_comment_and_has_ingress(
     assert "kind: Ingress" in result.output
 
 
-<<<<<<< HEAD
 def test_k8s_manifest_cli_needs_no_broker_url_in_production(make_fake_app, monkeypatch, tmp_path):
     """The pods read it from a Secret, so the machine that writes the manifest
     need not know it. Starting the application still does."""
@@ -848,12 +847,6 @@ def test_k8s_manifest_cli_renders_a_database_broker_url_with_a_raw_bracket_in_it
     assert "SEC" not in result.output
 
 
-def test_k8s_manifest_cli_carries_an_outbox_configured_in_the_environment(
-    make_fake_app, monkeypatch, tmp_path
-||||||| 26ac8f8
-def test_k8s_manifest_cli_carries_an_outbox_configured_in_the_environment(
-    make_fake_app, monkeypatch, tmp_path
-=======
 @pytest.mark.parametrize(
     ("file", "shell", "written"),
     [("", "postgres", None), ('outbox = "postgres"\n', "memory", "postgres")],
@@ -861,7 +854,6 @@ def test_k8s_manifest_cli_carries_an_outbox_configured_in_the_environment(
 )
 def test_k8s_manifest_cli_names_a_setting_that_only_this_shell_holds(
     make_fake_app, monkeypatch, tmp_path, file, shell, written
->>>>>>> 081e4a9
 ):
     make_fake_app({"orders": ""})
     (tmp_path / "pyproject.toml").write_text(f'[tool.modulith]\npackage = "fakeapp"\n{file}')
