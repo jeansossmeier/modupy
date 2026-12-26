@@ -575,11 +575,13 @@ the engine built from `outbox_url` follows the rules in
 that gets no answer within 60 s fails with `TimeoutError: the database at ... did
 not answer within 60s`, and its connection is dropped. The retry loop logs
 `outbox sweep failed — retrying on the next interval` and goes on, so delivery
-resumes by itself when the database is back. A stop at such a moment takes up to
-about 30 s. A sweep that was cut off gets twice
-as long the next time, up to ten times, so that a slow sweep of a very large table still
-finishes. Queries of your own sessions have no such limit: set one on your
-engine, for asyncpg `connect_args={"command_timeout": 60}`.
+resumes by itself when the database is back. A sweep that was cut off gets twice
+as long the next time, up to ten times, so that a slow sweep of a very large
+table still finishes. A stop while the database is silent waits up to 22 s for
+the outbox. Queries of your own sessions have no limit, so a request that runs
+one holds the stop up until it is cut off as described under
+[Graceful Shutdown](#graceful-shutdown): set a limit on your engine, for asyncpg
+`connect_args={"command_timeout": 60}`.
 
 **Replica clocks.** Replicas that share an outbox table must keep their clocks
 within about a second of each other: run NTP or chrony on every host. Unlike
