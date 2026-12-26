@@ -1064,14 +1064,8 @@ def test_run_tells_the_shared_worker_which_events_a_module_elsewhere_consumes(
         },
     )
     (tmp_path / "pyproject.toml").write_text(
-<<<<<<< HEAD
         '[tool.modulith]\npackage = "fakeapp"\nbroker = "shm"\nown_process = ["agent"]\n'
         '[tool.modulith.broker_options]\nstate_dir = "."\n'
-||||||| 26ac8f8
-        '[tool.modulith]\npackage = "fakeapp"\nbroker = "testbroker"\nown_process = ["agent"]\n'
-=======
-        '[tool.modulith]\npackage = "fakeapp"\nbroker = "redis-streams"\nown_process = ["agent"]\n'
->>>>>>> 081e4a9
     )
     monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
     captured: dict[str, object] = {}
@@ -2565,7 +2559,7 @@ def test_an_unknown_broker_stops_the_process_topology_before_a_worker_starts(
 
     assert result.exit_code == 1, result.output
     (error,) = [line for line in result.stderr.splitlines() if line.startswith("error:")]
-    assert "no broker adapter is registered for broker = 'redis'" in error
+    assert "nothing installed delivers broker = 'redis'" in error
     assert "Did you mean 'redis-streams'?" in error
 
 

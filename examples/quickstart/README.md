@@ -63,18 +63,8 @@ left out.
 $ uvicorn myapp.main:app
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 INFO:modulith:discovered 4 module(s): contracts, inventory, orders, payments
-<<<<<<< HEAD
-INFO:modulith:outbox=memory, broker=memory, topology=single
-INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:bootstrapped
-||||||| 26ac8f8
-INFO:modulith:outbox=memory, broker=memory, topology=single
-INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:ready
-=======
 INFO:modulith:package=myapp, outbox=memory, broker=memory, topology=single
 INFO:modulith:outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
->>>>>>> 081e4a9
 ```
 
 Bootstrap is lazy, so the modulith lines appear on the first `publish()`, the
