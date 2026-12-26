@@ -271,7 +271,7 @@ Check by a key the event carries (here the order id), or record processed ids in
 Under `--topology processes` no worker runs `main.py`, so the lifespan above never runs there. What takes its place:
 
 - Each worker binds the store from `outbox_url` and starts the retry loop itself. `outbox_url` (or `MODULITH_OUTBOX_URL`) is therefore mandatory.
-- With an `outbox` that is not `memory` and no store, `modulith run --topology processes` exits 1 before it starts a worker: `error: outbox is 'postgres' and no outbox_url is set, so no worker starts: ...`. `modulith doctor` reports the same. A worker started without the supervisor, in a pod, refuses with `outbox is 'postgres' but no outbox store is bound in this worker: ...`.
+- With an `outbox` that is not `memory` and no store, `modulith run` with `--topology processes` exits 1 before it starts a worker: `error: outbox is 'postgres' and no outbox_url is set, so no worker starts: ...`. `modulith doctor` reports the same. A worker started without the supervisor, in a pod, refuses with `outbox is 'postgres' but no outbox store is bound in this worker: ...`.
 - The session wiring in your module code is unchanged. For an event that other modules listen to, what is saved in your transaction is the send to the broker: it happens after the commit and is retried like a listener. See [processes-and-brokers.md](processes-and-brokers.md).
 
 ## Tuning and claim strategies
