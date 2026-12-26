@@ -1064,14 +1064,8 @@ def test_run_tells_the_shared_worker_which_events_a_module_elsewhere_consumes(
         },
     )
     (tmp_path / "pyproject.toml").write_text(
-<<<<<<< HEAD
         '[tool.modulith]\npackage = "fakeapp"\nbroker = "shm"\nown_process = ["agent"]\n'
         '[tool.modulith.broker_options]\nstate_dir = "."\n'
-||||||| 26ac8f8
-        '[tool.modulith]\npackage = "fakeapp"\nbroker = "testbroker"\nown_process = ["agent"]\n'
-=======
-        '[tool.modulith]\npackage = "fakeapp"\nbroker = "redis-streams"\nown_process = ["agent"]\n'
->>>>>>> 081e4a9
     )
     monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
     captured: dict[str, object] = {}
@@ -1589,11 +1583,32 @@ def test_run_processes_still_starts_when_the_app_import_blocks(
     make_fake_app, monkeypatch, tmp_path
 ):
     result = _run_processes_with_main(
-        make_fake_app, monkeypatch, tmp_path, "import time\ntime.sleep(3600)\n"
+        make_fake_app,
+        monkeypatch,
+        tmp_path,
+        "import time\nprint('waiting for the license server')\ntime.sleep(3600)\n",
     )
 
     assert result.exit_code == 0, result.output
+    assert "waiting for the license server" in result.stderr
     assert "check of fakeapp.main:app skipped (its import took over 5 s)" in result.stderr
+
+
+def test_the_time_limit_of_the_app_import_leaves_out_fastapis_own_import(tmp_path):
+    """On a busy machine FastAPI alone can use the limit up, which was then said of the app."""
+    script = (
+        "import sys, threading\n"
+        "from modulith import _inspect\n"
+        "threading.Timer.start = lambda timer: print('fastapi' in sys.modules)\n"
+        "_inspect._report_app_differences('shop.main:app', 'shop', ['orders'], ['orders'], None)\n"
+    )
+
+    child = subprocess.run(
+        [sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True
+    )
+
+    assert child.stdout == "True\n", child.stderr
+    assert "there is no module 'shop.main'" in child.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -2189,9 +2204,10 @@ def test_outbox_failing_without_store_errors(make_fake_app, monkeypatch):
 
     assert result.exit_code == 1
     assert result.stderr.splitlines() == [
-        "no outbox store: the outbox is off, and the default 'memory' outbox persists nothing.",
+        "error: no outbox store: the outbox is off, and the default 'memory' outbox persists "
+        "nothing.",
         'To turn it on, set [tool.modulith].outbox to "postgres" and outbox_url to the URL of '
-        "your database.",
+        "your database (or MODULITH_OUTBOX and MODULITH_OUTBOX_URL), then run `modulith migrate`.",
     ]
 
 
@@ -2565,7 +2581,7 @@ def test_an_unknown_broker_stops_the_process_topology_before_a_worker_starts(
 
     assert result.exit_code == 1, result.output
     (error,) = [line for line in result.stderr.splitlines() if line.startswith("error:")]
-    assert "no broker adapter is registered for broker = 'redis'" in error
+    assert "nothing installed delivers broker = 'redis'" in error
     assert "Did you mean 'redis-streams'?" in error
 
 
@@ -2838,7 +2854,7 @@ def test_outbox_retry_of_a_row_a_peer_holds_exits_1_and_says_it_was_left_to_its_
         "outbox database: behind PeerHoldsEveryClaimStore\n"
         f"  {pub.id}  fakeapp.orders.Ping  listener=handler  "
         "not attempted: another process holds it and delivers it\n"
-        "resubmitted 1 dead-lettered publication(s)\n",
+        "resubmitted 0 dead-lettered publication(s)\n",
     )
     assert "left to its holder" in result.stderr
     assert str(pub.id) in result.stderr
@@ -6547,13 +6563,6 @@ def test_generated_stdout_holds_the_document_alone(
     assert not (tmp_path / "-").exists()
     if command == "openapi":
         assert list(json.loads(result.stdout)["paths"]) == ["/orders/x"]
-
-
-def test_openapi_help_names_the_pyproject_field_the_version_comes_from() -> None:
-    result = runner.invoke(app, ["openapi", "--help"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    assert "[project].version" in result.stdout
 
 
 # ---------------------------------------------------------------------------

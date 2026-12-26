@@ -635,6 +635,7 @@ def test_add_module_without_a_main_app_writes_the_module_and_prints_the_mount(
 ) -> None:
     """A src layout whose app is built elsewhere; the module's test passes all the same."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", [*sys.path])  # the command adds src/ to it
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "bakery"\n\n[tool.pytest.ini_options]\npythonpath = ["src"]\n',
         encoding="utf-8",

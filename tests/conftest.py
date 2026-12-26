@@ -141,17 +141,21 @@ def _fresh_runtime() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def _restore_root_log_level() -> Iterator[None]:
-    """Undo the root-logger level ``dev``/``run`` install.
+def _restore_what_dev_and_run_install() -> Iterator[None]:
+    """Undo the root-logger level and the environment ``dev``/``run`` install.
 
-    Owning the root logger is deliberate in those two commands (they are
-    process entry points), but in-process ``CliRunner`` invocations would
-    otherwise leak that level into every later test.
+    Owning both is deliberate in those two commands (they are process entry
+    points, and the server they start inherits the environment), but in-process
+    ``CliRunner`` invocations would otherwise leak them into every later test.
     """
     root = logging.getLogger()
     level = root.level
+    environment = dict(os.environ)
     yield
     root.setLevel(level)
+    if os.environ != environment:
+        os.environ.clear()
+        os.environ.update(environment)
 
 
 @pytest.fixture(autouse=True)

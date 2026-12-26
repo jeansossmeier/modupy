@@ -734,7 +734,8 @@ def _package_dir(root: Path, package: str) -> Path:
         raise ValueError(
             f"there is no package {package!r} in {root}: create "
             f"{Path(*package.split('.'), '__init__.py')}, or name your package with "
-            "[tool.modulith] package in pyproject.toml"
+            "[tool.modulith] package in pyproject.toml or the MODULITH_PACKAGE environment "
+            "variable"
         )
     return directory
 

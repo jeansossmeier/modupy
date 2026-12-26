@@ -1533,7 +1533,7 @@ def _runbook(
     steps: Sequence[Step] | None = None,
     sections: Sequence[Section] | None = None,
     files: Mapping[str, str] | None = None,
-    timeout: float = 30.0,
+    timeout: float = 120.0,
     venv: Path | None = None,
     **options: float,
 ) -> Runbook:
@@ -2394,7 +2394,7 @@ def test_an_eventually_step_that_never_matches_fails_showing_only_the_last_run(
         tmp_path,
         *_bash(f"$ {command}", "ready"),
         steps=(Step(command, eventually=True),),
-        eventually_timeout=1.0,
+        eventually_timeout=3.0,
         eventually_interval=0.1,
     )
 

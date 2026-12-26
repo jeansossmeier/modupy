@@ -15,13 +15,9 @@ schema drift reports is tested in test_event_schemas.py.
 from __future__ import annotations
 
 import asyncio
-<<<<<<< HEAD
 import logging
-||||||| 26ac8f8
-=======
 import subprocess
 import sys
->>>>>>> 081e4a9
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -244,11 +240,10 @@ def test_a_check_raising_an_os_error_keeps_the_file_name_in_its_summary(
 
     check = _check(run_doctor(), "actuator token")
 
-<<<<<<< HEAD
     raised_at = f"{__file__}:{_raise.__code__.co_firstlineno + 1}"
     assert check.summary == (
         "check raised: PermissionError: [Errno 13] Permission denied: "
-        f"'.modulith-schemas.json' ({raised_at})"
+        f"'.modulith-event-schemas.json' ({raised_at})"
     )
 
 
@@ -308,14 +303,6 @@ def test_a_check_s_error_names_where_it_was_raised_and_debug_logging_shows_its_t
     assert line in verbose.stdout, verbose.stdout
     logged = [r for r in caplog.records if r.name == "modulith.doctor" and r.exc_info]
     assert [r.levelno for r in logged] == [logging.DEBUG], logged
-||||||| 26ac8f8
-    assert check.summary == "check raised: [Errno 13] Permission denied: '.modulith-schemas.json'"
-=======
-    assert (
-        check.summary
-        == "check raised: [Errno 13] Permission denied: '.modulith-event-schemas.json'"
-    )
->>>>>>> 081e4a9
 
 
 def test_boundary_health_honors_disabled_rules_for_a_plugin_rule(make_fake_app) -> None:
