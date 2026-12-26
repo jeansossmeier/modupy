@@ -306,9 +306,9 @@ What an event may hold:
   fields fit it, logging one WARNING per tag; import the module defining the
   subclass in the consumer (a process worker imports only the contracts package
   and its own module) to keep the subclass type. When the fields do not fit,
-  or the declared class is no dataclass (an ABC), decoding raises. In a union field, a tag that matches no member and no member's
-  imported subclass decodes against the union's single dataclass member the
-  same way.
+  or the declared class is no dataclass (an ABC), decoding raises. In a union
+  field, a tag that matches no member and no member's imported subclass decodes
+  against the union's single dataclass member the same way.
 - A tag for a parameterized member holds its `repr`, which Python 3.14 spells
   differently (`Decimal | None` for `Optional[Decimal]`). Each version reads
   the other's spelling, so stored events survive a Python upgrade.
