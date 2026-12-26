@@ -234,7 +234,8 @@ async def test_a_silent_server_does_not_hold_up_the_shutdown_of_deliveries_in_fl
     store = PostgresPublicationStore(engine=engine)
     if strategy == "advisory_lock" and not store.supports_advisory_lock:
         strategy = "none"
-    await _insert(direct, _publication(ENDLESS))
+    an_hour_ago = datetime.now(UTC) - timedelta(hours=1)
+    await _insert(direct, _publication(ENDLESS, published_at=an_hour_ago))
     outbox.configure(store, JsonEventSerializer(), claim_strategy=strategy)
     outbox._owned_resources = (store, engine)
     await _until_received(ENDLESS)
