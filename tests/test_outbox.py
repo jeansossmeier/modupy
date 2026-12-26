@@ -4035,7 +4035,7 @@ _FAILING_LISTENER_APP = {
     """
 }
 
-_FAILS_SIX_TIMES_APP = {
+_FAILS_NINE_TIMES_APP = {
     "orders": """
         from dataclasses import dataclass
 
@@ -4051,8 +4051,8 @@ _FAILS_SIX_TIMES_APP = {
         @listener
         async def on_placed(evt: OrderPlaced) -> None:
             ATTEMPTS.append(evt.order_id)
-            if len(ATTEMPTS) <= 6:
-                raise RuntimeError("the first six attempts fail")
+            if len(ATTEMPTS) <= 9:
+                raise RuntimeError("the first nine attempts fail")
     """
 }
 
@@ -4183,22 +4183,22 @@ def test_outbox_url_completion_mode_delete_leaves_no_row_for_a_delivered_publica
 def test_outbox_url_retry_keys_shorten_every_wait_of_a_failing_delivery(
     make_fake_app: Any, tmp_path: Path
 ) -> None:
-    """Any of the three keys left at its default makes the seventh attempt come
-    after 30 seconds or more."""
+    """Any of the three keys left at its default makes the tenth attempt come after
+    270 seconds or more."""
     orders, rows, _ = _publish_after_bootstrap_from_outbox_url(
         make_fake_app,
         tmp_path,
-        _FAILS_SIX_TIMES_APP,
+        _FAILS_NINE_TIMES_APP,
         {
             "retry_interval_seconds": 0.05,
             "retry_stale_seconds": 0.05,
             "max_retry_backoff_seconds": 0.05,
         },
         settled=lambda rows: any(done for done, _, _ in rows),
-        timeout=20.0,
+        timeout=200.0,
     )
 
-    assert (orders.ATTEMPTS, [done for done, _, _ in rows]) == (["o1"] * 7, [True])
+    assert (orders.ATTEMPTS, [done for done, _, _ in rows]) == (["o1"] * 10, [True])
 
 
 def test_explicitly_configured_store_wins_over_outbox_url(
