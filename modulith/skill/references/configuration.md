@@ -57,7 +57,7 @@ from modulith import configure
 configure(production=os.environ.get("DEPLOY_ENV") == "prod")
 ```
 
-- It accepts every `[tool.modulith]` key, the tables as dicts, plus `disable_plugins=[...]`, which takes built-in plugin paths (`"modulith.builtin.docs"`) and entry-point names. A name no plugin has is logged as a WARNING.
+- It accepts every `[tool.modulith]` key, the tables as dicts (any other name fails at the call), plus `disable_plugins=[...]`, which takes built-in plugin paths (`"modulith.builtin.docs"`) and entry-point names. A name no plugin has is logged as a WARNING.
 - At the top of the package's `__init__.py` it counts in every process: modupy imports the package before it reads the settings, in your app, in the supervisor and workers of the process topology, in the commands that load your modules, and in `modulith migrate` when nothing else sets `outbox_url`. What a process sets itself, with its own earlier `configure()` or a command's flag, wins over the package's value.
 - Anywhere else it affects only the process that calls it. A call in `main.py` never reaches the `modulith` commands or the workers, which do not run `main.py`. A call in a module such as `myapp/orders/__init__.py` can come too late, and then raises `configure() called while modulith is bootstrapping`.
 - Three settings are needed before the package is imported, so keep them in `pyproject.toml` or the environment: `package`, `topology` for `modulith run` and `dev`, and `contracts_module` for `audit` and `add module`. With `auto_discover = false`, modupy does not import the package at startup either; your own code has to.
@@ -127,6 +127,7 @@ Applied to the store modupy builds from `outbox_url`. An application that calls 
 | `renamed_listeners` | none | table, `"myapp.old.listener" = "myapp.new.listener"`, both in quotes: events saved for the old name go to the new one |
 | `pool_size` | `5` | integer > 0: connections the outbox engine keeps open, per process |
 | `max_overflow` | `10` | integer of 0 or more: connections it may add under load |
+| `pool_pre_ping` | `true` | `true` or `false`: test a pooled PostgreSQL or MySQL connection before each use, so a database restart fails no call |
 | `sqlite_wal` | `false` | `true` or `false`; SQLite only, ignored elsewhere |
 
 Any other key fails: `Unknown outbox_options keys: ['retry_interval']. Did you mean: 'retry_interval' -> 'retry_interval_seconds'? Valid keys: [...].`
@@ -183,7 +184,9 @@ Environment overrides:
 | `url` (or `dsn`) | unset: a SQLite file in `state_dir`, with a WARNING; refused with `production = true` | async SQLAlchemy URL; PostgreSQL or MySQL for several hosts |
 | `schema` | unset (`MODULITH_DB_SCHEMA`) | PostgreSQL schema of the `broker_*` tables |
 | `pool_size`, `max_overflow` | SQLAlchemy's; `1` and `0` on a SQLite file | connection pool |
+| `pool_pre_ping` | `true` | as in `outbox_options` |
 | `busy_timeout_ms` | `250` | SQLite wait for the write lock |
+| `retention_count` | unset | also keep only the newest N finished rows per target and group |
 | `no_subscriber_policy` | `"error"` | publishing to a target no group subscribes to: `"error"` raises `NoSubscribersError`, `"wait"` polls, `"store"` keeps it for later groups |
 | `no_subscriber_wait_timeout_seconds`, `no_subscriber_wait_poll_interval_ms` | `30`, `100` | for `"wait"` |
 | `orphan_replay_policy` | `"ttl_all_groups"` | for `"store"`: also `"first_groups"`, `"expected_groups"` |
@@ -207,6 +210,7 @@ Environment overrides:
 - `topology = "processes"` with `broker` unset picks `shm`, or `database` when `broker_options.url`/`dsn` or `MODULITH_BROKER_URL` is set, and logs `topology='processes' with no broker configured — using 'shm', ...`. An explicit `broker = "memory"` there is refused: `topology='processes' requires a cross-process broker, but broker='memory' was explicitly configured.`
 - `production = true` with `outbox` unset: `Cannot start in production mode with the default in-memory outbox — events would be lost on restart.` Opt in with `outbox = "memory"` if that is really meant. With `broker = "database"` under `processes` and no URL: `Cannot start in production with broker='database' and no URL ...`.
 - `outbox` other than `"memory"` needs `outbox_url` (or `MODULITH_OUTBOX_URL`): `modulith run` with `--topology processes` refuses to start without it, and `modulith outbox ...` and `migrate` find nothing. With `auto_discover = false` the single process and the CLI bind no store from it.
+- In `outbox_url` and a broker URL, percent-encode `@`, `/`, `?`, `#`, `%`, `[` and `]` in the user name and password (`%40`, `%2F`, `%3F`, `%23`, `%25`, `%5B`, `%5D`). A URL its driver would misread is refused: `MODULITH_BROKER_URL cannot be read as written: ...`.
 - `own_process`, `workers` and `worker_liveness_timeout_seconds` do nothing under `topology = "single"`, so one file can serve `uvicorn` locally and `modulith run myapp.main:app --topology processes` in production.
 - `@listener(timeout=...)` should stay below ten times `reclaim_stale_seconds` (broker) and ten times `claim_lease_seconds` (outbox). A listener still running past that may be delivered a second time beside itself.
 - `strict_boundaries = true` honours `[tool.modulith.verify] disabled_rules`: a disabled rule no longer stops the start either.
@@ -289,6 +293,7 @@ After any change: `modulith info` shows the package, `outbox`, `broker` and `top
 | `[tool.modulith.outbox]` with `retry_interval_seconds` | `outbox` is the adapter name; the table is refused | `[tool.modulith.outbox_options]` |
 | `broker = "redis-streams"` plus a `[tool.modulith.broker]` table | TOML forbids one key as both; the file does not parse | `[tool.modulith.broker_options]` |
 | Trusting a `broker_options` key because the app started | a wrong name there only warns; `state_dirr` is ignored | read the startup log or run `modulith doctor` |
+| `broker = "redis"` | no broker has that name; `modulith run` and `dev` under `processes` exit 1 with `nothing installed delivers broker = 'redis'` | `broker = "redis-streams"` |
 | `MODULITH_OWN_PROCESS=assistant` | `own_process` has no environment variable; it is ignored, with a WARNING | `own_process = ["assistant"]` in `pyproject.toml` |
 | `configure(outbox_url=...)` in `main.py` | the CLI and every worker never run it | `outbox_url` in `pyproject.toml`, `MODULITH_OUTBOX_URL`, or the same call at the top of `myapp/__init__.py` |
 | Leaving `package` unset when the import package is not `[project] name` | the CLI looks for a package that does not exist, and the running app has to guess | `package = "myapp"` |

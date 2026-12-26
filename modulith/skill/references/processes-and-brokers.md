@@ -56,9 +56,9 @@ INFO:  ready on http://127.0.0.1:8000 after 2.4s: every worker answers
 - **The proxy** forwards `/<module>/...` unchanged to that module's worker and spreads requests across its replicas. Any other path answers `404 {"detail":"no worker route for '/docs'"}`. It forwards HTTP only, not WebSockets, and refuses a request body over 10 MiB with 413 (`MODULITH_PROXY_MAX_BODY_BYTES` raises the cap). It passes the client's `Host` on, so `request.url_for(...)` and redirects carry the public address. It is one process: more workers do not help once it uses a whole core.
 - **API docs** are per module, on the public port: `/<module>/docs`, `/<module>/redoc`, `/<module>/openapi.json`. `/docs` is a 404.
 - **Crashes:** the supervisor restarts a crashed worker after 1, 2, 4, 8, then 16 seconds (`worker orders exited with code 1; restarting in 2.0s`). After six crashes in a row it stops: `worker orders crashed 6 times in a row with no healthy run in between (last exit code 1) — giving up; not respawning.` A run of 60 seconds resets the count. While a worker starts, or restarts after a first crash, a request for it waits up to 10 seconds and then gets `503` with `Retry-After` and `module 'orders' is still starting`; from the second crash in a row on, the proxy answers `502 {"detail":"backend unreachable"}` at once.
-- **Logs:** the supervisor prints every worker line with the worker's name in front, such as `[orders]`, and one line per request with the worker that answered at its end. `ready on ...` says every worker answers, `still starting after 10s: orders` names the slow ones, and `worker orders answers again, 3.1s after it exited` ends a restart.
+- **Logs:** the supervisor prints every worker line with its level, the worker's name and the logger, `INFO:  [orders] myapp.orders: ...`, and one line per request with the worker that answered at its end. `ready on ...` says every worker answers, `still starting after 10s: orders` names the slow ones, and `worker orders answers again, 3.1s after it exited` ends a restart.
 - **Stop:** Ctrl-C or SIGTERM to the main process stops the proxy, which finishes the requests in flight, then every worker; a worker still alive after 30 seconds is killed. A process a worker started ends once the worker is gone (Linux and macOS), also after a crash, unless it was started with `start_new_session=True`. A second Ctrl-C kills everything at once. Under systemd set `KillMode=mixed`, or the workers get the SIGTERM too and leave before the proxy is done.
-- **A worker port already in use** when it starts logs `worker orders: port 9002 is already in use, ...`; the other modules still start. Free the port, or move the range with `--worker-port-base`.
+- **A worker port already in use** stops the start with exit 1 and `error: worker port 9002 (orders) is already in use, ...`, after 3 seconds, or 35 when the holder does not answer HTTP (it may be a worker of a killed run that is still ending). Free the port, or move the range with `--worker-port-base`.
 
 ## What never reaches a worker
 
@@ -71,9 +71,9 @@ A worker builds its own app from the module's `router`. Nothing your `main.py` a
 | exception handlers | not run: the exception becomes a 500 | raise `HTTPException` in the module |
 | the lifespan | not run | outbox: set `outbox_url` ([outbox.md](outbox.md)); other resources: create them when the module is imported, or on first use |
 | routes defined on `app` itself, a prefix other than `/<module>` | do not exist | a module's `router` |
-| `configure(...)` | not run: a worker reads only `[tool.modulith]` and `MODULITH_*` variables | `pyproject.toml` or the environment |
+| `configure(...)` | not run | `pyproject.toml`, the environment, or the same call at the top of `myapp/__init__.py` |
 | leaving a module's `router` out, `FastAPI(openapi_url=None)` | the routes and `/<module>/docs` are public | keep private routes off `router`; block the docs URLs in the ingress |
-| `logging.basicConfig(...)` | not run: a worker prints only WARNING and above from your own loggers | configure logging where the module is imported |
+| `logging.basicConfig(...)` | not run: a worker prints your loggers at `--log-level` | nothing to move; for a format of your own, `myapp/__init__.py`, starting it with `%(levelname)s:` |
 
 ```python
 # myapp/auth.py: a plain file beside the modules, importable from any of them
@@ -163,7 +163,7 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
        order_id: str
    ```
 3. **Each module consumes in its own group**, `modulith-<module>` (for example `modulith-payments`). Replicas of a module share the group, so one of them handles each event.
-4. **Events travel as JSON.** Fields may be `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, a nested dataclass, a `list`, `tuple`, `set`, `frozenset` or `dict` of those. Anything else makes `publish()` raise `TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form.` A payload over `max_payload_bytes` (16 MiB) is refused with a `ConfigurationError`.
+4. **Events travel as JSON.** Fields may be `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, a nested dataclass, a `list`, `tuple`, `set`, `frozenset` or `dict` of those. Anything else makes `publish()` raise `TypeError: cannot JSON-serialize myapp.contracts.events.OrderCreated.customer: a Customer has no JSON form.` A payload over `max_payload_bytes` (16 MiB) is refused with a `ConfigurationError`.
 5. **Delivery is asynchronous and at least once.** `publish()` returns once the broker has the event, before any other module handled it, so a read right after a write can find the old state. Listeners must be safe to run twice. Events are not ordered: a worker runs up to `dispatch_concurrency` listeners at once (10), and a retry runs after later events.
 6. **Without the outbox, the send happens inside `publish()`**, and a broker failure raises in your caller. With the outbox, inside `transaction()`, the send is saved with your data and made after the commit ([outbox.md](outbox.md)).
 7. **A direct call into another module runs in the caller's process.** If `payments` imports and calls `orders.is_fulfilled()`, it runs against the `payments` worker's own copy of `orders`' memory. Read shared state from the database, or react to events.
@@ -212,7 +212,7 @@ max_stream_len = 100000      # or MODULITH_STREAM_MAXLEN; default 10000
 
 Options go in `[tool.modulith.broker_options]`; most also read `MODULITH_BROKER_<KEY>`, which wins. The full key list is in [configuration.md](configuration.md). What decides correctness:
 
-- **`shm`: set `state_dir`.** The default directory is derived from the package's install path, so a redeploy to a new path opens an empty store and strands undelivered events. `modulith run` warns while the default is in use (`SHM broker state_dir is not set: ...`). modupy creates the directory with mode 0700; an existing one must already be 0700 and owned by the service user.
+- **`shm`: set `state_dir`.** The default directory is derived from the package's install path, so a redeploy to a new path opens an empty store and strands undelivered events. `modulith run` warns while the default is in use (`SHM broker state_dir is not set: ...`). modupy creates the directory with mode 0700; an existing one must already be 0700 and owned by the service user, and every directory above it must belong to that user or root and not be writable by others (`/tmp`, which is sticky, may be), or the start fails naming the directory.
 - **`shm` and a SQLite `database` broker work on one machine only.** For several machines or Kubernetes use PostgreSQL, MySQL or Redis ([deployment.md](deployment.md)).
 - **`database`:** the broker creates its `broker_*` tables on first use, or `modulith migrate --url <broker url>` creates them ahead of time. With no `url` it falls back to a local SQLite file and warns; with `production = true` that is an error. Publishing an event that no module has subscribed to raises `NoSubscribersError: database broker target '...' has no subscribers` (`no_subscriber_policy`, default `"error"`).
 - **`redis-streams`:** every stream is trimmed to `max_stream_len` entries whether or not they were consumed. Size it well above the worst backlog, or events are lost (a worker logs `... were trimmed from the stream ...` at ERROR). Events are only as durable as Redis itself: turn on AOF persistence, and set `maxmemory-policy noeviction`, because a cache that evicts keys deletes whole streams without a log line. A module added later gets every event still in its streams, however old; to skip them run `XGROUP CREATE <stream_prefix>.<target> modulith-<module> $ MKSTREAM` before its first start.
@@ -250,7 +250,7 @@ resubmitted 1 dead-lettered message(s)
 
 - Run both with the service's broker configuration and environment (the same `state_dir`, URL and so on). They exit 1 when the store does not exist (`error: no shm broker store at ...`) or cannot be reached (`error: cannot use the database broker at ...`).
 - `--retry-all` puts each dead letter back in its group's queue; the **running workers** deliver it. This differs from `modulith outbox dead-letter --retry-all`, which runs the listeners inside the command.
-- On `redis-streams`, `--retry-all` resubmits a target only when its stream has one consumer group, and exits 1 naming the targets it left.
+- On `redis-streams`, `--retry-all` resubmits a target only when its stream has one consumer group, and exits 1 naming the targets it left. It also stops before the stream would be trimmed, keeps the rest and exits 1: run it again once the consumers catch up.
 - A hanging `async def` listener blocks its delivery slot. Bound it: `@listener(timeout=30)` cancels the call after 30 seconds and counts a failed attempt. Only `async def` listeners take a timeout.
 
 ## A retired module's consumer group

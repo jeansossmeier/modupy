@@ -806,7 +806,7 @@ other redirect target is passed on unchanged.
 - `worker orders exited with code 1; restarting in 1.0s` (`WARNING`), then `worker orders answers again, 3.1s after it exited`.
 - `supervisor stopped` ends the stop. `still waiting for orders to stop, 30s at most` names a worker that takes longer than 5 seconds.
 
-A line that a worker logs itself carries the worker's name and the logger's: `INFO:     [orders] shop.orders: order ord-1 paid`. An application that configures logging on its own (`logging.basicConfig()` in `myapp/__init__.py`) keeps its own format. Start that format with `%(levelname)s:`, or the supervisor cannot tell the level: it then prints the line as `WARNING` when it came from stderr, and as `INFO` from stdout.
+A line that a worker logs itself carries the worker's name and the logger's: `INFO:  [orders] shop.orders: order ord-1 paid`. An application that configures logging on its own (`logging.basicConfig()` in `myapp/__init__.py`) keeps its own format. Start that format with `%(levelname)s:`, or the supervisor cannot tell the level: it then prints the line as `WARNING` when it came from stderr, and as `INFO` from stdout.
 
 `--log-level debug` adds what each process does: the `spawned worker` line with its port and pid, uvicorn's start and stop lines and access lines of every worker, and httpx's `HTTP Request:` line for each forwarded request and readiness probe. A worker without a supervisor, in a generated pod or an extracted service, is the only one to log its requests, so it prints its access and lifecycle lines at `INFO`.
 

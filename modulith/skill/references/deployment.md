@@ -39,7 +39,9 @@ modulith run → myapp.main:app on http://0.0.0.0:8000
 
 In one process this hands over to uvicorn with `--host 0.0.0.0 --port 8000 --log-level info`; `uvicorn myapp.main:app --host 0.0.0.0` is the same thing. With `--topology processes` (or `topology = "processes"` in `pyproject.toml`) it runs the supervisor, the proxy and one worker per module.
 
-`modulith dev` is for development only: it binds `127.0.0.1`, reloads on change in one process, and turns boundary violations into warnings.
+Behind nginx, an ingress or a load balancer, set `FORWARDED_ALLOW_IPS` on the `modulith run` process to the address it connects from (`127.0.0.1` for nginx on the same host), never to `*` on a port clients can reach. Otherwise the modules see the proxy's address as the client and `http` as the scheme; under the process topology one WARNING says so: `ignored X-Forwarded-For/X-Forwarded-Proto from ..., which FORWARDED_ALLOW_IPS does not list`.
+
+`modulith dev` is for development only: it binds `127.0.0.1`, reloads on change, and turns boundary violations into warnings.
 
 A container image needs your package, its dependencies and its `pyproject.toml` (modupy reads `[tool.modulith]` from the nearest one at or above the working directory):
 
@@ -183,14 +185,14 @@ It writes, into one YAML file:
 - each container runs `python -m uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE`, `MODULITH_APP_PACKAGE`, `MODULITH_TOPOLOGY`, `MODULITH_BROKER`, `MODULITH_CONTRACTS_MODULE`, the non-secret broker options and, when `pyproject.toml` sets them to something other than their default, `MODULITH_OUTBOX` and the other settings a pod reads as environment variables. These win over the same variable in the `myapp-env` Secret. A setting that only your shell holds is left out, with a note on stderr: put it in `pyproject.toml` or in that Secret;
 - probes on each pod: readiness `GET /health`, liveness a TCP check. There is no supervisor, no proxy and no `/_modulith/*` in this layout.
 
-Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host, a DNS name without a scheme, port or path).
+Options: `--output` (default `modulith-k8s.yaml`, `-` for stdout), `--image` (default `<package>:latest`), `--namespace`, `--port` (8000), `--host` (Ingress host, a DNS name without a scheme, port or path), `--force` (replace an existing output file; without it the command exits 1).
 
 On stderr it warns, as `modulith run myapp.main:app --topology processes` does, about what `main.py` sets up that no pod runs: `WARNING:  myapp.main:app sets up what no worker runs: ...`. Fix a login check named there before you deploy ([processes-and-brokers.md](processes-and-brokers.md)). `note: there is no myapp.main:app to check` means it found no app to read; go through that list by hand.
 
 Before applying:
 
 1. Configure a broker that pods can share. With `shm`, `memory`, or a `sqlite` broker URL the command exits 1; for `shm` the message is `the 'shm' broker only works within a single process/host and cannot back a Kubernetes deployment ...`.
-2. Create the Secret the manifest reads the broker URL from. The URL is never written into the file:
+2. Create the Secret the manifest reads the broker URL from. The URL is never written into the file, and the command does not need it:
 
    ```bash
    kubectl create secret generic myapp-broker --from-literal=url=<broker connection URL> --namespace shop
@@ -204,7 +206,7 @@ Before applying:
 
 4. Build the image as above, with your `pyproject.toml` in it: the pods read `[tool.modulith]` from there. The settings that have no environment variable, such as `outbox_options`, come from nowhere else; the command names the ones you use on stderr and in the manifest's first comment.
 
-Regenerate and roll out after adding or removing a module. A retired module's consumer group is not reported in this layout; drop it yourself ([processes-and-brokers.md](processes-and-brokers.md)).
+Regenerate with `--force` and roll out after adding or removing a module. A retired module's consumer group is not reported in this layout; drop it yourself ([processes-and-brokers.md](processes-and-brokers.md)).
 
 ## `modulith openapi`
 
@@ -215,7 +217,7 @@ skipped (no router): payments
 ```
 
 - Merges every module's routes into one OpenAPI document, with paths under `/<module>` and each schema name prefixed with `<module>_`. Use it for API portals and client generators; under the process topology no running process serves a merged document.
-- Options: `--output` (default `openapi.json`, `-` for stdout), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`).
+- Options: `--output` (default `openapi.json`, `-` for stdout), `--title` (default: the package name), `--api-version` (default: `[project].version`, else `0.0.0`), `--force`. It replaces its own earlier document; a file that holds anything else needs `--force`.
 - It imports your modules and needs FastAPI installed. It exits 1 when no module has a `router`, or when two modules cannot be merged (`error: could not merge OpenAPI documents: ...`). Two modules whose `HTTPBearer()` differ, by a `description` for example, each need a `scheme_name=`.
 - It reads each module's `router`, not `main.py`, so routes defined on the app itself are absent.
 
@@ -266,8 +268,8 @@ extracted 'payments' to payments-service (8 file(s)):
 **What it writes**
 
 - the module, the contracts package, and every package-level helper file they import (listed in the generated README under "Copied helper modules");
-- `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
-- `Dockerfile`: installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set, and the same two uvicorn timeouts as a generated pod;
+- `pyproject.toml`: `modupy` pinned to the installed version with the needed extras, plus the source project's `[project].dependencies` and `requires-python`, and a `[tool.modulith]` table carrying the package name, the explicitly set `outbox`, `broker`, `production` and similar app-level options (not `topology` or `outbox_url`), and the broker options without the URL;
+- `Dockerfile`: starts from the oldest Python that `requires-python` accepts, installs the service and runs `uvicorn modulith._worker:create_app --factory --host 0.0.0.0 --port 8000` with `MODULITH_MODULE` and `MODULITH_APP_PACKAGE` set, and the same two uvicorn timeouts as a generated pod;
 - `.env.example`: `MODULITH_BROKER`, `MODULITH_BROKER_URL`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and the other variables to fill in;
 - `README.md`: how to run it, how to create its tables (`MODULITH_OUTBOX_URL=... modulith migrate`), and "Extraction notes" for anything you must finish by hand.
 

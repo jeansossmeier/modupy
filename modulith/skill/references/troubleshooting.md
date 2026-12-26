@@ -27,6 +27,7 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 | Routes answer without a login | [A login check stopped guarding routes](#a-login-check-stopped-guarding-routes) |
 | `TypeError: cannot JSON-serialize ...` | [An event will not serialize](#an-event-will-not-serialize) |
 | `database is locked` | ["database is locked" on SQLite](#database-is-locked-on-sqlite) |
+| `nothing installed delivers broker = '...'` | use the broker name the message suggests, or install the plugin that provides it |
 | Dead letters pile up | [A dead-letter pile](#a-dead-letter-pile) |
 | `broker group ... is not derived by any module` | [A retired module's consumer group](#a-retired-modules-consumer-group) |
 | `modulith outbox ...` says `no outbox store:` | [Outbox commands find no store](#outbox-commands-find-no-store) |
@@ -83,6 +84,7 @@ A module is a **direct subpackage** of the application package. It is skipped, s
 | has a name starting with `_` | rename it; a leading underscore means private |
 | is a single file, `myapp/shipping.py` | make it a package: `myapp/shipping/__init__.py` |
 | is nested deeper, `myapp/domain/shipping/` | move it directly under `myapp/` |
+| is a `test` or `tests` package of pytest files | give a module another name |
 
 Also check:
 
@@ -94,22 +96,25 @@ A module that is found but fails to import stops every command with:
 
 ```text
 error: module discovery recorded import failure(s):
-  - module 'myapp.orders' failed to import: ModuleNotFoundError: No module named 'stripe'
+  - module 'myapp.orders' failed to import: ModuleNotFoundError: No module named 'stripe' (/srv/myapp/myapp/orders/billing.py:3)
 ```
 
-Fix the import named there; the full traceback is printed above the message.
+Fix the import at that file and line; the traceback is printed above the message.
 
 ## A CLI command cannot import the app
 
-Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules. The CLI finds the package through the `MODULITH_PACKAGE` environment variable, else `[tool.modulith].package`, else `[project].name` (with `-` turned into `_`), in the nearest `pyproject.toml` at or above the working directory, and puts that file's directory on the import path. Nothing else.
+Every command except `init`, `add module`, `skill install`, `audit` and `migrate` imports your modules. The CLI finds the package through the `MODULITH_PACKAGE` environment variable, else `[tool.modulith].package`, else `[project].name` (with `-` turned into `_`), in the nearest `pyproject.toml` at or above the working directory, and puts that file's directory on the import path, then `src/` there when the package is in it (not for `dev` and `run`). Nothing else.
 
 | Message | Cause | Fix |
 |---|---|---|
 | `error: the application package 'my_shop' failed to import (ModuleNotFoundError: No module named 'my_shop').` | the project name is not the import package | `[tool.modulith] package = "shop"` |
-| the same, with the right package name | the package is not next to `pyproject.toml` (a `src/` layout), or you ran the command outside the project | `pip install -e .`, or run from the project root |
+| the same, with the right package name | the package is not next to `pyproject.toml` or in `src/` there; or it is in `src/` and the command is `dev` or `run`; or `MODULITH_PACKAGE` is set and you are outside the project | `pip install -e .`, or run from the project root |
+| `error: there is no module 'myapp.main' here: <path> is a project directory, not the package 'myapp' inside it.` | you are one directory above the project | `cd` into it |
+| `module 'myapp.orders' failed to import: SystemExit(0): it calls sys.exit() when it is imported (<file>:<line>)` | that line ends the process, as a script's `main()` call or `argparse` at module level does | put it under `if __name__ == "__main__":` |
 | the same, naming a package you do not know | a nearer `pyproject.toml` in a subdirectory was picked up | run from the directory of the right `pyproject.toml`, or set `MODULITH_PACKAGE` |
-| `module discovery recorded import failure(s): ... ModuleNotFoundError: No module named 'stripe'` | one of the app's dependencies is missing in the environment the `modulith` command runs in | install the app's dependencies in the same environment as modupy |
-| `error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.` | no `pyproject.toml` with a name was found | as the message says |
+| `module discovery recorded import failure(s): ... ModuleNotFoundError: No module named 'stripe' (<file>:<line>)` | one of the app's dependencies is missing in the environment the `modulith` command runs in | install the app's dependencies in the same environment as modupy |
+| `error: could not determine the application package. There is no pyproject.toml here or above: ...` | you are outside the project | `cd` into it |
+| `error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, ...` | the `pyproject.toml` found has no name | as the message says |
 | `modulith CLI requires the 'cli' extra.` | typer is not installed | `pip install 'modupy[cli]'` |
 
 `pip install modulith` installs an unrelated project. The distribution is `modupy`; the import package and the command are `modulith`.
@@ -192,7 +197,7 @@ To see the routing table on a loopback bind: `curl http://127.0.0.1:8000/_moduli
 `502 {"detail":"backend unreachable"}` means the module's worker is not accepting connections. The proxy stays up while a worker crash-loops, so the cause is in the supervisor's output, in the lines prefixed with the module's name:
 
 ```text
-ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
+ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
 WARNING:  worker orders exited with code 3; restarting in 2.0s
 ```
 
@@ -202,6 +207,7 @@ WARNING:  worker orders exited with code 3; restarting in 2.0s
 | an `ImportError` or other traceback from your module | the module must import on its own: a worker imports only its module and the contracts, never `main.py` |
 | `worker orders crashed 6 times in a row with no healthy run in between ... giving up; not respawning.` | fix the cause, then restart `modulith run`; the supervisor will not try again |
 | `port 8000 is already in use; choose another --port` or `proxy port ... is also assigned to worker` | pick another `--port`, or move the workers with `--worker-port-base` |
+| `worker port 9001 (inventory) is already in use, perhaps by another modupy app`, and the command ends | two apps on one machine take the same default worker ports: give one `--worker-port-base 9101`; or stop what holds the port (`ss -ltnp` names it) |
 | nothing, and the worker simply hangs | set `worker_liveness_timeout_seconds` so the supervisor restarts a worker that stops answering |
 
 Other proxy answers: `503 {"detail":"no worker of this deployment serves /orders"}` (another program holds that worker's port), `503 {"detail":"proxy connection pool exhausted"}` (more than `MODULITH_PROXY_MAX_CONNECTIONS` requests in flight to one worker), `413 {"detail":"request body too large"}` (over `MODULITH_PROXY_MAX_BODY_BYTES`, 10 MiB by default; the log says `refused POST /orders/upload with 413`). A WebSocket that is refused with 403: the proxy forwards HTTP only.
@@ -225,11 +231,11 @@ The same applies to exception handlers (the route answers 500 instead of your ma
 ## An event will not serialize
 
 ```text
-TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form. Publish str, int, float, ...
+TypeError: cannot JSON-serialize myapp.contracts.events.OrderCreated.customer: a Customer has no JSON form. Publish str, int, float, ...
 ```
 
 - **When:** at `publish()`, as soon as the event has to leave the process or be stored: under the process topology, or with the outbox on. In one process with the memory outbox the same event worked, because nothing serialized it. In a route the caller sees a 500.
-- **Cause:** the named field holds something JSON cannot carry (an ORM model, a custom class, `bytes`), or a value its annotation cannot read back: `it is annotated date and holds a value of type datetime`. Allowed: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, nested dataclasses, NamedTuples and TypedDicts, and `list`, `tuple`, `set`, `frozenset` or `dict` of those.
+- **Cause:** the named field holds something JSON cannot carry (an ORM model, a custom class, `bytes`), or a value its annotation cannot read back: `it is annotated UUID and holds a value of type str`. Allowed: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, nested dataclasses, NamedTuples and TypedDicts, and `list`, `tuple`, `set`, `frozenset` or `dict` of those.
 - **Fix:** carry ids and plain values in the event, annotated with the types they have, and let the listener load the rest. Prove it in a test:
 
   ```python
@@ -264,7 +270,7 @@ SQLite files, including the `shm` broker's store and a SQLite `database` broker,
 ## The broker is down
 
 ```text
-ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
+ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
 ```
 
 - **At startup:** the worker logs this line and stops, and the supervisor starts it again. `the database broker url (...)` instead means the URL itself is wrong or its driver is not installed; `modulith run` does not start, and the message says which it is.

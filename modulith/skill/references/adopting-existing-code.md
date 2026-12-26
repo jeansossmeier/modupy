@@ -27,7 +27,7 @@ No `pyproject.toml`, only a `requirements.txt`? Create one with just this table;
 
 Run `modulith skill install`, so that every assistant working in the repository has this skill, and commit what it writes.
 
-The package must import from the project root. In a `src/` layout that is not installed, every command fails the same way until you install the project or run with `PYTHONPATH=src`.
+The package must sit next to `pyproject.toml` or in `src/` there. `dev` and `run` find a package in `src/` only once the project is installed (`pip install -e .`).
 
 ## Step 1: audit
 
@@ -41,9 +41,9 @@ readiness score: 0/100
 wrote audit report to MIGRATION.md
 ```
 
-- Without a path it audits the application package: the one `[tool.modulith] package` names, else the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. `tests/` directories are never analysed.
+- Without a path it audits the application package: the one `[tool.modulith] package` names, else the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. Test suites are never analysed.
 - `modulith audit myapp` audits exactly that directory: its subdirectories are the module candidates.
-- It writes the report itself and prints only the summary above. It never replaces a report: the second run exits 1 with `error: MIGRATION.md already exists; pass --force to overwrite it or --output to write the report elsewhere.` Use `--force` to replace it, `--output audit.md` to write elsewhere or `--output -` to print it.
+- It writes the report itself and prints only the summary above. It never replaces a report: the second run exits 1 with `error: MIGRATION.md already exists; pass --force to overwrite it or --output to write it elsewhere.` Use `--force` to replace it, `--output audit.md` to write elsewhere or `--output -` to print it.
 - Also exit 1: `error: no Python packages under ...` (nothing is written), `path does not exist: nosuchdir`, `not a directory: myapp/main.py (pass the directory to audit)`, and an `--output` in a missing directory (`error: could not write audit report to reports/audit.md (...). Create the directory or pass a writable --output path.`).
 
 What `MIGRATION.md` holds, for a layered app with `views/`, `services/` and `models/`:
@@ -290,7 +290,7 @@ Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith ver
 
 | The move | Why it is wrong | The right move |
 |---|---|---|
-| `modulith init` in the repository | With your package's name it refuses (`error: myapp already exists; init never overwrites it`); any other name writes the sample project, `./shop/pyproject.toml` with `./shop/shop/`, or with `.` a `pyproject.toml`, `shop/` and `tests/` among your files | Delete only what it wrote: the `created` list it printed, and the skill directories its `installed the modupy skill in` lines name; follow this file |
+| `modulith init` in the repository | With your package's name it refuses (`error: myapp already exists; ...`); any other name writes the sample project, `./shop/pyproject.toml` with `./shop/shop/`, or with `.` a `pyproject.toml`, `shop/` and `tests/` among your files | Delete only what it wrote: the `created` list it printed, and the skill directories its `installed the modupy skill in` lines name; follow this file |
 | Running `modulith verify --update-baseline` to make your change pass | It records your new violation as accepted, and CI stops reporting it | Fix the code; re-baseline only after rule 2 or 3 of the ratchet section |
 | Moving every directory and converting calls in one change | A broken test cannot be traced to one move, and the baseline churns | One domain per change; files first, logic later |
 | Generating the baseline before moving files | Every moved file's violations come back as new | Move into modules first, then make the baseline |

@@ -171,8 +171,8 @@ More rules that follow from this:
 - `publish()` takes no `session=` argument and a listener receives only the event. The binding travels through the context, so pair every `bind_session` with `unbind_session` in a `try/finally`; `transaction()` does it for you.
 - **Only the hop you bind is durable.** When the `payments` listener publishes `PaymentReceived` with no session bound, that second event is delivered directly. To make it durable, the listener opens its own `transaction()`, exactly as `create_order` does.
 - Commit before the route returns. FastAPI runs a `yield` dependency's teardown after the response is sent, so a commit there can fail after the client already got a 200.
-- With `publish_sync()`, call `outbox.start()` in the lifespan. Otherwise the first publish starts the retry loop, and one made in a thread of your own starts it on another event loop than the server's, while one outbox engine must be used from one loop.
-- One commit can publish many events: `pool_size` of them (5) are delivered at a time, the rest wait their turn.
+- With `publish_sync()`, call `outbox.start()` in the lifespan. Otherwise the first publish starts the retry loop, and one made in a thread of your own starts it on another event loop than the server's, so your listeners use your async engine from two loops, which fails.
+- One commit can publish many events: `pool_size` of them (5; one fewer with `max_overflow = 0`) are delivered at a time, the rest wait their turn.
 - With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly.
 - `outbox = "postgres"` with no store, for that reason or because `outbox_url` is missing, logs one WARNING per process, at `outbox.start()` or the first publish inside a session. It starts `outbox is 'postgres' but no outbox store is bound` and names the setting to add.
 
@@ -198,7 +198,7 @@ Every command runs in its own process against the database in `outbox_url`. Run 
 
 | Command | Use it to | Notes |
 |---|---|---|
-| `modulith outbox status` | see how much is waiting | counts `incomplete`, `completed`, `dead-lettered` |
+| `modulith outbox status` | see how much is waiting | counts `incomplete`, `completed`, `dead-lettered` and `no listener`: unfinished rows whose listener was renamed or removed, so nothing delivers them; each listener is named below the count |
 | `modulith outbox log <order id>` | see what happened to one order, listener by listener | also takes an event, a listener or a publication id, or nothing for everything; the last 24 h, `--since 7d` for more |
 | `modulith outbox failing` | find what is failing right now | rows that failed at least once and are not dead letters yet, with last error and next retry time |
 | `modulith outbox dead-letter` | list what gave up | `--list` is the default; `--event OrderCreated` and `--listener payments` narrow it |
@@ -211,6 +211,7 @@ $ modulith outbox status
 incomplete:    1
 completed:     3
 dead-lettered: 0
+no listener:   0
 
 $ modulith outbox failing
 1 failing publication(s):

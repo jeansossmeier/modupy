@@ -42,13 +42,9 @@ pip install 'modupy[fastapi,cli]'   # cli: the command; fastapi: FastAPI and uvi
 
 ## How the CLI finds the project and the package
 
-1. **The project** is the directory of the nearest `pyproject.toml`, looking in the current directory and then each parent. The CLI reads `[tool.modulith]` from that file only, and puts that directory first on the import path, so a package that sits beside `pyproject.toml` imports without `PYTHONPATH` and without being installed. Run commands from the project root or below it.
+1. **The project** is the directory of the nearest `pyproject.toml`, looking in the current directory and then each parent. The CLI reads `[tool.modulith]` from that file only, and puts that directory first on the import path, so a package that sits beside `pyproject.toml` imports without `PYTHONPATH` and without being installed. So does a package in `src/` there, except under `dev` and `run`, which start other processes: `pip install -e .` for those. Run commands from the project root or below it.
 2. **The package** is `MODULITH_PACKAGE`, else `[tool.modulith] package`, else `[project] name` with `-` turned into `_`. For `[project] name` the search continues upward past a `pyproject.toml` that has none.
-3. With none of the three, every command that needs the package exits 1:
-
-```text
-error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.
-```
+3. With none of the three, every command that needs the package exits 1 with `error: could not determine the application package.` The rest of the line says which case it is: `There is no pyproject.toml here or above: ...` (you are not in the project's directory) or `Set [tool.modulith].package or [project].name in pyproject.toml, ...` (it names none).
 
 `dev` and `run` are the exception: with no package configured they take it from `APP_MODULE` (`myapp.main:app` gives `myapp`).
 Settings, their environment variables and their precedence are in [configuration.md](configuration.md).
@@ -59,7 +55,7 @@ Settings, their environment variables and their precedence are in [configuration
 |---|---|
 | `info`, `verify`, `events`, `docs`, `doctor`, `extract`, `openapi`, `k8s-manifest`, every `outbox` and `broker` command, `dev`, `run` | `init`, `add module`, `skill install`, `audit` (parses files, never imports them), `migrate` (reads configuration only, and imports the package just when `outbox_url` is set nowhere else) |
 
-- A module that fails to import stops every command in the left column with exit 1 and the exception. Fix the import before anything else.
+- A module that fails to import stops every command in the left column with exit 1, the traceback and `module 'myapp.orders' failed to import: <exception> (<file>:<line>)`. Only single-process `dev` still starts, with `boundary check skipped (...)`. Fix the import before anything else.
 - With `strict_boundaries = true`, a boundary violation (warnings included) stops `info`, `openapi`, `k8s-manifest`, the `outbox` and `broker` commands, and `run` / `dev` under the process topology, with exit 1 and `error: boundary violations detected with strict_boundaries=True:`. `verify`, `events`, `docs`, `doctor` and `extract` still run. Single-process `dev` only warns.
 
 ## Exit codes
@@ -129,7 +125,7 @@ next:
 modulith add module NAME
 ```
 
-Adds a module to the project of the nearest `pyproject.toml`: `NAME/__init__.py`, whose public function `status()` its router calls, and `NAME/api.py` with `router` and one route, `GET /NAME`, in the application package (`./PACKAGE` or `./src/PACKAGE`), and `tests/test_NAME.py`, which requests that route. When the package's `main.py` builds `app = FastAPI(...)` at top level, it mounts the router there, at `/NAME`, with the import where ruff's isort puts it; a line past 88 characters is split, with a trailing comma. The routes `main.py` already serves stay: the router is imported as `NAME_router`, or as `NAME_module_router` when `main.py` uses that name.
+Adds a module to the project of the nearest `pyproject.toml`: `NAME/__init__.py`, whose public function `status()` its router calls, and `NAME/api.py` with `router` and one route, `GET /NAME`, in the application package (`./PACKAGE` or `./src/PACKAGE`; `acme/shop` for `acme.shop`), and `tests/test_NAME.py`, which requests that route. When the package's `main.py` builds `app = FastAPI(...)` at top level, it mounts the router there, at `/NAME`, with the import where ruff's isort puts it; a line past 88 characters is split, with a trailing comma. The routes `main.py` already serves stay: the router is imported as `NAME_router`, or as `NAME_module_router` when `main.py` uses that name.
 
 ```text
 $ modulith add module shipping
@@ -146,7 +142,7 @@ next:
 - Replace `status()` and the route with the module's real code. Keep the router import as the last line of `__init__.py`: `api.py` imports from the package.
 - With a `uv.lock` beside the `pyproject.toml`, the `next:` steps are `uv run pytest` and `uv run modulith verify`.
 - It leaves `main.py` alone when that does not build `app = FastAPI(...)` at top level (an app a factory builds included), does not exist, is read-only or a symlink, or uses the path `/NAME` already, such as for routes you are about to move into the module. It then still writes the module, exits 0, and prints on stderr the reason and the two lines to add. `tests/test_NAME.py` then serves the router on an app of its own, so it passes before they are added.
-- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found (`[tool.modulith] package` or `MODULITH_PACKAGE` names it), a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), `docs`, `redoc` or `health`, whose URLs FastAPI and the worker processes answer, a `main.py` that does not parse (`error: myapp/main.py does not parse (line 3: ...); fix it and run this again`), a file that cannot be written, or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
+- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found (`[tool.modulith] package` or `MODULITH_PACKAGE` names it), a name that is not a lowercase module name, the contracts package's name, `test` or `tests` (names modupy takes for test code), `docs`, `redoc` or `health`, whose URLs FastAPI and the worker processes answer, a `main.py` that does not parse (`error: myapp/main.py does not parse (line 3: ...); fix it and run this again`), a file that cannot be written, or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
 - For a module that only listens and serves no routes, create the package by hand ([recipes.md](recipes.md#6-add-a-module-that-only-listens)).
 
 ### `modulith skill install`
@@ -268,11 +264,11 @@ PaymentReceived  myapp/contracts/events.py:14
 ### `modulith doctor`
 
 ```text
-modulith doctor [--baseline PATH] [--json]
+modulith doctor [--baseline PATH] [--json] [--log-level LEVEL]
 ```
 
 `--baseline` (default `.modulith-baseline.json`, here or beside `pyproject.toml`) is the file boundary health compares against.
-`--json` prints `{"status": "ok|warn|error", "application": {...}, "checks": [{"name", "status", "summary", "details", "fix", "applies"}]}` on stdout, with the same exit code.
+`--json` prints `{"status": "ok|warn|error", "application": {...}, "checks": [{"name", "status", "summary", "details", "fix", "applies"}]}` on stdout, with the same exit code. `--log-level debug` adds the traceback of a check that raised.
 Says whether `modulith run` can start with this configuration, whether the broker and the outbox database answer (it waits 5 seconds for each), and how healthy the boundaries and events are.
 
 ```text
@@ -336,7 +332,7 @@ event:      PaymentReceived from payments → nobody listens
 `dev` and `run` work from any directory inside the project: the nearest `pyproject.toml` going up names the root the app is imported from. From the directory above it they exit 1 with `... is a project directory, not the package ...`; `cd` into the project.
 Single process: prints the startup banner (`discovered 4 module(s): ...`, `package=myapp, outbox=memory, broker=memory, topology=single`), prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Ctrl-C and a reload end requests that are still open, such as an event stream, after 3 seconds. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.
 Process topology: a changed `.py` file prints `myapp/orders/api.py changed; restarting the workers`. Code that does not import prints its error and `not started; waiting for the next change`: fix the file and it starts again. Files other than `.py`, such as `pyproject.toml`, need a restart of the command.
-Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
+Exit 1 before starting: an invalid `--topology`, `--log-level` or port, an `APP_MODULE` without its `:app`, a port in use (`error: port 8000 is already in use; choose another --port`), a configuration error, or uvicorn not installed.
 
 ### `modulith run`
 
@@ -364,7 +360,7 @@ INFO:  ready on http://127.0.0.1:8000 after 2.4s: every worker answers
 - Between the two lines the proxy can refuse connections for a moment, then holds a request until its worker answers, up to 10 seconds, and after that answers `503 {"detail":"module 'orders' is still starting; try again in a moment"}` with `Retry-After`. A script waits for the `ready on` line or for `GET /_modulith/health` to answer 200. With the default `actuator_mode` that is served without a token only on a loopback `--host`, which is why the example passes one.
 - Each request prints one line that ends with the worker that answered: `"GET /orders/ord-1 HTTP/1.1" 200 OK (orders)`. `--log-level debug` adds the pid and port of every worker, uvicorn's start and stop lines, and each worker's own access line.
 - `WARNING:  check of myapp.mian:app skipped (there is no module 'myapp.mian': check the name for a typo)`: the workers start without the app, so a typo does not stop them, but nothing was checked.
-- Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), a configuration that would stop every worker (an outbox without `outbox_url`, a broker nothing installed delivers), `fastapi`, `uvicorn` or `httpx` not installed (`pip install 'modupy[fastapi]'`), or anything `dev` rejects. `modulith doctor` reports the same without starting.
+- Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), a configuration that would stop every worker (an outbox without `outbox_url`, a broker nothing installed delivers), a worker port another program holds (after a wait of 3 seconds, or 35 when the holder does not answer HTTP; `--worker-port-base` moves them all), `fastapi`, `uvicorn` or `httpx` not installed (`pip install 'modupy[fastapi]'`), or anything `dev` rejects. `modulith doctor` reports the same without starting.
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 
 ### `modulith docs`
@@ -418,7 +414,7 @@ Exit 1, each with one `error:` line that never shows the password:
 - no URL: `error: no database URL to migrate. ...`;
 - a URL that cannot be read or whose driver is not installed: the line starts with where it came from, `--url`, `MODULITH_OUTBOX_URL` or `[tool.modulith].outbox_url`;
 - the database refused: `error: migration failed on <url>: ...`;
-- `REVISION` is older than the database: `error: ... is at <revision>, which is newer than 0005: ...`. Nothing was changed. The command only upgrades.
+- `REVISION` is older than the database: `error: ... is at <revision>, which is newer than 0005: ...`, with the `alembic ... downgrade` command that goes back. Nothing was changed: `migrate` only upgrades.
 
 A `warning:` about the app's own Alembic means its `--autogenerate` or one of its revisions drops modupy's tables, and every undelivered event with them. Apply the fix the warning names before running `alembic upgrade`; see [outbox.md](outbox.md).
 
@@ -428,7 +424,7 @@ Every subcommand needs a durable outbox bound in the command's own process, whic
 
 | Command | Does | Exit 1 when |
 |---|---|---|
-| `modulith outbox status` | prints `incomplete:`, `completed:` and `dead-lettered:` counts | |
+| `modulith outbox status` | prints `incomplete:`, `completed:`, `dead-lettered:` and `no listener:` counts; the last counts unfinished events of a listener that no longer exists, each listener named below it | |
 | `modulith outbox log [TEXT] [--since 24h] [--limit 100] [--payload]` | shows what happened to recent events, one line per event and listener; `TEXT` is an order id, an event, a listener or a publication id. `--payload` adds the stored event | the duration is malformed |
 | `modulith outbox failing` | lists events that failed and will be retried, with attempts, last error and next retry time | the store cannot list them |
 | `modulith outbox dead-letter [--list]` | lists the events whose listeners gave up | |
@@ -437,7 +433,7 @@ Every subcommand needs a durable outbox bound in the command's own process, whic
 | `modulith outbox purge [--older-than 30d] [--dry-run]` | deletes completed publications older than a count and a unit: `7d`, `24h`, `30m`, `90s`; `--dry-run` only counts them | the duration is malformed |
 
 - `dead-letter` takes `--event OrderCreated` and `--listener payments` (a listener, or every listener of a module), with and without `--retry-all`.
-- `status`, `log`, `failing` and `dead-letter` take `--json`. `status` prints `{"incomplete": 1, "completed": 3, "dead_lettered": 0}`, the others `{"publications": [{"id": ..., "event_type": ..., "listener": ..., "state": ..., "attempt_count": ..., "last_error": ..., ...}]}`.
+- `status`, `log`, `failing` and `dead-letter` take `--json`. `status` prints `{"incomplete": 1, "completed": 3, "dead_lettered": 0, "no_listener": {}}`, the others `{"publications": [{"id": ..., "event_type": ..., "listener": ..., "state": ..., "attempt_count": ..., "last_error": ..., ...}]}`.
 - Every one of them exits 1 with one `error:` line when the database cannot be used, with `modulith migrate` in it when the tables are missing.
 - `--retry-all` and `retry` run your listeners in the command's process, so run them where the app's settings and credentials are. Details: [outbox.md](outbox.md).
 
@@ -450,7 +446,7 @@ modulith broker dead-letter [--list] [--retry-all] [--json]
 modulith broker drop-group GROUP [--target TARGET]... [--force] [--yes]
 ```
 
-- `dead-letter` lists the deliveries the broker gave up on, or resubmits them with `--retry-all`, on the `shm`, `database` and `redis-streams` brokers. On `redis-streams`, `--retry-all` skips a target whose stream has several consumer groups and exits 1 naming it. `--json` prints `{"dead_letters": [{"id", "event_type", "target", "consumer_group", "attempts", "last_error", "created_at"}]}`, or `{"resubmitted": N}` with `--retry-all`.
+- `dead-letter` lists the deliveries the broker gave up on, or resubmits them with `--retry-all`, on the `shm`, `database` and `redis-streams` brokers. On `redis-streams`, `--retry-all` skips a target whose stream has several consumer groups and exits 1 naming it, and exits 1 when it kept some back so that the stream is not trimmed: run it again once the consumers catch up. `--json` prints `{"dead_letters": [{"id", "event_type", "target", "consumer_group", "attempts", "last_error", "created_at"}]}`, or `{"resubmitted": N}` with `--retry-all`.
 - `drop-group` deletes a retired module's consumer group (`modulith-<module>`) with its subscriptions and undelivered messages, on `shm` and `database` only. It asks for confirmation unless `--yes` (`-y`), refuses a group a current module or a recent consumer uses unless `--force`, and with `--target` (repeatable) removes only those targets. It is destructive: run it only when the user asked for it.
 - Exit 1: the broker's local store does not exist, the broker cannot be reached, the broker does not support the command, the drop was refused or declined, or nothing was removed.
 
@@ -469,7 +465,7 @@ Exit 1 whatever `--force` says when the extracted module does not import on its 
 ### `modulith k8s-manifest`
 
 ```text
-modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port PORT] [--host HOST]
+modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port PORT] [--host HOST] [--force]
 ```
 
 | Option | Default | Effect |
@@ -479,15 +475,16 @@ modulith k8s-manifest [--output PATH] [--image IMAGE] [--namespace NAME] [--port
 | `--namespace` | none | namespace for every object |
 | `--port` | `8000` | container port every worker listens on |
 | `--host` | none | Ingress host: a DNS name such as `shop.example.com`, without a scheme, port or path |
+| `--force` | off | replace an existing output file; without it the command exits 1 |
 
 Warns on stderr about what `main.py` sets up that no pod runs, such as a login check.
 
-One Deployment and Service per module, plus one Ingress. A `note:` on stderr names the settings that have no environment variable, which the image's `pyproject.toml` must hold. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. See [deployment.md](deployment.md).
+One Deployment and Service per module, plus one Ingress. A `note:` on stderr names the settings that have no environment variable, which the image's `pyproject.toml` must hold, and those that only this shell has, which the manifest leaves out. Exit 1 with the `shm` broker, which cannot cross pods: configure `database` or `redis-streams` first. See [deployment.md](deployment.md).
 
 ### `modulith openapi`
 
 ```text
-modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION]
+modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION] [--force]
 ```
 
 | Option | Default |
@@ -495,6 +492,7 @@ modulith openapi [--output PATH] [--title TITLE] [--api-version VERSION]
 | `--output` | `openapi.json`; `-` writes the document to stdout and the other lines to stderr |
 | `--title` | the package name |
 | `--api-version` | `[project] version`, else `0.0.0` |
+| `--force` | off: an existing file is replaced only when it holds an OpenAPI document |
 
 Merges every module's routes into one OpenAPI file. It needs FastAPI, and exits 1 when no module exposes a `router`.
 

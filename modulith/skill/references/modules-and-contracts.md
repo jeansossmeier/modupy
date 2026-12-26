@@ -36,7 +36,7 @@ myproject/
 
 - **The package.** CLI commands use `MODULITH_PACKAGE`, else `[tool.modulith] package`, else `[project] name` from the nearest `pyproject.toml` at or above the current directory, with `-` turned into `_`. The CLI puts that `pyproject.toml`'s directory on the import path, so run commands from the project. When the import package is not `[project] name`, set `[tool.modulith] package = "myapp"`.
 - **The package at runtime.** The app and tests read `MODULITH_PACKAGE` and `[tool.modulith] package` too. Without them they take the package of the code that calls the first `publish()`, else `[project] name` when that package can be imported, else the package of the first listener or of the published event ([configuration.md](configuration.md#how-the-application-package-is-found)). Set `[tool.modulith] package = "myapp"` in every project, so nothing is guessed.
-- **The modules.** Every directory directly under the package that has an `__init__.py` and a name not starting with `_`. These are not modules: plain files (`main.py`, `db.py`), `_`-prefixed packages, nested packages (they belong to their parent module), and a directory without `__init__.py`, which is skipped with no message.
+- **The modules.** Every directory directly under the package that has an `__init__.py` and a name not starting with `_`. These are not modules: plain files (`main.py`, `db.py`), `_`-prefixed packages, nested packages (they belong to their parent module), a `tests` or `test` package of pytest files, and a directory without `__init__.py`, which `modulith verify` reports as `missing-init`.
 - **When.** At the first `publish()` or an explicit `modulith.bootstrap()`, modupy imports each module's `__init__.py`, then its `_manifest.py` when present. It imports no other file.
 
 Check what was found:
@@ -53,7 +53,7 @@ modulith
     - payments  (myapp.payments)  [no manifest]
 ```
 
-A module whose import raises stops `info`, `verify`, `doctor` and the app itself with `error: module discovery recorded import failure(s):` and the exception; fix the import. A wrong package name gives `error: the application package 'shop_api' failed to import (ModuleNotFoundError: ...)`.
+A module whose import raises stops `info`, `verify`, `doctor` and the app itself with `error: module discovery recorded import failure(s):` and the exception with its file and line; fix the import. A wrong package name gives `error: the application package 'shop_api' failed to import (ModuleNotFoundError: ...)`.
 
 ## A module's public API
 
@@ -95,10 +95,10 @@ class OrderCreated:
     order_id: str
 ```
 
-- Keep fields plain data. With the outbox or a broker the event is stored as JSON and each field is read back by its annotation: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, enums, nested dataclasses, and lists, tuples, sets or dicts of these round-trip (`Sequence[Line]` and `Mapping[str, Decimal]` too). A live object (a session, an ORM row) works in one process and then fails with `TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form.`
+- Keep fields plain data. With the outbox or a broker the event is stored as JSON and each field is read back by its annotation: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, enums, nested dataclasses, and lists, tuples, sets or dicts of these round-trip (`Sequence[Line]` and `Mapping[str, Decimal]` too). A live object (a session, an ORM row) works in one process and then fails with `TypeError: cannot JSON-serialize myapp.contracts.events.OrderCreated.customer: a Customer has no JSON form.`
 - Annotate every field with the exact type it holds, and import that type normally, not under `if TYPE_CHECKING:`. A `datetime` under `Any`, in a bare `dict`, or behind a name that does not resolve at runtime reaches listeners as a `str`; a `modulith.serializers` WARNING names the field.
 - An event is a contract with every listener. Once events are stored (outbox, broker), add a field only with a default: a stored event that lacks a field without a default fails to load with `TypeError`. An older version that reads a newer event ignores the fields it does not declare and logs a WARNING, so such an addition is also safe during a rolling deploy and after a rollback. That holds for the event's own fields; a new field on a nested dataclass still fails in the older version.
-- Publish an instance of the event class. `publish()` raises `TypeError: publish() needs an event instance, got ...` for the class itself, `None`, or a dict no listener takes, and logs one warning for an object of another class (an ORM row, a request body) that nothing listens to.
+- Publish an instance of the event class. `publish()` raises `TypeError: publish() needs an event instance, got ...` for the class itself, `None`, or a dict or other builtin no listener takes, and logs one warning for an object of another class (an ORM row, a request body) that nothing listens to.
 - Define the class at the top level of a module. One defined inside a function works in one process and raises `TypeError: cannot JSON-serialize ...: the class is defined inside a function` once it has to be stored or sent.
 - An event only one module uses may live in that module. Move it to contracts when a second module needs it.
 
