@@ -2183,9 +2183,10 @@ def test_outbox_failing_without_store_errors(make_fake_app, monkeypatch):
 
     assert result.exit_code == 1
     assert result.stderr.splitlines() == [
-        "no outbox store: the outbox is off, and the default 'memory' outbox persists nothing.",
+        "error: no outbox store: the outbox is off, and the default 'memory' outbox persists "
+        "nothing.",
         'To turn it on, set [tool.modulith].outbox to "postgres" and outbox_url to the URL of '
-        "your database.",
+        "your database (or MODULITH_OUTBOX and MODULITH_OUTBOX_URL), then run `modulith migrate`.",
     ]
 
 
@@ -2832,7 +2833,7 @@ def test_outbox_retry_of_a_row_a_peer_holds_exits_1_and_says_it_was_left_to_its_
         "outbox database: behind PeerHoldsEveryClaimStore\n"
         f"  {pub.id}  fakeapp.orders.Ping  listener=handler  "
         "not attempted: another process holds it and delivers it\n"
-        "resubmitted 1 dead-lettered publication(s)\n",
+        "resubmitted 0 dead-lettered publication(s)\n",
     )
     assert "left to its holder" in result.stderr
     assert str(pub.id) in result.stderr
