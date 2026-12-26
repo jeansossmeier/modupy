@@ -3255,6 +3255,7 @@ async def _fail_to_start() -> None:
 async def test_worker_names_a_broker_it_cannot_reach_in_one_line(
     make_fake_app, monkeypatch, server_log: _Lines
 ) -> None:
+    pytest.importorskip("asyncpg", reason="needs the modupy[postgres] extra (asyncpg)")
     make_fake_app(_SHARED_WORKER_APP)
     _set_worker_env(monkeypatch, "agent")
     where = f"127.0.0.1:{_free_port()}/shop"
