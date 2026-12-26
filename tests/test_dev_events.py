@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -24,7 +25,14 @@ from modulith.builtin import outbox
 from modulith.cli import app
 from modulith.runtime import _runtime
 
-from conftest import _free_port, _free_port_block, _wait_for, replace_current_event_loop
+from conftest import (
+    _end_group,
+    _free_port,
+    _free_port_block,
+    _start_group,
+    _wait_for,
+    replace_current_event_loop,
+)
 
 runner = CliRunner()
 
@@ -385,14 +393,13 @@ async def post(order_id: str) -> None:
     options = ["--topology", topology, "--port", str(port)]
     if topology == "processes":
         options += ["--worker-port-base", str(_free_port_block(3))]
-    process = subprocess.Popen(
+    process = _start_group(
         [sys.executable, "-m", "modulith", "dev", "fakeapp.main:app", *options],
         cwd=tmp_path,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         encoding="utf-8",
-        start_new_session=os.name != "nt",
     )
     printed: list[str] = []
     assert process.stdout is not None
@@ -415,10 +422,9 @@ async def post(order_id: str) -> None:
             process.terminate()
         else:
             os.killpg(process.pid, signal.SIGINT)
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            process.kill()
+        _end_group(process)
         reader.join(timeout=10)
 
     log = "".join(printed)

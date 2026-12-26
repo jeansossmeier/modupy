@@ -20,10 +20,8 @@ executors that run a runbook import them from here.
 
 from __future__ import annotations
 
-import atexit
 import contextlib
 import difflib
-import functools
 import http.client
 import json
 import os
@@ -52,7 +50,15 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
-from conftest import Block, _docker_available, _free_port_block, fenced_blocks
+from conftest import (
+    Block,
+    _docker_available,
+    _free_port_block,
+    _kill_command,
+    _reap,
+    _start_group,
+    fenced_blocks,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 EXAMPLES = REPO / "examples"
@@ -787,53 +793,6 @@ def _exit_status(process: subprocess.Popen[bytes]) -> int | None:
     return None if result is None else result.si_status
 
 
-# Reads "+command" and "-command" lines, and runs the commands left when the test
-# process is gone, however it ended.
-_REAPER = """
-import subprocess, sys
-left = {}
-for line in sys.stdin:
-    if line[0] == "+":
-        left[line[1:]] = None
-    else:
-        left.pop(line[1:], None)
-for command in left:
-    subprocess.run(command, shell=True, stderr=subprocess.DEVNULL)
-"""
-
-
-@functools.cache
-def _reaper() -> subprocess.Popen[bytes]:
-    reaper = subprocess.Popen(
-        [sys.executable, "-c", _REAPER], stdin=subprocess.PIPE, start_new_session=True
-    )
-    atexit.register(reaper.communicate)
-    return reaper
-
-
-def _reap(sign: str, command: str) -> None:
-    """Have ``command`` run (``+``), or no longer (``-``), if this process is killed."""
-    stdin = _reaper().stdin
-    assert stdin is not None
-    os.write(stdin.fileno(), f"{sign}{command}\n".encode())
-
-
-def _start_group(command: str, **options: Any) -> subprocess.Popen[bytes]:
-    """``bash -c command`` as the leader of a process group that does not outlive this process."""
-    _reaper()
-    return subprocess.Popen(
-        ["bash", "-c", command],
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-        preexec_fn=lambda: _reap("+", _kill_command(os.getpid())),
-        **options,
-    )
-
-
-def _kill_command(pgid: int) -> str:
-    return f"kill -s KILL -- -{pgid}"
-
-
 def _finish(process: subprocess.Popen[bytes], timeout: float) -> int | None:
     """Wait up to ``timeout`` for the group leader, then kill its whole group and reap it.
 
@@ -889,7 +848,12 @@ def _run_shell(
     """
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         process = _start_group(
-            command, cwd=cwd, env=dict(env), stdout=out, stderr=out if merge else err
+            ["bash", "-c", command],
+            stdin=subprocess.DEVNULL,
+            cwd=cwd,
+            env=dict(env),
+            stdout=out,
+            stderr=out if merge else err,
         )
         code = _finish(process, timeout)
         texts = []
@@ -1122,7 +1086,8 @@ class Runbook:
         log = self.workdir / f".serve-{len(self.pgids)}.log"
         with log.open("wb") as out:
             process = _start_group(
-                executed,
+                ["bash", "-c", executed],
+                stdin=subprocess.DEVNULL,
                 cwd=self.workdir,
                 env={**self.env, "MODULITH_WORKER_PORT_BASE": str(base + 1)},
                 stdout=out,

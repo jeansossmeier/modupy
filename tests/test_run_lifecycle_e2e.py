@@ -24,7 +24,7 @@ import pytest
 
 import modulith
 
-from conftest import _free_port, _free_port_block
+from conftest import _end_group, _free_port, _free_port_block, _start_group
 
 pytestmark = [
     pytest.mark.integration,
@@ -102,13 +102,12 @@ class _Command:
         argv = [command, "shop.main:app", "--topology", "processes", "--host", "127.0.0.1"]
         argv += ["--port", str(self.port), "--worker-port-base", str(workers)]
         argv += ["--log-level", log_level]
-        self.process = subprocess.Popen(
+        self.process = _start_group(
             [sys.executable, "-m", "modulith", *argv],
             cwd=root,
             env=env,
             stdout=self.log.open("w"),
             stderr=subprocess.STDOUT,
-            start_new_session=True,
         )
 
     def get(self, path: str, timeout: float = 5.0) -> Any:
@@ -166,9 +165,7 @@ def start(tmp_path: Path) -> Iterator[Callable[..., _Command]]:
     finally:
         for command in running:
             print(command.log.read_text())
-            if command.process.poll() is None:
-                command.process.kill()
-                command.process.wait()
+            _end_group(command.process)
 
 
 def test_ctrl_c_stops_no_worker_before_the_requests_in_flight_have_finished(
