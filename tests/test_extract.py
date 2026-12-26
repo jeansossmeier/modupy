@@ -355,6 +355,27 @@ def test_extract_leaves_a_single_host_broker_for_the_operator_to_replace(broker,
     assert "`MODULITH_BROKER_URL`" in section
 
 
+@pytest.mark.parametrize(
+    ("broker", "topology", "advised"),
+    [
+        ("shm", "processes", True),
+        ("redis-streams", "single", True),
+        ("redis-streams", "processes", False),
+    ],
+)
+def test_extract_says_that_an_application_in_one_process_reaches_no_service(
+    broker, topology, advised
+):
+    cfg = Configuration(package="fakeapp", broker=broker, topology=topology)
+
+    env = _render_env_example(cfg=cfg, module="orders", package="fakeapp")
+    readme = _render_readme(cfg=cfg, module="orders", pkg_name="fakeapp", helpers=[], notes=[])
+    before_running = readme.partition("## Run locally")[0]
+
+    assert ('must run with topology = "processes"' in env) is advised
+    assert ('must run with `topology = "processes"`' in before_running) is advised
+
+
 def test_extract_keeps_a_networked_broker_without_a_note():
     cfg = Configuration(package="fakeapp", broker="redis-streams")
 
