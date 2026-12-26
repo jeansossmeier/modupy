@@ -506,6 +506,25 @@ def _session_options(engine: AsyncEngine) -> dict[str, Any]:
     return {"isolation_level": "READ COMMITTED"}
 
 
+async def _close_engine(engine: AsyncEngine) -> None:
+    """``engine.dispose()``, without letting a server that stopped answering hold
+    up a shutdown: asyncpg waits for an answer to close even an idle connection."""
+    from modulith.adapters.db_broker import _CLOSE_TIMEOUT_S, _terminate_idle_connections
+
+    pool = engine.sync_engine.pool
+    try:
+        async with asyncio.timeout(_CLOSE_TIMEOUT_S):
+            await engine.dispose()
+    except TimeoutError:
+        _terminate_idle_connections(pool, engine.dialect)
+        logger.warning(
+            "closed the outbox's connections to %s by dropping them: the database did not "
+            "answer within %gs",
+            engine.url.render_as_string(hide_password=True),
+            _CLOSE_TIMEOUT_S,
+        )
+
+
 class _LoopPools:
     """The pools of a store's calls from one more event loop, see
     ``PostgresPublicationStore._pools_of_this_loop``."""
@@ -537,7 +556,7 @@ class _LoopPools:
         """Close the idle connections, each on its own loop (see
         ``PostgresPublicationStore._close_on_its_loop``)."""
         for engine in self._engines():
-            await engine.dispose()
+            await _close_engine(engine)
 
     def terminate_idle(self) -> None:
         """Free what the idle connections of a closed loop's pools hold."""
@@ -1170,6 +1189,9 @@ _INTERRUPTED_DELIVERY = "delivery interrupted: its claim lapsed before the liste
 # One try plus two retries of the claim transaction after a MySQL deadlock.
 _CLAIM_DEADLOCK_ATTEMPTS = 3
 _MYSQL_DEADLOCK_ERROR = 1213
+# What a MySQL-family server too old for SKIP LOCKED answers: a syntax error, or
+# "not supported yet".
+_MYSQL_NO_SKIP_LOCKED_ERRORS = frozenset({1064, 1235})
 
 
 # undefined_table, undefined_column; ER_NO_SUCH_TABLE, ER_BAD_FIELD_ERROR
@@ -1202,8 +1224,8 @@ def _purge_cutoff(older_than: timedelta) -> datetime:
         return (datetime.min if older_than > timedelta(0) else datetime.max).replace(tzinfo=UTC)
 
 
-def _is_mysql_deadlock(exc: DBAPIError) -> bool:
-    return bool(exc.orig and exc.orig.args and exc.orig.args[0] == _MYSQL_DEADLOCK_ERROR)
+def _mysql_error(exc: DBAPIError) -> Any:
+    return exc.orig.args[0] if exc.orig and exc.orig.args else None
 
 
 @functools.cache
@@ -1382,6 +1404,8 @@ class PostgresPublicationStore:
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite
         # (tests) has no row locking and would reject the clause, so gate on it.
         self._supports_skip_locked = engine.dialect.name == "postgresql"
+        # Until the server refuses it, see _candidates.
+        self._mysql_skip_locked = engine.dialect.name in ("mysql", "mariadb")
         # The advisory_lock claim mode needs pg_try_advisory_lock, which
         # only exists on Postgres. Public (no leading underscore) so
         # outbox.configure() can check it via getattr without reaching into
@@ -2328,13 +2352,42 @@ class PostgresPublicationStore:
         for attempt in range(1, _CLAIM_DEADLOCK_ATTEMPTS + 1):
             try:
                 async with self._open_sweep_session() as s:
-                    rows = (await s.execute(stmt)).scalars().all()
+                    rows = await self._candidates(s, stmt)
                     return await self._claim_unlocked(s, rows, owner=owner, now=now, until=until)
             except DBAPIError as exc:
-                if attempt == _CLAIM_DEADLOCK_ATTEMPTS or not _is_mysql_deadlock(exc):
+                if attempt == _CLAIM_DEADLOCK_ATTEMPTS or (
+                    _mysql_error(exc) != _MYSQL_DEADLOCK_ERROR
+                ):
                     raise
                 logger.debug("claim_batch deadlocked (attempt %d); retrying", attempt)
         raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _candidates(self, s: AsyncSession, stmt: Any) -> Sequence[EventPublicationRow]:
+        """The rows ``stmt`` finds that no other transaction has locked.
+
+        MySQL keeps the locks of a connection that died inside a claim until it
+        ends that session, hours later. The UPDATE of such a row waits out the
+        lock timeout and fails the sweep, and so would each sweep after it. The
+        dead claim may hold a whole batch, so the read goes on past it."""
+        locked: list[UUID] = []
+        while True:
+            page = stmt.where(EventPublicationRow.id.not_in(locked)) if locked else stmt
+            rows = (await s.execute(page)).scalars().all()
+            if not rows or not self._mysql_skip_locked:
+                return cast(Sequence[EventPublicationRow], rows)
+            ids = [row.id for row in rows]
+            free = select(EventPublicationRow.id).where(EventPublicationRow.id.in_(ids))
+            try:
+                found = await s.execute(free.with_for_update(skip_locked=True))
+            except DBAPIError as exc:
+                if _mysql_error(exc) not in _MYSQL_NO_SKIP_LOCKED_ERRORS:
+                    raise
+                self._mysql_skip_locked = False
+                return cast(Sequence[EventPublicationRow], rows)
+            unlocked = set(found.scalars())
+            if unlocked:
+                return [row for row in rows if row.id in unlocked]
+            locked += ids
 
     async def _claim_unlocked(
         self,
@@ -2345,7 +2398,7 @@ class PostgresPublicationStore:
         now: datetime,
         until: datetime,
     ) -> list[EventPublication]:
-        """Claim candidates read without row locks (MySQL, SQLite): each row
+        """Claim the rows ``_candidates`` read (MySQL, SQLite): each row
         is taken by a conditional UPDATE that re-checks claimability, and only
         a rowcount of 1 counts as claimed. A peer that claimed the row after
         our SELECT leaves ``claim_until`` in the future, so our UPDATE matches
@@ -2956,7 +3009,7 @@ class PostgresPublicationStore:
         await self._drain(timeout)
         self._disposed = True
         if self._lock_engine is not None:
-            await self._lock_engine.dispose()
+            await _close_engine(self._lock_engine)
             self._lock_engine = None
         with self._loop_pools_lock:
             loop_pools, self._loop_pools = self._loop_pools, {}

@@ -2247,6 +2247,8 @@ async def _dispose_owned_resources(
     owned, _owned_resources = _owned_resources, None
     if owned is None:
         return
+    from modulith.adapters.postgres_outbox import _close_engine
+
     store, engine = owned
 
     async def dispose() -> None:
@@ -2254,7 +2256,7 @@ async def _dispose_owned_resources(
         # listeners close a connection another loop opened (publish_sync()'s)
         # on that loop.
         await store._drain(drain_timeout)
-        await engine.dispose()
+        await _close_engine(engine)
         await store.dispose(timeout=0.0)
 
     if task_loop is None or task_loop is asyncio.get_running_loop():
