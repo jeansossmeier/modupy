@@ -717,7 +717,7 @@ is `"lease"`:
 
 | `claim_strategy` | How it coordinates | Cost |
 |---|---|---|
-| `"lease"` (default) | `claim_batch()` selects `FOR UPDATE SKIP LOCKED` on Postgres, writes `claim_owner`/`claim_token`/`claim_until` and **commits before dispatch**. On MySQL and SQLite it claims each selected row with a conditional `UPDATE` that re-checks `completed_at IS NULL AND (claim_until IS NULL OR claim_until <= now)`, and drops a row a concurrent sweeper claimed first. The lease renews at one third of `claim_lease_seconds` while dispatch is in flight, and completion/failure writes are fenced on `claim_token` so an expired claimant cannot clobber a newer one | Postgres: one extra write per claimed batch. MySQL/SQLite: one `UPDATE` statement per candidate row |
+| `"lease"` (default) | `claim_batch()` selects `FOR UPDATE SKIP LOCKED` on Postgres, writes `claim_owner`/`claim_token`/`claim_until` and **commits before dispatch**. On MySQL and SQLite it claims each selected row with a conditional `UPDATE` that re-checks `completed_at IS NULL AND (claim_until IS NULL OR claim_until <= now)`, and drops a row a concurrent sweeper claimed first. MySQL 8.0.1+ and MariaDB 10.6+ first pass over the rows another session holds locked (`FOR UPDATE SKIP LOCKED`); an older server waits for them. The lease renews at one third of `claim_lease_seconds` while dispatch is in flight, and completion/failure writes are fenced on `claim_token` so an expired claimant cannot clobber a newer one | Postgres: one extra write per claimed batch. MySQL/SQLite: one `UPDATE` statement per candidate row |
 | `"advisory_lock"` | a per-publication `pg_try_advisory_lock` held for the duration of the dispatch. Postgres-only — a non-Postgres store, a store without `find_by_id`, or an engine on `StaticPool` or `SingletonThreadPool` (one shared connection) is rejected at `configure()` | no extra write, but a held AUTOCOMMIT connection (no open transaction) per in-flight row. Lock connections come from a separate pool sized like the engine's, so held locks never starve the listener or the store's own reads of the engine pool. With a `QueuePool` (the async engine default) a process can therefore hold up to 2×(`pool_size` + `max_overflow`) Postgres connections during a burst, and keeps up to `pool_size` idle lock connections open after it. The after-commit path holds one lock connection for each row it is delivering, so as many per commit as §7.1 says. An after-commit dispatch that waits past `pool_timeout` for a lock connection logs a WARNING and leaves its row, untouched and uncharged, to the sweep, which delivers one row at a time. A sweep that itself waits past `pool_timeout` logs a WARNING and leaves the rest of its batch to the next sweep. A lock connection returns to its pool when the lock attempt found the row taken or the unlock confirmed the release; after a failed lock query or unlock it is invalidated, so a lock never outlives its dispatch |
 | `"none"` | no coordination; two sweepers CAN dispatch the same row. Logged as a warning at `configure()` so the tradeoff is visible | none |
 
@@ -759,7 +759,10 @@ no answer within 60 s fails with `TimeoutError`, so a connection that died
 without closing costs one call and does not hold the retry loop for good. A
 sweep may have a large table to read: each one that was cut off doubles the
 limit of the next, up to ten times, until one finishes within 60 s. The
-`modulith outbox` commands limit only the opening of their connection.
+`modulith outbox` commands limit only the opening of their connection. At
+shutdown a call in flight and the closing of each connection pool get 5 s, then
+the connections are dropped with a WARNING, so a stop on a dead connection
+takes up to about 30 s.
 
 Note what `FOR UPDATE SKIP LOCKED` does and does not buy on its own: under
 `"none"` and `"advisory_lock"` the row locks taken by the sweep query are
@@ -958,8 +961,8 @@ the consumer hands its entry over to a consumer named `modulith:released`, which
 no worker reads as, so an idle entry with any other owner is one whose consumer
 died. Each charged claim of such an entry logs a WARNING and a dead letter by
 reclaim an ERROR, worded like the polling brokers' `log_charged_reclaim`. As
-there, this holds per consumer: another module's consumer in the same worker is
-still charged by its crashes. Messages lacking an `event_type` header, or that
+there, in a worker that several modules share an entry charged twice, or on its
+last attempt, runs alone in the whole process. Messages lacking an `event_type` header, or that
 exhaust handling, go to a bounded dead-letter stream. Exhaustion is counted on
 Redis's own delivery count for the entry (`XPENDING`'s times-delivered: 1 once
 the consumer starts the entry, raised by each `XAUTOCLAIM`). The consumer checks
@@ -1097,9 +1100,11 @@ nothing while it is. Rows dispatching beside a row that kills the process are
 charged with it once, and from then on each crash charges only the row that
 caused it, so a crash loop dead-letters the killer alone. A listener counts as
 live for `reclaim_stale_seconds * 10` after it starts; a hung one past that no
-longer holds a suspect row back. The gate is per consumer: rows of another
-module's consumer in the same process can still be charged by its crashes, and
-`own_process` isolates them.
+longer holds a suspect row back. A worker that several modules share has a gate
+per module, and one crash charges the rows running for all of them. A row
+charged twice, or on its last attempt, therefore runs alone in the whole
+process, so a row that keeps killing the worker cannot use up the attempts of
+another module's rows.
 
 *Completions are owner-guarded.* `ack` / `fail` / `dead_letter` are each a
 compare-and-swap on `status='claimed' AND claimed_by=<this consumer>`: a late
