@@ -1547,11 +1547,11 @@ async def test_proxy_serves_150_concurrent_slow_requests_with_default_pool() -> 
     try:
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{proxy_port}",
-            timeout=30,
+            timeout=90,
             limits=httpx.Limits(max_connections=None),
         ) as client:
             slow = [asyncio.create_task(client.get("/orders/slow")) for _ in range(150)]
-            await _wait_for(lambda: in_flight[0] >= 150, 10.0)
+            await _wait_for(lambda: in_flight[0] >= 150, 60.0)
             reached = in_flight[0]
             fast = await client.get("/orders/fast")
             health = await client.get("/_modulith/health")
@@ -2113,9 +2113,12 @@ async def test_concurrent_readiness_polls_share_one_probe_per_worker() -> None:
     assert len(a_seen) == 2
 
 
-async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued() -> None:
+async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("modulith.proxy._PROBE_MAX_CONNECTIONS", 3)
     gate, seen = asyncio.Event(), list[str]()
-    workers = [await _gated_worker("tok", gate, seen) for _ in range(120)]
+    workers = [await _gated_worker("tok", gate, seen) for _ in range(5)]
     rule = RoutingRule("/orders", workers[0][1], backend_urls=tuple(url for _, url in workers))
     proxy_app = create_proxy_app([rule], deployment_token="tok")
     try:

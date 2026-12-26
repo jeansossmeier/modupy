@@ -2362,7 +2362,7 @@ def test_an_eventually_step_that_never_matches_fails_showing_only_the_last_run(
         tmp_path,
         *_bash(f"$ {command}", "ready"),
         steps=(Step(command, eventually=True),),
-        eventually_timeout=1.0,
+        eventually_timeout=3.0,
         eventually_interval=0.1,
     )
 

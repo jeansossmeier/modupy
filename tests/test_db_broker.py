@@ -1720,8 +1720,8 @@ async def _row_times(engine: Any, row_id: str) -> Any:
 async def test_failed_row_stays_unclaimable_until_its_backoff_has_passed(engine: Any) -> None:
     """``fail`` pushes ``available_at`` into the future; ``claim_batch`` must not
     hand the row out before the claim's own clock reaches it, and must once it
-    has. Attempt 5 backs off 0.8s: long enough that an immediate claim cannot
-    pass by timing luck, short enough to wait out."""
+    has. Attempt 5 backs off 0.8s. The first claim follows at once, and one that
+    came too early shows in ``claimed_at``, however slow the machine is."""
     broker = DatabaseBroker(engine=engine)
     await broker._ensure_schema()
     await _insert_ex(engine, id="r1", status="claimed", attempts=4, claimed_by="c1")
@@ -1730,8 +1730,6 @@ async def test_failed_row_stays_unclaimable_until_its_backoff_has_passed(engine:
     row = await _row_times(engine, "r1")
     assert row.status == "pending" and row.attempts == 5
     available_at = row.available_at.replace(tzinfo=UTC)
-
-    assert await broker.claim_batch("g", batch_size=10, consumer_name="c2") == []
 
     async def _claimed() -> list[dict[str, Any]]:
         return await broker.claim_batch("g", batch_size=10, consumer_name="c2")
