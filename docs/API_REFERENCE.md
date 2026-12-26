@@ -190,7 +190,8 @@ Detection strategy:
      own, so publish_sync() also works in the child.
 
 The timeout protects against listener deadlocks. None disables it.
-Default of 30s matches typical HTTP timeouts; tune via configuration.
+Default of 30s matches typical HTTP timeouts; pass ``timeout`` per call
+to change it (no configuration key sets it).
 On timeout, the submitted dispatch is cancelled (best-effort: the
 cancellation lands at the coroutine's next await point, so a sync
 listener already blocking inside an executor thread still runs to
@@ -215,6 +216,11 @@ thread (module code imported by discovery) raises RuntimeError
 immediately instead of deadlocking against the bootstrap lock until the
 timeout expires. What ``publish()`` refuses with a TypeError, such as a class
 in place of an event instance, raises it here too.
+
+From an ``atexit`` handler, only async listeners run. Python shuts its
+thread pools down before atexit handlers run, so a plain-def listener,
+which runs in one, fails at once with RuntimeError ("cannot schedule new
+futures after interpreter shutdown").
 
 Example::
 
@@ -270,7 +276,8 @@ Override default configuration before modulith bootstraps.
 
 Call this once at application startup, before any @listener
 decoration or publish() call. After bootstrap, configuration is
-locked and configure() raises ConfigurationError.
+locked and configure() raises ConfigurationError. It raises the same
+for a key it does not know.
 
 Most projects don't need this — pyproject.toml and env vars cover
 the typical cases. Use configure() for runtime-computed values
@@ -291,13 +298,15 @@ retry, dead-letter and completion keys (``claim_strategy``,
 ``claim_lease_seconds``, ``claim_batch_size``,
 ``dead_letter_after_attempts``, ``retry_interval_seconds``,
 ``retry_stale_seconds``, ``max_retry_backoff_seconds`` and
-``completion_mode``) and ``sqlite_wal`` are validated, and the runtime
-applies them only when it binds the outbox store from ``outbox_url``.
-Any other key in ``outbox_options`` is rejected with a
-``ConfigurationError`` that suggests the closest valid key. An
+``completion_mode``), ``renamed_listeners`` and the engine's ``pool_size``,
+``max_overflow``, ``pool_pre_ping`` and ``sqlite_wal`` are validated, and
+the runtime applies them only when it binds the outbox store from
+``outbox_url``. Any other key in ``outbox_options`` is rejected with a
+``ConfigurationError`` that lists the valid keys and suggests the closest
+one. An
 application that binds its own store passes the outbox settings to
 ``modulith.builtin.outbox.configure()`` as keyword arguments, and sets
-the journal mode on its own engine.
+the journal mode, the pool and its connection test on its own engine.
 
 ### `bootstrap`
 
@@ -577,6 +586,29 @@ startup and on schedule.
 
 All methods are async because real outbox stores are network-bound.
 Implementations may use any async DB driver (asyncpg, motor, aioredis).
+
+The outbox also uses optional methods a store may add. It checks for
+each one, so a store without them keeps working, without what it gives.
+The one that bears on correctness is ``record_attempt(publication) ->
+bool``: write a failed attempt (``attempt_count``, ``last_error``,
+``last_attempt_at``) to the stored record only while that record is
+stored and incomplete, never inserting it, and return whether the write
+landed. Without it the outbox records failures with ``save``, and under
+``claim_strategy="none"`` with the delete or archive completion mode, a
+sweeper whose duplicate delivery failed inserts again a record its peer
+already delivered and removed; that record is then delivered again until
+it dead-letters. ``count_unknown_listeners(known) -> dict[str, int]``
+counts the pending records of each listener id outside ``known``
+(broker-route records aside), so ``modulith outbox status`` and a
+process-per-module worker can report records whose listener no module
+registers as it is imported. ``find_untaken_listeners(idle)`` names the
+listeners whose records nobody tried for ``idle``, which a worker reports
+too. ``reopen(publication_id) -> bool`` gives a dead-lettered record a
+fresh attempt budget only while it is still dead-lettered, in place of a
+``save``. ``find_recent(since)`` and ``count_purgeable(older_than)`` serve
+the ``modulith outbox`` commands. ``find_incomplete``
+takes optional keywords the same way (see there); ``modulith._claims``
+describes the claim capabilities.
 
 **Methods:**
 
