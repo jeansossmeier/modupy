@@ -42,19 +42,23 @@ import importlib
 import json
 import logging
 import os
+import re
 import signal
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from .config import ConfigurationError, _mute_broker_default_announcements
+from .config import ConfigurationError, _mute_broker_default_announcements, broker_name_advice
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from starlette.types import Message, Receive, Scope, Send
+
+    from .config import Configuration
+    from .runtime import Runtime
 
 logger = logging.getLogger("modulith.worker")
 
@@ -823,6 +827,50 @@ def _report_a_failed_start_in_one_line(app: FastAPI) -> None:
         await serve_lifespan(scope, receive, send_brief)
 
     app.router.lifespan = lifespan  # type: ignore[method-assign]
+
+
+def unbound_outbox(cfg: Configuration) -> tuple[str, str] | None:
+    """Why no worker of ``cfg`` starts for want of an outbox store, and the fix.
+
+    For a process whose bootstrap imported every module, and built the store from
+    ``outbox_url`` if that is set: a worker finds none either.
+    """
+    from .builtin import outbox
+
+    if cfg.outbox == "memory" or outbox._store is not None:
+        return None
+    return (
+        f"outbox is {cfg.outbox!r} and no outbox_url is set, so no worker starts: a "
+        "worker does not run your main file",
+        "set outbox_url in [tool.modulith], or MODULITH_OUTBOX_URL, to the async SQLAlchemy URL "
+        "of your database",
+    )
+
+
+def startup_problems(rt: Runtime, names: Iterable[str]) -> Iterator[str]:
+    """The configuration mistakes that would end the workers of ``names`` as they start.
+
+    For a process that has imported those modules, before any worker runs.
+    """
+    from ._consumer import consumer_targets
+
+    cfg, bus = rt.config, rt.event_bus
+    assert cfg is not None and bus is not None  # bootstrapped
+    if unbound := unbound_outbox(cfg):
+        yield ". To fix it, ".join(unbound)
+    listening = []
+    for name in names:
+        try:
+            if consumer_targets(rt.module_bus(bus, f"{cfg.package}.{name}"), cfg, name):
+                listening.append(name)
+        except ConfigurationError as exc:
+            yield f"the worker of {name!r} cannot start: {exc}"
+    adapters = (rt.broker_registry, rt.consumer_registry)
+    if listening and not all(found and cfg.broker in found.schemes() for found in adapters):
+        yield (
+            f"nothing installed delivers broker = {cfg.broker!r}, so no worker with a listener "
+            f"starts ({', '.join(listening)}). {broker_name_advice(cfg.broker)}"
+        )
 
 
 def _build_consumer(module_name: str, consumer_name: str | None = None) -> Any:

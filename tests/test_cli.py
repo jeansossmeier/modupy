@@ -960,7 +960,7 @@ def test_run_tells_the_shared_worker_which_events_a_module_elsewhere_consumes(
         },
     )
     (tmp_path / "pyproject.toml").write_text(
-        '[tool.modulith]\npackage = "fakeapp"\nbroker = "testbroker"\nown_process = ["agent"]\n'
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "redis-streams"\nown_process = ["agent"]\n'
     )
     monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
     captured: dict[str, object] = {}

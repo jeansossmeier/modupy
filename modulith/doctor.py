@@ -769,6 +769,7 @@ def _check_outbox_health(rt: Runtime) -> HealthCheck:
 
 def _outbox_backlog(rt: Runtime) -> HealthCheck:
     """The outbox's counts, judged against the backlog thresholds."""
+    from ._worker import unbound_outbox
     from .builtin import outbox
     from .config import _merge_sources
 
@@ -787,19 +788,10 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
             "outbox health", "ok", "the outbox is off: events are delivered in memory, not saved"
         )
 
-    set_url = (
-        "set outbox_url in [tool.modulith], or MODULITH_OUTBOX_URL, to the async SQLAlchemy URL "
-        "of your database"
-    )
-    if outbox._store is None:
+    if unbound := unbound_outbox(cfg):
+        no_worker_starts, set_url = unbound
         if cfg.topology == "processes":
-            return HealthCheck(
-                "outbox health",
-                "error",
-                f"outbox is {cfg.outbox!r} and no outbox_url is set, so no worker starts: a "
-                "worker does not run your main file",
-                fix=set_url,
-            )
+            return HealthCheck("outbox health", "error", no_worker_starts, fix=set_url)
         return HealthCheck(
             "outbox health",
             "warn",

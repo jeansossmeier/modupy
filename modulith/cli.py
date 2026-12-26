@@ -491,7 +491,13 @@ def _warn_about_app(package: str, module: str = "") -> None:
 
 
 def _inspect_application(
-    package: str, *, app_module: str, log_level: str, verify_warn: bool, isolate: str | None
+    package: str,
+    *,
+    app_module: str,
+    log_level: str,
+    verify_warn: bool,
+    isolate: str | None,
+    again: bool = False,
 ) -> _Inspection:
     """Bootstrap the application in a subprocess and return what it found.
 
@@ -501,12 +507,19 @@ def _inspect_application(
     is relayed line by line as it arrives, so a slow import shows its progress
     and a failure keeps its message. It gets this process's ``sys.path``,
     which is how it finds the package the CLI made importable. A failed
-    bootstrap exits with the child's code.
+    bootstrap exits with the child's code. ``again`` is for a restart: what was
+    said about the configuration at the start is left out.
     """
     with tempfile.TemporaryDirectory() as scratch:
         out = Path(scratch) / "modules.json"
         code = _run_inspection(
-            package, log_level, "1" if verify_warn else "0", isolate or "", app_module, str(out)
+            package,
+            log_level,
+            "1" if verify_warn else "0",
+            "1" if again else "0",
+            isolate or "",
+            app_module,
+            str(out),
         )
         if code != 0:
             if code < 0:
