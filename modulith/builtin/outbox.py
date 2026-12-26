@@ -518,6 +518,10 @@ _inflight_lock = threading.Lock()
 # listener id (module-qualified qualnames never start with it).
 _BROKER_ROUTE_LISTENER_PREFIX = BROKER_ROUTE_LISTENER_PREFIX
 
+# Set in the carrier of such a row when a listener of the publisher took the
+# event too, so that a broker without subscribers for it is no failure.
+_OPTIONAL_ROUTE_KEY = "optional_route"
+
 
 def _listener_id(handler: Any) -> str:
     """Stable, module-qualified identity for a listener.
@@ -1073,7 +1077,9 @@ async def persist_broker_route(event: Any, target: str) -> EventPublication:
     return await _persist_broker_payload(event, target, _WIRE_SERIALIZER.serialize(event))
 
 
-async def _persist_broker_payload(event: Any, target: str, payload: bytes) -> EventPublication:
+async def _persist_broker_payload(
+    event: Any, target: str, payload: bytes, *, optional: bool = False
+) -> EventPublication:
     """``persist_broker_route`` for an event already encoded with ``_WIRE_SERIALIZER``."""
     from .. import runtime as _rt
 
@@ -1087,6 +1093,8 @@ async def _persist_broker_payload(event: Any, target: str, payload: bytes) -> Ev
         # with it. EventPublication has no column for it; every store keeps the
         # carrier as JSON and trace_headers ignores keys it does not know.
         carrier = {**(carrier or {}), _rt._PUBLISHER_MODULE_HEADER: publisher}
+    if optional:
+        carrier = {**(carrier or {}), _OPTIONAL_ROUTE_KEY: "1"}
     _WIRE_SERIALIZER.check_payload_size(payload, "persist")
     pub = EventPublication(
         id=uuid4(),
@@ -1436,11 +1444,15 @@ async def _dispatch_broker_route(publication: EventPublication) -> None:
             "publication_id": str(publication.id),
             **trace_headers(publication.trace_context),
         }
-        carrier = publication.trace_context
-        publisher = carrier.get(_rt._PUBLISHER_MODULE_HEADER) if isinstance(carrier, dict) else None
+        carrier = publication.trace_context if isinstance(publication.trace_context, dict) else {}
+        publisher = carrier.get(_rt._PUBLISHER_MODULE_HEADER)
         if isinstance(publisher, str) and publisher:
             headers[_rt._PUBLISHER_MODULE_HEADER] = publisher
-        await registry.publish(target, publication.payload, headers)
+        try:
+            await registry.publish(target, publication.payload, headers)
+        except Exception as exc:
+            if not (_OPTIONAL_ROUTE_KEY in carrier and _rt._nobody_subscribes(exc)):
+                raise
     except ShmStoreFullError as exc:
         # No attempt is spent: the send succeeds once consumers drain the store,
         # and the row stays pending for a later sweep instead of dead-lettering.

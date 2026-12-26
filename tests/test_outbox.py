@@ -44,6 +44,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from modulith import EventPublication, PublicationStore, bootstrap, event, listener, publish
+from modulith.adapters.db_broker import NoSubscribersError
 from modulith.adapters.postgres_outbox import (
     Base,
     EventPublicationRow,
@@ -2010,6 +2011,63 @@ async def test_broker_completion_failure_records_retryable_state() -> None:
     assert publication.attempt_count == 1
     assert publication.last_error == "ConnectionError: completion database unavailable"
     assert publication.completed_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listens", "error", "failed"),
+    [
+        (True, NoSubscribersError("events"), False),
+        (True, ConnectionError("broker unreachable"), True),
+        (False, NoSubscribersError("events"), True),
+    ],
+)
+async def test_a_saved_event_nobody_else_subscribes_to_is_sent_once_when_a_listener_here_takes_it(
+    listens: bool, error: Exception, failed: bool
+) -> None:
+    """The database broker refuses a target without subscribers. A worker that
+    cannot tell who listens elsewhere saves the send beside its own listener."""
+
+    class Broker:
+        async def publish(
+            self, target: str, payload: bytes, headers: dict[str, str] | None = None
+        ) -> None:
+            raise error
+
+        async def close(self) -> None:
+            pass
+
+    _runtime.configure(
+        package="outboxtest", auto_discover=False, topology="processes", broker="test"
+    )
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("outboxtest.orders")
+    assert _runtime.broker_registry is not None
+    _runtime.broker_registry.register("test", Broker())
+    store = StubStore()
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    if listens:
+
+        async def on_event(event: OutboxEvent) -> None:
+            pass
+
+        listener(on_event)
+    token = outbox._current_session.set(FakeSession())
+    try:
+        await _runtime.publish(OutboxEvent(value=7))
+    finally:
+        outbox._current_session.reset(token)
+    (route,) = (
+        row
+        for row in store.rows.values()
+        if (row.listener or "").startswith(outbox._BROKER_ROUTE_LISTENER_PREFIX)
+    )
+
+    await outbox._dispatch_broker_route(route)
+
+    assert (route.attempt_count, route.completed_at is None) == (
+        (1, True) if failed else (0, False)
+    )
 
 
 @pytest.mark.asyncio

@@ -422,15 +422,19 @@ def create_app() -> FastAPI:
         _app.state.legacy_health_warning_emitted = False
         _app.state.logged_cut_detail = None
         try:
+            # Before the consumers: a listener that handles their backlog
+            # publishes at once.
+            follower, caveat = await _follow_outside_subscribers(
+                names, known["modules"] if known else names
+            )
             for name in names:
                 consumer = _build_consumer(name, f"{name}:{instance}")
                 if consumer is not None:
                     consumers.append(consumer)
                     owners.append(name)
                     await _start_consumer(consumer, name)
-            follower = await _follow_outside_subscribers(
-                {consumer_group(name) for name in (known["modules"] if known else names)}
-            )
+            if caveat:
+                logger.warning("%s", caveat)
             outbox.start()
             yield
         finally:
@@ -717,36 +721,62 @@ def _report_unlisted_listeners(
 _SUBSCRIBER_POLL_SECONDS = 5.0
 
 
-async def _follow_outside_subscribers(application: set[str]) -> asyncio.Task[None] | None:
-    """Send on every event that a group outside ``application`` subscribes to.
+async def _follow_outside_subscribers(
+    hosted: list[str], application: list[str]
+) -> tuple[asyncio.Task[None] | None, str]:
+    """Send on every event that a service outside this application subscribes to.
 
     A worker told which modules consume what keeps the events only its own
     modules consume in memory. A service extracted from the application, or
     one written apart from it, is in no such list; it shows in the broker, as
-    a subscribed group that is not one of the application's own. This looks
-    once before the worker serves, then keeps looking in the returned task.
+    a subscribed group that none of the event's listeners here accounts for: a
+    listener of a module has that module's group, one of a plugin runs in every
+    worker of the ``application``. This looks once before the worker serves,
+    then keeps looking in the returned task. The text beside it, if any, is a
+    WARNING for once the consumers started: a broker that nobody can reach
+    fails their start, which says all there is to say.
 
-    A broker without ``subscriber_groups``, or one that refuses the first
-    look, cannot rule such a service out, so the worker sends every event.
+    A broker that refuses the first look cannot rule such a service out, so the
+    worker sends every event. One without ``subscriber_groups`` belongs to a
+    plugin whose consumer may not skip the copies this worker sent, and a
+    listener here would handle each event twice. A worker that hosts one module
+    then keeps every event it listens to itself.
     """
+    from ._error_text import error_text
     from .runtime import _runtime
 
-    if not _runtime.in_memory_event_types():
-        return None
     cfg, registry = _runtime.config, _runtime.broker_registry
     assert cfg is not None and registry is not None  # bootstrapped
+    if cfg.broker not in registry.schemes():
+        return None, ""  # _build_consumer refuses it, if the worker listens to anything
     broker: Any = registry.get(cfg.broker)
-    if not hasattr(broker, "subscriber_groups"):
-        _runtime.forget_remote_event_types()
-        return None
+    followed = hasattr(broker, "subscriber_groups")
+    if not followed and len(hosted) == 1:
+        _runtime.keep_events_in_memory()
+    kept = _runtime.in_memory_event_types()
+    if not kept:
+        return None, ""
+    if not followed:
+        return None, (
+            f"this worker keeps {', '.join(sorted(kept))} in memory, because it listens to that "
+            f"itself and the {cfg.broker!r} broker cannot say who else does, so a listener in "
+            "another process may miss it. Mark such an event @externalized, or have the broker's "
+            "plugin implement subscriber_groups() and skip, in its consumer, the copies whose "
+            "publisher_module header names the consumer's own module (docs/COOKBOOK.md, section "
+            "11)."
+        )
 
     async def look() -> None:
-        subscribers = await broker.subscriber_groups(_runtime.in_memory_event_types())
-        for event_type, groups in sorted(subscribers.items()):
-            if outside := sorted(set(groups) - application):
+        kept = _runtime.in_memory_event_types()
+        subscribers = await broker.subscriber_groups(list(kept))
+        for event_type, owners in sorted(kept.items()):
+            modules = application if None in owners else {o.rpartition(".")[2] for o in owners if o}
+            known = {consumer_group(module) for module in modules}
+            if outside := sorted(set(subscribers.get(event_type, ())) - known):
                 _runtime.add_remote_event_types([event_type])
                 logger.info(
-                    "%s now goes to the broker too: %s, outside this application, subscribes to it",
+                    "%s now goes to the broker too: %s subscribes to it there, and no module of "
+                    "this application with that name listens to it",
                     event_type,
                     ", ".join(outside),
                 )
@@ -755,14 +785,11 @@ async def _follow_outside_subscribers(application: set[str]) -> asyncio.Task[Non
         await look()
     except Exception as exc:
         _runtime.forget_remote_event_types()
-        logger.warning(
-            "this worker sends every event it publishes to the %s broker, even those only "
-            "its own modules consume: it cannot read who subscribes to them there (%s: %s)",
-            cfg.broker,
-            type(exc).__name__,
-            exc,
+        return None, (
+            f"this worker sends every event it publishes to the {cfg.broker} broker, even those "
+            "only its own modules consume: it cannot read who subscribes to them there "
+            f"({error_text(exc).splitlines()[0]})"
         )
-        return None
 
     async def keep_looking() -> None:
         failing = False
@@ -783,7 +810,7 @@ async def _follow_outside_subscribers(application: set[str]) -> asyncio.Task[Non
                     )
                 failing = True
 
-    return asyncio.create_task(keep_looking())
+    return asyncio.create_task(keep_looking()), ""
 
 
 class _BrokerUnusable(RuntimeError):

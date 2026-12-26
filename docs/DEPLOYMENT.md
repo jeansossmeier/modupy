@@ -1366,6 +1366,27 @@ kubectl create secret generic myapp-env \
 ```
 
 `MODULITH_DB_URL` is not a runtime variable; it feeds the migrations only.
+
+A pod does not know which events other modules listen to, so it sends every
+event it publishes to the broker, also one that only its own module takes.
+While the broker is down such a publish fails too: outside a transaction,
+`publish()` raises after the module's own listeners have run, and a caller that
+tries again runs them again. To keep these events in the pod, set
+`MODULITH_REMOTE_EVENT_TYPES` on its Deployment to the events that something
+outside the pod listens to, fully qualified and comma-separated, or to an empty
+string when there are none (`modulith events` shows who receives what):
+
+```yaml
+env:
+  - name: MODULITH_REMOTE_EVENT_TYPES
+    value: "myapp.contracts.OrderPlaced,myapp.contracts.OrderCancelled"
+```
+
+The pod also asks a built-in broker who subscribes, at its start and every 5
+seconds, and sends an event you forgot to list once somebody does. What it
+publishes before that reaches its own module only. All this is the same for an
+extracted service and for a worker you start by hand.
+
 Readiness uses
 `httpGet /health`; liveness uses `tcpSocket` so a temporary broker outage does
 not crash-loop a healthy pod. No `resources` or Secret objects are emitted,
@@ -1980,7 +2001,8 @@ for a current module's group.
 ### Recovering from Broker Failure
 
 **Publishing (every broker):**
-- A direct `publish()` raises the broker's error to its caller. modupy keeps no in-memory buffer of events it could not send
+- A direct `publish()` raises the broker's error to its caller, after the listeners in its own process have run. modupy keeps no in-memory buffer of events it could not send
+- A worker of `modulith run` sends only the events that somebody outside it listens to, so its other publishes work while the broker is down. A Kubernetes pod, an extracted service and a worker you start by hand send every event unless `MODULITH_REMOTE_EVENT_TYPES` says what others listen to (see [Generated Manifests](#process-per-module-generated-manifests))
 - Inside a bound outbox session, the broker send is saved as an outbox row in your transaction and made after the commit. While the broker is down the row stays in the outbox and the retry loop sends it again, until `dead_letter_after_attempts` (10 by default) failed attempts dead-letter it. `modulith outbox dead-letter --retry-all` resubmits dead-lettered rows once the broker is back
 - A full SHM store (`max_store_bytes`) is backpressure, not a failed attempt: the outbox row stays pending with its attempts untouched and is sent again on a later sweep, once consumers have drained the store. Each such send moves the row behind newer rows in the sweep order, so held-back sends never keep the sweep from the rest of the outbox. The outbox logs a WARNING about it at most once a minute, counting the sends it did not log
 
@@ -2262,6 +2284,7 @@ sync-driver URL the raw Alembic command reads, and `modulith migrate` reads
 | `MODULITH_PROXY_MAX_BODY_BYTES` | `10485760` (10 MiB) | Per-request body cap for the reverse proxy in `--topology processes`. The proxy buffers each request body in memory, which is why the cap exists; raise it for large uploads. A larger body gets `413`, and the proxy logs a warning that names the limit and this variable. Must be a positive integer — anything else fails startup with a `ConfigurationError`, rather than silently reverting to the default. |
 | `MODULITH_PROXY_MAX_CONNECTIONS` | `1000` | Most upstream connections the reverse proxy in `--topology processes` holds open at once to each worker replica. Each in-flight request, including a long-poll or streaming response, uses one until it finishes or its client disconnects; a request that finds none free to its worker for 5 seconds gets `503`. Must be a positive integer — anything else fails startup with a `ConfigurationError`. See [Connection pool](#process-per-module-topology). |
 | `MODULITH_WORKER_LIVENESS_TIMEOUT_SECONDS` | unset (off) | `[tool.modulith] worker_liveness_timeout_seconds`. Seconds a worker under `modulith run` may leave its `/health` unanswered, once its port accepts connections, before the supervisor kills it and restarts it as after a crash. Any HTTP answer, a 503 included, counts. Must be a finite number greater than 0. See [Liveness Probe](#liveness-probe-is-the-proxy-running). |
+| `MODULITH_REMOTE_EVENT_TYPES` | unset (send every event) | For a worker that `modulith run` does not start: the event types that something outside it listens to, fully qualified and comma-separated. It then keeps every other event it listens to itself in memory. See [Generated Manifests](#process-per-module-generated-manifests). `modulith run` clears it. |
 | `UVICORN_TIMEOUT_KEEP_ALIVE` | `75`; `620` in generated manifests and extracted images | uvicorn's own variable. Seconds an idle connection from a client or load balancer stays open: `modulith run`, `modulith dev` in one process, and the proxy read it. Must be longer than the load balancer's idle timeout. |
 | `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` | `30` for `modulith run` in one process, `3` for `modulith dev` in one process; `20` in generated manifests and extracted images | uvicorn's own variable. Seconds open requests get to finish after the signal to stop. The proxy always gives them 30. |
 | `MODULITH_CONTAINER_RUNTIME` | detected | `kubernetes` (or `k8s`), or `docker` (or `podman`, `containerd`). Read by `modulith doctor` only: tells its `single-host broker` check where the application runs when it detects nothing (rootless and cgroup-v2 containers can leave no trace) or detects the wrong one. |

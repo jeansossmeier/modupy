@@ -334,6 +334,13 @@ def _require_event_instance(event: Any, function: str = "publish") -> None:
         raise TypeError(f"{function}() needs an event instance, got None.")
 
 
+def _nobody_subscribes(exc: Exception) -> bool:
+    """Whether a broker refused an event because no consumer group wants it."""
+    from .adapters.db_broker import NoSubscribersError
+
+    return isinstance(exc, NoSubscribersError)
+
+
 def _set_journal_mode_wal(dbapi_connection: Any, _record: Any) -> None:
     """``connect`` listener that runs ``PRAGMA journal_mode=WAL``.
 
@@ -695,17 +702,28 @@ class Runtime:
         """Send every event to the broker: who else consumes them is unknown."""
         self._remote_event_types = None
 
-    def in_memory_event_types(self) -> list[str]:
-        """The event types with a local listener that never leave this process."""
-        remote = self._remote_event_types
-        if remote is None or self._event_bus is None:
-            return []
-        return [
-            fqn
-            for event_type in self.local_event_types(self._event_bus)
+    def keep_events_in_memory(self) -> None:
+        """Send no event with a local listener to the broker, unless it is ``@externalized``."""
+        self._remote_event_types = frozenset()
+
+    def in_memory_event_types(self) -> dict[str, set[str | None]]:
+        """The event types with a local listener that never leave this process.
+
+        Each with the module packages owning those listeners, None for one that
+        no module owns, such as a plugin's.
+        """
+        remote, bus = self._remote_event_types, self._event_bus
+        if remote is None or bus is None:
+            return {}
+        return {
+            fqn: {
+                self._listener_owners.get(h)
+                for h in self.local_listeners(bus.listeners_for(event_type))
+            }
+            for event_type in self.local_event_types(bus)
             if (fqn := f"{event_type.__module__}.{event_type.__qualname__}") not in remote
             and not getattr(event_type, "__modulith_externalized__", False)
-        ]
+        }
 
     def local_listeners(self, handlers: list[Callable[..., Any]]) -> list[Callable[..., Any]]:
         """The subset of ``handlers`` this process owns."""
@@ -916,7 +934,11 @@ class Runtime:
                     target, optional = route
                     payload = self._wire_payload(event, optional=optional)
                     if payload is not None:
-                        records.append(await outbox._persist_broker_payload(event, target, payload))
+                        records.append(
+                            await outbox._persist_broker_payload(
+                                event, target, payload, optional=optional
+                            )
+                        )
             except BaseException as exc:
                 # The publish failed BETWEEN the paired publish hooks.
                 # modulith_after_event_published is contractually scoped to
@@ -1394,7 +1416,8 @@ class Runtime:
         at a non-transactional publish, whose module's consumer then retries
         it from the copy (see ``publisher_modules``). The route of an event
         with a local listener is optional: without a JSON form it stays
-        in-process (see ``_wire_payload``). The destination is the
+        in-process (see ``_wire_payload``), and a database broker's
+        ``NoSubscribersError`` means that nobody else listens. The destination is the
         fully-qualified event name (module + qualname), matching the
         ``event_type`` header so a future consumer keys producer and consumer
         identically.
@@ -1506,7 +1529,13 @@ class Runtime:
         publishers = self.publisher_modules(failed_listeners, event_type=type(event))
         if publishers is not None:
             headers[_PUBLISHER_MODULE_HEADER] = publishers
-        await registry.publish(target, payload, headers)
+        try:
+            await registry.publish(target, payload, headers)
+        except Exception as exc:
+            if not (optional and _nobody_subscribes(exc)):
+                raise
+            logger.debug("nobody subscribes to %s, which only listeners here take", target)
+            return
         logger.debug("routed %s to broker target %s", event_type, target)
         if self._dev_events is not None:
             self._dev_events.sent(event, target)

@@ -320,6 +320,11 @@ What an event may hold:
 async publish(target: str, payload: bytes, headers: dict[str, str] | None) -> None
 async close() -> None
 ```
+A broker may add `async subscriber_groups(targets: list[str]) -> dict[str, set[str]]`,
+the consumer groups subscribed to each target. A worker then sends an event it
+listens to itself as soon as somebody else subscribes to it. Without the method
+a worker that hosts one module keeps every such event in memory and logs a
+WARNING, because the plugin's consumer may not skip copies (see `Consumer`).
 
 **`Consumer`** — cross-process consumer (the broker's consumer half):
 ```
@@ -331,6 +336,11 @@ topology each worker builds one from a `ConsumerSpec` (via the factory
 registered by `modulith_register_consumers`) and only start()/stop()s it — the
 consumer owns its own poll/claim/ack loop and dispatches to the local bus.
 Delivery is at-least-once, so the listeners it feeds must be idempotent.
+An event sent to the broker also reaches the group of the module that published
+it, whose listeners already ran in the publishing process. So a consumer
+acknowledges, without delivering it, a message whose `publisher_module` header,
+a comma-separated list, holds its own module package
+(`<MODULITH_APP_PACKAGE>.<spec.module_name>`). It delivers one without the header.
 
 **`HealthAwareConsumer`** — optional capability layered on `Consumer`:
 ```
