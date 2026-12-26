@@ -312,6 +312,20 @@ def _check_handler_class(handler: type) -> None:
         )
 
 
+def _as_called(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """``handler`` without a ``__signature__`` that shows other parameters than it takes."""
+    if type(handler) is functools.partial:
+        return functools.partial(_as_called(handler.func), *handler.args, **handler.keywords)
+    if type(handler) is types.MethodType:
+        return types.MethodType(_as_called(handler.__func__), handler.__self__)
+    if type(handler) is not types.FunctionType or not hasattr(handler, "__signature__"):
+        return handler
+    code, defaults, closure = handler.__code__, handler.__defaults__, handler.__closure__
+    called = types.FunctionType(code, {}, None, defaults, closure)
+    called.__kwdefaults__ = handler.__kwdefaults__
+    return called
+
+
 def _check_handler_call(handler: Callable[..., Any]) -> None:
     """Raise TypeError when calling ``handler`` with the event cannot run its body."""
     name = getattr(handler, "__qualname__", repr(handler))
@@ -326,7 +340,7 @@ def _check_handler_call(handler: Callable[..., Any]) -> None:
             f"'await publish()', or publish_sync() in a plain def."
         )
     try:
-        signature = _signature(handler, follow_wrapped=False)
+        signature = _signature(_as_called(handler), follow_wrapped=False)
     except (TypeError, ValueError):  # no introspectable signature
         return
     try:

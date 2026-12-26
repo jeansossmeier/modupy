@@ -163,9 +163,9 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
     """Healthy rows running beside a row that kills the process are charged by
     the first reclaim with it. Each charged row then runs alone, so the crashes
     that follow charge only the killer: it is dead-lettered, with an ERROR,
-    and every healthy row is delivered."""
+    and every healthy row is delivered at least once."""
     max_attempts = 3
-    healthy = ["h1", "h2", "h3", "h4"]
+    healthy = {"h1", "h2", "h3", "h4"}
     delivered: list[str] = []
     crashed = asyncio.Event()
 
@@ -217,18 +217,55 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
                 # The healthy rows still queued are delivered next, and the ERROR
                 # follows the commit; the assertions below say what is missing.
                 with contextlib.suppress(AssertionError):
-                    await _until(lambda: sorted(delivered) == healthy and bool(errors()))
+                    await _until(lambda: set(delivered) == healthy and bool(errors()))
         finally:
             await consumer.stop()
         if not crashed.is_set():
             break
 
     dead = await dead_letters()
-    assert sorted(delivered) == healthy
+    assert set(delivered) == healthy
     assert [(row.event_type, row.attempts) for row in dead] == [(EVENT_TYPE, max_attempts)]
     (error,) = errors()
     assert "dead-lettered" in error
     assert EVENT_TYPE in error
+
+
+@pytest.mark.parametrize("max_attempts", [1, 2])
+async def test_a_dead_letter_is_reported_when_the_consumer_stops_before_the_store_answers(
+    broker: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    max_attempts: int,
+) -> None:
+    """The store makes the row a dead letter although the stop cancels the call."""
+    written = asyncio.Event()
+    fail = broker.fail
+
+    async def fail_and_never_answer(*args: Any, **options: Any) -> None:
+        await fail(*args, **options)
+        written.set()
+        await asyncio.Event().wait()
+
+    async def triage(ticket: Ticket) -> None:
+        raise ValueError("no such customer")
+
+    monkeypatch.setattr(broker, "fail", fail_and_never_answer)
+    bus = InMemoryEventBus()
+    bus.register(Ticket, triage)
+    await broker.subscribe([TARGET], GROUP)
+    await _publish(broker, "a")
+    consumer = _consumer(broker, bus, "agent-1", max_attempts=max_attempts)
+    consumer._stop_drain_grace_s = 0.0
+    caplog.set_level(logging.ERROR, logger="modulith.adapters")
+    await consumer.start()
+    try:
+        await asyncio.wait_for(written.wait(), 60.0)
+    finally:
+        await consumer.stop()
+
+    reported = [r.getMessage() for r in caplog.records if "dead-lettered" in r.getMessage()]
+    assert len(reported) == len(await broker.list_dead_letters()) == (max_attempts == 1)
 
 
 async def test_the_renew_deadline_counts_from_each_rows_own_start(

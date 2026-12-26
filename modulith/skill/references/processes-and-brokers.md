@@ -145,7 +145,7 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
 ## How an event crosses processes
 
 1. **An event another process listens to goes to the broker automatically**, whether or not the publishing module listens to it too. `orders` publishes `OrderCreated`; `payments` and `inventory` listen; nothing to mark. The publishing module's own listeners run once only.
-2. **An event only the publishing worker listens to stays in memory.** `modulith run` knows every module's listeners, and each worker asks the broker for subscribers outside the application (such as an extracted service) every 5 seconds. A worker started without `modulith run` (by hand, from a Kubernetes manifest, an extracted service) cannot know who else listens, so it sends every event.
+2. **An event only the publishing worker listens to stays in memory.** `modulith run` knows every module's listeners, and each worker asks the broker for subscribers outside the application (such as an extracted service) every 5 seconds. A worker started without `modulith run` (by hand, from a Kubernetes manifest, an extracted service) cannot know who else listens, so it sends every event, and a `publish()` outside a transaction then fails while the broker is down. Set `MODULITH_REMOTE_EVENT_TYPES` on it to the events that others listen to, or to an empty string, to keep the rest in the process.
 
    `@externalized` sends an event whoever listens, and `target=` names its destination. In one process it does nothing:
 

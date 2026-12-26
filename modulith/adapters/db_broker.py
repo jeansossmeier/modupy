@@ -2812,7 +2812,8 @@ class DatabaseBroker:
                 groups.setdefault(str(target), set()).add(str(group))
             return groups
 
-        result: dict[str, set[str]] = await self._write(op)
+        async with self._answer_within(self._call_timeout_s):
+            result: dict[str, set[str]] = await self._write(op)
         return result
 
     @_on_owning_loop

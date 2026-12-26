@@ -52,6 +52,7 @@ from modulith._worker import (
     identity_proof,
     install_access_log_filter,
 )
+from modulith.adapters.db_broker import NoSubscribersError
 from modulith.adapters.shm_broker import ShmBroker, ShmConsumer
 from modulith.builtin import outbox
 from modulith.config import DEFAULT_MAX_PAYLOAD_BYTES
@@ -2455,7 +2456,7 @@ def _late_listener_worker(make_fake_app, monkeypatch) -> tuple[Any, Any]:
     app = create_app()
     assert _runtime.broker_registry is not None
     assert _runtime.consumer_registry is not None
-    _runtime.broker_registry.register("test-noop-broker", _NoopBroker())
+    _runtime.broker_registry.register("test-noop-broker", _LedgerBroker(set()))
     _runtime.consumer_registry.register("test-noop-broker", lambda _spec: _NoopConsumer())
     return app, sys.modules["fakeapp.orders"]
 
@@ -2882,13 +2883,20 @@ class _LedgerBroker(_RecordingBroker):
 
 
 async def _publish_triaged_from_a_served_worker(
-    monkeypatch, broker: _RecordingBroker, rounds: int = 1
+    monkeypatch,
+    broker: _RecordingBroker,
+    rounds: int = 1,
+    *,
+    hosted: str = "orders",
+    consumers: dict[str, list[str]] | None = _CONSUMERS,
+    build: Any = lambda _spec: _NoopConsumer(),
 ) -> None:
     """Serve ``orders``, the only module here that listens to ``Triaged``, and publish it."""
-    _set_worker_env(monkeypatch, "orders")
-    _set_event_consumers(monkeypatch, _CONSUMERS)
+    _set_worker_env(monkeypatch, hosted)
+    if consumers is not None:
+        _set_event_consumers(monkeypatch, consumers)
     app = create_app()
-    _register_noop_transport()
+    _register_noop_transport(build)
     assert _runtime.broker_registry is not None
     _runtime.broker_registry.unregister("test-noop-broker")
     _runtime.broker_registry.register("test-noop-broker", broker)
@@ -2905,8 +2913,9 @@ async def _publish_triaged_from_a_served_worker(
     ("groups", "sent"),
     [
         ({"modulith-orders"}, 0),
-        ({"modulith-orders", "modulith-agent"}, 0),  # its plugin listener, which ran here
         ({"modulith-orders", "modulith-notifications"}, 1),
+        # a service with the name of a module here, whose own code has no such listener
+        ({"modulith-orders", "modulith-agent"}, 1),
         ({"warehouse"}, 1),
     ],
 )
@@ -2924,6 +2933,65 @@ async def test_an_event_a_service_outside_the_application_subscribes_to_is_sent(
 
     assert orders.triaged == ["o-0"]
     assert broker.sent == ["fakeapp.contracts.Triaged"] * sent
+
+
+@pytest.mark.parametrize(("groups", "sent"), [({"modulith-orders"}, 0), ({"modulith-agent"}, 1)])
+async def test_a_pod_told_of_no_event_consumed_elsewhere_still_asks_the_broker(
+    make_fake_app, monkeypatch, groups: set[str], sent: int
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    monkeypatch.setenv("MODULITH_REMOTE_EVENT_TYPES", "")
+    broker = _LedgerBroker(groups)
+
+    await _publish_triaged_from_a_served_worker(monkeypatch, broker, consumers=None)
+
+    assert broker.sent == ["fakeapp.contracts.Triaged"] * sent
+
+
+async def test_the_groups_of_a_plugins_listener_are_no_service_outside_the_application(
+    make_fake_app, monkeypatch
+) -> None:
+    """Every worker loads the plugin, so every module's group subscribes to the event."""
+    make_fake_app(_SHARED_WORKER_APP)
+    broker = _LedgerBroker({"modulith-orders", "modulith-agent"})
+
+    _set_worker_env(monkeypatch, "orders")
+    _set_event_consumers(monkeypatch, _CONSUMERS)
+    app = create_app()
+    _register_noop_transport()
+    assert _runtime.broker_registry is not None and _runtime.event_bus is not None
+    _runtime.broker_registry.unregister("test-noop-broker")
+    _runtime.broker_registry.register("test-noop-broker", broker)
+    from fakeapp.contracts import Triaged
+
+    async def audit(event: Triaged) -> None:
+        pass
+
+    _runtime.event_bus.register(Triaged, audit)
+    async with app.router.lifespan_context(app):
+        await publish(Triaged(order_id="o-1"))
+
+    assert broker.sent == []
+
+
+async def test_a_worker_asks_who_else_subscribes_before_it_consumes_its_backlog(
+    make_fake_app, monkeypatch
+) -> None:
+    """A listener that handles a waiting event can publish one the service wants."""
+    make_fake_app(_SHARED_WORKER_APP)
+    broker = _LedgerBroker({"modulith-orders", "warehouse"})
+
+    class _Backlog(_NoopConsumer):
+        async def start(self) -> None:
+            from fakeapp.contracts import Triaged
+
+            await publish(Triaged(order_id="waiting"))
+
+    await _publish_triaged_from_a_served_worker(
+        monkeypatch, broker, rounds=0, build=lambda _spec: _Backlog()
+    )
+
+    assert broker.sent == ["fakeapp.contracts.Triaged"]
 
 
 async def test_a_service_that_subscribes_while_the_worker_runs_receives_the_next_events(
@@ -2966,18 +3034,175 @@ async def test_a_worker_keeps_its_events_in_memory_while_the_broker_does_not_ans
     assert caplog.text.count("cannot read who subscribes to this worker's events") == 1
 
 
-@pytest.mark.parametrize("ledger", ["none", "denied"])
-async def test_a_worker_sends_every_event_when_the_broker_cannot_name_its_subscribers(
-    make_fake_app, monkeypatch, caplog, ledger: str
+async def test_a_worker_sends_every_event_when_the_broker_refuses_to_name_its_subscribers(
+    make_fake_app, monkeypatch, caplog
 ) -> None:
     make_fake_app(_SHARED_WORKER_APP)
-    denied = PermissionError("no permission to run XINFO")
-    broker = _RecordingBroker() if ledger == "none" else _LedgerBroker(denied)
+    broker = _LedgerBroker(PermissionError("no permission to run XINFO"))
 
     await _publish_triaged_from_a_served_worker(monkeypatch, broker)
 
     assert broker.sent == ["fakeapp.contracts.Triaged"]
-    assert ("no permission to run XINFO" in caplog.text) is (ledger == "denied")
+    assert "no permission to run XINFO" in caplog.text
+
+
+async def test_a_broker_nobody_can_reach_is_reported_once_by_the_failed_start(
+    make_fake_app, monkeypatch, caplog
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    unreachable = ConnectionRefusedError("connect call failed")
+
+    class _Unreachable(_NoopConsumer):
+        async def start(self) -> None:
+            raise unreachable
+
+    with pytest.raises(RuntimeError, match="cannot use the test-noop-broker broker"):
+        await _publish_triaged_from_a_served_worker(
+            monkeypatch, _LedgerBroker(unreachable), build=lambda _spec: _Unreachable()
+        )
+
+    assert "connect call failed" not in caplog.text
+
+
+class _QueueBroker(_RecordingBroker):
+    """Someone's own broker, written from the extension guide."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queues: dict[str, list[asyncio.Queue[Any]]] = {}
+
+    async def publish(
+        self, target: str, payload: bytes, headers: dict[str, str] | None = None
+    ) -> None:
+        await super().publish(target, payload, headers)
+        for queue in self.queues.get(target, []):
+            queue.put_nowait((payload, dict(headers or {})))
+
+
+class _QueueConsumer:
+    """Its consumer, which gives every event it receives to the module's bus."""
+
+    def __init__(self, spec: ConsumerSpec) -> None:
+        self.spec = spec
+        self.queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def start(self) -> None:
+        broker: Any = self.spec.broker_registry.get(self.spec.scheme)
+        for target in self.spec.targets:
+            broker.queues.setdefault(target, []).append(self.queue)
+
+    def is_a_copy(self, headers: dict[str, str]) -> bool:
+        return False
+
+    async def stop(self) -> None:
+        while not self.queue.empty():
+            payload, headers = self.queue.get_nowait()
+            if not self.is_a_copy(headers):
+                event = self.spec.serializer.deserialize(payload, headers["event_type"])
+                await self.spec.bus.publish(event)
+
+
+@pytest.mark.parametrize(
+    "consumers",
+    [None, _CONSUMERS, {**_CONSUMERS, "fakeapp.contracts.Triaged": ["billing", "orders"]}],
+    ids=["unknown", "nowhere-else", "billing-too"],
+)
+async def test_a_worker_keeps_its_events_with_a_broker_that_cannot_name_its_subscribers(
+    make_fake_app, monkeypatch, caplog, consumers: dict[str, list[str]] | None
+) -> None:
+    """Such a plugin was written before its consumer had copies to skip, so an
+    event that this worker sent too would reach the same listener twice."""
+    make_fake_app(_SHARED_WORKER_APP)
+    broker = _QueueBroker()
+
+    await _publish_triaged_from_a_served_worker(
+        monkeypatch, broker, rounds=2, consumers=consumers, build=_QueueConsumer
+    )
+
+    from fakeapp import orders
+
+    assert orders.triaged == ["o-0", "o-1"]
+    assert broker.sent == []
+    (warning,) = (r for r in caplog.records if "subscriber_groups" in r.getMessage())
+    assert warning.levelno == logging.WARNING
+    assert "fakeapp.contracts.Triaged" in warning.getMessage()
+    assert "publisher_module" in warning.getMessage()
+
+
+async def test_a_consumer_that_skips_its_own_copies_can_share_an_event_with_a_service(
+    make_fake_app, monkeypatch, caplog
+) -> None:
+    """The two things the warning above asks a plugin for."""
+    make_fake_app(_SHARED_WORKER_APP)
+
+    class _Broker(_QueueBroker):
+        async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+            return {target: {"modulith-orders", "warehouse"} for target in targets}
+
+    class _Consumer(_QueueConsumer):
+        def is_a_copy(self, headers: dict[str, str]) -> bool:
+            module = f"{os.environ['MODULITH_APP_PACKAGE']}.{self.spec.module_name}"
+            return module in headers.get("publisher_module", "").split(",")
+
+    broker = _Broker()
+
+    await _publish_triaged_from_a_served_worker(monkeypatch, broker, build=_Consumer)
+
+    from fakeapp import orders
+
+    assert orders.triaged == ["o-0"]
+    assert broker.sent == ["fakeapp.contracts.Triaged"]
+    assert "subscriber_groups" not in caplog.text
+
+
+@pytest.mark.parametrize("listed", [True, False])
+async def test_a_shared_worker_still_sends_what_others_may_consume_to_such_a_broker(
+    make_fake_app, monkeypatch, listed: bool
+) -> None:
+    make_fake_app(_SHARED_WORKER_APP)
+    broker = _RecordingBroker()
+    elsewhere = {**_CONSUMERS, "fakeapp.contracts.Triaged": ["agent", "orders"]}
+
+    await _publish_triaged_from_a_served_worker(
+        monkeypatch, broker, hosted="billing,orders", consumers=elsewhere if listed else None
+    )
+
+    assert broker.sent == ["fakeapp.contracts.Triaged"]
+
+
+async def test_an_event_only_a_listener_here_wants_is_published_although_nobody_subscribes(
+    make_fake_app, monkeypatch
+) -> None:
+    """The database broker refuses a target without subscribers. A listener
+    registered after the start, by a file a route imports, is no subscriber."""
+    make_fake_app(_SHARED_WORKER_APP)
+
+    class _DatabaseLike(_LedgerBroker):
+        async def publish(
+            self, target: str, payload: bytes, headers: dict[str, str] | None = None
+        ) -> None:
+            raise NoSubscribersError(target)
+
+    _set_worker_env(monkeypatch, "orders")
+    app = create_app()
+    _register_noop_transport()
+    assert _runtime.broker_registry is not None and _runtime.event_bus is not None
+    _runtime.broker_registry.unregister("test-noop-broker")
+    _runtime.broker_registry.register("test-noop-broker", _DatabaseLike(set()))
+    from fakeapp.contracts import OrderPlaced
+
+    async with app.router.lifespan_context(app):
+        with pytest.raises(NoSubscribersError):
+            await publish(OrderPlaced(order_id="nobody"))
+        handled = []
+
+        async def late(event: OrderPlaced) -> None:
+            handled.append(event.order_id)
+
+        _runtime.event_bus.register(OrderPlaced, late)
+        await publish(OrderPlaced(order_id="late"))
+
+    assert handled == ["late"]
 
 
 @pytest.mark.parametrize(
@@ -3038,6 +3263,7 @@ async def _fail_to_start() -> None:
 async def test_worker_names_a_broker_it_cannot_reach_in_one_line(
     make_fake_app, monkeypatch, server_log: _Lines
 ) -> None:
+    pytest.importorskip("asyncpg", reason="needs the modupy[postgres] extra (asyncpg)")
     make_fake_app(_SHARED_WORKER_APP)
     _set_worker_env(monkeypatch, "agent")
     where = f"127.0.0.1:{_free_port()}/shop"

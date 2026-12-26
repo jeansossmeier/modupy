@@ -1321,6 +1321,12 @@ module-level state carries over from one to the next. The `configure()` values
 that copy set at import do not apply under `modulith_app` and `scenario`, which
 start every test with an unconfigured runtime.
 
+Settings that `conftest.py` changes when pytest starts (`from myapp.settings import
+settings` and `settings.database_url = ...` at its top or in `pytest_configure`)
+apply to the fresh copies too. A module that leads to a listener is not kept that
+way, so a change to the app object, such as `app.dependency_overrides`, belongs in
+a fixture that the test uses.
+
 `.within()` is the terminal step: it fires the trigger, then polls the captured
 events for a match, raising `AssertionError` on a miss (never a bare
 `TimeoutError`). The time modulith needs to start is not counted. The failure
@@ -1527,12 +1533,42 @@ topology `@externalized` is an inert marker and nothing is sent. Registering a
 `Broker` covers only the sending side: for the workers to receive these events,
 set `broker = "my-scheme"` and register a consumer factory for the same scheme
 through `modulith_register_consumers`; it turns a `ConsumerSpec` into a
-`Consumer`. Give the broker an
-`async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]`,
-the consumer groups subscribed to each target, when it can tell: a worker uses
-it to keep an event that nobody outside the application listens to in memory,
-and sends every event to a broker without it. A worked example of the sending side ships in
+`Consumer`. A worked example of the sending side ships in
 [`examples/redis_streams_broker.py`](../examples/redis_streams_broker.py).
+
+An event can have a listener in the module that publishes it and others
+elsewhere. For those to receive it, the plugin needs two more things:
+
+- The broker says who subscribes, so the worker knows that it has to send the
+  event.
+- The consumer skips the copy that comes back to the module that published it,
+  whose listeners have run already. The message names the publisher's modules in
+  its `publisher_module` header, separated by commas.
+
+```python
+import os
+
+class MyBroker:
+    ...
+    async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+        """The consumer groups subscribed to each of these targets."""
+
+class MyConsumer:
+    ...
+    async def deliver(self, payload: bytes, headers: dict[str, str]) -> None:
+        module = f"{os.environ['MODULITH_APP_PACKAGE']}.{self.spec.module_name}"
+        if module not in headers.get("publisher_module", "").split(","):
+            event = self.spec.serializer.deserialize(payload, headers["event_type"])
+            await self.spec.bus.publish(event)
+        # then acknowledge the message, in both cases
+```
+
+Without `subscriber_groups`, a worker that hosts one module keeps the events it
+listens to itself in memory and names them in a WARNING. Mark one `@externalized`
+to send it all the same; without the check above its listeners there then run
+twice. A listener that several workers hold, from a plugin or from a file that
+modules share, runs once in each of them when `deliver` works as above.
+
 The complete extension contract — all 13 hookspecs and 5 protocols — is in
 [ARCHITECTURE.md §5](ARCHITECTURE.md#5-the-plugin-contract) and
 [SPEC.md Part IV](../SPEC.md).

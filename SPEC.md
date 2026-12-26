@@ -320,6 +320,11 @@ What an event may hold:
 async publish(target: str, payload: bytes, headers: dict[str, str] | None) -> None
 async close() -> None
 ```
+A broker may add `async subscriber_groups(targets: list[str]) -> dict[str, set[str]]`,
+the consumer groups subscribed to each target. A worker then sends an event it
+listens to itself as soon as somebody else subscribes to it. Without the method
+a worker that hosts one module keeps every such event in memory and logs a
+WARNING, because the plugin's consumer may not skip copies (see `Consumer`).
 
 **`Consumer`** — cross-process consumer (the broker's consumer half):
 ```
@@ -331,6 +336,11 @@ topology each worker builds one from a `ConsumerSpec` (via the factory
 registered by `modulith_register_consumers`) and only start()/stop()s it — the
 consumer owns its own poll/claim/ack loop and dispatches to the local bus.
 Delivery is at-least-once, so the listeners it feeds must be idempotent.
+An event sent to the broker also reaches the group of the module that published
+it, whose listeners already ran in the publishing process. So a consumer
+acknowledges, without delivering it, a message whose `publisher_module` header,
+a comma-separated list, holds its own module package
+(`<MODULITH_APP_PACKAGE>.<spec.module_name>`). It delivers one without the header.
 
 **`HealthAwareConsumer`** — optional capability layered on `Consumer`:
 ```
@@ -422,8 +432,8 @@ the loop's own thread raises `RuntimeError` — use `await publish(event)`
 there.
 
 `publish_sync()` detects context:
-- **No event loop running on the calling thread** (a plain script, or a sync FastAPI view in Starlette's threadpool while the app's loop runs on another thread) → dispatches on modupy's own persistent daemon-thread loop and blocks until done. It never runs on the app's loop, so an async resource tied to the app's loop, such as an `AsyncEngine` the app also uses, raises "attached to a different loop"; recipe 4 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the caveat
-- **Called from inside a dispatch** (a sync listener, or sync code an async listener runs with `asyncio.to_thread`) → dispatches on a fresh thread with its own loop, so a nested publish does not compete for the executor that is running its caller. The thread ends when the last task the listeners started there does
+- **No event loop running on the calling thread** (a plain script, a sync FastAPI view in Starlette's threadpool while the app's loop runs on another thread, or sync code an async listener runs with `asyncio.to_thread`) → dispatches on modupy's own persistent daemon-thread loop and blocks until done. All async listeners reached this way share that loop, so they can share an async client. It never runs on the app's loop, so an async resource tied to the app's loop, such as an `AsyncEngine` the app also uses, raises "attached to a different loop"; recipe 4 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the caveat
+- **Called from inside a sync listener** → dispatches on a fresh thread with its own loop, so a nested publish does not compete for the executor that is running its caller. The thread ends when the last task the listeners started there does
 
 Sync listeners are accepted:
 ```python
@@ -431,7 +441,7 @@ Sync listeners are accepted:
 def reserve_stock(event: OrderCreated) -> None:  # sync def, not async def
     ...
 ```
-Sync listeners run in the event loop's executor; async listeners run directly.
+Sync listeners run in the event loop's executor, or in one of their own on the persistent loop of `publish_sync()`, where `asyncio.to_thread` calls cannot take their threads; async listeners run directly.
 
 Whatever a listener raises is that listener's failure and nothing else's. `SystemExit` (a `sys.exit()`, or a command-line parser that rejects its arguments) becomes a `RuntimeError` naming the listener, because asyncio would let it end the event loop, and with it the server, the worker or the thread behind `publish_sync()`. A sync listener's `StopIteration`, which a future cannot carry on Python 3.11, becomes one too.
 
@@ -573,13 +583,15 @@ In `modulith/discovery.py`. Used only when no source names the package. The firs
 
 1. **The nearest caller** (`_detect_from_caller_stack`): use `sys._getframe()` to walk back from the modupy bootstrap call, skipping frames inside the `modulith` package, the stdlib and `__main__`. The first frame left names the application, by its top-level package, when it is in a package of the project: not a single file, not a test file (`test_*.py`, `*_test.py`, `conftest.py`, or anything under a top-level `tests` or `*_tests`), and not installed in site-packages. A framework that runs the publish itself, such as starlette for a background task, is therefore never taken for the application.
 
-2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported. While tests run, the pytest plugin makes this lookup, and the one for `[tool.modulith]`, start at the test file instead when pytest was started above the project, as in a monorepo.
+2. **The nearest caller, installed** in site-packages, when its module, or the function running in it, imports modulith. No web framework does, so it is the application or a library the application publishes through. Its source tells them apart: when no file of it imports `listener`, the first of the next two packages that has one goes before it.
 
-3. **The code already seen**: the module that registered the first queued listener, then the one defining the event being published, with the same conditions as the caller.
+3. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported. While tests run, the pytest plugin makes this lookup, and the one for `[tool.modulith]`, start at the test file instead when pytest was started above the project, as in a monorepo.
 
-4. **What is left**: a single-file application, an installed one, a test file, and last the `[project].name` for which no package was found, so the import error names it.
+4. **The code already seen**: the module that registered the first queued listener, then the one defining the event being published, with the same conditions as the caller.
 
-If nothing is found at all, raise `ConfigurationError` with all three escape hatches in the message. A detected package in which no listener was found is logged at WARNING under `topology = "single"`, because every event would then reach nobody.
+5. **What is left**: a single-file application, an installed one, a test file, and last the `[project].name` for which no package was found, so the import error names it.
+
+If nothing is found at all, raise `ConfigurationError` with all three escape hatches in the message. A detected package in which no listener was found is logged at WARNING under `topology = "single"`, because every event would then reach nobody. The publish that starts modupy raises the same `ConfigurationError` instead when nothing but its event led to that package: no code of the project made the call, and the project has another name. That is a package of shared event classes, with the modules somewhere else.
 
 ### 6.5 The Friendly Banner
 
@@ -1215,7 +1227,7 @@ class Scenario:
 
 Module isolation means a test runs against one module while the rest of the application is stubbed out, and the import state it changed is reset afterwards. The fixtures below do this in the test's own process; for the strictest isolation a test runs in a child process of its own ([§11.4](#114-subprocess-per-test-mode)).
 
-For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test. It also sets the loaded copy of the application aside, so that an import in the test body makes a fresh one, and puts it back afterwards. It keeps the loaded copy, and registers its listeners again, when the test already has objects of it: when the test's file or the file of one of its fixtures imports the application at the top, or a fixture that ran earlier did. It also keeps an application that cannot be imported twice in one process, such as one with SQLModel tables. The application is the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names, plus the project's modules that import it, such as a root-level `main.py`. Other modules stay loaded. The engine modulith builds from `outbox_url` does not pool its connections in such a test: a pooled connection can only be closed on the event loop that opened it, which is gone when the fixture ends. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores the project's modules and the manifest registry on exit. Libraries that the block imported first stay loaded, because some, such as SQLAlchemy, cannot be imported twice. Names are dotted module paths: `"myapp.orders"`, not `"orders"`. A name of `mock_modules` that is no module raises `ValueError`, unless the target's import uses it: a library that is not installed and a generated module can be mocked.
+For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test. It also sets the loaded copy of the application aside, so that an import in the test body makes a fresh one, and puts it back afterwards. It keeps the loaded copy, and registers its listeners again, when the test already has objects of it: when the test's file or the file of one of its fixtures imports the application at the top, or a fixture that ran earlier did. The modules that a `conftest.py` imported at its top, in `pytest_configure` or in `pytest_sessionstart`, such as settings it changed for the tests, stay loaded unless their import leads to a listener. It also keeps an application that cannot be imported twice in one process, such as one with SQLModel tables. The application is the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names, plus the project's modules that import it, such as a root-level `main.py`. Other modules stay loaded. The engine modulith builds from `outbox_url` does not pool its connections in such a test: a pooled connection can only be closed on the event loop that opened it, which is gone when the fixture ends. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores the project's modules and the manifest registry on exit. Libraries that the block imported first stay loaded, because some, such as SQLAlchemy, cannot be imported twice. Names are dotted module paths: `"myapp.orders"`, not `"orders"`. A name of `mock_modules` that is no module raises `ValueError`, unless the target's import uses it: a library that is not installed and a generated module can be mocked.
 
 ### 11.4 Subprocess-Per-Test Mode
 

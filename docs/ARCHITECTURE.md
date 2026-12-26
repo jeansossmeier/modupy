@@ -410,8 +410,7 @@ retries.
 - **Async, inside a bound session** → durable outbox path.
 - **Sync code** → `publish_sync()` detects its context (SPEC §5.2): it refuses
   to run on a thread that already has a running loop (use `await publish`), runs
-  a publish made from inside a dispatch (by a sync listener, or by sync code an
-  async one runs with `asyncio.to_thread`) on a fresh short-lived loop to avoid
+  a publish made from inside a sync listener on a fresh short-lived loop to avoid
   exhausting the shared executor, and otherwise dispatches on a persistent daemon-thread
   loop and blocks. A budget timeout (default 30s) protects against listener
   deadlocks and raises `PublishSyncTimeout` — a subclass of `TimeoutError` that
@@ -820,19 +819,28 @@ receives it, unless the worker knows that nothing outside it does:
 - That list covers the modules `modulith run` can see. A service extracted from
   the application, or one written apart from it, shows only in the broker, so
   before it serves and every 5 seconds after that, the worker asks the broker
-  who subscribes to the events it keeps in memory. Once a consumer group that
-  belongs to no module of the application does, the worker sends that event
-  too, and logs it at INFO. The built-in brokers answer through
-  `subscriber_groups(targets)`; with a broker that has no such method, or that
-  refuses the first look (a WARNING), the worker sends every event.
+  who subscribes to the events it keeps in memory. Once a consumer group does
+  that is not the one of a module here listening to the event, the worker sends
+  that event too, and logs it at INFO. A service with the name of a module that
+  listens to other events counts, and so does a subscription that a module left
+  behind when it stopped listening, until you remove it. The built-in brokers
+  answer through `subscriber_groups(targets)`. With one that refuses the first
+  look (a WARNING), the worker sends every event.
+- A broker from a plugin may have no `subscriber_groups`. Its consumer may then
+  not skip the copy either, and each event would run the publisher's listeners
+  twice. So a worker that hosts one module keeps every event it listens to
+  itself in memory, unless it is `@externalized`, and names those events in a
+  WARNING. [COOKBOOK §11](COOKBOOK.md#11-extend-modupy-with-a-plugin) has the two
+  things such a plugin needs.
 - A worker started any other way, by hand, from a Kubernetes manifest or in an
   extracted service, has no such list and sends every event it publishes. Its
   own consumer skips the copy, so an event nobody else listens to costs one
-  message on the broker, and its publish fails when the broker is down. When
-  you do know what is consumed elsewhere, set `MODULITH_REMOTE_EVENT_TYPES` on
-  that worker to those event types, fully qualified and comma-separated, or to
-  an empty string when there are none: every other event it listens to then
-  stays in memory.
+  message on the broker, and its publish fails when the broker is down, after
+  the listeners in the worker have run. When you do know what is consumed
+  elsewhere, set `MODULITH_REMOTE_EVENT_TYPES` on that worker to those event
+  types, fully qualified and comma-separated, or to an empty string when there
+  are none: every other event it listens to then stays in memory until the
+  broker names a subscriber to it, as above.
 
 The list is built once, when `modulith run` starts, so a worker that restarts
 with code listening to an event it did not listen to then logs an ERROR naming

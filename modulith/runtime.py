@@ -40,7 +40,12 @@ from .config import (
     broker_name_advice,
     load_configuration,
 )
-from .discovery import detect_application_package, find_module_spec
+from .discovery import (
+    detect_application_package,
+    find_module_spec,
+    package_not_detected,
+    rests_on_the_event,
+)
 from .event_bus import (
     InMemoryEventBus,
     _require_async_handler,
@@ -327,6 +332,13 @@ def _require_event_instance(event: Any, function: str = "publish") -> None:
         )
     if event is None:
         raise TypeError(f"{function}() needs an event instance, got None.")
+
+
+def _nobody_subscribes(exc: Exception) -> bool:
+    """Whether a broker refused an event because no consumer group wants it."""
+    from .adapters.db_broker import NoSubscribersError
+
+    return isinstance(exc, NoSubscribersError)
 
 
 def _set_journal_mode_wal(dbapi_connection: Any, _record: Any) -> None:
@@ -690,17 +702,28 @@ class Runtime:
         """Send every event to the broker: who else consumes them is unknown."""
         self._remote_event_types = None
 
-    def in_memory_event_types(self) -> list[str]:
-        """The event types with a local listener that never leave this process."""
-        remote = self._remote_event_types
-        if remote is None or self._event_bus is None:
-            return []
-        return [
-            fqn
-            for event_type in self.local_event_types(self._event_bus)
+    def keep_events_in_memory(self) -> None:
+        """Send no event with a local listener to the broker, unless it is ``@externalized``."""
+        self._remote_event_types = frozenset()
+
+    def in_memory_event_types(self) -> dict[str, set[str | None]]:
+        """The event types with a local listener that never leave this process.
+
+        Each with the module packages owning those listeners, None for one that
+        no module owns, such as a plugin's.
+        """
+        remote, bus = self._remote_event_types, self._event_bus
+        if remote is None or bus is None:
+            return {}
+        return {
+            fqn: {
+                self._listener_owners.get(h)
+                for h in self.local_listeners(bus.listeners_for(event_type))
+            }
+            for event_type in self.local_event_types(bus)
             if (fqn := f"{event_type.__module__}.{event_type.__qualname__}") not in remote
             and not getattr(event_type, "__modulith_externalized__", False)
-        ]
+        }
 
     def local_listeners(self, handlers: list[Callable[..., Any]]) -> list[Callable[..., Any]]:
         """The subset of ``handlers`` this process owns."""
@@ -911,7 +934,11 @@ class Runtime:
                     target, optional = route
                     payload = self._wire_payload(event, optional=optional)
                     if payload is not None:
-                        records.append(await outbox._persist_broker_payload(event, target, payload))
+                        records.append(
+                            await outbox._persist_broker_payload(
+                                event, target, payload, optional=optional
+                            )
+                        )
             except BaseException as exc:
                 # The publish failed BETWEEN the paired publish hooks.
                 # modulith_after_event_published is contractually scoped to
@@ -1109,9 +1136,10 @@ class Runtime:
         defeat those use cases. In-memory dispatch must not *require*
         serializability (only the durable outbox does), so failures degrade
         back to ``b""``
-        with a debug log instead of failing the publish. Serialization uses
-        the default JSON serializer; these publications are observational
-        only — they are never persisted or redelivered.
+        with a debug log instead of failing the publish. The bytes are those of
+        the default JSON serializer, without its check that a listener can
+        rebuild the event: these publications are observational only — they are
+        never persisted or redelivered.
 
         Skipped — back to ``b""`` — when no hookimpl outside modulith is
         registered for any publication-carrying hook: a full recursive
@@ -1121,10 +1149,10 @@ class Runtime:
         if not self._payload_is_observed():
             return b""
 
-        from .serializers import JsonEventSerializer
+        from .serializers import _Walk
 
         try:
-            return JsonEventSerializer()._encode(event)
+            return _Walk().write_event(event)
         except Exception:
             logger.debug(
                 "could not serialize %s for hook publications; hooks receive "
@@ -1388,7 +1416,8 @@ class Runtime:
         at a non-transactional publish, whose module's consumer then retries
         it from the copy (see ``publisher_modules``). The route of an event
         with a local listener is optional: without a JSON form it stays
-        in-process (see ``_wire_payload``). The destination is the
+        in-process (see ``_wire_payload``), and a database broker's
+        ``NoSubscribersError`` means that nobody else listens. The destination is the
         fully-qualified event name (module + qualname), matching the
         ``event_type`` header so a future consumer keys producer and consumer
         identically.
@@ -1500,7 +1529,13 @@ class Runtime:
         publishers = self.publisher_modules(failed_listeners, event_type=type(event))
         if publishers is not None:
             headers[_PUBLISHER_MODULE_HEADER] = publishers
-        await registry.publish(target, payload, headers)
+        try:
+            await registry.publish(target, payload, headers)
+        except Exception as exc:
+            if not (optional and _nobody_subscribes(exc)):
+                raise
+            logger.debug("nobody subscribes to %s, which only listeners here take", target)
+            return
         logger.debug("routed %s to broker target %s", event_type, target)
         if self._dev_events is not None:
             self._dev_events.sent(event, target)
@@ -1800,6 +1835,23 @@ class Runtime:
             # 6's listeners.
             flushed = self._flush_pending_listeners(event_bus, flushed)
 
+            # 6.75. Refuse a detected package that only the event being
+            # published led to and that has no listener: a package of shared
+            # event classes, while the modules are elsewhere.
+            if (
+                detected
+                and config.auto_discover
+                and config.topology == "single"
+                and self._first_event_type is not None
+                and not event_bus.listeners_for(self._first_event_type)
+                and not self._has_registered_listeners(package)
+                and rests_on_the_event(package)
+            ):
+                raise package_not_detected(
+                    f": nothing but the event being published points at {package!r}, "
+                    "and no @listener was found there"
+                )
+
             # 6.8. Bind the configured outbox store, the last step that can
             # fail (a missing driver, an invalid outbox_options setting), so a
             # failure still rolls back. Without discovery the bus lacks the
@@ -1865,6 +1917,14 @@ class Runtime:
         if self._first_event_type is not None:
             seen.append(self._first_event_type.__module__)
         return detect_application_package(seen)
+
+    def _has_registered_listeners(self, package: str) -> bool:
+        """Whether a module of ``package`` registered a listener that is still queued."""
+        with self._lock:
+            return any(
+                f"{importing[0]}.".startswith(f"{package}.")
+                for importing in self._queued_listener_modules.values()
+            )
 
     def _flush_pending_listeners(self, event_bus: InMemoryEventBus, flushed: int) -> int:
         """Register the listeners queued after the first ``flushed`` on ``event_bus``.

@@ -31,7 +31,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -6673,6 +6673,26 @@ async def test_the_first_call_of_a_process_times_out_on_a_frozen_server(
     task = await _settled(
         unanswering_broker.publish("t", b"{}", {"event_type": "t"}), "creating the tables"
     )
+
+    with pytest.raises(TimeoutError, match=r"did not answer within 0\.05s"):
+        task.result()
+
+
+async def test_asking_who_subscribes_times_out_on_a_server_that_stops_in_a_statement(
+    unanswering_broker: DatabaseBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker asks this before it starts."""
+
+    async def execute(_statement: Any) -> None:
+        await asyncio.Event().wait()
+
+    @contextlib.asynccontextmanager
+    async def begin() -> AsyncIterator[Any]:
+        yield SimpleNamespace(execute=execute)
+
+    monkeypatch.setattr(unanswering_broker._engine, "begin", begin)
+
+    task = await _settled(unanswering_broker.subscriber_groups(["t"]), "reading the subscribers")
 
     with pytest.raises(TimeoutError, match=r"did not answer within 0\.05s"):
         task.result()
