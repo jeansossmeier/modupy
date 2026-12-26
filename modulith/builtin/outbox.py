@@ -109,7 +109,7 @@ from modulith.config import (
     ConfigurationError,
     validate_renamed_listeners,
 )
-from modulith.event_bus import invoke_listener
+from modulith.event_bus import attempt_note, invoke_listener, listener_exc_info, wait_text
 from modulith.serializers import JsonEventSerializer, _event_type_name
 
 logger = logging.getLogger("modulith.outbox")
@@ -1348,14 +1348,13 @@ async def _dispatch_publication(publication: EventPublication) -> None:
                 raise
             # The traceback once: a retry fails the same way, up to ten times.
             logger.warning(
-                "listener %s failed on %s (publication %s, attempt %d of %d): %s",
+                "listener %s failed on %s (publication %s, %s): %s",
                 publication.listener,
                 publication.event_type,
                 publication.id,
-                publication.attempt_count + 1,
-                _dead_letter_after_attempts,
+                _this_attempt(publication),
                 error_text(exc),
-                exc_info=exc if publication.attempt_count == 0 else None,
+                exc_info=listener_exc_info(exc) if publication.attempt_count == 0 else None,
             )
             await _record_failure(publication, exc)
             if pm is not None:
@@ -1454,11 +1453,10 @@ async def _dispatch_broker_route(publication: EventPublication) -> None:
         if isinstance(exc, asyncio.CancelledError) and _being_cancelled():
             raise
         logger.warning(
-            "broker route %s failed for publication %s (attempt %d of %d): %s",
+            "broker route %s failed for publication %s (%s): %s",
             target,
             publication.id,
-            publication.attempt_count + 1,
-            _dead_letter_after_attempts,
+            _this_attempt(publication),
             error_text(exc),
         )
         await _record_failure(publication, exc)
@@ -1531,6 +1529,10 @@ def _retry_schedule(publication: EventPublication) -> tuple[datetime, float] | N
         # the tz). Interpret naive as UTC instead of letting the naive/aware
         # subtraction below raise TypeError and kill the sweep.
         anchor = anchor.replace(tzinfo=UTC)
+    return anchor, _backoff_seconds(publication.attempt_count)
+
+
+def _backoff_seconds(attempts: int) -> float:
     # Cap the exponent BEFORE exponentiating. ``2.0 ** 1024`` overflows the
     # float range and raises OverflowError, and that raise escapes the whole
     # sweep cycle rather than skipping one row — a permanent head-of-line
@@ -1539,8 +1541,15 @@ def _retry_schedule(publication: EventPublication) -> tuple[datetime, float] | N
     # high enough for a row to keep accumulating attempts past 1024. 1023 is
     # the largest non-overflowing exponent and ``2.0 ** 1023`` already dwarfs
     # any finite backoff cap, so the min() below is unchanged.
-    exponent = min(publication.attempt_count - 1, _MAX_BACKOFF_EXPONENT)
-    return anchor, min(2.0**exponent, _max_retry_backoff_seconds)
+    return min(2.0 ** min(attempts - 1, _MAX_BACKOFF_EXPONENT), _max_retry_backoff_seconds)
+
+
+def _this_attempt(publication: EventPublication) -> str:
+    """The attempt that just failed, not recorded yet, and the latest time of the next one:
+    the first sweep after the backoff that finds the row older than the staleness threshold."""
+    attempt = publication.attempt_count + 1
+    wait = max(_backoff_seconds(attempt), _retry_stale_seconds) + _retry_interval_seconds
+    return attempt_note(attempt, _dead_letter_after_attempts, f"next try within {wait_text(wait)}")
 
 
 def _backoff_elapsed(publication: EventPublication) -> bool:

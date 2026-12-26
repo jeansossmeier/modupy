@@ -46,7 +46,7 @@ Start `modulith dev myapp.main:app`, repeat the request and read the `event:` li
 2. **The module is not discovered.** See the next section.
 3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides. `modulith events` lists both, and says `... is another class of that name, not this one`. When the value published is no event at all (an ORM row, a request body), the log has `publish() got an instance of ..., which is not an event class and has no listener`.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
-5. **It ran and failed** (outbox on). Each failed attempt logs one WARNING, `listener <id> failed on <event> (publication <id>, attempt 1 of 10): ...`, and the last one an ERROR.
+5. **It ran and failed** (outbox on). Each failed attempt logs one WARNING, `listener <id> failed on <event> (publication <id>, attempt 1 of 10, next try within 60 s): ...`, and the last one an ERROR. A broker delivery logs an ERROR per attempt, `listener <id> failed for <event> (attempt 1 of 5, next try in 50 ms): ...`.
 
    ```bash
    modulith outbox log ord-1      # what happened to one order, listener by listener

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import traceback
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,12 +19,13 @@ import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-from modulith import event
+from modulith import configure, event
 from modulith.adapters._consumer_protocol import RECLAIMED_MID_DISPATCH
 from modulith.adapters._polling_consumer import PollingConsumer
 from modulith.adapters.db_broker import DatabaseBroker, DatabaseConsumer
 from modulith.adapters.shm_broker import ShmBroker, ShmConsumer
 from modulith.event_bus import InMemoryEventBus
+from modulith.runtime import _runtime
 from modulith.serializers import JsonEventSerializer
 
 
@@ -385,6 +387,30 @@ async def test_a_listener_failure_is_recorded_with_its_type_and_one_traceback(
     assert all(r.getMessage().endswith(recorded) for r in failures)
     assert [r.exc_info is not None for r in failures] == [True, False, False]
     assert "in triage" in caplog.text
+
+
+async def test_a_failed_attempt_is_one_line_naming_the_listener_and_the_next_try(
+    broker: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    configure(package="tickettest", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    caplog.set_level(logging.WARNING, logger="modulith")
+
+    await _dead_letter_of(broker, KeyError("sku"))
+
+    failed = f"listener {__name__}._dead_letter_of.<locals>.triage failed for Ticket"
+    *attempts, dead_letter = caplog.records
+    assert [(r.levelno, r.getMessage()) for r in attempts] == [
+        (logging.ERROR, f"{failed} (attempt 1 of 3, next try in 50 ms): KeyError: 'sku'"),
+        (logging.ERROR, f"{failed} (attempt 2 of 3, next try in 100 ms): KeyError: 'sku'"),
+        (logging.ERROR, f"{failed} (attempt 3 of 3, the last one): KeyError: 'sku'"),
+    ]
+    assert "dead-lettered after 3 attempt(s): KeyError: 'sku'" in dead_letter.getMessage()
+    # The traceback once, from the listener on: how modulith called it explains nothing.
+    assert [bool(r.exc_info) for r in caplog.records] == [True, False, False, False]
+    assert attempts[0].exc_info
+    frames = traceback.extract_tb(attempts[0].exc_info[2])
+    assert [frame.name for frame in frames] == ["triage"]
 
 
 @pytest.mark.parametrize("sku", ["a\x00b", "a\ud800b"], ids=["nul", "lone-surrogate"])

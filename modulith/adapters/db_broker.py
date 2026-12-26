@@ -3195,6 +3195,10 @@ class DatabaseConsumer(PollingConsumer):
             # the first message after an idle stretch.
             idle_backoff=True,
         )
+        self._database = broker
+
+    def _retry_delay_s(self, attempt: int) -> float | None:
+        return self._database._retry_delay(attempt)
 
 
 # ---------------------------------------------------------------------------

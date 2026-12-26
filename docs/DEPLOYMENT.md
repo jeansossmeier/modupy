@@ -2063,6 +2063,7 @@ other targets, then names the target and its groups in an error and exits 1.
 
 **Consuming (every broker):**
 - Events arrive in no fixed order, and listeners overlap: see [Event order](ARCHITECTURE.md#event-order)
+- A listener that fails logs one ERROR per attempt, with the traceback on the first: `listener myapp.inventory.reserve failed for OrderPlaced (attempt 1 of 5, next try in 50 ms): KeyError: 'sku'`. The last attempt says `the last one`, and a second ERROR names the dead letter
 - A failed broker call is logged and retried under capped exponential backoff, 0.05 s doubling up to 5 s. `/health` reports `degraded` until that call succeeds again
 - A consumer logs an outage of its broker once in full: an ERROR with the traceback when the first call fails, one WARNING line when another call starts failing for a different reason, then one line a minute with the error and the number of failures, and one line at the end (`the broker answers again after 42s (17 calls failed)`)
 - A worker that cannot reach its broker when it starts exits with one line naming the broker's address, and the supervisor restarts it as after a crash. Set `--log-level debug` to see the traceback

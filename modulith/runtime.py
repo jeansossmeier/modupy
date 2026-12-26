@@ -1189,6 +1189,7 @@ class Runtime:
         traceparent: str | None = None,
         tracestate: str | None = None,
         publisher_module: str | None = None,
+        failures: list[tuple[Callable[..., Any], BaseException]] | None = None,
     ) -> None:
         """Deliver an event received from another process to local listeners.
 
@@ -1200,6 +1201,9 @@ class Runtime:
         ``publisher_modules``). The process that sent it already ran the
         listeners it names, so they are skipped here; every other listener
         runs. Without the header, every local listener runs.
+
+        ``failures`` receives each failed listener with its exception instead of
+        the log: the consumer knows the delivery attempt, and logs both in one line.
 
         The cross-process consumers call this instead of ``bus.publish`` so a
         remotely-delivered event fires the same per-listener lifecycle hooks
@@ -1229,16 +1233,18 @@ class Runtime:
         trace_context = {"traceparent": traceparent} if traceparent else None
         if trace_context is not None and tracestate:
             trace_context["tracestate"] = tracestate
-        failures = await self._run_listeners(
+        failed = await self._run_listeners(
             event,
             handlers,
             payload=self._serialized_payload(event),
             event_type=f"{type(event).__module__}.{type(event).__qualname__}",
             trace_context=trace_context,
-            dispatcher_logs_first=True,
+            log_failures=failures is None,
         )
-        if failures:
-            raise failures[0][1]
+        if failures is not None:
+            failures.extend(failed)
+        if failed:
+            raise failed[0][1]
 
     async def _run_listeners(
         self,
@@ -1248,7 +1254,7 @@ class Runtime:
         payload: bytes,
         event_type: str,
         trace_context: dict[str, str] | None = None,
-        dispatcher_logs_first: bool = False,
+        log_failures: bool = True,
     ) -> list[tuple[Callable[..., Any], BaseException]]:
         """Run every listener concurrently, wrapped in the per-listener hooks.
 
@@ -1259,9 +1265,8 @@ class Runtime:
         raises the first failure itself. Every failure is logged HERE,
         before returning, so a caller that goes on to raise for its own reasons
         — a broker route failing during an outage — can never swallow the
-        listener diagnostics along with it. ``dispatcher_logs_first`` leaves the first
-        failure's traceback to the consumer it is raised to, which prints it on the
-        first attempt and not again on every retry.
+        listener diagnostics along with it. Without ``log_failures`` that is
+        left to the caller.
         """
         from .builtin.outbox import _listener_id
 
@@ -1299,13 +1304,8 @@ class Runtime:
         failures: list[tuple[Callable[..., Any], BaseException]] = []
         for handler, result in zip(handlers, results, strict=False):
             if isinstance(result, BaseException):
-                log_listener_failure(
-                    logger,
-                    handler,
-                    event,
-                    result,
-                    traceback=bool(failures) or not dispatcher_logs_first,
-                )
+                if log_failures:
+                    log_listener_failure(logger, handler, event, result)
                 failures.append((handler, result))
         return failures
 

@@ -220,6 +220,34 @@ async def tell(event: PaymentReceived) -> None:
     assert failed in lines[2]
 
 
+async def test_a_delivery_that_fails_is_left_to_the_consumer_that_logs_it(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The consumer's line has the attempt and the next one, so a second would say less."""
+    failing_once = (
+        "from modulith import listener\n"
+        "from fakeapp.contracts import OrderCreated\n"
+        "seen = []\n"
+        "@listener\n"
+        "async def store(event: OrderCreated) -> None:\n"
+        "    seen.append(event)\n"
+        "    if len(seen) == 1:\n"
+        "        raise ConnectionError\n"
+    )
+    make_fake_app({"contracts": _EVENTS, "storage": failing_once})
+    configure(package="fakeapp")
+    _runtime.ensure_bootstrapped()
+    from fakeapp.contracts import OrderCreated  # type: ignore[import-not-found]
+
+    assert _runtime.event_bus is not None
+    with pytest.raises(ConnectionError):
+        await _runtime.dispatch_local(OrderCreated("1"), _runtime.event_bus)
+    assert _lines(capsys) == []
+
+    await _runtime.dispatch_local(OrderCreated("1"), _runtime.event_bus)
+    assert _lines(capsys) == ["event:    OrderCreated from the broker → storage.store N ms"]
+
+
 async def test_a_plugin_that_refuses_an_event_does_not_silence_the_next(
     make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
 ) -> None:
