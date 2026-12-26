@@ -206,7 +206,7 @@ def test_unreadable_files_are_parse_errors_not_crashes(make_fake_app, tmp_path: 
     assert verifier._collect_table_refs(mods[0]) == []
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod-0 file")
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="permissions are not enforced")
 def test_a_file_without_read_permission_is_a_parse_error(make_fake_app, tmp_path: Path) -> None:
     make_fake_app({"orders": ""})
     secret = tmp_path / "fakeapp" / "orders" / "secret.py"
