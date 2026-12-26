@@ -184,7 +184,7 @@ modulith doctor — marketplace (topology single, broker database, outbox postgr
 ✓ broker connection — database answers at postgresql+asyncpg://***@localhost:55432/marketplace (unused while topology is 'single')
 ✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
 ✓ boundary health — 0 violation(s)
-✓ listener registration — 17 declared listener(s), all registered
+✓ listener registration — 17 listener(s) registered, 17 of them declared in a manifest
 ✓ process-split readiness — 93% of cross-module interactions via events — process-split ready
     orders: 1 direct cross-module import(s)
 ✓ schema drift — not tracked; `modulith events --update-schemas` starts a record of the event schemas
@@ -200,13 +200,14 @@ microservice-ready.
 ```bash
 $ modulith run marketplace.main:app --topology processes
 INFO:  discovered 8 module(s): catalog, contracts, inventory, notifications, orders, payments, reporting, shipping
-INFO:  outbox=postgres, broker=database, topology=processes
+INFO:  package=marketplace, outbox=postgres, broker=database, topology=processes
 modulith → process topology: 8 worker(s) [catalog:9001, inventory:9002, notifications:9003, orders:9004, payments:9005, reporting:9006-9007, shipping:9008], reverse proxy on http://0.0.0.0:8000
-INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
 ```
 
-Every module runs in its own process behind a reverse proxy on port 8000, and
-`[tool.modulith.workers]` gives `reporting` a second process (`9007`). The
+A line that starts with `ready on http://127.0.0.1:8000` follows once every
+worker answers. Every module runs in its own process behind a reverse proxy on
+port 8000, and `[tool.modulith.workers]` gives `reporting` a second process
+(`9007`). The
 application code is the code you tested: `main.py` never
 runs in a worker, so the plugin and the configured outbox wire each worker
 themselves.

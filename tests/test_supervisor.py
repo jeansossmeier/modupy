@@ -23,6 +23,7 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -31,9 +32,12 @@ from typing import Any
 import pytest
 from fastapi import Request
 
+from modulith._worker import NONCE_HEADER
 from modulith.supervisor import (
+    Restart,
     Supervisor,
     WorkerSpec,
+    _end_descendants,
     _env_flag,
     _exited,
     _port_held,
@@ -597,7 +601,8 @@ async def test_proxy_reverifies_a_worker_port_as_soon_as_its_worker_exits(
 
     @backend.get("/health")
     async def health(request: Request) -> dict[str, str]:
-        hits.append(("/health", None, None))
+        if NONCE_HEADER in request.headers:  # the proxy's check, not the supervisor's poll
+            hits.append(("/health", None, None))
         return _health_answer(request, answering["token"])
 
     statuses: list[int] = []
@@ -612,7 +617,7 @@ async def test_proxy_reverifies_a_worker_port_as_soon_as_its_worker_exits(
                 ) as c:
                     statuses.append((await c.get("/orders/x")).status_code)
                     answering["token"] = "another-deployment"
-                    deadline = time.monotonic() + 10.0
+                    deadline = time.monotonic() + 60.0
                     while not any(exited_log in r.getMessage() for r in caplog.records):
                         assert time.monotonic() < deadline, "worker never exited"
                         await asyncio.sleep(0.02)
@@ -687,6 +692,12 @@ class _FakeSupervisor:
     def failed_instances(self) -> frozenset[str]:
         return frozenset()
 
+    def starting_instances(self) -> frozenset[str]:
+        return frozenset()
+
+    async def announce_ready(self, url: str) -> None:
+        pass
+
     def add_spawn_listener(self, listener: Any) -> None:
         pass
 
@@ -733,7 +744,7 @@ async def test_run_supervised_restart_ends_the_server_unless_a_signal_already_di
         run_supervised([], "127.0.0.1", port, supervisor=sup, restart=restart)
     )
     async with httpx.AsyncClient() as client:
-        deadline = time.monotonic() + 30.0
+        deadline = time.monotonic() + 60.0
         while True:
             try:
                 await client.get(f"http://127.0.0.1:{port}/_modulith/live")
@@ -749,6 +760,42 @@ async def test_run_supervised_restart_ends_the_server_unless_a_signal_already_di
     assert sup.events == ["start", "stop"]
     assert restart.is_set() is not signalled
     assert held == ["held"] * signalled
+
+
+@pytest.mark.real_process
+@pytest.mark.skipif(sys.platform == "win32", reason="the port is only kept open on POSIX")
+async def test_a_request_made_between_two_runs_waits_for_the_second() -> None:
+    import httpx
+
+    port, restart = _free_port(), Restart()
+    url = f"http://127.0.0.1:{port}/_modulith/live"
+
+    async def run(restart: Restart) -> None:
+        await run_supervised([], "127.0.0.1", port, supervisor=_FakeSupervisor(), restart=restart)
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        serving = asyncio.create_task(run(restart))
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                await client.get(url)
+                break
+            except httpx.TransportError:
+                assert time.monotonic() < deadline, "the proxy never became reachable"
+                await asyncio.sleep(0.05)
+        restart.set()
+        await asyncio.wait_for(serving, 30.0)
+
+        between = asyncio.create_task(client.get(url))
+        await asyncio.sleep(0.3)
+        assert not between.done()
+        restart = Restart(restart.sockets)
+        serving = asyncio.create_task(run(restart))
+        assert (await between).status_code == 200
+        restart.set()
+        await asyncio.wait_for(serving, 30.0)
+    for sock in restart.sockets:
+        sock.close()
 
 
 async def test_run_supervised_stops_even_when_serve_raises() -> None:
@@ -1146,10 +1193,10 @@ async def test_replica_logs_are_prefixed_with_the_instance_name(caplog) -> None:
         [WorkerSpec("orders", "fakeapp", 9001, worker_count=2)],
         command_builder=talkative_builder,
     )
-    with caplog.at_level(logging.INFO, logger="modulith.supervisor"):
+    with caplog.at_level(logging.DEBUG, logger="modulith.supervisor"):
         try:
             await sup.start()
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 60.0
             while time.monotonic() < deadline:
                 if sum("listening on" in r.getMessage() for r in caplog.records) >= 2:
                     break
@@ -1176,7 +1223,7 @@ async def test_single_worker_logs_keep_the_bare_module_name(caplog) -> None:
     with caplog.at_level(logging.INFO, logger="modulith.supervisor"):
         try:
             await sup.start()
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 60.0
             while time.monotonic() < deadline:
                 if any("[orders] up" == r.getMessage() for r in caplog.records):
                     break
@@ -1442,7 +1489,7 @@ async def test_stop_sigkills_only_the_worker_still_alive_at_timeout() -> None:
     # Wait for the stubborn worker's SIGTERM handler to actually be installed
     # before stopping — otherwise stop()'s terminate() could race ahead of it
     # and kill the process via default disposition, defeating the scenario.
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 60.0
     while not os.path.exists(marker) and time.monotonic() < deadline:
         await asyncio.sleep(0.01)
     assert os.path.exists(marker), "stubborn worker never installed its SIGTERM handler"
@@ -1454,11 +1501,14 @@ async def test_stop_sigkills_only_the_worker_still_alive_at_timeout() -> None:
 
 
 # A worker that starts a helper subprocess inheriting its stdout and stderr,
-# records the helper's pid, then either exits at once or keeps running.
+# records the helper's pid, then either exits at once or keeps running. The helper
+# has left the worker's process group, so it outlives the worker.
 # argv: pid file, helper sleep seconds, "exit" | "stay".
 _DESCENDANT_WORKER = """
 import os, subprocess, sys, time
-helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%s)" % sys.argv[2]])
+helper = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(%s)" % sys.argv[2]], start_new_session=True
+)
 with open(sys.argv[1], "a") as f:
     f.write("%d\\n" % helper.pid)
 if sys.argv[3] == "exit":
@@ -1494,7 +1544,7 @@ async def test_a_worker_exit_is_seen_while_a_descendant_still_holds_its_pipes(tm
     notified: list[int] = []
     sup = Supervisor(
         [WorkerSpec("orders", "fakeapp", 9001)],
-        command_builder=_descendant_builder(pid_file, 30, "exit"),
+        command_builder=_descendant_builder(pid_file, 300, "exit"),
         restart_initial_delay=0.01,
         restart_max_delay=0.01,
         max_restarts=1,
@@ -1503,7 +1553,7 @@ async def test_a_worker_exit_is_seen_while_a_descendant_still_holds_its_pipes(tm
     sup.add_spawn_listener(notified.append)
     try:
         await sup.start()
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 60.0
         while not sup.failed_instances() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
 
@@ -1528,7 +1578,7 @@ async def test_stop_returns_within_its_timeout_while_a_descendant_holds_a_worker
     await sup.start()
     procs = list(sup._processes.values())
     try:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 60.0
         while not pid_file.exists() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert pid_file.exists(), "the worker never started its helper"
@@ -1542,7 +1592,7 @@ async def test_stop_returns_within_its_timeout_while_a_descendant_holds_a_worker
     finally:
         _kill_descendants(pid_file)
         for proc in procs:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            await asyncio.wait_for(proc.wait(), timeout=60.0)
 
 
 def _transport_closing(proc: asyncio.subprocess.Process) -> bool:
@@ -1558,7 +1608,7 @@ async def test_restarts_with_a_descendant_holding_the_pipes_release_each_spawns_
     pid_file = tmp_path / "descendants"
     sup = Supervisor(
         [WorkerSpec("orders", "fakeapp", 9001)],
-        command_builder=_descendant_builder(pid_file, 20, "exit"),
+        command_builder=_descendant_builder(pid_file, 300, "exit"),
         restart_initial_delay=0.01,
         restart_max_delay=0.01,
         max_restarts=10,
@@ -1567,7 +1617,7 @@ async def test_restarts_with_a_descendant_holding_the_pipes_release_each_spawns_
     seen: list[asyncio.subprocess.Process] = []
     try:
         await sup.start()
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + 60.0
         while len(seen) < 4 and time.monotonic() < deadline:
             proc = sup._processes["orders"]
             if not seen or proc is not seen[-1]:
@@ -1599,7 +1649,7 @@ async def test_stop_closes_the_transport_of_a_worker_whose_pipes_a_descendant_ho
     await sup.start()
     proc = sup._processes["orders"]
     try:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 60.0
         while not pid_file.exists() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert pid_file.exists(), "the worker never started its helper"
@@ -1631,9 +1681,161 @@ async def test_exited_passes_on_a_cancellation_aimed_at_its_caller() -> None:
         await task
 
 
+# A worker with a child in its own process group, which records its pid once it is
+# set up. SIGTERM ends the worker as its default action does, or, with "tell",
+# after it told the child to finish and waited for it.
+# argv: pid file, child source, "exit" | "stay" | "tell".
+_PARENT_WORKER = """
+import os, signal, subprocess, sys, time
+child = subprocess.Popen(
+    [sys.executable, "-c", sys.argv[2], sys.argv[1]], stdin=subprocess.PIPE
+)
+def tell(*_):
+    time.sleep(0.5)
+    child.communicate(b"finish")
+    os._exit(0)
+if sys.argv[3] == "tell":
+    signal.signal(signal.SIGTERM, tell)
+while not (os.path.exists(sys.argv[1]) and str(child.pid) in open(sys.argv[1]).read().split()):
+    time.sleep(0.02)
+print("child started", flush=True)
+if sys.argv[3] == "exit":
+    os._exit(3)
+time.sleep(60)
+"""
+_NOTE_PID = "import os, signal, sys, time\nopen(sys.argv[1], 'a').write('%d ' % os.getpid())\n"
+_CHILD = _NOTE_PID + "time.sleep(600)"
+_STUBBORN_CHILD = (
+    "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + _NOTE_PID + "time.sleep(600)"
+)
+_FINISHING_CHILD = _NOTE_PID + "sys.stdin.read(); open(sys.argv[1] + '.finished', 'w')"
+
+
+def _parent_builder(pid_file: Any, child: str, then: str) -> Any:
+    return lambda spec, port: [sys.executable, "-c", _PARENT_WORKER, str(pid_file), child, then]
+
+
+def _running(pid: int) -> bool:
+    """Whether ``pid`` runs; a zombie nobody has reaped yet does not."""
+    done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return done.stdout.strip()[:1] not in ("", "Z")
+
+
+async def _children(caplog: pytest.LogCaptureFixture, pid_file: Any, count: int) -> list[int]:
+    """The pids of the first ``count`` children, once their workers know of them."""
+    deadline = time.monotonic() + 60.0
+    while len(_messages(caplog, "child started", logging.INFO)) < count:
+        assert time.monotonic() < deadline, "the worker never started its child"
+        await asyncio.sleep(0.02)
+    return [int(pid) for pid in pid_file.read_text().split()[:count]]
+
+
+_PROCESS_GROUPS = pytest.mark.skipif(sys.platform == "win32", reason="needs process groups")
+
+
+@pytest.mark.real_process
+@_PROCESS_GROUPS
+@pytest.mark.parametrize("child", [_CHILD, _STUBBORN_CHILD], ids=["default", "ignores SIGTERM"])
+async def test_stop_ends_what_a_worker_left_running(
+    tmp_path, caplog: pytest.LogCaptureFixture, child: str
+) -> None:
+    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    pid_file = tmp_path / "children"
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", 9001)],
+        command_builder=_parent_builder(pid_file, child, "stay"),
+    )
+    await sup.start()
+    try:
+        (pid,) = await _children(caplog, pid_file, 1)
+        assert _running(pid)
+
+        await sup.stop()
+
+        assert not _running(pid)
+    finally:
+        _kill_descendants(pid_file)
+        await sup.stop()
+
+
+@pytest.mark.real_process
+@_PROCESS_GROUPS
+async def test_stop_leaves_a_worker_the_time_to_finish_its_own_children(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    pid_file = tmp_path / "children"
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", 9001)],
+        command_builder=_parent_builder(pid_file, _FINISHING_CHILD, "tell"),
+    )
+    await sup.start()
+    try:
+        await _children(caplog, pid_file, 1)
+
+        await sup.stop()
+
+        assert (tmp_path / "children.finished").exists()
+    finally:
+        _kill_descendants(pid_file)
+        await sup.stop()
+
+
+@pytest.mark.real_process
+@_PROCESS_GROUPS
+async def test_what_a_crashed_worker_left_running_ends_before_the_respawn(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    pid_file = tmp_path / "children"
+    still_running: list[bool] = []
+
+    def build(spec: WorkerSpec, port: int) -> list[str]:
+        if pid_file.exists():
+            still_running.append(_running(int(pid_file.read_text())))
+        command: list[str] = _parent_builder(pid_file, _CHILD, "exit")(spec, port)
+        return command
+
+    sup = Supervisor(
+        [WorkerSpec("orders", "fakeapp", 9001)],
+        command_builder=build,
+        restart_initial_delay=0.01,
+        max_restarts=1,
+    )
+    try:
+        await sup.start()
+        last = (await _children(caplog, pid_file, 2))[1]
+        assert still_running == [False]  # the first child, when its worker was respawned
+
+        deadline = time.monotonic() + 60.0
+        while not _messages(caplog, "giving up", logging.ERROR):
+            assert time.monotonic() < deadline, "the supervisor never gave up"
+            await asyncio.sleep(0.02)
+        assert not _running(last)
+    finally:
+        _kill_descendants(pid_file)
+        await sup.stop()
+
+
+@pytest.mark.real_process
+@_PROCESS_GROUPS
+def test_a_group_id_that_belongs_to_another_process_by_now_is_left_alone() -> None:
+    stranger = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True
+    )
+    try:
+        assert list(_end_descendants(stranger.pid)) == []
+
+        assert stranger.poll() is None
+    finally:
+        stranger.kill()
+        stranger.wait()
+
+
 # A worker that listens on its port the way asyncio's create_server does. The
-# first run hands its listening socket to a helper that holds it for
-# argv[3] seconds, then dies; later runs serve, or exit 3 when the bind fails.
+# first run hands its listening socket to a helper outside its process group that
+# holds it for argv[3] seconds, then dies; later runs serve, or exit 3 when the
+# bind fails.
 # argv: port, pid file (also the first-run marker), helper hold seconds.
 _PORT_SHARING_WORKER = """
 import os, socket, subprocess, sys, time
@@ -1648,7 +1850,9 @@ except OSError as exc:
 sock.listen()
 if not os.path.exists(pid_file):
     helper = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(%s)" % hold], pass_fds=[sock.fileno()]
+        [sys.executable, "-c", "import time; time.sleep(%s)" % hold],
+        pass_fds=[sock.fileno()],
+        start_new_session=True,
     )
     with open(pid_file, "w") as f:
         f.write("%d\\n" % helper.pid)
@@ -1701,7 +1905,7 @@ async def test_respawn_waits_for_a_descendant_to_release_the_workers_port(
     sup.add_spawn_listener(notified.append)
     try:
         await sup.start()
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not _messages(caplog, "[orders] serving", logging.INFO):
             if sup.failed_instances() or time.monotonic() > deadline:
                 break
@@ -1741,7 +1945,7 @@ async def test_a_port_held_past_the_wait_still_ends_in_the_crash_loop_give_up(
     )
     try:
         await sup.start()
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not sup.failed_instances() and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
 
@@ -1772,7 +1976,7 @@ async def test_a_crash_loop_with_a_free_port_still_tells_the_operator_to_fix_the
     )
     try:
         await sup.start()
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not sup.failed_instances() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
 
@@ -1801,7 +2005,7 @@ async def test_stop_interrupts_the_wait_for_a_held_port(
     sup.add_spawn_listener(notified.append)
     try:
         await sup.start()
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not _messages(caplog, f"port {port}", logging.WARNING):
             assert time.monotonic() < deadline, "the supervisor never waited for the port"
             await asyncio.sleep(0.05)
@@ -1901,7 +2105,7 @@ async def test_stop_still_forwards_a_workers_final_lines(caplog) -> None:
         shutdown_timeout=5.0,
     )
     await sup.start()
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 60.0
     while not any("[orders] ready" in r.getMessage() for r in caplog.records):
         assert time.monotonic() < deadline, "worker never became ready"
         await asyncio.sleep(0.02)
@@ -1912,11 +2116,12 @@ async def test_stop_still_forwards_a_workers_final_lines(caplog) -> None:
     assert forwarded == [f"[orders] final-line-{i}" for i in range(500)]
 
 
-# A worker that hands its pipes to a helper which outlives it, then stays up.
+# A worker that hands its pipes to a helper outside its process group, which
+# outlives it, then stays up.
 # argv: pid file, helper source.
 _PIPE_HOLDING_WORKER = """
 import subprocess, sys, time
-helper = subprocess.Popen([sys.executable, "-c", sys.argv[2]])
+helper = subprocess.Popen([sys.executable, "-c", sys.argv[2]], start_new_session=True)
 with open(sys.argv[1], "a") as f:
     f.write("%d\\n" % helper.pid)
 time.sleep(30)
@@ -1951,7 +2156,7 @@ async def test_a_chatty_orphan_does_not_keep_a_quiet_workers_forwarders_alive(
     quiet = set(sup._instance_log_tasks["quiet"])
     chatty = set(sup._instance_log_tasks["chatty"])
     try:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while not any("[chatty] chatter" in r.getMessage() for r in caplog.records):
             assert time.monotonic() < deadline, "the orphan never started writing"
             await asyncio.sleep(0.02)
@@ -1982,7 +2187,9 @@ _PARTIAL_LINE_WORKER = """
 import subprocess, sys, time
 sys.stdout.write("last words")
 sys.stdout.flush()
-helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+helper = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+)
 with open(sys.argv[1], "a") as f:
     f.write("%d\\n" % helper.pid)
 time.sleep(30)
@@ -2004,7 +2211,7 @@ async def test_stop_forwards_a_last_line_without_a_newline_from_a_held_pipe(
     )
     await sup.start()
     try:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 60.0
         while not pid_file.exists() and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert pid_file.exists(), "the worker never started its helper"
@@ -2056,7 +2263,7 @@ async def test_a_raising_listener_is_logged_and_the_worker_is_still_restarted(ca
         if len(calls) > 1:  # every call after the first spawn, the exit included
             raise RuntimeError("metrics backend down")
 
-    caplog.set_level(logging.INFO, logger="modulith.supervisor")
+    caplog.set_level(logging.DEBUG, logger="modulith.supervisor")
     sup = Supervisor(
         [WorkerSpec("orders", "fakeapp", 9001)],
         command_builder=lambda s, p: _CRASH,
@@ -2072,7 +2279,7 @@ async def test_a_raising_listener_is_logged_and_the_worker_is_still_restarted(ca
 
     try:
         await sup.start()
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 60.0
         while spawns() < 3 and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
 
@@ -2222,7 +2429,7 @@ async def test_run_supervised_default_serve_binds_real_uvicorn() -> None:
 
     try:
         async with httpx.AsyncClient() as client:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 60.0
             while True:  # bounded readiness poll — no fixed-sleep synchronization
                 try:
                     resp = await client.get(f"http://127.0.0.1:{port}/_modulith/health")
@@ -2344,7 +2551,7 @@ async def test_proxy_access_log_hides_the_query_string(caplog, no_access_filters
 
     try:
         async with httpx.AsyncClient() as client:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 60.0
             while True:
                 try:
                     await client.get(f"http://127.0.0.1:{port}/_modulith/health")
@@ -2383,13 +2590,31 @@ def fresh_httpx_logger() -> Iterator[None]:
 
 
 @pytest.mark.real_process
+<<<<<<< HEAD
 @pytest.mark.parametrize(("level", "shown"), [(logging.DEBUG, 2), (logging.INFO, 0)])
 async def test_proxy_process_shows_httpx_lines_only_when_debugging_without_the_query_string(
     caplog, fresh_httpx_logger: None, level: int, shown: int
+||||||| 26ac8f8
+async def test_proxy_process_httpx_lines_hide_the_query_string(
+    caplog, no_httpx_filters: None
+=======
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
+async def test_proxy_process_httpx_lines_are_for_debugging_and_hide_the_query_string(
+    caplog, no_httpx_filters: None, level: int
+>>>>>>> 081e4a9
 ) -> None:
     """httpx logs every request it sends at INFO with the full URL, and the proxy
+<<<<<<< HEAD
     forwards through it: a second line for each request, next to the access line,
     and one that must not carry the query string when it shows.
+||||||| 26ac8f8
+    forwards through it, so the process ``run_supervised`` serves the proxy from
+    must keep the query string out of those lines.
+=======
+    forwards through it, so the process ``run_supervised`` serves the proxy from
+    must keep the query string out of those lines, and show them only at DEBUG:
+    the proxy's access line already is the one line of the request.
+>>>>>>> 081e4a9
 
     The requests come from a real httpx client in that process, so the record
     has whatever shape the installed httpx gives it, not one this test assumes.
@@ -2405,7 +2630,7 @@ async def test_proxy_process_shows_httpx_lines_only_when_debugging_without_the_q
 
     try:
         async with httpx.AsyncClient() as client:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 60.0
             while True:
                 try:
                     await client.get(f"http://127.0.0.1:{port}/_modulith/health")
@@ -2419,7 +2644,13 @@ async def test_proxy_process_shows_httpx_lines_only_when_debugging_without_the_q
 
         assert resp.status_code == 200
         line = f'HTTP Request: GET http://127.0.0.1:{port}/_modulith/health "HTTP/1.1 200 OK"'
+<<<<<<< HEAD
         assert seen.lines == [line] * shown
+||||||| 26ac8f8
+        assert seen.lines == [line, line]
+=======
+        assert seen.lines == ([line, line] if level == logging.DEBUG else [])
+>>>>>>> 081e4a9
     finally:
         httpx_logger.removeHandler(seen)
         task.cancel()

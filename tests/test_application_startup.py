@@ -233,7 +233,7 @@ app = FastAPI(lifespan=lifespan)
             **({"pyproject.toml": f'[project]\nname = "{project}"\n'} if project else {}),
         }
     )
-    assert "detected application package 'shop'" in output, output
+    assert "INFO package=shop," in output, output
     assert output.count("charged o1") == 1, output
 
 
@@ -318,6 +318,167 @@ def test_an_installed_application_that_starts_itself(run_app: RunApp) -> None:
         }
     )
     assert output.count("charged o1") == 1, output
+
+
+_AUDIT_LIBRARY = """
+    from dataclasses import dataclass
+    from modulith import event, listener
+
+    @event
+    @dataclass(frozen=True)
+    class Audited:
+        n: int
+
+    @listener
+    def note(evt: Audited) -> None: ...
+"""
+
+# An installed application: its events in a distribution of their own, its listener
+# found by discovery only, and the first publish made by its own code.
+_INSTALLED = {
+    "site-packages/acme_contracts/__init__.py": _EVENTS,
+    "site-packages/shop/__init__.py": "",
+    "site-packages/shop/payments/__init__.py": _LISTENER.replace(
+        "shop.contracts", "acme_contracts"
+    ),
+    "site-packages/shop/orders/__init__.py": """
+        from modulith import publish_sync
+        from acme_contracts import OrderPlaced
+
+        def place():
+            publish_sync(OrderPlaced("o1"))
+    """,
+    "main.py": """
+        import sys
+        sys.path.insert(0, "site-packages")
+        from shop.orders import place
+        place()
+    """,
+}
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        {},
+        {"pyproject.toml": '[project]\nname = "acme-shop"\n'},
+        # The folder of another project, whose package is importable from there.
+        {"pyproject.toml": '[project]\nname = "tools"\n', "tools/__init__.py": ""},
+        {
+            "pyproject.toml": '[project]\nname = "tools"\n',
+            "site-packages/tools/__init__.py": "",
+        },
+        # A library with a listener of its own, imported first.
+        {
+            "site-packages/acme_audit/__init__.py": _AUDIT_LIBRARY,
+            "main.py": f"import site_first, acme_audit\n{dedent(_INSTALLED['main.py'])}",
+            "site_first.py": "import sys\nsys.path.insert(0, 'site-packages')\n",
+        },
+    ],
+)
+@pytest.mark.parametrize("contracts", ["site-packages/acme_contracts/__init__.py", "contracts.py"])
+def test_an_installed_application_whose_events_live_elsewhere(
+    run_app: RunApp, folder: dict[str, str], contracts: str
+) -> None:
+    """The package of the event has no listener; the installed code that publishes is
+    the application, whatever the folder it is started in."""
+    files = {**_INSTALLED, **folder}
+    if contracts == "contracts.py":
+        files = {name: text.replace("acme_contracts", "contracts") for name, text in files.items()}
+        files[contracts] = _EVENTS
+    assert run_app(files).strip() == "charged o1"
+
+
+@pytest.mark.parametrize("project", ["shop", None])
+@pytest.mark.parametrize("home", ["", "site-packages/"])
+def test_an_installed_library_that_publishes_for_the_application(
+    run_app: RunApp, home: str, project: str | None
+) -> None:
+    """The library calls modulith itself, but the listeners are in the application."""
+    output = run_app(
+        {
+            **{f"{home}{name}": text for name, text in _SERVED.items() if name != "main.py"},
+            "site-packages/platform_kit/__init__.py": """
+                from modulith import publish_sync
+
+                def send(event):
+                    publish_sync(event)
+            """,
+            "main.py": """
+                import sys
+                sys.path.insert(0, "site-packages")
+                from platform_kit import send
+                from shop.contracts import OrderPlaced
+                send(OrderPlaced("o1"))
+            """,
+            **({"pyproject.toml": f'[project]\nname = "{project}"\n'} if project else {}),
+        }
+    )
+    assert output.count("charged o1") == 1, output
+
+
+@pytest.mark.parametrize("project", ["my-service", None])
+@pytest.mark.parametrize("contracts", ["contracts.py", "contracts/__init__.py"])
+@pytest.mark.parametrize(
+    "publish",
+    [
+        "publish_sync(OrderPlaced('o1'))",
+        # A listener of a library is no sign that the package was right.
+        "import acme_audit; publish_sync(OrderPlaced('o1'))",
+        # What a web framework does for a background task.
+        "from fw import call; call(publish_sync, OrderPlaced('o1'))",
+    ],
+)
+def test_events_that_only_a_contracts_package_points_at_stop_the_first_publish(
+    run_app: RunApp, project: str | None, contracts: str, publish: str
+) -> None:
+    """The modules are in ``shop``, which nothing names: guessing the package of the event
+    would start without them and lose every event."""
+    output = run_app(
+        {
+            contracts: _EVENTS,
+            "shop/__init__.py": "",
+            "shop/payments/__init__.py": _LISTENER.replace("shop.contracts", "contracts"),
+            "site-packages/fw/__init__.py": "def call(func, *args): func(*args)\n",
+            "site-packages/acme_audit/__init__.py": _AUDIT_LIBRARY,
+            "main.py": f"""
+                import sys
+                sys.path.insert(0, "site-packages")
+                from modulith import publish_sync
+                from contracts import OrderPlaced
+                {publish}
+            """,
+            **({"pyproject.toml": f'[project]\nname = "{project}"\n'} if project else {}),
+        },
+        exit_code=1,
+    )
+    (error,) = (line for line in output.splitlines() if "ConfigurationError" in line)
+    assert "Could not auto-detect the application package" in error, output
+    assert "points at 'contracts'" in error, output
+    assert "[tool.modulith].package = 'myapp'" in output, output
+
+
+def test_a_script_that_publishes_an_event_nobody_listens_to_yet(run_app: RunApp) -> None:
+    """The package is right, as its other listener shows, so the script goes on."""
+    output = run_app(
+        {
+            **_SERVED,
+            "shop/contracts/__init__.py": _EVENTS
+            + """
+    @event
+    @dataclass(frozen=True)
+    class Refunded:
+        order_id: str
+""",
+            "main.py": """
+                from modulith import publish_sync
+                from shop.contracts import OrderPlaced, Refunded
+                publish_sync(Refunded("o1"))
+                publish_sync(OrderPlaced("o1"))
+            """,
+        }
+    )
+    assert output.strip() == "charged o1", output
 
 
 _ONE_FILE = """
@@ -521,6 +682,51 @@ def test_configure_in_a_module_says_where_to_put_it(run_app: RunApp) -> None:
         exit_code=1,
     )
     assert "at the top of the application package's __init__.py" in output, output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs process groups")
+@pytest.mark.parametrize("where", ["shop/__init__.py", "shop/main.py"])
+def test_an_import_that_leaves_a_process_running_does_not_hold_the_inspection_up(
+    run_app: RunApp, where: str
+) -> None:
+    """The process inherits the output of the inspection and would keep it open."""
+    output = run_app(
+        {
+            **_CONFIGURED,
+            "shop/payments/__init__.py": """
+                from fastapi import APIRouter
+
+                router = APIRouter()
+
+                @router.get("/")
+                def index() -> None: ...
+            """,
+            where: """
+                import subprocess, sys
+
+                left = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+                print("started", left.pid)
+            """,
+            "main.py": """
+                from modulith import cli
+
+                found = cli._inspect_application(
+                    "shop", app_module="shop.main:app", log_level="error",
+                    verify_warn=False, isolate=None,
+                )
+                print("found", found.modules)
+            """,
+            "running.py": """
+                import subprocess, sys
+
+                state = subprocess.run(["ps", "-o", "stat=", "-p", sys.argv[1]], capture_output=True)
+                print("running", state.stdout.strip()[:1] not in (b"", b"Z"))
+            """,
+        },
+    )
+    assert "found ['payments']" in output, output
+    pid = output.partition("started ")[2].split()[0]
+    assert "running False" in run_app({}, "running.py", pid)
 
 
 _AWAY_FROM_DISCOVERY = {

@@ -83,8 +83,9 @@ def test_runtime_logs_friendly_banner(fake_app: str, caplog) -> None:
 
     _runtime.ensure_bootstrapped()
 
-    # The banner should mention the package, the modules, and the config.
+    # The banner names the modules, the package and the config, once each.
     messages = [record.message for record in caplog.records]
+<<<<<<< HEAD
     full_log = "\n".join(messages)
     assert "fakeapp" in full_log
     assert "orders" in full_log
@@ -92,6 +93,20 @@ def test_runtime_logs_friendly_banner(fake_app: str, caplog) -> None:
     assert "outbox=memory" in full_log
     # Logged before the server answers, so it does not say "ready".
     assert messages[-1] == "bootstrapped"
+||||||| 26ac8f8
+    full_log = "\n".join(messages)
+    assert "fakeapp" in full_log
+    assert "orders" in full_log
+    assert "inventory" in full_log
+    assert "outbox=memory" in full_log
+    assert "ready" in full_log
+=======
+    assert messages[:2] == [
+        "discovered 2 module(s): inventory, orders",
+        "package=fakeapp, outbox=memory, broker=memory, topology=single",
+    ]
+    assert len(messages) == 3 and messages[2].startswith("outbox disabled: "), messages
+>>>>>>> 081e4a9
 
 
 def test_configure_after_bootstrap_raises(fake_app: str) -> None:

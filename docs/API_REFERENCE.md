@@ -184,9 +184,8 @@ Detection strategy:
      a different thread (e.g. FastAPI's main-thread loop while a sync view
      runs in Starlette's threadpool) is invisible here and falls through
      to case 2 — exactly what those callers need.
-  2. Called from inside a dispatch — a *sync listener* (itself running in
-     the daemon loop's executor), or sync code an async listener runs with
-     ``asyncio.to_thread``: dispatch on a fresh short-lived thread + loop.
+  2. Called from inside a *sync listener* (itself running in the daemon
+     loop's executor): dispatch on a fresh short-lived thread + loop.
      Nested dispatches must not compete for the same bounded executor
      that is running their caller — with a shared pool, N concurrent
      outer listeners each blocking on a nested publish_sync() exhaust the
@@ -194,7 +193,9 @@ Detection strategy:
      ``timeout=None``).
   3. Otherwise (no loop in this thread): dispatch on the persistent
      daemon-thread loop from _get_or_create_loop() and block on the
-     result. Covers plain scripts AND threadpool sync views. A process
+     result. Covers plain scripts, threadpool sync views, and sync code an
+     async listener runs with ``asyncio.to_thread``, so the async listeners
+     of all of these share one loop and can share one async client. A process
      created with ``os.fork()`` after the first call starts a loop of its
      own, so publish_sync() also works in the child.
 

@@ -267,8 +267,8 @@ def test_the_pods_of_a_generated_manifest_deliver_through_the_outbox(
 ) -> None:
     """Each Deployment's own command, with the environment the manifest gives it and no more.
 
-    The deployment is configured by environment variables where the manifest is
-    generated, so whatever the manifest left out would be missing in the pods.
+    The pods read the outbox from their Secret, and the manifest is generated where
+    the same variables are set, so whatever neither of them carries would be missing.
     """
     modules = {
         "orders": _ORDERS + _listens_to("OrderPlaced", "OrderNoted", "Recounted"),
@@ -279,7 +279,10 @@ def test_the_pods_of_a_generated_manifest_deliver_through_the_outbox(
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("MODULITH_", "REDIS_"))}
     secrets = {
         "shopapp-broker": {"url": redis_env["MODULITH_BROKER_URL"]},
-        "shopapp-env": {"MODULITH_OUTBOX_URL": f"sqlite+aiosqlite:///{database}"},
+        "shopapp-env": {
+            "MODULITH_OUTBOX": "postgres",
+            "MODULITH_OUTBOX_URL": f"sqlite+aiosqlite:///{database}",
+        },
     }
 
     def modulith_command(*arguments: str) -> str:
@@ -290,7 +293,6 @@ def test_the_pods_of_a_generated_manifest_deliver_through_the_outbox(
                 **clean,
                 **redis_env,
                 **secrets["shopapp-env"],
-                "MODULITH_OUTBOX": "postgres",
                 "MODULITH_PACKAGE": "shopapp",
                 "PYTHONPATH": f"{platform}{os.pathsep}{_REPO_ROOT}",
             },

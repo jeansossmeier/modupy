@@ -849,26 +849,51 @@ def test_listener_rejects_a_signature_the_event_alone_cannot_call(
     assert "handler" in str(excinfo.value)
 
 
+def _injecting(func: Callable[..., Any], *, shows_signature: bool) -> Callable[..., Any]:
+    @functools.wraps(func)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return await func(*args, repo="repo", **kwargs)
+
+    if shows_signature:
+        wrapper.__signature__ = inspect.signature(func)  # type: ignore[attr-defined]
+    return wrapper
+
+
 @pytest.mark.asyncio
-async def test_a_wrapper_that_supplies_the_other_arguments_is_a_listener() -> None:
+@pytest.mark.parametrize("shows_signature", [False, True])
+@pytest.mark.parametrize("bind", [lambda f: f, functools.partial])
+async def test_a_wrapper_that_supplies_the_other_arguments_is_a_listener(
+    shows_signature: bool, bind: Callable[[Callable[..., Any]], Callable[..., Any]]
+) -> None:
     """What counts is the function that is called, not the one it wraps."""
     seen: list[tuple[E, str]] = []
 
-    def inject(func: Callable[..., Any]) -> Callable[..., Any]:
-        @functools.wraps(func)
-        async def wrapper(*args: Any, **kwargs: Any) -> Any:
-            return await func(*args, repo="repo", **kwargs)
-
-        return wrapper
-
-    @listener
-    @inject
     async def handler(evt: E, repo: str) -> None:
         seen.append((evt, repo))
 
+    class Handlers:
+        async def on_event(self, evt: E, repo: str) -> None:
+            seen.append((evt, repo))
+
+        on_event = _injecting(on_event, shows_signature=shows_signature)
+
+    listener(bind(_injecting(handler, shows_signature=shows_signature)))
+    listener(bind(Handlers().on_event))
+
     await publish(E())
 
-    assert seen == [(E(), "repo")]
+    assert seen == [(E(), "repo")] * 2
+
+
+def test_a_signature_set_by_hand_does_not_hide_a_missing_argument() -> None:
+    async def handler(evt: E, repo: str) -> None: ...
+
+    handler.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        [inspect.Parameter("evt", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=E)]
+    )
+
+    with pytest.raises(TypeError, match="missing a required argument: 'repo'"):
+        listener(handler)
 
 
 def test_listener_on_a_method_in_a_class_body_asks_for_an_instance() -> None:

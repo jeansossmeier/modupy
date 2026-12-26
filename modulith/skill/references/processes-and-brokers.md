@@ -39,6 +39,7 @@ Module code, events and listeners are the same in both. Keep `main.py` mounting 
 ```bash
 $ modulith run myapp.main:app --topology processes
 modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payments:9003], reverse proxy on http://0.0.0.0:8000
+INFO:  ready on http://127.0.0.1:8000 after 2.4s: every worker answers
 ```
 
 - `topology = "processes"` under `[tool.modulith]` (or `MODULITH_TOPOLOGY=processes`) makes it the default, so the flag can be dropped.
@@ -61,6 +62,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 - **The proxy** forwards `/<module>/...` unchanged to that module's worker and spreads requests across its replicas. Any other path answers `404 {"detail":"no worker route for '/docs'"}`. It forwards HTTP only, not WebSockets, and refuses a request body over 10 MiB with 413 (`MODULITH_PROXY_MAX_BODY_BYTES` raises the cap). It passes the client's `Host` on, so `request.url_for(...)` and redirects carry the public address. It is one process: more workers do not help once it uses a whole core.
 >>>>>>> 26ac8f8
 - **API docs** are per module, on the public port: `/<module>/docs`, `/<module>/redoc`, `/<module>/openapi.json`. `/docs` is a 404.
+<<<<<<< HEAD
 - **Crashes:** the supervisor restarts a crashed worker after 1, 2, 4, 8, then 16 seconds (`worker orders exited with code 1; restarting in 2.0s`). After six crashes in a row it stops: `worker orders crashed 6 times in a row with no healthy run in between (last exit code 1) — giving up; not respawning.` A run of 60 seconds resets the count. Meanwhile the proxy answers `502 {"detail":"backend unreachable"}` for that module.
 <<<<<<< HEAD
 - **Logs:** the supervisor prints every worker line with its level and the worker's name in front: `ERROR:  [orders] ERROR:    myapp.orders: ...`. `--log-level` applies to your modules' own loggers too. `INFO:  ready, every worker is up: http://0.0.0.0:8000` comes last, once every worker answers.
@@ -71,6 +73,15 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 =======
 - **Logs:** the supervisor prints every worker line with the worker's name in front, such as `[orders]`.
 - **Stop:** Ctrl-C or SIGTERM to the main process stops the proxy, which finishes the requests in flight, then every worker; a worker still alive after 30 seconds is killed. A second Ctrl-C kills everything at once. Under systemd set `KillMode=mixed`, or the workers get the SIGTERM too and leave before the proxy is done.
+||||||| 26ac8f8
+- **Crashes:** the supervisor restarts a crashed worker after 1, 2, 4, 8, then 16 seconds (`worker orders exited with code 1; restarting in 2.0s`). After six crashes in a row it stops: `worker orders crashed 6 times in a row with no healthy run in between (last exit code 1) — giving up; not respawning.` A run of 60 seconds resets the count. Meanwhile the proxy answers `502 {"detail":"backend unreachable"}` for that module.
+- **Logs:** the supervisor prints every worker line with the worker's name in front, such as `[orders]`.
+- **Stop:** Ctrl-C or SIGTERM to the main process stops the proxy, which finishes the requests in flight, then every worker; a worker still alive after 30 seconds is killed. A second Ctrl-C kills everything at once. Under systemd set `KillMode=mixed`, or the workers get the SIGTERM too and leave before the proxy is done.
+=======
+- **Crashes:** the supervisor restarts a crashed worker after 1, 2, 4, 8, then 16 seconds (`worker orders exited with code 1; restarting in 2.0s`). After six crashes in a row it stops: `worker orders crashed 6 times in a row with no healthy run in between (last exit code 1) — giving up; not respawning.` A run of 60 seconds resets the count. While a worker starts, or restarts after a first crash, a request for it waits up to 10 seconds and then gets `503` with `Retry-After` and `module 'orders' is still starting`; from the second crash in a row on, the proxy answers `502 {"detail":"backend unreachable"}` at once.
+- **Logs:** the supervisor prints every worker line with the worker's name in front, such as `[orders]`, and one line per request with the worker that answered at its end. `ready on ...` says every worker answers, `still starting after 10s: orders` names the slow ones, and `worker orders answers again, 3.1s after it exited` ends a restart.
+- **Stop:** Ctrl-C or SIGTERM to the main process stops the proxy, which finishes the requests in flight, then every worker; a worker still alive after 30 seconds is killed. A process a worker started ends once the worker is gone (Linux and macOS), also after a crash, unless it was started with `start_new_session=True`. A second Ctrl-C kills everything at once. Under systemd set `KillMode=mixed`, or the workers get the SIGTERM too and leave before the proxy is done.
+>>>>>>> 081e4a9
 - **A worker port already in use** when it starts logs `worker orders: port 9002 is already in use, ...`; the other modules still start. Free the port, or move the range with `--worker-port-base`.
 >>>>>>> 26ac8f8
 
@@ -183,7 +194,7 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
 2. **An event the publishing module also listens to stays in that process, unless it is marked `@externalized`.** Without the mark, the other modules' listeners never run and nothing warns.
 =======
 1. **An event another process listens to goes to the broker automatically**, whether or not the publishing module listens to it too. `orders` publishes `OrderCreated`; `payments` and `inventory` listen; nothing to mark. The publishing module's own listeners run once only.
-2. **An event only the publishing worker listens to stays in memory.** `modulith run` knows every module's listeners, and each worker asks the broker for subscribers outside the application (such as an extracted service) every 5 seconds. A worker started without `modulith run` (by hand, from a Kubernetes manifest, an extracted service) cannot know who else listens, so it sends every event.
+2. **An event only the publishing worker listens to stays in memory.** `modulith run` knows every module's listeners, and each worker asks the broker for subscribers outside the application (such as an extracted service) every 5 seconds. A worker started without `modulith run` (by hand, from a Kubernetes manifest, an extracted service) cannot know who else listens, so it sends every event, and a `publish()` outside a transaction then fails while the broker is down. Set `MODULITH_REMOTE_EVENT_TYPES` on it to the events that others listen to, or to an empty string, to keep the rest in the process.
 
    `@externalized` sends an event whoever listens, and `target=` names its destination. In one process it does nothing:
 >>>>>>> 26ac8f8
@@ -211,8 +222,14 @@ modulith → process topology: 2 worker(s) [inventory,orders:9001, payments:9002
 =======
 4. **Events travel as JSON.** Fields may be `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, a nested dataclass, a `list`, `tuple`, `set`, `frozenset` or `dict` of those. Anything else makes `publish()` raise `TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form.` A payload over `max_payload_bytes` (16 MiB) is refused with a `ConfigurationError`.
 5. **Delivery is asynchronous and at least once.** `publish()` returns once the broker has the event, before any other module handled it, so a read right after a write can find the old state. Listeners must be safe to run twice. Events are not ordered: a worker runs up to `dispatch_concurrency` listeners at once (10), and a retry runs after later events.
+<<<<<<< HEAD
 >>>>>>> 26ac8f8
 6. **Without the outbox, the send happens inside `publish()`**, and a broker failure raises in your caller. With the outbox and a bound session, the send is saved with your data and made after the commit ([outbox.md](outbox.md)).
+||||||| 26ac8f8
+6. **Without the outbox, the send happens inside `publish()`**, and a broker failure raises in your caller. With the outbox and a bound session, the send is saved with your data and made after the commit ([outbox.md](outbox.md)).
+=======
+6. **Without the outbox, the send happens inside `publish()`**, and a broker failure raises in your caller. With the outbox, inside `transaction()`, the send is saved with your data and made after the commit ([outbox.md](outbox.md)).
+>>>>>>> 081e4a9
 7. **A direct call into another module runs in the caller's process.** If `payments` imports and calls `orders.is_fulfilled()`, it runs against the `payments` worker's own copy of `orders`' memory. Read shared state from the database, or react to events.
 
 ## Brokers
@@ -280,6 +297,7 @@ What the supervisor's output shows:
 
 ```text
 <<<<<<< HEAD
+<<<<<<< HEAD
 ERROR:  [inventory] ERROR:    modulith: listener reserve failed for OrderCreated: RuntimeError: warehouse offline
 WARNING:  [inventory] WARNING:  modulith.adapters.shm: dispatch failed for cold:1:1 (attempt 1) -- warehouse offline
 ERROR:  [inventory] ERROR:    modulith.adapters.shm: delivery cold:1:5 of myapp.contracts.events.OrderCreated on myapp.contracts.events.OrderCreated for group modulith-inventory dead-lettered after 5 attempt(s): warehouse offline
@@ -290,11 +308,18 @@ WARNING:  [inventory] delivery cold:1:5 of myapp.contracts.events.OrderCreated o
 =======
 ERROR:  [inventory] listener myapp.inventory.reserve failed for OrderCreated: RuntimeError: warehouse offline
 WARNING:  [inventory] dispatch failed for cold:1:1 (attempt 1 of 5) -- RuntimeError: warehouse offline
+||||||| 26ac8f8
+ERROR:  [inventory] listener myapp.inventory.reserve failed for OrderCreated: RuntimeError: warehouse offline
+WARNING:  [inventory] dispatch failed for cold:1:1 (attempt 1 of 5) -- RuntimeError: warehouse offline
+=======
+ERROR:  [inventory] listener myapp.inventory.reserve failed for OrderCreated (attempt 1 of 5, next try in 50 ms): RuntimeError: warehouse offline
+ERROR:  [inventory] listener myapp.inventory.reserve failed for OrderCreated (attempt 5 of 5, the last one): RuntimeError: warehouse offline
+>>>>>>> 081e4a9
 ERROR:  [inventory] delivery cold:1:5 of myapp.contracts.events.OrderCreated on myapp.contracts.events.OrderCreated for group modulith-inventory dead-lettered after 5 attempt(s): RuntimeError: warehouse offline. Fix the cause, then run `modulith broker dead-letter --retry-all`.
 >>>>>>> 26ac8f8
 ```
 
-The first failed attempt also prints the listener's traceback; the retries do not repeat it.
+There is one such line per attempt. The first one also prints the listener's traceback; the retries do not repeat it.
 
 ```bash
 $ modulith broker dead-letter
@@ -371,6 +396,6 @@ The proxy serves three endpoints on the public port:
 | Probing `/health` on port 8000 | the proxy answers 404 for it | `/_modulith/live` and `/_modulith/health` |
 | Running `shm`, or `database` on SQLite, across machines or pods | each host has its own file; events never arrive | PostgreSQL, MySQL or Redis |
 | Expecting `modulith broker dead-letter --retry-all` to run the listeners | it only re-queues; the workers must be running | start the workers, then check `modulith broker dead-letter` again |
-| Editing `pyproject.toml` or a template under `modulith dev --topology processes` and waiting for a reload | only a changed `.py` file restarts the workers | restart the command |
+| Editing `pyproject.toml` or a template under `modulith dev myapp.main:app --topology processes` and waiting for a reload | only a changed `.py` file restarts the workers | restart the command |
 
 Further reading: [Process-Per-Module Topology](https://github.com/jeansossmeier/modupy/blob/main/docs/DEPLOYMENT.md#process-per-module-topology) and [ARCHITECTURE.md sections 8 and 10](https://github.com/jeansossmeier/modupy/blob/main/docs/ARCHITECTURE.md#8-cross-process-delivery).

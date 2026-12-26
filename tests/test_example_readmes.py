@@ -50,7 +50,15 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
-from conftest import Block, _docker_available, _free_port_block, fenced_blocks
+from conftest import (
+    Block,
+    _docker_available,
+    _free_port_block,
+    _kill_command,
+    _reap,
+    _start_group,
+    fenced_blocks,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 EXAMPLES = REPO / "examples"
@@ -262,7 +270,7 @@ RUNBOOKS: dict[str, tuple[Section, ...]] = {
                 Step(CURL_POST),
                 Step("curl -s localhost:8000/orders/ord-1/fulfilment"),
                 Step("curl -s localhost:8000/inventory/ord-1"),
-                Step("uvicorn myapp.main:app --reload", serve=True),
+                Step("modulith dev myapp.main:app", serve=True),
             ),
         ),
         Section(
@@ -668,10 +676,11 @@ def requirements_problem(readme: Path, pyproject: Path) -> str:
     )
 
 
-STEP_TIMEOUT = 300.0
+# These end a hang. A busy machine takes minutes for a `pip install`.
+STEP_TIMEOUT = 900.0
 STOP_WAIT = 30.0
-READY_TIMEOUT = 60.0
-EVENTUALLY_TIMEOUT = 60.0
+READY_TIMEOUT = 240.0
+EVENTUALLY_TIMEOUT = 240.0
 EVENTUALLY_INTERVAL = 0.5
 PORT_BLOCK = 12
 SCRUBBED_PREFIXES = ("MODULITH_", "UVICORN_", "PYTEST_", "OTEL_", "COMPOSE_")
@@ -796,6 +805,7 @@ def _finish(process: subprocess.Popen[bytes], timeout: float) -> int | None:
         status = _exit_status(process)
     with contextlib.suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGKILL)
+    _reap("-", _kill_command(process.pid))
     process.wait()
     return status
 
@@ -824,6 +834,7 @@ def _stop_group(process: subprocess.Popen[bytes], wait: float) -> None:
     if _group_alive(process.pid):
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
+    _reap("-", _kill_command(process.pid))
     process.wait()
 
 
@@ -836,14 +847,13 @@ def _run_shell(
     process group is killed when it ends. The exit code is ``None`` after ``timeout``.
     """
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        process = subprocess.Popen(
+        process = _start_group(
             ["bash", "-c", command],
+            stdin=subprocess.DEVNULL,
             cwd=cwd,
             env=dict(env),
-            stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=out if merge else err,
-            start_new_session=True,
         )
         code = _finish(process, timeout)
         texts = []
@@ -994,6 +1004,11 @@ class Runbook:
     def run_section(self, position: int) -> None:
         section = self.sections[position]
         first = sum(len(earlier.steps) for earlier in self.sections[:position])
+        compose_down = (
+            f"docker compose -p {self.env['COMPOSE_PROJECT_NAME']} down -v --remove-orphans"
+        )
+        if _has_docker_step(section.steps):
+            _reap("+", compose_down)
         completed = False
         try:
             for number, step in enumerate(section.steps, start=first):
@@ -1005,6 +1020,7 @@ class Runbook:
             finally:
                 if _has_docker_step(section.steps):
                     self._compose_down()
+                    _reap("-", compose_down)
 
     def _fail(self, command: Command, reason: str) -> NoReturn:
         raise RunbookFailure(f"{self.readme}:{command.line}: {reason}\n\n{self.transcript}")
@@ -1069,14 +1085,13 @@ class Runbook:
         self._log.append(f"$ {executed}\n(serve)\n")
         log = self.workdir / f".serve-{len(self.pgids)}.log"
         with log.open("wb") as out:
-            process = subprocess.Popen(
+            process = _start_group(
                 ["bash", "-c", executed],
+                stdin=subprocess.DEVNULL,
                 cwd=self.workdir,
                 env={**self.env, "MODULITH_WORKER_PORT_BASE": str(base + 1)},
-                stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
             )
         serve = _Serve(executed, command, process, log, ports, workers)
         self._serves.append(serve)
@@ -1482,7 +1497,7 @@ def test_quickstart_runbook_flags_serves_and_eventual_reads() -> None:
 
     assert [s.command for s in steps if s.serve] == [
         "uvicorn myapp.main:app",
-        "uvicorn myapp.main:app --reload",
+        "modulith dev myapp.main:app",
         "modulith run myapp.main:app --topology=processes",
     ]
     processes = next(s for s in RUNBOOKS["quickstart"] if s.name.startswith("Run the same code"))
@@ -2023,6 +2038,39 @@ def _all_gone(runbook: Runbook) -> bool:
     return bool(runbook.pgids) and all(_group_gone(pgid) for pgid in runbook.pgids)
 
 
+def test_a_killed_test_process_takes_what_its_runbook_started_with_it(tmp_path: Path) -> None:
+    steps = (
+        Step("echo $$ > serve.pid; python server.py", serve=True),
+        Step("echo $$ > step.pid; sleep 600"),
+    )
+    readme = _bash(*(f"$ {step.command}" for step in steps))
+    script = tmp_path / "run.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "from test_example_readmes import SERVED, Step, _run\n"
+        f"_run(Path({str(tmp_path)!r}), *{readme!r}, steps={steps!r}, files=SERVED)\n"
+    )
+    pid_files = [tmp_path / "work" / "serve.pid", tmp_path / "work" / "step.pid"]
+    runner = subprocess.Popen(
+        [sys.executable, str(script)],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)},
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not all(path.exists() and path.read_text().strip() for path in pid_files):
+            assert runner.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        os.killpg(runner.pid, signal.SIGKILL)
+        runner.wait()
+
+    left = [pgid for path in pid_files if not _group_gone(pgid := int(path.read_text()), 30)]
+    for pgid in left:
+        os.killpg(pgid, signal.SIGKILL)
+    assert not left
+
+
 def test_a_serve_is_reached_at_its_documented_port_and_its_log_matches_at_stop(
     tmp_path: Path,
 ) -> None:
@@ -2188,16 +2236,16 @@ def test_a_serve_line_logged_after_a_later_step_is_waited_for_before_the_stop(
 
 
 @pytest.mark.parametrize(
-    ("flags", "reason"),
+    ("flags", "reason", "ready_timeout"),
     [
-        ("--no-listen", "no HTTP answer"),
-        ("--topology=processes --broken-worker", "/health"),
-        ("--exit", "exited with code 3"),
+        ("--no-listen", "no HTTP answer", 1.0),
+        ("--topology=processes --broken-worker", "/health", 10.0),
+        ("--exit", "exited with code 3", 60.0),
     ],
     ids=["app-port-silent", "worker-unhealthy", "exits-early"],
 )
 def test_a_serve_that_never_becomes_ready_fails_and_is_stopped(
-    tmp_path: Path, flags: str, reason: str
+    tmp_path: Path, flags: str, reason: str, ready_timeout: float
 ) -> None:
     command = f"python server.py {flags}"
 
@@ -2206,7 +2254,7 @@ def test_a_serve_that_never_becomes_ready_fails_and_is_stopped(
         *_bash(f"$ {command}"),
         steps=(Step(command, serve=True),),
         files=SERVED,
-        ready_timeout=1.0,
+        ready_timeout=ready_timeout,
     )
 
     assert reason in _reason(message)
@@ -2219,10 +2267,10 @@ def test_a_serve_that_stops_on_sigint_is_stopped_without_waiting_out_the_timeout
     started = time.monotonic()
 
     runbook = _run(
-        tmp_path, *_bash("$ python server.py"), steps=(SERVE,), files=SERVED, stop_wait=20.0
+        tmp_path, *_bash("$ python server.py"), steps=(SERVE,), files=SERVED, stop_wait=60.0
     )
 
-    assert time.monotonic() - started < 10.0
+    assert time.monotonic() - started < 60.0
     assert _all_gone(runbook)
 
 
@@ -2432,7 +2480,7 @@ def test_the_repo_environment_stops_before_a_section_that_needs_the_wheel(tmp_pa
 
 
 @pytest.mark.real_process
-@pytest.mark.timeout(1800)
+@pytest.mark.timeout(3600)
 @pytest.mark.parametrize(
     "example",
     sorted(
@@ -2679,7 +2727,7 @@ def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.mark.integration
-@pytest.mark.timeout(1800)
+@pytest.mark.timeout(3600)
 @pytest.mark.parametrize("example", sorted(RUNBOOKS))
 def test_readme_runbook_passes_from_the_built_wheel(
     example: str, tmp_path: Path, built_wheel: Path

@@ -24,7 +24,7 @@ from modulith.extract import _render_dockerfile
 from modulith.k8s import render_manifests
 from modulith.supervisor import WorkerSpec, _serve_uvicorn
 
-from conftest import _free_port
+from conftest import _end_group, _free_port, _start_group
 
 # The idle timeouts of the load balancers people put in front, in seconds.
 _AWS = _NGINX = 60
@@ -139,13 +139,12 @@ def test_ctrl_c_ends_dev_while_a_browser_keeps_a_stream_open(tmp_path) -> None:
     port = _free_port()
     env = {name: value for name, value in os.environ.items() if not name.startswith("UVICORN_")}
     with open(tmp_path / "log", "w") as log:
-        server = subprocess.Popen(
+        server = _start_group(
             [sys.executable, "-m", "modulith", "dev", "streaming:app", "--port", str(port)],
             cwd=tmp_path,
             env={**env, "MODULITH_AUTO_DISCOVER": "false"},
             stdout=log,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
         )
     try:
         deadline = time.monotonic() + 60
@@ -163,6 +162,4 @@ def test_ctrl_c_ends_dev_while_a_browser_keeps_a_stream_open(tmp_path) -> None:
             os.killpg(server.pid, signal.SIGINT)
             server.wait(timeout=25)
     finally:
-        if server.poll() is None:
-            os.killpg(server.pid, signal.SIGKILL)
-            server.wait()
+        _end_group(server)

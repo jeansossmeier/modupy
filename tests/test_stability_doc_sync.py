@@ -16,7 +16,8 @@ Hand-written prose makes claims nothing recomputes:
 - ``SPEC.md`` Part XVI inventories, by hand, every file the wheel ships under
   ``modulith/``. A data file or a migration directory is as easy to leave out
   as a module, so the shipped set is asked of the build backend and every file
-  in it must be named.
+  in it must be named. The module map that closes ``docs/ARCHITECTURE.md`` is
+  the same list for a contributor, of the Python modules only.
 
 ``docs/API_REFERENCE.md`` has an equivalent generator-backed guard
 (tests/test_api_reference_sync.py); these are the same protection for the
@@ -41,6 +42,7 @@ import modulith
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STABILITY_DOC = REPO_ROOT / "docs" / "STABILITY.md"
 SPEC_DOC = REPO_ROOT / "SPEC.md"
+ARCHITECTURE_DOC = REPO_ROOT / "docs" / "ARCHITECTURE.md"
 
 
 def test_every_public_export_is_named_in_stability_doc() -> None:
@@ -57,6 +59,14 @@ def test_every_public_export_is_named_in_stability_doc() -> None:
         "so its stability guarantee does not visibly cover them: "
         f"{missing}"
     )
+
+
+def test_stability_doc_promises_every_verifier_rule_name() -> None:
+    from modulith.builtin.verifier import RULE_NAMES
+
+    named = set(re.findall(r"`([a-z-]+)`", STABILITY_DOC.read_text(encoding="utf-8")))
+
+    assert named >= RULE_NAMES, f"docs/STABILITY.md leaves out {sorted(RULE_NAMES - named)}"
 
 
 # ---------------------------------------------------------------------------
@@ -350,3 +360,18 @@ def test_spec_file_inventory_calls_no_package_with_an_init_a_namespace_package()
         "SPEC.md Part XVI calls these directories namespace packages, but each ships an "
         "__init__.py and so is a regular package: " + ", ".join(mislabelled)
     )
+
+
+def test_architecture_module_map_names_every_module() -> None:
+    module_map = ARCHITECTURE_DOC.read_text(encoding="utf-8").partition("\n## Module map")[2]
+    tokens = [token.removeprefix("modulith/") for token in re.findall(r"`([^`]+)`", module_map)]
+
+    missing = [
+        path
+        for path in _shipped_package_files()
+        if path.endswith(".py")
+        and not path.endswith("/__init__.py")
+        and not any(_names_file(token, path.removeprefix("modulith/")) for token in tokens)
+    ]
+
+    assert not missing, "the module map of docs/ARCHITECTURE.md leaves out " + ", ".join(missing)

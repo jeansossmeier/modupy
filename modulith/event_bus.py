@@ -18,14 +18,17 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import threading
 from collections import defaultdict
 from collections.abc import Callable
+from types import TracebackType
 from typing import Any
 
 from ._error_text import error_text
 
 logger = logging.getLogger(__name__)
+_PACKAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "")
 
 
 def _require_async_handler(event_type: type, handler: Callable[..., Any]) -> None:
@@ -72,21 +75,47 @@ async def invoke_listener(handler: Callable[..., Any], event: Any) -> None:
         ) from exc
 
 
+def listener_exc_info(
+    exc: BaseException,
+) -> tuple[type[BaseException], BaseException, TracebackType | None]:
+    """``exc`` for ``exc_info``, its traceback without the modulith frames that called the listener."""
+    traceback = exc.__traceback__
+    while traceback is not None and traceback.tb_frame.f_code.co_filename.startswith(_PACKAGE_DIR):
+        traceback = traceback.tb_next
+    return type(exc), exc, traceback or exc.__traceback__
+
+
+def attempt_note(attempt: int, max_attempts: int, next_try: str | None) -> str:
+    """Where a failed delivery stands: ``attempt 1 of 5, next try in 50 ms``."""
+    if attempt >= max_attempts:
+        next_try = "the last one"
+    return f"attempt {attempt} of {max_attempts}" + (f", {next_try}" if next_try else "")
+
+
+def wait_text(seconds: float) -> str:
+    return f"{seconds * 1000:.0f} ms" if seconds < 1 else f"{seconds:.0f} s"
+
+
 def log_listener_failure(
     log: logging.Logger,
     handler: Callable[..., Any],
     event: Any,
     exc: BaseException,
     *,
+    attempt: str = "",
     traceback: bool = True,
 ) -> None:
-    """Log one failed listener with the type and traceback ``str(exc)`` leaves out."""
+    """Log one failed listener with the type and traceback ``str(exc)`` leaves out.
+
+    ``attempt`` is the ``attempt_note`` of a delivery that is tried again.
+    """
     log.error(
-        "listener %s failed for %s: %s",
+        "listener %s failed for %s%s: %s",
         _listener_name(handler),
         type(event).__name__,
+        f" ({attempt})" if attempt else "",
         error_text(exc),
-        exc_info=exc if traceback else None,
+        exc_info=listener_exc_info(exc) if traceback else None,
     )
 
 

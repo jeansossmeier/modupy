@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from typing import Any, Protocol
 
 from .._error_text import error_text, is_store_error
+from ..event_bus import attempt_note, listener_exc_info, log_listener_failure, wait_text
 
 # The last_error a claim records on a delivery it charged because the claim
 # that last ran it lapsed mid-dispatch: the consumer died or wedged in the
@@ -36,6 +38,39 @@ def log_dead_letter(
         attempts,
         reason,
     )
+
+
+def log_failed_attempt(
+    logger: logging.Logger,
+    *,
+    event: Any,
+    failures: list[tuple[Callable[..., Any], BaseException]],
+    error: BaseException,
+    row_id: str,
+    attempt: int | None,
+    max_attempts: int,
+    retry_in_s: float | None,
+) -> None:
+    """Report a failed delivery attempt in the one wording every broker logs: a line
+    for each failed listener, with the traceback on the first attempt only, since a
+    retry fails at the same place.
+
+    ``failures`` is empty when no listener was at fault, such as a failing hook.
+    ``attempt`` is None when the broker could not say which one it was.
+    """
+    next_try = None if retry_in_s is None else f"next try in {wait_text(retry_in_s)}"
+    note = attempt_note(attempt, max_attempts, next_try) if attempt else "attempt unknown"
+    first = attempt is None or attempt == 1
+    for handler, exc in failures:
+        log_listener_failure(logger, handler, event, exc, attempt=note, traceback=first)
+    if not failures:
+        logger.warning(
+            "dispatch failed for %s (%s) -- %s",
+            row_id,
+            note,
+            error_text(error),
+            exc_info=listener_exc_info(error) if first else None,
+        )
 
 
 def log_charged_reclaim(

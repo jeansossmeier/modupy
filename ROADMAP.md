@@ -49,7 +49,7 @@ The minimum scope where modupy provides value over "FastAPI plus folders."
 - [x] `tests/test_manifest.py` — declared-vs-registered checks
 
 ### Boundary verifier (core feature)
-- [x] `modulith/builtin/verifier.py` — AST walker, the six default rules
+- [x] `modulith/builtin/verifier.py` — AST walker, the default rules
 - [x] Cycle detection
 - [x] `tests/test_verifier.py` — each rule, cycle detection
 

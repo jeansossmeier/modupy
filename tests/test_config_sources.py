@@ -301,6 +301,11 @@ def test_an_unknown_key_is_answered_before_the_long_list(tmp_path: Path) -> None
         ("MODULITH_TOPOLGY", "{near} 'MODULITH_TOPOLOGY'?"),
         ("MODULITH_STRICT_BOUNDARY", "{near} 'MODULITH_STRICT_BOUNDARIES'?"),
         ("MODULITH_BROKR", "{near} 'MODULITH_BROKER'?"),
+        ("MODULITH_OUTBOX_ULR", "{near} 'MODULITH_OUTBOX_URL'?"),
+        (
+            "MODULITH_OUTBOX_DSN",
+            "modupy reads no such variable. It reads MODULITH_OUTBOX and MODULITH_OUTBOX_URL.",
+        ),
         (
             "MODULITH_OWN_PROCESS",
             "set own_process under [tool.modulith] in pyproject.toml; no variable is read for it.",

@@ -15,7 +15,13 @@ schema drift reports is tested in test_event_schemas.py.
 from __future__ import annotations
 
 import asyncio
+<<<<<<< HEAD
 import logging
+||||||| 26ac8f8
+=======
+import subprocess
+import sys
+>>>>>>> 081e4a9
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -232,12 +238,13 @@ def test_a_check_raising_an_os_error_keeps_the_file_name_in_its_summary(
     configure(package="fakeapp")
 
     def _raise(_rt: object) -> None:
-        raise PermissionError(13, "Permission denied", ".modulith-schemas.json")
+        raise PermissionError(13, "Permission denied", ".modulith-event-schemas.json")
 
     monkeypatch.setattr("modulith.doctor._check_actuator_token", _raise)
 
     check = _check(run_doctor(), "actuator token")
 
+<<<<<<< HEAD
     raised_at = f"{__file__}:{_raise.__code__.co_firstlineno + 1}"
     assert check.summary == (
         "check raised: PermissionError: [Errno 13] Permission denied: "
@@ -301,6 +308,14 @@ def test_a_check_s_error_names_where_it_was_raised_and_debug_logging_shows_its_t
     assert line in verbose.stdout, verbose.stdout
     logged = [r for r in caplog.records if r.name == "modulith.doctor" and r.exc_info]
     assert [r.levelno for r in logged] == [logging.DEBUG], logged
+||||||| 26ac8f8
+    assert check.summary == "check raised: [Errno 13] Permission denied: '.modulith-schemas.json'"
+=======
+    assert (
+        check.summary
+        == "check raised: [Errno 13] Permission denied: '.modulith-event-schemas.json'"
+    )
+>>>>>>> 081e4a9
 
 
 def test_boundary_health_honors_disabled_rules_for_a_plugin_rule(make_fake_app) -> None:
@@ -550,7 +565,38 @@ def test_listener_registration_ok_when_manifest_matches(make_fake_app) -> None:
 
     check = _check(report, "listener registration")
     assert check.status == "ok"
-    assert "1 declared listener" in check.summary
+    assert check.summary == "1 listener(s) registered, 1 of them declared in a manifest"
+
+
+def test_listener_registration_does_not_count_what_a_manifest_leaves_out(make_fake_app) -> None:
+    make_fake_app(
+        {
+            "orders": """
+                from dataclasses import dataclass
+                from modulith import event, listener
+
+                @event
+                @dataclass(frozen=True)
+                class OrderPlaced:
+                    order_id: str
+
+                @listener
+                async def on_order_placed(evt: OrderPlaced) -> None:
+                    pass
+            """
+        },
+        extra_files={
+            "orders/_manifest.py": """
+                from modulith.manifest import declare_module
+                declare_module(owns_tables=["orders"])
+            """
+        },
+    )
+    configure(package="fakeapp")
+
+    check = _check(run_doctor(), "listener registration")
+
+    assert (check.status, check.summary) == ("ok", "1 listener(s) registered")
 
 
 def test_listener_registration_error_when_declared_listener_missing(make_fake_app) -> None:
@@ -874,6 +920,65 @@ def test_doctor_cli_under_strict_boundaries_reports_its_own_verdict(
     assert "boundary violations detected with strict_boundaries" not in result.output
 
 
+_IMPORTS_AN_INTERNAL = {
+    "orders/__init__.py": "from fakeapp.inventory._internal import secret\n",
+    "inventory/__init__.py": "",
+    "inventory/_internal.py": "secret = 1\n",
+}
+_USES_A_TABLE_OF_ANOTHER_MODULE = {
+    "orders/__init__.py": "",
+    "orders/_manifest.py": """
+        from modulith.manifest import declare_module
+        declare_module(owns_tables=["orders"])
+    """,
+    "reporting/__init__.py": """
+        from sqlalchemy import MetaData, Table
+        orders_table = Table("orders", MetaData())
+    """,
+}
+
+
+def _start() -> subprocess.CompletedProcess[str]:
+    """What the application's own first bootstrap does, in a process of its own."""
+    code = "import modulith; modulith.configure(package='fakeapp'); modulith.bootstrap()"
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("baseline", [False, True], ids=["no baseline", "all baselined"])
+@pytest.mark.parametrize(
+    "files", [_IMPORTS_AN_INTERNAL, _USES_A_TABLE_OF_ANOTHER_MODULE], ids=["error", "warning"]
+)
+def test_doctor_fails_on_what_strict_boundaries_does_not_start_with(
+    make_fake_app, monkeypatch, files: dict[str, str], baseline: bool
+) -> None:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_STRICT_BOUNDARIES", "1")
+    make_fake_app({}, extra_files=files)
+    if baseline:
+        _record_baseline(".modulith-baseline.json")
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert "strict_boundaries=True" in _start().stderr
+    assert result.exit_code == 1, result.output
+    assert "✗ boundary health — 1 violation(s); strict_boundaries refuses" in result.output
+
+
+def test_doctor_passes_a_warning_that_a_start_without_discovery_does_not_see(
+    make_fake_app, monkeypatch
+) -> None:
+    monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
+    monkeypatch.setenv("MODULITH_AUTO_DISCOVER", "0")
+    monkeypatch.setenv("MODULITH_STRICT_BOUNDARIES", "1")
+    make_fake_app({}, extra_files=_USES_A_TABLE_OF_ANOTHER_MODULE)
+
+    result = runner.invoke(app, ["doctor"])
+
+    assert _start().returncode == 0
+    assert result.exit_code == 0, result.output
+    assert "⚠ boundary health — 0 error(s), 1 warning(s)" in result.output
+
+
 def _make_app_with_a_boundary_violation(make_fake_app, monkeypatch) -> None:
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     make_fake_app(
@@ -1042,7 +1147,9 @@ def test_schema_drift_reads_events_from_a_bom_or_pep263_module(
     check = _check(run_doctor(), "schema drift")
 
     assert check.summary == "1 event schema(s) as recorded"
-    assert "orders.legacy.OrderPlaced" in Path(".modulith-schemas.json").read_text(encoding="utf-8")
+    assert "orders.legacy.OrderPlaced" in Path(".modulith-event-schemas.json").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_schema_drift_still_skips_an_undecodable_file(make_fake_app, tmp_path: Path) -> None:

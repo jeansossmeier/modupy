@@ -160,7 +160,7 @@ worker_liveness_timeout_seconds = 30   # kill and restart a worker that stops an
 assistant = 2                          # optional: two assistant processes
 ```
 
-Run it with `modulith run --topology processes`; with `broker` unset it uses the `shm` broker and says so in a WARNING. The other modules share one worker. Both settings do nothing under `topology = "single"`, so the same file serves `uvicorn` in development.
+Run it with `modulith run myapp.main:app --topology processes`; with `broker` unset it uses the `shm` broker and says so in a WARNING. The other modules share one worker. Both settings do nothing under `topology = "single"`, so the same file serves `uvicorn` in development.
 
 What it contains, from a run where the model call blocked its event loop in `time.sleep()` (`own_process = ["assistant"]`, `worker_liveness_timeout_seconds = 3`):
 
@@ -254,7 +254,7 @@ def test_a_hung_model_call_fails_the_publisher_in_one_process(
 ```
 
 - To count calls, replace the function: `monkeypatch.setattr(model, "generate", counting_model)` works when the listener calls `model.generate(...)` through the module, not a name imported with `from ... import generate`.
-- Locally, start the real topology with a fault, `ASSISTANT_FAULT=block modulith run --topology processes`, and watch which routes keep answering.
+- Locally, start the real topology with a fault, `ASSISTANT_FAULT=block modulith run myapp.main:app --topology processes`, and watch which routes keep answering.
 
 Full applications built this way: [examples/agent_desk](https://github.com/jeansossmeier/modupy/blob/main/examples/agent_desk/README.md) (a LangGraph agent in a listener, with a timeout and a stand-in model) and [examples/ai_studio](https://github.com/jeansossmeier/modupy/blob/main/examples/ai_studio/README.md) (a model reply listener, a summary route with `asyncio.timeout`, and synchronous local moderation in its own process).
 

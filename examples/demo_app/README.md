@@ -95,11 +95,19 @@ python -m shop.schema
 ```bash
 $ uvicorn shop.main:app
 INFO:     Waiting for application startup.
-INFO:modulith:detected application package 'shop'
 INFO:modulith:discovered 4 module(s): contracts, inventory, notifications, orders
+<<<<<<< HEAD
 INFO:modulith:outbox=memory, broker=memory, topology=single
 INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
 INFO:modulith:bootstrapped
+||||||| 26ac8f8
+INFO:modulith:outbox=memory, broker=memory, topology=single
+INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
+INFO:modulith:ready
+=======
+INFO:modulith:package=shop, outbox=memory, broker=memory, topology=single
+INFO:modulith:outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
+>>>>>>> 081e4a9
 INFO:     Application startup complete.
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 ```
@@ -177,10 +185,16 @@ Stop the stage 1 server with Ctrl-C if it still runs, then start this one:
 
 ```bash
 $ uvicorn shop.main:app
-INFO:modulith:detected application package 'shop'
 INFO:modulith:discovered 4 module(s): contracts, inventory, notifications, orders
+<<<<<<< HEAD
 INFO:modulith:outbox=postgres, broker=memory, topology=single
 INFO:modulith:bootstrapped
+||||||| 26ac8f8
+INFO:modulith:outbox=postgres, broker=memory, topology=single
+INFO:modulith:ready
+=======
+INFO:modulith:package=shop, outbox=postgres, broker=memory, topology=single
+>>>>>>> 081e4a9
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 ```
 
@@ -221,7 +235,7 @@ modulith doctor — shop (topology single, broker memory, outbox postgres)
 ✓ modules — 4 found: contracts, inventory, notifications, orders
 ✓ outbox health — 0 incomplete, 2 completed, 0 dead-lettered
 ✓ boundary health — 0 violation(s)
-✓ listener registration — 2 declared listener(s), all registered
+✓ listener registration — 2 listener(s) registered, 2 of them declared in a manifest
 
 overall: ok
 ```

@@ -11,6 +11,11 @@ in it: the demo publishes from async code only.
 modupy installs the `modulith` package, so you `import modulith` and run
 `modulith`.
 
+To follow along, `modulith init myapp` writes a project with three modules and
+their tests, and `modulith add module <name>` adds one more. For code you
+already have, start with [MIGRATION_GUIDE.md](../MIGRATION_GUIDE.md) instead.
+`modulith skill install` gives an AI coding assistant these recipes and more.
+
 **Contents**
 
 1. [Define an event and a listener](#1-define-an-event-and-a-listener)
@@ -28,6 +33,7 @@ modupy installs the `modulith` package, so you `import modulith` and run
     - [No-subscriber and orphan-replay policies](#no-subscriber-and-orphan-replay-policies)
     - [Declaring broker destinations](#declaring-broker-destinations)
 9. [Test an event flow with the pytest plugin](#9-test-an-event-flow-with-the-pytest-plugin)
+    - [Test an app that uses the outbox](#test-an-app-that-uses-the-outbox)
 10. [Enforce boundaries in CI](#10-enforce-boundaries-in-ci)
 11. [Extend modupy with a plugin](#11-extend-modupy-with-a-plugin)
 
@@ -199,7 +205,7 @@ contracts module name is `contracts`; override it with
 
 Events outlive a release: a row in the outbox or a message in a broker is read
 by the next version. Once you use either, run `modulith events --update-schemas`
-and commit `.modulith-schemas.json`; `modulith verify` then fails when a change
+and commit `.modulith-event-schemas.json`; `modulith verify` then fails when a change
 to an event class would make stored events unreadable
 ([Changing an event](DEPLOYMENT.md#changing-an-event)).
 
@@ -255,8 +261,9 @@ With the outbox on, the event is `saved in the outbox for payments.charge`, and
 each delivery after the commit has a line of its own:
 `OrderPlaced from the outbox → payments.charge 14 ms (attempt 2)`. In separate
 processes it is `sent to the shm broker`, and the worker that receives it prints
-the rest. The lines name events, listeners and exception types, never the content
-of an event. `--no-events` turns them off, and `modulith run` never prints them.
+the rest. A delivery that fails prints a log line instead, which says which
+attempt it was and when the next one is. The `event:` lines name events,
+listeners and exception types, never the content of an event. `--no-events` turns them off, and `modulith run` never prints them.
 
 ---
 
@@ -481,9 +488,7 @@ The chain also creates the `broker_*` tables of the database broker (recipe 8)
 in that database. They stay unused unless you select that broker.
 
 Your own Alembic history can live in the same database: `alembic revision
---autogenerate` leaves modupy's tables alone. Before Alembic 1.18, add
-`import modulith` to your `env.py`; without it the revision drops them, and
-every undelivered event with them.
+--autogenerate` leaves modupy's tables alone.
 
 Alembic's own command works as the alternative. modupy ships its alembic
 config inside the installed package, and `MODULITH_DB_URL` (a sync-driver URL)
@@ -547,7 +552,9 @@ finally:
 A publish joins whatever transaction the bound session has open, and only a
 later `commit()` delivers it. A transaction that ends uncommitted (a rollback,
 or the session closing) discards its publications, and the adapter logs a
-WARNING naming their event types. The same goes for a session that was closed
+WARNING naming their event types. So does `session.expunge_all()` when it
+forgets changes that were not flushed yet together with their events: the
+commit then saves neither. Call `session.flush()` before it. The same goes for a session that was closed
 before the publish: its WARNING comes when the session object is dropped. A
 publish made after `unbind_session` is not transactional: it dispatches
 directly, with no outbox row, exactly like a publish outside any bound scope.
@@ -705,7 +712,8 @@ batch at once, uncharged. Only a stop that outlasts the 10 s shutdown
 grace period cancels the sweep, and a delivery right after a commit the same
 way: the row being delivered is then released
 at once, and only the rows not yet reached stay leased until the lease
-expires.
+expires. A plain `def` listener cannot be cancelled: it keeps running on its
+thread after its row was released, and the process exits only when it returns.
 
 Under `"lease"` a fork-started child can also keep a crashed process's row
 locks. A claim or completion transaction holds row locks until it commits. If
@@ -725,7 +733,8 @@ the process dies on a live host, unless a descendant forked from it is still
 running. A fork-started `multiprocessing` or `ProcessPoolExecutor` child keeps
 a copy of the lock connection's socket, so the locks stay held for as long as
 that child lives. An orphaned `ProcessPoolExecutor` worker does not exit on
-its own, so it must be killed to free the locks. Start such children with the
+its own, so it must be killed to free the locks; under `--topology processes`
+the supervisor does that. Start such children with the
 `spawn` or `forkserver` method. After a host loss or a network partition
 they stay locked until Postgres drops the dead session through TCP
 keepalive, about 2 h 11 min with stock Linux defaults. Lower the server's
@@ -1441,6 +1450,12 @@ module-level state carries over from one to the next. The `configure()` values
 that copy set at import do not apply under `modulith_app` and `scenario`, which
 start every test with an unconfigured runtime.
 
+Settings that `conftest.py` changes when pytest starts (`from myapp.settings import
+settings` and `settings.database_url = ...` at its top or in `pytest_configure`)
+apply to the fresh copies too. A module that leads to a listener is not kept that
+way, so a change to the app object, such as `app.dependency_overrides`, belongs in
+a fixture that the test uses.
+
 `.within()` is the terminal step: it fires the trigger, then polls the captured
 events for a match, raising `AssertionError` on a miss (never a bare
 <<<<<<< HEAD
@@ -1503,6 +1518,49 @@ with the same pytest options as the rest. To stop at a `breakpoint()` in one, ru
 pytest with `-s`. pytest-cov does not measure these tests, so code that only they
 reach counts as not covered.
 >>>>>>> 26ac8f8
+
+### Test an app that uses the outbox
+
+With the outbox on, listeners run after the commit, in the background. Give each
+test a database of its own, start the app through its lifespan, and wait for the
+result:
+
+```python
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+from modulith.cli import app as cli
+from typer.testing import CliRunner
+
+
+@pytest.fixture
+def database(modulith_app, monkeypatch, tmp_path):
+    monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
+    migrated = CliRunner().invoke(cli, ["migrate"])  # the outbox tables
+    assert migrated.exit_code == 0, migrated.output
+
+
+def test_an_order_is_fulfilled(database):
+    from myapp.main import app
+
+    with TestClient(app) as client:  # `with` runs the lifespan, which starts the outbox
+        order_id = client.post("/orders", json={"customer_id": "alice"}).json()["order_id"]
+        deadline = time.monotonic() + 5
+        while (answer := client.get(f"/orders/{order_id}/fulfilment")).status_code == 404:
+            assert time.monotonic() < deadline, "the order was not fulfilled within 5 s"
+            time.sleep(0.05)
+
+    assert answer.json() == {"order_id": order_id, "fulfilled": True}
+```
+
+- The app's own engine has to read `MODULITH_OUTBOX_URL` as well, or the test
+  writes to your development database.
+- `migrate` creates only modupy's tables. Create your own in the lifespan, as the
+  README does, or in the fixture, with your migrations.
+- For a test of what a listener does, not of its delivery, mark it
+  `@pytest.mark.modulith_no_outbox`: `publish()` then delivers in memory, before
+  it returns.
 
 ---
 
@@ -1643,12 +1701,42 @@ topology `@externalized` is an inert marker and nothing is sent. Registering a
 `Broker` covers only the sending side: for the workers to receive these events,
 set `broker = "my-scheme"` and register a consumer factory for the same scheme
 through `modulith_register_consumers`; it turns a `ConsumerSpec` into a
-`Consumer`. Give the broker an
-`async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]`,
-the consumer groups subscribed to each target, when it can tell: a worker uses
-it to keep an event that nobody outside the application listens to in memory,
-and sends every event to a broker without it. A worked example of the sending side ships in
+`Consumer`. A worked example of the sending side ships in
 [`examples/redis_streams_broker.py`](../examples/redis_streams_broker.py).
+
+An event can have a listener in the module that publishes it and others
+elsewhere. For those to receive it, the plugin needs two more things:
+
+- The broker says who subscribes, so the worker knows that it has to send the
+  event.
+- The consumer skips the copy that comes back to the module that published it,
+  whose listeners have run already. The message names the publisher's modules in
+  its `publisher_module` header, separated by commas.
+
+```python
+import os
+
+class MyBroker:
+    ...
+    async def subscriber_groups(self, targets: list[str]) -> dict[str, set[str]]:
+        """The consumer groups subscribed to each of these targets."""
+
+class MyConsumer:
+    ...
+    async def deliver(self, payload: bytes, headers: dict[str, str]) -> None:
+        module = f"{os.environ['MODULITH_APP_PACKAGE']}.{self.spec.module_name}"
+        if module not in headers.get("publisher_module", "").split(","):
+            event = self.spec.serializer.deserialize(payload, headers["event_type"])
+            await self.spec.bus.publish(event)
+        # then acknowledge the message, in both cases
+```
+
+Without `subscriber_groups`, a worker that hosts one module keeps the events it
+listens to itself in memory and names them in a WARNING. Mark one `@externalized`
+to send it all the same; without the check above its listeners there then run
+twice. A listener that several workers hold, from a plugin or from a file that
+modules share, runs once in each of them when `deliver` works as above.
+
 The complete extension contract — all 13 hookspecs and 5 protocols — is in
 [ARCHITECTURE.md §5](ARCHITECTURE.md#5-the-plugin-contract) and
 [SPEC.md Part IV](../SPEC.md).

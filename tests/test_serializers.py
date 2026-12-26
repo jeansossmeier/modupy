@@ -2531,3 +2531,35 @@ def test_non_dataclass_event_is_encoded_and_decoded_from_the_same_hints(event: A
 
     assert restored == event
     assert type(restored.shape) is type(event.shape)
+
+
+_DATETIME = datetime
+
+
+class _PassesForDatetime(type):
+    def __instancecheck__(cls, instance: object) -> bool:
+        return isinstance(instance, _DATETIME)
+
+    def __subclasscheck__(cls, subclass: type) -> bool:
+        return issubclass(subclass, _DATETIME)
+
+
+class FrozenDatetime(datetime, metaclass=_PassesForDatetime):
+    """What ``freezegun.freeze_time`` puts in the place of ``datetime`` in every module."""
+
+
+@dataclass(frozen=True)
+class Stamped:
+    at: datetime
+
+
+def test_an_event_first_stored_while_a_test_froze_the_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The annotation then names freezegun's class. The field stays a datetime, also in
+    the tests that come after, which reuse what was read from the annotation."""
+    serializer = JsonEventSerializer(allowed_event_types=[Stamped])
+    event = Stamped(datetime(2026, 1, 1, tzinfo=UTC))
+    with monkeypatch.context() as frozen:
+        frozen.setitem(globals(), "datetime", FrozenDatetime)
+        stored = serializer.serialize(event)
+
+    assert serializer.deserialize(stored, _fqcn(Stamped)) == event

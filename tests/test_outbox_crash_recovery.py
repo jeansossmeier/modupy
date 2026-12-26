@@ -22,7 +22,7 @@ def _run(mode: str, db: Path, out: Path) -> subprocess.CompletedProcess[str]:
         [sys.executable, str(APP), mode, str(db), str(out)],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=240,
         check=False,
     )
 

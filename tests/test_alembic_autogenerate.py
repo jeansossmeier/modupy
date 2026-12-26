@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from sqlalchemy import Column, Integer, MetaData, Table, create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, text
 from typer.testing import CliRunner
 
 from modulith import _alembic
@@ -32,10 +32,6 @@ from modulith.doctor import _check_outbox_health
 from modulith.runtime import Runtime
 
 REPO = Path(__file__).parent.parent
-needs_plugins = pytest.mark.skipif(
-    not (Path(sys.modules["alembic"].__file__ or "").parent / "runtime" / "plugins.py").is_file(),
-    reason="Alembic before 1.18 loads no plugins",
-)
 
 
 def _run(project: Path, *command: str) -> str:
@@ -103,7 +99,6 @@ def _next_revision(project: Path) -> tuple[str, str]:
     return revision.read_text().split("def upgrade")[1].split("def downgrade")[0], log
 
 
-@needs_plugins
 def test_autogenerate_keeps_modupys_tables_without_a_line_in_env_py(
     tmp_path: Path, alembic_project: Callable[..., Path]
 ) -> None:
@@ -118,11 +113,10 @@ def test_autogenerate_keeps_modupys_tables_without_a_line_in_env_py(
     _run(project, "alembic", "upgrade", "head")
     with sqlite3.connect(db) as conn:
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master")}
-    assert tables >= _alembic.TABLES
+    assert tables >= _alembic.TABLES.keys()
     assert "No new upgrade operations detected" in _run(project, "alembic", "check")
 
 
-@needs_plugins
 @pytest.mark.integration
 def test_autogenerate_keeps_modupys_tables_in_every_postgres_schema(
     postgres_url: str, alembic_project: Callable[..., Path]
@@ -139,7 +133,10 @@ def test_autogenerate_keeps_modupys_tables_in_every_postgres_schema(
     engine = create_engine(url)
     with engine.begin() as conn:  # as `modulith migrate --schema` lays them out
         conn.execute(text("CREATE SCHEMA events"))
-        conn.execute(text("CREATE TABLE events.event_publications (id text PRIMARY KEY)"))
+        columns = "id text PRIMARY KEY, event_type text, payload bytea, listener text"
+        conn.execute(
+            text(f"CREATE TABLE events.event_publications ({columns}, published_at timestamptz)")
+        )
 
     upgrade, log = _next_revision(project)
     _run(project, "alembic", "upgrade", "head")
@@ -147,28 +144,60 @@ def test_autogenerate_keeps_modupys_tables_in_every_postgres_schema(
     assert "add_column('orders'" in upgrade
     assert "drop_" not in upgrade
     assert "events.event_publications" in log
-    assert set(inspect(engine).get_table_names()) >= _alembic.TABLES
+    assert set(inspect(engine).get_table_names()) >= _alembic.TABLES.keys()
     assert inspect(engine).has_table("event_publications", schema="events")
     engine.dispose()
 
 
-def test_autogenerate_still_drops_the_applications_own_tables() -> None:
-    from alembic.autogenerate import produce_migrations
-    from alembic.migration import MigrationContext
-
-    engine = create_engine("sqlite://")
-    with engine.connect() as conn:
-        for name in ("old_orders", "event_publications"):
-            Table(name, MetaData(), Column("id", Integer, primary_key=True)).create(conn)
-        script = produce_migrations(MigrationContext.configure(conn), MetaData())
-        assert script.upgrade_ops is not None
-        application = SimpleNamespace(
-            migration_context=SimpleNamespace(version_table="alembic_version")
+def test_another_plugins_stop_does_not_skip_the_rule(
+    tmp_path: Path, alembic_project: Callable[..., Path]
+) -> None:
+    project = alembic_project(f"sqlite:///{tmp_path / 'app.db'}")
+    env_file = project / "migrations" / "env.py"
+    env_file.write_text(
+        "from alembic.runtime.plugins import Plugin\n"
+        "from alembic.util import PriorityDispatchResult\n"
+        "def stop(*_):\n"
+        "    return PriorityDispatchResult.STOP\n"
+        'Plugin("app.rules").add_autogenerate_comparator(stop, "schema", "tables")\n'
+        + env_file.read_text().replace(
+            "target_metadata=target_metadata",
+            "target_metadata=target_metadata, "
+            'autogenerate_plugins=["alembic.autogenerate.*", "app.rules"]',
         )
-        _alembic.keep_modupy_tables(application, script.upgrade_ops, {None})
+    )
+
+    upgrade, log = _next_revision(project)
+
+    assert "add_column('orders'" in upgrade
+    assert "drop_" not in upgrade
+    assert "Kept modupy's tables: " in log
+
+
+def test_autogenerate_drops_the_applications_own_table_of_the_same_name(
+    tmp_path: Path, alembic_project: Callable[..., Path]
+) -> None:
+    """A brokerage's own ``broker_subscription`` is not modupy's, and neither
+    ``--autogenerate`` nor the check of its revisions takes it for one."""
+    url = f"sqlite:///{tmp_path / 'app.db'}"
+    project = alembic_project(url)
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE broker_subscription"))
+        conn.execute(text("CREATE TABLE broker_subscription (id INTEGER PRIMARY KEY, ticker TEXT)"))
+        conn.execute(text("CREATE INDEX ix_ticker ON broker_subscription (ticker)"))
+        conn.execute(text("CREATE TABLE old_orders (id INTEGER PRIMARY KEY)"))
     engine.dispose()
 
-    assert [getattr(op, "table_name", None) for op in script.upgrade_ops.ops] == ["old_orders"]
+    upgrade, log = _next_revision(project)
+
+    assert "op.drop_table('broker_subscription')" in upgrade
+    assert "op.drop_index(op.f('ix_ticker')" in upgrade
+    assert "op.drop_table('old_orders')" in upgrade
+    assert upgrade.count("drop_table") == 2
+    assert "Kept modupy's tables: broker_message, " in log
+    assert "broker_subscription" not in log.split("Kept modupy's tables: ")[1].splitlines()[0]
+    assert _alembic.application_findings(project) == []
 
 
 def test_modupys_metadata_beside_the_applications_keeps_the_indexes_of_its_migrations(
@@ -221,7 +250,28 @@ def test_modupys_own_chain_may_drop_its_tables() -> None:
 def test_the_rule_covers_every_table_modupy_creates() -> None:
     created = {*Base.metadata.tables, *broker_schema()[0].tables, VERSION_TABLE}
 
-    assert created == _alembic.TABLES
+    assert created == set(_alembic.TABLES)
+
+
+def test_the_rule_knows_modupys_tables_at_every_revision(tmp_path: Path) -> None:
+    """A database that has not run the newest migrations is protected too."""
+    from alembic.script import ScriptDirectory
+
+    url = f"sqlite:///{tmp_path / 'app.db'}"
+    chain = ScriptDirectory(str(Path(_alembic.__file__).parent / "adapters" / "migrations"))
+    revisions = [script.revision for script in chain.walk_revisions()][::-1]
+    engine = create_engine(url)
+    seen: set[str] = set()
+    for revision in revisions:
+        result = CliRunner().invoke(app, ["migrate", revision, "--url", url])
+        assert result.exit_code == 0, result.output
+        for table in inspect(engine).get_table_names():
+            columns = {column["name"] for column in inspect(engine).get_columns(table)}
+            assert _alembic._is_modupys(table, columns), (revision, table)
+            seen.add(table)
+    engine.dispose()
+
+    assert seen == set(_alembic.TABLES)
 
 
 def test_the_plugin_runs_under_alembics_default_plugin_selection() -> None:
@@ -235,23 +285,6 @@ def test_the_plugin_runs_under_alembics_default_plugin_selection() -> None:
     assert list(_alembic.plugin) == [_alembic.plugin]
 
 
-def test_importing_modulith_registers_the_rule_on_an_alembic_without_plugins(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    registered: list[tuple[str, object]] = []
-    old_compare = SimpleNamespace(
-        comparators=SimpleNamespace(
-            dispatch_for=lambda target: lambda fn: registered.append((target, fn))
-        )
-    )
-    monkeypatch.setitem(sys.modules, "alembic.autogenerate.compare", old_compare)
-    monkeypatch.delitem(sys.modules, "alembic.runtime.plugins", raising=False)
-
-    _alembic.register_without_plugins()
-
-    assert registered == [("schema", _alembic.keep_modupy_tables)]
-
-
 def _write_environment(root: Path, *, env: str = "", revision: str = "") -> None:
     versions = root / "migrations" / "versions"
     versions.mkdir(parents=True)
@@ -262,40 +295,34 @@ def _write_environment(root: Path, *, env: str = "", revision: str = "") -> None
     (versions / "0001_first.py").write_text(revision)
 
 
-def _with_plugins(monkeypatch: pytest.MonkeyPatch, *, available: bool, registered: bool) -> None:
+def _with_plugin(monkeypatch: pytest.MonkeyPatch, *, registered: bool = True) -> None:
     names = {_alembic.PLUGIN_NAME} if registered else set()
-    monkeypatch.setattr(_alembic, "find_spec", lambda name: object() if available else None)
     monkeypatch.setattr(_alembic, "entry_points", lambda group: SimpleNamespace(names=names))
 
 
 @pytest.mark.parametrize(
-    ("available", "registered", "env"),
+    ("registered", "env"),
     [
-        (True, True, ""),
-        (True, True, 'autogenerate_plugins=["alembic.autogenerate.*", "myapp.rules"]'),
-        (True, True, f'autogenerate_plugins=["{_alembic.PLUGIN_NAME}"]'),
-        (False, False, "import os\nimport modulith\n"),
-        (False, False, "from modulith import publish\n"),
-        (False, False, 'if name == "event_publications":\n    return False\n'),
+        (True, ""),
+        (True, 'autogenerate_plugins=["alembic.autogenerate.*", "myapp.rules"]'),
+        (True, f'autogenerate_plugins=["{_alembic.PLUGIN_NAME}"]'),
+        (False, 'if name == "event_publications":\n    return False\n'),
     ],
 )
 def test_no_finding_when_the_rule_runs_in_the_applications_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: bool, registered: bool, env: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered: bool, env: str
 ) -> None:
     _write_environment(tmp_path, env=env)
-    _with_plugins(monkeypatch, available=available, registered=registered)
-    monkeypatch.chdir(tmp_path)
+    _with_plugin(monkeypatch, registered=registered)
 
     assert _alembic.application_findings(tmp_path) == []
 
 
 @pytest.mark.parametrize(
-    ("available", "registered", "env", "fix"),
+    ("registered", "env", "fix"),
     [
-        (False, False, "import modulithic\n", "add `import modulith` to"),
-        (True, False, "", "Install modupy again"),
+        (False, "", "Install modupy again"),
         (
-            True,
             True,
             'autogenerate_plugins=["alembic.autogenerate.tables"]',
             f'Add "{_alembic.PLUGIN_NAME}" to that list',
@@ -303,16 +330,10 @@ def test_no_finding_when_the_rule_runs_in_the_applications_environment(
     ],
 )
 def test_a_finding_names_the_fix_when_the_rule_would_not_run(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    available: bool,
-    registered: bool,
-    env: str,
-    fix: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered: bool, env: str, fix: str
 ) -> None:
     _write_environment(tmp_path, env=env)
-    _with_plugins(monkeypatch, available=available, registered=registered)
-    monkeypatch.chdir(tmp_path)
+    _with_plugin(monkeypatch, registered=registered)
 
     (finding,) = _alembic.application_findings(tmp_path)
 
@@ -320,10 +341,7 @@ def test_a_finding_names_the_fix_when_the_rule_would_not_run(
     assert fix in finding
 
 
-def test_no_finding_without_a_usable_alembic_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
+def test_no_finding_without_a_usable_alembic_environment(tmp_path: Path) -> None:
     assert _alembic.application_findings(tmp_path) == []
 
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\n')
@@ -351,7 +369,7 @@ def test_migrate_warns_of_a_revision_that_drops_modupys_tables(
     _write_environment(tmp_path, revision=DROPPING_REVISION)
     (tmp_path / "migrations" / "versions" / "0002_other.py").write_text("drop_table(\n")
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\n')
-    _with_plugins(monkeypatch, available=True, registered=True)
+    _with_plugin(monkeypatch)
     monkeypatch.chdir(tmp_path)
     import_path = list(sys.path)
 
@@ -365,19 +383,67 @@ def test_migrate_warns_of_a_revision_that_drops_modupys_tables(
     assert sys.path == import_path
 
 
-@needs_plugins
 def test_an_environment_configured_in_pyproject_is_checked_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_environment(tmp_path, revision=DROPPING_REVISION)
     (tmp_path / "alembic.ini").unlink()
     (tmp_path / "pyproject.toml").write_text('[tool.alembic]\nscript_location = "migrations"\n')
-    _with_plugins(monkeypatch, available=True, registered=True)
-    monkeypatch.chdir(tmp_path)
+    _with_plugin(monkeypatch)
 
     (finding,) = _alembic.application_findings(tmp_path)
 
     assert "0001_first.py drops modupy's tables" in finding
+
+
+def test_an_environment_inside_a_package_is_checked_without_importing_the_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = tmp_path / "alembicshop"
+    versions = package / "db" / "migrations" / "versions"
+    versions.mkdir(parents=True)
+    (package / "__init__.py").write_text("raise RuntimeError('SECRET_KEY is not set')\n")
+    (versions.parent / "env.py").write_text("")
+    (versions / "0001_first.py").write_text(DROPPING_REVISION)
+    (tmp_path / "alembic.ini").write_text(
+        "[alembic]\nscript_location = alembicshop.db:migrations\n"
+    )
+    _with_plugin(monkeypatch)
+    monkeypatch.syspath_prepend(tmp_path)
+
+    (finding,) = _alembic.application_findings(tmp_path)
+
+    assert "0001_first.py drops modupy's tables" in finding
+    assert "alembicshop" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    "ini",
+    [
+        "[alembic]\nscript_location = notinstalled:migrations\n",
+        "[alembic]\nscript_location = failing:migrations\nprepend_sys_path = src\n",
+        "[alembic]\nscript_location = %(MIGRATIONS)s\n",
+        "[alembic]\nscript_location = migrations\nscript_location = migrations\n",
+        "[alembic\n",
+        "[other]\nx = 1\n",
+        b"[alembic]\nscript_location = \xff\n",
+    ],
+)
+def test_migrate_succeeds_whatever_the_applications_alembic_ini_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ini: str | bytes
+) -> None:
+    (tmp_path / "alembic.ini").write_bytes(ini if isinstance(ini, bytes) else ini.encode())
+    package = tmp_path / "src" / "failing"
+    (package / "migrations").mkdir(parents=True)
+    (package / "__init__.py").write_text("raise RuntimeError('SECRET_KEY is not set')\n")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\n')
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(app, ["migrate", "--url", f"sqlite:///{tmp_path / 'a.db'}"])
+
+    assert result.exit_code == 0, result.output
+    assert "to head" in result.stdout
+    assert result.stderr == ""
 
 
 @pytest.mark.parametrize("outbox", ["postgres", "memory"])
@@ -386,11 +452,17 @@ def test_doctor_warns_when_the_applications_alembic_would_drop_the_tables(
 ) -> None:
     _write_environment(tmp_path, revision=DROPPING_REVISION)
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\n')
-    _with_plugins(monkeypatch, available=True, registered=True)
+    _with_plugin(monkeypatch)
     monkeypatch.chdir(tmp_path)
+<<<<<<< HEAD
     runtime = SimpleNamespace(config=Configuration(outbox=outbox, broker="database"))
+||||||| 26ac8f8
+    runtime = SimpleNamespace(config=SimpleNamespace(outbox=outbox, broker="database"))
+=======
+    config = Configuration(outbox=outbox, broker="database")
+>>>>>>> 081e4a9
 
-    check = _check_outbox_health(cast(Runtime, runtime))
+    check = _check_outbox_health(cast(Runtime, SimpleNamespace(config=config)))
 
     assert check.status == "warn"
     assert "0001_first.py drops modupy's tables" in check.details[-1]
@@ -401,6 +473,12 @@ def test_doctor_reports_no_alembic_finding_when_modupy_has_no_tables(
 ) -> None:
     _write_environment(tmp_path, revision=DROPPING_REVISION)
     monkeypatch.chdir(tmp_path)
+<<<<<<< HEAD
     runtime = SimpleNamespace(config=Configuration())
+||||||| 26ac8f8
+    runtime = SimpleNamespace(config=SimpleNamespace(outbox="memory", broker=None))
+=======
+    runtime = cast(Runtime, SimpleNamespace(config=Configuration(outbox="memory")))
+>>>>>>> 081e4a9
 
-    assert _check_outbox_health(cast(Runtime, runtime)).status == "ok"
+    assert _check_outbox_health(runtime).status == "ok"

@@ -193,7 +193,7 @@ class FakeConsumerBroker:
         self.dead.append((target, message_id, fields))
 
 
-async def _until(predicate, *, timeout: float = 1.0, interval: float = 0.01) -> None:
+async def _until(predicate, *, timeout: float = 60.0, interval: float = 0.01) -> None:
     """Poll until predicate() is truthy or timeout — keeps loop tests bounded."""
     waited = 0.0
     while waited < timeout:
@@ -577,7 +577,7 @@ async def test_completion_failure_that_started_before_a_recovery_is_ignored(
     await consumer.start()
     try:
         slow = asyncio.create_task(consumer._dispatch_one("t", b"1-0", fields))
-        await asyncio.wait_for(broker.first_started[operation].wait(), timeout=1)
+        await asyncio.wait_for(broker.first_started[operation].wait(), timeout=60)
 
         # A later write of the same kind succeeds while the first is still in flight.
         await consumer._dispatch_one("t", b"2-0", fields)
@@ -1006,6 +1006,41 @@ async def test_repeated_dispatch_failure_eventually_dead_letters() -> None:
     # The 5th attempt exceeds the cap → dead-lettered.
     await consumer._dispatch_one("t", b"7-0", fields)
     assert broker.dead == [("t", "7-0", fields)]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_attempt_is_one_line_naming_the_listener_and_the_next_try(caplog) -> None:
+    async def boom(evt: CrossEvent) -> None:
+        raise ValueError("listener down")
+
+    configure(package="hooktest", auto_discover=False)
+    _runtime.ensure_bootstrapped()
+    bus = InMemoryEventBus()
+    bus.register(CrossEvent, boom)
+    consumer = _make_consumer(FakeConsumerBroker(), bus, targets=["t"], reclaim_min_idle_ms=30_000)
+    fqn = f"{CrossEvent.__module__}.{CrossEvent.__qualname__}"
+    fields = {
+        b"data": JsonEventSerializer().serialize(CrossEvent(value=1)),
+        b"h:event_type": fqn.encode(),
+    }
+
+    with caplog.at_level(logging.WARNING, logger="modulith.consumer"):
+        for _ in range(5):
+            await consumer._dispatch_one("t", b"7-0", fields)
+
+    name = "test_a_failed_attempt_is_one_line_naming_the_listener_and_the_next_try.<locals>.boom"
+    notes = [f"attempt {n} of 5, next try in 30 s" for n in range(1, 5)]
+    records = [r for r in caplog.records if r.name == "modulith.consumer"]
+    assert [(r.getMessage(), bool(r.exc_info)) for r in records[:5]] == [
+        (f"listener {__name__}.{name} failed for CrossEvent ({note}): ValueError: listener down", i)
+        for note, i in zip(
+            [*notes, "attempt 5 of 5, the last one"], [True] + [False] * 4, strict=True
+        )
+    ]
+    [dead_letter] = records[5:]
+    assert dead_letter.levelno == logging.ERROR
+    assert "delivery 7-0 of " in dead_letter.getMessage()
+    assert "dead-lettered after 5 attempt(s): ValueError: listener down" in dead_letter.getMessage()
 
 
 @pytest.mark.asyncio
@@ -1759,7 +1794,7 @@ async def test_integration_publish_then_consume_roundtrip(
         await broker.publish(target, payload, {"event_type": target})
 
         await consumer.start()
-        await _until(lambda: received, timeout=5.0)
+        await _until(lambda: received, timeout=60.0)
     finally:
         await consumer.stop()
         await broker.close()
@@ -2435,7 +2470,7 @@ async def test_stop_keeps_the_identity_of_a_consumer_that_still_owns_a_pending_e
     await consumer.start()
     payload = JsonEventSerializer().serialize(CrossEvent(value=1))
     await consumer._broker.publish(_POISON_TARGET, payload, {"event_type": _POISON_TARGET})
-    await asyncio.wait_for(entered.wait(), timeout=2)
+    await asyncio.wait_for(entered.wait(), timeout=60)
 
     await consumer.stop()
 

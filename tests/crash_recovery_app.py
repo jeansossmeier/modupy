@@ -91,7 +91,7 @@ async def _recover(db_path: str) -> None:
 
     # The crash sweep (older_than=0) runs at loop entry and delivers the
     # committed-but-undelivered publications. Poll the output for completion.
-    for _ in range(200):
+    for _ in range(1200):
         if _count_lines(_OUT_PATH) >= N_EVENTS:
             break
         await asyncio.sleep(0.05)

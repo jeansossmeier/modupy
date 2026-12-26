@@ -17,6 +17,7 @@ import yaml
 from typer.testing import CliRunner
 
 from modulith.cli import app
+from modulith.runtime import _runtime
 
 runner = CliRunner()
 
@@ -538,6 +539,26 @@ def test_add_module_says_that_the_package_is_missing(
     assert "there is no package 'bakery' in" in result.stderr
     assert "bakery/__init__.py" in result.stderr.replace("\\", "/")
     assert not (tmp_path / "tests").exists()
+
+
+@pytest.mark.parametrize("pyproject", ["", '[project]\nname = "company-bakery"\n'])
+def test_add_module_finds_the_package_the_variable_it_names_gives(
+    pyproject: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    (tmp_path / "bakery").mkdir()
+    (tmp_path / "bakery" / "__init__.py").write_text("", encoding="utf-8")
+
+    refused = runner.invoke(app, ["add", "module", "billing"])
+    monkeypatch.setenv("MODULITH_PACKAGE", "bakery")
+    _runtime._reset_for_testing()
+    added = runner.invoke(app, ["add", "module", "billing"])
+
+    assert refused.exit_code == 1
+    assert "or the MODULITH_PACKAGE environment variable" in refused.stderr
+    assert added.exit_code == 0, added.output
+    assert (tmp_path / "bakery" / "billing" / "api.py").is_file()
 
 
 def test_add_module_in_the_package_directory_says_where_its_next_steps_run(

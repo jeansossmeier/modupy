@@ -1067,6 +1067,24 @@ def test_the_unreachable_line_says_what_failed_when_the_error_has_no_text(
     assert type(exc).__name__ in line
 
 
+@pytest.mark.parametrize("exc", [httpx.ConnectError("refused"), httpx.ConnectTimeout("no answer")])
+def test_an_outage_is_a_warning_once_and_again_after_the_worker_answered(
+    caplog: pytest.LogCaptureFixture, exc: Exception
+) -> None:
+    rule = RoutingRule("/orders", "http://orders-worker")
+    app = create_proxy_app([rule], client=_FailingClient(exc), connect_retry_attempts=1)
+
+    def warnings() -> int:
+        return sum(r.levelname == "WARNING" for r in caplog.records)
+
+    with TestClient(app) as client:
+        assert [client.get("/orders/ping").status_code for _ in range(3)] == [502] * 3
+        assert warnings() == 1
+        rule.mark_up("http://orders-worker")
+        client.get("/orders/ping")
+    assert warnings() == 2
+
+
 class _BuildRequestFailingClient:
     """httpx-shaped client whose build_request() itself raises — the call path
     the passthrough _FailingClient above structurally never exercises: its
@@ -2327,10 +2345,21 @@ async def test_readiness_of_a_fleet_larger_than_the_probe_pool_is_not_queued(
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=proxy_app), base_url="http://proxy", timeout=30
             ) as c:
+<<<<<<< HEAD
                 polling = asyncio.create_task(c.get("/_modulith/health"))
                 await _wait_for(lambda: len(seen) == len(workers) or polling.done(), 30.0)
                 gate.set()
                 readiness = await polling
+||||||| 26ac8f8
+                readiness = await c.get("/_modulith/health")
+=======
+                poll = asyncio.create_task(c.get("/_modulith/health"))
+                # No worker answers before all of them were asked, so a queued probe never gets out.
+                while len(seen) < len(workers) and not poll.done():
+                    await asyncio.sleep(0.01)
+                gate.set()
+                readiness = await poll
+>>>>>>> 081e4a9
     finally:
         gate.set()
         await _close_workers(*(server for server, _ in workers))

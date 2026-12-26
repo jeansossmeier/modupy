@@ -28,6 +28,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ import alembic.config
 import click
 import pytest
 import typer
+from rich.text import Text
 from typer.testing import CliRunner
 
 from modulith import EventPublication, Violation, hookimpl
@@ -54,22 +56,6 @@ from conftest import (
 runner = CliRunner()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-@pytest.fixture(autouse=True)
-def _restore_root_log_level():
-    """Undo the root-logger level ``dev``/``run`` install.
-
-    Owning the root logger is deliberate in those two commands (they are
-    process entry points), but in-process ``CliRunner`` invocations would
-    otherwise leak that level into every later test.
-    """
-    root = logging.getLogger()
-    level = root.level
-    try:
-        yield
-    finally:
-        root.setLevel(level)
 
 
 # ---------------------------------------------------------------------------
@@ -1078,8 +1064,14 @@ def test_run_tells_the_shared_worker_which_events_a_module_elsewhere_consumes(
         },
     )
     (tmp_path / "pyproject.toml").write_text(
+<<<<<<< HEAD
         '[tool.modulith]\npackage = "fakeapp"\nbroker = "shm"\nown_process = ["agent"]\n'
         '[tool.modulith.broker_options]\nstate_dir = "."\n'
+||||||| 26ac8f8
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "testbroker"\nown_process = ["agent"]\n'
+=======
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "redis-streams"\nown_process = ["agent"]\n'
+>>>>>>> 081e4a9
     )
     monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
     captured: dict[str, object] = {}
@@ -2196,7 +2188,11 @@ def test_outbox_failing_without_store_errors(make_fake_app, monkeypatch):
     result = runner.invoke(app, ["outbox", "failing"])
 
     assert result.exit_code == 1
-    assert "no outbox store" in result.output
+    assert result.stderr.splitlines() == [
+        "no outbox store: the outbox is off, and the default 'memory' outbox persists nothing.",
+        'To turn it on, set [tool.modulith].outbox to "postgres" and outbox_url to the URL of '
+        "your database.",
+    ]
 
 
 def test_outbox_dead_letter_retry_all_redispatches(make_fake_app, monkeypatch):
@@ -4175,7 +4171,7 @@ def test_an_app_module_without_its_attribute_is_refused_before_the_server_starts
     assert f"such as {example}" in result.stderr
 
 
-def test_dev_echoes_boundary_warnings_at_startup(make_fake_app, monkeypatch) -> None:
+def test_dev_echoes_boundary_warnings_at_startup(make_fake_app, monkeypatch, caplog) -> None:
     """`modulith dev` runs the verifier at startup and echoes violations
     as non-fatal warnings — the dev server still starts."""
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
@@ -4186,12 +4182,14 @@ def test_dev_echoes_boundary_warnings_at_startup(make_fake_app, monkeypatch) -> 
     captured: dict[str, object] = {}
     monkeypatch.setattr(os, "execvp", lambda file, args: captured.update(file=file, args=args))
 
-    result = runner.invoke(app, ["dev", "fakeapp.main:app"])
+    with caplog.at_level(logging.INFO, logger="modulith"):
+        result = runner.invoke(app, ["dev", "fakeapp.main:app"])
 
     assert result.exit_code == 0, result.output
     assert captured["file"] == "uvicorn"  # violations never block dev
     assert "no-internal-imports" in result.stderr
-    assert "orders" in result.stdout  # discovered module list printed
+    banner = [r.getMessage() for r in caplog.records if r.name == "modulith"]
+    assert banner[0] == "discovered 2 module(s): inventory, orders"
 
 
 def test_dev_single_process_strict_boundaries_warns_not_raises(
@@ -4930,6 +4928,20 @@ def test_process_run_continues_when_the_broker_never_answers_the_retired_group_c
     skipped = [m for m in warnings if "shm" in m and "retired" in m]
     assert len(skipped) == 1, warnings
     assert "within" in skipped[0]
+
+
+def test_process_run_names_an_unreachable_broker_in_one_line(
+    make_fake_app, monkeypatch, tmp_path, caplog
+):
+    make_fake_app({"orders": ""}, extra_files=_FAKE_MAIN)
+    _database_project(tmp_path, monkeypatch, tmp_path / "missing-dir" / "broker.db")
+
+    warnings = _run_processes_warnings(monkeypatch, caplog)
+
+    [skipped] = [r for r in caplog.records if "retired-group" in r.getMessage()]
+    assert skipped.getMessage() in warnings
+    assert skipped.getMessage().startswith("cannot use the database broker at sqlite+aiosqlite://")
+    assert not skipped.exc_info
 
 
 def test_broker_drop_group_removes_a_retired_groups_backlog(make_fake_app, monkeypatch, tmp_path):
@@ -7123,6 +7135,41 @@ def test_cli_help_output_has_no_raw_double_backticks(command_path: list[str]) ->
     )
 
 
+_HELP_PANELS = {
+    "Start a project": ["init", "add", "skill"],
+    "Develop": ["dev", "events", "docs", "info"],
+    "Check": ["verify", "audit", "doctor"],
+    "Deploy": ["run", "extract", "k8s-manifest", "openapi", "migrate"],
+    "Operate": ["outbox", "broker"],
+}
+
+
+@pytest.mark.parametrize("rich", ["1", "0"], ids=["rich", "plain"])
+def test_help_groups_the_commands_by_what_they_are_for(rich: str) -> None:
+    """In a child, since typer decides on rich as it is imported."""
+    env = {**os.environ, "TYPER_USE_RICH": rich, "COLUMNS": "80", "PYTHONIOENCODING": "utf-8"}
+    if rich == "0":
+        code = "import sys; sys.modules['rich'] = None; import modulith.cli as c; c.app(['--help'])"
+    else:
+        code = "import modulith.cli as c; c.app(['--help'])"
+
+    shown = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, encoding="utf-8", check=True
+    ).stdout
+
+    panels: dict[str, list[str]] = {}
+    current = ""
+    for line in shown.splitlines():
+        text = line.strip("│╭╰─╮╯ :")
+        if text in _HELP_PANELS:
+            current = text
+        elif current and text:
+            name, _, description = text.partition(" ")
+            assert description.strip().endswith("."), line  # whole, on one line
+            panels.setdefault(current, []).append(name)
+    assert panels == _HELP_PANELS
+
+
 def test_migrate_help_contains_literal_tool_modulith() -> None:
     """Verify that migrate --help contains the literal text [tool.modulith]."""
     result = runner.invoke(app, ["migrate", "--help"])
@@ -7141,6 +7188,7 @@ def test_migrate_help_contains_literal_tool_modulith() -> None:
         ("run", "(default: [tool.modulith] worker_port_base, else 9001)"),
         ("dev", "(default: [tool.modulith] worker_port_base, else 9001)"),
         ("migrate", "(default: [tool.modulith] outbox_url)"),
+        ("openapi", "(default: [project] version in pyproject.toml, else 0.0.0)"),
     ],
 )
 def test_option_help_names_the_pyproject_key_it_defaults_to(
@@ -7153,3 +7201,19 @@ def test_option_help_names_the_pyproject_key_it_defaults_to(
 
     assert result.exit_code == 0, result.output
     assert default_note in result.output
+
+
+def _commands(command: Any, *path: str) -> Iterator[tuple[tuple[str, ...], Any]]:
+    yield path, command
+    for name, nested in getattr(command, "commands", {}).items():
+        yield from _commands(nested, *path, name)
+
+
+def test_no_help_text_loses_a_bracket_to_rich() -> None:
+    lost = [
+        (path, text)
+        for path, command in _commands(typer.main.get_command(app))
+        for text in (command.help, *(getattr(param, "help", None) for param in command.params))
+        if text and Text.from_markup(text).plain != text.replace("\\[", "[")
+    ]
+    assert lost == []

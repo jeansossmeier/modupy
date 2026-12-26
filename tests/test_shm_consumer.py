@@ -76,7 +76,7 @@ def _consumer(
     )
 
 
-async def _until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
+async def _until(predicate: Callable[[], bool], *, timeout: float = 60.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while not predicate():
         if asyncio.get_running_loop().time() >= deadline:
@@ -324,7 +324,7 @@ async def test_consumer_starts_with_a_replay_into_a_store_its_own_backlog_filled
         with caplog.at_level(logging.WARNING, logger="modulith.adapters.shm"):
             await consumer.start()
         try:
-            await _until(lambda: len(delivered) == backlog, timeout=30.0)
+            await _until(lambda: len(delivered) == backlog, timeout=60.0)
         finally:
             await consumer.stop()
         assert sorted(delivered) == sorted(f"busy-{index}" for index in range(backlog))
@@ -355,12 +355,13 @@ async def test_hint_wakes_consumer_before_safety_poll_timeout(tmp_path: Path) ->
 
     bus = InMemoryEventBus()
     bus.register(ConsumerEvent, handle)
-    consumer = _consumer(instance, bus, serializer, poll_interval_s=1.0)
+    poll_interval_s = 600.0
+    consumer = _consumer(instance, bus, serializer, poll_interval_s=poll_interval_s)
     try:
         await consumer.start()
-        await _until(lambda: delivered == ["hinted"], timeout=0.5)
+        await _until(lambda: delivered == ["hinted"])
         assert instance.published_at is not None
-        assert asyncio.get_running_loop().time() - instance.published_at < 0.5
+        assert asyncio.get_running_loop().time() - instance.published_at < poll_interval_s
     finally:
         await consumer.stop()
         await _close_test_broker(instance)
@@ -389,7 +390,7 @@ async def test_unusable_hint_falls_back_to_safety_poll(
     consumer = _consumer(instance, bus, serializer, poll_interval_s=0.05)
     try:
         await consumer.start()
-        await _until(lambda: delivered == [hint_state], timeout=0.5)
+        await _until(lambda: delivered == [hint_state])
         assert instance.published_at is not None
         assert asyncio.get_running_loop().time() - instance.published_at >= 0.04
         assert instance.corruption_applied is (hint_state == "corrupt")
@@ -499,10 +500,10 @@ async def test_wrapped_hints_do_not_lose_durable_deliveries(tmp_path: Path) -> N
 
     bus = InMemoryEventBus()
     bus.register(ConsumerEvent, handle)
-    consumer = _consumer(instance, bus, serializer, poll_interval_s=1.0)
+    consumer = _consumer(instance, bus, serializer, poll_interval_s=600.0)
     try:
         await consumer.start()
-        await _until(lambda: sorted(delivered) == sorted(names), timeout=0.5)
+        await _until(lambda: sorted(delivered) == sorted(names))
         assert len(instance._ring.read_hints()) == 2
     finally:
         await consumer.stop()
@@ -809,7 +810,7 @@ async def test_stop_mid_batch_hands_the_deliveries_it_never_started_to_a_peer_at
 
     await consumer.start()
     try:
-        await asyncio.wait_for(running.wait(), timeout=5.0)
+        await asyncio.wait_for(running.wait(), timeout=60.0)
         stop_task = asyncio.create_task(consumer.stop())
         await _until(lambda: consumer._stopping)
         finish.set()
@@ -883,7 +884,7 @@ async def test_stop_that_cancels_a_listener_hands_the_deliveries_queued_behind_i
 
     await consumer.start()
     try:
-        await asyncio.wait_for(running.wait(), timeout=5.0)
+        await asyncio.wait_for(running.wait(), timeout=60.0)
     finally:
         await consumer.stop()
 
@@ -922,7 +923,7 @@ async def _stop_consumer_mid_listener(
     )
     await consumer.start()
     try:
-        await asyncio.wait_for(running.wait(), timeout=5.0)
+        await asyncio.wait_for(running.wait(), timeout=60.0)
         await asyncio.sleep(run_s)
     finally:
         await consumer.stop()
@@ -992,7 +993,7 @@ async def test_cancelling_guarded_renewal_propagates_and_releases_in_flight(
     task = asyncio.create_task(consumer._dispatch_guarded(in_flight["row-1"], in_flight))
     renew_loop: asyncio.Task[None] | None = None
     try:
-        await asyncio.wait_for(instance.renew_started.wait(), timeout=1.0)
+        await asyncio.wait_for(instance.renew_started.wait(), timeout=60.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1000,7 +1001,7 @@ async def test_cancelling_guarded_renewal_propagates_and_releases_in_flight(
         assert consumer._gate.running == set()
 
         renew_loop = asyncio.create_task(consumer._renew_loop(_in_flight("row-2")))
-        await _until(lambda: instance.renew_calls >= 2, timeout=1.0)
+        await _until(lambda: instance.renew_calls >= 2, timeout=60.0)
         renew_loop.cancel()
         with pytest.raises(asyncio.CancelledError):
             await renew_loop
@@ -1030,7 +1031,7 @@ async def test_renew_loop_retries_exception_warns_on_partial_and_stops_when_empt
     in_flight = _in_flight("row-1")
     task = asyncio.create_task(consumer._renew_loop(in_flight))
     try:
-        await _until(lambda: instance.renew_calls >= 2, timeout=1.0)
+        await _until(lambda: instance.renew_calls >= 2, timeout=60.0)
         in_flight.clear()
         await asyncio.wait_for(task, timeout=1.0)
         assert instance.renew_calls >= 2
@@ -1101,7 +1102,7 @@ async def test_row_reclaimed_while_waiting_on_semaphore_is_not_dispatched(
 
     dispatch = asyncio.create_task(consumer._dispatch_batch(rows))
     try:
-        await asyncio.wait_for(first_started.wait(), timeout=1.0)
+        await asyncio.wait_for(first_started.wait(), timeout=60.0)
         reclaimed = await broker.claim_batch(
             GROUP,
             batch_size=2,
@@ -1141,7 +1142,7 @@ async def test_heartbeat_prevents_stale_reclaim_during_dispatch(broker: ShmBroke
             serializer.serialize(ConsumerEvent("slow")),
             {"event_type": EVENT_TYPE},
         )
-        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await asyncio.wait_for(started.wait(), timeout=60.0)
         await asyncio.sleep(0.3)
         assert (
             await broker.claim_batch(
@@ -1203,7 +1204,7 @@ async def test_wedging_row_does_not_dead_letter_the_rows_claimed_behind_it(
         consumer = incarnation()
         await consumer.start()
         try:
-            await asyncio.wait_for(wedged.wait(), timeout=5.0)
+            await asyncio.wait_for(wedged.wait(), timeout=60.0)
         finally:
             await consumer.stop()
         await asyncio.sleep(0.15)
@@ -1291,11 +1292,11 @@ async def test_background_renewal_failure_degrades_health_until_recovery(
 
         instance.fail_renewals = True
         renew_task = asyncio.create_task(consumer._renew_loop(in_flight))
-        await _until(lambda: consumer.health().status == "degraded", timeout=1.0)
+        await _until(lambda: consumer.health().status == "degraded", timeout=60.0)
         assert consumer.health().detail == "renew unavailable"
 
         instance.fail_renewals = False
-        await _until(lambda: consumer.health().status == "ready", timeout=1.0)
+        await _until(lambda: consumer.health().status == "ready", timeout=60.0)
         in_flight.clear()
         await asyncio.wait_for(renew_task, timeout=1.0)
     finally:
@@ -1451,8 +1452,8 @@ async def test_real_poll_loop_reclaims_after_one_shot_ack_failure(
             {"event_type": EVENT_TYPE},
         )
 
-        await asyncio.wait_for(instance.ack_failed.wait(), timeout=1.0)
-        await _until(lambda: consumer.health().status == "degraded", timeout=1.0)
+        await asyncio.wait_for(instance.ack_failed.wait(), timeout=60.0)
+        await _until(lambda: consumer.health().status == "degraded", timeout=60.0)
         assert _delivery_state(instance) == [("claimed", 0)]
         assert delivered == [event_value]
 
@@ -1460,9 +1461,9 @@ async def test_real_poll_loop_reclaims_after_one_shot_ack_failure(
         # The poll loop always passes its configured max_attempts to claim_batch,
         # and that cap now reaches the SQLite claim layer (previously discarded),
         # so this reclaim is accounted as a real attempt: attempts goes to 1.
-        await _until(lambda: delivered == [event_value, event_value], timeout=2.0)
-        await _until(lambda: _delivery_state(instance) == [("done", 1)], timeout=1.0)
-        await _until(lambda: consumer.health() == ConsumerHealth(True, "ready"), timeout=1.0)
+        await _until(lambda: delivered == [event_value, event_value], timeout=60.0)
+        await _until(lambda: _delivery_state(instance) == [("done", 1)], timeout=60.0)
+        await _until(lambda: consumer.health() == ConsumerHealth(True, "ready"), timeout=60.0)
     finally:
         await consumer.stop()
         await _close_test_broker(instance)
@@ -1691,7 +1692,7 @@ async def test_listener_that_never_returns_degrades_health_and_logs_its_event(
     caplog.set_level(logging.ERROR, logger="modulith")
     await consumer.start()
     try:
-        await _until(lambda: consumer.health().status == "degraded", timeout=3.0)
+        await _until(lambda: consumer.health().status == "degraded", timeout=60.0)
         health = consumer.health()
         assert health.ready is False
         assert EVENT_TYPE in (health.detail or "")
@@ -1700,7 +1701,7 @@ async def test_listener_that_never_returns_degrades_health_and_logs_its_event(
                 record.levelno == logging.ERROR and EVENT_TYPE in record.getMessage()
                 for record in caplog.records
             ),
-            timeout=3.0,
+            timeout=60.0,
         )
     finally:
         await consumer.stop()

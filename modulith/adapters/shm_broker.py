@@ -54,6 +54,7 @@ from ..config import (
     DEFAULT_SHM_ORPHAN_RETENTION_SECONDS,
     _validate_retry_backoff,
     _validate_shm_broker_options,
+    retry_backoff_s,
 )
 from ._dead_letter import DeadLetter
 from ._polling_consumer import PollingConsumer
@@ -351,6 +352,7 @@ class ShmBroker:
             retry_backoff_base_seconds=retry_backoff_base_seconds,
             retry_backoff_cap_seconds=retry_backoff_cap_seconds,
         )
+        self._retry_backoff = (retry_backoff_base_seconds, retry_backoff_cap_seconds)
         self._closed = False
 
     # -- Broker protocol ---------------------------------------------------
@@ -715,6 +717,9 @@ class ShmConsumer(PollingConsumer):
             subscribe_when_empty=True,
         )
 
+    def _retry_delay_s(self, attempt: int) -> float | None:
+        return retry_backoff_s(attempt, *self._hint_broker._retry_backoff)
+
     async def _wait_for_hint(self, safety_timeout: float) -> None:
         """Use hints only to shorten the next authoritative SQLite poll."""
         sequence = await self._hint_broker.wait_for_hint(
@@ -1017,17 +1022,16 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
         ),
     )
     registry.register(_SHM_SCHEME, broker)
-    logger.info(
+    logger.debug(
         "registered shm broker (name=%s, capacity=%d)",
         hint_path,
         capacity,
     )
     if _shm_store_is_defaulted(cfg.package, db_path):
         logger.info(
-            "shm broker SQLite store: %s, state directory: %s (default location, "
-            "keyed on the package's install path; set state_dir in production)",
+            "shm broker SQLite store: %s (default location, a state directory keyed "
+            "on the package's install path; set state_dir in production)",
             db_path,
-            state_dir,
         )
     else:
         logger.info(

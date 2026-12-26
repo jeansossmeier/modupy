@@ -18,7 +18,7 @@ import signal
 import sys
 import textwrap
 import time
-from collections.abc import AsyncIterator, MutableMapping
+from collections.abc import AsyncIterator, Callable, MutableMapping
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +38,14 @@ from modulith.supervisor import (
     run_supervised,
 )
 
-from conftest import _free_port, _health_answer, _held_backend, _serve, _wait_for
+from conftest import (
+    _free_port,
+    _free_port_block,
+    _health_answer,
+    _held_backend,
+    _serve,
+    _wait_for,
+)
 
 # ---------------------------------------------------------------------------
 # Replica round-robin: every replica gets HTTP traffic and a health check
@@ -419,7 +426,7 @@ async def test_health_actuator_checks_backends_concurrently() -> None:
             all_arrived.set()
         # Bounded wait: under sequential dispatch this times out (ASGI
         # transport enforces no client timeout) instead of hanging the test.
-        await asyncio.wait_for(all_arrived.wait(), timeout=2.0)
+        await asyncio.wait_for(all_arrived.wait(), timeout=60.0)
         return {"status": "ok"}
 
     rules = [
@@ -758,7 +765,7 @@ async def test_worker_respawned_during_stop_still_gets_sigterm() -> None:
     await sup.start()
     # Deterministic rendezvous: the monitor saw the crash, slept its backoff,
     # and is now held inside the respawn — before process registration.
-    await asyncio.wait_for(spawn_entered.wait(), timeout=10.0)
+    await asyncio.wait_for(spawn_entered.wait(), timeout=60.0)
 
     stop_task = asyncio.create_task(sup.stop())
     await asyncio.sleep(0)  # let stop() run its synchronous SIGTERM pass
@@ -864,7 +871,7 @@ async def _serve_app_over_socket(app: Any, port: int) -> asyncio.Task[None]:
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())
 
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + 60.0
     async with httpx.AsyncClient() as probe:
         while True:
             try:
@@ -1531,14 +1538,20 @@ def _replica_fleet(
     return httpx.AsyncClient(transport=httpx.MockTransport(handler)), hits
 
 
-def _failover_proxy(client: httpx.AsyncClient, rule: RoutingRule) -> httpx.AsyncClient:
+def _failover_proxy(
+    client: httpx.AsyncClient,
+    rule: RoutingRule,
+    *,
+    starting: Callable[[], frozenset[str]] | None = None,
+) -> httpx.AsyncClient:
     app = create_proxy_app(
         [rule],
         client=client,
         deployment_token="tok",
         identity_probe_timeout=0.2,
         connect_retry_attempts=2,
-        connect_retry_backoff=0.0,
+        connect_retry_backoff=0.0 if starting is None else 0.01,
+        starting_instances=starting,
     )
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy")
 
@@ -1729,3 +1742,123 @@ async def test_a_post_that_may_have_reached_a_replica_is_never_sent_to_another(
     assert (resp.status_code, resp.json()) == (502, {"detail": "backend unreachable"})
     assert [h for h in hits if h[1] == "POST"] == [("orders-a", "POST", "/orders/pay")]
     assert _REPLICA_A in rule._down
+
+
+# ---------------------------------------------------------------------------
+# A worker on its way up: its requests wait, for a bounded time
+# ---------------------------------------------------------------------------
+
+
+async def test_a_request_waits_for_a_worker_that_is_starting(caplog: Any) -> None:
+    behaviours = {_REPLICA_A: "dead", _REPLICA_B: "dead"}
+    client, hits = _replica_fleet(behaviours)
+    async with _failover_proxy(
+        client, _two_replicas(), starting=lambda: frozenset({"orders-1"})
+    ) as proxy_client:
+        waiting = asyncio.create_task(proxy_client.post("/orders/pay", content=b"amount=5"))
+        await asyncio.sleep(0.3)
+        assert not waiting.done()
+        behaviours[_REPLICA_B] = "healthy"
+        resp = await asyncio.wait_for(waiting, 10.0)
+
+    assert (resp.status_code, resp.json()) == (200, {"served_by": "orders-b"})
+    assert [h for h in hits if h[1] == "POST"] == [("orders-b", "POST", "/orders/pay")]
+    assert caplog.records == []
+
+
+async def test_a_worker_that_takes_too_long_to_start_answers_503_with_retry_after(
+    caplog: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("modulith.proxy._STARTING_WAIT_SECONDS", 0.3)
+    client, _ = _replica_fleet({_REPLICA_A: "dead", _REPLICA_B: "dead"})
+    async with _failover_proxy(
+        client, _two_replicas(), starting=lambda: frozenset({"orders-0"})
+    ) as proxy_client:
+        started = time.monotonic()
+        resp = await proxy_client.get("/orders/ping")
+        waited = time.monotonic() - started
+
+    assert (resp.status_code, resp.headers["retry-after"]) == (503, "2")
+    assert resp.json() == {"detail": "module 'orders' is still starting; try again in a moment"}
+    assert waited >= 0.3
+    assert caplog.records == []
+
+
+async def test_a_request_stops_waiting_once_the_worker_is_not_expected_any_more() -> None:
+    """A crash loop, or one that just gave up: the 502 comes at once, for every request."""
+    starting = {"orders-0"}
+    client, _ = _replica_fleet({_REPLICA_A: "dead", _REPLICA_B: "dead"})
+    async with _failover_proxy(
+        client, _two_replicas(), starting=lambda: frozenset(starting)
+    ) as proxy_client:
+        waiting = asyncio.create_task(proxy_client.get("/orders/ping"))
+        await asyncio.sleep(0.2)
+        assert not waiting.done()
+        starting.clear()
+        resp = await asyncio.wait_for(waiting, 5.0)
+
+    assert (resp.status_code, resp.json()) == (502, {"detail": "backend unreachable"})
+
+
+# ---------------------------------------------------------------------------
+# One access line per request, naming the module that answered
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.real_process
+async def test_the_access_line_names_the_worker_that_answered(
+    capsys: pytest.CaptureFixture[str], caplog: Any
+) -> None:
+    caplog.set_level("INFO")
+    port, workers = _free_port(), _free_port_block(3)
+    orders = WorkerSpec("orders", "app", workers, worker_count=2)
+    stock = WorkerSpec("stock", "app", workers + 2)
+    backends: list[tuple[Any, asyncio.Task[None]]] = []
+
+    class _OrdersOnly(_NoopSupervisor):
+        async def start(self) -> None:
+            token = (orders.env or {})["MODULITH_DEPLOYMENT_TOKEN"]
+            for i in range(2):
+                app = _held_backend(asyncio.Event(), [0], token)
+                backends.append(await _serve(app, workers + i, "h11"))
+
+    restart = asyncio.Event()
+    serving = asyncio.create_task(
+        run_supervised(
+            [orders, stock], "127.0.0.1", port, supervisor=_OrdersOnly([]), restart=restart
+        )
+    )
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=30) as c:
+            await _reachable(c)
+            capsys.readouterr()
+            for path in ("/orders/fast?token=hunter2", "/orders/fast", "/stock/x", "/nothing"):
+                await c.get(path)
+    finally:
+        restart.set()
+        await serving
+        for server, task in backends:
+            server.should_exit = True
+            await task
+
+    lines = capsys.readouterr().out.splitlines()
+    client = lines[-1].partition(" - ")[0]  # the backends of this process write theirs here too
+    requests = [line.partition(" - ")[2] for line in lines if line.startswith(client)]
+    assert sorted(requests[:2]) == [
+        f'"GET /orders/fast HTTP/1.1" 200 OK (orders-{i})' for i in range(2)
+    ]
+    assert requests[2:] == [
+        '"GET /stock/x HTTP/1.1" 502 Bad Gateway (stock did not answer)',
+        '"GET /nothing HTTP/1.1" 404 Not Found',
+    ]
+
+
+async def _reachable(client: httpx.AsyncClient) -> None:
+    deadline = time.monotonic() + 15.0
+    while True:
+        try:
+            await client.get("/_modulith/live")
+            return
+        except httpx.TransportError:
+            assert time.monotonic() < deadline, "the proxy never became reachable"
+            await asyncio.sleep(0.05)

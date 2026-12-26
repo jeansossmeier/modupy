@@ -558,6 +558,11 @@ What an event may hold:
 async publish(target: str, payload: bytes, headers: dict[str, str] | None) -> None
 async close() -> None
 ```
+A broker may add `async subscriber_groups(targets: list[str]) -> dict[str, set[str]]`,
+the consumer groups subscribed to each target. A worker then sends an event it
+listens to itself as soon as somebody else subscribes to it. Without the method
+a worker that hosts one module keeps every such event in memory and logs a
+WARNING, because the plugin's consumer may not skip copies (see `Consumer`).
 
 **`Consumer`** — cross-process consumer (the broker's consumer half):
 ```
@@ -569,6 +574,11 @@ topology each worker builds one from a `ConsumerSpec` (via the factory
 registered by `modulith_register_consumers`) and only start()/stop()s it — the
 consumer owns its own poll/claim/ack loop and dispatches to the local bus.
 Delivery is at-least-once, so the listeners it feeds must be idempotent.
+An event sent to the broker also reaches the group of the module that published
+it, whose listeners already ran in the publishing process. So a consumer
+acknowledges, without delivering it, a message whose `publisher_module` header,
+a comma-separated list, holds its own module package
+(`<MODULITH_APP_PACKAGE>.<spec.module_name>`). It delivers one without the header.
 
 **`HealthAwareConsumer`** — optional capability layered on `Consumer`:
 ```
@@ -666,8 +676,8 @@ the loop's own thread raises `RuntimeError` — use `await publish(event)`
 there.
 
 `publish_sync()` detects context:
-- **No event loop running on the calling thread** (a plain script, or a sync FastAPI view in Starlette's threadpool while the app's loop runs on another thread) → dispatches on modupy's own persistent daemon-thread loop and blocks until done. It never runs on the app's loop, so an async resource tied to the app's loop, such as an `AsyncEngine` the app also uses, raises "attached to a different loop"; recipe 4 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the caveat
-- **Called from inside a dispatch** (a sync listener, or sync code an async listener runs with `asyncio.to_thread`) → dispatches on a fresh thread with its own loop, so a nested publish does not compete for the executor that is running its caller. The thread ends when the last task the listeners started there does
+- **No event loop running on the calling thread** (a plain script, a sync FastAPI view in Starlette's threadpool while the app's loop runs on another thread, or sync code an async listener runs with `asyncio.to_thread`) → dispatches on modupy's own persistent daemon-thread loop and blocks until done. All async listeners reached this way share that loop, so they can share an async client. It never runs on the app's loop, so an async resource tied to the app's loop, such as an `AsyncEngine` the app also uses, raises "attached to a different loop"; recipe 4 in [docs/COOKBOOK.md](docs/COOKBOOK.md) covers the caveat
+- **Called from inside a sync listener** → dispatches on a fresh thread with its own loop, so a nested publish does not compete for the executor that is running its caller. The thread ends when the last task the listeners started there does
 
 Sync listeners are accepted:
 ```python
@@ -675,9 +685,15 @@ Sync listeners are accepted:
 def reserve_stock(event: OrderCreated) -> None:  # sync def, not async def
     ...
 ```
+<<<<<<< HEAD
 Sync listeners run in the event loop's executor; async listeners run directly.
 An awaitable a sync listener returns (a decorator without `functools.wraps`
 over an async function) is awaited on the loop.
+||||||| 26ac8f8
+Sync listeners run in the event loop's executor; async listeners run directly.
+=======
+Sync listeners run in the event loop's executor, or in one of their own on the persistent loop of `publish_sync()`, where `asyncio.to_thread` calls cannot take their threads; async listeners run directly.
+>>>>>>> 081e4a9
 
 Whatever a listener raises is that listener's failure and nothing else's. `SystemExit` (a `sys.exit()`, or a command-line parser that rejects its arguments) becomes a `RuntimeError` naming the listener, because asyncio would let it end the event loop, and with it the server, the worker or the thread behind `publish_sync()`. A sync listener's `StopIteration`, which a future cannot carry on Python 3.11, becomes one too.
 
@@ -838,34 +854,54 @@ In `modulith/discovery.py`. Used only when no source names the package. The firs
 1. **The nearest caller** (`_detect_from_caller_stack`): use `sys._getframe()` to walk back from the modupy bootstrap call, skipping frames inside the `modulith` package, the stdlib and `__main__`. The first frame left names the application, by its top-level package, when it is in a package of the project: not a single file, not a test file (`test_*.py`, `*_test.py`, `conftest.py`, or anything under a top-level `tests` or `*_tests`), and not installed in site-packages. A framework that runs the publish itself, such as starlette for a background task, is therefore never taken for the application.
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) A file without that name is skipped; one above the cwd must be as protected as the cwd, by the same checks as configuration loading ([§6.3](#63-configuration-resolution)), or detection raises `ConfigurationError`.
 ||||||| 4145127
 2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.)
 =======
 2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported. While tests run, the pytest plugin makes this lookup, and the one for `[tool.modulith]`, start at the test file instead when pytest was started above the project, as in a monorepo.
 >>>>>>> 26ac8f8
+||||||| 26ac8f8
+2. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported. While tests run, the pytest plugin makes this lookup, and the one for `[tool.modulith]`, start at the test file instead when pytest was started above the project, as in a monorepo.
+=======
+2. **The nearest caller, installed** in site-packages, when its module, or the function running in it, imports modulith. No web framework does, so it is the application or a library the application publishes through. Its source tells them apart: when no file of it imports `listener`, the first of the next two packages that has one goes before it.
+>>>>>>> 081e4a9
 
-3. **The code already seen**: the module that registered the first queued listener, then the one defining the event being published, with the same conditions as the caller.
+3. **pyproject.toml** (`_detect_from_pyproject_name`): walk up from cwd looking for `pyproject.toml`, read `[project].name`, and replace hyphens with underscores — the conventional distribution-name → import-package mapping. (This is *not* PEP 503, which governs package-index name normalization and collapses hyphens/dots/underscores to `-`, the opposite direction.) It counts here only when a package of that name can be imported. While tests run, the pytest plugin makes this lookup, and the one for `[tool.modulith]`, start at the test file instead when pytest was started above the project, as in a monorepo.
 
-4. **What is left**: a single-file application, an installed one, a test file, and last the `[project].name` for which no package was found, so the import error names it.
+4. **The code already seen**: the module that registered the first queued listener, then the one defining the event being published, with the same conditions as the caller.
 
-If nothing is found at all, raise `ConfigurationError` with all three escape hatches in the message. A detected package in which no listener was found is logged at WARNING under `topology = "single"`, because every event would then reach nobody.
+5. **What is left**: a single-file application, an installed one, a test file, and last the `[project].name` for which no package was found, so the import error names it.
+
+If nothing is found at all, raise `ConfigurationError` with all three escape hatches in the message. A detected package in which no listener was found is logged at WARNING under `topology = "single"`, because every event would then reach nobody. The publish that starts modupy raises the same `ConfigurationError` instead when nothing but its event led to that package: no code of the project made the call, and the project has another name. That is a package of shared event classes, with the modules somewhere else.
 
 ### 6.5 The Friendly Banner
 
 Logged at INFO via the `modulith` logger:
 
 ```
+<<<<<<< HEAD
 modulith: detected application package 'myapp'
 modulith: discovered 3 module(s): orders, inventory, reports
 modulith: outbox=memory, broker=memory, topology=single
 modulith: outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
 modulith: bootstrapped
+||||||| 26ac8f8
+modulith: detected application package 'myapp'
+modulith: discovered 3 module(s): orders, inventory, reports
+modulith: outbox=memory, broker=memory, topology=single
+modulith: outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
+modulith: ready
+=======
+modulith: discovered 3 module(s): inventory, orders, reports
+modulith: package=myapp, outbox=memory, broker=memory, topology=single
+modulith: outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
+>>>>>>> 081e4a9
 ```
 
 (The contracts subpackage, when present, is discovered and listed as a module too. [§7.2](#72-sqlalchemy-integration) details each step the outbox line names.)
 
-Five log lines that tell the user exactly what's active and how to change it. If they don't want any of it, the message tells them where to turn it off.
+Three log lines that tell the user exactly what's active and how to change it. A process that `modulith dev` or the supervisor started logs them at DEBUG instead, because the command has printed them already.
 
 The banner goes through the standard `modulith` logger at INFO level — it inherits the application's logging config and is **not** printed directly. Python's root logger surfaces only WARNING+ by default (and uvicorn configures only its own loggers), so the hosting application must enable INFO logging — e.g. `logging.basicConfig(level=logging.INFO)` at startup — for the banner to appear.
 
@@ -918,6 +954,7 @@ When `publish()` is called:
 - If a session is bound (by `transaction()` or `bind_session()`), the event is serialized and added as a record in the same session, queued in `session.info["_modulith_pending"]`.
 - After commit, the queued records are dispatched.
 - If commit fails (rollback), the session pops the pending list and nothing is dispatched. A session that is dropped with publications nobody committed logs a WARNING naming their event types.
+- `session.expunge_all()` before a flush also evicts the records. They are added back at the commit, unless changes of the application left the session together with them and are still out of it: then neither is saved, and a WARNING names the event types.
 
 When `publish()` is called outside a transaction context, the bus dispatches directly without persistence (the outbox doesn't apply). On this direct path, an event that routes to a cross-process broker is sent inline (awaited), and a broker publish failure **propagates to the caller** — fail-loud by design: with no outbox row persisted, a swallowed send would lose the event for every remote consumer with zero trace. Callers that need `publish()` decoupled from broker availability use the transactional outbox path (`transaction()` + durable store), where the send happens after commit with retry/dead-letter handling.
 
@@ -985,16 +1022,28 @@ How a sweep finds its records depends on `claim_strategy`:
 A store without the matching capability falls back to the `find_incomplete` path.
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes); the SQL store leaves records still waiting on their backoff out of the sweep's batch, so they never hold back a record that is due. Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` and `modulith outbox failing`, and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
 ||||||| 4145127
 Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` and `modulith outbox failing`, and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
 =======
 Under every strategy a process-per-module worker asks the store only for the records of its own listeners, through the `listeners` keyword of `claim_batch` and `find_incomplete`, so that the backlog of a stopped sibling cannot fill its batches. A store whose method does not name that keyword is not passed it, and may return a page of records the worker has to skip.
+||||||| 26ac8f8
+Under every strategy a process-per-module worker asks the store only for the records of its own listeners, through the `listeners` keyword of `claim_batch` and `find_incomplete`, so that the backlog of a stopped sibling cannot fill its batches. A store whose method does not name that keyword is not passed it, and may return a page of records the worker has to skip.
+=======
+Under every strategy a process-per-module worker asks the store only for the records of its own listeners, through the `listeners` keyword of `claim_batch` and `find_incomplete`, so that the backlog of a stopped sibling cannot fill its batches. In the same way every sweep passes `retry_cutoffs`, the latest last attempt that is due again for each attempt count, so that records waiting for their backoff cannot fill a batch while others are due. A store whose method does not name one of these keywords is not passed it, and may return a page of records the sweep has to skip.
+>>>>>>> 081e4a9
 
 A record belongs to the process that registers its listener, under the record's own listener id or the one `renamed_listeners` maps it to. A record whose listener nobody registers is charged and dead-lettered like a failure when one process hosts every module. A process-per-module worker cannot tell it from a sibling's, so it never charges it: it leaves the record incomplete, and logs one WARNING per listener when such records have waited `max_retry_backoff_seconds` plus ten retry intervals with no process claiming any.
 
+<<<<<<< HEAD
 Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
 >>>>>>> 26ac8f8
+||||||| 26ac8f8
+Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
+=======
+Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING that says when the next attempt is at the latest. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
+>>>>>>> 081e4a9
 
 ### 7.5 Maintenance Operations
 
@@ -1013,10 +1062,16 @@ Exposed via the CLI and as plugin-callable APIs:
 =======
 - `modulith outbox status` — counts of incomplete, completed, dead-lettered
 - `modulith outbox log [TEXT]` — what happened to the publications of the last 24 hours (`--since`), one line each, the archived ones included: state, listener, attempts and last error. `TEXT` keeps those whose payload, event type or listener contains it, or whose id it is; the database does the search. The payload itself is printed only with `--payload`
-- `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it. Exit code 1 when the listener failed again or the row was left to its holder
+- `modulith outbox retry <id>` — force retry of a specific publication, ignoring its backoff, under the same claim or advisory lock the sweep takes; a dead-lettered row gets a fresh attempt budget, and a row a live peer holds is left to it. A lapsed lease holds nothing, so the row of a process that died is delivered. Exit code 1 when the listener failed again or the row was left to its holder
 - `modulith outbox purge --older-than=30d` — clean up completed records; `--dry-run` counts them
+<<<<<<< HEAD
 - `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them, prints each one's outcome (delivered, failed again with its error, or not attempted because a peer holds it) and exits 1 when any failed again. `--event` and `--listener` narrow both to a class or dotted name; a module's name selects all its listeners
 >>>>>>> 26ac8f8
+||||||| 26ac8f8
+- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them, prints each one's outcome (delivered, failed again with its error, or not attempted because a peer holds it) and exits 1 when any failed again. `--event` and `--listener` narrow both to a class or dotted name; a module's name selects all its listeners
+=======
+- `modulith outbox dead-letter` — list dead-lettered events for manual inspection; `--retry-all` resubmits them, prints each one's outcome (delivered, failed again with its error, or not attempted because a peer holds it or retried it first) and exits 1 when any failed again. `--event` and `--listener` narrow both to a class or dotted name; a module's name selects all its listeners
+>>>>>>> 081e4a9
 - `modulith outbox failing` — list publications that are failing but not yet dead-lettered, with attempts, last error and next retry time
 
 A list prints one line per publication whatever its error holds. `status`, `log`, `dead-letter` and `failing` take `--json`: the counts as one object, the others as `{"publications": [...]}`, whose objects hold `id`, `event_type`, `listener`, `state`, `attempt_count`, `last_error`, `published_at`, `last_attempt_at`, `next_retry_at` and `completed_at`, plus `outcome` for `--retry-all` and `payload` for `log --payload`. `retry`, `purge` and `--retry-all` first name the database they change. A database that cannot be used, or that lacks the tables, ends any of them with one `error:` line and exit code 1.
@@ -1052,7 +1107,7 @@ The built-in verifier in `modulith/builtin/verifier.py` ships these rules:
 6. **Contracts is a sink** (`contracts-is-sink`) — every module may import from the contracts module, and the contracts module may not import any application module
 >>>>>>> 26ac8f8
 7. **No import of an `own_process` module** (`own-process-import`, a warning) — a module that imports, outside `if TYPE_CHECKING:`, a module `[tool.modulith] own_process` names loads that module's code into its own process too, which is what `own_process` keeps apart
-8. **Every file with a listener is imported** (`listener-not-imported`) — a `@listener` in a file that nothing imports never registers, and its events are dropped in silence. The message names the file, its listeners with their events, and the import line to add. Only a file that nothing can load is reported. Any import of it in the project counts, inside a function, under a condition or in `main.py` too; so does its dotted name in a string, in a Python file or in `pyproject.toml`, and so does a file that runs by itself: one with a `__main__` guard, or one that builds an application such as `FastAPI()`. Imports by tests do not count. When a computed import may load it, such as `import_module(name)`, it is a warning
+8. **Every file with a listener is imported** (`listener-not-imported`) — a `@listener` in a file that nothing imports never registers, and its events are dropped in silence. The message names the file, its listeners with their events, and the import line to add. Only a file that nothing can load is reported. Any import of it in the project counts, inside a function, under a condition or in `main.py` too; so does its dotted name in a string, in a Python file, `pyproject.toml`, `setup.cfg` or `setup.py`, and so does a file that runs by itself: one with a `__main__` guard, or one that builds an application such as `FastAPI()`. The project is the Git repository or, outside one, the directory with those files. Imports by tests do not count. When something whose target only a run can tell may load it, it is a warning: `import_module(name)`, a module loader, installed entry points or the task autodiscovery of a queue such as Celery
 9. **Stored events stay readable** (`event-schema`) — in a project that keeps a record of its event schemas, a change to an event class that stored events or a process still running cannot survive ([§8.6](#86-event-schemas)). Without a record it reports nothing
 
 Three more findings are about the check itself. `parse-error` (an error, never disabled) names a file or directory that could not be read, because no other rule saw it. `missing-init` (a warning) names a directory beside the modules that holds Python files and no `__init__.py`: Python imports it, but it is no module, so nothing checks it. `unused-ignore` (a warning) names an ignore comment that silences nothing ([§8.3](#83-ratcheting-mode)).
@@ -1134,9 +1189,9 @@ Output is Markdown, written to `MIGRATION.md` or the file `--output` names (`-` 
 
 - **Configuration**: where the settings were read from, and every `[tool.modulith]` name and `MODULITH_*` variable modupy does not read
 - **Modules**: the modules found, and what modupy warned about while it imported them
-- **Workers**: under `topology = "processes"`, whether `modulith run` accepts the configuration and each worker can start with it, checked with the code that starts them: names in `workers`, `own_process` and `subscriptions`, ports, broker targets. In one process, a `workers` or `own_process` name that `run --topology processes` would refuse is a warning
+- **Workers**: under `topology = "processes"`, whether `modulith run` accepts the configuration and each worker can start with it, checked with the code that starts them: names in `workers` and `own_process`, ports, broker targets, and that `fastapi`, `uvicorn` and `httpx` are installed. A name in `subscriptions` that is no module is a warning, as it is for `run`. In one process, a `workers` or `own_process` name that `run --topology processes` would refuse is a warning
 - **Broker connection**: whether an adapter is installed for `broker` and its server answers within 5 seconds; an error under `topology = "processes"`, a warning in one process, which sends nothing to it
-- **Boundary health**: violation count, and drift from the ratchet baseline file that `--baseline=PATH` names (default `.modulith-baseline.json`, the same option and default as `modulith verify`): violations the baseline lists only warn, a violation it does not list is an error, and a missing file counts as an empty baseline
+- **Boundary health**: violation count, and drift from the ratchet baseline file that `--baseline=PATH` names (default `.modulith-baseline.json`, the same option and default as `modulith verify`): violations the baseline lists only warn, a violation it does not list is an error, and a missing file counts as an empty baseline. Under `strict_boundaries`, whatever stops the application from starting is an error: warnings too, in the baseline or not
 - **Process-split readiness**: percentage of cross-module interactions that are events vs direct calls (the "are you ready to split this module?" metric), plus per-module counts of cross-module table references and of tables not prefixed with the module's name — table-only coupling reports a warning even when there are no import/event interactions, and the "microservice-ready" tier requires zero cross-module table references
 <<<<<<< HEAD
 - **Schema drift**: events whose field definitions (name, annotation, default — fingerprinted via AST) changed since the last doctor run. The check is an unconditional fingerprint diff against a cache file (`.modulith-schemas.json`): it flags *every* definition change as the cue to version consciously — it does not read or compare any `schema_version` attribute
@@ -1151,7 +1206,7 @@ Output is Markdown, written to `MIGRATION.md` or the file `--output` names (`-` 
 =======
 - **Schema drift**: what `verify` reports as `event-schema`, an error for a change that stored events cannot survive and a warning for one that is only not recorded yet. A project without a record gets one line that says how to start one
 - **Outbox health**: incomplete, completed, and dead-lettered counts, and whether the application's own Alembic would drop modupy's tables ([§10.1](#101-postgres-outbox-store)). No answer within 5 seconds, missing tables, and a durable outbox no worker could start with are errors; an `outbox_url` that nothing uses is a warning
-- **Listener registration**: listeners in a file that nothing imports (`listener-not-imported`), and listeners a manifest declares that did not register
+- **Listener registration**: how many listeners registered and how many of them a manifest declares, listeners in a file that nothing imports (`listener-not-imported`), and listeners a manifest declares that did not register
 - **SHM notifier**: whether each SHM broker's hint ring actually attached (a `shm_capacity` change on an existing hint file leaves the notifier dead — delivery still works, only slower)
 >>>>>>> 26ac8f8
 - **Actuator token**: under `topology = "processes"`, whether the actuator would start unmounted (`auto` mode, no `MODULITH_ACTUATOR_TOKEN`, non-loopback bind) or refuse to start (`token` mode, no token, reported as an error)
@@ -1162,15 +1217,17 @@ It records nothing, so it runs in a read-only directory and reports the same thi
 
 ### 8.6 Event Schemas
 
-An event outlives the code that published it: rows wait in the outbox, messages wait in a broker, and during a rolling deploy two versions of the application read each other's events. `modulith events --update-schemas` records the fields of every event class the application defines in `.modulith-schemas.json`, in the working directory or beside `pyproject.toml`. Commit the file. From then on `verify` and `doctor` compare the event classes with it, nested dataclasses, lists, unions, enums and typed dicts included:
+An event outlives the code that published it: rows wait in the outbox, messages wait in a broker, and during a rolling deploy two versions of the application read each other's events. `modulith events --update-schemas` records the fields of every event class the application defines in `.modulith-event-schemas.json`, in the working directory or beside `pyproject.toml`. Commit the file. From then on `verify` and `doctor` compare the event classes with it, nested dataclasses and their subclasses, lists, unions, enums and typed dicts included:
 
 | Change | Result |
 |---|---|
 | a field removed or renamed; a new field without a default; a default removed; a changed type; `None`, an enum value or a union member no longer accepted; an event class removed or moved | error, with the field and the safe way to do it |
-| a new field with a default; `None`, an enum value or a union member newly accepted; a new event | warning until it is recorded. It adds which new forms a process still running the old version cannot read: a new enum value or union member, or a new field of a nested value |
+| a new field with a default; `None`, an enum value or a union member newly accepted; a new event | warning until it is recorded. It adds which new forms a process still running the old version cannot read: a new enum value, union member or subclass, or a new field of a nested value |
 | field order, another default, a method, another name for the same type | nothing |
 
-Running `modulith events --update-schemas` again accepts the change, and prints each breaking one it accepts. The rule has the usual ways out: an ignore comment on the `class` line, the baseline and `disabled_rules`. The record is the opt-in: without the file nothing is compared, and the hashes that `doctor` kept in a file of this name up to 0.13 count as no record. An event class that another distribution defines is not recorded; that project keeps its own.
+Running `modulith events --update-schemas` again accepts the change, and prints each breaking one it accepts. The rule has the usual ways out: an ignore comment on the `class` line, the baseline and `disabled_rules`. The record is the opt-in: without the file nothing is compared. An event class that another distribution defines is not recorded; that project keeps its own.
+
+An event may be defined in a file that startup does not import, such as one only `main.py` loads. Once there is a record, `verify` and `doctor` import such a file to compare its events, as `modulith events --update-schemas` does to record them, and leave out any listener it registers. When that import fails, `verify` warns with the file and the reason, and the events keep their recorded fields. A starting application imports nothing for this check.
 
 ---
 
@@ -1308,8 +1365,15 @@ hook whose scheme or destination is empty.
 - Stdout/stderr stream back with module-name prefixes
 - The proxy keeps an idle client connection open for 75 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), longer than a load balancer does
 - SIGTERM and Ctrl-C stop the proxy first and the workers after it, and a second Ctrl-C kills them; crashed workers restart with exponential backoff
+<<<<<<< HEAD
   (crash detection is process exit — there is no periodic health-check polling)
 >>>>>>> 26ac8f8
+||||||| 26ac8f8
+  (crash detection is process exit — there is no periodic health-check polling)
+=======
+- On POSIX, what a worker started in its process group ends once the worker is gone, before any restart
+- A crash is a process that exits. A worker that hangs without exiting is detected only with `worker_liveness_timeout_seconds` set (off by default): the supervisor then polls each worker's `/health` and kills one that has not answered for that long, which restarts it like a crash
+>>>>>>> 081e4a9
 - Topology changes (worker count, module isolation) without app code changes
 
 Usage:
@@ -1352,7 +1416,13 @@ default = 1
 reports = 4
 ```
 
+<<<<<<< HEAD
 There is no `[tool.modulith.supervisor]` subtable; the subtables configuration resolution reads are listed in [§6.3](#63-configuration-resolution). The supervisor's restart policy is built in, not configurable via pyproject (`modulith/supervisor.py`): per-instance exponential backoff starting at 1s, doubling to a 60s cap, with a crash-loop circuit breaker that stops respawning an instance after more than 5 crashes in a row with no healthy run in between, and a backoff reset once an instance has stayed up past the healthy-uptime threshold (defaults to the 60s cap), which also clears the crash streak — so a module that crashes after every run of a few minutes is respawned every time and never trips the breaker. Crash detection is process-exit-based — the supervisor awaits each worker process; with `worker_liveness_timeout_seconds` set it also polls each worker's `/health` and kills a worker that stops answering, which then goes through the same restart policy.
+||||||| 26ac8f8
+There is no `[tool.modulith.supervisor]` subtable; the subtables configuration resolution reads are listed in [§6.3](#63-configuration-resolution). The supervisor's restart policy is built in, not configurable via pyproject (`modulith/supervisor.py`): per-instance exponential backoff starting at 1s, doubling to a 60s cap, with a crash-loop circuit breaker that stops respawning an instance after more than 5 crashes in a row with no healthy run in between (the spacing between crashes is irrelevant — a module crashing every few minutes trips it just the same), and a backoff reset once an instance has stayed up past the healthy-uptime threshold (defaults to the 60s cap), which also clears the crash streak. Crash detection is process-exit-based — the supervisor awaits each worker process; there is no periodic health-check polling.
+=======
+There is no `[tool.modulith.supervisor]` subtable; the subtables configuration resolution reads are listed in [§6.3](#63-configuration-resolution). The supervisor's restart policy is built in, not configurable via pyproject (`modulith/supervisor.py`): per-instance exponential backoff starting at 1s, doubling to a 60s cap, with a crash-loop circuit breaker that stops respawning an instance after more than 5 crashes in a row with no healthy run in between (the spacing between crashes is irrelevant — a module crashing every few minutes trips it just the same), and a backoff reset once an instance has stayed up past the healthy-uptime threshold (defaults to the 60s cap), which also clears the crash streak. The supervisor awaits each worker process, so a crash is an exit; `worker_liveness_timeout_seconds` under `[tool.modulith]` (unset by default) adds the health polling of [§9.3](#93-the-supervisor).
+>>>>>>> 081e4a9
 
 Startup failure modes for the cross-process broker are deliberately loud:
 
@@ -1412,35 +1482,28 @@ history.
 
 An application's own `alembic revision --autogenerate` would propose to drop
 modupy's tables, since its metadata does not list them. The entry point
-`alembic.autogenerate.modupy` (group `alembic.plugins`, Alembic 1.18+) takes
-the drops of the outbox tables, the `broker_*` tables and
-`modulith_alembic_version` out of the revision, in any schema, and logs one
-INFO line. Older versions of Alembic load no plugins; there, importing
-`modulith` in `env.py` registers the same rule. `modulith migrate` and the
-outbox-health check of `modulith doctor` warn when the project's Alembic
-environment runs without the rule, and when one of its revisions already drops
-a modupy table.
+`alembic.autogenerate.modupy` (group `alembic.plugins`) takes the drops of the
+outbox tables, the `broker_*` tables and `modulith_alembic_version` out of the
+revision, in any schema, and logs one INFO line. A table with one of these
+names but without modupy's columns is the application's own, and its drop
+stays. The extras require Alembic 1.18, the first version that loads plugins.
+`modulith migrate` and the outbox-health check of `modulith doctor` warn when
+the project's Alembic environment runs without the rule, and when one of its
+revisions already drops a modupy table. The check reads files and imports
+nothing of the application; an environment it cannot read gets no warning.
 
 ### 10.2 Redis Streams Broker
 
 Extra: `modupy[redis]` (`modulith/adapters/redis_broker.py`). Implements `Broker` against `redis.asyncio`. It is an explicit networked choice for process-per-module deployments.
 
 Select the broker by name, and supply connection options under the
-`[tool.modulith.broker]` subtable (an alias of `[tool.modulith.broker_options]`,
-see [§6.3](#63-configuration-resolution)). TOML forbids one key (`broker`) being both a
-string and a table in the same file, so when you use the options subtable the
-broker *name* comes from `MODULITH_BROKER` or `configure(broker="redis-streams")`:
+`[tool.modulith.broker_options]` subtable (see [§6.3](#63-configuration-resolution)):
 
 ```toml
-# Name only (no connection options): scalar form.
 [tool.modulith]
 broker = "redis-streams"
-```
 
-```toml
-# With connection options: subtable form. Set the name out-of-band, e.g.
-#   export MODULITH_BROKER=redis-streams
-[tool.modulith.broker]
+[tool.modulith.broker_options]
 url = "redis://localhost:6379"
 ```
 
@@ -1620,12 +1683,12 @@ Spring's Scenario abstraction. Builder pattern:
 
 ```python
 class Scenario:
-    def publish(event) -> Self
-    def call(callable, *args, **kwargs) -> Self
-    def expect_event(type) -> Self     # typed: within() returns that type
-    def matching(predicate) -> Self
-    def within(seconds: float) -> Any  # terminal: returns the matched event;
-                                       # raises AssertionError when it never arrives
+    def publish(event) -> Self: ...
+    def call(callable, *args, **kwargs) -> Self: ...
+    def expect_event(type) -> Self: ...     # typed: within() returns that type
+    def matching(predicate) -> Self: ...
+    def within(seconds: float) -> Any: ...  # terminal: returns the matched event;
+                                            # raises AssertionError when it never arrives
 ```
 
 <<<<<<< HEAD
@@ -1641,12 +1704,18 @@ class Scenario:
 Module isolation means a test runs against one module while the rest of the application is stubbed out, and the import state it changed is reset afterwards. The fixtures below do this in the test's own process; for the strictest isolation a test runs in a child process of its own ([§11.4](#114-subprocess-per-test-mode)).
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test and, on teardown, drops every module of the application package first imported during it: the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names. Third-party, stdlib and `modulith` modules stay loaded, and so do application modules imported before the fixture started. When one of those holds the SQLAlchemy `MetaData` on which the dropped modules declared tables, as when a `conftest.py` imports the application's `Base`, the next test that imports them fails with "Table '...' is already defined", so `modulith_app` then gives a `RuntimeWarning` naming the module to import inside the tests. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores `sys.modules` and the manifest registry on exit. Names are dotted module paths: `"myapp.orders"`, not `"orders"`.
 ||||||| 4145127
 For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test and, on teardown, drops every module of the application package first imported during it: the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names. Third-party, stdlib and `modulith` modules stay loaded. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores `sys.modules` and the manifest registry on exit. Names are dotted module paths: `"myapp.orders"`, not `"orders"`.
 =======
 For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test. It also sets the loaded copy of the application aside, so that an import in the test body makes a fresh one, and puts it back afterwards. It keeps the loaded copy, and registers its listeners again, when the test already has objects of it: when the test's file or the file of one of its fixtures imports the application at the top, or a fixture that ran earlier did. It also keeps an application that cannot be imported twice in one process, such as one with SQLModel tables. The application is the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names, plus the project's modules that import it, such as a root-level `main.py`. Other modules stay loaded. The engine modulith builds from `outbox_url` does not pool its connections in such a test: a pooled connection can only be closed on the event loop that opened it, which is gone when the fixture ends. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores the project's modules and the manifest registry on exit. Libraries that the block imported first stay loaded, because some, such as SQLAlchemy, cannot be imported twice. Names are dotted module paths: `"myapp.orders"`, not `"orders"`. A name of `mock_modules` that is no module raises `ValueError`, unless the target's import uses it: a library that is not installed and a generated module can be mocked.
 >>>>>>> 26ac8f8
+||||||| 26ac8f8
+For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test. It also sets the loaded copy of the application aside, so that an import in the test body makes a fresh one, and puts it back afterwards. It keeps the loaded copy, and registers its listeners again, when the test already has objects of it: when the test's file or the file of one of its fixtures imports the application at the top, or a fixture that ran earlier did. It also keeps an application that cannot be imported twice in one process, such as one with SQLModel tables. The application is the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names, plus the project's modules that import it, such as a root-level `main.py`. Other modules stay loaded. The engine modulith builds from `outbox_url` does not pool its connections in such a test: a pooled connection can only be closed on the event loop that opened it, which is gone when the fixture ends. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores the project's modules and the manifest registry on exit. Libraries that the block imported first stay loaded, because some, such as SQLAlchemy, cannot be imported twice. Names are dotted module paths: `"myapp.orders"`, not `"orders"`. A name of `mock_modules` that is no module raises `ValueError`, unless the target's import uses it: a library that is not installed and a generated module can be mocked.
+=======
+For non-isolated tests, the fixtures handle state reset, but only for the tests that request them. `modulith_app` resets the runtime singleton before and after the test. It also sets the loaded copy of the application aside, so that an import in the test body makes a fresh one, and puts it back afterwards. It keeps the loaded copy, and registers its listeners again, when the test already has objects of it: when the test's file or the file of one of its fixtures imports the application at the top, or a fixture that ran earlier did. The modules that a `conftest.py` imported at its top, in `pytest_configure` or in `pytest_sessionstart`, such as settings it changed for the tests, stay loaded unless their import leads to a listener. It also keeps an application that cannot be imported twice in one process, such as one with SQLModel tables. The application is the package the test configured or bootstrapped, or else the one `[tool.modulith] package`, `MODULITH_PACKAGE` or `[project] name` names, plus the project's modules that import it, such as a root-level `main.py`. Other modules stay loaded. The engine modulith builds from `outbox_url` does not pool its connections in such a test: a pooled connection can only be closed on the event loop that opened it, which is gone when the fixture ends. `modulith_module` removes the application package's modules from `sys.modules` for the duration of the `with` block, installs `MagicMock` stand-ins for `mock_modules`, and restores the project's modules and the manifest registry on exit. Libraries that the block imported first stay loaded, because some, such as SQLAlchemy, cannot be imported twice. Names are dotted module paths: `"myapp.orders"`, not `"orders"`. A name of `mock_modules` that is no module raises `ValueError`, unless the target's import uses it: a library that is not installed and a generated module can be mocked.
+>>>>>>> 081e4a9
 
 ### 11.4 Subprocess-Per-Test Mode
 
@@ -1744,11 +1813,13 @@ application modules to derive artifacts; they are build-time tools for trusted
 source. Extraction writes a wheel-buildable project through a staging
 directory and rejects output symlinks, output inside the source package,
 non-empty targets, and any symlink in the copied source. `extract` and
-`k8s-manifest` also read the app in `<package>/main.py`, in a process of its own,
+`k8s-manifest` also read the app in `<package>/main.py`, or in a `main.py` beside
+`pyproject.toml` that builds one, in a process of its own,
 and warn on stderr about what it sets up that no worker runs. Kubernetes
 names are RFC-1123 labels with stable hashes for long inputs, ports must be
 1–65535, only supported broker environment contracts are emitted, the outbox and
-the other settings a pod reads from its environment are passed when they are set,
+the other settings a pod reads from its environment are passed when
+`pyproject.toml` sets them to something other than their default,
 settings without an environment variable are named for the image to carry, and the
 contracts module is passed explicitly. OpenAPI generation requires the
 `fastapi` extra and rejects incompatible collisions or duplicate operation IDs
@@ -1790,11 +1861,18 @@ With `--json`, stdout holds exactly one JSON document, or nothing when the comma
 ### `modulith dev` semantics
 
 `modulith dev` is *almost* `uvicorn --reload` with quality-of-life additions:
-- Prints the discovered module list at startup
 - Runs the boundary verifier at startup and echoes violations as **non-fatal warnings** on stderr — the "warnings in dev, hard checks via `modulith verify` in CI" promise of [§3.2](#32-defaults-so-good-you-dont-change-them). A dev server must start even when the project is half-configured, so a failing check downgrades to a note; it never blocks the launch
+<<<<<<< HEAD
 - Names, also on stderr, each file with a `@listener` that no file of the application imports, as `modulith doctor` does (single process only)
 - Shows a friendly banner with topology and detected adapters
 - Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
+||||||| 26ac8f8
+- Shows a friendly banner with topology and detected adapters
+- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
+=======
+- Prints the banner of [§6.5](#65-the-friendly-banner) once at startup, and not again on a reload
+- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own, unless it fails: the log line of the failed attempt says what the next one is. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
+>>>>>>> 081e4a9
 - Under `--topology=processes`, restarts every worker when a Python file of the project changes (uvicorn's reloader watches one process only). Code that does not import stops the workers, prints the error, and waits for the next change
 
 **It is not a different way to run the app; it's a nicer way.** Users with muscle memory for `uvicorn` keep using `uvicorn`. The CLI is a progressive enhancement.
@@ -1810,18 +1888,15 @@ With `--json`, stdout holds exactly one JSON document, or nothing when the comma
 ### 13.1 Greenfield Adoption
 
 ```bash
-# 1. Install
-uv add modupy
-
-# 2. Define modules as subpackages (zero config). Each needs an __init__.py:
-#    a directory without one is not a package, and discovery skips it.
-mkdir -p myapp/contracts myapp/orders myapp/inventory
-touch myapp/__init__.py myapp/contracts/__init__.py myapp/orders/__init__.py myapp/inventory/__init__.py
-
-# 3. Add a first event, listener and publish (below), then run
-#    (the FastAPI app object lives in myapp/main.py)
-uvicorn myapp.main:app --reload
+uvx --from 'modupy[cli]' modulith init myapp --install   # the quickstart project, with its tests
+cd myapp
+uv run modulith dev myapp.main:app
+uv run modulith add module billing                       # a module, its router and its test
 ```
+
+By hand, a module is a subpackage of the application package, with no configuration.
+Each needs an `__init__.py`: a directory without one is not a package, and discovery skips it.
+A first event, listener and publish look like this:
 
 ```python
 # myapp/contracts/__init__.py
@@ -1863,7 +1938,7 @@ The first `publish()` bootstraps modupy ([§6.1](#61-lazy-bootstrap)): it discov
 
 ```bash
 # 1. Install (the CLI needs the cli extra)
-uv add 'modupy[cli]'
+uv add 'modupy[fastapi,cli]'
 
 # 2. Audit existing structure (writes MIGRATION.md by default; --output to change;
 #    --force to replace a file that already exists.
@@ -2048,13 +2123,15 @@ suites (see Appendix B). The directory is the inventory.
 
 ### Examples: `examples/`
 
-Three runnable examples of growing scale, then three single-file extension references.
+Three runnable examples of growing scale, two for AI products, then three single-file extension references.
 
 | Example | Status | Notes |
 |---|---|---|
 | `quickstart/` (package `myapp`) | ✅ | Small: three modules plus contracts, wired purely through events; the same code runs single-process and under `--topology=processes`. No infrastructure |
 | `demo_app/` (package `shop`) | ✅ | Mid: three modules plus contracts with per-module persistence, idempotent listeners, the durable outbox through `outbox_url`, `modulith migrate` and the outbox CLI, and process-per-module on the default SHM broker. A SQLite file; Docker only to swap in Postgres and Redis |
 | `marketplace/` (packages `marketplace`, `marketplace_platform`) | ✅ | Large: seven modules plus contracts, with a separate platform package registered as a plugin. Docker Postgres |
+| `agent_desk/` (package `desk`) | ✅ | Mid: a help desk whose LangGraph agent runs in a process of its own, with a benchmark of the API while the agent hangs, blocks or crashes |
+| `ai_studio/` (package `studio`) | ✅ | Mid: a shop's reviews with three AI modules of different shapes, one of them in a process of its own |
 | `naming_convention_verifier.py` | ✅ | Reference: a custom verification rule |
 | `redis_streams_broker.py` | ✅ | Reference: a producer-side broker adapter (example scheme `redis-streams-example`); cross-process delivery also needs a consumer for the same scheme |
 | `versioned_json_serializer.py` | ✅ | Reference: a custom outbox storage serializer |
@@ -2116,6 +2193,7 @@ Documentation makes or breaks adoption. The set that ships in the repository:
 - **[Cookbook](docs/COOKBOOK.md)** — short recipes for common patterns (publish-then-listen, outbox with FastAPI, process-per-module deployment)
 - **[Deployment guide](docs/DEPLOYMENT.md)** — single-process, process-per-module and distributed topologies
 - **[Stability guide](docs/STABILITY.md)** — API stability and versioning
+- **[Agent Skill](modulith/skill/SKILL.md)** — the same knowledge for AI coding assistants, shipped in the wheel and copied into a project by `modulith skill install`
 - **[Contributing](CONTRIBUTING.md)** — development setup, tests and the pull request checklist
 
 ### Appendix D — Versioning Policy

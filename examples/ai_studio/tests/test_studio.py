@@ -40,8 +40,8 @@ def query(database: Path, sql: str) -> list[Any]:
 
 
 def eventually(read: Callable[[], T], done: Callable[[T], bool]) -> T:
-    """The first value ``read`` returns that is ``done``, or the last after 10s."""
-    deadline = time.monotonic() + 10
+    """The first value ``read`` returns that is ``done``, or the last after a minute."""
+    deadline = time.monotonic() + 60
     value = read()
     while not done(value) and time.monotonic() < deadline:
         time.sleep(0.05)

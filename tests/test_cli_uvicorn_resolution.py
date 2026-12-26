@@ -63,7 +63,7 @@ def test_exec_uvicorn_prefers_the_uvicorn_beside_the_interpreter(tmp_path, monke
     assert captured["args"] == ["uvicorn", "myapp:app"]
 
 
-def test_exec_uvicorn_falls_back_to_path_without_a_sibling(tmp_path, monkeypatch) -> None:
+def test_exec_uvicorn_falls_back_to_path_without_a_sibling(tmp_path, monkeypatch, capsys) -> None:
     """An interpreter with no co-installed uvicorn (a system python, a
     deliberately shadowed one) must keep resolving through PATH untouched."""
     bare_bin = _make_bin(tmp_path / "bare" / "bin", "python")
@@ -77,3 +77,22 @@ def test_exec_uvicorn_falls_back_to_path_without_a_sibling(tmp_path, monkeypatch
 
     assert captured["resolved"] == str(other_bin / f"uvicorn{_EXE}")
     assert os.environ["PATH"] == str(other_bin)
+    assert capsys.readouterr().err == ""
+
+
+def test_the_uvicorn_of_another_environment_is_named_before_it_runs(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """What it prints then is "No module named 'modulith'", or the application's name."""
+    bare_bin = _make_bin(tmp_path / "bare" / "bin", "python")
+    other_bin = _make_bin(tmp_path / "other" / "bin", "uvicorn")
+    monkeypatch.setattr(sys, "executable", str(bare_bin / f"python{_EXE}"))
+    monkeypatch.setenv("PATH", str(other_bin))
+    monkeypatch.setitem(sys.modules, "uvicorn", None)
+    captured = _capture_resolution(monkeypatch)
+
+    cli._exec_uvicorn(["uvicorn", "myapp:app"])
+
+    note = capsys.readouterr().err
+    assert str(captured["resolved"]) in note
+    assert "pip install 'modupy[fastapi]'" in note

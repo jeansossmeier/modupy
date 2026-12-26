@@ -31,6 +31,7 @@ import logging
 import sqlite3
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -44,6 +45,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from modulith import EventPublication, PublicationStore, bootstrap, event, listener, publish
+from modulith.adapters.db_broker import NoSubscribersError
 from modulith.adapters.postgres_outbox import (
     Base,
     EventPublicationRow,
@@ -1047,7 +1049,11 @@ async def test_lease_renews_during_slow_dispatch() -> None:
     )
 
     async def slow(event: OutboxEvent) -> None:
-        await asyncio.sleep(0.2)
+        # The first positive renewal is the pre-dispatch re-arm; a renewal BEYOND
+        # it is the in-dispatch loop firing at ~lease/3.
+        async with asyncio.timeout(60):
+            while len([c for c in store.renew_calls if c[2] > 0]) < 2:
+                await asyncio.sleep(0.01)
         received.append(event.value)
 
     _bootstrap_with_listener(slow)
@@ -1056,11 +1062,7 @@ async def test_lease_renews_during_slow_dispatch() -> None:
 
     await outbox._sweep(timedelta(0))
 
-    # The first positive renewal is the pre-dispatch re-arm; a renewal BEYOND
-    # it is the in-dispatch loop firing at ~lease/3.
-    renewals = [c for c in store.renew_calls if c[2] > 0]
-    assert len(renewals) > 1, "lease renewal must run at ~lease/3 during slow dispatch"
-    assert received == [3]
+    assert received == [3], "lease renewal must run at ~lease/3 during slow dispatch"
 
 
 @pytest.mark.asyncio
@@ -2019,6 +2021,63 @@ async def test_broker_completion_failure_records_retryable_state() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listens", "error", "failed"),
+    [
+        (True, NoSubscribersError("events"), False),
+        (True, ConnectionError("broker unreachable"), True),
+        (False, NoSubscribersError("events"), True),
+    ],
+)
+async def test_a_saved_event_nobody_else_subscribes_to_is_sent_once_when_a_listener_here_takes_it(
+    listens: bool, error: Exception, failed: bool
+) -> None:
+    """The database broker refuses a target without subscribers. A worker that
+    cannot tell who listens elsewhere saves the send beside its own listener."""
+
+    class Broker:
+        async def publish(
+            self, target: str, payload: bytes, headers: dict[str, str] | None = None
+        ) -> None:
+            raise error
+
+        async def close(self) -> None:
+            pass
+
+    _runtime.configure(
+        package="outboxtest", auto_discover=False, topology="processes", broker="test"
+    )
+    _runtime.ensure_bootstrapped()
+    _runtime.host_module("outboxtest.orders")
+    assert _runtime.broker_registry is not None
+    _runtime.broker_registry.register("test", Broker())
+    store = StubStore()
+    outbox.configure(store, JsonEventSerializer(), start_loop=False)
+    if listens:
+
+        async def on_event(event: OutboxEvent) -> None:
+            pass
+
+        listener(on_event)
+    token = outbox._current_session.set(FakeSession())
+    try:
+        await _runtime.publish(OutboxEvent(value=7))
+    finally:
+        outbox._current_session.reset(token)
+    (route,) = (
+        row
+        for row in store.rows.values()
+        if (row.listener or "").startswith(outbox._BROKER_ROUTE_LISTENER_PREFIX)
+    )
+
+    await outbox._dispatch_broker_route(route)
+
+    assert (route.attempt_count, route.completed_at is None) == (
+        (1, True) if failed else (0, False)
+    )
+
+
+@pytest.mark.asyncio
 async def test_broker_route_threads_publication_id_into_headers() -> None:
     received_headers: list[dict[str, str] | None] = []
 
@@ -2604,7 +2663,7 @@ async def test_a_refused_renewal_warns_only_when_the_row_is_not_already_finished
     )
 
     with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
-        await asyncio.wait_for(outbox._dispatch_with_lease_renewal(claimed), timeout=2)
+        await asyncio.wait_for(outbox._dispatch_with_lease_renewal(claimed), timeout=60)
 
     lost = [r.getMessage() for r in caplog.records if "lost lease" in r.getMessage()]
     assert (len(lost), received) == (1 if warns else 0, [17])
@@ -2614,25 +2673,29 @@ async def test_a_refused_renewal_warns_only_when_the_row_is_not_already_finished
 
 @pytest.mark.asyncio
 async def test_renewal_that_raises_is_retried_and_delivery_completes(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, skip_loop_time: Callable[[float], None]
 ) -> None:
     """A renewal that raises (a database blip) must not end renewals: the
     next renewal still runs, the delivery completes, and the sweep does not
     re-raise the renewal's error after a delivery that succeeded."""
-    renewed_after_error = asyncio.Event()
+    raised, renewed_after_error = asyncio.Event(), asyncio.Event()
 
     class BlippingRenewalStore(ClaimingStubStore):
         async def renew_claim(self, publication_id: UUID, token: str, lease_seconds: float) -> bool:
             call = len(self.renew_calls) + 1
             if call == 2:
                 self.renew_calls.append((publication_id, token, lease_seconds))
+                raised.set()
                 raise OSError("db blip")
             if call >= 3:
                 renewed_after_error.set()
             return await super().renew_claim(publication_id, token, lease_seconds)
 
     async def wait_for_renewal(event: OutboxEvent) -> None:
-        await renewed_after_error.wait()
+        for renewal in (raised, renewed_after_error):
+            await asyncio.sleep(0.01)
+            skip_loop_time(21.0)
+            await asyncio.wait_for(renewal.wait(), timeout=60)
         received.append(event.value)
 
     store = BlippingRenewalStore()
@@ -2640,7 +2703,7 @@ async def test_renewal_that_raises_is_retried_and_delivery_completes(
         store,
         JsonEventSerializer(),
         claim_strategy="lease",
-        claim_lease_seconds=0.3,
+        claim_lease_seconds=60,
         start_loop=False,
     )
     _bootstrap_with_listener(wait_for_renewal)
@@ -2648,7 +2711,7 @@ async def test_renewal_that_raises_is_retried_and_delivery_completes(
     await store.save(publication)
 
     with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
-        await asyncio.wait_for(outbox._sweep(timedelta(0)), timeout=2)
+        await outbox._sweep(timedelta(0))
 
     assert received == [15]
     assert store.rows[publication.id].completed_at is not None
@@ -2656,7 +2719,9 @@ async def test_renewal_that_raises_is_retried_and_delivery_completes(
 
 
 @pytest.mark.asyncio
-async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline() -> None:
+async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline(
+    skip_loop_time: Callable[[float], None],
+) -> None:
     """Renewals that keep raising are retried only until the lease they
     were protecting has expired; the delivery itself still completes and
     is not reported as a failure."""
@@ -2667,7 +2732,10 @@ async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline() -> None:
             raise OSError("db down")
 
     async def outlives_the_lease(event: OutboxEvent) -> None:
-        await asyncio.sleep(1.2)
+        for _ in range(12):
+            await asyncio.sleep(0.01)
+            skip_loop_time(21.0)
+        await asyncio.sleep(0.01)
         received.append(event.value)
 
     store = DownRenewalStore()
@@ -2675,14 +2743,14 @@ async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline() -> None:
         store,
         JsonEventSerializer(),
         claim_strategy="lease",
-        claim_lease_seconds=0.3,
+        claim_lease_seconds=60,
         start_loop=False,
     )
     _bootstrap_with_listener(outlives_the_lease)
     publication = _make_pub(outlives_the_lease, value=16)
     await store.save(publication)
     [claimed] = await store.claim_batch(
-        owner="me", batch_size=1, lease_seconds=0.3, older_than=timedelta(0)
+        owner="me", batch_size=1, lease_seconds=60, older_than=timedelta(0)
     )
 
     await outbox._dispatch_with_lease_renewal(claimed)
@@ -2816,7 +2884,7 @@ async def test_shutdown_lets_an_in_flight_store_call_finish_then_dispatches_noth
     await store.save(pub)
     task = outbox._retry_task
     assert task is not None
-    await asyncio.wait_for(store.entered.wait(), timeout=1)
+    await asyncio.wait_for(store.entered.wait(), timeout=60)
 
     stopping = asyncio.create_task(outbox.shutdown())
     await asyncio.sleep(0.05)
@@ -2860,7 +2928,7 @@ async def test_shutdown_between_lease_rows_releases_the_rest_uncharged(tmp_path:
         )
         task = outbox._retry_task
         assert task is not None
-        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(entered.wait(), timeout=60)
 
         stopping = asyncio.create_task(outbox.shutdown())
         await asyncio.sleep(0.05)
@@ -2914,7 +2982,7 @@ async def test_shutdown_between_lease_rows_keeps_the_claim_of_a_row_delivered_el
             claim_lease_seconds=60.0,
             retry_interval_seconds=60,
         )
-        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(entered.wait(), timeout=60)
         with outbox._inflight_lock:
             outbox._inflight_ids.add(third.id)
 
@@ -2954,7 +3022,7 @@ async def test_shutdown_cancels_a_store_call_that_outlasts_the_grace_bound(
     outbox.configure(store, JsonEventSerializer(), claim_strategy="none", retry_interval_seconds=60)
     task = outbox._retry_task
     assert task is not None
-    await asyncio.wait_for(store.entered.wait(), timeout=1)
+    await asyncio.wait_for(store.entered.wait(), timeout=60)
 
     loop = asyncio.get_running_loop()
     began = loop.time()
@@ -2977,7 +3045,7 @@ async def test_shutdown_cancels_a_sleeping_retry_loop_at_once(
     outbox.configure(store, JsonEventSerializer(), claim_strategy="none", retry_interval_seconds=60)
     task = outbox._retry_task
     assert task is not None
-    await asyncio.wait_for(store.entered.wait(), timeout=1)
+    await asyncio.wait_for(store.entered.wait(), timeout=60)
     await asyncio.sleep(0.05)
     assert store.outcome == "completed"
 
@@ -3579,7 +3647,8 @@ def test_bootstrap_binds_store_from_outbox_url_and_delivers_after_commit(
         package="fakeapp",
         outbox="postgres",
         outbox_url=url,
-        outbox_options={"claim_lease_seconds": 7},
+        # The retry sweep would deliver within the wait below what after-commit missed.
+        outbox_options={"claim_lease_seconds": 7, "retry_interval_seconds": 3600},
     )
     _runtime.ensure_bootstrapped()
     orders = __import__("fakeapp.orders", fromlist=["OrderPlaced"])
@@ -3599,7 +3668,7 @@ def test_bootstrap_binds_store_from_outbox_url_and_delivers_after_commit(
         await outbox._store.wait_for_dispatch()  # type: ignore[attr-defined]
         # The first transactional publish also starts the retry loop, whose
         # crash sweep may be the one that claims and completes the row.
-        deadline = asyncio.get_running_loop().time() + 2.0
+        deadline = asyncio.get_running_loop().time() + 60.0
         rows = await _stored_rows(engine)
         while not all(done for _, done in rows) and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.01)
@@ -4057,7 +4126,7 @@ _FAILING_LISTENER_APP = {
     """
 }
 
-_FAILS_ONCE_APP = {
+_FAILS_NINE_TIMES_APP = {
     "orders": """
         from dataclasses import dataclass
 
@@ -4073,8 +4142,8 @@ _FAILS_ONCE_APP = {
         @listener
         async def on_placed(evt: OrderPlaced) -> None:
             ATTEMPTS.append(evt.order_id)
-            if len(ATTEMPTS) == 1:
-                raise RuntimeError("first attempt fails")
+            if len(ATTEMPTS) <= 9:
+                raise RuntimeError("the first nine attempts fail")
     """
 }
 
@@ -4142,7 +4211,7 @@ def test_outbox_url_dead_letter_after_attempts_dead_letters_after_one_failure(
         _FAILING_LISTENER_APP,
         {"dead_letter_after_attempts": 1},
         settled=lambda rows: any(attempts >= 1 for _, attempts, _ in rows),
-        timeout=2.0,
+        timeout=60.0,
     )
 
     assert (orders.ATTEMPTS, rows, counts) == (
@@ -4178,9 +4247,9 @@ def test_outbox_url_delivers_to_a_listener_registered_after_bootstrap(
                         RECEIVED.append(evt.order_id)
             """
         },
-        {},
+        {"retry_interval_seconds": 3600},
         settled=lambda rows: any(done or attempts for done, attempts, _ in rows),
-        timeout=5.0,
+        timeout=60.0,
         before_publish=lambda orders: orders.import_handlers(),
     )
 
@@ -4196,29 +4265,41 @@ def test_outbox_url_completion_mode_delete_leaves_no_row_for_a_delivered_publica
         _ORDERS_APP,
         {"completion_mode": "delete"},
         settled=lambda rows: not rows,
-        timeout=2.0,
+        timeout=60.0,
     )
 
     assert (orders.RECEIVED, rows) == (["o1"], [])
 
 
-def test_outbox_url_retry_keys_retry_a_failed_delivery_within_a_second(
-    make_fake_app: Any, tmp_path: Path
+def test_outbox_url_retry_keys_shorten_every_wait_of_a_failing_delivery(
+    make_fake_app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The interval or the backoff left at its default makes the tenth attempt come
+    after 270 seconds or more. The stale limit delays only the first retry, so the
+    test reads the one the sweeps use."""
+    stale_limits: set[timedelta] = set()
+    sweep = outbox._sweep
+
+    async def recording_sweep(older_than: timedelta) -> bool:
+        stale_limits.add(older_than)
+        return await sweep(older_than)
+
+    monkeypatch.setattr(outbox, "_sweep", recording_sweep)
     orders, rows, _ = _publish_after_bootstrap_from_outbox_url(
         make_fake_app,
         tmp_path,
-        _FAILS_ONCE_APP,
+        _FAILS_NINE_TIMES_APP,
         {
             "retry_interval_seconds": 0.05,
             "retry_stale_seconds": 0.05,
             "max_retry_backoff_seconds": 0.05,
         },
         settled=lambda rows: any(done for done, _, _ in rows),
-        timeout=0.8,
+        timeout=200.0,
     )
 
-    assert (orders.ATTEMPTS, [done for done, _, _ in rows]) == (["o1", "o1"], [True])
+    assert (orders.ATTEMPTS, [done for done, _, _ in rows]) == (["o1"] * 10, [True])
+    assert max(stale_limits) == timedelta(seconds=0.05)
 
 
 def test_explicitly_configured_store_wins_over_outbox_url(

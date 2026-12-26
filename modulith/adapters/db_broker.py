@@ -3356,7 +3356,8 @@ class DatabaseBroker:
                 groups.setdefault(str(target), set()).add(str(group))
             return groups
 
-        result: dict[str, set[str]] = await self._write(op)
+        async with self._answer_within(self._call_timeout_s):
+            result: dict[str, set[str]] = await self._write(op)
         return result
 
     @_on_owning_loop
@@ -3745,6 +3746,10 @@ class DatabaseConsumer(PollingConsumer):
             # the first message after an idle stretch.
             idle_backoff=True,
         )
+        self._database = broker
+
+    def _retry_delay_s(self, attempt: int) -> float | None:
+        return self._database._retry_delay(attempt)
 
 
 # ---------------------------------------------------------------------------
@@ -3875,7 +3880,7 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
         ),
     )
     registry.register(_DB_SCHEME, broker)
-    logger.info("registered database broker (completion_mode=%s)", completion_mode)
+    logger.debug("registered database broker (completion_mode=%s)", completion_mode)
 
 
 def _broker_opt(opts: dict[str, Any], key: str, env_suffix: str) -> Any:

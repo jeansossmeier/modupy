@@ -12,7 +12,7 @@ import logging
 import sys
 import threading
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -740,6 +740,7 @@ async def test_in_memory_dispatch_hook_publications_carry_real_payload() -> None
         assert b'"x":7' in payload, f"{name} hook got payload {payload!r}"
 
 
+<<<<<<< HEAD
 class _UserBaseError(BaseException):
     pass
 
@@ -879,6 +880,51 @@ async def test_any_error_encoding_the_hook_payload_of_a_delivered_event_degrades
     _assert_one_debug_record_names_the_failed_encode(caplog, error)
 
 
+||||||| 26ac8f8
+=======
+async def test_hook_payload_is_written_from_the_event_as_published(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nothing reads this payload back, so nothing has to be able to rebuild the event."""
+    payloads: list[bytes] = []
+    constructed: list[str] = []
+
+    class _Audit:
+        @hookimpl
+        def modulith_after_event_published(self, event: Any, publication: Any) -> None:
+            payloads.append(publication.payload)
+
+    @event
+    class OrderCreated:
+        def __init__(self, order: dict[str, Any]) -> None:
+            self.order_id = order["id"]
+
+    @event
+    @dataclass(frozen=True)
+    class PageViewed:
+        path: str
+        context: dict[str, Any]
+
+        def __post_init__(self) -> None:
+            constructed.append(self.path)
+
+    configure(package="auditpayload", auto_discover=False)
+    _runtime._extra_plugins.append(_Audit())
+
+    from modulith import publish
+
+    await publish(OrderCreated({"id": "o-1"}))
+    await publish(PageViewed("/", {"at": datetime(2026, 1, 1)}))
+
+    assert payloads == [
+        b'{"order_id":"o-1"}',
+        b'{"context":{"at":"2026-01-01T00:00:00"},"path":"/"}',
+    ]
+    assert constructed == ["/"]
+    assert [r.message for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+>>>>>>> 081e4a9
 def test_is_builtin_plugin_module() -> None:
     """The builtin-module classifier is exact: it recognizes the package's
     own modules — and nothing that merely borrows its name. The old

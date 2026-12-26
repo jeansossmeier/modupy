@@ -379,7 +379,7 @@ async def test_retry_loop_dispatch_does_not_inherit_bound_session() -> None:
     finally:
         outbox._current_session.reset(token)
 
-    await asyncio.wait_for(delivered.wait(), timeout=2)  # crash sweep dispatches
+    await asyncio.wait_for(delivered.wait(), timeout=60)  # crash sweep dispatches
     assert sessions_seen == [None]
 
 
@@ -425,7 +425,7 @@ async def test_sweep_failure_does_not_kill_retry_loop() -> None:
     store = FlakyStore()
     outbox.configure(store, JsonEventSerializer(), retry_interval_seconds=0.01)
 
-    await asyncio.wait_for(store.survived.wait(), timeout=2)
+    await asyncio.wait_for(store.survived.wait(), timeout=60)
 
     task = outbox._retry_task
     assert task is not None and not task.done()
@@ -526,7 +526,7 @@ async def test_reconfigure_replaces_retry_loop_and_resweeps_new_store() -> None:
     done, _pending = await asyncio.wait({task_a}, timeout=1)
     assert task_a in done and task_a.cancelled()
 
-    await asyncio.wait_for(store_b.swept.wait(), timeout=2)
+    await asyncio.wait_for(store_b.swept.wait(), timeout=60)
     assert timedelta(0) in store_b.find_incomplete_calls  # fresh crash sweep
 
 

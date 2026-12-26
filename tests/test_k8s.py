@@ -176,6 +176,24 @@ def test_render_manifests_carries_every_setting_that_changes_what_a_pod_does() -
     assert "hunter2" not in text
 
 
+def test_render_manifests_leaves_a_setting_at_its_default_to_the_env_secret() -> None:
+    """A variable in the manifest beats the Secret, where production turns the outbox on."""
+    settings = {
+        "outbox": "memory",
+        "subscription_source": "manifest",
+        "production": False,
+        "verify_manifests": True,
+        "strict_boundaries": False,
+    }
+    cfg = _cfg(**settings, explicit_keys=frozenset(settings))
+
+    text = render_manifests(cfg, _two_module_specs(), image="shop:dev")
+
+    assert not {f"MODULITH_{name.upper()}" for name in settings} & set(_container_env(text))
+    header = " ".join(text.split("\n---\n", 1)[0].replace("\n#", " ").split())
+    assert "wins over the same variable in this Secret" in header
+
+
 def test_render_manifests_leaves_settings_nobody_set_to_the_pod() -> None:
     env = _container_env(render_manifests(_cfg(), _two_module_specs(), image="shop:dev"))
 
@@ -257,6 +275,27 @@ def test_render_manifests_readiness_and_liveness_probes() -> None:
     assert container["readinessProbe"]["httpGet"]["path"] == "/health"
     assert container["readinessProbe"]["httpGet"]["port"] == 8000
     assert container["livenessProbe"]["tcpSocket"]["port"] == 8000
+
+
+def test_a_pod_goes_on_serving_before_it_stops_and_has_the_time_for_both(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Requests still reach a pod for some seconds after it is told to stop."""
+    text = render_manifests(_cfg(), _two_module_specs(), image="shop:dev")
+    env = _container_env(text)
+    for deployment in _docs_by_kind(text)["Deployment"]:
+        pod = deployment["spec"]["template"]["spec"]
+        [container] = pod["containers"]
+        interpreter, option, code = container["lifecycle"]["preStop"]["exec"]["command"]
+        # What starts the worker is the one program every image has.
+        assert (interpreter, option) == (container["command"][0], "-c")
+        waited: list[float] = []
+        monkeypatch.setattr("time.sleep", waited.append)
+        exec(code, {})
+        assert waited == [5]
+        graceful = int(str(env["UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN"]))
+        # What is left is for the consumer and the outbox to finish.
+        assert pod["terminationGracePeriodSeconds"] == 5 + graceful + 10
 
 
 def test_render_manifests_omits_resources() -> None:
@@ -657,6 +696,49 @@ def test_k8s_manifest_cli_names_the_login_check_that_no_pod_runs(
     assert "app dependencies: require_login" in result.stderr
 
 
+def test_k8s_manifest_cli_keeps_what_the_app_prints_out_of_the_manifest(
+    make_fake_app, tmp_path
+) -> None:
+    main = "print('loading settings from .env')\n" + _LOGIN_IN_MAIN
+    make_fake_app({"orders": _ROUTER}, extra_files={"main.py": main})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+    )
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert set(_docs_by_kind(result.stdout)) == {"Deployment", "Service", "Ingress"}
+    assert "loading settings from .env" in result.stderr
+    assert "app dependencies: require_login" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("source", "runs"),
+    [
+        ("print('did run')\n", False),
+        ("print('did run')\nfrom fastapi import FastAPI\napp = FastAPI()\n", True),
+        ("print('did run')\nfrom fakeapp.web import create_app\napp = create_app()\n", True),
+    ],
+    ids=["a script", "an app", "an app factory elsewhere"],
+)
+def test_k8s_manifest_cli_runs_a_root_main_only_when_it_builds_an_app(
+    make_fake_app, tmp_path, source, runs
+) -> None:
+    web = "from fastapi import FastAPI\ndef create_app():\n    return FastAPI()\n"
+    make_fake_app({"orders": _ROUTER}, extra_files={"web.py": web})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+    )
+    (tmp_path / "main.py").write_text(source)
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert ("did run" in result.stderr) is runs
+    assert ("there is no fakeapp.main:app to check" in result.stderr) is not runs
+
+
 def test_k8s_manifest_cli_keeps_stdout_a_manifest_when_the_app_cannot_be_read(
     make_fake_app, tmp_path
 ) -> None:
@@ -712,6 +794,7 @@ def test_k8s_manifest_cli_stdout_output_starts_with_comment_and_has_ingress(
     assert "kind: Ingress" in result.output
 
 
+<<<<<<< HEAD
 def test_k8s_manifest_cli_needs_no_broker_url_in_production(make_fake_app, monkeypatch, tmp_path):
     """The pods read it from a Secret, so the machine that writes the manifest
     need not know it. Starting the application still does."""
@@ -767,19 +850,49 @@ def test_k8s_manifest_cli_renders_a_database_broker_url_with_a_raw_bracket_in_it
 
 def test_k8s_manifest_cli_carries_an_outbox_configured_in_the_environment(
     make_fake_app, monkeypatch, tmp_path
+||||||| 26ac8f8
+def test_k8s_manifest_cli_carries_an_outbox_configured_in_the_environment(
+    make_fake_app, monkeypatch, tmp_path
+=======
+@pytest.mark.parametrize(
+    ("file", "shell", "written"),
+    [("", "postgres", None), ('outbox = "postgres"\n', "memory", "postgres")],
+    ids=["set in the shell only", "overridden in the shell"],
+)
+def test_k8s_manifest_cli_names_a_setting_that_only_this_shell_holds(
+    make_fake_app, monkeypatch, tmp_path, file, shell, written
+>>>>>>> 081e4a9
 ):
     make_fake_app({"orders": ""})
-    (tmp_path / "pyproject.toml").write_text('[tool.modulith]\npackage = "fakeapp"\n')
+    (tmp_path / "pyproject.toml").write_text(f'[tool.modulith]\npackage = "fakeapp"\n{file}')
     monkeypatch.setenv("MODULITH_BROKER", "database")
     monkeypatch.setenv("MODULITH_BROKER_URL", "postgresql+asyncpg://shop:hunter2@db/broker")
-    monkeypatch.setenv("MODULITH_OUTBOX", "postgres")
+    monkeypatch.setenv("MODULITH_OUTBOX", shell)
     monkeypatch.setenv("MODULITH_OUTBOX_URL", "postgresql+asyncpg://shop:hunter3@db/shop")
 
     result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
 
     assert result.exit_code == 0, result.output
-    assert _container_env(result.stdout)["MODULITH_OUTBOX"] == "postgres"
+    assert _container_env(result.stdout).get("MODULITH_OUTBOX") == written
+    (note,) = [line for line in result.stderr.splitlines() if "MODULITH_OUTBOX" in line]
+    assert "pyproject.toml" in note
+    assert "fakeapp-env" in note
     assert "hunter" not in result.output
+
+
+def test_k8s_manifest_cli_says_nothing_of_a_shell_that_agrees_with_the_file(
+    make_fake_app, monkeypatch, tmp_path
+):
+    make_fake_app({"orders": ""})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\nstrict_boundaries = true\n'
+    )
+    monkeypatch.setenv("MODULITH_STRICT_BOUNDARIES", "true")
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert _container_env(result.stdout)["MODULITH_STRICT_BOUNDARIES"] == "true"
+    assert "MODULITH_STRICT_BOUNDARIES" not in result.stderr
 
 
 def test_k8s_manifest_cli_says_which_settings_the_image_must_hold(

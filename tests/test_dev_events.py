@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -24,7 +25,14 @@ from modulith.builtin import outbox
 from modulith.cli import app
 from modulith.runtime import _runtime
 
-from conftest import _free_port, _free_port_block, _wait_for, replace_current_event_loop
+from conftest import (
+    _end_group,
+    _free_port,
+    _free_port_block,
+    _start_group,
+    _wait_for,
+    replace_current_event_loop,
+)
 
 runner = CliRunner()
 
@@ -87,6 +95,26 @@ async def test_a_line_names_the_publisher_and_each_listener(
     from fakeapp.orders import create  # type: ignore[import-not-found]
 
     await create("ord-secret")
+
+    assert _lines(capsys) == [
+        "event:    OrderCreated from orders → payments.charge N ms",
+        "event:      PaymentReceived from payments → orders.on_payment N ms",
+    ]
+
+
+def test_a_line_names_the_publisher_of_publish_sync(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """From a ``def`` route and from a ``def`` listener: each publishes on another thread."""
+    source = {
+        name: text.replace("async def", "def").replace("await publish(", "publish_sync(")
+        for name, text in _SHOP.items()
+    }
+    make_fake_app({n: t.replace("publish\n", "publish_sync\n") for n, t in source.items()})
+    configure(package="fakeapp")
+    from fakeapp.orders import create
+
+    create("ord-1")
 
     assert _lines(capsys) == [
         "event:    OrderCreated from orders → payments.charge N ms",
@@ -220,6 +248,34 @@ async def tell(event: PaymentReceived) -> None:
     assert failed in lines[2]
 
 
+async def test_a_delivery_that_fails_is_left_to_the_consumer_that_logs_it(
+    make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The consumer's line has the attempt and the next one, so a second would say less."""
+    failing_once = (
+        "from modulith import listener\n"
+        "from fakeapp.contracts import OrderCreated\n"
+        "seen = []\n"
+        "@listener\n"
+        "async def store(event: OrderCreated) -> None:\n"
+        "    seen.append(event)\n"
+        "    if len(seen) == 1:\n"
+        "        raise ConnectionError\n"
+    )
+    make_fake_app({"contracts": _EVENTS, "storage": failing_once})
+    configure(package="fakeapp")
+    _runtime.ensure_bootstrapped()
+    from fakeapp.contracts import OrderCreated  # type: ignore[import-not-found]
+
+    assert _runtime.event_bus is not None
+    with pytest.raises(ConnectionError):
+        await _runtime.dispatch_local(OrderCreated("1"), _runtime.event_bus)
+    assert _lines(capsys) == []
+
+    await _runtime.dispatch_local(OrderCreated("1"), _runtime.event_bus)
+    assert _lines(capsys) == ["event:    OrderCreated from the broker → storage.store N ms"]
+
+
 async def test_a_plugin_that_refuses_an_event_does_not_silence_the_next(
     make_fake_app: Callable[..., str], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -337,14 +393,13 @@ async def post(order_id: str) -> None:
     options = ["--topology", topology, "--port", str(port)]
     if topology == "processes":
         options += ["--worker-port-base", str(_free_port_block(3))]
-    process = subprocess.Popen(
+    process = _start_group(
         [sys.executable, "-m", "modulith", "dev", "fakeapp.main:app", *options],
         cwd=tmp_path,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         encoding="utf-8",
-        start_new_session=os.name != "nt",
     )
     printed: list[str] = []
     assert process.stdout is not None
@@ -352,7 +407,7 @@ async def post(order_id: str) -> None:
     reader.start()
     last = "PaymentReceived"
     try:
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + 300
         while time.monotonic() < deadline and not any(last in line for line in printed):
             request = urllib.request.Request(
                 f"http://127.0.0.1:{port}/orders/ord-secret", method="POST"
@@ -367,13 +422,15 @@ async def post(order_id: str) -> None:
             process.terminate()
         else:
             os.killpg(process.pid, signal.SIGINT)
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            process.kill()
+        _end_group(process)
         reader.join(timeout=10)
 
     log = "".join(printed)
+    # Once, whichever process of the command and its server or workers found them.
+    assert log.count("discovered 3 module(s): contracts, orders, payments") == 1, log
+    assert log.count("outbox disabled: ") == 1, log
     if topology == "single":
         assert re.search(
             r"^event:    OrderCreated from orders → payments\.charge .+ ms$", log, re.M
@@ -382,7 +439,7 @@ async def post(order_id: str) -> None:
             r"^event:      PaymentReceived from payments → orders\.on_payment ", log, re.M
         )
     else:
-        assert "[orders] event:    OrderCreated from orders → sent to the shm broker" in log
+        assert "[orders] event:    OrderCreated from orders → sent to the shm broker" in log, log
         assert "[payments] event:    OrderCreated from the broker → payments.charge " in log
         assert (
             "[payments] event:      PaymentReceived from payments → sent to the shm broker" in log

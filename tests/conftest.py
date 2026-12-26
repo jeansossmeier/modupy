@@ -21,11 +21,16 @@ reset, so test order can never matter.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import functools
 import importlib
+import logging
 import os
 import random
 import re
+import signal
 import socket
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -57,6 +62,23 @@ def replace_current_event_loop() -> None:
         _installed_loop.close()
     _installed_loop = asyncio.new_event_loop()
     asyncio.set_event_loop(_installed_loop)
+
+
+@pytest.fixture
+def skip_loop_time(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Moves the running loop's clock ahead: every deadline up to there is due at
+    once, however fast or slow the machine is."""
+    skipped = 0.0
+
+    def skip(seconds: float) -> None:
+        nonlocal skipped
+        if not skipped:
+            loop = asyncio.get_running_loop()
+            real = loop.time
+            monkeypatch.setattr(loop, "time", lambda: real() + skipped)
+        skipped += seconds
+
+    return skip
 
 
 def pytest_sessionfinish() -> None:
@@ -119,6 +141,20 @@ def _fresh_runtime() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _restore_root_log_level() -> Iterator[None]:
+    """Undo the root-logger level ``dev``/``run`` install.
+
+    Owning the root logger is deliberate in those two commands (they are
+    process entry points), but in-process ``CliRunner`` invocations would
+    otherwise leak that level into every later test.
+    """
+    root = logging.getLogger()
+    level = root.level
+    yield
+    root.setLevel(level)
+
+
+@pytest.fixture(autouse=True)
 def _private_home(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -136,29 +172,28 @@ def _private_home(
         monkeypatch.setenv(name, home)
 
 
-def _free_port() -> int:
-    """Find a free TCP port by binding to port 0, then releasing it.
+_given_ports: set[int] = set()
 
-    TOCTOU-style: the port is released before return, so another process
-    could claim it. Callers should bind immediately after calling this.
-    """
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port: int = sock.getsockname()[1]
-    return port
+
+def _free_port() -> int:
+    """A free TCP port that no other call in this run has returned."""
+    return _free_port_block(1)
 
 
 def _free_port_block(size: int) -> int:
     """The first of ``size`` consecutive free TCP ports, all below 32768.
 
     A proxy plus its workers need adjacent ports, and the server binds them
-    seconds after this probe releases them. ``_free_port`` would land in the
-    ephemeral range (Linux 32768+, macOS and Windows 49152+), where any
+    seconds after this probe releases them. A port the system chooses would be
+    in the ephemeral range (Linux 32768+, macOS and Windows 49152+), where any
     outgoing connection in that window can take a worker's port, so the block
-    is drawn from below it.
+    is drawn from below it. Nor does the system remember which port it gave out
+    last, so a test that asks for two could get the same one twice.
     """
     while True:
         base = random.randrange(20000, 32768 - size)
+        if not _given_ports.isdisjoint(range(base, base + size)):
+            continue
         held: list[socket.socket] = []
         try:
             for port in range(base, base + size):
@@ -169,7 +204,70 @@ def _free_port_block(size: int) -> int:
         finally:
             for sock in held:
                 sock.close()
+        _given_ports.update(range(base, base + size))
         return base
+
+
+# Reads "+command" and "-command" lines, and runs the commands left when the test
+# process is gone, however it ended.
+_REAPER = """
+import subprocess, sys
+left = {}
+for line in sys.stdin:
+    if line[0] == "+":
+        left[line[1:]] = None
+    else:
+        left.pop(line[1:], None)
+for command in left:
+    subprocess.run(command, shell=True, stderr=subprocess.DEVNULL)
+"""
+
+
+@functools.cache
+def _reaper() -> subprocess.Popen[bytes]:
+    reaper = subprocess.Popen(
+        [sys.executable, "-c", _REAPER], stdin=subprocess.PIPE, start_new_session=True
+    )
+    atexit.register(reaper.communicate)
+    return reaper
+
+
+def _reap(sign: str, command: str) -> None:
+    """Have ``command`` run (``+``), or no longer (``-``), if this process is killed."""
+    stdin = _reaper().stdin
+    assert stdin is not None
+    os.write(stdin.fileno(), f"{sign}{command}\n".encode())
+
+
+def _start_group(command: list[str], **options: Any) -> subprocess.Popen[Any]:
+    """``command`` as the leader of a process group that does not outlive this process.
+
+    ``_end_group`` ends it. On Windows, which has no process groups, a plain child.
+    """
+    if os.name == "nt":
+        return subprocess.Popen(command, **options)
+    _reaper()
+    return subprocess.Popen(
+        command,
+        start_new_session=True,
+        preexec_fn=lambda: _reap("+", _kill_command(os.getpid())),
+        **options,
+    )
+
+
+def _kill_command(pgid: int) -> str:
+    return f"kill -s KILL -- -{pgid}"
+
+
+def _end_group(process: subprocess.Popen[Any]) -> None:
+    """Kill the group ``process`` leads, unless it has ended, and reap it."""
+    if os.name == "nt":
+        process.kill()
+    else:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        _reap("-", _kill_command(process.pid))
+    process.wait()
 
 
 async def _serve(app: Any, port: int, http: Any) -> tuple[Any, asyncio.Task[None]]:

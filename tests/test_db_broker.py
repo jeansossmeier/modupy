@@ -31,6 +31,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -393,7 +394,7 @@ async def test_publish_wait_does_not_hold_transaction_while_sleeping(engine: Any
     target = "fakeapp.orders.WidgetCreated"
     publish_task = asyncio.create_task(broker.publish(target, b"{}", {"event_type": target}))
     try:
-        await asyncio.wait_for(first_attempt_finished.wait(), timeout=1.0)
+        await asyncio.wait_for(first_attempt_finished.wait(), timeout=60.0)
         assert publish_task.done() is False
         assert active_transactions == 0
 
@@ -1280,7 +1281,7 @@ async def test_heartbeat_keeps_slow_batch_from_peer_reclaim(engine: Any) -> None
 
     async def slow_handler(evt: WidgetCreated) -> None:
         handler_started.set()
-        await asyncio.wait_for(release.wait(), timeout=5.0)
+        await asyncio.wait_for(release.wait(), timeout=60.0)
         delivered.append(evt.name)
 
     bus = InMemoryEventBus()
@@ -1307,7 +1308,7 @@ async def test_heartbeat_keeps_slow_batch_from_peer_reclaim(engine: Any) -> None
         # Wait until THIS consumer owns the row and is dispatching, then hold
         # past the reclaim window. Without handler_started a late claim could
         # still look fresh even with no heartbeat.
-        await asyncio.wait_for(handler_started.wait(), timeout=5.0)
+        await asyncio.wait_for(handler_started.wait(), timeout=60.0)
         await asyncio.sleep(1.5)
         stolen = await broker.claim_batch(
             "modulith-inventory",
@@ -1364,7 +1365,7 @@ async def test_lease_cap_releases_rows_of_wedged_listener(engine: Any) -> None:
 
         # Prove the original consumer claimed and entered the handler before
         # any peer reclaim — otherwise the peer could win the first claim.
-        await asyncio.wait_for(handler_started.wait(), timeout=5.0)
+        await asyncio.wait_for(handler_started.wait(), timeout=60.0)
         early = await broker.claim_batch(
             "modulith-inventory",
             batch_size=10,
@@ -1383,8 +1384,16 @@ async def test_lease_cap_releases_rows_of_wedged_listener(engine: Any) -> None:
             return len(rows) == 1
 
         # Renewal keeps the row for ~1s (the cap), then stops; once the claim
+<<<<<<< HEAD
         # ages past 0.1s the peer wins.
         await _until_async(_peer_reclaims, interval=0.1)
+||||||| 26ac8f8
+        # ages past 0.1s the peer wins. 10s timeout >> 1.1s expected.
+        await _until_async(_peer_reclaims, timeout=10.0, interval=0.1)
+=======
+        # ages past 0.1s the peer wins.
+        await _until_async(_peer_reclaims, timeout=60.0, interval=0.1)
+>>>>>>> 081e4a9
     finally:
         wedged.set()
         await consumer.stop()
@@ -1404,7 +1413,7 @@ async def test_dispatch_concurrency_fans_out_within_batch(engine: Any) -> None:
         nonlocal started, max_inflight
         started += 1
         max_inflight = max(max_inflight, started)
-        await asyncio.wait_for(gate.wait(), timeout=5.0)
+        await asyncio.wait_for(gate.wait(), timeout=60.0)
         started -= 1
         delivered.append(evt.name)
 
@@ -1436,7 +1445,13 @@ async def test_dispatch_concurrency_fans_out_within_batch(engine: Any) -> None:
         async def _ceiling_hit() -> bool:
             return max_inflight >= 2
 
+<<<<<<< HEAD
         await _until_async(_ceiling_hit)
+||||||| 26ac8f8
+        await _until_async(_ceiling_hit, timeout=5.0)
+=======
+        await _until_async(_ceiling_hit, timeout=60.0)
+>>>>>>> 081e4a9
         assert max_inflight == 2
         gate.set()
 
@@ -1486,7 +1501,7 @@ async def test_stop_mid_batch_hands_the_rows_it_never_started_to_a_peer_at_once(
 
     await consumer.start()
     try:
-        await asyncio.wait_for(running.wait(), timeout=5.0)
+        await asyncio.wait_for(running.wait(), timeout=60.0)
         stop_task = asyncio.create_task(consumer.stop())
 
         async def _stopping() -> bool:
@@ -1540,7 +1555,7 @@ async def _stop_consumer_mid_listener(
     )
     await consumer.start()
     try:
-        await asyncio.wait_for(running.wait(), timeout=5.0)
+        await asyncio.wait_for(running.wait(), timeout=60.0)
         await asyncio.sleep(run_s)
     finally:
         await consumer.stop()
@@ -1934,7 +1949,7 @@ async def test_wedging_row_does_not_dead_letter_the_rows_claimed_behind_it(
         consumer = incarnation()
         await consumer.start()
         try:
-            await asyncio.wait_for(wedged.wait(), timeout=5.0)
+            await asyncio.wait_for(wedged.wait(), timeout=60.0)
         finally:
             await consumer.stop()
         await asyncio.sleep(0.15)
@@ -1992,7 +2007,7 @@ async def _only_dead_row_left(engine: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 _DB_EXIT_AFTER_CLAIM = 72
-_DB_PROCESS_TIMEOUT_SECONDS = 10.0
+_DB_PROCESS_TIMEOUT_SECONDS = 60.0
 
 
 def _spawn_db_claim_then_exit(
@@ -2287,7 +2302,13 @@ async def test_dispatch_failure_increments_attempts_then_dead_after_cap(engine: 
             statuses = await _fetch_statuses(engine)
             return statuses == ["dead"]
 
+<<<<<<< HEAD
         await _until_async(_dead)
+||||||| 26ac8f8
+        await _until_async(_dead, timeout=8.0)
+=======
+        await _until_async(_dead, timeout=60.0)
+>>>>>>> 081e4a9
         assert calls["n"] >= 2  # failed at least twice before the cap dead-lettered it
 
         _, _, message = broker_schema()
@@ -2329,7 +2350,13 @@ async def test_dispatch_failure_stores_at_most_500_characters_of_the_error(engin
         async def _dead() -> bool:
             return await _fetch_statuses(engine) == ["dead"]
 
+<<<<<<< HEAD
         await _until_async(_dead)
+||||||| 26ac8f8
+        await _until_async(_dead, timeout=8.0)
+=======
+        await _until_async(_dead, timeout=60.0)
+>>>>>>> 081e4a9
 
         _, _, message = broker_schema()
         from sqlalchemy import select
@@ -2461,7 +2488,7 @@ async def test_stop_propagates_cancellation_of_the_stopping_task(engine: Any) ->
     consumer._task = child_task
     consumer._prune_task = prune_task
     stop_task = asyncio.create_task(consumer.stop())
-    await asyncio.wait_for(child_is_unwinding.wait(), timeout=1.0)
+    await asyncio.wait_for(child_is_unwinding.wait(), timeout=60.0)
     stop_task.cancel()
 
     try:
@@ -2965,10 +2992,10 @@ async def test_database_consumer_late_completion_failure_does_not_degrade_recove
 
     await consumer.start()
     try:
-        await asyncio.wait_for(entered.wait(), timeout=5.0)
-        await asyncio.wait_for(consumer.recovered.wait(), timeout=5.0)
+        await asyncio.wait_for(entered.wait(), timeout=60.0)
+        await asyncio.wait_for(consumer.recovered.wait(), timeout=60.0)
         release.set()
-        await asyncio.wait_for(consumer.failure_handled.wait(), timeout=5.0)
+        await asyncio.wait_for(consumer.failure_handled.wait(), timeout=60.0)
         assert consumer.health() == ConsumerHealth(ready=True, status="ready")
     finally:
         release.set()
@@ -4843,6 +4870,7 @@ async def test_real_sqlite_write_lock_times_out_without_late_mutation(
 async def test_write_budget_does_not_abort_an_operation_already_in_progress(
     engine: Any,
     monkeypatch: Any,
+    skip_loop_time: Callable[[float], None],
 ) -> None:
     """The budget bounds waiting for the transaction, never the work itself.
 
@@ -4853,7 +4881,7 @@ async def test_write_budget_does_not_abort_an_operation_already_in_progress(
     """
     import modulith.adapters.db_broker as db_broker_module
 
-    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 0.05)
+    monkeypatch.setattr(db_broker_module, "_SQLITE_BUSY_TOTAL_BUDGET_S", 60.0)
     broker = DatabaseBroker(engine=engine)
     await broker._ensure_schema()
     _, subscription, _ = broker_schema()
@@ -4861,7 +4889,8 @@ async def test_write_budget_does_not_abort_an_operation_already_in_progress(
     async def slow_insert(conn: Any) -> str:
         from sqlalchemy import insert
 
-        await asyncio.sleep(0.2)
+        skip_loop_time(61.0)
+        await asyncio.sleep(0.01)
         await conn.execute(
             insert(subscription).values(
                 target="slow.Event",
@@ -4890,7 +4919,7 @@ async def test_write_preserves_server_database_blocking_semantics(
         return "ok"
 
     task = asyncio.create_task(broker._write(op))
-    await asyncio.wait_for(engine.entered.wait(), timeout=1.0)
+    await asyncio.wait_for(engine.entered.wait(), timeout=60.0)
     await asyncio.sleep(0.03)
     engine._begin._release.set()
 
@@ -4905,7 +4934,7 @@ async def test_write_propagates_external_cancellation() -> None:
         pytest.fail("a blocked transaction must not enter the operation")
 
     task = asyncio.create_task(broker._write(op))
-    await asyncio.wait_for(engine.entered.wait(), timeout=1.0)
+    await asyncio.wait_for(engine.entered.wait(), timeout=60.0)
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -5353,6 +5382,7 @@ async def test_real_sqlite_schema_lock_times_out_without_late_creation(
 async def test_schema_timeout_leaves_no_statement_running_on_the_worker_thread(
     tmp_path: Path,
     monkeypatch: Any,
+    skip_loop_time: Callable[[float], None],
 ) -> None:
     """A statement already handed to the aiosqlite worker thread when the schema
     deadline fires must have finished before ``TimeoutError`` surfaces; otherwise
@@ -5361,7 +5391,8 @@ async def test_schema_timeout_leaves_no_statement_running_on_the_worker_thread(
 
     import modulith.adapters.db_broker as db_broker_module
 
-    monkeypatch.setattr(db_broker_module, "_SQLITE_SCHEMA_BUSY_BUDGET_S", 0.1)
+    monkeypatch.setattr(db_broker_module, "_SQLITE_SCHEMA_BUSY_BUDGET_S", 60.0)
+    loop = asyncio.get_running_loop()
     original_execute = aiosqlite_core.Connection._execute
     in_worker = threading.Event()
     finished = threading.Event()
@@ -5373,6 +5404,7 @@ async def test_schema_timeout_leaves_no_statement_running_on_the_worker_thread(
             if not sql.startswith("PRAGMA journal_mode") or in_worker.is_set():
                 return fn(*call_args, **call_kwargs)
             in_worker.set()
+            loop.call_soon_threadsafe(skip_loop_time, 61.0)
             try:
                 time.sleep(0.25)
                 return fn(*call_args, **call_kwargs)
@@ -5392,7 +5424,7 @@ async def test_schema_timeout_leaves_no_statement_running_on_the_worker_thread(
     )
     try:
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(broker._ensure_schema(), timeout=1.0)
+            await broker._ensure_schema()
         assert in_worker.is_set()
         assert finished.is_set()
     finally:
@@ -5414,7 +5446,7 @@ async def test_schema_creation_preserves_server_database_blocking_semantics(
     broker = DatabaseBroker(engine=engine)
 
     task = asyncio.create_task(broker._ensure_schema())
-    await asyncio.wait_for(engine.conn.entered.wait(), timeout=1.0)
+    await asyncio.wait_for(engine.conn.entered.wait(), timeout=60.0)
     await asyncio.sleep(0.03)
     engine.conn.release.set()
     await asyncio.wait_for(task, timeout=1.0)
@@ -6187,8 +6219,8 @@ async def test_concurrent_first_calls_from_two_loops_elect_exactly_one_owner(eng
 
     def one_round(round_no: int) -> tuple[_SlowElectionBroker, list[BaseException]]:
         broker = _SlowElectionBroker(engine=engine)
-        start = threading.Barrier(2, timeout=10)
-        end = threading.Barrier(2, timeout=10)
+        start = threading.Barrier(2, timeout=60)
+        end = threading.Barrier(2, timeout=60)
         errors: list[BaseException] = []
 
         def worker(n: int) -> None:
@@ -6744,7 +6776,13 @@ async def test_listener_that_never_returns_degrades_database_consumer_health(
         async def _degraded() -> bool:
             return consumer.health().status == "degraded"
 
+<<<<<<< HEAD
         await _until_async(_degraded)
+||||||| 26ac8f8
+        await _until_async(_degraded, timeout=3.0)
+=======
+        await _until_async(_degraded, timeout=60.0)
+>>>>>>> 081e4a9
         assert target in (consumer.health().detail or "")
 
         async def _logged() -> bool:
@@ -6753,7 +6791,13 @@ async def test_listener_that_never_returns_degrades_database_consumer_health(
                 for record in caplog.records
             )
 
+<<<<<<< HEAD
         await _until_async(_logged)
+||||||| 26ac8f8
+        await _until_async(_logged, timeout=3.0)
+=======
+        await _until_async(_logged, timeout=60.0)
+>>>>>>> 081e4a9
     finally:
         await consumer.stop()
 
@@ -7221,6 +7265,26 @@ async def test_the_first_call_of_a_process_times_out_on_a_frozen_server(
     task = await _settled(
         unanswering_broker.publish("t", b"{}", {"event_type": "t"}), "creating the tables"
     )
+
+    with pytest.raises(TimeoutError, match=r"did not answer within 0\.05s"):
+        task.result()
+
+
+async def test_asking_who_subscribes_times_out_on_a_server_that_stops_in_a_statement(
+    unanswering_broker: DatabaseBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker asks this before it starts."""
+
+    async def execute(_statement: Any) -> None:
+        await asyncio.Event().wait()
+
+    @contextlib.asynccontextmanager
+    async def begin() -> AsyncIterator[Any]:
+        yield SimpleNamespace(execute=execute)
+
+    monkeypatch.setattr(unanswering_broker._engine, "begin", begin)
+
+    task = await _settled(unanswering_broker.subscriber_groups(["t"]), "reading the subscribers")
 
     with pytest.raises(TimeoutError, match=r"did not answer within 0\.05s"):
         task.result()

@@ -32,7 +32,7 @@ Highest priority first:
 Rules that decide what is actually read:
 
 - **One file.** The nearest `pyproject.toml` at or above the current working directory, and only that one, even when it has no `[tool.modulith]`. A `pyproject.toml` in a subdirectory you `cd` into hides the project's. Run the app and the CLI from the project root. Tests read the nearest one at or above their own file, wherever you start pytest ([testing.md](testing.md#setup)).
-- **Every process reads it again.** The app, each `modulith` command and each worker of the process topology resolve configuration on their own. `modulith run --topology processes` also hands its workers `MODULITH_BROKER`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and every `broker_options` key as `MODULITH_BROKER_<KEY>`; a value already in the environment wins.
+- **Every process reads it again.** The app, each `modulith` command and each worker of the process topology resolve configuration on their own. `modulith run myapp.main:app --topology processes` also hands its workers `MODULITH_BROKER`, `MODULITH_OUTBOX`, `MODULITH_OUTBOX_URL` and every `broker_options` key as `MODULITH_BROKER_<KEY>`; a value already in the environment wins.
 - **Environment variables.** An empty or whitespace-only value counts as unset. Booleans accept `1`, `true`, `yes` and `0`, `false`, `no` in any case; anything else stops the start: `MODULITH_PRODUCTION='ture' is not a valid boolean. Use one of 1/true/yes for true or 0/false/no for false, or unset the variable.` Only the single-value keys have one; the tables, and `own_process`, do not.
 - **Typos fail.** An unknown key, a wrong type or a value outside its range raises at startup, in every command that loads configuration:
 
@@ -87,9 +87,10 @@ configure(production=os.environ.get("DEPLOY_ENV") == "prod")
 Detection takes the first of these that it finds:
 
 1. the package of the code that calls `publish()` or `bootstrap()`, when that is a package of your project. A test file, a single file such as a `main.py` beside the package, and an installed library (the caller of a background task is `starlette`) do not count;
-2. `[project] name` with `-` turned into `_`, when a package of that name can be imported;
-3. the package that registered the first listener, or that defines the event being published;
-4. what is left: the single file or the installed package that made the call, then a test file, then `[project] name` although no such package was found.
+2. the installed package that calls `publish()` or `bootstrap()`, when it imports modupy itself, as an application installed in a container does. If it has no listener, a package from the next two steps that has one goes first;
+3. `[project] name` with `-` turned into `_`, when a package of that name can be imported;
+4. the package that registered the first listener, or that defines the event being published;
+5. what is left: the single file or the installed package that made the call, then a test file, then `[project] name` although no such package was found.
 
 Set `package` in every project anyway. It is needed when the import package is not `[project] name` and `main.py` sits beside the package, or when a test publishes an event it defines itself:
 
@@ -98,9 +99,9 @@ Set `package` in every project anyway. It is needed when the import package is n
 package = "myapp"
 ```
 
-A detected package without a single listener is logged as `WARNING no @listener was found in 'main', the application package modupy detected, so every event reaches nobody.`
+A detected package without a single listener is logged as `WARNING no @listener was found in 'main', the application package modupy detected, so every event reaches nobody.` When only the published event pointed at that package, the first `publish()` raises `ConfigurationError: Could not auto-detect the application package` instead: set `package`.
 
-`modulith info` prints the package the CLI uses (`package: myapp`); the app logs `detected application package 'myapp'` at INFO.
+`modulith info` prints the package the CLI uses (`package: myapp`); the app logs `package=myapp, outbox=memory, broker=memory, topology=single` at INFO.
 
 ## `[tool.modulith]`
 
@@ -159,7 +160,7 @@ disabled_rules = ["data-ownership"]   # off for verify, doctor and the strict_bo
 payments = ["database:refunds.requested"]   # read only with subscription_source = "config"
 ```
 
-- **`workers`**: module name to a positive integer. Applies only under `topology = "processes"`; `modulith run --workers '{"payments": 2}'` replaces the whole table for that run. A name that is not a module passes every check until the process topology starts, then exits 1: `workers names 'notifications', which is not a module of package 'myapp'; discovered modules: ...`.
+- **`workers`**: module name to a positive integer. Applies only under `topology = "processes"`; `modulith run myapp.main:app --workers '{"payments": 2}'` replaces the whole table for that run. A name that is not a module passes every check until the process topology starts, then exits 1: `workers names 'notifications', which is not a module of package 'myapp'; discovered modules: ...`.
 - **`verify`**: only `disabled_rules` is read, as a list of rule names; any other key here is ignored with a WARNING. Disabling a rule is not a fix ([modules-and-contracts.md](modules-and-contracts.md)).
 - **`subscriptions`**: module name to a list of `scheme:destination` targets the module's worker also consumes. A target without a scheme fails: `subscriptions targets must be non-empty 'scheme:destination' strings; ...`. The scheme must be the configured `broker`.
 
@@ -226,11 +227,25 @@ Environment overrides:
 
 ## Settings that interact
 
+<<<<<<< HEAD
 - `topology = "processes"` with `broker` unset picks `shm`, or `database` when `broker_options.url`/`dsn` or `MODULITH_BROKER_URL` is set, and logs `topology='processes' with no broker configured — defaulting to the durable SHM broker ...`, once, with the state directory it uses. An explicit `broker = "memory"` there is refused: `topology='processes' requires a cross-process broker, but broker='memory' was explicitly configured.`
+||||||| 26ac8f8
+- `topology = "processes"` with `broker` unset picks `shm`, or `database` when `broker_options.url`/`dsn` or `MODULITH_BROKER_URL` is set, and logs `topology='processes' with no broker configured — defaulting to the durable SHM broker ...`. An explicit `broker = "memory"` there is refused: `topology='processes' requires a cross-process broker, but broker='memory' was explicitly configured.`
+=======
+- `topology = "processes"` with `broker` unset picks `shm`, or `database` when `broker_options.url`/`dsn` or `MODULITH_BROKER_URL` is set, and logs `topology='processes' with no broker configured — using 'shm', ...`. An explicit `broker = "memory"` there is refused: `topology='processes' requires a cross-process broker, but broker='memory' was explicitly configured.`
+>>>>>>> 081e4a9
 - `production = true` with `outbox` unset: `Cannot start in production mode with the default in-memory outbox — events would be lost on restart.` Opt in with `outbox = "memory"` if that is really meant. With `broker = "database"` under `processes` and no URL: `Cannot start in production with broker='database' and no URL ...`.
+<<<<<<< HEAD
 - `outbox` other than `"memory"` needs `outbox_url` (or `MODULITH_OUTBOX_URL`): workers refuse to start without it, and `modulith outbox ...` and `migrate` find nothing. With `auto_discover = false` the single process and the CLI bind no store from it.
 - In `outbox_url` and a broker URL, percent-encode `@`, `/`, `?`, `#` and `[` in the user name and password (`%40`, `%2F`, `%3F`, `%23`, `%5B`). A URL its driver would misread is refused at startup: `MODULITH_BROKER_URL cannot be read as written: ...`.
 - `own_process`, `workers` and `worker_liveness_timeout_seconds` do nothing under `topology = "single"`, so one file can serve `uvicorn` locally and `modulith run --topology processes` in production.
+||||||| 26ac8f8
+- `outbox` other than `"memory"` needs `outbox_url` (or `MODULITH_OUTBOX_URL`): workers refuse to start without it, and `modulith outbox ...` and `migrate` find nothing. With `auto_discover = false` the single process and the CLI bind no store from it.
+- `own_process`, `workers` and `worker_liveness_timeout_seconds` do nothing under `topology = "single"`, so one file can serve `uvicorn` locally and `modulith run --topology processes` in production.
+=======
+- `outbox` other than `"memory"` needs `outbox_url` (or `MODULITH_OUTBOX_URL`): `modulith run` with `--topology processes` refuses to start without it, and `modulith outbox ...` and `migrate` find nothing. With `auto_discover = false` the single process and the CLI bind no store from it.
+- `own_process`, `workers` and `worker_liveness_timeout_seconds` do nothing under `topology = "single"`, so one file can serve `uvicorn` locally and `modulith run myapp.main:app --topology processes` in production.
+>>>>>>> 081e4a9
 - `@listener(timeout=...)` should stay below ten times `reclaim_stale_seconds` (broker) and ten times `claim_lease_seconds` (outbox). A listener still running past that may be delivered a second time beside itself.
 - `strict_boundaries = true` honours `[tool.modulith.verify] disabled_rules`: a disabled rule no longer stops the start either.
 
@@ -244,7 +259,7 @@ name = "myapp"
 version = "0.1.0"
 
 [tool.modulith]
-package = "myapp"                     # the import package; also protects tests from mis-detection
+package = "myapp"                     # the import package
 contracts_module = "contracts"        # myapp/contracts/ holds the shared events
 outbox = "postgres"                   # store events in the same transaction as the data
 outbox_url = "postgresql+asyncpg://app@db/app"   # the business database; MODULITH_OUTBOX_URL wins
@@ -270,7 +285,7 @@ assistant = 2
 
 ## The smallest configuration for each setup
 
-**One process, in-memory events (the default).** Only `package = "myapp"` under `[tool.modulith]`: the app runs without it, but tests that publish from their own body then take the test file for the package (above).
+**One process, in-memory events (the default).** Only `package = "myapp"` under `[tool.modulith]`.
 
 **One process with the durable outbox.** Then run `modulith migrate` and wire the session and lifespan ([outbox.md](outbox.md)).
 

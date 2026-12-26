@@ -867,7 +867,21 @@ def _check_event_schemas(all_modules: list[ModuleInfo]) -> list[Violation]:
     if recorded is None:
         return []
     update = "`modulith events --update-schemas`"
-    return [
+    events = event_classes(all_modules, recorded)
+    violations: list[Violation] = [
+        _finding(
+            _owning_module(failure.events[0], all_modules) or nowhere,
+            rule="event-schema",
+            message=f"{failure} cannot be compared with {path.name}.",
+            advice="Make the file importable, or move its events to one that is.",
+            subjects=[f"{name} not imported" for name in failure.events],
+            severity=ViolationSeverity.WARNING,
+            location=failure.location,
+            known=False,
+        )
+        for failure in events.not_imported
+    ]
+    violations += [
         _finding(
             _owning_module(change.event, all_modules) or nowhere,
             rule="event-schema",
@@ -882,8 +896,9 @@ def _check_event_schemas(all_modules: list[ModuleInfo]) -> list[Violation]:
             location=change.location,
             known=False,
         )
-        for change in compare(recorded, event_classes(all_modules))
+        for change in compare(recorded, events)
     ]
+    return violations
 
 
 # ---------------------------------------------------------------------------
@@ -973,6 +988,7 @@ def _check_data_ownership(
         subject: str,
         location: str | None = None,
         *,
+        advice: str = "",
         former: str | None = None,
         known: bool = True,
     ) -> None:
@@ -981,6 +997,7 @@ def _check_data_ownership(
                 module,
                 rule="data-ownership",
                 message=message,
+                advice=advice,
                 subjects=[subject],
                 severity=ViolationSeverity.WARNING,
                 location=location,
@@ -999,8 +1016,15 @@ def _check_data_ownership(
                 f"modules: {names}. Exactly one module may own a table — "
                 f"resolve the manifest conflict."
             )
+            advice = (
+                "If each has a table of that name in a schema of its own, write the schema in "
+                f"both entries, as in '{module.name}.{claim.entry}'."
+                if "." not in claim.entry
+                else ""
+            )
             known = claim.entry in rivals.values()
-            warn(message, f"{claim.entry} (also declared by {names})", known=known)
+            subject = f"{claim.entry} (also declared by {names})"
+            warn(message, subject, advice=advice, known=known)
 
     for file in scan_module(module).files:
         for table in file.tables:
@@ -1083,7 +1107,8 @@ def collect_violations(
         violations += _check_unknown_dependencies(modules)
         violations += _check_missing_initializers(modules)
         violations += _check_unimported_listeners(modules)
-        violations += _check_event_schemas(modules)
+        if "event-schema" not in disabled:  # the check imports more of the application
+            violations += _check_event_schemas(modules)
         violations = [v for v in violations if v.rule not in disabled]
 
         comments = _ignore_comments(modules)
@@ -1473,9 +1498,13 @@ def compare_with_baseline(
             reported[index] = violation
 
     if list_format:
+        left = {(v.rule, _normalize_location(v.location)) for v in reported.values()}
         spare = Counter[tuple[str, str]]()
         for key, entries in recorded.items():
-            for entry in entries if not taken.get(key) else ():
+            places = taken.get(key, set())
+            unused = [entry for entry in entries if entry.location not in places]
+            unused.sort(key=lambda entry: (entry.rule, entry.location) not in left)
+            for entry in unused[: max(0, len(entries) - len(places))]:
                 spare[entry.rule, entry.location] += baseline[entry]
         stood_in = set()
         for index, violation in sorted(reported.items()):

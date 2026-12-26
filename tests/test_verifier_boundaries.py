@@ -649,6 +649,10 @@ def test_co_owner_of_conflicted_table_is_not_falsely_flagged(make_fake_app) -> N
         conflicts = [v for v in ownership if "invoices" in v.message]
         assert len(conflicts) == 1
         assert "orders" in conflicts[0].message and "billing" in conflicts[0].message
+        assert (
+            "If each has a table of that name in a schema of its own, write the schema in both "
+            "entries, as in 'orders.invoices'."
+        ) in conflicts[0].message
     finally:
         manifest_module._reset_for_testing()
 

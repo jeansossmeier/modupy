@@ -79,7 +79,7 @@ Settings, their environment variables and their precedence are in [configuration
 | 1 | a violation, an invalid value for an option, a configuration error, or nothing to act on | read the message; it names the key, file or module |
 | 2 | a usage error (missing argument, unknown option), or an internal error with a traceback | fix the command line; a traceback is a bug to report, not a boundary violation |
 
-With `--json` (`verify`, `doctor`, `info`, `broker dead-letter`), stdout holds one JSON document, or nothing when the command could not run. Notes and warnings go to stderr, and the exit code is the same.
+With `--json` (`verify`, `doctor`, `info`, `events`, `broker dead-letter` and `outbox status`, `log`, `failing` and `dead-letter`), stdout holds one JSON document, or nothing when the command could not run. Notes and warnings go to stderr, and the exit code is the same.
 
 `modulith dev` and single-process `modulith run` replace themselves with uvicorn, so after a successful start their exit code is uvicorn's.
 
@@ -186,8 +186,14 @@ next:
 - Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found, a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
 =======
 - It leaves `main.py` alone when that does not build `app = FastAPI(...)` at top level (an app a factory builds included), does not exist, is read-only or a symlink, or uses the path `/NAME` already, such as for routes you are about to move into the module. It then still writes the module, exits 0, and prints on stderr the reason and the two lines to add. `tests/test_NAME.py` then serves the router on an app of its own, so it passes before they are added.
+<<<<<<< HEAD
 - Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found, a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), `docs`, `redoc` or `health`, whose URLs FastAPI and the worker processes answer, a `main.py` that does not parse (`error: myapp/main.py does not parse (line 3: ...); fix it and run this again`), a file that cannot be written, or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
 >>>>>>> 26ac8f8
+||||||| 26ac8f8
+- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found, a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), `docs`, `redoc` or `health`, whose URLs FastAPI and the worker processes answer, a `main.py` that does not parse (`error: myapp/main.py does not parse (line 3: ...); fix it and run this again`), a file that cannot be written, or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
+=======
+- Exit 1, with nothing written: no `pyproject.toml` (``error: no pyproject.toml here or above; start a project with `modulith init` ``), no package found (`[tool.modulith] package` or `MODULITH_PACKAGE` names it), a name that is not a lowercase module name, the contracts package's name (`error: 'contracts' is the contracts package; pick another module name`), `docs`, `redoc` or `health`, whose URLs FastAPI and the worker processes answer, a `main.py` that does not parse (`error: myapp/main.py does not parse (line 3: ...); fix it and run this again`), a file that cannot be written, or a module or test file that exists, or a file where its directory goes (`error: myapp/shipping already exists; add never overwrites it`).
+>>>>>>> 081e4a9
 - For a module that only listens and serves no routes, create the package by hand ([recipes.md](recipes.md#6-add-a-module-that-only-listens)).
 
 ### `modulith skill install`
@@ -289,7 +295,7 @@ Shows, for every event, each place that builds it (`from`) and each listener tha
 |---|---|---|
 | `NAME` | all events | only this event, or only the events this module publishes or receives |
 | `--json` | off | one JSON object on stdout: `events` (each with `name`, `type`, `location`, `externalized`, `publishers`, `listeners`) and `not_connected` (each with `problem`, `event`, `message`, `location`, `fix`) |
-| `--update-schemas` | off | records every event's fields in `.modulith-schemas.json`, here or beside `pyproject.toml`; commit it. Not with `NAME` or `--json` |
+| `--update-schemas` | off | records every event's fields in `.modulith-event-schemas.json`, here or beside `pyproject.toml`; commit it. Not with `NAME` or `--json` |
 
 ```text
 $ modulith events
@@ -310,10 +316,10 @@ PaymentReceived  myapp/contracts/events.py:14
 
 - Exit 0 also when something is not connected: `modulith verify` is the check for CI, and it fails for a listener that never runs. Exit 1: `NAME` is no event and no module, no module was found, or the record of `--update-schemas` cannot be read or written.
 - `Not connected` also lists an event that is published but nobody listens to, one that has a listener but no publisher, and one that is neither. Nothing fails for these: an event may be there for later. An `@externalized` event is never listed, since its other end can be another application.
-- A listener that runs only once something imports its file, such as a worker script, shows `runs once scripts/worker.py:3 imports it`.
+- A listener that runs only once something imports its file, such as a worker script, shows `runs once scripts/worker.py:3 imports it`, or `runs only if the computed import at scripts/worker.py:3 loads it` when only a run can tell.
 - A publisher is a place that builds the event, `OrderCreated(...)`, also when another function publishes it. One built through a variable that holds the class, or with `dataclasses.replace`, can be missed.
 - Test suites inside modules neither publish nor listen here.
-- With a `.modulith-schemas.json`, `verify` and `doctor` report changes to event classes as `event-schema` ([modules-and-contracts.md](modules-and-contracts.md)). Running `--update-schemas` again accepts what changed and prints `accepted: ...` for each breaking change.
+- With a `.modulith-event-schemas.json`, `verify` and `doctor` report changes to event classes as `event-schema` ([modules-and-contracts.md](modules-and-contracts.md)). Running `--update-schemas` again accepts what changed and prints `accepted: ...` for each breaking change. All three import the files that define an event and that startup does not; `... cannot be imported (<reason>), so OrderCreated ...` names one that fails, whose events keep their recorded fields.
 
 ### `modulith doctor`
 
@@ -412,10 +418,10 @@ event:    OrderCreated from orders → payments.charge 14 ms, inventory.reserve 
 event:      PaymentReceived from payments → nobody listens
 ```
 
-`nobody listens`: no imported file has a listener for it. `saved in the outbox for payments.charge`: the delivery follows the commit and prints `OrderCreated from the outbox → ...`. `sent to the shm broker`: the line continues in the output of the worker that receives it, `[payments] event: OrderCreated from the broker → ...`. The lines never hold the content of an event or the text of an exception.
+`nobody listens`: no imported file has a listener for it. `saved in the outbox for payments.charge`: the delivery follows the commit and prints `OrderCreated from the outbox → ...`. `sent to the shm broker`: the line continues in the output of the worker that receives it, `[payments] event: OrderCreated from the broker → ...`. A delivery that fails prints a log line with the attempt and the next try instead, `listener ... failed for OrderCreated (attempt 1 of 5, next try in 50 ms): ...`. The lines never hold the content of an event or the text of an exception.
 
 `dev` and `run` work from any directory inside the project: the nearest `pyproject.toml` going up names the root the app is imported from. From the directory above it they exit 1 with `... is a project directory, not the package ...`; `cd` into the project.
-Single process: prints `modulith: discovered modules: ...`, prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Ctrl-C and a reload end requests that are still open, such as an event stream, after 3 seconds. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.
+Single process: prints the startup banner (`discovered 4 module(s): ...`, `package=myapp, outbox=memory, broker=memory, topology=single`), prints any boundary violations as warnings that never stop the server, prints `modulith dev → myapp.main:app on http://127.0.0.1:8000 (reload=on)`, then becomes uvicorn. Ctrl-C and a reload end requests that are still open, such as an event stream, after 3 seconds. Restart it after adding a module: a new directory does not trigger the reload, and modules are looked for once, at the first event.
 Process topology: a changed `.py` file prints `myapp/orders/api.py changed; restarting the workers`. Code that does not import prints its error and `not started; waiting for the next change`: fix the file and it starts again. Files other than `.py`, such as `pyproject.toml`, need a restart of the command.
 Exit 1 before starting: an invalid `--topology` or `--log-level`, an empty `APP_MODULE`, a configuration error, or uvicorn not installed.
 >>>>>>> 26ac8f8
@@ -434,24 +440,38 @@ Same options as `dev`, without `--isolate` and `--reload`, and with two differen
 | `--host` | `0.0.0.0` | bind address |
 | `--workers` | none | a JSON object such as `'{"orders": 4}'`; process topology only, a single process ignores it with a warning. It replaces the whole `[tool.modulith.workers]` table. Each key is a discovered module or `default`, each value a positive integer |
 
-`run` prints no boundary warnings. Single process prints `modulith run → myapp.main:app on http://0.0.0.0:8000` and becomes uvicorn; Ctrl-C and SIGTERM give open requests 30 seconds to finish (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` sets another number). Behind a load balancer that keeps idle connections longer than 75 seconds, set `UVICORN_TIMEOUT_KEEP_ALIVE` above its number, or some requests get a 502.
-Under the process topology, `run` and `dev` print one line and then serve until SIGINT (Ctrl-C) or SIGTERM, after which they finish the requests in flight and exit 0. A second Ctrl-C ends everything at once:
+`run` prints no boundary warnings. Single process prints `modulith run → myapp.main:app on http://0.0.0.0:8000` and becomes uvicorn; Ctrl-C and SIGTERM give open requests 30 seconds to finish (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` sets another number). From Python 3.12 on a second Ctrl-C does not shorten that; `Ctrl-\` does, on Linux and macOS, without running the shutdown half of the lifespan. Behind a load balancer that keeps idle connections longer than 75 seconds, set `UVICORN_TIMEOUT_KEEP_ALIVE` above its number, or some requests get a 502.
+Under the process topology, `run` and `dev` print the layout, then one line once every worker answers, and serve until SIGINT (Ctrl-C) or SIGTERM, after which they finish the requests in flight and exit 0. A second Ctrl-C ends everything at once:
 
 ```text
 $ modulith run myapp.main:app --topology processes --host 127.0.0.1
 modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payments:9003], reverse proxy on http://127.0.0.1:8000
+INFO:  ready on http://127.0.0.1:8000 after 2.4s: every worker answers
 ```
 
+<<<<<<< HEAD
 <<<<<<< HEAD
 - Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. `INFO:  ready, every worker is up: http://127.0.0.1:8000` says when that is; a script waits for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
 ||||||| 4145127
 - Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. Wait for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
 =======
 - Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. Wait for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
+||||||| 26ac8f8
+- Right after that line the proxy can still refuse connections for a few seconds, then answers 502 until the workers are up. Wait for `GET /_modulith/health` to answer 200. With the default `actuator_mode` it is served without a token only on a loopback `--host`, which is why the example passes one.
+=======
+- Between the two lines the proxy can refuse connections for a moment, then holds a request until its worker answers, up to 10 seconds, and after that answers `503 {"detail":"module 'orders' is still starting; try again in a moment"}` with `Retry-After`. A script waits for the `ready on` line or for `GET /_modulith/health` to answer 200. With the default `actuator_mode` that is served without a token only on a loopback `--host`, which is why the example passes one.
+- Each request prints one line that ends with the worker that answered: `"GET /orders/ord-1 HTTP/1.1" 200 OK (orders)`. `--log-level debug` adds the pid and port of every worker, uvicorn's start and stop lines, and each worker's own access line.
+>>>>>>> 081e4a9
 - `WARNING:  check of myapp.mian:app skipped (there is no module 'myapp.mian': check the name for a typo)`: the workers start without the app, so a typo does not stop them, but nothing was checked.
+<<<<<<< HEAD
 >>>>>>> 26ac8f8
 - Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
 - A port that is taken stops `run` and `dev` before they start anything: `error: port 8000 is already in use; choose another --port`, and under the process topology `error: worker port 9001 (inventory) is already in use, ...`, which `--worker-port-base` solves.
+||||||| 26ac8f8
+- Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), or anything `dev` rejects.
+=======
+- Exit 1 before starting: invalid `--workers` JSON, a `--workers` key that is not a module (`error: workers names 'nope', which is not a module of package 'myapp'; discovered modules: inventory, orders, payments`), a configuration that would stop every worker (an outbox without `outbox_url`, a broker nothing installed delivers), `fastapi`, `uvicorn` or `httpx` not installed (`pip install 'modupy[fastapi]'`), or anything `dev` rejects. `modulith doctor` reports the same without starting.
+>>>>>>> 081e4a9
 - Workers, the proxy and brokers: [processes-and-brokers.md](processes-and-brokers.md). Production: [deployment.md](deployment.md).
 
 ### `modulith docs`
@@ -462,7 +482,7 @@ modulith docs [--output-dir PATH | --output PATH]
 
 Writes Mermaid diagrams and one page per module to `--output-dir` (default `docs/modulith`): `architecture.mmd`, `events.mmd` and `modules/<module>.md`. The arrows are the events and imports in the code, manifests or not. Exit 1 when the directory cannot be written.
 
-The page of a module that is gone is removed: `removed modules/shipping.md: its module is gone`. A page that someone edited, or that `modulith docs` did not write, stays and is named on stderr.
+The page of a module that is gone is removed: `removed modules/shipping.md: its module is gone`. A page that someone edited or copied to another name, or that `modulith docs` did not write, stays and is named on stderr.
 
 ### `modulith audit`
 
@@ -533,7 +553,7 @@ A `warning:` about the app's own Alembic means its `--autogenerate` or one of it
 
 ### `modulith outbox`
 
-Every subcommand needs a durable outbox bound in the command's own process, which `outbox_url` does. With the default `memory` outbox each exits 1 with `no outbox store: ...`; that is not a fault in the app.
+Every subcommand needs a durable outbox bound in the command's own process, which `outbox_url` does. With the default `memory` outbox each exits 1 with `no outbox store: the outbox is off, ...` and the two settings that turn it on; that is not a fault in the app.
 
 | Command | Does | Exit 1 when |
 |---|---|---|
@@ -665,10 +685,10 @@ skipped (no router): payments
 | `modulith verify --update-baseline` to get back to exit 0 | it accepts every violation present, including the one you just wrote | fix the import; touch the baseline only when the user is adopting modupy on existing code |
 | Treating exit 2 as "violations found" | exit 2 is a wrong command line or a crash | re-read the usage; violations are exit 1 |
 | Starting `modulith dev` or `modulith run` and waiting for it to finish | it serves until it is stopped | start it in the background, wait for the port, send requests, then stop it |
-| Sending requests the moment the process topology prints its line | the connection is refused, then answered 502, until the workers are listening | poll `/_modulith/health` until it answers 200 |
+| Sending requests the moment the process topology prints its line | the connection is refused for a moment, and a worker that needs over 10 seconds answers 503 | wait for `ready on`, or poll `/_modulith/health` until it answers 200 |
 | `modulith run main:app` or `modulith run myapp/main.py` | uvicorn cannot import the app | `package.module:attribute`: `myapp.main:app` |
 | `--workers '{"orders": 4}'` to raise one module | every other entry of `[tool.modulith.workers]` is dropped for that run | pass the whole map, or edit the table |
 | `modulith outbox status` exits 1 on a fresh project, so "the outbox is broken" | the default outbox is `memory` and stores nothing | nothing to fix; turn the outbox on only when asked ([outbox.md](outbox.md)) |
 | `modulith migrate` to create the app's tables | it creates only the outbox and broker tables | create your tables with your own migrations |
 | `modulith broker drop-group GROUP --yes --force` to silence a startup warning | the group's undelivered messages are deleted | ask the user; a module that is only switched off still needs its backlog |
-| `modulith info` passes, so `modulith run --topology processes` will start | `info` does not check `own_process` and `workers` names against the modules | the names are checked when the workers are derived; read the first error line of `run` |
+| `modulith info` passes, so `modulith run myapp.main:app --topology processes` will start | `info` does not check `own_process` and `workers` names against the modules | the names are checked when the workers are derived; read the first error line of `run` |

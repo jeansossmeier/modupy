@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -21,7 +22,7 @@ from modulith.cli import app
 from modulith.doctor import HealthCheck, HealthReport, render_report, run_doctor
 from modulith.runtime import _runtime
 
-from conftest import replace_current_event_loop
+from conftest import _free_port, replace_current_event_loop
 
 runner = CliRunner()
 
@@ -70,12 +71,6 @@ def project(make_fake_app: Callable[..., str], tmp_path: Path) -> Callable[..., 
     return _make
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-
-
 @pytest.fixture
 def silent_port() -> Iterator[int]:
     """A port that accepts connections and never answers."""
@@ -102,11 +97,6 @@ def _line(output: str, name: str) -> str:
         ('broker = "shm"\noutbox = "postgres"\n', ["outbox_url", "MODULITH_OUTBOX_URL"]),
         (
             'broker = "shm"\nsubscription_source = "config"\n'
-            '[tool.modulith.subscriptions]\nbillin = ["shm:x"]\n',
-            ["'billin'", "Did you mean 'billing'?"],
-        ),
-        (
-            'broker = "shm"\nsubscription_source = "config"\n'
             '[tool.modulith.subscriptions]\nbilling = ["redis-streams:x"]\n',
             ["billing", "redis-streams:x", "'shm'"],
         ),
@@ -123,6 +113,27 @@ def test_doctor_fails_on_what_run_refuses_or_its_workers_cannot_start_with(
     assert "overall: error" in result.output
     for name in names:
         assert name in result.output
+
+
+def test_a_subscription_of_no_module_is_a_warning_as_it_is_for_run(
+    project: Callable[..., None],
+) -> None:
+    project(
+        'topology = "processes"\nbroker = "shm"\nsubscription_source = "config"\n'
+        "[tool.modulith.subscriptions]\n"
+        'billin = ["shm:placed"]\nbilling = ["shm:placed"]\n'
+    )
+
+    result = runner.invoke(app, ["doctor", "--json"])
+
+    assert result.exit_code == 0, result.output
+    workers = next(c for c in json.loads(result.stdout)["checks"] if c["name"] == "workers")
+    assert workers["status"] == "warn"
+    # Not that nothing consumes shm:placed: billing does.
+    assert workers["details"] == [
+        "[tool.modulith.subscriptions] names 'billin', which is not a module of 'fakeapp', "
+        "so no worker reads its entry (shm:placed). Did you mean 'billing'?"
+    ]
 
 
 def test_every_wrong_module_name_is_reported_at_once(project: Callable[..., None]) -> None:
@@ -147,6 +158,29 @@ def test_an_unreadable_proxy_limit_is_an_error(
 
     assert result.exit_code == 1
     assert "MODULITH_PROXY_MAX_BODY_BYTES must be a positive integer" in result.output
+
+
+@pytest.mark.parametrize("package", ["fastapi", "uvicorn", "httpx"])
+@pytest.mark.parametrize("command", ["run", "dev", "doctor"])
+def test_a_missing_server_package_is_one_line_with_the_command_that_installs_it(
+    project: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+    silent_port: int,
+    command: str,
+    package: str,
+) -> None:
+    project('topology = "processes"\nbroker = "shm"\n')
+    monkeypatch.setitem(sys.modules, package, None)
+    # A port in use, so that a command which tries to start all the same comes back.
+    serve = [] if command == "doctor" else ["fakeapp.main:app", "--port", str(silent_port)]
+
+    result = runner.invoke(app, [command, *serve])
+
+    assert result.exit_code == 1, result.output
+    line = next((line for line in result.output.splitlines() if "pip install" in line), "")
+    assert f"does not have: {package}. Run: pip install 'modupy[fastapi]'" in line
+    if command != "doctor":
+        assert result.output.strip() == line
 
 
 def test_a_worker_on_the_default_port_of_run_is_a_warning(project: Callable[..., None]) -> None:

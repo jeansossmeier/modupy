@@ -840,13 +840,16 @@ def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_pare
 ) -> None:
     """A descendant that outlives the child and keeps its output open must not
     make the parent wait for it: the child exited, so its outcome stands."""
-    pytester.makeini(
-        """
-        [pytest]
-        modulith_isolated_timeout = 45
-        """
-    )
     pytester.makepyfile(
+        holder="""
+        import time
+        from pathlib import Path
+
+        deadline = time.monotonic() + 900
+        while not Path("let-go").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        Path("gone").touch()
+        """,
         test_holder="""
         import subprocess
         import sys
@@ -855,13 +858,18 @@ def test_isolated_child_whose_descendant_holds_the_pipes_does_not_stall_the_pare
         @pytest.mark.modulith_isolated
         def test_leaves_a_descendant(capfd):
             with capfd.disabled():  # the descendant gets the child's real pipes
-                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-        """
+                subprocess.Popen([sys.executable, "holder.py"])
+        """,
     )
 
-    result = pytester.runpytest()
+    try:
+        result = pytester.runpytest()
+        outlived_the_child = not (pytester.path / "gone").exists()
+    finally:
+        (pytester.path / "let-go").touch()
 
     result.assert_outcomes(passed=1)
+    assert outlived_the_child
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sends SIGINT")

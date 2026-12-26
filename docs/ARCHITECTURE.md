@@ -444,8 +444,7 @@ retries.
 - **Async, inside a bound session** → durable outbox path.
 - **Sync code** → `publish_sync()` detects its context (SPEC §5.2): it refuses
   to run on a thread that already has a running loop (use `await publish`), runs
-  a publish made from inside a dispatch (by a sync listener, or by sync code an
-  async one runs with `asyncio.to_thread`) on a fresh short-lived loop to avoid
+  a publish made from inside a sync listener on a fresh short-lived loop to avoid
   exhausting the shared executor, and otherwise dispatches on a persistent daemon-thread
   loop and blocks. A budget timeout (default 30s) protects against listener
   deadlocks and raises `PublishSyncTimeout` — a subclass of `TimeoutError` that
@@ -587,6 +586,7 @@ A background retry loop drives redelivery:
   `retry_interval_seconds` (30) and takes only rows at least
   `retry_stale_seconds` (30) old, so it doesn't thrash on freshly-published
 <<<<<<< HEAD
+<<<<<<< HEAD
   events. Each sweep takes up to `claim_batch_size` rows, and one that took a
   full batch and delivered at least one of its rows is followed at once by the
   next, so a backlog drains without waiting an interval per batch. A batch
@@ -596,6 +596,12 @@ A background retry loop drives redelivery:
   events.
 =======
   events.
+||||||| 26ac8f8
+  events.
+=======
+  events. Rows still waiting for their backoff are left out of the query, so
+  however many there are, they never take the place of a row that is due.
+>>>>>>> 081e4a9
 - A full batch means that more rows are probably waiting, so the loop does not
   wait for the interval then: it sweeps again at once, until a batch comes back
   short or a whole batch moves nothing on. A row counts as moved on when it was
@@ -671,7 +677,8 @@ A background retry loop drives redelivery:
     `multiprocessing` or `ProcessPoolExecutor` child: it keeps a copy of the
     lock connection's socket, so the session and its locks outlive the process
     for as long as that descendant lives. An orphaned `ProcessPoolExecutor`
-    worker does not exit on its own, so it must be killed to free the locks.
+    worker does not exit on its own, so it must be killed to free the locks;
+    under `--topology processes` the supervisor does that.
     Start such children with the `spawn` or `forkserver` method
     (`multiprocessing.get_context("spawn")`, passed as `ProcessPoolExecutor`'s
     `mp_context`), which does not inherit the connection.
@@ -692,7 +699,8 @@ A background retry loop drives redelivery:
   Rows already over a lowered `dead_letter_after_attempts` are dead-lettered at
   the next sweep.
 - Each failed attempt logs a WARNING naming the listener, the event, the
-  attempt and the error, with the traceback on the first one. `last_error` keeps
+  attempt, when the next one is at the latest and the error, with the traceback
+  on the first one. `last_error` keeps
   the error's type and message, with characters a text column cannot store
   written as escapes, so any failure can be recorded and counts.
 - The retry loop is exception-shielded end to end: an ack/observe/error-hook
@@ -888,19 +896,28 @@ receives it, unless the worker knows that nothing outside it does:
 - That list covers the modules `modulith run` can see. A service extracted from
   the application, or one written apart from it, shows only in the broker, so
   before it serves and every 5 seconds after that, the worker asks the broker
-  who subscribes to the events it keeps in memory. Once a consumer group that
-  belongs to no module of the application does, the worker sends that event
-  too, and logs it at INFO. The built-in brokers answer through
-  `subscriber_groups(targets)`; with a broker that has no such method, or that
-  refuses the first look (a WARNING), the worker sends every event.
+  who subscribes to the events it keeps in memory. Once a consumer group does
+  that is not the one of a module here listening to the event, the worker sends
+  that event too, and logs it at INFO. A service with the name of a module that
+  listens to other events counts, and so does a subscription that a module left
+  behind when it stopped listening, until you remove it. The built-in brokers
+  answer through `subscriber_groups(targets)`. With one that refuses the first
+  look (a WARNING), the worker sends every event.
+- A broker from a plugin may have no `subscriber_groups`. Its consumer may then
+  not skip the copy either, and each event would run the publisher's listeners
+  twice. So a worker that hosts one module keeps every event it listens to
+  itself in memory, unless it is `@externalized`, and names those events in a
+  WARNING. [COOKBOOK §11](COOKBOOK.md#11-extend-modupy-with-a-plugin) has the two
+  things such a plugin needs.
 - A worker started any other way, by hand, from a Kubernetes manifest or in an
   extracted service, has no such list and sends every event it publishes. Its
   own consumer skips the copy, so an event nobody else listens to costs one
-  message on the broker, and its publish fails when the broker is down. When
-  you do know what is consumed elsewhere, set `MODULITH_REMOTE_EVENT_TYPES` on
-  that worker to those event types, fully qualified and comma-separated, or to
-  an empty string when there are none: every other event it listens to then
-  stays in memory.
+  message on the broker, and its publish fails when the broker is down, after
+  the listeners in the worker have run. When you do know what is consumed
+  elsewhere, set `MODULITH_REMOTE_EVENT_TYPES` on that worker to those event
+  types, fully qualified and comma-separated, or to an empty string when there
+  are none: every other event it listens to then stays in memory until the
+  broker names a subscriber to it, as above.
 
 The list is built once, when `modulith run` starts, so a worker that restarts
 with code listening to an event it did not listen to then logs an ERROR naming
@@ -1504,7 +1521,10 @@ split-readiness with 80%/95% thresholds.
   **exponential backoff (1 s doubling to 16 s)** plus a crash-loop breaker that
   gives up after six consecutive crashes. On POSIX each worker leads a process
   group of its own, so a terminal's Ctrl-C reaches the supervisor only and the
-  workers outlive the proxy's drain. On shutdown: POSIX `SIGTERM`s all
+  workers outlive the proxy's drain. Once a worker is gone, crashed or
+  stopped, the supervisor ends what is left in its group (`SIGTERM`, a second
+  later `SIGKILL`), because a forked child would hold the worker's port and
+  database connections. On shutdown: POSIX `SIGTERM`s all
   workers, waits, then `SIGKILL`s stragglers; Windows has no signal delivery on
   `subprocess.Popen` — `terminate()`/`kill()` both call `TerminateProcess`, an
   immediate, unmaskable hard kill with no graceful pass, so the SIGKILL step
@@ -1559,7 +1579,7 @@ every worker to aggregate readiness. Four problems keep it out:
   puts an N-worker round trip on a public endpoint; caching serves a schema that
   silently lags a rolling deploy.
 - **Rollouts have no good answer.** While a worker is respawning, its schema is
-  unavailable. A per-module URL returns 502 for that one module, while a merged
+  unavailable. A per-module URL returns 503 for that one module, while a merged
   document must either omit a whole module's API without saying so or fail as a
   whole.
 
@@ -1598,16 +1618,17 @@ for the full contract.
 | Concern | Module(s) |
 |---|---|
 | Public API | `modulith/__init__.py`, `decorators.py`, `sync.py` |
-| Runtime & config | `runtime.py`, `config.py`, `manifest.py` |
+| Runtime & config | `runtime.py`, `config.py`, `manifest.py`, `_error_text.py` (how an error, and the store URL in it, is written for a person) |
 | Discovery | `discovery.py` (which package is the app), `builtin/discovery.py` (which subpackages are modules) |
 | Plugin system | `hooks.py`, `markers.py`, `manager.py`, `protocols.py`, `types.py` |
-| Event bus | `event_bus.py` |
-| Outbox | `builtin/outbox.py`, `adapters/postgres_outbox.py`, `_claims.py`, `serializers.py` |
+| Event bus | `event_bus.py`, `_dev_events.py` (the event lines of `modulith dev`) |
+| Outbox | `builtin/outbox.py`, `adapters/postgres_outbox.py`, `_claims.py`, `serializers.py`, `_outbox_cli.py` (the `modulith outbox` commands), `_alembic.py` (keeps an application's own Alembic away from modupy's tables) |
 | Schema migrations | `adapters/migrations/` and `adapters/alembic.ini` (the packaged Alembic revisions for the outbox and broker tables, applied by `modulith migrate`) |
 | Brokers | `brokers.py`, `adapters/redis_broker.py`, `adapters/db_broker.py`, `adapters/shm_broker.py`, `adapters/_shm_*.py`, `_consumer.py`, `adapters/_state_path.py` (private per-user paths for local broker state), `adapters/_dead_letter.py` (the shape `modulith broker dead-letter` reads) |
 | Consumer internals | `adapters/_polling_consumer.py`, `adapters/_delivery_dispatch.py` and `adapters/_consumer_protocol.py` (the lifecycle, delivery and contract the database and SHM consumers share), `adapters/_stream_dispatch.py` (the same delivery for the Redis consumer), `_health_failures.py` and `_shutdown.py` (consumer health and bounded shutdown, shared with the Redis consumer) |
-| Process topology | `_worker.py`, `supervisor.py`, `proxy.py` |
-| Verification & tooling | `builtin/verifier.py`, `builtin/_source.py`, `builtin/docs.py`, `audit.py`, `doctor.py`, `cli.py`, `__main__.py` (`python -m modulith`) |
+| Process topology | `_worker.py`, `supervisor.py`, `proxy.py`, `_inspect.py` (bootstraps the application in a throwaway process to learn its modules), `_uvicorn.py` (server timeouts) |
+| Verification & tooling | `builtin/verifier.py`, `builtin/_source.py`, `builtin/docs.py`, `_events.py` and `_schemas.py` (`modulith events` and the record of event schemas), `audit.py`, `doctor.py`, `cli.py`, `_terminal.py`, `__main__.py` (`python -m modulith`) |
+| Starting & teaching | `_starter.py` (`modulith init` and `add module`), `_skill.py` and `skill/` (`modulith skill install`) |
 | Extraction & deployment output | `extract.py` (`modulith extract`), `k8s.py` (`modulith k8s-manifest`), `openapi.py` (`modulith openapi`) |
 | Observability & testing | `builtin/observability.py`, `testing.py`, `_test_modules.py` |
 

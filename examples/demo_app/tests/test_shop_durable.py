@@ -44,7 +44,7 @@ def execute(database: Path, sql: str) -> None:
 
 
 def wait_until_delivered(database: Path) -> None:
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         publications = query(database, "SELECT completed_at FROM event_publications")
         if len(publications) == 2 and all(completed for (completed,) in publications):

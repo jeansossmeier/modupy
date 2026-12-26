@@ -253,6 +253,34 @@ def test_retry_all_exits_0_when_every_event_was_delivered(shop: Shop) -> None:
     assert "error:" not in result.stderr
 
 
+def test_retry_all_says_when_another_process_was_faster(shop: Shop) -> None:
+    now = datetime.now(UTC)
+    first = shop.dead("o-1", published_at=now - timedelta(minutes=1))
+    second = shop.dead("o-2", published_at=now)
+    (shop.root / "shop/payments/__init__.py").write_text(f"""
+from uuid import UUID
+
+from modulith import listener
+from modulith.builtin import outbox
+
+from shop.contracts.events import OrderPlaced
+
+
+@listener
+async def charge(event: OrderPlaced) -> None:
+    if event.order_id == "o-1":
+        await outbox.force_retry(UUID("{second}"))
+""")
+
+    result = shop.outbox("dead-letter", "--retry-all")
+
+    assert result.exit_code == 0, result.stderr
+    lines = {line.split()[0]: line for line in result.stdout.splitlines()}
+    assert lines[str(first)].endswith("  delivered")
+    assert lines[str(second)].endswith("not attempted: another process has already retried it")
+    assert "resubmitted 1 dead-lettered publication(s)" in result.stdout.splitlines()
+
+
 @pytest.mark.parametrize(
     ("options", "delivered"),
     [
@@ -568,7 +596,13 @@ def test_an_unreachable_database_is_one_line_without_the_password(
 
 
 def test_doctor_reports_a_database_without_the_tables_in_one_line(shop: Shop) -> None:
+<<<<<<< HEAD
     (shop.root.parent / "shop.db").touch()  # an empty database; a missing file has its own answer
+||||||| 26ac8f8
+=======
+    Path(shop.url.partition("///")[2]).touch()
+
+>>>>>>> 081e4a9
     result = shop.run("doctor")
 
     assert result.exit_code == 1, result.output
