@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 #### Never lose an event
 
 - `transaction()` from `modulith.builtin.outbox` opens a session, binds it to the outbox, commits and unbinds in one block: `async with transaction(sessionmaker) as session:`, or `with` for sync SQLAlchemy. `bind_session` and `unbind_session` keep working
-- `modulith events --update-schemas` records the fields of every event in `.modulith-event-schemas.json`. Commit it, and `modulith verify` fails on a change that events already stored cannot survive, and names the safe way (`event-schema`)
+- `modulith events --update-schemas` records the fields of every event, a published or received class without `@event` included, in `.modulith-event-schemas.json`. Commit it, and `modulith verify` fails on a change that events already stored cannot survive, and names the safe way (`event-schema`)
 - `renamed_listeners` under `[tool.modulith.outbox_options]` delivers the events saved for a listener you have since renamed or moved: `"myapp.payments.charge" = "myapp.payments.charge_card"`
 - `modulith outbox status` counts the waiting events whose listener no module registers any more (`no listener:`)
 - `modulith outbox dead-letter --event OrderCreated` and `--listener payments` narrow the list and `--retry-all`, and `modulith outbox purge --dry-run` counts what a purge would delete

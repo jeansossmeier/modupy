@@ -826,7 +826,7 @@ It records nothing, so it runs in a read-only directory and reports the same thi
 
 ### 8.6 Event Schemas
 
-An event outlives the code that published it: rows wait in the outbox, messages wait in a broker, and during a rolling deploy two versions of the application read each other's events. `modulith events --update-schemas` records the fields of every event class the application defines in `.modulith-event-schemas.json`, in the working directory or beside `pyproject.toml`. Commit the file. From then on `verify` and `doctor` compare the event classes with it, nested dataclasses and their subclasses, lists, unions, enums and typed dicts included:
+An event outlives the code that published it: rows wait in the outbox, messages wait in a broker, and during a rolling deploy two versions of the application read each other's events. `modulith events --update-schemas` records the fields of every event class the application defines, one without `@event` that something publishes or listens to included, in `.modulith-event-schemas.json`, in the working directory or beside `pyproject.toml`. Commit the file. From then on `verify` and `doctor` compare the event classes with it, nested dataclasses and their subclasses, lists, unions, enums and typed dicts included:
 
 | Change | Result |
 |---|---|
