@@ -30,6 +30,7 @@ import inspect
 import logging
 import sqlite3
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -2607,25 +2608,29 @@ async def test_a_refused_renewal_warns_only_when_the_row_is_not_already_finished
 
 @pytest.mark.asyncio
 async def test_renewal_that_raises_is_retried_and_delivery_completes(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, skip_loop_time: Callable[[float], None]
 ) -> None:
     """A renewal that raises (a database blip) must not end renewals: the
     next renewal still runs, the delivery completes, and the sweep does not
     re-raise the renewal's error after a delivery that succeeded."""
-    renewed_after_error = asyncio.Event()
+    raised, renewed_after_error = asyncio.Event(), asyncio.Event()
 
     class BlippingRenewalStore(ClaimingStubStore):
         async def renew_claim(self, publication_id: UUID, token: str, lease_seconds: float) -> bool:
             call = len(self.renew_calls) + 1
             if call == 2:
                 self.renew_calls.append((publication_id, token, lease_seconds))
+                raised.set()
                 raise OSError("db blip")
             if call >= 3:
                 renewed_after_error.set()
             return await super().renew_claim(publication_id, token, lease_seconds)
 
     async def wait_for_renewal(event: OutboxEvent) -> None:
-        await renewed_after_error.wait()
+        for renewal in (raised, renewed_after_error):
+            await asyncio.sleep(0.01)
+            skip_loop_time(21.0)
+            await asyncio.wait_for(renewal.wait(), timeout=60)
         received.append(event.value)
 
     store = BlippingRenewalStore()
@@ -2633,7 +2638,7 @@ async def test_renewal_that_raises_is_retried_and_delivery_completes(
         store,
         JsonEventSerializer(),
         claim_strategy="lease",
-        claim_lease_seconds=3.0,
+        claim_lease_seconds=60,
         start_loop=False,
     )
     _bootstrap_with_listener(wait_for_renewal)
@@ -2641,7 +2646,7 @@ async def test_renewal_that_raises_is_retried_and_delivery_completes(
     await store.save(publication)
 
     with caplog.at_level(logging.WARNING, logger="modulith.outbox"):
-        await asyncio.wait_for(outbox._sweep(timedelta(0)), timeout=60)
+        await outbox._sweep(timedelta(0))
 
     assert received == [15]
     assert store.rows[publication.id].completed_at is not None
@@ -2649,7 +2654,9 @@ async def test_renewal_that_raises_is_retried_and_delivery_completes(
 
 
 @pytest.mark.asyncio
-async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline() -> None:
+async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline(
+    skip_loop_time: Callable[[float], None],
+) -> None:
     """Renewals that keep raising are retried only until the lease they
     were protecting has expired; the delivery itself still completes and
     is not reported as a failure."""
@@ -2660,7 +2667,10 @@ async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline() -> None:
             raise OSError("db down")
 
     async def outlives_the_lease(event: OutboxEvent) -> None:
-        await asyncio.sleep(4.5)
+        for _ in range(12):
+            await asyncio.sleep(0.01)
+            skip_loop_time(21.0)
+        await asyncio.sleep(0.01)
         received.append(event.value)
 
     store = DownRenewalStore()
@@ -2668,14 +2678,14 @@ async def test_renewal_that_keeps_raising_stops_at_the_lease_deadline() -> None:
         store,
         JsonEventSerializer(),
         claim_strategy="lease",
-        claim_lease_seconds=3.0,
+        claim_lease_seconds=60,
         start_loop=False,
     )
     _bootstrap_with_listener(outlives_the_lease)
     publication = _make_pub(outlives_the_lease, value=16)
     await store.save(publication)
     [claimed] = await store.claim_batch(
-        owner="me", batch_size=1, lease_seconds=3.0, older_than=timedelta(0)
+        owner="me", batch_size=1, lease_seconds=60, older_than=timedelta(0)
     )
 
     await outbox._dispatch_with_lease_renewal(claimed)

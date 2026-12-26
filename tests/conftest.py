@@ -59,6 +59,23 @@ def replace_current_event_loop() -> None:
     asyncio.set_event_loop(_installed_loop)
 
 
+@pytest.fixture
+def skip_loop_time(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Moves the running loop's clock ahead: every deadline up to there is due at
+    once, however fast or slow the machine is."""
+    skipped = 0.0
+
+    def skip(seconds: float) -> None:
+        nonlocal skipped
+        if not skipped:
+            loop = asyncio.get_running_loop()
+            real = loop.time
+            monkeypatch.setattr(loop, "time", lambda: real() + skipped)
+        skipped += seconds
+
+    return skip
+
+
 def pytest_sessionfinish() -> None:
     if _installed_loop is not None and not _installed_loop.is_running():
         _installed_loop.close()

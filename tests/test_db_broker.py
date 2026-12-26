@@ -137,20 +137,6 @@ async def _until_async(predicate: Any, *, timeout: float = 60.0, interval: float
         raise AssertionError("condition not met within timeout")
 
 
-def _skippable_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
-    """Returns a function that moves the running loop's clock ahead: every deadline
-    up to there is due at once, however fast or slow the machine is."""
-    loop = asyncio.get_running_loop()
-    real, skipped = loop.time, 0.0
-
-    def skip(seconds: float) -> None:
-        nonlocal skipped
-        skipped += seconds
-
-    monkeypatch.setattr(loop, "time", lambda: real() + skipped)
-    return skip
-
-
 async def _insert(
     engine: Any,
     *,
@@ -4452,6 +4438,7 @@ async def test_real_sqlite_write_lock_times_out_without_late_mutation(
 async def test_write_budget_does_not_abort_an_operation_already_in_progress(
     engine: Any,
     monkeypatch: Any,
+    skip_loop_time: Callable[[float], None],
 ) -> None:
     """The budget bounds waiting for the transaction, never the work itself.
 
@@ -4466,12 +4453,11 @@ async def test_write_budget_does_not_abort_an_operation_already_in_progress(
     broker = DatabaseBroker(engine=engine)
     await broker._ensure_schema()
     _, subscription, _ = broker_schema()
-    skip = _skippable_clock(monkeypatch)
 
     async def slow_insert(conn: Any) -> str:
         from sqlalchemy import insert
 
-        skip(61.0)
+        skip_loop_time(61.0)
         await asyncio.sleep(0.01)
         await conn.execute(
             insert(subscription).values(
@@ -4935,6 +4921,7 @@ async def test_real_sqlite_schema_lock_times_out_without_late_creation(
 async def test_schema_timeout_leaves_no_statement_running_on_the_worker_thread(
     tmp_path: Path,
     monkeypatch: Any,
+    skip_loop_time: Callable[[float], None],
 ) -> None:
     """A statement already handed to the aiosqlite worker thread when the schema
     deadline fires must have finished before ``TimeoutError`` surfaces; otherwise
@@ -4944,7 +4931,7 @@ async def test_schema_timeout_leaves_no_statement_running_on_the_worker_thread(
     import modulith.adapters.db_broker as db_broker_module
 
     monkeypatch.setattr(db_broker_module, "_SQLITE_SCHEMA_BUSY_BUDGET_S", 60.0)
-    skip, loop = _skippable_clock(monkeypatch), asyncio.get_running_loop()
+    loop = asyncio.get_running_loop()
     original_execute = aiosqlite_core.Connection._execute
     in_worker = threading.Event()
     finished = threading.Event()
@@ -4956,7 +4943,7 @@ async def test_schema_timeout_leaves_no_statement_running_on_the_worker_thread(
             if not sql.startswith("PRAGMA journal_mode") or in_worker.is_set():
                 return fn(*call_args, **call_kwargs)
             in_worker.set()
-            loop.call_soon_threadsafe(skip, 61.0)
+            loop.call_soon_threadsafe(skip_loop_time, 61.0)
             try:
                 time.sleep(0.25)
                 return fn(*call_args, **call_kwargs)
