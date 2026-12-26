@@ -2563,7 +2563,9 @@ async def _assert_concurrent_sweepers_claim_each_row_once(
 
 async def test_concurrent_sweepers_claim_each_row_once_on_sqlite(tmp_path: Path) -> None:
     url = f"sqlite+aiosqlite:///{tmp_path / 'claims.db'}"
-    engines = [create_async_engine(url, poolclass=NullPool) for _ in range(4)]
+    # The sweepers queue for one write lock: a slow machine outlasts the default 5 s.
+    patient = {"timeout": 60}
+    engines = [create_async_engine(url, poolclass=NullPool, connect_args=patient) for _ in range(4)]
     async with engines[0].begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:

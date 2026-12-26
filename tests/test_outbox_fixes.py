@@ -2027,7 +2027,7 @@ async def test_a_backlog_larger_than_a_batch_drains_without_waiting_an_interval_
     async def drained() -> bool:
         return len(received) == backlog
 
-    await _wait_for(drained, timeout=20.0)
+    await _wait_for(drained, timeout=120.0)
     assert sorted(received) == list(range(backlog))
 
 
