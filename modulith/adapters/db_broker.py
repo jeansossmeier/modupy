@@ -809,9 +809,9 @@ def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
     finds, ``do_terminate`` outside a greenlet, which needs no running loop.
     aiosqlite stops the connection's thread and closes its database. asyncpg
     tells the server to end the session, but closes its socket through the
-    stopped loop. aiomysql closes only through that loop, so the socket is
-    shut down here, which ends its session. Each socket's file descriptor
-    still waits for the collector.
+    stopped loop. aiomysql closes only through that loop, and psycopg only
+    through a ``close()`` to await, so the socket is shut down here, which ends
+    the session. Each socket's file descriptor still waits for the collector.
     """
     from sqlalchemy.util.queue import Empty
 
@@ -827,6 +827,14 @@ def _terminate_idle_connections(pool: Any, dialect: Any) -> None:
 
 
 def _terminate_connection(dbapi_connection: Any, dialect: Any) -> None:
+    pgconn = getattr(getattr(dbapi_connection, "driver_connection", None), "pgconn", None)
+    if pgconn is not None:  # psycopg, whose waiting call wakes only on its socket
+        with (
+            suppress(Exception),  # psycopg's own error on a closed one
+            socket.fromfd(pgconn.socket, socket.AF_INET, socket.SOCK_STREAM) as duplicate,
+        ):
+            duplicate.shutdown(socket.SHUT_RDWR)
+        return
     sock = _socket_of(dbapi_connection)
     # The driver may then raise on the closed loop; nothing is left to undo.
     with suppress(Exception):
