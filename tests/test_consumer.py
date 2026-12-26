@@ -2081,13 +2081,15 @@ async def test_listener_that_raises_runs_cap_times_then_is_dead_lettered() -> No
 
 
 async def test_message_that_kills_the_worker_does_not_dead_letter_the_entries_read_with_it(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One read hands out three entries to a worker that runs one at a time, and
     the first kills the worker each time it runs. A reclaim claims only the entry
     it is about to run, so the crashes charge that entry alone: it is
     dead-lettered after ``_CAP`` runs. The other two never started before the
     crash, so their reclaim is their first delivery, uncharged and unlogged."""
+    # A stalled machine must not make a listener look stuck.
+    monkeypatch.setattr("modulith.adapters._stream_dispatch._MIN_LEASE_S", 60.0)
     fake, broker = _fake_broker()
     starts: list[int] = []
 
