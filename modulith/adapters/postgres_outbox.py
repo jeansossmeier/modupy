@@ -54,7 +54,7 @@ import re
 import threading
 import time
 import weakref
-from collections.abc import Collection, Sequence
+from collections.abc import AsyncIterator, Awaitable, Collection, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -105,7 +105,12 @@ try:
         OptionEngine = None  # type: ignore[assignment,misc]
     from sqlalchemy.exc import DBAPIError, DisconnectionError, InvalidatePoolError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
-    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+    from sqlalchemy.ext.asyncio import (
+        AsyncConnection,
+        AsyncEngine,
+        AsyncSession,
+        async_sessionmaker,
+    )
     from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, object_session
     from sqlalchemy.pool import AsyncAdaptedQueuePool, Pool, SingletonThreadPool, StaticPool
 except ImportError as exc:  # pragma: no cover — exercised in a subprocess test
@@ -320,6 +325,19 @@ _store_stack: list[PostgresPublicationStore] = []
 # C protocol can crash the interpreter (SIGSEGV) instead of raising.
 _LOOP_BOUND_DRIVERS = frozenset({"asyncpg", "aiomysql", "asyncmy"})
 
+# How long a call to a Postgres or MySQL server may go unanswered before it
+# fails with TimeoutError, as in the database broker. The drivers have no limit
+# of their own, so a connection that died without closing would hold the retry
+# loop, or a delivery, for good.
+_ANSWER_TIMEOUT_S = 60.0
+# A sweep reads tables of any size, and a slow one must finish in the end: each
+# one cut off doubles the limit of the next, up to this many times the limit.
+_SWEEP_TIMEOUT_FACTOR = 10.0
+# The same for what a shutdown waits for: closing a pool, and a cancelled call.
+# Up to four of them follow the outbox's 10 s grace period, and a supervisor
+# usually kills after 30 s.
+_CLOSE_TIMEOUT_S = 3.0
+
 # How many ids ``purge_completed`` reads at a time, how many rows it deletes per
 # transaction, and per statement: SQLite before 3.32 takes at most 999 parameters.
 _PURGE_PAGE = 50_000
@@ -492,6 +510,25 @@ def _session_options(engine: AsyncEngine) -> dict[str, Any]:
     return {"isolation_level": "READ COMMITTED"}
 
 
+async def _close_engine(engine: AsyncEngine) -> None:
+    """``engine.dispose()``, without letting a server that stopped answering hold
+    up a shutdown: asyncpg waits for an answer to close even an idle connection."""
+    from modulith.adapters.db_broker import _terminate_idle_connections
+
+    pool = engine.sync_engine.pool
+    try:
+        async with asyncio.timeout(_CLOSE_TIMEOUT_S):
+            await engine.dispose()
+    except TimeoutError:
+        _terminate_idle_connections(pool, engine.dialect)
+        logger.warning(
+            "closed the outbox's connections to %s by dropping them: the database did not "
+            "answer within %gs",
+            engine.url.render_as_string(hide_password=True),
+            _CLOSE_TIMEOUT_S,
+        )
+
+
 class _LoopPools:
     """The pools of a store's calls from one more event loop, see
     ``PostgresPublicationStore._pools_of_this_loop``."""
@@ -523,7 +560,7 @@ class _LoopPools:
         """Close the idle connections, each on its own loop (see
         ``PostgresPublicationStore._close_on_its_loop``)."""
         for engine in self._engines():
-            await engine.dispose()
+            await _close_engine(engine)
 
     def terminate_idle(self) -> None:
         """Free what the idle connections of a closed loop's pools hold."""
@@ -543,6 +580,7 @@ class _LoopPools:
 # ``session.info`` keys. ``_modulith_pending`` lists the queued ids in publish
 # order; the others are dicts keyed by those ids.
 _UNFLUSHED_ROWS = "_modulith_unflushed_rows"
+_EXPUNGED_WITH = "_modulith_expunged_with"
 _DROPPED_SESSION_GUARD = "_modulith_dropped_session_guard"
 
 
@@ -557,6 +595,9 @@ def _enqueue(session: Session, row: EventPublicationRow) -> None:
         info[_DROPPED_SESSION_GUARD] = weakref.finalize(
             session, _warn_dropped_with_session, pending, types
         )
+        # SQLAlchemy has no event for expunge_all(), and the one it fires for
+        # each evicted object comes when the session has forgotten its changes.
+        vars(session)["expunge_all"] = functools.partial(_expunge_all, weakref.ref(session))
     info["_modulith_pending"].append(row.id)
     info["_modulith_pending_types"][row.id] = row.event_type
     info.setdefault(_UNFLUSHED_ROWS, {})[row.id] = row
@@ -568,7 +609,9 @@ def _take_pending(session: Session) -> tuple[list[UUID], dict[UUID, str]]:
     guard = info.pop(_DROPPED_SESSION_GUARD, None)
     if guard is not None:
         guard.detach()
+        vars(session).pop("expunge_all", None)
     info.pop(_UNFLUSHED_ROWS, None)
+    info.pop(_EXPUNGED_WITH, None)
     return info.pop("_modulith_pending", []), info.pop("_modulith_pending_types", {})
 
 
@@ -598,16 +641,52 @@ def _forget_flushed_rows(session: Session, flush_context: Any) -> None:
             del rows[publication_id]
 
 
+def _expunge_all(session_ref: weakref.ref[Session]) -> None:
+    """``Session.expunge_all`` for a session with queued events: it first notes
+    which unsaved changes of the application leave together with them."""
+    session = session_ref()
+    assert session is not None  # the caller holds it
+    unflushed = session.info.get(_UNFLUSHED_ROWS, {})
+    if evicted := [row.id for row in unflushed.values() if row in session]:
+        changed = [*session.new, *filter(session.is_modified, session.dirty), *session.deleted]
+        changed = [obj for obj in changed if not isinstance(obj, EventPublicationRow)]
+        session.info.setdefault(_EXPUNGED_WITH, {}).update(dict.fromkeys(evicted, changed))
+    type(session).expunge_all(session)
+
+
 def _readd_expunged_rows(session: Session) -> None:
     """Put back rows the application expunged before a flush wrote them.
 
     ``session.expunge_all()``, which bulk code calls to free memory, also
     evicts the publication rows, and the business rows would then commit
-    without their events.
+    without their events. An event that left together with business changes
+    nobody saved goes with them: it would report what never happened.
     """
-    for row in session.info.get(_UNFLUSHED_ROWS, {}).values():
-        if _is_transient(row):
+    if session.in_nested_transaction():
+        return
+    unflushed = session.info.get(_UNFLUSHED_ROWS, {})
+    expunged_with = session.info.get(_EXPUNGED_WITH, {})
+    lost = []
+    for publication_id, row in unflushed.items():
+        if not _is_transient(row):
+            continue
+        if any(object_session(left) is None for left in expunged_with.get(publication_id, ())):
+            lost.append(publication_id)
+        else:
             session.add(row)
+    if not lost:
+        return
+    pending, types = session.info["_modulith_pending"], session.info["_modulith_pending_types"]
+    logger.warning(
+        "dropped %d outbox publication(s) of %s: session.expunge_all() removed them from the "
+        "session together with changes that were not saved yet, so this commit saves neither. "
+        "Call session.flush() before session.expunge_all() to keep both.",
+        len(lost),
+        _type_names(lost, types),
+    )
+    for publication_id in lost:
+        del types[publication_id], unflushed[publication_id]
+    pending[:] = [publication_id for publication_id in pending if publication_id in types]
 
 
 def _is_transient(row: EventPublicationRow) -> bool:
@@ -648,6 +727,21 @@ def _schedule_after_commit_dispatch(session: Session) -> None:
             len(pending),
         )
         return
+    try:
+        _start_deliveries(store, session, pending)
+    except Exception:
+        # Raised from here, it would tell the caller of commit() that the data
+        # was not saved.
+        logger.exception(
+            "could not start the delivery of %d publication(s) after their commit; they are "
+            "saved, and the retry sweep delivers them",
+            len(pending),
+        )
+
+
+def _start_deliveries(
+    store: PostgresPublicationStore, session: Session, pending: list[UUID]
+) -> None:
     store._note_database(session, pending)
     # One commit can publish thousands of events; without a limit their
     # deliveries would queue for the pool until every one timed out.
@@ -1099,6 +1193,9 @@ _INTERRUPTED_DELIVERY = "delivery interrupted: its claim lapsed before the liste
 # One try plus two retries of the claim transaction after a MySQL deadlock.
 _CLAIM_DEADLOCK_ATTEMPTS = 3
 _MYSQL_DEADLOCK_ERROR = 1213
+# What a MySQL-family server too old for SKIP LOCKED answers: a syntax error, or
+# "not supported yet".
+_MYSQL_NO_SKIP_LOCKED_ERRORS = frozenset({1064, 1235})
 
 
 # undefined_table, undefined_column; ER_NO_SUCH_TABLE, ER_BAD_FIELD_ERROR
@@ -1131,8 +1228,8 @@ def _purge_cutoff(older_than: timedelta) -> datetime:
         return (datetime.min if older_than > timedelta(0) else datetime.max).replace(tzinfo=UTC)
 
 
-def _is_mysql_deadlock(exc: DBAPIError) -> bool:
-    return bool(exc.orig and exc.orig.args and exc.orig.args[0] == _MYSQL_DEADLOCK_ERROR)
+def _mysql_error(exc: DBAPIError) -> Any:
+    return exc.orig.args[0] if exc.orig and exc.orig.args else None
 
 
 @functools.cache
@@ -1251,6 +1348,7 @@ class PostgresPublicationStore:
         # read/write method routes through: a weakref.ref to the first loop
         # seen, mirroring db_broker.py's DatabaseBroker._used_loop_ref.
         self._used_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
+        self._sweep_patience = 1.0  # see _SWEEP_TIMEOUT_FACTOR
         self._cross_loop_warned = False
         # The loop whose store calls use the engine's own pool, and the pools
         # of the other loops store calls come from (see _pools_of_this_loop).
@@ -1310,6 +1408,8 @@ class PostgresPublicationStore:
         # FOR UPDATE SKIP LOCKED is a Postgres row-claim optimization; SQLite
         # (tests) has no row locking and would reject the clause, so gate on it.
         self._supports_skip_locked = engine.dialect.name == "postgresql"
+        # Until the server refuses it, see _candidates.
+        self._mysql_skip_locked = engine.dialect.name in ("mysql", "mariadb")
         # The advisory_lock claim mode needs pg_try_advisory_lock, which
         # only exists on Postgres. Public (no leading underscore) so
         # outbox.configure() can check it via getattr without reaching into
@@ -1481,11 +1581,118 @@ class PostgresPublicationStore:
             )
             self._cross_loop_warned = True
 
-    def _open_session(self) -> Any:
+    @contextlib.asynccontextmanager
+    async def _open_session(self, *, patience: float | None = 1.0) -> AsyncIterator[AsyncSession]:
         """The single chokepoint every read/write method opens a session
-        through — see ``_check_cross_loop_usage`` and ``_pools_of_this_loop``."""
+        through — see ``_check_cross_loop_usage`` and ``_pools_of_this_loop``.
+
+        The whole block, with the closing of its connection, has ``patience``
+        times ``_ANSWER_TIMEOUT_S``. With None only the opening is limited: a
+        command that counts, lists or purges may read a large table for longer.
+        SQLite is a local file with a lock limit of its own."""
         own = self._pools_of_this_loop()
-        return (self._sessionmaker if own is None else own.sessionmaker)()
+        async with (self._sessionmaker if own is None else own.sessionmaker)() as session:
+            if self._engine.dialect.name == "sqlite":
+                yield session
+                return
+            engine = self._engine if own is None else own.engine
+            conn = await self._opened(session.connection(), engine)
+            if patience is None:
+                yield session
+                return
+            with self._answer_within(conn, _ANSWER_TIMEOUT_S * patience):
+                async with session:  # so that it closes within the limit
+                    yield session
+
+    @contextlib.asynccontextmanager
+    async def _open_sweep_session(self) -> AsyncIterator[AsyncSession]:
+        """``_open_session`` for a query of the sweep, see ``_SWEEP_TIMEOUT_FACTOR``."""
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        try:
+            async with self._open_session(patience=self._sweep_patience) as session:
+                yield session
+        except TimeoutError:
+            self._sweep_patience = min(self._sweep_patience * 2, _SWEEP_TIMEOUT_FACTOR)
+            raise
+        if loop.time() - started_at < _ANSWER_TIMEOUT_S:
+            self._sweep_patience = 1.0
+
+    async def _opened(
+        self, opening: Awaitable[AsyncConnection], engine: AsyncEngine
+    ) -> AsyncConnection:
+        """The connection ``opening`` takes from ``engine``'s pool, within
+        ``_ANSWER_TIMEOUT_S``: the ping of a pooled connection that died gets no
+        answer. The wait for a free connection keeps the pool's own limit. A task
+        a stop cancelled, which now releases its row, gets ``_CLOSE_TIMEOUT_S``."""
+        if self._engine.dialect.name == "sqlite":
+            return await opening
+        pool: Any = engine.sync_engine.pool
+        pool_wait = (pool.timeout() or 0.0) if isinstance(pool, AsyncAdaptedQueuePool) else 0.0
+        limit = max(_ANSWER_TIMEOUT_S, pool_wait + 1.0)
+        if outbox._being_cancelled():
+            limit = _CLOSE_TIMEOUT_S
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        try:
+            async with asyncio.timeout(limit):
+                return await opening
+        except TimeoutError as exc:
+            # The idle connections may be as dead, and each would cost another
+            # such wait: have the pool open new ones instead, as SQLAlchemy does
+            # when a connection breaks.
+            pool._invalidate(None, _checkin=False)
+            raise self._no_answer(loop.time() - started_at) from exc
+
+    @contextlib.contextmanager
+    def _answer_within(self, conn: AsyncConnection, seconds: float) -> Iterator[None]:
+        """Fail with ``TimeoutError`` when the server leaves the block unanswered
+        for ``seconds``.
+
+        It ends the connection, because SQLAlchemy ignores every cancel while it
+        waits for the answer to the ROLLBACK it closes one with. A cancelled call
+        gets ``_CLOSE_TIMEOUT_S`` for that."""
+        pooled = cast(Any, conn.sync_connection).connection
+        loop = asyncio.get_running_loop()
+        task = cast("asyncio.Task[Any]", asyncio.current_task())
+        cancels = task.cancelling()
+        started_at = loop.time()
+        waited: float | None = None
+        timer: asyncio.TimerHandle
+
+        def check() -> None:
+            nonlocal timer, waited
+            left = started_at + seconds - loop.time()
+            if left > 0 and not task.cancelling():
+                timer = loop.call_later(min(left, _CLOSE_TIMEOUT_S), check)
+                return
+            waited = seconds if left <= 0 else loop.time() - started_at
+            self._end_connection(pooled)
+
+        timer = loop.call_later(min(seconds, _CLOSE_TIMEOUT_S), check)
+        try:
+            yield
+        except Exception as exc:
+            timer.cancel()
+            if task.cancelling() > cancels:  # SQLAlchemy raised this in its place
+                raise asyncio.CancelledError from exc
+            if waited is None:
+                raise
+            raise self._no_answer(waited) from exc
+        except BaseException:
+            raise  # a cancelled call may still be closing the connection
+        timer.cancel()
+
+    def _end_connection(self, pooled: Any) -> None:
+        from modulith.adapters.db_broker import _terminate_connection
+
+        if pooled.dbapi_connection is not None:  # not back in the pool yet
+            _terminate_connection(pooled.dbapi_connection, self._engine.dialect)
+
+    def _no_answer(self, waited_s: float) -> TimeoutError:
+        return TimeoutError(
+            f"the database at {self.store_location} did not answer within {waited_s:.3g}s"
+        )
 
     def _pools_of_this_loop(self) -> _LoopPools | None:
         """The pools the running loop's store calls use, or None for the
@@ -1689,7 +1896,7 @@ class PostgresPublicationStore:
         now = datetime.now(UTC)
         dialect = self._engine.dialect.name
         cutoff = now - older_than
-        async with self._open_session() as s:
+        async with self._open_sweep_session() as s:
             stmt = (
                 select(EventPublicationRow)
                 .where(
@@ -1738,7 +1945,7 @@ class PostgresPublicationStore:
     # ----- Duck-typed maintenance extensions used by the outbox plugin -----
 
     async def count_completed(self) -> int:
-        async with self._open_session() as s:
+        async with self._open_session(patience=None) as s:
             stmt = (
                 select(func.count())
                 .select_from(EventPublicationRow)
@@ -1755,7 +1962,7 @@ class PostgresPublicationStore:
         ``completed_at`` filter is needed, matching ``count_completed``'s
         unfiltered count of the primary table.
         """
-        async with self._open_session() as s:
+        async with self._open_session(patience=None) as s:
             stmt = select(func.count()).select_from(EventPublicationArchiveRow)
             return int((await s.execute(stmt)).scalar_one())
 
@@ -1766,7 +1973,7 @@ class PostgresPublicationStore:
         of truth for operational dashboards/doctor, which must see the real
         backlog (e.g. 50k stuck rows) rather than a capped sample.
         """
-        async with self._open_session() as s:
+        async with self._open_session(patience=None) as s:
             stmt = (
                 select(func.count())
                 .select_from(EventPublicationRow)
@@ -1781,7 +1988,7 @@ class PostgresPublicationStore:
         """Count the retryable incomplete publications of each listener id
         outside ``known``, leaving out broker-route rows (any worker sends
         those). See ``outbox.unknown_listeners``."""
-        async with self._open_session() as s:
+        async with self._open_session(patience=None) as s:
             stmt = (
                 select(EventPublicationRow.listener, func.count())
                 .where(
@@ -1798,7 +2005,7 @@ class PostgresPublicationStore:
 
     async def count_dead_lettered(self) -> int:
         """Count incomplete publications that have exhausted their retry budget."""
-        async with self._open_session() as s:
+        async with self._open_session(patience=None) as s:
             stmt = (
                 select(func.count())
                 .select_from(EventPublicationRow)
@@ -1866,7 +2073,7 @@ class PostgresPublicationStore:
         unset = _readable(column, dialect).is_(None)
         after_at, after_id = after if after is not None else (None, None)
         rows: list[EventPublicationRow] = []
-        async with self._open_session() as s:
+        async with self._open_session(patience=None) as s:
             if after_id is None or after_at is not None:
                 stmt = select(EventPublicationRow).where(*where, ~unset)
                 if after_at is not None and after_id is not None:
@@ -1911,7 +2118,7 @@ class PostgresPublicationStore:
         and the one whose id it is.
         """
         found: dict[UUID, EventPublication] = {}
-        async with self._open_session() as s:
+        async with self._open_session(patience=None) as s:
             # The archive last: a row that moves there between the two queries
             # is returned once, as delivered.
             for table in (EventPublicationRow, EventPublicationArchiveRow):
@@ -1919,7 +2126,8 @@ class PostgresPublicationStore:
                 if text:
                     stmt = stmt.where(self._mentions(table, text))
                 stmt = stmt.order_by(table.published_at.desc(), table.id.desc()).limit(limit)
-                for row in (await s.execute(stmt)).scalars():
+                rows: Any = (await s.execute(stmt)).scalars()
+                for row in rows:
                     found[row.id] = _row_to_pub(row)
         newest = datetime.max.replace(tzinfo=UTC)  # for a publish time that reads as unset
         return sorted(found.values(), key=lambda pub: (pub.published_at or newest, pub.id))[-limit:]
@@ -1970,7 +2178,7 @@ class PostgresPublicationStore:
             .group_by(row.listener)
             .having(func.coalesce(func.max(readable(row.claim_until)), cutoff) <= cutoff)
         )
-        async with self._open_session() as s:
+        async with self._open_sweep_session() as s:
             return [(_stored_text(listener), count) for listener, count in await s.execute(stmt)]
 
     async def find_by_id(self, publication_id: UUID) -> EventPublication | None:
@@ -2115,7 +2323,7 @@ class PostgresPublicationStore:
         if not self._supports_skip_locked:
             return await self._claim_unlocked_retrying(stmt, owner=owner, now=now, until=until)
         stmt = stmt.with_for_update(skip_locked=True)
-        async with self._open_session() as s:
+        async with self._open_sweep_session() as s:
             rows = (await s.execute(stmt)).scalars().all()
             claimed: list[EventPublication] = []
             charged: list[EventPublication] = []
@@ -2170,14 +2378,43 @@ class PostgresPublicationStore:
         lower they do not and this loop never retries."""
         for attempt in range(1, _CLAIM_DEADLOCK_ATTEMPTS + 1):
             try:
-                async with self._open_session() as s:
-                    rows = (await s.execute(stmt)).scalars().all()
+                async with self._open_sweep_session() as s:
+                    rows = await self._candidates(s, stmt)
                     return await self._claim_unlocked(s, rows, owner=owner, now=now, until=until)
             except DBAPIError as exc:
-                if attempt == _CLAIM_DEADLOCK_ATTEMPTS or not _is_mysql_deadlock(exc):
+                if attempt == _CLAIM_DEADLOCK_ATTEMPTS or (
+                    _mysql_error(exc) != _MYSQL_DEADLOCK_ERROR
+                ):
                     raise
                 logger.debug("claim_batch deadlocked (attempt %d); retrying", attempt)
         raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _candidates(self, s: AsyncSession, stmt: Any) -> Sequence[EventPublicationRow]:
+        """The rows ``stmt`` finds that no other transaction has locked.
+
+        MySQL keeps the locks of a connection that died inside a claim until it
+        ends that session, hours later. The UPDATE of such a row waits out the
+        lock timeout and fails the sweep, and so would each sweep after it. The
+        dead claim may hold a whole batch, so the read goes on past it."""
+        locked: list[UUID] = []
+        while True:
+            page = stmt.where(EventPublicationRow.id.not_in(locked)) if locked else stmt
+            rows = (await s.execute(page)).scalars().all()
+            if not rows or not self._mysql_skip_locked:
+                return cast(Sequence[EventPublicationRow], rows)
+            ids = [row.id for row in rows]
+            free = select(EventPublicationRow.id).where(EventPublicationRow.id.in_(ids))
+            try:
+                found = await s.execute(free.with_for_update(skip_locked=True))
+            except DBAPIError as exc:
+                if _mysql_error(exc) not in _MYSQL_NO_SKIP_LOCKED_ERRORS:
+                    raise
+                self._mysql_skip_locked = False
+                return cast(Sequence[EventPublicationRow], rows)
+            unlocked = set(found.scalars())
+            if unlocked:
+                return [row for row in rows if row.id in unlocked]
+            locked += ids
 
     async def _claim_unlocked(
         self,
@@ -2188,7 +2425,7 @@ class PostgresPublicationStore:
         now: datetime,
         until: datetime,
     ) -> list[EventPublication]:
-        """Claim candidates read without row locks (MySQL, SQLite): each row
+        """Claim the rows ``_candidates`` read (MySQL, SQLite): each row
         is taken by a conditional UPDATE that re-checks claimability, and only
         a rowcount of 1 counts as claimed. A peer that claimed the row after
         our SELECT leaves ``claim_until`` in the future, so our UPDATE matches
@@ -2430,7 +2667,8 @@ class PostgresPublicationStore:
             )
         lock_key = publication_id.int & 0x7FFFFFFFFFFFFFFF  # fit signed bigint
         try:
-            conn = await self._lock_connection_engine().connect()
+            lock_engine = self._lock_connection_engine()
+            conn = await self._opened(lock_engine.connect(), lock_engine)
         except PoolTimeoutError as exc:
             raise LockConnectionTimeout(str(exc)) from exc
         try:
@@ -2438,9 +2676,10 @@ class PostgresPublicationStore:
             # transaction that stays open for the whole dispatch this handle
             # is held across, sitting idle-in-transaction on real Postgres.
             conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
-            got = (
-                await conn.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key})
-            ).scalar()
+            with self._answer_within(conn, _ANSWER_TIMEOUT_S):
+                got = (
+                    await conn.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key})
+                ).scalar()
         except BaseException:
             await _discard_connection(conn)
             raise
@@ -2494,11 +2733,14 @@ class PostgresPublicationStore:
         conn = cast(Any, handle)
         released = False
         try:
-            released = bool(
-                (
-                    await conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
-                ).scalar()
-            )
+            with self._answer_within(conn, _ANSWER_TIMEOUT_S):
+                released = bool(
+                    (
+                        await conn.execute(
+                            text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key}
+                        )
+                    ).scalar()
+                )
         finally:
             if released:
                 await conn.close()
@@ -2539,12 +2781,12 @@ class PostgresPublicationStore:
             removed = 1
             while removed:
                 removed = 0
-                async with self._open_session() as s:
+                async with self._open_session(patience=None) as s:
                     ids = list(await s.scalars(old.limit(_PURGE_PAGE)))
                 for start in range(0, len(ids), _PURGE_BATCH):
                     batch = ids[start : start + _PURGE_BATCH]
                     began = time.monotonic()
-                    async with self._open_session() as s:
+                    async with self._open_session(patience=None) as s:
                         for at in range(0, len(batch), _PURGE_IDS):
                             result = await s.execute(
                                 delete(table).where(table.id.in_(batch[at : at + _PURGE_IDS]))
@@ -2562,7 +2804,7 @@ class PostgresPublicationStore:
         """How many rows ``purge_completed`` would remove."""
         cutoff = _purge_cutoff(older_than)
         count = 0
-        async with self._open_session() as s:
+        async with self._open_session(patience=None) as s:
             for table in (EventPublicationRow, EventPublicationArchiveRow):
                 stmt = select(func.count()).select_from(table).where(table.completed_at <= cutoff)
                 count += int((await s.execute(stmt)).scalar_one())
@@ -2571,7 +2813,13 @@ class PostgresPublicationStore:
     # ----- Dispatch + lifecycle -------------------------------------------
 
     def _note_database(self, session: Session, pending: list[UUID]) -> None:
-        name = _database_name(session.get_bind(mapper=EventPublicationRow))
+        """Remember where ``session`` wrote ``pending``, for ``_report_missing_row``."""
+        try:
+            name = _database_name(session.get_bind(mapper=sa_inspect(EventPublicationRow)))
+        except Exception:
+            # A get_bind() of the application's; this is only for a log message.
+            logger.debug("cannot tell which database a session wrote to", exc_info=True)
+            return
         if name != self.store_location and name not in self._same_database:
             self._written_to.update(dict.fromkeys(pending, name))
 
@@ -2762,9 +3010,10 @@ class PostgresPublicationStore:
     async def dispose(self, *, timeout: float = 10.0) -> None:
         """Drain in-flight dispatches and deactivate this store.
 
-        A delivery still running after ``timeout`` seconds is cancelled, so a
-        listener that never returns cannot hold up the process's exit. Its row
-        is released uncharged and delivered again by the next sweep.
+        A delivery still running after ``timeout`` seconds is cancelled. Its
+        row is released uncharged and delivered again by the next sweep. The
+        thread of a ``def`` listener runs on until the listener returns, and a
+        listener that swallows the cancellation is waited for here.
 
         Removes this store from the live-store stack — wherever it sits, so
         disposal in any order is safe (nested construct/dispose restores the
@@ -2787,7 +3036,7 @@ class PostgresPublicationStore:
         await self._drain(timeout)
         self._disposed = True
         if self._lock_engine is not None:
-            await self._lock_engine.dispose()
+            await _close_engine(self._lock_engine)
             self._lock_engine = None
         with self._loop_pools_lock:
             loop_pools, self._loop_pools = self._loop_pools, {}

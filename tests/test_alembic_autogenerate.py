@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import Column, Integer, MetaData, Table, create_engine, inspect, text
 from typer.testing import CliRunner
 
 from modulith import _alembic
@@ -205,6 +205,7 @@ def test_modupys_metadata_beside_the_applications_keeps_the_indexes_of_its_migra
 ) -> None:
     """Some indexes of ``event_publications`` are in the migrations and not in the model."""
     from alembic.autogenerate import produce_migrations
+    from alembic.autogenerate.api import AutogenContext
     from alembic.migration import MigrationContext
     from alembic.operations.ops import CreateIndexOp, DropIndexOp, ModifyTableOps
 
@@ -220,10 +221,7 @@ def test_modupys_metadata_beside_the_applications_keeps_the_indexes_of_its_migra
         context = MigrationContext.configure(conn, opts={"target_metadata": metadata})
         script = produce_migrations(context, cast(MetaData, metadata))
         assert script.upgrade_ops is not None
-        application = SimpleNamespace(
-            migration_context=SimpleNamespace(version_table="alembic_version")
-        )
-        _alembic.keep_modupy_tables(application, script.upgrade_ops, {None})
+        _alembic.keep_modupy_tables(AutogenContext(context), script.upgrade_ops, {None})
     engine.dispose()
 
     create_orders, publications = script.upgrade_ops.ops
@@ -234,6 +232,27 @@ def test_modupys_metadata_beside_the_applications_keeps_the_indexes_of_its_migra
         (DropIndexOp, "idx_pending"),
         (CreateIndexOp, "idx_pending"),
     ]
+
+
+def test_an_index_of_the_applications_own_table_of_that_name_is_dropped() -> None:
+    from alembic.autogenerate.api import AutogenContext
+    from alembic.migration import MigrationContext
+    from alembic.operations.ops import DropIndexOp, ModifyTableOps, UpgradeOps
+
+    own = MetaData()
+    Table("event_publications", own, Column("id", Integer, primary_key=True))
+    change = ModifyTableOps(
+        "event_publications", [DropIndexOp("ix_press_releases", "event_publications")]
+    )
+    proposed = UpgradeOps(ops=[change])
+    engine = create_engine("sqlite://")
+    with engine.connect() as conn:
+        context = MigrationContext.configure(conn, opts={"target_metadata": own})
+        _alembic.keep_modupy_tables(AutogenContext(context), proposed, {None})
+    engine.dispose()
+
+    assert proposed.ops == [change]
+    assert len(change.ops) == 1
 
 
 def test_modupys_own_chain_may_drop_its_tables() -> None:
@@ -454,13 +473,7 @@ def test_doctor_warns_when_the_applications_alembic_would_drop_the_tables(
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\n')
     _with_plugin(monkeypatch)
     monkeypatch.chdir(tmp_path)
-<<<<<<< HEAD
-    runtime = SimpleNamespace(config=Configuration(outbox=outbox, broker="database"))
-||||||| 26ac8f8
-    runtime = SimpleNamespace(config=SimpleNamespace(outbox=outbox, broker="database"))
-=======
     config = Configuration(outbox=outbox, broker="database")
->>>>>>> 081e4a9
 
     check = _check_outbox_health(cast(Runtime, SimpleNamespace(config=config)))
 
@@ -473,12 +486,6 @@ def test_doctor_reports_no_alembic_finding_when_modupy_has_no_tables(
 ) -> None:
     _write_environment(tmp_path, revision=DROPPING_REVISION)
     monkeypatch.chdir(tmp_path)
-<<<<<<< HEAD
-    runtime = SimpleNamespace(config=Configuration())
-||||||| 26ac8f8
-    runtime = SimpleNamespace(config=SimpleNamespace(outbox="memory", broker=None))
-=======
     runtime = cast(Runtime, SimpleNamespace(config=Configuration(outbox="memory")))
->>>>>>> 081e4a9
 
     assert _check_outbox_health(runtime).status == "ok"

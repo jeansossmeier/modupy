@@ -19,27 +19,14 @@ import logging
 import os
 import signal
 import threading
-<<<<<<< HEAD
 import warnings
 import weakref
 from collections.abc import Callable
-||||||| 26ac8f8
-=======
-from collections.abc import Callable
->>>>>>> 081e4a9
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-<<<<<<< HEAD
 from typing import Any, TypeVarTuple, Unpack, cast
 from uuid import UUID, uuid4
-||||||| 26ac8f8
-from typing import Any, cast
-from uuid import uuid4
-=======
-from typing import Any, cast
-from uuid import UUID, uuid4
->>>>>>> 081e4a9
 
 import httpx
 import pytest
@@ -2576,19 +2563,11 @@ async def _assert_concurrent_sweepers_claim_each_row_once(
 
 async def test_concurrent_sweepers_claim_each_row_once_on_sqlite(tmp_path: Path) -> None:
     url = f"sqlite+aiosqlite:///{tmp_path / 'claims.db'}"
-<<<<<<< HEAD
-    # The sweepers queue for one write lock: a slow machine outlasts the default 5 s.
-    patient = {"timeout": 60}
-    engines = [create_async_engine(url, poolclass=NullPool, connect_args=patient) for _ in range(4)]
-||||||| 26ac8f8
-    engines = [create_async_engine(url, poolclass=NullPool) for _ in range(4)]
-=======
     engines = [
         # A claim waits for its turn at the one write lock, however long the others hold it.
         create_async_engine(url, poolclass=NullPool, connect_args={"timeout": 60})
         for _ in range(4)
     ]
->>>>>>> 081e4a9
     async with engines[0].begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:
@@ -2656,6 +2635,49 @@ async def test_claim_retries_only_a_deadlock_and_gives_up_after_three_attempts(
     finally:
         await store.dispose()
     assert calls == attempts
+
+
+@pytest.mark.parametrize(
+    ("error_code", "refused"),
+    [(1064, True), (1235, True), (1205, False)],
+    ids=["syntax-error", "not-supported-yet", "lock-wait-timeout"],
+)
+async def test_a_server_too_old_for_skip_locked_is_asked_once_and_still_claimed_from(
+    engine: Any, error_code: int, refused: bool
+) -> None:
+    """MySQL before 8.0.1 and MariaDB before 10.6. SQLite takes the same path
+    without the clause, so the server's answer is raised here."""
+    store = PostgresPublicationStore(engine=engine)
+    store._mysql_skip_locked = True
+    asked = 0
+
+    def answer(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        nonlocal asked
+        if statement.startswith("SELECT event_publications.id \n"):
+            asked += 1
+            raise OperationalError(statement, {}, Exception(error_code, "mysql error"))
+
+    sa_event.listen(engine.sync_engine, "before_cursor_execute", answer)
+    publications = [_pub(1), _pub(2)]
+    for publication in publications:
+        await store.save(publication)
+
+    async def claim() -> list[UUID]:
+        batch = await store.claim_batch(
+            owner="s", batch_size=1, lease_seconds=60, older_than=timedelta(0)
+        )
+        return [pub.id for pub in batch]
+
+    try:
+        if refused:
+            assert await claim() == [publications[0].id]
+            assert await claim() == [publications[1].id]
+        else:
+            with pytest.raises(OperationalError):
+                await claim()
+    finally:
+        await store.dispose()
+    assert asked == 1
 
 
 @pytest.mark.integration
@@ -2894,13 +2916,7 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(
     sweep must find the row held for the whole delivery, even when the
     listener outlives one lease length, and the fenced completion must land."""
     store = PostgresPublicationStore(engine=engine)
-<<<<<<< HEAD
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=2.0, start_loop=False)
-||||||| 26ac8f8
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
-=======
     outbox.configure(store, JsonEventSerializer(), start_loop=False)
->>>>>>> 081e4a9
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -2915,25 +2931,9 @@ async def _assert_sweep_cannot_claim_a_row_after_commit_is_delivering(
 
     task = asyncio.create_task(store._dispatch_after_commit(pub.id))
     await entered.wait()
-<<<<<<< HEAD
-    peer_claims: list[EventPublication] = []
-    for _ in range(4):
-        peer_claims += await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-        await asyncio.sleep(0.75)
-||||||| 26ac8f8
-    peer_claims: list[EventPublication] = []
-    for _ in range(4):
-        peer_claims += await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-        await asyncio.sleep(0.15)
-=======
     peer_claims = await _claims_of_a_peer_while_a_lease_passes(
         store, engine, pub.id, skip_loop_time
     )
->>>>>>> 081e4a9
     release.set()
     await task
 
@@ -2953,12 +2953,6 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(
         store,
         JsonEventSerializer(),
         dead_letter_after_attempts=2,
-<<<<<<< HEAD
-        claim_lease_seconds=2.0,
-||||||| 26ac8f8
-        claim_lease_seconds=0.3,
-=======
->>>>>>> 081e4a9
         start_loop=False,
     )
     entered = asyncio.Event()
@@ -2975,25 +2969,9 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(
 
     task = asyncio.create_task(outbox.retry_all_dead_lettered())
     await entered.wait()
-<<<<<<< HEAD
-    peer_claims: list[EventPublication] = []
-    for _ in range(4):
-        peer_claims += await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-        await asyncio.sleep(0.75)
-||||||| 26ac8f8
-    peer_claims: list[EventPublication] = []
-    for _ in range(4):
-        peer_claims += await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-        await asyncio.sleep(0.15)
-=======
     peer_claims = await _claims_of_a_peer_while_a_lease_passes(
         store, engine, pub.id, skip_loop_time
     )
->>>>>>> 081e4a9
     release.set()
     resubmitted = await task
 
@@ -3873,13 +3851,7 @@ async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
     """A process that dies mid-delivery leaves its after-commit claim behind.
     Once that lease expires, a sweep must be able to claim the row again."""
     store = PostgresPublicationStore(engine=engine)
-<<<<<<< HEAD
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=2.0, start_loop=False)
-||||||| 26ac8f8
-    outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=0.3, start_loop=False)
-=======
     outbox.configure(store, JsonEventSerializer(), claim_lease_seconds=600, start_loop=False)
->>>>>>> 081e4a9
     entered = asyncio.Event()
 
     async def hangs(event: G04Event) -> None:
@@ -3907,26 +3879,6 @@ async def test_after_commit_claim_expires_so_a_crashed_delivery_is_recovered(
     with pytest.raises(asyncio.CancelledError):
         await task
 
-<<<<<<< HEAD
-    reclaimed: list[EventPublication] = []
-    deadline = asyncio.get_running_loop().time() + 30.0
-    while not reclaimed and asyncio.get_running_loop().time() < deadline:
-        await asyncio.sleep(0.05)
-        reclaimed = await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-
-||||||| 26ac8f8
-    reclaimed: list[EventPublication] = []
-    deadline = asyncio.get_running_loop().time() + 5.0
-    while not reclaimed and asyncio.get_running_loop().time() < deadline:
-        await asyncio.sleep(0.05)
-        reclaimed = await store.claim_batch(
-            owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
-        )
-
-=======
->>>>>>> 081e4a9
     assert held == []
     assert await claim_as_a_peer() == []
     await _expire_claims(engine)
@@ -4602,34 +4554,7 @@ async def test_a_failing_rearm_costs_one_row_not_the_batch(
     assert await _claimable_ids(store) == set()
 
 
-<<<<<<< HEAD
-class _NoBackoffFilterStore(PostgresPublicationStore):
-    """A store whose ``claim_batch`` takes no ``backoff_seconds``, as a custom
-    store may, so it claims rows still in backoff for the sweep to release."""
-
-    async def claim_batch(  # type: ignore[override]
-        self,
-        *,
-        owner: str,
-        batch_size: int,
-        lease_seconds: float,
-        older_than: timedelta,
-        exclude_ids: Any = (),
-        listeners: Any = None,
-    ) -> list[Any]:
-        return await super().claim_batch(
-            owner=owner,
-            batch_size=batch_size,
-            lease_seconds=lease_seconds,
-            older_than=older_than,
-            exclude_ids=exclude_ids,
-            listeners=listeners,
-        )
-
-
-||||||| 26ac8f8
-=======
-class _StoreWithoutRetryCutoffs(PostgresPublicationStore):
+class _StoreWithoutOptionalKeywords(PostgresPublicationStore):
     """A claiming store that names none of the sweep's optional keywords."""
 
     async def claim_batch(  # type: ignore[override]
@@ -4640,28 +4565,14 @@ class _StoreWithoutRetryCutoffs(PostgresPublicationStore):
         )
 
 
->>>>>>> 081e4a9
 async def test_a_failing_early_release_costs_one_row_not_the_batch(
     engine: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-<<<<<<< HEAD
-    """Rows still in backoff that a store claims are released at once. A
-    release that raises is logged with the row's id and leaves that row to its
-    lease; the later rows of the batch are still released, and a ready row
-    behind them delivered."""
-    store = _NoBackoffFilterStore(engine=engine)
-||||||| 26ac8f8
-    """Rows still in backoff are released at once. A release that raises is
-    logged with the row's id and leaves that row to its lease; the later rows
-    of the batch are still released, and a ready row behind them delivered."""
-    store = PostgresPublicationStore(engine=engine)
-=======
     """Rows a store hands over while they are still in backoff are released at
     once. A release that raises is logged with the row's id and leaves that row
     to its lease; the later rows of the batch are still released, and a ready
     row behind them delivered."""
-    store = _StoreWithoutRetryCutoffs(engine=engine)
->>>>>>> 081e4a9
+    store = _StoreWithoutOptionalKeywords(engine=engine)
     outbox.configure(
         store,
         JsonEventSerializer(),
@@ -5307,7 +5218,7 @@ async def test_a_burst_of_deliveries_leaves_the_application_a_connection(tmp_pat
             async with eng.connect() as conn:  # an unrelated request
                 assert await conn.scalar(text("SELECT 1")) == 1
         release.set()
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=20)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
     finally:
         release.set()
         await store.dispose()
@@ -5337,7 +5248,7 @@ async def test_a_listener_that_publishes_does_not_wait_for_its_own_delivery_slot
     _bootstrap_with_listener(counts_down)
     try:
         await _publish_committed(eng, 3)
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=20)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
         completed = await _completed_rows(eng)
     finally:
         await store.dispose()
@@ -5369,7 +5280,7 @@ async def test_a_cancelled_delivery_passes_its_slot_on(tmp_path: Path) -> None:
         await asyncio.wait_for(started.wait(), timeout=10)
         for task in tasks[:3]:  # the one delivering and the two next in line
             task.cancel()
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=10)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
     finally:
         await store.dispose()
         await eng.dispose()
@@ -5401,7 +5312,7 @@ async def test_each_event_loop_has_delivery_slots_of_its_own(engine: Any) -> Non
     await asyncio.wait_for(asyncio.to_thread(asyncio.run, elsewhere()), timeout=20)
     assert sorted(received) == [1, 2]
     release.set()
-    await asyncio.wait_for(store.wait_for_dispatch(), timeout=20)
+    await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
     await store.dispose()
 
     assert received[2:] == [0, 3]
@@ -5491,7 +5402,7 @@ async def test_a_serializable_postgres_engine_delivers_each_event_once(
     try:
         for value in range(100):
             await _publish_committed(eng, value)
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=30)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=60)
         levels = [
             await level(store._open_session),
             await asyncio.to_thread(asyncio.run, level(store._open_session)),

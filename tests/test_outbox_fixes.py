@@ -1653,6 +1653,10 @@ async def test_a_listing_tells_mysql_and_mariadb_not_to_walk_the_primary_key(
         sent.append(" ".join(str(statement.compile(dialect=engine.dialect)).split()))
         return _NoRows()
 
+    async def no_server(session: AsyncSession) -> None:
+        pass
+
+    monkeypatch.setattr(AsyncSession, "connection", no_server)
     monkeypatch.setattr(AsyncSession, "execute", record_sql)
     store = PostgresPublicationStore(engine=engine)
     await store.find_failing(limit=100)
