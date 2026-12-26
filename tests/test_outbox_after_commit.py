@@ -12,6 +12,7 @@ import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -19,14 +20,19 @@ import anyio.to_thread
 import pytest
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import Session, sessionmaker
 
 from modulith import event, publish, publish_sync
 from modulith.adapters import postgres_outbox
 from modulith.adapters.postgres_outbox import Base, EventPublicationRow, PostgresPublicationStore
 from modulith.builtin import outbox
-from modulith.builtin.outbox import transaction
+from modulith.builtin.outbox import bind_session, transaction, unbind_session
 from modulith.runtime import _runtime
 from modulith.serializers import JsonEventSerializer
 
@@ -223,12 +229,31 @@ def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
 
 
+def _routing_sessions(
+    engine: AsyncEngine, *, fails_after_the_commit: bool = False
+) -> async_sessionmaker[AsyncSession]:
+    """Sessions with a ``get_bind()`` like the one SQLAlchemy's documentation shows
+    for routing by mapper."""
+
+    class RoutingSession(Session):
+        def get_bind(self, mapper: Any = None, **kwargs: Any) -> Any:
+            if mapper and issubclass(mapper.class_, EventPublicationRow):
+                if fails_after_the_commit and not self._flushing:
+                    raise LookupError("no tenant")
+                return engine.sync_engine
+            return super().get_bind(mapper, **kwargs)
+
+    return async_sessionmaker(sync_session_class=RoutingSession)
+
+
+@pytest.mark.parametrize("sessions_for", [async_sessionmaker, _routing_sessions])
 @pytest.mark.parametrize("completion_mode", ["update", "delete"])
 async def test_a_session_on_another_database_is_reported_once_with_both_names(
     tmp_path: Path,
     engines: Callable[..., AsyncEngine],
     caplog: pytest.LogCaptureFixture,
     completion_mode: str,
+    sessions_for: Callable[[AsyncEngine], async_sessionmaker[AsyncSession]],
 ) -> None:
     business, events = (
         f"sqlite+aiosqlite:///{tmp_path / name}" for name in ("app.db", "events.db")
@@ -237,7 +262,7 @@ async def test_a_session_on_another_database_is_reported_once_with_both_names(
     await _migrate(events)
     store = _configure(engines(events), completion_mode=completion_mode, start_loop=False)
     for item_id in range(3):
-        async with transaction(async_sessionmaker(engines(business))):
+        async with transaction(sessions_for(engines(business))):
             await publish(ItemImported(item_id))
     await store.wait_for_dispatch()
 
@@ -283,6 +308,52 @@ async def test_two_spellings_of_one_database_are_not_reported(
     async with respelled.begin() as conn:  # a row deleted later is no other database
         await conn.execute(text("DELETE FROM event_publications"))
     assert _errors(caplog) == []
+    assert delivered == Counter([1])
+
+
+@pytest.mark.parametrize("fails_after_the_commit", [False, True])
+async def test_a_session_that_routes_by_mapper_commits_and_delivers(
+    database_url: str, engines: Callable[..., AsyncEngine], fails_after_the_commit: bool
+) -> None:
+    """The routing is the application's code, so whatever it does with a question
+    asked after the commit, the caller of ``commit()`` must not see an error."""
+    engine = engines(database_url)
+    store = _configure(engine, start_loop=False)
+    sessions = _routing_sessions(engine, fails_after_the_commit=fails_after_the_commit)
+    async with transaction(sessions):
+        await publish(ItemImported(1))
+    await store.wait_for_dispatch()
+
+    assert delivered == Counter([1])
+    assert await _completed(engine) == 1
+
+
+async def test_a_delivery_that_cannot_start_does_not_fail_the_commit(
+    database_url: str, engines: Callable[..., AsyncEngine], caplog: pytest.LogCaptureFixture
+) -> None:
+    engine = engines(database_url)
+    _configure(engine, start_loop=False)
+    loop = asyncio.get_running_loop()
+
+    def refuse(loop: asyncio.AbstractEventLoop, coroutine: Any, **kwargs: Any) -> Any:
+        coroutine.close()
+        raise RuntimeError("no tasks now")
+
+    async with async_sessionmaker(engine)() as session, session.begin():
+        token = bind_session(session)
+        await publish(ItemImported(1))
+        await session.flush()
+        loop.set_task_factory(refuse)
+        try:
+            await session.commit()
+        finally:
+            loop.set_task_factory(None)
+            unbind_session(token)
+
+    [message] = _errors(caplog)
+    assert "could not start the delivery of 1 publication(s)" in message
+    assert not delivered
+    await outbox._sweep(timedelta(0))
     assert delivered == Counter([1])
 
 

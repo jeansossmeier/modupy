@@ -144,18 +144,20 @@ class _SessionBinding:
 
     The session is held weakly for the same reason: once its owner has dropped
     it nobody can commit it, so a binding that ``unbind_session`` never ended
-    must not keep it alive to swallow the context's later publishes.
+    must not keep it alive to swallow the context's later publishes. A wrapper
+    of the application's around a session is held until the binding ends: the
+    code that commits may hold the session inside it, and not the wrapper.
     """
 
     __slots__ = ("_session", "ended", "previous")
 
     def __init__(self, session: Any, previous: Any | None) -> None:
         self._session: Callable[[], Any | None]
-        try:
+        if any(cls.__module__.partition(".")[0] == "sqlalchemy" for cls in type(session).__mro__):
             self._session = weakref.ref(session)
-        except TypeError:  # a session type without weak references
+        else:
             self._session = lambda: session
-        self.ended = False
+        self.ended = session is None  # bind_session(None): nothing is bound
         # The value ``_current_session`` held before this bind: ``unbind_session``
         # follows these links to find the holder a token's bind created.
         self.previous = previous
@@ -254,15 +256,19 @@ def bind_session(session: Any) -> Any:
     this session under the same rule, and its publishes after then take the
     unbound path (direct dispatch, no outbox row).
 
+    ``bind_session(None)`` steps out of the binding around it: until its token
+    is unbound, publishes take the unbound path.
+
     Raises ``TypeError`` for an object the bound store cannot save through,
     such as a connection or a sessionmaker, and ``ConfigurationError`` in the
     setup of a ``def`` dependency with ``yield``, whose context the route
     never sees. An ``async def`` dependency works, for a sync session too.
     """
-    check = getattr(_store, "check_session", None)
-    if check is not None:
-        check(session)
-    _refuse_a_bind_the_route_cannot_see()
+    if session is not None:
+        check = getattr(_store, "check_session", None)
+        if check is not None:
+            check(session)
+        _refuse_a_bind_the_route_cannot_see()
     return _current_session.set(_SessionBinding(session, _current_session.get()))
 
 
@@ -366,7 +372,8 @@ class transaction(Generic[_S]):
         it was opened here."""
         if self._block is not None:
             raise RuntimeError("write transaction(...) in each `with`: one call runs one block")
-        borrowed = hasattr(self._sessions, "commit")
+        # A session class has commit() too, and is called like a sessionmaker.
+        borrowed = hasattr(self._sessions, "commit") and not isinstance(self._sessions, type)
         session = self._sessions if borrowed else self._sessions()
         needed = "async with" if inspect.iscoroutinefunction(session.commit) else "with"
         if statement != needed:

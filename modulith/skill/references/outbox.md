@@ -157,6 +157,7 @@ A `publish()` is durable only when both hold: a session is bound in the current 
 | `publish()` with no session bound | delivered directly, as with the memory outbox; nothing is saved; one WARNING per event type (`was not saved in the outbox`), unless a listener published it |
 | bind, `publish()`, then rollback or close without a commit | the event is discarded and a WARNING is logged (text below) |
 | bind, `commit()`, then `publish()` with no later commit | same: discarded with the WARNING |
+| `session.add(order)`, `publish()`, `session.expunge_all()`, `commit()` | neither the order nor the event is saved, and a WARNING starts `dropped 1 outbox publication(s)`. Call `session.flush()` before `expunge_all()` |
 | `publish()` into a session that is already closed | lost, with a WARNING that starts `lost 1 outbox publication(s)` once the session object is dropped |
 | `bind_session()` in a `def` dependency with `yield` | `ConfigurationError`: FastAPI runs it in another context than the route. Make it `async def`, or use `with transaction(session):` in the route |
 | `bind_session()` on a connection or a sessionmaker | `TypeError` naming what it takes |

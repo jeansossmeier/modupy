@@ -505,7 +505,9 @@ finally:
 A publish joins whatever transaction the bound session has open, and only a
 later `commit()` delivers it. A transaction that ends uncommitted (a rollback,
 or the session closing) discards its publications, and the adapter logs a
-WARNING naming their event types. The same goes for a session that was closed
+WARNING naming their event types. So does `session.expunge_all()` when it
+forgets changes that were not flushed yet together with their events: the
+commit then saves neither. Call `session.flush()` before it. The same goes for a session that was closed
 before the publish: its WARNING comes when the session object is dropped. A
 publish made after `unbind_session` is not transactional: it dispatches
 directly, with no outbox row, exactly like a publish outside any bound scope.

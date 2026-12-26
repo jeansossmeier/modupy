@@ -48,6 +48,7 @@ import logging
 import weakref
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from itertools import pairwise
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -235,6 +236,7 @@ _store_stack: list[PostgresPublicationStore] = []
 # ``session.info`` keys. ``_modulith_pending`` lists the queued ids in publish
 # order; the others are dicts keyed by those ids.
 _UNFLUSHED_ROWS = "_modulith_unflushed_rows"
+_EXPUNGED_WITH = "_modulith_expunged_with"
 _DROPPED_SESSION_GUARD = "_modulith_dropped_session_guard"
 
 
@@ -249,6 +251,9 @@ def _enqueue(session: Session, row: EventPublicationRow) -> None:
         info[_DROPPED_SESSION_GUARD] = weakref.finalize(
             session, _warn_dropped_with_session, pending, types
         )
+        # SQLAlchemy has no event for expunge_all(), and the one it fires for
+        # each evicted object comes when the session has forgotten its changes.
+        vars(session)["expunge_all"] = partial(_expunge_all, weakref.ref(session))
     info["_modulith_pending"].append(row.id)
     info["_modulith_pending_types"][row.id] = row.event_type
     info.setdefault(_UNFLUSHED_ROWS, {})[row.id] = row
@@ -260,7 +265,9 @@ def _take_pending(session: Session) -> tuple[list[UUID], dict[UUID, str]]:
     guard = info.pop(_DROPPED_SESSION_GUARD, None)
     if guard is not None:
         guard.detach()
+        vars(session).pop("expunge_all", None)
     info.pop(_UNFLUSHED_ROWS, None)
+    info.pop(_EXPUNGED_WITH, None)
     return info.pop("_modulith_pending", []), info.pop("_modulith_pending_types", {})
 
 
@@ -290,16 +297,52 @@ def _forget_flushed_rows(session: Session, flush_context: Any) -> None:
             del rows[publication_id]
 
 
+def _expunge_all(session_ref: weakref.ref[Session]) -> None:
+    """``Session.expunge_all`` for a session with queued events: it first notes
+    which unsaved changes of the application leave together with them."""
+    session = session_ref()
+    assert session is not None  # the caller holds it
+    unflushed = session.info.get(_UNFLUSHED_ROWS, {})
+    if evicted := [row.id for row in unflushed.values() if row in session]:
+        changed = [*session.new, *filter(session.is_modified, session.dirty), *session.deleted]
+        changed = [obj for obj in changed if not isinstance(obj, EventPublicationRow)]
+        session.info.setdefault(_EXPUNGED_WITH, {}).update(dict.fromkeys(evicted, changed))
+    type(session).expunge_all(session)
+
+
 def _readd_expunged_rows(session: Session) -> None:
     """Put back rows the application expunged before a flush wrote them.
 
     ``session.expunge_all()``, which bulk code calls to free memory, also
     evicts the publication rows, and the business rows would then commit
-    without their events.
+    without their events. An event that left together with business changes
+    nobody saved goes with them: it would report what never happened.
     """
-    for row in session.info.get(_UNFLUSHED_ROWS, {}).values():
-        if _is_transient(row):
+    if session.in_nested_transaction():
+        return
+    unflushed = session.info.get(_UNFLUSHED_ROWS, {})
+    expunged_with = session.info.get(_EXPUNGED_WITH, {})
+    lost = []
+    for publication_id, row in unflushed.items():
+        if not _is_transient(row):
+            continue
+        if any(object_session(left) is None for left in expunged_with.get(publication_id, ())):
+            lost.append(publication_id)
+        else:
             session.add(row)
+    if not lost:
+        return
+    pending, types = session.info["_modulith_pending"], session.info["_modulith_pending_types"]
+    logger.warning(
+        "dropped %d outbox publication(s) of %s: session.expunge_all() removed them from the "
+        "session together with changes that were not saved yet, so this commit saves neither. "
+        "Call session.flush() before session.expunge_all() to keep both.",
+        len(lost),
+        _type_names(lost, types),
+    )
+    for publication_id in lost:
+        del types[publication_id], unflushed[publication_id]
+    pending[:] = [publication_id for publication_id in pending if publication_id in types]
 
 
 def _is_transient(row: EventPublicationRow) -> bool:
@@ -337,6 +380,21 @@ def _schedule_after_commit_dispatch(session: Session) -> None:
             len(pending),
         )
         return
+    try:
+        _start_deliveries(store, session, pending)
+    except Exception:
+        # Raised from here, it would tell the caller of commit() that the data
+        # was not saved.
+        logger.exception(
+            "could not start the delivery of %d publication(s) after their commit; they are "
+            "saved, and the retry sweep delivers them",
+            len(pending),
+        )
+
+
+def _start_deliveries(
+    store: PostgresPublicationStore, session: Session, pending: list[UUID]
+) -> None:
     store._note_database(session, pending)
     # One commit can publish thousands of events; without a limit their
     # deliveries would queue for the pool until every one timed out.
@@ -1692,7 +1750,13 @@ class PostgresPublicationStore:
         return size or _DELIVERIES_AT_ONCE
 
     def _note_database(self, session: Session, pending: list[UUID]) -> None:
-        name = _database_name(session.get_bind(mapper=EventPublicationRow))
+        """Remember where ``session`` wrote ``pending``, for ``_report_missing_row``."""
+        try:
+            name = _database_name(session.get_bind(mapper=inspect(EventPublicationRow)))
+        except Exception:
+            # A get_bind() of the application's; this is only for a log message.
+            logger.debug("cannot tell which database a session wrote to", exc_info=True)
+            return
         if name != self.store_location and name not in self._same_database:
             self._written_to.update(dict.fromkeys(pending, name))
 
