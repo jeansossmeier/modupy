@@ -86,7 +86,7 @@ package = "myapp"
 
 A detected package without a single listener is logged as `WARNING no @listener was found in 'main', the application package modupy detected, so every event reaches nobody.`
 
-`modulith info` prints the package the CLI uses (`package: myapp`); the app logs `detected application package 'myapp'` at INFO.
+`modulith info` prints the package the CLI uses (`package: myapp`); the app logs `package=myapp, outbox=memory, broker=memory, topology=single` at INFO.
 
 ## `[tool.modulith]`
 
@@ -203,9 +203,9 @@ Environment overrides:
 
 ## Settings that interact
 
-- `topology = "processes"` with `broker` unset picks `shm`, or `database` when `broker_options.url`/`dsn` or `MODULITH_BROKER_URL` is set, and logs `topology='processes' with no broker configured — defaulting to the durable SHM broker ...`. An explicit `broker = "memory"` there is refused: `topology='processes' requires a cross-process broker, but broker='memory' was explicitly configured.`
+- `topology = "processes"` with `broker` unset picks `shm`, or `database` when `broker_options.url`/`dsn` or `MODULITH_BROKER_URL` is set, and logs `topology='processes' with no broker configured — using 'shm', ...`. An explicit `broker = "memory"` there is refused: `topology='processes' requires a cross-process broker, but broker='memory' was explicitly configured.`
 - `production = true` with `outbox` unset: `Cannot start in production mode with the default in-memory outbox — events would be lost on restart.` Opt in with `outbox = "memory"` if that is really meant. With `broker = "database"` under `processes` and no URL: `Cannot start in production with broker='database' and no URL ...`.
-- `outbox` other than `"memory"` needs `outbox_url` (or `MODULITH_OUTBOX_URL`): workers refuse to start without it, and `modulith outbox ...` and `migrate` find nothing. With `auto_discover = false` the single process and the CLI bind no store from it.
+- `outbox` other than `"memory"` needs `outbox_url` (or `MODULITH_OUTBOX_URL`): `modulith run` with `--topology processes` refuses to start without it, and `modulith outbox ...` and `migrate` find nothing. With `auto_discover = false` the single process and the CLI bind no store from it.
 - `own_process`, `workers` and `worker_liveness_timeout_seconds` do nothing under `topology = "single"`, so one file can serve `uvicorn` locally and `modulith run myapp.main:app --topology processes` in production.
 - `@listener(timeout=...)` should stay below ten times `reclaim_stale_seconds` (broker) and ten times `claim_lease_seconds` (outbox). A listener still running past that may be delivered a second time beside itself.
 - `strict_boundaries = true` honours `[tool.modulith.verify] disabled_rules`: a disabled rule no longer stops the start either.

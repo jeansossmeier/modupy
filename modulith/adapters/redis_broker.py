@@ -10,7 +10,7 @@ redis>=5.0 (the official redis-py package, which has async support). The
 import is lazy — applications that don't select this broker never pay the
 cost, and the module imports fine without redis installed.
 
-Configuration resolves env > [tool.modulith.broker] subtable > default:
+Configuration resolves env > [tool.modulith.broker_options] subtable > default:
   REDIS_URL / url                          connection URL (default redis://localhost:6379)
   MODULITH_STREAM_PREFIX / stream_prefix   stream namespace (default "modulith.events")
   MODULITH_STREAM_MAXLEN / max_stream_len  bounded retention per stream (default 10000)
@@ -44,18 +44,15 @@ MODULITH_BROKER_MAX_STREAM_LEN are the fallbacks for REDIS_URL,
 MODULITH_STREAM_PREFIX and MODULITH_STREAM_MAXLEN, the way the supervisor copies
 them onto workers: each applies when its specific variable is not set at all (a
 whitespace-only specific variable is set, so it falls through to the
-[tool.modulith.broker] option instead). MODULITH_BROKER_MAX_STREAM_LEN is
+[tool.modulith.broker_options] option instead). MODULITH_BROKER_MAX_STREAM_LEN is
 validated even when MODULITH_STREAM_MAXLEN wins, so a bad value stops the parent.
 
-Selected with (broker *name* as a scalar, options in the subtable — TOML
-forbids one key being both, so set the name via ``MODULITH_BROKER`` /
-``configure(broker=...)`` if you use the subtable)::
+Selected with::
 
     [tool.modulith]
     broker = "redis-streams"
 
-    # …or, supplying connection options (set the name out-of-band):
-    [tool.modulith.broker]
+    [tool.modulith.broker_options]
     url = "redis://cache:6379"
 
 Why Redis Streams over pub/sub: streams persist until ACK'd (pub/sub drops
@@ -503,8 +500,8 @@ class RedisStreamsBroker:
             if self._url_is_default and type(exc).__name__ == "ConnectionError":
                 raise ConfigurationError(
                     f"no Redis answers at {_DEFAULT_URL}, the default used because no URL is "
-                    "set. Set REDIS_URL or [tool.modulith.broker] url to your Redis, or start "
-                    f"one there ({exc})"
+                    "set. Set REDIS_URL or [tool.modulith.broker_options] url to your Redis, or "
+                    f"start one there ({exc})"
                 ) from None
             if "BUSYGROUP" not in str(exc):
                 raise
@@ -1130,7 +1127,7 @@ class RedisStreamsBroker:
 def modulith_register_brokers(registry: BrokerRegistry) -> None:
     """Register the redis-streams scheme when the app selects it.
 
-    Connection settings resolve env > ``[tool.modulith.broker]`` subtable >
+    Connection settings resolve env > ``[tool.modulith.broker_options]`` subtable >
     default — env vars stay the deploy-time override (12-factor), while the
     TOML subtable (``broker_options``) is the in-repo configuration the SPEC
     documents. No-op unless ``broker == "redis-streams"``.
@@ -1165,7 +1162,8 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
     url = env_url or opts.get("url") or _DEFAULT_URL
     env_name = "REDIS_URL" if "REDIS_URL" in os.environ else "MODULITH_BROKER_URL"
     # Raises under the name of the setting the URL came from.
-    _connect(url, poll_block_ms, setting=env_name if env_url else "[tool.modulith.broker] url")
+    in_file = "[tool.modulith.broker_options] url"
+    _connect(url, poll_block_ms, setting=env_name if env_url else in_file)
     broker = RedisStreamsBroker(
         url=url,
         stream_prefix=as_worker_sees("MODULITH_STREAM_PREFIX", "MODULITH_BROKER_STREAM_PREFIX")
@@ -1178,7 +1176,7 @@ def modulith_register_brokers(registry: BrokerRegistry) -> None:
     )
     broker._url_is_default = not (env_url or opts.get("url"))
     registry.register(_REDIS_SCHEME, broker)
-    logger.info("registered redis-streams broker (prefix=%s)", broker._stream_prefix)
+    logger.debug("registered redis-streams broker (prefix=%s)", broker._stream_prefix)
 
 
 # ---------------------------------------------------------------------------

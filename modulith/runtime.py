@@ -1209,6 +1209,7 @@ class Runtime:
         traceparent: str | None = None,
         tracestate: str | None = None,
         publisher_module: str | None = None,
+        failures: list[tuple[Callable[..., Any], BaseException]] | None = None,
     ) -> None:
         """Deliver an event received from another process to local listeners.
 
@@ -1220,6 +1221,9 @@ class Runtime:
         ``publisher_modules``). The process that sent it already ran the
         listeners it names, so they are skipped here; every other listener
         runs. Without the header, every local listener runs.
+
+        ``failures`` receives each failed listener with its exception instead of
+        the log: the consumer knows the delivery attempt, and logs both in one line.
 
         The cross-process consumers call this instead of ``bus.publish`` so a
         remotely-delivered event fires the same per-listener lifecycle hooks
@@ -1249,16 +1253,18 @@ class Runtime:
         trace_context = {"traceparent": traceparent} if traceparent else None
         if trace_context is not None and tracestate:
             trace_context["tracestate"] = tracestate
-        failures = await self._run_listeners(
+        failed = await self._run_listeners(
             event,
             handlers,
             payload=self._serialized_payload(event),
             event_type=f"{type(event).__module__}.{type(event).__qualname__}",
             trace_context=trace_context,
-            dispatcher_logs_first=True,
+            log_failures=failures is None,
         )
-        if failures:
-            raise failures[0][1]
+        if failures is not None:
+            failures.extend(failed)
+        if failed:
+            raise failed[0][1]
 
     async def _run_listeners(
         self,
@@ -1268,7 +1274,7 @@ class Runtime:
         payload: bytes,
         event_type: str,
         trace_context: dict[str, str] | None = None,
-        dispatcher_logs_first: bool = False,
+        log_failures: bool = True,
     ) -> list[tuple[Callable[..., Any], BaseException]]:
         """Run every listener concurrently, wrapped in the per-listener hooks.
 
@@ -1279,9 +1285,8 @@ class Runtime:
         raises the first failure itself. Every failure is logged HERE,
         before returning, so a caller that goes on to raise for its own reasons
         — a broker route failing during an outage — can never swallow the
-        listener diagnostics along with it. ``dispatcher_logs_first`` leaves the first
-        failure's traceback to the consumer it is raised to, which prints it on the
-        first attempt and not again on every retry.
+        listener diagnostics along with it. Without ``log_failures`` that is
+        left to the caller.
         """
         from .builtin.outbox import _listener_id
 
@@ -1319,13 +1324,8 @@ class Runtime:
         failures: list[tuple[Callable[..., Any], BaseException]] = []
         for handler, result in zip(handlers, results, strict=False):
             if isinstance(result, BaseException):
-                log_listener_failure(
-                    logger,
-                    handler,
-                    event,
-                    result,
-                    traceback=bool(failures) or not dispatcher_logs_first,
-                )
+                if log_failures:
+                    log_listener_failure(logger, handler, event, result)
                 failures.append((handler, result))
         return failures
 
@@ -1932,16 +1932,37 @@ class Runtime:
             task.add_done_callback(_background_tasks.discard)
 
     def _log_banner(self) -> None:
-        """Log active configuration so users see what modulith is doing."""
+        """Log active configuration so users see what modulith is doing.
+
+        Unless the command that started this process has: ``modulith dev`` leaves
+        its banner in ``MODULITH_DEV_BANNER``, and the supervisor's command
+        printed one for all its workers. A different one is still logged.
+        """
+        banner = self._banner()
+        shown = "MODULITH_SUPERVISOR_PID" in os.environ or (
+            os.environ.get("MODULITH_DEV_BANNER") == "\n".join(text for _, text in banner)
+        )
+        for level, text in banner:
+            logger.log(logging.DEBUG if shown else level, "%s", text)
+
+    def _banner(self) -> list[tuple[int, str]]:
+        """The start-up lines, each with its level."""
         cfg = self._config
         assert cfg is not None  # we just set it
-        logger.info("detected application package %r", cfg.package)
-        if self._modules:
-            module_list = ", ".join(m.name for m in self._modules)
-            logger.info("discovered %d module(s): %s", len(self._modules), module_list)
-        else:
-            logger.info("no modules discovered under %r", cfg.package)
-        logger.info("outbox=%s, broker=%s, topology=%s", cfg.outbox, cfg.broker, cfg.topology)
+        names = ", ".join(m.name for m in self._modules)
+        lines = [
+            (
+                logging.INFO,
+                f"discovered {len(self._modules)} module(s): {names}"
+                if names
+                else f"no modules discovered under {cfg.package!r}",
+            ),
+            (
+                logging.INFO,
+                f"package={cfg.package}, outbox={cfg.outbox}, broker={cfg.broker}, "
+                f"topology={cfg.topology}",
+            ),
+        ]
         registry = self._broker_registry
         if (
             cfg.topology != "single"
@@ -1955,30 +1976,35 @@ class Runtime:
             # mismatch is visible before the first publish. Not fatal here:
             # embedders and tests legitimately register brokers after
             # bootstrap via runtime.broker_registry.
-            logger.warning(
-                "topology=%r but no broker adapter is registered for the "
-                "configured scheme %r (registered: %s) — cross-process "
-                "publishes will fail until one is registered. %s",
-                cfg.topology,
-                cfg.broker,
-                registry.schemes() or "none",
-                broker_name_advice(cfg.broker),
+            lines.append(
+                (
+                    logging.WARNING,
+                    f"topology={cfg.topology!r} but no broker adapter is registered for the "
+                    f"configured scheme {cfg.broker!r} (registered: "
+                    f"{registry.schemes() or 'none'}) — cross-process publishes will fail "
+                    f"until one is registered. {broker_name_advice(cfg.broker)}",
+                )
             )
         if cfg.outbox_url and cfg.outbox == "memory" and not cfg.is_explicit("outbox"):
-            logger.warning(
-                "outbox_url is set but outbox is not, so the URL is unused: events are "
-                "delivered in memory and none are saved. Set [tool.modulith].outbox = "
-                "'postgres' (or MODULITH_OUTBOX=postgres) to turn the outbox on, or "
-                "outbox = 'memory' to keep it off without this warning."
+            lines.append(
+                (
+                    logging.WARNING,
+                    "outbox_url is set but outbox is not, so the URL is unused: events are "
+                    "delivered in memory and none are saved. Set [tool.modulith].outbox = "
+                    "'postgres' (or MODULITH_OUTBOX=postgres) to turn the outbox on, or "
+                    "outbox = 'memory' to keep it off without this warning.",
+                )
             )
         elif cfg.outbox == "memory" and not cfg.production:
-            logger.info(
-                "outbox disabled — for durable delivery, set [tool.modulith].outbox = "
-                "'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, "
-                "and wire the session and lifespan as modupy's README section "
-                '"Never lose an event" shows'
+            lines.append(
+                (
+                    logging.INFO,
+                    "outbox disabled: an event published just before a crash is lost. To store "
+                    "events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and "
+                    'wire the session as the README\'s "Never lose an event" shows',
+                )
             )
-        logger.info("ready")
+        return lines
 
     # ----- Shutdown ---------------------------------------------------------
 

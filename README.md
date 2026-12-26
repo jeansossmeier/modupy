@@ -357,11 +357,9 @@ Run it:
 ```bash
 $ uvicorn myapp.main:app
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
-INFO:modulith:detected application package 'myapp'
 INFO:modulith:discovered 4 module(s): contracts, inventory, orders, payments
-INFO:modulith:outbox=memory, broker=memory, topology=single
-INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:ready
+INFO:modulith:package=myapp, outbox=memory, broker=memory, topology=single
+INFO:modulith:outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
 ```
 
 modupy starts lazily, so its log lines appear on the first `publish()`: the order below.
@@ -463,6 +461,7 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 
 ![modulith run starts a main process holding the proxy on port 8000 and the supervisor, plus one worker process per module, connected by the built-in SHM broker](https://github.com/jeansossmeier/modupy/raw/main/docs/images/processes.svg)
 
+Once every worker answers, one line gives the address: `ready on http://127.0.0.1:8000 after 2.4s: every worker answers`.
 Each module now runs in its own process behind one public port, so the URLs do not change:
 
 ```bash

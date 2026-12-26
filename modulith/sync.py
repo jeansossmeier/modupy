@@ -225,17 +225,23 @@ def publish_sync(event: Any, *, timeout: float | None = 30.0) -> None:
 
         outbox._start_on_the_servers_loop()
 
-    coro = _runtime.publish(event)
+    from .builtin.observability import _detect_calling_module, _sync_caller
 
-    if _in_dispatch.get():
-        _run_nested_dispatch(coro, event, timeout)
-        return
-
-    token = _in_dispatch.set(True)  # the dispatch runs in a copy of this context
+    # The dispatch runs in a copy of this context.
+    caller = _sync_caller.set((event, _detect_calling_module(event)))
     try:
-        future = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
+        coro = _runtime.publish(event)
+        if _in_dispatch.get():
+            _run_nested_dispatch(coro, event, timeout)
+            return
+
+        token = _in_dispatch.set(True)
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, _get_or_create_loop())
+        finally:
+            _in_dispatch.reset(token)
     finally:
-        _in_dispatch.reset(token)
+        _sync_caller.reset(caller)
 
     try:
         future.result(timeout=timeout)

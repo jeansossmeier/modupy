@@ -586,16 +586,14 @@ If nothing is found at all, raise `ConfigurationError` with all three escape hat
 Logged at INFO via the `modulith` logger:
 
 ```
-modulith: detected application package 'myapp'
-modulith: discovered 3 module(s): orders, inventory, reports
-modulith: outbox=memory, broker=memory, topology=single
-modulith: outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-modulith: ready
+modulith: discovered 3 module(s): inventory, orders, reports
+modulith: package=myapp, outbox=memory, broker=memory, topology=single
+modulith: outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
 ```
 
 (The contracts subpackage, when present, is discovered and listed as a module too. [§7.2](#72-sqlalchemy-integration) details each step the outbox line names.)
 
-Five log lines that tell the user exactly what's active and how to change it. If they don't want any of it, the message tells them where to turn it off.
+Three log lines that tell the user exactly what's active and how to change it. A process that `modulith dev` or the supervisor started logs them at DEBUG instead, because the command has printed them already.
 
 The banner goes through the standard `modulith` logger at INFO level — it inherits the application's logging config and is **not** printed directly. Python's root logger surfaces only WARNING+ by default (and uvicorn configures only its own loggers), so the hosting application must enable INFO logging — e.g. `logging.basicConfig(level=logging.INFO)` at startup — for the banner to appear.
 
@@ -693,7 +691,7 @@ Under every strategy a process-per-module worker asks the store only for the rec
 
 A record belongs to the process that registers its listener, under the record's own listener id or the one `renamed_listeners` maps it to. A record whose listener nobody registers is charged and dead-lettered like a failure when one process hosts every module. A process-per-module worker cannot tell it from a sibling's, so it never charges it: it leaves the record incomplete, and logs one WARNING per listener when such records have waited `max_retry_backoff_seconds` plus ten retry intervals with no process claiming any.
 
-Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
+Failed dispatches stay incomplete with `attempt_count` incremented and `last_error` set to the error's type and message (at most 500 characters), and each logs a WARNING that says when the next attempt is at the latest. Retries use exponential backoff capped at the configured max (`max_retry_backoff_seconds`, default 5 minutes). Once `attempt_count` reaches `dead_letter_after_attempts` (unset by default, which resolves to the store's own setting if it has one, else 10), the record is moved to a dead-letter status (column flag). Rows already at or over a lowered value are dead-lettered at the next sweep. Dead letters are listed by `modulith outbox dead-letter` (`modulith outbox failing` lists the records still being retried), and `modulith doctor` counts them. The actuator routes (`/_modulith/topology`, `/_modulith/live`, `/_modulith/health`) do not report them.
 
 ### 7.5 Maintenance Operations
 
@@ -785,13 +783,13 @@ Output is Markdown, written to `MIGRATION.md` or the file `--output` names (`-` 
 
 - **Configuration**: where the settings were read from, and every `[tool.modulith]` name and `MODULITH_*` variable modupy does not read
 - **Modules**: the modules found, and what modupy warned about while it imported them
-- **Workers**: under `topology = "processes"`, whether `modulith run` accepts the configuration and each worker can start with it, checked with the code that starts them: names in `workers`, `own_process` and `subscriptions`, ports, broker targets. In one process, a `workers` or `own_process` name that `run --topology processes` would refuse is a warning
+- **Workers**: under `topology = "processes"`, whether `modulith run` accepts the configuration and each worker can start with it, checked with the code that starts them: names in `workers` and `own_process`, ports, broker targets, and that `fastapi`, `uvicorn` and `httpx` are installed. A name in `subscriptions` that is no module is a warning, as it is for `run`. In one process, a `workers` or `own_process` name that `run --topology processes` would refuse is a warning
 - **Broker connection**: whether an adapter is installed for `broker` and its server answers within 5 seconds; an error under `topology = "processes"`, a warning in one process, which sends nothing to it
-- **Boundary health**: violation count, and drift from the ratchet baseline file that `--baseline=PATH` names (default `.modulith-baseline.json`, the same option and default as `modulith verify`): violations the baseline lists only warn, a violation it does not list is an error, and a missing file counts as an empty baseline
+- **Boundary health**: violation count, and drift from the ratchet baseline file that `--baseline=PATH` names (default `.modulith-baseline.json`, the same option and default as `modulith verify`): violations the baseline lists only warn, a violation it does not list is an error, and a missing file counts as an empty baseline. Under `strict_boundaries`, whatever stops the application from starting is an error: warnings too, in the baseline or not
 - **Process-split readiness**: percentage of cross-module interactions that are events vs direct calls (the "are you ready to split this module?" metric), plus per-module counts of cross-module table references and of tables not prefixed with the module's name — table-only coupling reports a warning even when there are no import/event interactions, and the "microservice-ready" tier requires zero cross-module table references
 - **Schema drift**: what `verify` reports as `event-schema`, an error for a change that stored events cannot survive and a warning for one that is only not recorded yet. A project without a record gets one line that says how to start one
 - **Outbox health**: incomplete, completed, and dead-lettered counts, and whether the application's own Alembic would drop modupy's tables ([§10.1](#101-postgres-outbox-store)). No answer within 5 seconds, missing tables, and a durable outbox no worker could start with are errors; an `outbox_url` that nothing uses is a warning
-- **Listener registration**: listeners in a file that nothing imports (`listener-not-imported`), and listeners a manifest declares that did not register
+- **Listener registration**: how many listeners registered and how many of them a manifest declares, listeners in a file that nothing imports (`listener-not-imported`), and listeners a manifest declares that did not register
 - **SHM notifier**: whether each SHM broker's hint ring actually attached (a `shm_capacity` change on an existing hint file leaves the notifier dead — delivery still works, only slower)
 - **Actuator token**: under `topology = "processes"`, whether the actuator would start unmounted (`auto` mode, no `MODULITH_ACTUATOR_TOKEN`, non-loopback bind) or refuse to start (`token` mode, no token, reported as an error)
 - **Single-host broker**: a per-host broker (`shm`, or `database` on embedded SQLite) configured under a detected container runtime — a warning under Docker, an error under Kubernetes when `production = true`
@@ -922,6 +920,7 @@ hook whose scheme or destination is empty.
 - Stdout/stderr stream back with module-name prefixes
 - The proxy keeps an idle client connection open for 75 s (`UVICORN_TIMEOUT_KEEP_ALIVE`), longer than a load balancer does
 - SIGTERM and Ctrl-C stop the proxy first and the workers after it, and a second Ctrl-C kills them; crashed workers restart with exponential backoff
+- On POSIX, what a worker started in its process group ends once the worker is gone, before any restart
 - A crash is a process that exits. A worker that hangs without exiting is detected only with `worker_liveness_timeout_seconds` set (off by default): the supervisor then polls each worker's `/health` and kills one that has not answered for that long, which restarts it like a crash
 - Topology changes (worker count, module isolation) without app code changes
 
@@ -1028,21 +1027,13 @@ a modupy table.
 Extra: `modupy[redis]` (`modulith/adapters/redis_broker.py`). Implements `Broker` against `redis.asyncio`. It is an explicit networked choice for process-per-module deployments.
 
 Select the broker by name, and supply connection options under the
-`[tool.modulith.broker]` subtable (an alias of `[tool.modulith.broker_options]`,
-see [§6.3](#63-configuration-resolution)). TOML forbids one key (`broker`) being both a
-string and a table in the same file, so when you use the options subtable the
-broker *name* comes from `MODULITH_BROKER` or `configure(broker="redis-streams")`:
+`[tool.modulith.broker_options]` subtable (see [§6.3](#63-configuration-resolution)):
 
 ```toml
-# Name only (no connection options): scalar form.
 [tool.modulith]
 broker = "redis-streams"
-```
 
-```toml
-# With connection options: subtable form. Set the name out-of-band, e.g.
-#   export MODULITH_BROKER=redis-streams
-[tool.modulith.broker]
+[tool.modulith.broker_options]
 url = "redis://localhost:6379"
 ```
 
@@ -1286,11 +1277,13 @@ application modules to derive artifacts; they are build-time tools for trusted
 source. Extraction writes a wheel-buildable project through a staging
 directory and rejects output symlinks, output inside the source package,
 non-empty targets, and any symlink in the copied source. `extract` and
-`k8s-manifest` also read the app in `<package>/main.py`, in a process of its own,
+`k8s-manifest` also read the app in `<package>/main.py`, or in a `main.py` beside
+`pyproject.toml` that builds one, in a process of its own,
 and warn on stderr about what it sets up that no worker runs. Kubernetes
 names are RFC-1123 labels with stable hashes for long inputs, ports must be
 1–65535, only supported broker environment contracts are emitted, the outbox and
-the other settings a pod reads from its environment are passed when they are set,
+the other settings a pod reads from its environment are passed when
+`pyproject.toml` sets them to something other than their default,
 settings without an environment variable are named for the image to carry, and the
 contracts module is passed explicitly. OpenAPI generation requires the
 `fastapi` extra and rejects incompatible collisions or duplicate operation IDs
@@ -1311,10 +1304,9 @@ With `--json`, stdout holds exactly one JSON document, or nothing when the comma
 ### `modulith dev` semantics
 
 `modulith dev` is *almost* `uvicorn --reload` with quality-of-life additions:
-- Prints the discovered module list at startup
 - Runs the boundary verifier at startup and echoes violations as **non-fatal warnings** on stderr — the "warnings in dev, hard checks via `modulith verify` in CI" promise of [§3.2](#32-defaults-so-good-you-dont-change-them). A dev server must start even when the project is half-configured, so a failing check downgrades to a note; it never blocks the launch
-- Shows a friendly banner with topology and detected adapters
-- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
+- Prints the banner of [§6.5](#65-the-friendly-banner) once at startup, and not again on a reload
+- Prints one line per published event once its last listener is done, with the events published meanwhile indented below it: the publishing module, each listener with its duration, and for a failed one the exception's type and the application's line that raised it. An event saved in the outbox or sent to a broker says so, and its delivery has a line of its own, unless it fails: the log line of the failed attempt says what the next one is. The lines hold names only, never an event's content or an exception's text. They need `--log-level` info or debug; `--no-events`, `production = true` and `modulith run` print none
 - Under `--topology=processes`, restarts every worker when a Python file of the project changes (uvicorn's reloader watches one process only). Code that does not import stops the workers, prints the error, and waits for the next change
 
 **It is not a different way to run the app; it's a nicer way.** Users with muscle memory for `uvicorn` keep using `uvicorn`. The CLI is a progressive enhancement.

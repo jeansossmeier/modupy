@@ -4,7 +4,6 @@ options the project gives pytest, and at the terminal when one debugs it."""
 import os
 import re
 import select
-import signal
 import subprocess
 import sys
 import time
@@ -12,6 +11,8 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+
+from conftest import _end_group, _start_group
 
 pytest_plugins = "pytester"
 
@@ -178,13 +179,12 @@ def test_the_debugger_prompts_at_the_terminal(
         """)
     )
     terminal, theirs = pty.openpty()
-    process = subprocess.Popen(
+    process = _start_group(
         [sys.executable, "-m", "pytest", *args],
         cwd=project,
         stdin=theirs,
         stdout=theirs,
         stderr=theirs,
-        start_new_session=True,
     )
     os.close(theirs)
     screen = ""
@@ -206,6 +206,5 @@ def test_the_debugger_prompts_at_the_terminal(
         os.write(terminal, b"c\n")
         read_until(r"1 (passed|failed) in")
     finally:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+        _end_group(process)
         os.close(terminal)

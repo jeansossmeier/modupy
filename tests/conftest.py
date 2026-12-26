@@ -21,11 +21,16 @@ reset, so test order can never matter.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import functools
 import importlib
+import logging
 import os
 import random
 import re
+import signal
 import socket
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -136,6 +141,20 @@ def _fresh_runtime() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _restore_root_log_level() -> Iterator[None]:
+    """Undo the root-logger level ``dev``/``run`` install.
+
+    Owning the root logger is deliberate in those two commands (they are
+    process entry points), but in-process ``CliRunner`` invocations would
+    otherwise leak that level into every later test.
+    """
+    root = logging.getLogger()
+    level = root.level
+    yield
+    root.setLevel(level)
+
+
+@pytest.fixture(autouse=True)
 def _private_home(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -187,6 +206,68 @@ def _free_port_block(size: int) -> int:
                 sock.close()
         _given_ports.update(range(base, base + size))
         return base
+
+
+# Reads "+command" and "-command" lines, and runs the commands left when the test
+# process is gone, however it ended.
+_REAPER = """
+import subprocess, sys
+left = {}
+for line in sys.stdin:
+    if line[0] == "+":
+        left[line[1:]] = None
+    else:
+        left.pop(line[1:], None)
+for command in left:
+    subprocess.run(command, shell=True, stderr=subprocess.DEVNULL)
+"""
+
+
+@functools.cache
+def _reaper() -> subprocess.Popen[bytes]:
+    reaper = subprocess.Popen(
+        [sys.executable, "-c", _REAPER], stdin=subprocess.PIPE, start_new_session=True
+    )
+    atexit.register(reaper.communicate)
+    return reaper
+
+
+def _reap(sign: str, command: str) -> None:
+    """Have ``command`` run (``+``), or no longer (``-``), if this process is killed."""
+    stdin = _reaper().stdin
+    assert stdin is not None
+    os.write(stdin.fileno(), f"{sign}{command}\n".encode())
+
+
+def _start_group(command: list[str], **options: Any) -> subprocess.Popen[Any]:
+    """``command`` as the leader of a process group that does not outlive this process.
+
+    ``_end_group`` ends it. On Windows, which has no process groups, a plain child.
+    """
+    if os.name == "nt":
+        return subprocess.Popen(command, **options)
+    _reaper()
+    return subprocess.Popen(
+        command,
+        start_new_session=True,
+        preexec_fn=lambda: _reap("+", _kill_command(os.getpid())),
+        **options,
+    )
+
+
+def _kill_command(pgid: int) -> str:
+    return f"kill -s KILL -- -{pgid}"
+
+
+def _end_group(process: subprocess.Popen[Any]) -> None:
+    """Kill the group ``process`` leads, unless it has ended, and reap it."""
+    if os.name == "nt":
+        process.kill()
+    else:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        _reap("-", _kill_command(process.pid))
+    process.wait()
 
 
 async def _serve(app: Any, port: int, http: Any) -> tuple[Any, asyncio.Task[None]]:

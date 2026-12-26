@@ -62,11 +62,9 @@ left out.
 ```bash
 $ uvicorn myapp.main:app
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
-INFO:modulith:detected application package 'myapp'
 INFO:modulith:discovered 4 module(s): contracts, inventory, orders, payments
-INFO:modulith:outbox=memory, broker=memory, topology=single
-INFO:modulith:outbox disabled — for durable delivery, set [tool.modulith].outbox = 'postgres' and outbox_url (or MODULITH_OUTBOX_URL), run `modulith migrate`, and wire the session and lifespan as modupy's README section "Never lose an event" shows
-INFO:modulith:ready
+INFO:modulith:package=myapp, outbox=memory, broker=memory, topology=single
+INFO:modulith:outbox disabled: an event published just before a crash is lost. To store events, set outbox = 'postgres' and outbox_url, run `modulith migrate` and wire the session as the README's "Never lose an event" shows
 ```
 
 Bootstrap is lazy, so the modulith lines appear on the first `publish()`, the
@@ -108,9 +106,10 @@ modulith → process topology: 3 worker(s) [inventory:9001, orders:9002, payment
 ![modulith run starts a main process holding the proxy on port 8000 and the supervisor, plus one worker process per module, connected by the built-in SHM broker](../../docs/images/processes.svg)
 
 Each module now runs in its own process behind one public port, and events
-cross the process boundary through the default broker. Startup logs several
-warnings about that default broker; they are for production deployments and
-do not affect this walkthrough.
+cross the process boundary through the default broker. A line that starts with
+`ready on` says that every worker answers. Startup also logs several warnings
+about the default broker; they are for production deployments and do not affect
+this walkthrough.
 
 ```bash
 $ curl -sX POST localhost:8000/orders \

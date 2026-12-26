@@ -374,6 +374,7 @@ def _check_workers(rt: Runtime) -> HealthCheck:
         _env_positive_int,
         derive_specs_from_config,
         discover_module_names,
+        require_server_packages,
     )
 
     cfg = rt.config
@@ -402,9 +403,9 @@ def _check_workers(rt: Runtime) -> HealthCheck:
     attempt(lambda: derive_specs_from_config({**config, **workers}))
     attempt(lambda: derive_specs_from_config({**config, **own_process}))
     if needed:
+        attempt(require_server_packages)
         for variable in ("MODULITH_PROXY_MAX_BODY_BYTES", "MODULITH_PROXY_MAX_CONNECTIONS"):
             attempt(partial(_env_positive_int, variable, 1))
-        problems += unknown_subscriptions(cfg, names)
         for name in names:
             bus = rt.module_bus(rt.event_bus, f"{cfg.package}.{name}")
             attempt(
@@ -435,6 +436,8 @@ def _check_workers(rt: Runtime) -> HealthCheck:
         return HealthCheck(
             "workers", "warn", f"`modulith run` without --port does not start: {exc}"
         )
+    if unread := unknown_subscriptions(cfg, names):
+        return HealthCheck("workers", "warn", summary, unread)
     if cfg.subscriptions and cfg.subscription_source != "config":
         return HealthCheck(
             "workers",
@@ -516,9 +519,22 @@ def _check_broker_connection(rt: Runtime) -> HealthCheck:
 # ---------------------------------------------------------------------------
 
 
+def _discovers_modules() -> bool:
+    """The application's ``auto_discover``; this command itself always runs with it on."""
+    from .config import _merge_sources
+
+    return _merge_sources({})[0].get("auto_discover") is not False
+
+
 def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
-    """Run the verifier; report violation count and drift from ``baseline_path``."""
-    from .builtin.verifier import collect_violations, filter_against_baseline, load_baseline
+    """Run the verifier; report violation count and drift from ``baseline_path``,
+    or what ``strict_boundaries`` refuses to start with, which no baseline covers."""
+    from .builtin.verifier import (
+        collect_violations,
+        filter_against_baseline,
+        load_baseline,
+        refuses_start,
+    )
 
     if not rt.modules:
         return HealthCheck("boundary health", "ok", "no modules found", applies=False)
@@ -527,6 +543,17 @@ def _check_boundary_health(rt: Runtime, baseline_path: Path) -> HealthCheck:
         for violation in collect_violations(rt.modules, rt.plugin_manager)
         if violation.rule not in (_UNIMPORTED, _SCHEMA)
     ]
+
+    # Without discovery the start sees no module, and refuses none.
+    if rt.config is not None and rt.config.strict_boundaries and _discovers_modules():
+        if refused := [v for v in violations if refuses_start(v)]:
+            return HealthCheck(
+                "boundary health",
+                "error",
+                f"{len(violations)} violation(s); strict_boundaries refuses to start the "
+                f"application with {len(refused)} of them, warnings and baselined ones included",
+                _violation_lines(refused),
+            )
 
     errors = [v for v in violations if v.severity is ViolationSeverity.ERROR]
     warnings = [v for v in violations if v.severity is ViolationSeverity.WARNING]
@@ -769,8 +796,8 @@ def _check_outbox_health(rt: Runtime) -> HealthCheck:
 
 def _outbox_backlog(rt: Runtime) -> HealthCheck:
     """The outbox's counts, judged against the backlog thresholds."""
+    from ._worker import unbound_outbox
     from .builtin import outbox
-    from .config import _merge_sources
 
     cfg = rt.config
     if cfg is None or cfg.outbox == "memory":
@@ -787,19 +814,10 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
             "outbox health", "ok", "the outbox is off: events are delivered in memory, not saved"
         )
 
-    set_url = (
-        "set outbox_url in [tool.modulith], or MODULITH_OUTBOX_URL, to the async SQLAlchemy URL "
-        "of your database"
-    )
-    if outbox._store is None:
+    if unbound := unbound_outbox(cfg):
+        no_worker_starts, set_url = unbound
         if cfg.topology == "processes":
-            return HealthCheck(
-                "outbox health",
-                "error",
-                f"outbox is {cfg.outbox!r} and no outbox_url is set, so no worker starts: a "
-                "worker does not run your main file",
-                fix=set_url,
-            )
+            return HealthCheck("outbox health", "error", no_worker_starts, fix=set_url)
         return HealthCheck(
             "outbox health",
             "warn",
@@ -848,7 +866,7 @@ def _outbox_backlog(rt: Runtime) -> HealthCheck:
             raise
         reason = error_text(exc).splitlines()[0]
         return HealthCheck("outbox health", "error", f"cannot use {where}: {reason}", fix=fix)
-    if cfg.topology != "processes" and _merge_sources({})[0].get("auto_discover") is False:
+    if cfg.topology != "processes" and not _discovers_modules():
         return HealthCheck(
             "outbox health",
             "warn",
@@ -902,12 +920,9 @@ def _check_listener_registration(rt: Runtime, baseline_path: Path) -> HealthChec
         return HealthCheck(
             "listener registration", status, f"{len(findings)} issue(s)", findings[:5]
         )
-    declared = sum(len(m.listeners) for m in manifests.values())
-    summary = (
-        f"{declared} declared listener(s), all registered"
-        if manifests
-        else f"{len(registered)} listener(s) registered"
-    )
+    summary = f"{len(registered)} listener(s) registered"
+    if declared := sum(len(m.listeners) for m in manifests.values()):
+        summary += f", {declared} of them declared in a manifest"
     return HealthCheck("listener registration", "ok", summary)
 
 

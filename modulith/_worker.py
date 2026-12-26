@@ -42,19 +42,23 @@ import importlib
 import json
 import logging
 import os
+import re
 import signal
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from .config import ConfigurationError, _mute_broker_default_announcements
+from .config import ConfigurationError, _mute_broker_default_announcements, broker_name_advice
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from starlette.types import Message, Receive, Scope, Send
+
+    from .config import Configuration
+    from .runtime import Runtime
 
 logger = logging.getLogger("modulith.worker")
 
@@ -172,6 +176,24 @@ class LogTargetQueryFilter(logging.Filter):
         return True
 
 
+class DebugFilter(logging.Filter):
+    """Take the INFO records whose message template matches ``pattern`` down to DEBUG.
+
+    A higher level for the logger instead would also silence what an application
+    logs through it, which is common for ``uvicorn.error``.
+    """
+
+    def __init__(self, pattern: str = "") -> None:
+        super().__init__()
+        self.pattern = re.compile(pattern)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.INFO or not self.pattern.match(str(record.msg)):
+            return True
+        record.levelno, record.levelname = logging.DEBUG, logging.getLevelName(logging.DEBUG)
+        return logging.getLogger(record.name).isEnabledFor(logging.DEBUG)
+
+
 def install_filter_once(logger_name: str, new_filter: logging.Filter) -> None:
     """Add the filter to the named logger unless it already has one of that class."""
     target = logging.getLogger(logger_name)
@@ -197,6 +219,24 @@ def install_access_log_filter() -> None:
     install_filter_once("uvicorn.error", LogTargetQueryFilter(_WEBSOCKET_LINE, 1))
 
 
+# What uvicorn logs on every start and stop. Its lines that explain a delay or
+# an early end, such as the one about open connections, are not among them.
+_UVICORN_LIFECYCLE = (
+    r"(Started|Finished) server process \[|Uvicorn running on "
+    r"|(Shutting down|Waiting for application (startup|shutdown)\."
+    r"|Application (startup|shutdown) complete\.)$"
+)
+
+
+def quiet_uvicorn_lifecycle() -> None:
+    """Take uvicorn's start and stop lines down to DEBUG, once per process.
+
+    For the processes of one deployment, where the supervisor says once for all
+    of them that they are up or gone.
+    """
+    install_filter_once("uvicorn.error", DebugFilter(_UVICORN_LIFECYCLE))
+
+
 # How long a worker whose supervisor died gets to finish the shutdown the
 # parent-death SIGTERM started before it exits hard: what the supervisor's own
 # stop() waits by default before it SIGKILLs a worker.
@@ -205,13 +245,18 @@ _PARENT_POLL_SECONDS = 1.0
 
 
 def _let_the_supervisor_speak() -> None:
-    """Leave out what the command that started the supervisor has printed, and
+    """Leave out what the supervisor or the command that started it prints, and
     name the level of a record nobody configured logging for.
+
+    The proxy's access line stands for the request it forwarded, so the worker's
+    own is for debugging.
 
     Without a handler such a record reaches stderr as its bare message, and the
     supervisor, which relays the line, could not tell an error from a warning.
     """
     _mute_broker_default_announcements()
+    quiet_uvicorn_lifecycle()
+    install_filter_once("uvicorn.access", DebugFilter())
     if logging.lastResort is not None:
         logging.lastResort.setFormatter(logging.Formatter("%(levelname)s:  %(message)s"))
 
@@ -352,9 +397,14 @@ def create_app() -> FastAPI:
     if supervised:
         _let_the_supervisor_speak()
 
-    from fastapi import FastAPI, Request
-    from fastapi.responses import JSONResponse
-    from starlette.routing import Match
+    try:
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse
+        from starlette.routing import Match
+    except ModuleNotFoundError as exc:
+        raise ConfigurationError(
+            f"a worker needs {exc.name}, which is not installed. Run: pip install 'modupy[fastapi]'"
+        ) from None
 
     from . import ModuleInfo, bootstrap, configure
     from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
@@ -823,6 +873,50 @@ def _report_a_failed_start_in_one_line(app: FastAPI) -> None:
         await serve_lifespan(scope, receive, send_brief)
 
     app.router.lifespan = lifespan  # type: ignore[method-assign]
+
+
+def unbound_outbox(cfg: Configuration) -> tuple[str, str] | None:
+    """Why no worker of ``cfg`` starts for want of an outbox store, and the fix.
+
+    For a process whose bootstrap imported every module, and built the store from
+    ``outbox_url`` if that is set: a worker finds none either.
+    """
+    from .builtin import outbox
+
+    if cfg.outbox == "memory" or outbox._store is not None:
+        return None
+    return (
+        f"outbox is {cfg.outbox!r} and no outbox_url is set, so no worker starts: a "
+        "worker does not run your main file",
+        "set outbox_url in [tool.modulith], or MODULITH_OUTBOX_URL, to the async SQLAlchemy URL "
+        "of your database",
+    )
+
+
+def startup_problems(rt: Runtime, names: Iterable[str]) -> Iterator[str]:
+    """The configuration mistakes that would end the workers of ``names`` as they start.
+
+    For a process that has imported those modules, before any worker runs.
+    """
+    from ._consumer import consumer_targets
+
+    cfg, bus = rt.config, rt.event_bus
+    assert cfg is not None and bus is not None  # bootstrapped
+    if unbound := unbound_outbox(cfg):
+        yield ". To fix it, ".join(unbound)
+    listening = []
+    for name in names:
+        try:
+            if consumer_targets(rt.module_bus(bus, f"{cfg.package}.{name}"), cfg, name):
+                listening.append(name)
+        except ConfigurationError as exc:
+            yield f"the worker of {name!r} cannot start: {exc}"
+    adapters = (rt.broker_registry, rt.consumer_registry)
+    if listening and not all(found and cfg.broker in found.schemes() for found in adapters):
+        yield (
+            f"nothing installed delivers broker = {cfg.broker!r}, so no worker with a listener "
+            f"starts ({', '.join(listening)}). {broker_name_advice(cfg.broker)}"
+        )
 
 
 def _build_consumer(module_name: str, consumer_name: str | None = None) -> Any:

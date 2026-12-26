@@ -853,6 +853,24 @@ def test_the_unreachable_line_says_what_failed_when_the_error_has_no_text(
     assert type(exc).__name__ in line
 
 
+@pytest.mark.parametrize("exc", [httpx.ConnectError("refused"), httpx.ConnectTimeout("no answer")])
+def test_an_outage_is_a_warning_once_and_again_after_the_worker_answered(
+    caplog: pytest.LogCaptureFixture, exc: Exception
+) -> None:
+    rule = RoutingRule("/orders", "http://orders-worker")
+    app = create_proxy_app([rule], client=_FailingClient(exc), connect_retry_attempts=1)
+
+    def warnings() -> int:
+        return sum(r.levelname == "WARNING" for r in caplog.records)
+
+    with TestClient(app) as client:
+        assert [client.get("/orders/ping").status_code for _ in range(3)] == [502] * 3
+        assert warnings() == 1
+        rule.mark_up("http://orders-worker")
+        client.get("/orders/ping")
+    assert warnings() == 2
+
+
 class _BuildRequestFailingClient:
     """httpx-shaped client whose build_request() itself raises — the call path
     the passthrough _FailingClient above structurally never exercises: its

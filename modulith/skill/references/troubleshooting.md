@@ -12,7 +12,7 @@ modulith events    # who publishes each event, who listens, what is not connecte
 modulith doctor    # can it start, do broker and outbox answer, is it healthy; exit 1 on an error
 ```
 
-The same three facts appear in the startup log as `discovered 4 module(s): contracts, inventory, orders, payments` and `outbox=memory, broker=memory, topology=single`.
+The same three facts appear in the startup log as `discovered 4 module(s): contracts, inventory, orders, payments` and `package=myapp, outbox=memory, broker=memory, topology=single`.
 
 | Symptom | Section |
 |---|---|
@@ -23,7 +23,7 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 | `boundary violations detected with strict_boundaries=True` | [`strict_boundaries` refuses to boot](#strict_boundaries-refuses-to-boot) |
 | Events disappear after a crash or restart | [Events lost on a crash](#events-lost-on-a-crash) |
 | 404 behind the proxy | [A 404 through the proxy](#a-404-through-the-proxy) |
-| 502 `backend unreachable`, a worker keeps restarting | [A 502, or a worker that keeps restarting](#a-502-or-a-worker-that-keeps-restarting) |
+| 502 `backend unreachable`, 503 `is still starting`, a worker keeps restarting | [A 502, or a worker that keeps restarting](#a-502-or-a-worker-that-keeps-restarting) |
 | Routes answer without a login | [A login check stopped guarding routes](#a-login-check-stopped-guarding-routes) |
 | `TypeError: cannot JSON-serialize ...` | [An event will not serialize](#an-event-will-not-serialize) |
 | `database is locked` | ["database is locked" on SQLite](#database-is-locked-on-sqlite) |
@@ -46,7 +46,7 @@ Start `modulith dev myapp.main:app`, repeat the request and read the `event:` li
 2. **The module is not discovered.** See the next section.
 3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides. `modulith events` lists both, and says `... is another class of that name, not this one`. When the value published is no event at all (an ORM row, a request body), the log has `publish() got an instance of ..., which is not an event class and has no listener`.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
-5. **It ran and failed** (outbox on). Each failed attempt logs one WARNING, `listener <id> failed on <event> (publication <id>, attempt 1 of 10): ...`, and the last one an ERROR as well, `publication <id> dead-lettered after 10 attempt(s): ...`.
+5. **It ran and failed** (outbox on). Each failed attempt logs one WARNING, `listener <id> failed on <event> (publication <id>, attempt 1 of 10, next try within 60 s): ...`, and the last one an ERROR as well, `publication <id> dead-lettered after 10 attempt(s): ...`. A broker delivery logs an ERROR per attempt, `listener <id> failed for <event> (attempt 1 of 5, next try in 50 ms): ...`.
 
    ```bash
    modulith outbox log ord-1      # what happened to one order, listener by listener
@@ -187,16 +187,18 @@ To see the routing table on a loopback bind: `curl http://127.0.0.1:8000/_moduli
 
 ## A 502, or a worker that keeps restarting
 
+`503 {"detail":"module 'orders' is still starting; ..."}` means the worker took over 10 seconds to start. The supervisor names it, `still starting after 10s: orders`: look for slow work at import or in a `modulith_after_module_load` hook.
+
 `502 {"detail":"backend unreachable"}` means the module's worker is not accepting connections. The proxy stays up while a worker crash-loops, so the cause is in the supervisor's output, in the lines prefixed with the module's name:
 
 ```text
-ERROR:  [orders] outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
-WARNING:  worker orders exited with code 1; restarting in 2.0s
+ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
+WARNING:  worker orders exited with code 3; restarting in 2.0s
 ```
 
 | In the output | Fix |
 |---|---|
-| `outbox is 'postgres' but no outbox store is bound in this worker` | set `outbox_url` or `MODULITH_OUTBOX_URL`; `outbox.configure()` in `main.py` is not seen by workers |
+| `error: outbox is 'postgres' and no outbox_url is set, so no worker starts`, and the command ends; in a pod, `no outbox store is bound in this worker` | set `outbox_url` or `MODULITH_OUTBOX_URL`; `outbox.configure()` in `main.py` is not seen by workers |
 | an `ImportError` or other traceback from your module | the module must import on its own: a worker imports only its module and the contracts, never `main.py` |
 | `worker orders crashed 6 times in a row with no healthy run in between ... giving up; not respawning.` | fix the cause, then restart `modulith run`; the supervisor will not try again |
 | `port 8000 is already in use; choose another --port` or `proxy port ... is also assigned to worker` | pick another `--port`, or move the workers with `--worker-port-base` |
@@ -312,7 +314,8 @@ WARNING:  broker group 'modulith-inventory' is not derived by any module of this
 ## Outbox commands find no store
 
 ```text
-no outbox store: [tool.modulith].outbox is 'postgres' but no store is bound in this process. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
+no outbox store: outbox is 'postgres', but no store is bound in this process.
+Set outbox_url (MODULITH_OUTBOX_URL), or call outbox.configure(...) where a module is imported: main.py does not run here.
 ```
 
 Each `modulith outbox` command is its own process and sees only configuration, never a store that `main.py` wired in a lifespan. Set `outbox_url`, or export `MODULITH_OUTBOX_URL` in the shell that runs the command. With `the default 'memory' outbox persists nothing` in the message, the outbox is simply off.
@@ -324,7 +327,7 @@ Each `modulith outbox` command is its own process and sees only configuration, n
 `GET /_modulith/health` returns `404 {"detail":"no worker route for '/_modulith/health'"}` and startup logged:
 
 ```text
-WARNING:  actuator disabled: actuator_mode='auto' will not serve an unauthenticated /_modulith/* when production=True or the proxy binds a non-loopback host ('0.0.0.0'), and no token is configured. Set MODULITH_ACTUATOR_TOKEN ...
+WARNING:  actuator disabled: /_modulith/* answers 404, because the proxy listens on '0.0.0.0' and no token is configured. Set MODULITH_ACTUATOR_TOKEN to serve it with a token, or actuator_mode='open' to serve it to anyone.
 ```
 
 `modulith run` binds `0.0.0.0` by default, where the endpoints need a token. Set `MODULITH_ACTUATOR_TOKEN` and send `Authorization: Bearer <token>`, or choose another `actuator_mode` ([deployment.md](deployment.md)). A `401 {"detail":"unauthorized"}` means the token is set and the header is missing or wrong. In one process these endpoints do not exist.
@@ -342,4 +345,4 @@ WARNING:  actuator disabled: actuator_mode='auto' will not serve an unauthentica
 | Catching the `TypeError` around `publish()` | the event is never sent | make the event JSON-friendly |
 | Switching `outbox` back to `memory` to stop `database is locked` | you lose durability, and the memory outbox has its own locking case | apply the fix from the table above |
 | Treating a 404 from the proxy and a 404 from a worker alike | the fixes are opposite | read the `detail` text |
-| Reading only the last line of `modulith run` output | the cause of a crash loop is in the `[module]` lines above the `restarting in` line | scroll up to the first traceback |
+| Reading only the last line of `modulith run` output | the cause of a crash loop is in the `[module]` lines above the `restarting in` line | scroll up to the first `ERROR:  [module]` line |

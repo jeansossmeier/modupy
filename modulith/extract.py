@@ -657,6 +657,11 @@ def _render_env_example(*, cfg: Configuration, module: str, package: str) -> str
             "# one host only. Give both sides the same networked broker: database or",
             "# redis-streams, and its URL.",
         ]
+    if broker is not None or cfg.topology != "processes":
+        lines += [
+            '# The application must run with topology = "processes". In one process, the',
+            "# default, it exchanges no event with this service.",
+        ]
     lines += [
         f"MODULITH_BROKER={cfg.broker if broker is None or cfg.broker == 'database' else ''}",
         "MODULITH_BROKER_URL=",
@@ -744,6 +749,15 @@ def _render_readme(
             "of its own gets out. Give both sides `MODULITH_BROKER=database` or "
             "`MODULITH_BROKER=redis-streams` with the same `MODULITH_BROKER_URL`, and add "
             "`modupy[database]` or `modupy[redis]` to the `dependencies` in `pyproject.toml`.",
+            "",
+        ]
+    if broker is not None or cfg.topology != "processes":
+        lines += [
+            "## Run the application with one process per module",
+            "",
+            'The application must run with `topology = "processes"` in its `pyproject.toml`, or as '
+            "`modulith run <main module>:app --topology processes`. In one process, the default, it "
+            "sends no event to this service and receives none, and nothing warns about it.",
             "",
         ]
     lines += [
