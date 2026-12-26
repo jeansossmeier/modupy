@@ -474,8 +474,8 @@ class _Inspection(NamedTuple):
     configured: dict[str, Any]
 
 
-# How long the relay of an inspection may go on once the inspection has ended.
-_RELAY_TIMEOUT = 2.0
+# Written after the last output of an inspection, for the thread that relays it.
+_INSPECTION_ENDED = "\0modulith inspection ended\0"
 
 
 def _run_inspection(*arguments: str) -> int:
@@ -484,19 +484,19 @@ def _run_inspection(*arguments: str) -> int:
     All of it goes to stderr, what the application prints when it is imported
     included, because stdout is the command's own. A process the import started,
     a ``multiprocessing.Manager`` for instance, holds the output open after the
-    child is gone, so the child leads a session that ends with it.
+    child is gone, so the child leads a session that ends with it, and the relay
+    is over at the mark this function writes, not at the end of the output.
     """
     from .supervisor import _EXIT_POLL_INTERVAL, _end_descendants, _pdeathsig_preexec
 
+    reader, writer = os.pipe()
     child = subprocess.Popen(
         [sys.executable, "-m", "modulith._inspect", *arguments],
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
+        stdout=writer,
         stderr=subprocess.STDOUT,
         start_new_session=True,
         preexec_fn=_pdeathsig_preexec,  # None outside Linux
-        encoding="utf-8",
-        errors="replace",
         env={
             **os.environ,
             "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry),
@@ -504,13 +504,21 @@ def _run_inspection(*arguments: str) -> int:
         },
     )
 
-    def relay() -> None:
-        assert child.stdout is not None  # stdout=PIPE
-        for line in child.stdout:
-            typer.echo(line, err=True, nl=False)
+    relayed = threading.Event()
 
-    relaying = threading.Thread(target=relay, daemon=True)
-    relaying.start()
+    def relay() -> None:
+        try:
+            with open(reader, encoding="utf-8", errors="replace") as output:
+                for line in output:
+                    said, ended, _ = line.partition(_INSPECTION_ENDED)
+                    if said:
+                        typer.echo(said, err=True, nl=False)
+                    if ended:
+                        relayed.set()
+        finally:
+            relayed.set()
+
+    threading.Thread(target=relay, daemon=True).start()
     try:
         return child.wait()
     finally:
@@ -520,7 +528,9 @@ def _run_inspection(*arguments: str) -> int:
         if sys.platform != "win32":
             for _ in _end_descendants(child.pid):
                 time.sleep(_EXIT_POLL_INTERVAL)
-        relaying.join(_RELAY_TIMEOUT)
+        with contextlib.suppress(BrokenPipeError), open(writer, "w", encoding="utf-8") as end:
+            end.write(f"{_INSPECTION_ENDED}\n")
+        relayed.wait()
 
 
 # What builds an ASGI app: a class, or a factory such as ``create_app``.
