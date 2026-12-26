@@ -358,6 +358,8 @@ class Definition(NamedTuple):
     # What a function's first parameter is annotated with, or None.
     parameter: str | None = None
 
+    bases: tuple[str, ...] = ()
+
 
 class Construction(NamedTuple):
     """A call of a class, or of a method on the class itself."""
@@ -402,8 +404,12 @@ class SourceFile:
     dead_names: set[str] = field(default_factory=set)
 
     # Dynamic imports outside type-only code whose target only a run could
-    # tell, as ``(line, source)``.
+    # tell, as ``(line, source)``: also those a loader, an installed entry point
+    # or a task autodiscovery makes.
     unresolved: list[tuple[int, str]] = field(default_factory=list)
+
+    # How often it calls something named ``publish`` or ``publish_sync``.
+    publish_calls: int = 0
 
     # Each function with the last name of each of its decorators.
     functions: list[tuple[str, list[str]]] = field(default_factory=list)
@@ -632,6 +638,24 @@ _LEAVES = frozenset({ast.Constant, ast.Load, ast.Store, ast.Pass, *ast.operator.
 _SQLALCHEMY_TABLE_SYMBOLS = frozenset({"Table", "ForeignKey", "ForeignKeyConstraint"})
 _SQLALCHEMY_TABLE_MODULES = frozenset({"schema", "sql"})
 
+# Calls that import modules the source does not name, however they are reached.
+_LOADERS = frozenset(
+    {
+        "autodiscover_modules",
+        "autodiscover_tasks",
+        "entry_points",
+        "exec_module",
+        "iter_entry_points",
+        "load_entry_point",
+        "load_module",
+        "load_setuptools_entrypoints",
+        "run_path",
+    }
+)
+
+# Calls that import what their first argument names.
+_IMPORTERS_BY_NAME = frozenset({"import_string", "resolve_name", "run_module"})
+
 # Where an expression stands: in code, in the metadata of an ``Annotated``, or
 # where an annotation names a type.
 _CODE, _METADATA, _TYPE = range(3)
@@ -849,7 +873,8 @@ class _Scanner:
     static ``import <literal>``. A relative ``import_module(".x", package)``
     is resolved when *package* is a literal, ``__package__`` or ``__name__``.
     A target the source cannot name (a variable, a call result) produces no
-    ImportRecord; ``SourceFile.unresolved`` lists each such call.
+    ImportRecord; ``SourceFile.unresolved`` lists each such call, and each
+    call of a loader.
 
     ``uses`` collects each chain of names read off a module the file imported,
     also through ``stock = myapp.stock``, ``getattr(myapp, "stock")`` and a
@@ -958,6 +983,7 @@ class _Scanner:
             node.lineno,
             [name for name in map(origin, decorators) if name is not None],
             origin(_unquoted(parameter)),
+            tuple(name for name in map(origin, getattr(node, "bases", ())) if name is not None),
         )
 
     # -- imports ------------------------------------------------------------
@@ -1041,6 +1067,18 @@ class _Scanner:
         if _literal_getattr(node) is not None:
             return self._attribute(node, scope, live, place)
         function = _dotted_name(node.func)
+        name = getattr(node.func, "attr", getattr(node.func, "id", None))
+        if name in ("publish", "publish_sync"):
+            self.file.publish_calls += 1
+        elif live and (
+            name in _LOADERS
+            or (
+                name in _IMPORTERS_BY_NAME
+                and not _literal_strings(node.args[0] if node.args else None)
+                and (function or [""])[0] != "importlib"  # its ``resolve_name`` imports nothing
+            )
+        ):
+            self.file.unresolved.append((node.lineno, ast.unparse(node)))
         if function is None:
             return None
         if function == ["__import__"] or (
@@ -1497,6 +1535,11 @@ class SourceReader:
         self._find_dir = find_dir or _find_package_dir
         self._module_dir = find_dir or _package_dir
         self.reported: set[str] = set()  # misspelled rule names already logged
+
+        # Why the import of a file with event classes failed, or None, by module.
+        # None where a check may only read files, as while the application starts.
+        self.import_errors: dict[str, str | None] | None = None
+
         self._directories: dict[str, Path | None] = {}
         self._modules: dict[str, ModuleScan] = {}
         self._files: dict[Path, SourceFile] = {}
@@ -1716,6 +1759,9 @@ def _reason(exc: Exception) -> str:
         return f"could not be read: {exc.strerror or exc}"
     if isinstance(exc, RecursionError):
         return "could not be parsed: source is nested too deeply"
+    if isinstance(exc, SyntaxError) and exc.lineno:
+        # str(exc) names the file again.
+        return f"could not be parsed: {exc.msg} (line {exc.lineno})"
     return f"could not be parsed: {exc}"
 
 
