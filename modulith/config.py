@@ -1259,7 +1259,7 @@ def unused_settings(cfg: Configuration) -> UnusedSettings:
             if not reason and key in _BROKER_OPTION_KEYS.get(cfg.broker, ()):
                 continue
         else:
-            hint = _did_you_mean(variable, known, cutoff=_VARIABLE_CUTOFF)
+            hint = _variable_hint(variable, known)
             reason = hint and f"modupy reads no such variable.{hint}"
         if reason:
             notes.append(f"{variable} is ignored: {reason}")
@@ -1274,7 +1274,7 @@ def unknown_subscriptions(cfg: Configuration, modules: Collection[str]) -> list[
         return []
     return [
         f"[tool.modulith.subscriptions] names {name!r}, which is not a module of "
-        f"{cfg.package!r}, so nothing consumes {', '.join(targets)}."
+        f"{cfg.package!r}, so no worker reads its entry ({', '.join(targets)})."
         f"{_did_you_mean(name, modules) or ' Its modules: ' + ', '.join(modules)}"
         for name, targets in sorted(cfg.subscriptions.items())
         if name not in modules
@@ -1324,6 +1324,18 @@ def _did_you_mean(name: str, known: Iterable[str], *, cutoff: float = 0.6) -> st
     lowered = {candidate.lower(): candidate for candidate in sorted(known)}
     close = difflib.get_close_matches(name.lower(), lowered, n=1, cutoff=cutoff)
     return f" Did you mean {lowered[close[0]]!r}?" if close else ""
+
+
+def _variable_hint(variable: str, known: Collection[str]) -> str:
+    """What to write instead of an environment variable nothing reads, or ""."""
+    for name in sorted(known):
+        # MODULITH_OUTBOX_DSN is close to MODULITH_OUTBOX and means MODULITH_OUTBOX_URL.
+        longer = sorted(other for other in known if other.startswith(f"{name}_"))
+        if longer and variable.startswith(f"{name}_"):
+            return _did_you_mean(variable, longer, cutoff=_VARIABLE_CUTOFF) or (
+                f" It reads {' and '.join([name, *longer])}."
+            )
+    return _did_you_mean(variable, known, cutoff=_VARIABLE_CUTOFF)
 
 
 def _home_of(key: str, subject: str = "It") -> str:

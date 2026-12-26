@@ -180,7 +180,7 @@ modulith doctor — marketplace (topology single, broker database, outbox postgr
 ✓ broker connection — database answers at postgresql+asyncpg://marketplace:***@localhost:55432/marketplace (unused while topology is 'single')
 ✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
 ✓ boundary health — 0 violation(s)
-✓ listener registration — 17 declared listener(s), all registered
+✓ listener registration — 17 listener(s) registered, 17 of them declared in a manifest
 ✓ process-split readiness — 93% of cross-module interactions via events — process-split ready
     orders: 1 direct cross-module import(s)
 ✓ schema drift — not tracked; `modulith events --update-schemas` starts a record of the event schemas

@@ -96,11 +96,6 @@ def _line(output: str, name: str) -> str:
         ('broker = "shm"\noutbox = "postgres"\n', ["outbox_url", "MODULITH_OUTBOX_URL"]),
         (
             'broker = "shm"\nsubscription_source = "config"\n'
-            '[tool.modulith.subscriptions]\nbillin = ["shm:x"]\n',
-            ["'billin'", "Did you mean 'billing'?"],
-        ),
-        (
-            'broker = "shm"\nsubscription_source = "config"\n'
             '[tool.modulith.subscriptions]\nbilling = ["redis-streams:x"]\n',
             ["billing", "redis-streams:x", "'shm'"],
         ),
@@ -117,6 +112,27 @@ def test_doctor_fails_on_what_run_refuses_or_its_workers_cannot_start_with(
     assert "overall: error" in result.output
     for name in names:
         assert name in result.output
+
+
+def test_a_subscription_of_no_module_is_a_warning_as_it_is_for_run(
+    project: Callable[..., None],
+) -> None:
+    project(
+        'topology = "processes"\nbroker = "shm"\nsubscription_source = "config"\n'
+        "[tool.modulith.subscriptions]\n"
+        'billin = ["shm:placed"]\nbilling = ["shm:placed"]\n'
+    )
+
+    result = runner.invoke(app, ["doctor", "--json"])
+
+    assert result.exit_code == 0, result.output
+    workers = next(c for c in json.loads(result.stdout)["checks"] if c["name"] == "workers")
+    assert workers["status"] == "warn"
+    # Not that nothing consumes shm:placed: billing does.
+    assert workers["details"] == [
+        "[tool.modulith.subscriptions] names 'billin', which is not a module of 'fakeapp', "
+        "so no worker reads its entry (shm:placed). Did you mean 'billing'?"
+    ]
 
 
 def test_every_wrong_module_name_is_reported_at_once(project: Callable[..., None]) -> None:

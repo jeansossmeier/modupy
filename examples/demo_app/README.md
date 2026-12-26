@@ -214,7 +214,7 @@ modulith doctor — shop (topology single, broker memory, outbox postgres)
 ✓ modules — 4 found: contracts, inventory, notifications, orders
 ✓ outbox health — 0 incomplete, 2 completed, 0 dead-lettered
 ✓ boundary health — 0 violation(s)
-✓ listener registration — 2 declared listener(s), all registered
+✓ listener registration — 2 listener(s) registered, 2 of them declared in a manifest
 
 overall: ok
 ```
