@@ -10,7 +10,6 @@ running the old version, cannot survive. Without the file nothing is compared.
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import json
 import re
 import typing
@@ -21,6 +20,7 @@ from typing import Any, NamedTuple, TypeGuard
 from ._events import _application_files, _is_event, _loaded, type_name
 from .builtin._source import shared_scan
 from .config import ConfigurationError, _find_pyproject
+from .decorators import _signature
 from .serializers import _PLAIN, _event_hints, _hint_tag, _Shape, _tag_words
 from .types import ModuleInfo
 
@@ -95,7 +95,7 @@ def _declared(cls: Any) -> Iterator[tuple[str, bool]]:
             )
     else:
         try:
-            parameters = inspect.signature(cls).parameters.values()
+            parameters = _signature(cls).parameters.values()
         except (TypeError, ValueError):
             return
         for parameter in parameters:

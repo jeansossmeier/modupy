@@ -18,7 +18,7 @@ from typer.testing import CliRunner, Result
 
 from modulith import ModuleInfo, Violation
 from modulith.audit import audit_codebase
-from modulith.builtin import verifier
+from modulith.builtin import _fastapi, verifier
 from modulith.cli import app
 from modulith.config import ConfigurationError
 
@@ -106,10 +106,12 @@ def test_audit_does_not_make_root_files_a_module(tmp_path: Path) -> None:
     assert result.score_applicable
 
 
-def test_audit_scans_test_directories_inside_a_module(tmp_path: Path) -> None:
-    """The verifier scans every file below a module's package, colocated tests
-    included, and reports their boundary violations. The audit skipped every
-    ``tests/`` directory, so it never listed those imports."""
+def test_audit_and_verify_both_leave_out_a_test_suite_inside_a_module(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test code may reach across module boundaries, wherever it lives. The two
+    commands disagreed: ``verify`` reported a colocated test's imports, which
+    the audit never listed."""
     root = tmp_path / "myapp"
     _write(root, "__init__.py", "")
     _write(root, "orders/__init__.py", "")
@@ -119,10 +121,11 @@ def test_audit_scans_test_directories_inside_a_module(tmp_path: Path) -> None:
 
     result = audit_codebase(root)
 
-    assert [(src, tgt, count) for src, tgt, count, _s in result.cross_module_imports] == [
-        ("orders", "inventory", 1)
-    ]
+    assert result.cross_module_imports == []
     assert "tests" not in result.proposed_modules
+    monkeypatch.syspath_prepend(str(tmp_path))
+    modules = [ModuleInfo(name, f"myapp.{name}") for name in ("orders", "inventory")]
+    assert verifier.modulith_verify_module(modules[0], modules) == []
 
 
 @pytest.mark.parametrize("name", ["tests", "test"])
@@ -145,8 +148,8 @@ def test_audit_skips_a_tests_package_in_the_application(tmp_path: Path, name: st
 
 
 def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None:
-    """With root files in no module, a package of loose files has no module
-    candidate at all; the CLI says why the score is withheld."""
+    """Root files are in no module, so a package of loose files is one module
+    candidate itself; the CLI says why the score is withheld."""
     root = tmp_path / "solo"
     _write(root, "__init__.py", "")
     _write(root, "a.py", "from solo.b import thing\n")
@@ -156,7 +159,7 @@ def test_audit_cli_warns_when_only_root_files_were_found(tmp_path: Path) -> None
 
     assert result.exit_code == 0, result.output
     assert "readiness score: n/a" in result.stdout
-    assert "no module candidate was found" in result.stderr
+    assert "only one module candidate (`solo`) was found" in result.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -167,10 +170,12 @@ _DEEP_EXPRESSION = "x = " + " + ".join(["'a'"] * 1200) + "\n"
 
 
 def _write_unscannable_files(orders: Path) -> None:
-    # An Emacs lock file: a symlink to nowhere.
+    # A symlink to nowhere, and an Emacs lock file, which is one too.
+    (orders / "api.py").symlink_to(orders / "no-such-target")
     (orders / ".#api.py").symlink_to(orders / "no-such-target")
-    # Generated code nested deeper than the AST walk's recursion limit.
-    (orders / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    # Generated code nested deeper than the recursion limit.
+    source = "from fakeapp.inventory import _secret\n" + _DEEP_EXPRESSION
+    (orders / "generated.py").write_text(source, encoding="utf-8")
     # A directory named like a module; its own files are still scanned.
     _write(orders, "legacy.py/inner.py", "from fakeapp.inventory._internal import Secret\n")
 
@@ -187,22 +192,21 @@ def test_unreadable_files_are_parse_errors_not_crashes(make_fake_app, tmp_path: 
     violations = verifier.modulith_verify_module(mods[0], mods)
 
     assert sorted((v.rule, v.location) for v in violations) == [
+        ("no-internal-imports", "fakeapp/orders/generated.py:1"),
         ("no-internal-imports", "fakeapp/orders/legacy.py/inner.py:1"),
-        ("parse-error", "fakeapp/orders/.#api.py"),
-        ("parse-error", "fakeapp/orders/generated.py"),
+        ("parse-error", "fakeapp/orders/api.py"),
         ("use-contracts", "fakeapp/orders/legacy.py/inner.py:1"),
     ]
-    messages = sorted(v.message for v in violations if v.rule == "parse-error")
-    assert messages == [
-        "fakeapp/orders/.#api.py could not be parsed: cannot read the file "
-        "(No such file or directory)",
-        "fakeapp/orders/generated.py could not be parsed: nested too deeply to scan",
-    ]
+    (message,) = [v.message for v in violations if v.rule == "parse-error"]
+    assert message == (
+        "fakeapp/orders/api.py could not be read: No such file or directory "
+        "— no other rule saw its imports."
+    )
     assert verifier.detect_cycles(mods) == []
     assert verifier._collect_table_refs(mods[0]) == []
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a chmod-0 file")
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="permissions are not enforced")
 def test_a_file_without_read_permission_is_a_parse_error(make_fake_app, tmp_path: Path) -> None:
     make_fake_app({"orders": ""})
     secret = tmp_path / "fakeapp" / "orders" / "secret.py"
@@ -212,7 +216,8 @@ def test_a_file_without_read_permission_is_a_parse_error(make_fake_app, tmp_path
     violations = verifier.modulith_verify_module(_module("orders"), [_module("orders")])
 
     assert [v.message for v in violations] == [
-        "fakeapp/orders/secret.py could not be parsed: cannot read the file (Permission denied)"
+        "fakeapp/orders/secret.py could not be read: Permission denied "
+        "— no other rule saw its imports."
     ]
 
 
@@ -222,7 +227,7 @@ def test_strict_boundaries_reports_an_unreadable_file_as_a_violation(
     from modulith.runtime import _runtime
 
     make_fake_app({"orders": ""})
-    (tmp_path / "fakeapp" / "orders" / ".#api.py").symlink_to(tmp_path / "no-such-target")
+    (tmp_path / "fakeapp" / "orders" / "api.py").symlink_to(tmp_path / "no-such-target")
 
     _runtime.configure(package="fakeapp", strict_boundaries=True)
     with pytest.raises(ConfigurationError, match="parse-error"):
@@ -243,20 +248,21 @@ def test_docs_does_not_blame_the_output_directory_for_an_unreadable_source(
     assert (out / "modules" / "orders.md").is_file()
 
 
-def test_audit_reports_a_file_it_cannot_walk_as_a_parse_failure(tmp_path: Path) -> None:
+def test_audit_reads_a_file_nested_past_the_recursion_limit(tmp_path: Path) -> None:
     root = tmp_path / "myapp"
     _write(root, "__init__.py", "")
     _write(root, "orders/__init__.py", "")
     _write(root, "orders/service.py", "from myapp.inventory import reserve\n")
-    (root / "orders" / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    source = "from myapp.inventory import reserve\n" + _DEEP_EXPRESSION
+    (root / "orders" / "generated.py").write_text(source, encoding="utf-8")
     _write(root, "orders/legacy.py/inner.py", "x = 1\n")
     _write(root, "inventory/__init__.py", "def reserve(): ...\n")
 
     result = audit_codebase(root)
 
-    assert result.parse_failures == [root / "orders" / "generated.py"]
-    assert [(src, tgt) for src, tgt, _c, _s in result.cross_module_imports] == [
-        ("orders", "inventory")
+    assert result.parse_failures == []
+    assert [(src, tgt, count) for src, tgt, count, _s in result.cross_module_imports] == [
+        ("orders", "inventory", 2)
     ]
 
 
@@ -280,9 +286,9 @@ def test_source_too_complex_for_the_parser_is_a_parse_failure_everywhere(
 
     violations = verifier.modulith_verify_module(mods[0], mods)
 
-    assert sorted(v.message for v in violations) == [
-        "fakeapp/orders/chain.py could not be parsed: source too complex for the parser",
-        "fakeapp/orders/nested.py could not be parsed: source too complex for the parser",
+    assert sorted(v.message.partition(": ")[0] for v in violations) == [
+        "fakeapp/orders/chain.py could not be parsed",
+        "fakeapp/orders/nested.py could not be parsed",
     ]
     assert audit_codebase(root).parse_failures == [
         root / "orders" / "chain.py",
@@ -397,6 +403,13 @@ def _orders_violations(
     finally:
         manifest_module._reset_for_testing()
     return violations
+
+
+def _flagged_types(violations: list[Violation]) -> str:
+    """The types *violations*, one each, say ``orders`` must not import: ``"Item, Note"``."""
+    messages = [v.message.split(" from inventory. Shared types")[0] for v in violations]
+    assert all(message.startswith("orders imports type(s) ") for message in messages), messages
+    return ", ".join(message.removeprefix("orders imports type(s) ") for message in messages)
 
 
 def _verify_orders(make_fake_app, orders: str, *, deny_all: bool = False) -> list[tuple[str, str]]:
@@ -1153,8 +1166,7 @@ def test_a_quoted_class_inside_an_annotation_is_not_fastapis_to_call(make_fake_a
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Gadget, Item, Note, Stock from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Gadget, Item, Note, Stock"
 
 
 def test_fastapi_calls_the_type_of_a_parameters_last_dependency(make_fake_app) -> None:
@@ -1181,8 +1193,7 @@ def test_fastapi_calls_the_type_of_a_parameters_last_dependency(make_fake_app) -
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Item, Note, Stock, Tool, Widget from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Item, Note, Stock, Tool, Widget"
 
 
 def test_fastapi_refuses_or_skips_a_parameter_whose_markers_conflict(make_fake_app) -> None:
@@ -1208,8 +1219,7 @@ def test_fastapi_refuses_or_skips_a_parameter_whose_markers_conflict(make_fake_a
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Item, Note, Stock from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Item, Note, Stock"
 
 
 def test_fastapi_calls_a_subscripted_type_only_when_it_is_a_generic_model(make_fake_app) -> None:
@@ -1266,8 +1276,7 @@ def test_a_parameter_fastapi_refuses_calls_no_class_of_its_metadata(make_fake_ap
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Gadget, Note, Stock from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Gadget, Note, Stock"
 
 
 def test_a_depends_last_in_the_metadata_beside_a_query_or_field_default_is_called(
@@ -1297,8 +1306,7 @@ def test_a_depends_last_in_the_metadata_beside_a_query_or_field_default_is_calle
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Gadget, Item from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Gadget, Item"
 
 
 def test_a_model_s_class_shortcut_beside_a_query_or_field_default_is_called(
@@ -1332,8 +1340,7 @@ def test_a_model_s_class_shortcut_beside_a_query_or_field_default_is_called(
         },
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Note from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Note"
 
 
 def test_fastapi_calls_the_field_types_of_a_dataclass_namedtuple_or_model(make_fake_app) -> None:
@@ -1369,8 +1376,7 @@ def test_fastapi_calls_the_field_types_of_a_dataclass_namedtuple_or_model(make_f
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Tool, Widget from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Tool, Widget"
 
 
 def test_a_dependency_class_s_fields_follow_aliases_subclasses_and_field_defaults(
@@ -1408,8 +1414,7 @@ def test_a_dependency_class_s_fields_follow_aliases_subclasses_and_field_default
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Echo, Foxtrot from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Echo, Foxtrot"
 
 
 def test_fastapi_s_own_markers_decide_and_a_marker_default_beside_depends_refuses(
@@ -1447,11 +1452,7 @@ def test_fastapi_s_own_markers_decide_and_a_marker_default_beside_depends_refuse
         """,
     )
 
-    assert len(violations) == 1
-    assert (
-        "imports type(s) Charlie, Delta, Echo, Foxtrot, Golf from inventory"
-        in violations[0].message
-    )
+    assert _flagged_types(violations) == "Charlie, Delta, Echo, Foxtrot, Golf"
 
 
 def test_a_class_shortcut_name_the_file_rebinds_is_not_fastapis(make_fake_app) -> None:
@@ -1473,8 +1474,8 @@ def test_a_class_shortcut_name_the_file_rebinds_is_not_fastapis(make_fake_app) -
 
     assert [(v.rule, v.location) for v in violations] == [
         ("use-contracts", "fakeapp/orders/__init__.py:3")
-    ]
-    assert "imports type(s) Gadget, Item from inventory" in violations[0].message
+    ] * 2
+    assert _flagged_types(violations) == "Gadget, Item"
 
 
 def test_a_model_base_is_the_class_its_name_holds_where_the_subclass_runs(make_fake_app) -> None:
@@ -1508,8 +1509,7 @@ def test_a_model_base_is_the_class_its_name_holds_where_the_subclass_runs(make_f
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Bravo from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Bravo"
 
 
 def test_a_name_the_app_re_exports_is_followed_to_its_import(make_fake_app) -> None:
@@ -1552,11 +1552,7 @@ def test_a_name_the_app_re_exports_is_followed_to_its_import(make_fake_app) -> N
         },
     )
 
-    assert len(violations) == 1
-    assert (
-        "imports type(s) Bravo, Charlie, Delta, Foxtrot, Golf from inventory"
-        in violations[0].message
-    )
+    assert _flagged_types(violations) == "Bravo, Charlie, Delta, Foxtrot, Golf"
 
 
 def test_a_name_another_scope_binds_leaves_the_module_s_alone(make_fake_app) -> None:
@@ -1595,8 +1591,7 @@ def test_a_name_another_scope_binds_leaves_the_module_s_alone(make_fake_app) -> 
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Bravo from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Bravo"
 
 
 def test_a_function_s_own_names_resolve_inside_it(make_fake_app) -> None:
@@ -1622,8 +1617,7 @@ def test_a_function_s_own_names_resolve_inside_it(make_fake_app) -> None:
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Bravo from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Bravo"
 
 
 def test_fastapi_reads_a_postponed_annotation_in_the_module_s_namespace(make_fake_app) -> None:
@@ -1649,8 +1643,7 @@ def test_fastapi_reads_a_postponed_annotation_in_the_module_s_namespace(make_fak
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Bravo from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Bravo"
 
 
 def test_a_module_marker_variable_counts_until_the_module_itself_rebinds_it(
@@ -1685,8 +1678,7 @@ def test_a_module_marker_variable_counts_until_the_module_itself_rebinds_it(
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Alpha, Charlie, Delta from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Alpha, Charlie, Delta"
 
 
 def test_each_kind_of_dependency_class_reads_its_own_field_helper(make_fake_app) -> None:
@@ -1721,8 +1713,7 @@ def test_each_kind_of_dependency_class_reads_its_own_field_helper(make_fake_app)
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Alpha, Bravo, Charlie from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Alpha, Bravo, Charlie"
 
 
 def test_a_union_nested_in_a_union_merges_into_it(make_fake_app) -> None:
@@ -1740,8 +1731,7 @@ def test_a_union_nested_in_a_union_merges_into_it(make_fake_app) -> None:
         """,
     )
 
-    assert len(violations) == 1
-    assert "imports type(s) Bravo from inventory" in violations[0].message
+    assert _flagged_types(violations) == "Bravo"
 
 
 def test_a_local_getattr_is_not_the_builtin(make_fake_app) -> None:
@@ -1840,14 +1830,14 @@ def test_a_star_import_diamond_is_searched_once_per_file_and_name(
     )
     stars = "".join(f"from fakeapp.lib.l0_{k} import *\n" for k in range(width))
     lookups = 0
-    real_lookup = verifier._Names._lookup
+    real_lookup = _fastapi._Names._lookup
 
-    def counting(self: verifier._Names, *args: object) -> object:
+    def counting(self: _fastapi._Names, *args: object) -> object:
         nonlocal lookups
         lookups += 1
         return real_lookup(self, *args)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(verifier._Names, "_lookup", counting)
+    monkeypatch.setattr(_fastapi._Names, "_lookup", counting)
 
     violations = _orders_violations(
         make_fake_app,
@@ -1892,7 +1882,7 @@ def test_a_file_many_modules_follow_is_parsed_once_per_run(
         parsed.append(path)
         return real_parse(path)
 
-    monkeypatch.setattr(verifier, "_parse_source", counting)
+    monkeypatch.setattr(_fastapi, "_parse_source", counting)
     mods = [*(_module(f"m{n}") for n in range(6)), _module("inventory")]
 
     plugins = create_plugin_manager(load_entrypoints=False, load_builtins=True)
@@ -2116,9 +2106,7 @@ def test_a_postponed_field_annotation_resolves_where_its_class_reads_it(make_fak
         """,
     )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Delta, Echo, Foxtrot, Golf, Hotel, India"
-    ]
+    assert _flagged_types(violations) == "Delta, Echo, Foxtrot, Golf, Hotel, India"
 
 
 # ---------------------------------------------------------------------------
@@ -2179,9 +2167,7 @@ def test_a_star_import_takes_the_names_python_takes(make_fake_app) -> None:
         },
     )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Alpha, Foxtrot, Golf"
-    ]
+    assert _flagged_types(violations) == "Alpha, Foxtrot, Golf"
 
 
 # ---------------------------------------------------------------------------
@@ -2266,9 +2252,7 @@ def test_a_global_rebinding_counts_once_its_function_may_have_run(make_fake_app)
         """,
     )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Bravo, Charlie"
-    ]
+    assert _flagged_types(violations) == "Bravo, Charlie"
 
 
 # ---------------------------------------------------------------------------
@@ -2383,7 +2367,10 @@ def test_a_chain_past_the_follow_limit_is_cut_from_every_module_in_any_order(
             flagged = _use_contracts([_module(name) for name in order])
         warnings = [r for r in caplog.records if "past the limit" in r.getMessage()]
 
-        assert flagged == ["orders imports type(s) Alpha, Bravo"], order
+        assert flagged == [
+            "orders imports type(s) Alpha",
+            "orders imports type(s) Bravo",
+        ], order
         assert len(warnings) == 1, order
 
 
@@ -2445,9 +2432,7 @@ def test_the_follow_limit_is_100_files_for_imports_and_model_bases_alike(
             extra_files=lib,
         )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Bravo, Charlie, Echo"
-    ]
+    assert _flagged_types(violations) == "Bravo, Charlie, Echo"
     assert [r.getMessage() for r in caplog.records if "past the limit" in r.getMessage()]
 
 
@@ -2492,9 +2477,7 @@ def test_a_star_of_a_module_with_a_computed_all_keeps_the_binding_before_it(
         },
     )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Alpha, Bravo"
-    ]
+    assert _flagged_types(violations) == "Alpha, Bravo"
 
 
 def test_a_star_of_a_module_that_deletes_a_name_does_not_bind_it(make_fake_app) -> None:
@@ -2597,9 +2580,7 @@ def test_from_a_package_import_name_takes_what_python_binds_last(make_fake_app) 
         },
     )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Charlie, Delta"
-    ]
+    assert _flagged_types(violations) == "Charlie, Delta"
 
 
 def test_a_package_importing_its_submodule_runs_the_imports_of_that_submodule(
@@ -2762,9 +2743,7 @@ def test_a_type_checking_import_loads_no_submodule(make_fake_app) -> None:
         },
     )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Alpha, Bravo, Charlie"
-    ]
+    assert _flagged_types(violations) == "Alpha, Bravo, Charlie"
 
 
 def test_a_submodule_s_from_import_of_its_package_loads_the_named_submodule(
@@ -2903,7 +2882,7 @@ def test_a_name_read_through_a_package_parses_only_the_files_it_leads_to(
         parsed.append(path)
         return real_parse(path)
 
-    monkeypatch.setattr(verifier, "_parse_source", counting)
+    monkeypatch.setattr(_fastapi, "_parse_source", counting)
     violations = _orders_violations(
         make_fake_app,
         """
@@ -2974,9 +2953,7 @@ def test_a_star_of_a_module_whose_del_may_not_run_counts_where_either_way_agrees
         },
     )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Charlie, Delta, Echo"
-    ]
+    assert _flagged_types(violations) == "Charlie, Delta, Echo"
 
 
 def test_a_literal_all_sorted_read_or_changed_by_a_function_never_run_stays_literal(
@@ -3026,9 +3003,7 @@ def test_a_literal_all_sorted_read_or_changed_by_a_function_never_run_stays_lite
         },
     )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Delta, Echo"
-    ]
+    assert _flagged_types(violations) == "Delta, Echo"
 
 
 def test_a_function_named_by_an_attribute_of_the_module_may_rebind_a_marker(
@@ -3086,14 +3061,14 @@ def test_a_read_the_follow_limit_cut_is_kept_for_reads_that_start_as_deep(
         "class Params(M):\n    alpha: Annotated[Alpha, Depends()]\n"
     )
     lookups = 0
-    real_lookup = verifier._Names._lookup
+    real_lookup = _fastapi._Names._lookup
 
-    def counting(self: verifier._Names, *args: object) -> object:
+    def counting(self: _fastapi._Names, *args: object) -> object:
         nonlocal lookups
         lookups += 1
         return real_lookup(self, *args)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(verifier._Names, "_lookup", counting)
+    monkeypatch.setattr(_fastapi._Names, "_lookup", counting)
 
     with caplog.at_level(logging.WARNING, logger="modulith.verifier"):
         violations = _orders_violations(
@@ -3205,9 +3180,7 @@ def test_the_follow_limit_counts_a_chain_that_mixes_imports_bases_and_marker_var
             extra_files=lib,
         )
 
-    assert [v.message.split(" from ")[0] for v in violations] == [
-        "orders imports type(s) Bravo, Charlie, Echo"
-    ]
+    assert _flagged_types(violations) == "Bravo, Charlie, Echo"
     assert [r.getMessage() for r in caplog.records if "past the limit" in r.getMessage()]
 
 

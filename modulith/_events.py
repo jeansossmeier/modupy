@@ -280,7 +280,7 @@ def _imports(file: SourceFile, candidates: Iterable[str]) -> Iterator[tuple[str,
     """Each of *candidates* that *file* imports or quotes, with the line."""
     wanted = set(candidates)
     for record in file.imports:
-        if record.type_only:
+        if record.type_only or record.via is not None:  # a use of a module loads nothing
             continue
         # Importing ``a.b.c`` runs ``a.b`` too.
         names = ("", *(f".{name}" for name in record.imported_names))
@@ -546,6 +546,7 @@ class _Collector:
     def _publishers(self) -> None:
         in_contracts: list[tuple[str, Site]] = []
         seen: set[tuple[str, Path, str]] = set()
+        functions = {f"{file.module}.{name}" for file in self.files for name, _ in file.functions}
         for file in self.files:
             module = self._module(file.module)
             for construction in file.constructions:
@@ -559,7 +560,7 @@ class _Collector:
                     construction.function and (name in self.flows or _is_event(cls))
                 ):
                     continue
-                if (name, file.path, construction.function) in seen:
+                if name in functions or (name, file.path, construction.function) in seen:
                     continue
                 seen.add((name, file.path, construction.function))
                 site = Site(

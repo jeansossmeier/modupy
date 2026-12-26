@@ -279,15 +279,27 @@ def _reached(flow: EventFlow) -> list[Site]:
     return [site for site in flow.listeners if site.status != "never_runs"]
 
 
-def _event_edges(flows: list[EventFlow]) -> list[tuple[str, str, str]]:
+def _publishing(flow: EventFlow, modules: list[ModuleInfo]) -> set[str]:
+    """The names of the modules that publish *flow*.
+
+    An event class that nothing here publishes counts as published by the
+    module that defines it, except in the configured contracts module.
+    """
+    if flow.publishers:
+        return {site.module for site in flow.publishers if site.module}
+    contracts = _configured_contracts_module()
+    return {m.name for m in modules if m.name != contracts and _defines(m, flow)}
+
+
+def _event_edges(modules: list[ModuleInfo], flows: list[EventFlow]) -> list[tuple[str, str, str]]:
     """(publisher, consumer, event) edges between modules, causes before effects."""
     edges: dict[tuple[str, str, str], None] = {}
     for flow in _in_causal_order(flows):
         pairs = {
-            (source.module, target.module)
-            for source in flow.publishers
+            (source, target.module)
+            for source in _publishing(flow, modules)
             for target in _reached(flow)
-            if source.module and target.module and source.module != target.module
+            if target.module and source != target.module
         }
         edges.update(dict.fromkeys((src, dst, flow.name) for src, dst in sorted(pairs)))
     return list(edges)
@@ -352,7 +364,7 @@ def _render_architecture_diagram(
     lines = ["graph TD"]
     for module in modules:
         lines.append(f"  {_mermaid_id(module.name)}[{module.name.title()} Module]")
-    for src, dst, event in _event_edges(_flows(modules) if flows is None else flows):
+    for src, dst, event in _event_edges(modules, _flows(modules) if flows is None else flows):
         lines.append(f"  {_mermaid_id(src)} -->|publishes {event}| {_mermaid_id(dst)}")
     for src, dst in _import_edges(modules):
         lines.append(f"  {_mermaid_id(src)} --> {_mermaid_id(dst)}")
@@ -453,11 +465,8 @@ def _introspect_events(
     published: set[str] = set()
     consumed: set[str] = set()
     for flow in _flows([module]) if flows is None else flows:
-        if any(site.module == module.name for site in flow.publishers):
+        if module.name in _publishing(flow, [module]):
             published.add(flow.name)
-        elif not flow.publishers and _defines(module, flow):
-            if module.name != _configured_contracts_module():
-                published.add(flow.name)
         if any(site.module == module.name for site in _reached(flow)):
             consumed.add(flow.name)
     return sorted(published), sorted(consumed)
@@ -520,7 +529,7 @@ def _render_event_flow_diagram(
             lines.append(f"  participant {pid} as {module.name}")
         else:
             lines.append(f"  participant {module.name}")
-    for src, dst, event in _event_edges(_flows(modules) if flows is None else flows):
+    for src, dst, event in _event_edges(modules, _flows(modules) if flows is None else flows):
         lines.append(f"  {_mermaid_id(src)}->>{_mermaid_id(dst)}: {event}")
     return "\n".join(lines) + "\n"
 

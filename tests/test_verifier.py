@@ -8,6 +8,7 @@ that don't exist on disk.
 
 from __future__ import annotations
 
+import ast
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from modulith import ConfigurationError, ModuleInfo, Violation, hookimpl
-from modulith.builtin import verifier
+from modulith.builtin import _source, verifier
 from modulith.builtin.verifier import (
     BaselineEntry,
     ImportRecord,
@@ -418,9 +419,6 @@ def test_ratchet_admits_an_import_that_breaks_a_rule_for_fewer_names_than_0_13_2
 @pytest.mark.parametrize(
     ("extra", "reported"),
     [
-        pytest.param(
-            "from fakeapp.auth import _salt as again\n", "imports _salt from auth", id="same-name"
-        ),
         pytest.param("from fakeapp.auth import _key\n", "imports _key from auth", id="new-name"),
         pytest.param(
             "from fakeapp.auth import Role, __all__\n\n\nrole: Role\n",
@@ -440,22 +438,13 @@ def test_ratchet_reports_a_second_import_beside_a_baselined_one_that_shrank(
     assert reported in messages[0]
 
 
-def test_ratchet_gives_a_baselined_entry_to_the_import_that_matches_it_exactly() -> None:
-    def imports(*names: str) -> Violation:
-        return verifier._NamesViolation(
-            rule="use-contracts",
-            message=f"orders imports type(s) {', '.join(names)} from auth.",
-            module="orders",
-            location="fakeapp/orders/__init__.py:1",
-            names=names,
-            importable=("Role", "User"),
-        )
+def test_ratchet_knows_a_baselined_coupling_when_its_file_repeats_it(
+    make_fake_app, tmp_path: Path
+) -> None:
+    pytest.importorskip("fastapi")
+    again = "from fakeapp.auth import _salt as again\n"
 
-    shrunk, same = imports("User"), imports("Role", "User")
-    baseline = {verifier._entry_for(same): 1}
-
-    assert filter_against_baseline([shrunk], baseline) == []
-    assert filter_against_baseline([shrunk, same], baseline) == [shrunk]
+    assert _beyond_0_13_2_baseline(make_fake_app, tmp_path, again) == []
 
 
 def test_a_baseline_that_is_not_utf_8_is_a_configuration_error(tmp_path: Path) -> None:
@@ -485,18 +474,18 @@ def test_one_run_parses_each_file_and_looks_each_package_up_once(
     modules = [_module("orders"), _module("payments")]
     parsed: list[str] = []
     looked_up: list[str] = []
-    collect, look_up = verifier._ImportCollector, verifier._look_up_portions
+    parse, look_up = _source._parse, _source._package_portions
 
-    def collecting(path: Path, package: str) -> verifier._ImportCollector:
+    def parsing(source: bytes, path: Path) -> ast.Module:
         parsed.append(path.name)
-        return collect(path, package)
+        return parse(source, path)
 
     def looking_up(package: str) -> list[Path]:
         looked_up.append(package)
         return look_up(package)
 
-    monkeypatch.setattr(verifier, "_ImportCollector", collecting)
-    monkeypatch.setattr(verifier, "_look_up_portions", looking_up)
+    monkeypatch.setattr(_source, "_parse", parsing)
+    monkeypatch.setattr(_source, "_package_portions", looking_up)
 
     first = verifier.collect_violations(modules, _BUILTINS)
 

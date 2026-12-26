@@ -184,6 +184,17 @@ CAUGHT: dict[str, Case] = {
         _pay("from .. import orders\n\n\ndef f():\n    return orders._orders\n"),
         [INTERNAL],
     ),
+    "getattr with a private name": (
+        _pay("from fakeapp import orders\nx = getattr(orders, '_orders')\n"),
+        [INTERNAL],
+    ),
+    "module's name bound again in an except": (
+        _pay(
+            "try:\n    from fakeapp import orders\nexcept ImportError:\n    orders = None\n"
+            "x = orders._orders\n"
+        ),
+        [INTERNAL],
+    ),
     "attribute under an alias": (
         _pay("import fakeapp.orders as o\nx = o._orders\n"),
         [INTERNAL],
@@ -302,6 +313,19 @@ CLEAN: dict[str, Case] = {
     name: (files, [])
     for name, files in {
         "public function": _pay("from fakeapp.orders import get_order\nget_order(1)\n"),
+        "module's name bound to something else": _pay(
+            "from fakeapp import orders\norders = object()\nx = orders._orders\n"
+        ),
+        "module's name before a star import": _pay(
+            "from fakeapp import orders\nfrom decimal import *\nx = orders._orders\n"
+        ),
+        "loop variable named like a module": _pay(
+            "from fakeapp import orders\nfor orders in []:\n    print(orders._orders)\n"
+        ),
+        "one name for two modules": _pay(
+            "try:\n    from fakeapp import orders as m\nexcept ImportError:\n"
+            "    from fakeapp import inventory as m\nx = m._orders\n"
+        ),
         "module object": _pay("from .. import orders\nx = orders\n"),
         "contracts": _pay(
             "from fakeapp.contracts import OrderPlaced\n\n\ndef f(e: OrderPlaced): ...\n"
@@ -474,8 +498,8 @@ LIMITS: dict[str, Case] = {
             "def f():\n    return importlib.import_module('fakeapp.orders._private')\n\n\n"
             "import importlib\n"
         ),
-        "getattr with a private name": _pay(
-            "from fakeapp import orders\nx = getattr(orders, '_orders')\n"
+        "getattr with a computed name": _pay(
+            "from fakeapp import orders\nx = getattr(orders, '_' + 'orders')\n"
         ),
         "file at the application root": {"main.py": "from fakeapp.orders import _orders\n"},
         "private name re-exported by the application root": {
