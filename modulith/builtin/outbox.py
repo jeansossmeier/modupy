@@ -2408,6 +2408,8 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     bounded scan.
     """
     _, outcome = await _force_retry(publication_id)
+    if outcome == "not_found":
+        logger.warning("force_retry: publication %s not found or already complete", publication_id)
     return outcome
 
 
@@ -2427,7 +2429,6 @@ async def _force_retry(
         candidates += await list_dead_lettered()
         pub = next((c for c in candidates if c.id == publication_id), None)
     if pub is None:
-        logger.warning("force_retry: publication %s not found or already complete", publication_id)
         return None, "not_found"
     if _is_dead_lettered(pub) and not await _reopen(pub):
         return pub, "held"

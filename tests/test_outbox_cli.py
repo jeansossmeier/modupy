@@ -208,6 +208,16 @@ def test_retry_reports_a_listener_that_failed_again(shop: Shop) -> None:
     assert (row.attempt_count, row.completed_at, row.is_dead_lettered) == (1, None, False)
 
 
+def test_retry_of_an_unknown_id_says_so_once(shop: Shop, caplog: pytest.LogCaptureFixture) -> None:
+    shop.seed("o-1")
+    unknown = str(uuid4())
+
+    result = shop.outbox("retry", unknown)
+
+    assert result.exit_code == 1
+    assert (result.stderr + caplog.text).count(unknown) == 1
+
+
 def test_retry_reaches_an_event_that_died_under_a_lower_attempt_limit(shop: Shop) -> None:
     publication = shop.seed("o-1", attempt_count=3, last_error="boom", dead_letter_after_attempts=3)
     assert shop.row(publication).is_dead_lettered
