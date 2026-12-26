@@ -821,16 +821,16 @@ def test_extract_lists_files_it_cannot_scan_as_blockers(make_fake_app, monkeypat
     monkeypatch.setenv("MODULITH_PACKAGE", "fakeapp")
     make_fake_app({"orders": "", "inventory": ""}, extra_files={"contracts/__init__.py": ""})
     orders = tmp_path / "fakeapp" / "orders"
-    # An Emacs lock file: a symlink to nowhere.
-    (orders / ".#api.py").symlink_to(orders / "no-such-target")
-    (orders / "generated.py").write_text(_DEEP_EXPRESSION, encoding="utf-8")
+    (orders / "api.py").symlink_to(orders / "no-such-target")
+    # Nested past what the parser reads.
+    (orders / "generated.py").write_text(f"x = {'-' * 100_000}1\n", encoding="utf-8")
     out_dir = tmp_path / "orders-service"
 
     result = runner.invoke(app, ["extract", "orders", "--output", str(out_dir)])
 
     assert result.exit_code == 1, result.output
     assert isinstance(result.exception, SystemExit), result.exception
-    assert "fakeapp/orders/.#api.py could not be parsed" in result.output
+    assert "fakeapp/orders/api.py could not be read" in result.output
     assert "fakeapp/orders/generated.py could not be parsed" in result.output
     assert not out_dir.exists()
 

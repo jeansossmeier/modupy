@@ -326,7 +326,7 @@ async def test_an_event_consumed_elsewhere_the_wire_refuses_fails_its_cohosted_p
         await orders.refund(status)
 
     assert "fakeapp.orders.Refunded" in str(excinfo.value)
-    assert "field 'status'" in str(excinfo.value)
+    assert "fakeapp.orders.Refunded.status: " in str(excinfo.value)
     assert fake.published == []
     assert "cannot be sent" not in caplog.text
 
@@ -346,7 +346,7 @@ async def test_a_transactional_event_consumed_elsewhere_the_wire_refuses_fails_i
 
     token = outbox._current_session.set(Session())
     try:
-        with pytest.raises(TypeError, match=r"field 'status' of fakeapp\.orders\.Refunded"):
+        with pytest.raises(TypeError, match=r"fakeapp\.orders\.Refunded\.status: "):
             await orders.refund("refunded")
     finally:
         outbox._current_session.reset(token)
@@ -445,7 +445,7 @@ async def test_a_publish_the_wire_refuses_fails_before_any_listener_runs(
 
     if fail:
         orders.fail.append(True)
-    with pytest.raises(TypeError, match=rf"field 'status' of fakeapp\.orders\.{event_name}"):
+    with pytest.raises(TypeError, match=rf"fakeapp\.orders\.{event_name}\.status: "):
         await _runtime.publish(getattr(orders, event_name)(status="refunded"))
 
     assert orders.seen == []
@@ -761,7 +761,8 @@ def _host_encode_error_orders(make_fake_app):
 @pytest.mark.parametrize(
     ("problem", "error"),
     [
-        ("unset-init-false", AttributeError),
+        # A value with no JSON form: a WARNING, and the listener's own error.
+        ("unset-init-false", RuntimeError),
         ("past-the-recursion-limit", RecursionError),
         ("not-an-exception", _NotAnException),
         ("cancelled-error", asyncio.CancelledError),
@@ -860,7 +861,7 @@ async def test_a_publish_frees_its_event_at_once_when_its_retry_copy_failed_to_e
             while not orders.seen:
                 await asyncio.sleep(0)
             task.cancel()
-        with contextlib.suppress(AttributeError, asyncio.CancelledError):
+        with contextlib.suppress(RuntimeError, asyncio.CancelledError):
             await task
         del task
         orders.seen.clear()
