@@ -2685,7 +2685,9 @@ def test_run_process_topology_config_error_exits_one(make_fake_app, monkeypatch)
     monkeypatch.setenv("MODULITH_PROXY_MAX_BODY_BYTES", "10MB")
     monkeypatch.setattr(os, "execvp", lambda *a: pytest.fail("must not exec uvicorn"))
 
-    result = runner.invoke(app, ["run", "myapp:app", "--topology", "processes"])
+    result = runner.invoke(
+        app, ["run", "myapp:app", "--topology", "processes", "--port", str(_free_port())]
+    )
 
     assert result.exit_code == 1, result.output
     assert "MODULITH_PROXY_MAX_BODY_BYTES" in result.stderr

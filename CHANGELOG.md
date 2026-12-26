@@ -174,6 +174,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `from shop.main import app` at the top of a test file or `conftest.py` works beside `modulith_app` and `scenario` tests, in any order, and so do applications whose tables cannot be defined twice, such as every SQLModel application
 - `@pytest.mark.modulith_isolated` tests get the options, the ini file and the working directory of the run, `breakpoint()` works in them, and Ctrl-C ends the session
 - A test no longer leaves its outbox store, its database connections or an unloaded library behind for the next one, and the time modupy needs to start no longer counts against `.within()`
+- `docker compose up -d --wait postgres` in `examples/demo_app` and `examples/marketplace` waits until clients can connect. On the first start it could return a second too early, and `modulith migrate` then failed with `server closed the connection unexpectedly`
 
 ### Security
 

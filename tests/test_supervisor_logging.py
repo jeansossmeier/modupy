@@ -159,7 +159,7 @@ async def test_a_traceback_keeps_the_level_of_the_error_it_belongs_to(caplog) ->
         "time.sleep(30)\n"
     )
     sup = Supervisor(
-        [WorkerSpec("orders", "fakeapp", 9001)],
+        [WorkerSpec("orders", "fakeapp", _free_port())],
         command_builder=lambda spec, port: [sys.executable, "-c", script],
     )
     with caplog.at_level(logging.WARNING, logger="modulith.supervisor"):

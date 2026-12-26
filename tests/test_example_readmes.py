@@ -2726,6 +2726,14 @@ def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return wheel
 
 
+@pytest.mark.parametrize("example", ["demo_app", "marketplace"])
+def test_postgres_is_healthy_only_once_clients_can_connect(example: str) -> None:
+    """Its first start runs a temporary server that answers ``pg_isready`` on the
+    socket, so ``up --wait`` returned before ``modulith migrate`` could connect."""
+    compose = (EXAMPLES / example / "docker-compose.yml").read_text(encoding="utf-8")
+    assert compose.count("pg_isready") == compose.count("pg_isready -h 127.0.0.1 ") == 1
+
+
 @pytest.mark.integration
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("example", sorted(RUNBOOKS))
