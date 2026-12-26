@@ -204,6 +204,7 @@ Environment overrides:
 | `MODULITH_DB_SCHEMA` | schema the packaged migrations and the `database` broker use on PostgreSQL when none is given |
 | `MODULITH_CONTAINER_RUNTIME` | `kubernetes` or `docker`: where the app runs, for the `single-host broker` check of `modulith doctor` when it cannot detect the container |
 | `MODULITH_MODULE`, `MODULITH_APP_PACKAGE` | which module(s) a worker started with `uvicorn modulith._worker:create_app --factory` hosts, and the package; `modulith run`, `k8s-manifest` and `extract` set them |
+| `MODULITH_REMOTE_EVENT_TYPES` | for a worker started without `modulith run`: the events other processes listen to, comma-separated full names such as `myapp.contracts.events.OrderCreated`; it keeps the rest in memory. Unset: it sends every event |
 
 ## Settings that interact
 

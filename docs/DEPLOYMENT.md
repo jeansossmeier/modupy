@@ -29,7 +29,7 @@ This guide covers scaling modupy from a single-process monolith to a distributed
 | add, remove or rename a module | [Operational Playbooks](#operational-playbooks) |
 | look up an error message | [Look up an error message](#look-up-an-error-message) |
 | look up a setting | [every setting and its default](../modulith/skill/references/configuration.md) |
-| upgrade modupy | [Upgrade notes](../CHANGELOG.md#upgrade-notes) |
+| upgrade modupy | [Upgrade checklist](../CHANGELOG.md#upgrade-checklist) |
 
 **Contents**
 
@@ -115,7 +115,9 @@ so each worker binds the store itself. A worker whose `outbox` is not
 `outbox_url`, the module's import nor a `modulith_after_module_load` hook
 bound a store. A deployment that exports `MODULITH_OUTBOX` without one of
 those therefore stops booting its workers instead of silently publishing
-without the outbox. Each worker starts the retry loop itself.
+without the outbox. Each worker starts the retry loop itself. Create your own
+tables before the start, with your migrations: a `create_all()` in the lifespan
+never runs under `--topology processes`.
 
 **Binding the store from configuration.** Instead of the module-scope
 `outbox.configure()` below, set the outbox database's async SQLAlchemy URL:
@@ -568,6 +570,15 @@ COMMITTED`, also on an engine set to `SERIALIZABLE` or `REPEATABLE READ`. Your
 own sessions, and the publications they save, keep the engine's level. On MySQL
 the engine built from `outbox_url` follows the rules in
 [C. Postgres Broker](#c-postgres-broker-advanced), under **Transactions**.
+
+**A database that stops answering.** On Postgres and MySQL a call of the outbox
+that gets no answer within 60 s fails with `TimeoutError: the database at ... did
+not answer within 62s`, and its connection is dropped. The retry loop logs
+`outbox sweep failed — retrying on the next interval` and goes on, so delivery
+resumes by itself when the database is back. A sweep that was cut off gets twice
+as long the next time, up to ten times, so that a slow sweep of a very large table still
+finishes. Queries of your own sessions have no such limit: set one on your
+engine, for asyncpg `connect_args={"command_timeout": 60}`.
 
 **Replica clocks.** Replicas that share an outbox table must keep their clocks
 within about a second of each other: run NTP or chrony on every host. Unlike
@@ -2445,6 +2456,7 @@ Search this page for the words you see, without the names and numbers in them.
 | `could not determine the application package` | modupy cannot tell which package is yours | run in the directory that holds `pyproject.toml`, and set `package = "myapp"` under `[tool.modulith]` |
 | `the application package '…' failed to import`, `module discovery recorded import failure(s)` | your code raised while it was imported | fix the import the message names |
 | `boundary violations detected with strict_boundaries=True` | `strict_boundaries` is on, and it counts warnings and accepted violations too | `modulith verify --fail-on-warnings` lists them |
+| `Unknown config keys` | `[tool.modulith]` or `configure()` has a key modupy does not know | use one of the names the message lists |
 | `… is ignored: …`, `Did you mean '…'?` | a setting's name is misspelled, was removed, or belongs to another broker | use the name the message gives, or remove the setting |
 | `… cannot be read as written` | a raw `@`, `/`, `?`, `#` or `[` in the user name or password of a URL, or a port that is no number | [percent-encode it](#durable-single-process-outbox-pattern) |
 | `… whose driver … is not installed`, `the outbox needs SQLAlchemy with asyncio support` | the environment lacks an extra | run the `pip install` line the message gives |

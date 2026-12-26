@@ -213,8 +213,10 @@ Both crashed tickets are still waiting: `t-3` in the broker, which the agent
 never acknowledged, and `t-4` in the outbox, whose delivery the crash
 interrupted. Each comes back once its claim expires, after seconds here
 because `pyproject.toml` shortens the outbox's `claim_lease_seconds` and the
-broker's `reclaim_stale_seconds`; both default to a minute. Clear the fault and
-run the desk again:
+broker's `reclaim_stale_seconds`; both default to a minute. The exception is a
+desk that ran until the fifth crash and logged `dead-lettered after 5
+attempt(s)`: run `modulith broker dead-letter --retry-all` first, or `t-3` stays
+where it is. Clear the fault and run the desk again:
 
 ```bash
 export DESK_AGENT_FAULT=

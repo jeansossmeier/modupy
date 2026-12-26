@@ -67,7 +67,7 @@ migrated sqlite:///myapp.db to head
 `migrate` reads configuration only, so it runs before any table exists.
 It migrates `outbox_url` (pass `--url <sqlalchemy url>` for another database, `--schema <name>` on PostgreSQL) and creates `event_publications`, `event_publications_archive` and the database broker's `broker_*` tables.
 Run it again after every modupy upgrade, before the new version starts.
-It never creates your own tables.
+It never creates your own tables: create those with your own migrations, before the start too, and not in the lifespan, which no worker runs under `--topology processes`.
 
 The app's own Alembic can share the database: `alembic revision --autogenerate` leaves modupy's tables alone and logs `Kept modupy's tables: ...`.
 An `autogenerate_plugins` list in the app's `env.py` must keep `"alembic.autogenerate.*"` or name `"alembic.autogenerate.modupy"`, or the revision drops the tables with every undelivered event.

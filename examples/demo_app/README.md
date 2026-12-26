@@ -123,10 +123,12 @@ and it never flushes in between. Under the memory outbox `reserve_stock` runs
 inline while the order's transaction is still open; a flushed order row would
 hold SQLite's write lock and block the listener's own session.
 
-Each service function and listener binds a session, publishes, commits and
-unbinds before it returns. The route therefore answers only after the commit:
-a failed commit is a 500, never a false 200. And each listener checks for its
-row by primary key first, so a redelivered event changes nothing.
+Each service function and listener does its work inside one `transaction()`,
+which commits before the function returns. The route therefore answers only
+after the commit: a failed commit is a 500, never a false 200. And each listener
+checks for its row by primary key first, so a redelivered event changes nothing.
+Two orders with one id that arrive together can both pass that check; the second
+commit then fails on the primary key, and its caller gets the same 409.
 
 ## Stage 2: a durable outbox on SQLite
 
@@ -195,6 +197,7 @@ $ modulith outbox status
 incomplete:    0
 completed:     2
 dead-lettered: 0
+no listener:   0
 ```
 
 ## Stage 2 afterwards: what the outbox kept
@@ -208,6 +211,7 @@ $ modulith outbox status
 incomplete:    0
 completed:     2
 dead-lettered: 0
+no listener:   0
 $ modulith doctor
 modulith doctor — shop (topology single, broker memory, outbox postgres)
 
@@ -264,6 +268,7 @@ $ modulith outbox status
 incomplete:    0
 completed:     4
 dead-lettered: 0
+no listener:   0
 ```
 
 The counts include stage 2's two publications, because both stages share
@@ -282,6 +287,7 @@ $ modulith outbox status
 incomplete:    0
 completed:     4
 dead-lettered: 0
+no listener:   0
 ```
 
 ## Stage 4a: the outbox on Postgres
@@ -302,7 +308,7 @@ export MODULITH_OUTBOX=postgres MODULITH_OUTBOX_URL=postgresql+asyncpg://modulit
 ```bash
 $ python -m shop.schema
 $ modulith migrate
-migrated postgresql+psycopg://modulith:***@localhost:55433/modulith to head
+migrated postgresql+psycopg://***@localhost:55433/modulith to head
 $ uvicorn shop.main:app
 INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
 ```
@@ -318,6 +324,7 @@ $ modulith outbox status
 incomplete:    0
 completed:     2
 dead-lettered: 0
+no listener:   0
 ```
 
 ## Stage 4b: processes over Redis Streams

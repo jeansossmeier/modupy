@@ -138,7 +138,8 @@ wrote 7 module manifest(s) to build/k8s.yaml
 The manifest holds one Deployment per module, and two replicas of `reporting`,
 as `[tool.modulith.workers]` says. It carries no connection strings. Each pod
 reads the broker URL from a `marketplace-broker` Secret and the rest of its
-environment from a `marketplace-env` Secret, and you create both.
+environment from a `marketplace-env` Secret, and you create both. The command
+does not replace a `build/k8s.yaml` that exists: add `--force` to write it again.
 
 ## Run the platform, then extract a service
 
@@ -171,13 +172,13 @@ command returns once that event is delivered.
 
 ```bash
 $ modulith migrate
-migrated postgresql+psycopg://marketplace:***@localhost:55432/marketplace to head
+migrated postgresql+psycopg://***@localhost:55432/marketplace to head
 $ python -m marketplace.schema
 $ python -m marketplace.catalog SKU-MUG "Stoneware mug" 1200 10
 $ modulith doctor
 modulith doctor — marketplace (topology single, broker database, outbox postgres)
 ✓ modules — 8 found: catalog, contracts, inventory, notifications, orders, payments, reporting, shipping
-✓ broker connection — database answers at postgresql+asyncpg://marketplace:***@localhost:55432/marketplace (unused while topology is 'single')
+✓ broker connection — database answers at postgresql+asyncpg://***@localhost:55432/marketplace (unused while topology is 'single')
 ✓ outbox health — 0 incomplete, 1 completed, 0 dead-lettered
 ✓ boundary health — 0 violation(s)
 ✓ listener registration — 17 listener(s) registered, 17 of them declared in a manifest
