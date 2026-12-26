@@ -186,7 +186,7 @@ class Configuration:
     # Keeping them here means the dataclass remains the single source of
     # truth — no scattered globals or hidden config files.
     outbox_options: dict[str, Any] = field(default_factory=dict)
-    # Broker connection settings from the [tool.modulith.broker] subtable
+    # Broker connection settings from the [tool.modulith.broker_options] subtable
     # (url, stream_prefix, max_stream_len). Consumed by the
     # selected broker adapter's registration hook; env vars still override.
     broker_options: dict[str, Any] = field(default_factory=dict)
@@ -316,11 +316,10 @@ def load_configuration(**overrides: Any) -> Configuration:
             )
             _announce_broker_default(
                 "shm",
-                "topology='processes' with no broker configured \u2014 defaulting to "
-                "the durable SHM broker with embedded SQLite (file '%s' in %s, unless "
-                "sqlite_path names another), which reaches this machine only. Set "
-                "[tool.modulith].broker explicitly to silence this warning: 'shm' to "
-                "keep it, 'database' or 'redis-streams' to reach other machines.",
+                "topology='processes' with no broker configured \u2014 using 'shm', which "
+                "keeps events in the SQLite file %s in %s (unless sqlite_path names another) "
+                "on this machine only. Set [tool.modulith].broker to silence this warning: "
+                "'shm' to keep it, 'database' or 'redis-streams' to reach other machines.",
                 DEFAULT_SHM_BROKER_DB_FILENAME,
                 state_dir,
             )
@@ -1798,6 +1797,7 @@ _OTHER_VARIABLES = frozenset(
         "MODULITH_DB_SCHEMA",
         "MODULITH_DB_URL",
         "MODULITH_DEPLOYMENT_TOKEN",
+        "MODULITH_DEV_BANNER",
         "MODULITH_DEV_EVENTS",
         "MODULITH_DEV_WARN_ONLY",
         "MODULITH_EVENT_CONSUMERS",
@@ -1896,7 +1896,7 @@ def unused_settings(cfg: Configuration) -> UnusedSettings:
                     continue
                 reason = f"modupy reads no such variable. Did you mean {variable.upper()!r}?"
         else:
-            hint = _did_you_mean(variable, known, cutoff=_VARIABLE_CUTOFF)
+            hint = _variable_hint(variable, known)
             reason = hint and f"modupy reads no such variable.{hint}"
         if reason:
             notes.append(f"{variable} is ignored: {reason}")
@@ -1911,7 +1911,7 @@ def unknown_subscriptions(cfg: Configuration, modules: Collection[str]) -> list[
         return []
     return [
         f"[tool.modulith.subscriptions] names {name!r}, which is not a module of "
-        f"{cfg.package!r}, so nothing consumes {', '.join(targets)}."
+        f"{cfg.package!r}, so no worker reads its entry ({', '.join(targets)})."
         f"{_did_you_mean(name, modules) or ' Its modules: ' + ', '.join(modules)}"
         for name, targets in sorted(cfg.subscriptions.items())
         if name not in modules
@@ -1973,6 +1973,18 @@ def _did_you_mean(
     names = [*lowered, *(other.lower() for other in others)]
     close = difflib.get_close_matches(name.lower(), names, n=1, cutoff=cutoff)
     return f" Did you mean {lowered[close[0]]!r}?" if close and close[0] in lowered else ""
+
+
+def _variable_hint(variable: str, known: Collection[str]) -> str:
+    """What to write instead of an environment variable nothing reads, or ""."""
+    for name in sorted(known):
+        # A wrong ..._OUTBOX_DSN is closest to ..._OUTBOX and means ..._OUTBOX_URL.
+        longer = sorted(other for other in known if other.startswith(f"{name}_"))
+        if longer and variable.startswith(f"{name}_"):
+            return _did_you_mean(variable, longer, cutoff=_VARIABLE_CUTOFF) or (
+                f" It reads {' and '.join([name, *longer])}."
+            )
+    return _did_you_mean(variable, known, cutoff=_VARIABLE_CUTOFF)
 
 
 def _home_of(key: str, subject: str = "It") -> str:

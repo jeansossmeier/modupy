@@ -109,24 +109,8 @@ class TestManifestDiscovery:
 
         configure(package="fakeapp")
 
-<<<<<<< HEAD
-        # Should succeed: manifest reality matches declaration. An async test
-        # runs on pytest-asyncio's own per-test loop, so this no longer needs
-        # a hand-rolled loop to dodge the get_event_loop() order-dependent
-        # flake (an earlier test's asyncio.run() leaves the thread's loop slot
-        # set to None).
-        bootstrap()
-||||||| 26ac8f8
-        # Should succeed: manifest reality matches declaration. An async test
-        # runs on pytest-asyncio's own per-test loop, so this no longer needs
-        # a hand-rolled loop to dodge the get_event_loop() order-dependent
-        # flake (an earlier test's asyncio.run() leaves the thread's loop slot
-        # set to None).
-        await publish(object())
-=======
         # Should succeed: manifest reality matches declaration.
         bootstrap()
->>>>>>> 081e4a9
 
         # Manifest IS in registry.
         assert "fakeapp.orders" in manifest_module.all_manifests()
