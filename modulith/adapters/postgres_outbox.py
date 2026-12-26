@@ -1649,26 +1649,29 @@ class PostgresPublicationStore:
         pooled = cast(Any, conn.sync_connection).connection
         loop = asyncio.get_running_loop()
         task = cast("asyncio.Task[Any]", asyncio.current_task())
+        cancels = task.cancelling()
         started_at = loop.time()
-        cut_off = False
+        waited: float | None = None
 
         def check() -> None:
-            nonlocal cut_off, timer
+            nonlocal timer, waited
             left = started_at + seconds - loop.time()
-            cut_off = left <= 0 or task.cancelling() > 0
-            if cut_off:
-                self._end_connection(pooled)
-            else:
+            if left > 0 and not task.cancelling():
                 timer = loop.call_later(min(left, _CLOSE_TIMEOUT_S), check)
+                return
+            waited = seconds if left <= 0 else loop.time() - started_at
+            self._end_connection(pooled)
 
         timer = loop.call_later(min(seconds, _CLOSE_TIMEOUT_S), check)
         try:
             yield
         except Exception as exc:
             timer.cancel()
-            if not cut_off:
+            if task.cancelling() > cancels:  # SQLAlchemy raised this in its place
+                raise asyncio.CancelledError from exc
+            if waited is None:
                 raise
-            raise self._no_answer(loop.time() - started_at) from exc
+            raise self._no_answer(waited) from exc
         except BaseException:
             raise  # a cancelled call may still be closing the connection
         timer.cancel()
