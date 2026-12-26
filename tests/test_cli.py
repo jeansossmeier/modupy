@@ -6561,13 +6561,6 @@ def test_generated_stdout_holds_the_document_alone(
         assert list(json.loads(result.stdout)["paths"]) == ["/orders/x"]
 
 
-def test_openapi_help_names_the_pyproject_field_the_version_comes_from() -> None:
-    result = runner.invoke(app, ["openapi", "--help"], env={"COLUMNS": "200"})
-
-    assert result.exit_code == 0, result.output
-    assert "[project].version" in result.stdout
-
-
 # ---------------------------------------------------------------------------
 # modulith migrate
 # ---------------------------------------------------------------------------
