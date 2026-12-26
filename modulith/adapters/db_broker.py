@@ -1167,14 +1167,15 @@ def _create_server_engine(url: Any, pre_ping: bool, **kwargs: Any) -> Any:
     Transactions run at READ COMMITTED. MySQL's and MariaDB's own default,
     REPEATABLE READ, locks the gaps between rows, and the inserts and deletes
     of ordinary publishers and consumers deadlocked there.
+
+    A ``poolclass`` in ``kwargs`` is used in place of modupy's cancel-safe pool.
     """
     from sqlalchemy.ext.asyncio import create_async_engine
 
     if not _is_sqlite_url(url):
         kwargs["isolation_level"] = "READ COMMITTED"
-    engine = create_async_engine(
-        url, poolclass=_checkin_safe_pool(), pool_pre_ping=pre_ping, **kwargs
-    )
+    kwargs.setdefault("poolclass", _checkin_safe_pool())
+    engine = create_async_engine(url, pool_pre_ping=pre_ping, **kwargs)
     dialect: Any = engine.dialect
     if dialect.name in _MYSQL_FAMILY_DIALECTS:
         _install_mysql_isolation_fallback(engine)

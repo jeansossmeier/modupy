@@ -4361,6 +4361,14 @@ def _interrupt_the_close(pool: Any) -> None:
     event.listen(pool, "close", close)
 
 
+async def test_a_server_engine_takes_the_callers_pool_class() -> None:
+    engine = _create_server_engine(
+        "postgresql+asyncpg://user:pass@localhost/db", True, poolclass=NullPool
+    )
+
+    assert isinstance(engine.sync_engine.pool, NullPool)
+
+
 async def test_the_pool_frees_the_slot_when_a_cancel_interrupts_dropping_a_closed_connection(
     tmp_path: Path,
 ) -> None:
