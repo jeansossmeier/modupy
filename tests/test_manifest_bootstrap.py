@@ -113,12 +113,12 @@ class TestManifestBootstrap:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
 
-        await publish(object())  # triggers bootstrap; must not raise
+        bootstrap()  # must not raise
 
         assert verification_log == [("fakeapp.orders", [])]
 
@@ -160,13 +160,13 @@ class TestManifestBootstrap:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
 
         # Must not raise — the sync listener IS registered (as an async wrapper).
-        await publish(object())
+        bootstrap()
 
         # The witness is what separates "verified and matched" from "never
         # verified": both look like a silent publish otherwise.
@@ -236,12 +236,12 @@ class TestManifestBootstrap:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp", verify_manifests=False)
 
-        await publish(object())  # must not raise — verification is disabled
+        bootstrap()  # must not raise — verification is disabled
 
         assert verification_log == [], "verify_manifest must not run at all"
 
@@ -327,7 +327,7 @@ class TestManifestVerifyScope:
                 """,
             },
         )
-        from modulith import publish
+        from modulith import bootstrap
         from modulith.decorators import configure
 
         configure(package="fakeapp")
@@ -335,7 +335,7 @@ class TestManifestVerifyScope:
         # Must NOT raise: bogus deps/tables are out of bootstrap's scope. The
         # witness proves the manifest really was verified rather than skipped —
         # otherwise "out of scope" and "never checked" are the same outcome.
-        await publish(object())
+        bootstrap()
 
         assert verification_log == [("fakeapp.orders", [])]
 

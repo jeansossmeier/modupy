@@ -182,7 +182,7 @@ def test_an_event_imported_for_type_checking_only_is_named_as_the_cause(
     with pytest.raises(TypeError, match="'ship' annotates its event parameter") as error:
         importlib.import_module(f"{pkg}.shipping")
     assert "'OrderCreated'" in str(error.value)
-    assert "outside 'if TYPE_CHECKING:'" in str(error.value)
+    assert "not under 'if TYPE_CHECKING:'" in str(error.value)
 
 
 @pytest.mark.asyncio
