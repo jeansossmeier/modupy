@@ -23,17 +23,11 @@ Install modupy with its command (`pip install 'modupy[fastapi,cli]'`, or `uv add
 package = "myapp"
 ```
 
-<<<<<<< HEAD
-The package must be next to `pyproject.toml` or in `src/` there. `dev` and `run` find a package in `src/` only once the project is installed (`pip install -e .`).
-||||||| 26ac8f8
-The package must import from the project root. In a `src/` layout that is not installed, every command fails the same way until you install the project or run with `PYTHONPATH=src`.
-=======
 No `pyproject.toml`, only a `requirements.txt`? Create one with just this table; add no `[project]` table.
 
 Run `modulith skill install`, so that every assistant working in the repository has this skill, and commit what it writes.
 
-The package must import from the project root. In a `src/` layout that is not installed, every command fails the same way until you install the project or run with `PYTHONPATH=src`.
->>>>>>> 081e4a9
+The package must sit next to `pyproject.toml` or in `src/` there. `dev` and `run` find a package in `src/` only once the project is installed (`pip install -e .`).
 
 ## Step 1: audit
 
@@ -43,19 +37,13 @@ Run it from the project root. It parses the code with `ast` and imports nothing,
 $ modulith audit
 audited <project>/myapp
 readiness score: 0/100
-1 cross-module import pattern(s), 0 shared table(s)
+2 cross-module import pattern(s), 0 shared table(s)
 wrote audit report to MIGRATION.md
 ```
 
-<<<<<<< HEAD
-- Without a path it audits the application package: the one `[tool.modulith] package` names, else the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. A `tests/` directory inside a candidate counts with it; one directly in the audited directory is skipped.
-||||||| 4145127
-- Without a path it audits the application package: the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. `tests/` directories are never analysed.
-=======
-- Without a path it audits the application package: the one `[tool.modulith] package` names, else the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. `tests/` directories are never analysed.
->>>>>>> 26ac8f8
+- Without a path it audits the application package: the one `[tool.modulith] package` names, else the single package under `src/`, else the one top-level package. When choosing, it ignores `tests`, `docs`, `scripts`, `examples`, `migrations`, virtualenvs, hidden and build directories, and script directories without `__init__.py` (`tools/`). The `audited` line names what it chose. Test suites are never analysed.
 - `modulith audit myapp` audits exactly that directory: its subdirectories are the module candidates.
-- It writes the report itself and prints only the summary above. It never replaces a report: the second run exits 1 with `error: MIGRATION.md already exists; pass --force to overwrite it or --output to write the report elsewhere.` Use `--force` to replace it, `--output audit.md` to write elsewhere or `--output -` to print it.
+- It writes the report itself and prints only the summary above. It never replaces a report: the second run exits 1 with `error: MIGRATION.md already exists; pass --force to overwrite it or --output to write it elsewhere.` Use `--force` to replace it, `--output audit.md` to write elsewhere or `--output -` to print it.
 - Also exit 1: `error: no Python packages under ...` (nothing is written), `path does not exist: nosuchdir`, `not a directory: myapp/main.py (pass the directory to audit)`, and an `--output` in a missing directory (`error: could not write audit report to reports/audit.md (...). Create the directory or pass a writable --output path.`).
 
 What `MIGRATION.md` holds, for a layered app with `views/`, `services/` and `models/`:
@@ -77,22 +65,11 @@ Audited root: `myapp`
 
 Application root, not a module: `__init__.py`, `main.py`
 
-<<<<<<< HEAD
-| From | To | Count | Sample |
-| --- | --- | --- | --- |
-| `views` | `services` | 3 | `views/inventory.py` |
-||||||| 4145127
-| From | To | Count | Sample |
-| --- | --- | --- | --- |
-| `myapp` | `views` | 3 | `main.py` |
-| `views` | `services` | 3 | `views/inventory.py` |
-=======
 ## Cross-Module Imports
 ...
 | From | To | Count | Flagged by `verify` | Sample |
 | --- | --- | --- | --- | --- |
 | `views` | `services` | 3 | 0 | `views/inventory.py` |
->>>>>>> 26ac8f8
 
 ## Shared Tables (need ownership decisions)
 ...
@@ -104,16 +81,8 @@ Application root, not a module: `__init__.py`, `main.py`
 How to read it:
 
 - **Proposed modules** are the top-level subdirectories of the audited directory. Here they are layers, not domains: the real modules are `orders`, `payments` and `inventory`, cutting across all three. Propose the domain split to the user; the audit is a starting point, not a verdict.
-<<<<<<< HEAD
-- **Files directly in the audited directory**, such as `main.py`, belong to no module and are not counted: `main.py` may import every module's router.
-- **Cross-module imports** count import statements between candidates. Imports of the contracts package (`[tool.modulith] contracts_module`, default `contracts`) are not counted.
-||||||| 4145127
-- **The row named after the package** (`myapp`) is the files at its root, such as `main.py`. They are not a module, and `main.py` may import every module's router.
-- **Cross-module imports** count import statements between candidates. Imports of the contracts package (`[tool.modulith] contracts_module`, default `contracts`) are not counted.
-=======
 - **Application root** lists the files at the root of the package, such as `main.py`. They are not a module, and `main.py` may import every module's router: their imports are not counted.
 - **Cross-module imports** count import statements between candidates. **Flagged by `verify`** is how many of them import a private name, or a type that lives outside contracts; the others use a public function, which `verify` allows and which still ties the two modules together. Imports of the contracts package (`[tool.modulith] contracts_module`, default `contracts`) are not counted.
->>>>>>> 26ac8f8
 - **Shared tables** are table names written as literals (`Table("orders", ...)`, `__tablename__`, `ForeignKey("orders.id")`) in more than one candidate. Each needs one owning module.
 - **Listener-shaped code** lists files with a function named `on_*`, `handle_*` or `process_*`, or decorated with a name containing `receiver`, `signal`, `listener`, `connect` or `subscribe`.
 - **Readiness score** = listener-shaped files ÷ (cross-module imports + listener-shaped files) × 100, and 100 when there are neither. Shared tables are not in it. Cross-module imports with no listener-shaped files score 0. It gates nothing; use it to compare runs.
@@ -128,7 +97,7 @@ audited <project>/myapp
 readiness score: n/a (no module boundaries to score; see the warning)
 0 cross-module import pattern(s), 0 shared table(s)
 wrote audit report to MIGRATION.md
-warning: no module candidate was found: files directly in the audited directory belong to no module. Run `modulith audit <dir>` on the directory whose subdirectories are your intended modules.
+warning: only one module candidate (`myapp`) was found, so every import stays inside it and there are no boundaries to score. Run `modulith audit <dir>` on the directory whose subdirectories are your intended modules.
 ```
 
 Rerun with the directory the warning asks for, or, for a flat package, decide the modules with the user and move code first (step 2).
@@ -208,24 +177,12 @@ Each entry says what is coupled to what, by which rule:
 
 A cycle has one entry per direction inside it (`"module": "orders", "subject": "payments"`, without a location). So:
 
-<<<<<<< HEAD
-- edits that shift a baselined line up or down still pass;
-- a second identical import in a file that already has one is new and fails: the count is part of the ratchet;
-- moving or renaming the file, renaming a module, or anything that changes the message makes the old entry stop matching, except that an import which now breaks the rule for fewer of its names still matches, such as one 0.13.2 recorded with more of them;
-- a missing baseline file counts as empty, so `--mode=ratchet` reports everything, like strict mode;
-||||||| 4145127
-- edits that shift a baselined line up or down still pass;
-- a second identical import in a file that already has one is new and fails: the count is part of the ratchet;
-- moving or renaming the file, renaming a module, or anything that changes the message makes the old entry stop matching;
-- a missing baseline file counts as empty, so `--mode=ratchet` reports everything, like strict mode;
-=======
 - moving the import, renaming or moving its file, reordering or splitting names, fixing one of several names, and taking a module out of a cycle all pass;
 - another private name or type, the same name in one more file, the same name in another module, and a new direction inside a known cycle are new and fail;
 - renaming a module, or the private name itself, makes the old entry stop matching;
 - a violation from a plugin's rule is recognized by its message, and each occurrence counts;
 - a missing baseline file counts as empty, so `--mode=ratchet` reports everything, like strict mode, and says that the file was not found;
 - a baseline written by modupy 0.13.2 or earlier (a JSON list with `message_hash`) still works, and prints `note: ... was written by an earlier version of modupy`. When the ratchet passes, run `modulith verify --update-baseline` once: until then it also accepts what the older version could not detect, and a violation that replaces a fixed one in the same file;
->>>>>>> 26ac8f8
 - a corrupt file exits 1 with `error: baseline file .modulith-baseline.json is not valid JSON (...)` and a hint to regenerate it. Restore it from git instead: regenerating it on a branch with new violations would bake them in.
 
 ## When the ratchet fails
@@ -318,13 +275,7 @@ async def on_order_created(event: OrderCreated) -> None:
 from myapp.inventory import handlers as handlers  # registers the listener
 ```
 
-<<<<<<< HEAD
-Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith verify --update-baseline` (rule 2 or 3 above). Without the import in `inventory/__init__.py` the listener never registers (`modulith doctor` names its file), so a test must prove the stock is reserved; the [recipes.md](recipes.md) flow tests show how. `modulith doctor`'s process-split readiness rises as calls become events.
-||||||| 4145127
-Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith verify --update-baseline` (rule 2 or 3 above). Without the import in `inventory/__init__.py` the listener never registers and nothing reports it, so a test must prove the stock is reserved; the [recipes.md](recipes.md) flow tests show how. `modulith doctor`'s process-split readiness rises as calls become events.
-=======
 Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith verify --update-baseline` (rule 2 or 3 above). Without the import in `inventory/__init__.py` the listener never registers and `verify` reports `listener-not-imported`. A test must still prove the stock is reserved; the [recipes.md](recipes.md) flow tests show how. Leave the existing tests and `conftest.py` as they are: importing the app at the top works beside flow tests that import it inside the test function. `modulith doctor`'s process-split readiness rises as calls become events.
->>>>>>> 26ac8f8
 
 - In one process `publish()` waits for every listener and re-raises the first failure, as the direct call did.
 - A sync view cannot `await`; it calls `publish_sync(event)` from `modulith`.
@@ -339,7 +290,7 @@ Then run the existing tests, `modulith verify --mode=ratchet`, and `modulith ver
 
 | The move | Why it is wrong | The right move |
 |---|---|---|
-| `modulith init` in the repository | With your package's name it refuses (`error: myapp already exists; init never overwrites it`); any other name writes the sample project, `./shop/pyproject.toml` with `./shop/shop/`, or with `.` a `pyproject.toml`, `shop/` and `tests/` among your files | Delete only what it wrote: the `created` list it printed, and the skill directories its `installed the modupy skill in` lines name; follow this file |
+| `modulith init` in the repository | With your package's name it refuses (`error: myapp already exists; ...`); any other name writes the sample project, `./shop/pyproject.toml` with `./shop/shop/`, or with `.` a `pyproject.toml`, `shop/` and `tests/` among your files | Delete only what it wrote: the `created` list it printed, and the skill directories its `installed the modupy skill in` lines name; follow this file |
 | Running `modulith verify --update-baseline` to make your change pass | It records your new violation as accepted, and CI stops reporting it | Fix the code; re-baseline only after rule 2 or 3 of the ratchet section |
 | Moving every directory and converting calls in one change | A broken test cannot be traced to one move, and the baseline churns | One domain per change; files first, logic later |
 | Generating the baseline before moving files | Every moved file's violations come back as new | Move into modules first, then make the baseline |

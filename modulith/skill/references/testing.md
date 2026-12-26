@@ -21,7 +21,7 @@ Read this when:
 - [Markers and the ini option](#markers-and-the-ini-option)
 - [Mistakes that look right](#mistakes-that-look-right)
 
-Every example below ran green in a project laid out as `myapp/orders`, `myapp/payments`, `myapp/inventory` and `myapp/contracts/events.py` (with `OrderCreated` and `PaymentReceived`), where `create_order()` publishes `OrderCreated`, `payments.charge` answers with `PaymentReceived`, and `orders.on_payment` marks the order fulfilled.
+Every example below ran green in a project laid out as `myapp/orders`, `myapp/payments`, `myapp/inventory` and `myapp/contracts/events.py` (with `OrderCreated` and `PaymentReceived`), where `create_order()` publishes `OrderCreated`, `payments.charge` answers with `PaymentReceived`, and `orders.on_payment` marks the order fulfilled. A block that lacks an import uses the one of an earlier block.
 
 ## Setup
 
@@ -54,42 +54,12 @@ From the root of a monorepo, `pytest services/shop` works too: the tests read `[
 
 Where a test imports your app decides which copy of it the test gets:
 
-<<<<<<< HEAD
-- **Import your app inside the test function**, or in a fixture that requests `modulith_app`. A test file that does `from myapp.orders import create_order` at the top registers `orders.on_payment` at collection; the fixture's reset then drops that registration, the cached module is never imported again, and `is_fulfilled("ord-1")` stays `False`.
-- **A fixture that imports your app must request `modulith_app`.** Otherwise it can run before the reset (it does when the test lists it before `scenario` or `modulith_app`), its import registers the listeners, the reset drops them, and the expected event never arrives.
-- **A `conftest.py` that imports your SQLAlchemy `Base` or `engine` at the top breaks the second test.** `myapp/db.py` stays loaded, `myapp.orders.models` is imported again, and SQLAlchemy refuses the second declaration: `Table 'orders' is already defined for this MetaData instance`. `modulith_app` gives a `RuntimeWarning` naming both modules when it sees this. Import `Base` and the models inside the tests, or in a fixture that requests `modulith_app`:
-
-  ```python
-  from collections.abc import Iterator
-
-  import pytest
-  from modulith.testing import ModulithTestApp
-
-
-  @pytest.fixture
-  def tables(modulith_app: ModulithTestApp) -> Iterator[None]:
-      from myapp.db import Base, engine
-      from myapp.orders import models  # declares the tables on Base
-
-      Base.metadata.create_all(engine)
-      yield
-      Base.metadata.drop_all(engine)
-  ```
-- **Each test starts with fresh module state**, so in-memory counters and dicts restart (`ord-1` in every test). Without the fixture they carry over: two tests that each call `create_order` get `ord-1` and `ord-2`.
-- Modules of other packages (SQLAlchemy, pydantic, modupy itself) are never removed.
-||||||| 4145127
-- **Import your app inside the test function**, or in a fixture that requests `modulith_app`. A test file that does `from myapp.orders import create_order` at the top registers `orders.on_payment` at collection; the fixture's reset then drops that registration, the cached module is never imported again, and `is_fulfilled("ord-1")` stays `False`.
-- **A fixture that imports your app must request `modulith_app`.** Otherwise it can run before the reset (it does when the test lists it before `scenario` or `modulith_app`), its import registers the listeners, the reset drops them, and the expected event never arrives.
-- **Each test starts with fresh module state**, so in-memory counters and dicts restart (`ord-1` in every test). Without the fixture they carry over: two tests that each call `create_order` get `ord-1` and `ord-2`.
-- Modules of other packages (SQLAlchemy, pydantic, modupy itself) are never removed.
-=======
 - **Inside the test function, or in a fixture that requests `modulith_app`: a fresh copy.** In-memory counters and dicts restart (`ord-1` in every test), and environment variables read at import are read again. Write new tests this way.
 - **At the top of the test file, or of the file that defines one of its fixtures: the loaded copy**, listeners included. Such tests share its in-memory state, as without modupy: two that each call `create_order` get `ord-1` and `ord-2`. The ordinary `from myapp.main import app` with `client = TestClient(app)` at the top works beside tests of the first kind, in any order.
 - **What `conftest.py` imports at its top, in `pytest_configure` or in `pytest_sessionstart`: also the loaded copy**, unless it leads to a listener. So `from myapp.settings import settings` with `settings.database_url = "sqlite:///test.db"` in `conftest.py` counts in every test. A change to the app object itself does not, because the app has listeners: put `app.dependency_overrides[...] = ...` in a fixture that the test uses.
 - With the loaded copy, `configure()` values and an `outbox.configure()` store that your modules set at import do not apply in a `modulith_app` or `scenario` test. `[tool.modulith]` and environment variables do.
 - Your app is the application package and the files that import it, such as a root-level `main.py` or `tests/factories.py`. Modules of other packages (SQLAlchemy, pydantic, modupy itself) are never loaded twice.
 - Some code cannot run twice in one process. With SQLModel tables, every test gets the loaded copy. For a Prometheus metric (`Duplicated timeseries`), import the app at the top of the test file or in `conftest.py`.
->>>>>>> 26ac8f8
 
 ## Scenario: trigger, then expect
 
@@ -98,7 +68,6 @@ from modulith.testing import ModulithTestApp, Scenario
 
 
 def test_creating_an_order_charges_it(scenario: Scenario, modulith_app: ModulithTestApp) -> None:
-    # Import app code inside the test: each test gets a fresh copy of your modules.
     from myapp.contracts.events import OrderCreated, PaymentReceived
     from myapp.orders import create_order
 
@@ -133,19 +102,6 @@ def test_a_payment_fulfils_the_order(scenario: Scenario) -> None:
 | `.matching(predicate)` | optional: the event must also satisfy `predicate` |
 | `.within(seconds)` | required: fires the trigger, then waits for a matching event published after it; returns that event. One budget covers both; the time modupy needs to start is not counted |
 
-<<<<<<< HEAD
-- On a miss, the `AssertionError` says what was published instead, and names the modules whose listeners are missing because something imported them before the test:
-
-  ```text
-  AssertionError: expected event PaymentReceived not seen within 2s; published instead:
-    OrderCreated(order_id='ord-1')
-  The listeners in myapp.payments are not registered: a module imported before the test loses them. Import application code inside the test, not at the top of the test file or conftest.py: each test gets a fresh copy of your modules.
-  ```
-
-  An event listed with `which matching() rejected` had the right type and failed your predicate. `nothing was published` means the trigger never reached its `publish()`.
-||||||| 4145127
-- On a miss: `AssertionError: expected event PaymentReceived not seen within 2s`.
-=======
 - **Read the whole failure**: it names the likely cause, the events published, and what became of each in every listener:
 
   ```text
@@ -160,7 +116,6 @@ def test_a_payment_fulfils_the_order(scenario: Scenario) -> None:
   ```
 
 - **Several steps**: after `.within()`, start the next chain on the same `scenario`. It takes nothing over from the last one. A chain without a trigger, `scenario.expect_event(PaymentReceived).within(seconds=2)`, looks at what the last trigger published.
->>>>>>> 26ac8f8
 - An exception from the trigger or from a listener is raised as is, never turned into that `AssertionError`.
 - `within()` without `expect_event` raises `ValueError: call expect_event(...) before within(...)`; without any trigger so far, `ValueError: call publish(...) or call(...) before within(...)`.
 - The trigger runs only inside `within()`. A test that leaves `within()` off fails with `The scenario never ran`.
@@ -292,14 +247,7 @@ def database(
 ) -> Path:
     path = tmp_path / "myapp.db"
     monkeypatch.setenv("MODULITH_OUTBOX_URL", f"sqlite+aiosqlite:///{path}")
-<<<<<<< HEAD
-    # Creates only modupy's tables: create your own here too.
-    result = CliRunner().invoke(cli, ["migrate"])
-||||||| 4145127
-    result = CliRunner().invoke(cli, ["migrate"])  # creates the outbox tables
-=======
     result = CliRunner().invoke(cli, ["migrate"])  # creates the outbox tables, not your own
->>>>>>> 26ac8f8
     assert result.exit_code == 0, result.output
     return path
 
@@ -346,7 +294,7 @@ def test_payment_logic_without_the_outbox(scenario: Scenario) -> None:
   ```
 
 - The app's own engine must read the same variable at import (`os.environ.get("MODULITH_OUTBOX_URL", ...)`); the per-test re-import picks up the `monkeypatch` value.
-- `scenario.call(create_order, "alice")...within(seconds=5)` also works with the `database` fixture; give it a few seconds.
+- `scenario.call(create_order, "alice")...within(seconds=5)` also works with the `database` fixture. It returns at the `publish()`, before that transaction commits, so poll with `eventually` for what the event leads to. A test that ends at `within()` can log `lost 1 outbox publication(s) ...`: it left the commit unfinished.
 - Pointed at a database that was never migrated, an outbox test fails with `sqlite3.OperationalError: no such table: event_publications`. Without the fixture, it uses `outbox_url` from `pyproject.toml`, which may be your development database.
 - `from modulith.cli import app` needs `modupy[cli]`.
 - In a `modulith_app` or `scenario` test, modupy closes each connection it opens to `outbox_url` after use, so none outlives the test. `pool_size` and `max_overflow` have no effect there.
@@ -395,15 +343,9 @@ Inside the block, the other modules of the package are unloaded, each name in `m
 
 ## Markers and the ini option
 
-<<<<<<< HEAD
-- `@pytest.mark.modulith_isolated`: runs the test in a fresh `python -m pytest` subprocess (it sees `MODULITH_ISOLATED_SUBPROCESS=1`), for import-time state that a re-import cannot reset. The subprocess uses the options, rootdir, `conftest.py` files and ini file of the run, also in a monorepo member that has its own.
-||||||| 4145127
-- `@pytest.mark.modulith_isolated`: runs the test in a fresh `python -m pytest` subprocess (it sees `MODULITH_ISOLATED_SUBPROCESS=1`), for import-time state that a re-import cannot reset.
-=======
-- `@pytest.mark.modulith_isolated`: runs the test in a fresh `python -m pytest` subprocess (it sees `MODULITH_ISOLATED_SUBPROCESS=1`), for import-time state that a re-import cannot reset. It gets the options of the whole run, from `addopts`, `PYTEST_ADDOPTS` and the command line.
+- `@pytest.mark.modulith_isolated`: runs the test in a fresh `python -m pytest` subprocess (it sees `MODULITH_ISOLATED_SUBPROCESS=1`), for import-time state that a re-import cannot reset. It runs in the directory where you started pytest, with the options of the whole run, from `addopts`, `PYTEST_ADDOPTS` and the command line.
 - **Debugging an isolated test**: run pytest with `-s` for a `breakpoint()`, or with `--pdb`. The subprocess then uses your terminal, without a time limit. Without `-s`, a `breakpoint()` fails the test at once.
 - **Coverage of an isolated test**: none. Code that only isolated tests reach counts as not covered.
->>>>>>> 26ac8f8
 - `modulith_isolated_timeout` (ini option, seconds, default `300`): the subprocess limit. Past it: `AssertionError: isolated subprocess for <test id> timed out after 1.0s (tune via the modulith_isolated_timeout ini option)`.
 - `@pytest.mark.modulith_no_outbox`: no outbox store is bound in this test, so events dispatch in memory and the outbox tables are not needed.
 
@@ -411,20 +353,9 @@ Inside the block, the other modules of the package are unloaded, each name in `m
 
 | Looks right | Why it is wrong | Do this |
 |---|---|---|
-<<<<<<< HEAD
-| `from myapp.orders import create_order` at the top of the test file | registers listeners before the fixture's reset; they never run | import inside the test function |
-| `await publish(OrderCreated(...))` or `scenario.publish(...)` with `package` unset | the test module becomes the application package | `package = "myapp"` under `[tool.modulith]` |
-| `from myapp.db import Base` at the top of `conftest.py` | the models are imported again in every test and declare their tables twice on the same `Base` | import it in a fixture that requests `modulith_app` |
-| A fixture that imports `myapp` and does not request `modulith_app` | it can run before the reset and register listeners that are then dropped | `def my_fixture(modulith_app, ...)` |
-||||||| 4145127
-| `from myapp.orders import create_order` at the top of the test file | registers listeners before the fixture's reset; they never run | import inside the test function |
-| `await publish(OrderCreated(...))` or `scenario.publish(...)` with `package` unset | the test module becomes the application package | `package = "myapp"` under `[tool.modulith]` |
-| A fixture that imports `myapp` and does not request `modulith_app` | it can run before the reset and register listeners that are then dropped | `def my_fixture(modulith_app, ...)` |
-=======
 | `from myapp.orders import create_order` at the top of a file whose tests expect `ord-1` | the tests share the modules, so the second one gets `ord-2` | import inside the test function |
 | Leaving `package` unset when the import package is not `[project] name` | a test that publishes can become the application package | `package = "myapp"` under `[tool.modulith]` |
 | A fixture that imports `myapp` and does not request `modulith_app` | when it runs first, the test gets the loaded copy with its in-memory state | `def my_fixture(modulith_app, ...)` |
->>>>>>> 26ac8f8
 | `pytest_plugins = ["modulith.testing"]` in `conftest.py` | the plugin is already registered; pytest refuses to start | nothing; it loads by itself |
 | `assert modulith_app.published_events == [OrderCreated(...), PaymentReceived(...)]` | nested events are recorded first in memory, last with the outbox | `published_events_of_type(...)` or `in` |
 | `TestClient(app)` for an app whose lifespan starts the outbox | the lifespan only runs inside `with` | `with TestClient(app) as client:` |

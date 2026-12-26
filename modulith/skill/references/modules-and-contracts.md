@@ -35,16 +35,8 @@ myproject/
 ## How modupy finds the package and its modules
 
 - **The package.** CLI commands use `MODULITH_PACKAGE`, else `[tool.modulith] package`, else `[project] name` from the nearest `pyproject.toml` at or above the current directory, with `-` turned into `_`. The CLI puts that `pyproject.toml`'s directory on the import path, so run commands from the project. When the import package is not `[project] name`, set `[tool.modulith] package = "myapp"`.
-<<<<<<< HEAD
-- **The package at runtime.** The app and tests read `MODULITH_PACKAGE` and `[tool.modulith] package` too, but without them they take the top-level package of the code that calls the first `publish()`, and only then `[project] name`. A test that publishes from its own body (`scenario.publish(...)`, `publish_sync(...)`, `await publish(...)`) is then taken for the package: no module is discovered, and only modules the test imported have listeners. Set `[tool.modulith] package = "myapp"` in every project.
-- **The modules.** Every directory directly under the package that has an `__init__.py` and a name not starting with `_`. These are not modules: plain files (`main.py`, `db.py`), `_`-prefixed packages, a package named `tests` or `test`, nested packages (they belong to their parent module), and a directory without `__init__.py`, which is skipped with no message. A `tests` or `test` package that holds a `_manifest.py`, a `@listener` or an `APIRouter` logs one WARNING: if it is a module, rename it.
-||||||| 4145127
-- **The package at runtime.** The app and tests read `MODULITH_PACKAGE` and `[tool.modulith] package` too, but without them they take the top-level package of the code that calls the first `publish()`, and only then `[project] name`. A test that publishes from its own body (`scenario.publish(...)`, `publish_sync(...)`, `await publish(...)`) is then taken for the package: no module is discovered, and only modules the test imported have listeners. Set `[tool.modulith] package = "myapp"` in every project.
-- **The modules.** Every directory directly under the package that has an `__init__.py` and a name not starting with `_`. These are not modules: plain files (`main.py`, `db.py`), `_`-prefixed packages, nested packages (they belong to their parent module), and a directory without `__init__.py`, which is skipped with no message.
-=======
 - **The package at runtime.** The app and tests read `MODULITH_PACKAGE` and `[tool.modulith] package` too. Without them they take the package of the code that calls the first `publish()`, else `[project] name` when that package can be imported, else the package of the first listener or of the published event ([configuration.md](configuration.md#how-the-application-package-is-found)). Set `[tool.modulith] package = "myapp"` in every project, so nothing is guessed.
-- **The modules.** Every directory directly under the package that has an `__init__.py` and a name not starting with `_`. These are not modules: plain files (`main.py`, `db.py`), `_`-prefixed packages, nested packages (they belong to their parent module), and a directory without `__init__.py`, which is skipped with no message.
->>>>>>> 26ac8f8
+- **The modules.** Every directory directly under the package that has an `__init__.py` and a name not starting with `_`. These are not modules: plain files (`main.py`, `db.py`), `_`-prefixed packages, nested packages (they belong to their parent module), a `tests` or `test` package of pytest files, and a directory without `__init__.py`, which `modulith verify` reports as `missing-init`.
 - **When.** At the first `publish()` or an explicit `modulith.bootstrap()`, modupy imports each module's `__init__.py`, then its `_manifest.py` when present. It imports no other file.
 
 Check what was found:
@@ -103,10 +95,10 @@ class OrderCreated:
     order_id: str
 ```
 
-- Keep fields plain data. With the outbox or a broker the event is stored as JSON and each field is read back by its annotation: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, enums, nested dataclasses, and lists, tuples, sets or dicts of these round-trip (`Sequence[Line]` and `Mapping[str, Decimal]` too). A live object (a session, an ORM row) works in one process and then fails with `TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form.`
+- Keep fields plain data. With the outbox or a broker the event is stored as JSON and each field is read back by its annotation: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, enums, nested dataclasses, and lists, tuples, sets or dicts of these round-trip (`Sequence[Line]` and `Mapping[str, Decimal]` too). A live object (a session, an ORM row) works in one process and then fails with `TypeError: cannot JSON-serialize myapp.contracts.events.OrderCreated.customer: a Customer has no JSON form.`
 - Annotate every field with the exact type it holds, and import that type normally, not under `if TYPE_CHECKING:`. A `datetime` under `Any`, in a bare `dict`, or behind a name that does not resolve at runtime reaches listeners as a `str`; a `modulith.serializers` WARNING names the field.
 - An event is a contract with every listener. Once events are stored (outbox, broker), add a field only with a default: a stored event that lacks a field without a default fails to load with `TypeError`. An older version that reads a newer event ignores the fields it does not declare and logs a WARNING, so such an addition is also safe during a rolling deploy and after a rollback. That holds for the event's own fields; a new field on a nested dataclass still fails in the older version.
-- Publish an instance of the event class. `publish()` raises `TypeError: publish() needs an event instance, got ...` for the class itself, `None`, or a dict no listener takes, and logs one warning for an object of another class (an ORM row, a request body) that nothing listens to.
+- Publish an instance of the event class. `publish()` raises `TypeError: publish() needs an event instance, got ...` for the class itself, `None`, or a dict or other builtin no listener takes, and logs one warning for an object of another class (an ORM row, a request body) that nothing listens to.
 - Define the class at the top level of a module. One defined inside a function works in one process and raises `TypeError: cannot JSON-serialize ...: the class is defined inside a function` once it has to be stored or sent.
 - An event only one module uses may live in that module. Move it to contracts when a second module needs it.
 
@@ -142,18 +134,9 @@ async def charge(event: OrderCreated) -> None:
 
 Listener rules:
 
-<<<<<<< HEAD
-- **The event type is the first parameter's annotation**, a class defined at module scope. Without it the module fails to import: `TypeError: @listener 'untyped' must annotate its event parameter so modulith knows which event type to route.` So does an event imported only under `if TYPE_CHECKING:`.
-- **The decorator is a bare `@listener`, and the event is the listener's only required parameter.** `@listener(OrderCreated)`, `async def charge(event: OrderCreated, db: Session)` and a listener with a `yield` are each a `TypeError` at import. Give other parameters a default, or create what they hold inside the listener.
-- **A listener registers when its file is imported, and modupy imports only `__init__.py`** (and `_manifest.py`). A listener in `handlers.py` needs `from myapp.orders import handlers as handlers` in the module's `__init__.py`. Without it the listener never runs: `modulith verify` passes and `publish()` raises nothing, and only `modulith doctor` (and single-process `modulith dev`, at startup) names the file. If `handlers.py` imports from its own package, put that import at the bottom of `__init__.py` with `# noqa: E402`.
-||||||| 4145127
-- **The event type is the first parameter's annotation**, a class defined at module scope. Without it the module fails to import: `TypeError: @listener 'untyped' must annotate its event parameter so modulith knows which event type to route.`
-- **A listener registers when its file is imported, and modupy imports only `__init__.py`** (and `_manifest.py`). A listener in `handlers.py` needs `from myapp.orders import handlers as handlers` in the module's `__init__.py`. Without it the listener never runs and nothing reports it: `modulith verify` passes and `publish()` raises nothing. If `handlers.py` imports from its own package, put that import at the bottom of `__init__.py` with `# noqa: E402`.
-=======
 - **The event type is the first parameter's annotation**, a class defined at module scope. Without it the module fails to import: `TypeError: @listener 'untyped' must annotate its event parameter so modulith knows which event type to route.`
 - **modupy calls a listener with the event and nothing else.** A second required parameter (`session`, `repo`) is a `TypeError` at import, and so are `@listener(OrderCreated)`, `event: Any`, `event: A | B`, a `yield` in the body, `@listener` on a method in a class body, and an event imported only under `if TYPE_CHECKING:`. Each message says what to write. Obtain what a listener needs inside it, write one listener per event type, and register a method on an instance: `listener(Handlers().on_order)`.
 - **A listener registers when its file is imported, and modupy imports only `__init__.py`** (and `_manifest.py`). A listener in `handlers.py` needs `from myapp.orders import handlers as handlers` in the module's `__init__.py`. Without it the listener never runs and `publish()` raises nothing; `modulith verify` reports it as `listener-not-imported`. If `handlers.py` imports from its own package, put that import at the bottom of `__init__.py` with `# noqa: E402`.
->>>>>>> 26ac8f8
 - **Dispatch is by exact class.** A listener annotated with a base class does not receive subclass events.
 - **`async def` is preferred.** A plain `def` listener is accepted and runs on a worker thread.
 - **`@listener(timeout=30)`** bounds one call of an `async def` listener, in seconds. Past it the listener is cancelled and fails with `modulith.ListenerTimeoutError` (`listener slow_check did not finish within 0.05s`). Cancellation lands at the next `await`; work handed to a thread keeps running. On a plain `def` listener it is a `TypeError` at import.
@@ -230,14 +213,8 @@ declare_module(
 
 - `publishes` names must exist in the module package's namespace, so `__init__.py` imports each event it publishes.
 - `declared_dependencies` omitted leaves the dependency rule off. `[]` means "imports no other module". Entries are module names (`"shipping"`); `contracts` is always allowed.
-<<<<<<< HEAD
-- A mismatch stops every command and the app's start: `error: Manifest verification failed:` followed by `[myapp.orders] event type 'OrderRefunded' declared in myapp.orders but not defined in package namespace (...)` (plus `Did you mean 'OrderRefund'?` when the package has a class with a close name) or `[myapp.orders] listener on_payment (file:line) declared in myapp.orders but not registered against the event bus — module may have failed to import`. Fix the manifest or the code so they agree.
-||||||| 4145127
-- A mismatch stops every command and the app's start: `error: Manifest verification failed:` followed by `[myapp.orders] event type 'OrderRefunded' declared in myapp.orders but not defined in package namespace (...)` or `[myapp.orders] listener on_payment (file:line) declared in myapp.orders but not registered against the event bus — module may have failed to import`. Fix the manifest or the code so they agree.
-=======
 - A mismatch stops every command and the app's start: `error: Manifest verification failed:` followed by `[myapp.orders] event type 'OrderRefunded' declared in myapp.orders but not defined in package namespace (...)` or `[myapp.orders] listener on_payment (file:line) declared in myapp.orders but not registered against the event bus: is it decorated with @listener?`. Fix the manifest or the code so they agree.
 - Every field takes a list of names as strings, except `listeners`, which takes the functions. A lone string (`owns_tables=("orders")`, without the comma) or an event class is read as that one name and logged: `WARNING [myapp.orders] declare_module() takes owns_tables as a list of names, got 'orders': write owns_tables=['orders']`.
->>>>>>> 26ac8f8
 - Call `declare_module` once per module. `modulith info` shows `[manifest]` beside the module.
 
 ## The boundary rules

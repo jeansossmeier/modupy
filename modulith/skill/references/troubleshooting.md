@@ -27,8 +27,7 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 | Routes answer without a login | [A login check stopped guarding routes](#a-login-check-stopped-guarding-routes) |
 | `TypeError: cannot JSON-serialize ...` | [An event will not serialize](#an-event-will-not-serialize) |
 | `database is locked` | ["database is locked" on SQLite](#database-is-locked-on-sqlite) |
-| `outbox_url is set, but SQLAlchemy is not installed` | install `modupy[postgres]`, or `modupy[database]` for MySQL and SQLite |
-| `no broker adapter is registered for broker='...'` | use the broker name the message suggests, or install the plugin that registers it |
+| `nothing installed delivers broker = '...'` | use the broker name the message suggests, or install the plugin that provides it |
 | Dead letters pile up | [A dead-letter pile](#a-dead-letter-pile) |
 | `broker group ... is not derived by any module` | [A retired module's consumer group](#a-retired-modules-consumer-group) |
 | `modulith outbox ...` says `no outbox store:` | [Outbox commands find no store](#outbox-commands-find-no-store) |
@@ -38,34 +37,13 @@ The same three facts appear in the startup log as `discovered 4 module(s): contr
 
 Start `modulith dev myapp.main:app`, repeat the request and read the `event:` line it prints ([cli.md](cli.md#modulith-dev)). No line: nothing was published. `nobody listens`: causes 1 to 3. `FAILED`: the listener ran and raised at the line it names. Otherwise work down the list; stop at the first cause that matches.
 
-1. **The file holding the `@listener` is never imported.** A module's `__init__.py` must import it; discovery imports only the package itself. `modulith doctor` names such a file, and so does single-process `modulith dev` at startup:
+1. **The file holding the `@listener` is never imported.** A module's `__init__.py` must import it; discovery imports only the package itself.
 
-<<<<<<< HEAD
-   ```text
-   ⚠ listener registration — 1 file(s) with a listener that never runs
-       myapp/payments/handlers.py defines a @listener, but nothing imports the file, so the listener never runs: add `from myapp.payments import handlers as handlers` at the bottom of the __init__.py of myapp.payments
-||||||| 4145127
-   ```bash
-   python -c "import sys, myapp.payments; print('myapp.payments.handlers' in sys.modules)"
-=======
    ```bash
    modulith events OrderCreated
->>>>>>> 26ac8f8
    ```
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-   Add `from myapp.payments import handlers as handlers  # noqa: E402` at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
-||||||| 4145127
-   `False` means nothing imports `handlers.py`. Add `from myapp.payments import handlers as handlers  # noqa: E402` at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
-=======
-   `✗ to  payments ... never runs: nothing imports this file` is this cause, and the `fix:` line below it is the import to add. It goes at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
->>>>>>> 26ac8f8
-||||||| 26ac8f8
-   `✗ to  payments ... never runs: nothing imports this file` is this cause, and the `fix:` line below it is the import to add. It goes at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
-=======
    `✗ to    payments   charge ... never runs: nothing imports this file` is this cause, and the `fix:` line below it is the import to add. It goes at the bottom of `myapp/payments/__init__.py`; at the top it fails with a circular import when `handlers.py` imports from its own package.
->>>>>>> 081e4a9
 2. **The module is not discovered.** See the next section.
 3. **The listener is annotated with a different class than the one published.** Events are matched by the exact class. A second `OrderCreated` defined inside `payments` is another class. Import the one from `myapp.contracts.events` on both sides. `modulith events` lists both, and says `... is another class of that name, not this one`. When the value published is no event at all (an ORM row, a request body), the log has `publish() got an instance of ..., which is not an event class and has no listener`.
 4. **The publish was thrown away with its transaction** (outbox on). Look for `discarded N outbox publication(s) of myapp.contracts.events.OrderCreated: the bound session's transaction ended without committing` in the log. Publish before the final commit ([outbox.md](outbox.md)).
@@ -77,13 +55,7 @@ Start `modulith dev myapp.main:app`, repeat the request and read the `event:` li
    modulith outbox dead-letter
    ```
 
-<<<<<<< HEAD
-6. **Under the process topology, the publishing module also listens to that event.** The event then stays in the publisher's worker. Startup usually warns: `an event stays in the worker of the module that publishes it when that module also listens to it`. Mark the event `@externalized` ([processes-and-brokers.md](processes-and-brokers.md)).
-||||||| 4145127
-6. **Under the process topology, the publishing module also listens to that event.** The event then stays in the publisher's worker and nothing warns. Mark the event `@externalized` ([processes-and-brokers.md](processes-and-brokers.md)).
-=======
 6. **Under the process topology, the event has no JSON form and the publishing module listens to it too.** It then stays in the publisher's worker, which logs `cannot be sent to the broker` once. Give it plain fields ([processes-and-brokers.md](processes-and-brokers.md)).
->>>>>>> 26ac8f8
 7. **Under the process topology, the listener's worker is down, or the delivery failed five times.** Read the supervisor's output for `[payments]` lines, then:
 
    ```bash
@@ -104,7 +76,7 @@ $ modulith info
     ...
 ```
 
-A module is a **direct subpackage** of the application package. It is skipped, silently except for the last case, when:
+A module is a **direct subpackage** of the application package. It is skipped, silently, when:
 
 | The directory | Fix |
 |---|---|
@@ -112,7 +84,7 @@ A module is a **direct subpackage** of the application package. It is skipped, s
 | has a name starting with `_` | rename it; a leading underscore means private |
 | is a single file, `myapp/shipping.py` | make it a package: `myapp/shipping/__init__.py` |
 | is nested deeper, `myapp/domain/shipping/` | move it directly under `myapp/` |
-| is named `test` or `tests`; one that holds a `_manifest.py`, a `@listener` or an `APIRouter` logs a WARNING | give it another name |
+| is a `test` or `tests` package of pytest files | give a module another name |
 
 Also check:
 
@@ -124,16 +96,10 @@ A module that is found but fails to import stops every command with:
 
 ```text
 error: module discovery recorded import failure(s):
-<<<<<<< HEAD
-  - module 'myapp.orders' failed to import: ModuleNotFoundError: No module named 'stripe' (/work/myapp/orders/billing.py:3)
-||||||| 4145127
-  - module 'myapp.orders' failed to import: ModuleNotFoundError("No module named 'stripe'")
-=======
-  - module 'myapp.orders' failed to import: ModuleNotFoundError: No module named 'stripe'
->>>>>>> 26ac8f8
+  - module 'myapp.orders' failed to import: ModuleNotFoundError: No module named 'stripe' (/srv/myapp/myapp/orders/billing.py:3)
 ```
 
-Fix the import at that file and line; the traceback, from your first file on, is printed above the message.
+Fix the import at that file and line; the traceback is printed above the message.
 
 ## A CLI command cannot import the app
 
@@ -142,22 +108,13 @@ Every command except `init`, `add module`, `skill install`, `audit` and `migrate
 | Message | Cause | Fix |
 |---|---|---|
 | `error: the application package 'my_shop' failed to import (ModuleNotFoundError: No module named 'my_shop').` | the project name is not the import package | `[tool.modulith] package = "shop"` |
-| the same, with the right package name | the package is not next to `pyproject.toml` or in `src/` there, or the command is `dev` or `run` and it is in `src/` | `pip install -e .` |
-| `error: 'myapp' here is the project folder <path>, not the package inside it. Run this from <path>.` | you are one folder above the project | `cd` into it |
-| `error: a module called sys.exit() when imported: SystemExit: 0 (<file>:<line>)` | that line ends the process, as a script's `main()` call or `argparse` at module level does | put it under `if __name__ == "__main__":` |
+| the same, with the right package name | the package is not next to `pyproject.toml` or in `src/` there; or it is in `src/` and the command is `dev` or `run`; or `MODULITH_PACKAGE` is set and you are outside the project | `pip install -e .`, or run from the project root |
+| `error: there is no module 'myapp.main' here: <path> is a project directory, not the package 'myapp' inside it.` | you are one directory above the project | `cd` into it |
+| `module 'myapp.orders' failed to import: SystemExit(0): it calls sys.exit() when it is imported (<file>:<line>)` | that line ends the process, as a script's `main()` call or `argparse` at module level does | put it under `if __name__ == "__main__":` |
 | the same, naming a package you do not know | a nearer `pyproject.toml` in a subdirectory was picked up | run from the directory of the right `pyproject.toml`, or set `MODULITH_PACKAGE` |
-<<<<<<< HEAD
 | `module discovery recorded import failure(s): ... ModuleNotFoundError: No module named 'stripe' (<file>:<line>)` | one of the app's dependencies is missing in the environment the `modulith` command runs in | install the app's dependencies in the same environment as modupy |
-| `error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.` | the `pyproject.toml` found has no name | as the message says |
-| ``error: no pyproject.toml in <directory> or above. Run this from your project folder, or start a project with `modulith init myapp`.`` | you are outside the project | `cd` into it |
-| `sqlalchemy.exc.InvalidRequestError: Table 'orders' is already defined for this MetaData instance`, from the second test on | a `conftest.py` imports your `Base` or `engine` at the top | import it in a fixture that requests `modulith_app` ([testing.md](testing.md#the-fixtures-and-what-they-reset)) |
-||||||| 26ac8f8
-| `module discovery recorded import failure(s): ... ModuleNotFoundError("No module named 'stripe'")` | one of the app's dependencies is missing in the environment the `modulith` command runs in | install the app's dependencies in the same environment as modupy |
-| `error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.` | no `pyproject.toml` with a name was found | as the message says |
-=======
-| `module discovery recorded import failure(s): ... ModuleNotFoundError: No module named 'stripe'` | one of the app's dependencies is missing in the environment the `modulith` command runs in | install the app's dependencies in the same environment as modupy |
-| `error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, or the MODULITH_PACKAGE environment variable.` | no `pyproject.toml` with a name was found | as the message says |
->>>>>>> 081e4a9
+| `error: could not determine the application package. There is no pyproject.toml here or above: ...` | you are outside the project | `cd` into it |
+| `error: could not determine the application package. Set [tool.modulith].package or [project].name in pyproject.toml, ...` | the `pyproject.toml` found has no name | as the message says |
 | `modulith CLI requires the 'cli' extra.` | typer is not installed | `pip install 'modupy[cli]'` |
 
 `pip install modulith` installs an unrelated project. The distribution is `modupy`; the import package and the command are `modulith`.
@@ -198,15 +155,9 @@ modulith outbox status   # with the outbox on: does "completed" grow as you publ
 | Finding | Cause | Fix |
 |---|---|---|
 | `outbox: memory` | nothing is stored; an event dies with the process, and a failing listener is not retried | turn the outbox on ([outbox.md](outbox.md)) |
-<<<<<<< HEAD
-| outbox on, but `completed` and `incomplete` stay 0 while the app publishes | `publish()` runs with no session bound, so it is delivered directly (one WARNING per process, `... was published with no session bound`, names the first such event) | `bind_session(session)` around the write, and commit after the publish |
-||||||| 4145127
-| outbox on, but `completed` and `incomplete` stay 0 while the app publishes | `publish()` runs with no session bound, so it is delivered directly | `bind_session(session)` around the write, and commit after the publish |
-=======
 | `outbox_url is set but outbox is not` in the log | the URL is unused and nothing is stored | set `outbox = "postgres"` (`MODULITH_OUTBOX`) as well |
 | `outbox is 'postgres' but no outbox store is bound` in the log | events are delivered in memory, before the commit | set `outbox_url` (`MODULITH_OUTBOX_URL`), or `auto_discover = true` when the message says so |
 | `... was not saved in the outbox` in the log, or `completed` and `incomplete` stay 0 while the app publishes | `publish()` runs with no session bound, so it is delivered directly | publish inside `async with transaction(sessionmaker) as session:` ([outbox.md](outbox.md)) |
->>>>>>> 26ac8f8
 | `discarded N outbox publication(s) ...` in the log | the session was rolled back, or closed with no commit after the publish | publish before the final commit |
 | `lost N outbox publication(s) ...` in the log | the event was published into a session that was already closed, or that nothing committed | `transaction(sessionmaker)` around the write and the publish |
 | `publication ... was saved in ..., but the outbox reads ...` in the log | your sessions write to another database or schema than the one `outbox_url` names, so the events saved there are not delivered | point `outbox_url` at the business database; the saved events are then delivered |
@@ -246,22 +197,8 @@ To see the routing table on a loopback bind: `curl http://127.0.0.1:8000/_moduli
 `502 {"detail":"backend unreachable"}` means the module's worker is not accepting connections. The proxy stays up while a worker crash-loops, so the cause is in the supervisor's output, in the lines prefixed with the module's name:
 
 ```text
-<<<<<<< HEAD
-<<<<<<< HEAD
-ERROR:  [orders] error: outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
-||||||| 4145127
-WARNING:  [orders] modulith.config.ConfigurationError: outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
-=======
-ERROR:  [orders] ERROR:    outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
->>>>>>> 26ac8f8
-WARNING:  worker orders exited with code 1; restarting in 2.0s
-||||||| 26ac8f8
-ERROR:  [orders] ERROR:    outbox is 'postgres' but no outbox store is bound in this worker: the application's main.py (its lifespan, middleware and outbox wiring) does not run under --topology processes. Set [tool.modulith].outbox_url (env MODULITH_OUTBOX_URL) ...
-WARNING:  worker orders exited with code 1; restarting in 2.0s
-=======
-ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
+ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
 WARNING:  worker orders exited with code 3; restarting in 2.0s
->>>>>>> 081e4a9
 ```
 
 | In the output | Fix |
@@ -270,8 +207,7 @@ WARNING:  worker orders exited with code 3; restarting in 2.0s
 | an `ImportError` or other traceback from your module | the module must import on its own: a worker imports only its module and the contracts, never `main.py` |
 | `worker orders crashed 6 times in a row with no healthy run in between ... giving up; not respawning.` | fix the cause, then restart `modulith run`; the supervisor will not try again |
 | `port 8000 is already in use; choose another --port` or `proxy port ... is also assigned to worker` | pick another `--port`, or move the workers with `--worker-port-base` |
-| `worker port 9001 (inventory) is already in use, perhaps by another modupy app` | two apps on one machine use the same default worker ports: give one `--worker-port-base 9101` |
-| `worker orders: port 9002 is in use, by another program or by a process the dead worker started` | stop that process (`ss -ltnp` names it), or move the workers with `--worker-port-base` |
+| `worker port 9001 (inventory) is already in use, perhaps by another modupy app`, and the command ends | two apps on one machine take the same default worker ports: give one `--worker-port-base 9101`; or stop what holds the port (`ss -ltnp` names it) |
 | nothing, and the worker simply hangs | set `worker_liveness_timeout_seconds` so the supervisor restarts a worker that stops answering |
 
 Other proxy answers: `503 {"detail":"no worker of this deployment serves /orders"}` (another program holds that worker's port), `503 {"detail":"proxy connection pool exhausted"}` (more than `MODULITH_PROXY_MAX_CONNECTIONS` requests in flight to one worker), `413 {"detail":"request body too large"}` (over `MODULITH_PROXY_MAX_BODY_BYTES`, 10 MiB by default; the log says `refused POST /orders/upload with 413`). A WebSocket that is refused with 403: the proxy forwards HTTP only.
@@ -295,11 +231,11 @@ The same applies to exception handlers (the route answers 500 instead of your ma
 ## An event will not serialize
 
 ```text
-TypeError: cannot JSON-serialize OrderCreated.customer: a Customer has no JSON form. Publish str, int, float, ...
+TypeError: cannot JSON-serialize myapp.contracts.events.OrderCreated.customer: a Customer has no JSON form. Publish str, int, float, ...
 ```
 
 - **When:** at `publish()`, as soon as the event has to leave the process or be stored: under the process topology, or with the outbox on. In one process with the memory outbox the same event worked, because nothing serialized it. In a route the caller sees a 500.
-- **Cause:** the named field holds something JSON cannot carry (an ORM model, a custom class, `bytes`), or a value its annotation cannot read back: `it is annotated date and holds a value of type datetime`. Allowed: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, nested dataclasses, NamedTuples and TypedDicts, and `list`, `tuple`, `set`, `frozenset` or `dict` of those.
+- **Cause:** the named field holds something JSON cannot carry (an ORM model, a custom class, `bytes`), or a value its annotation cannot read back: `it is annotated UUID and holds a value of type str`. Allowed: `str`, `int`, `float`, `bool`, `None`, `datetime`, `date`, `UUID`, `Decimal`, `Enum`, nested dataclasses, NamedTuples and TypedDicts, and `list`, `tuple`, `set`, `frozenset` or `dict` of those.
 - **Fix:** carry ids and plain values in the event, annotated with the types they have, and let the listener load the rest. Prove it in a test:
 
   ```python
@@ -334,7 +270,7 @@ SQLite files, including the `shm` broker's store and a SQLite `database` broker,
 ## The broker is down
 
 ```text
-ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://app:***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
+ERROR:  [orders] cannot use the database broker at postgresql+asyncpg://***@db/app: ConnectionRefusedError: [Errno 111] Connect call failed ('10.0.0.5', 5432)
 ```
 
 - **At startup:** the worker logs this line and stops, and the supervisor starts it again. `the database broker url (...)` instead means the URL itself is wrong or its driver is not installed; `modulith run` does not start, and the message says which it is.
@@ -384,7 +320,7 @@ WARNING:  broker group 'modulith-inventory' is not derived by any module of this
 ## Outbox commands find no store
 
 ```text
-no outbox store: outbox is 'postgres', but no store is bound in this process.
+error: no outbox store: outbox is 'postgres', but no store is bound in this process.
 Set outbox_url (MODULITH_OUTBOX_URL), or call outbox.configure(...) where a module is imported: main.py does not run here.
 ```
 

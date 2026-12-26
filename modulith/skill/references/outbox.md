@@ -67,7 +67,7 @@ migrated sqlite:///myapp.db to head
 `migrate` reads configuration only, so it runs before any table exists.
 It migrates `outbox_url` (pass `--url <sqlalchemy url>` for another database, `--schema <name>` on PostgreSQL) and creates `event_publications`, `event_publications_archive` and the database broker's `broker_*` tables.
 Run it again after every modupy upgrade, before the new version starts.
-It never creates your own tables.
+It never creates your own tables: create those with your own migrations, before the start too, and not in the lifespan, which no worker runs under `--topology processes`.
 
 The app's own Alembic can share the database: `alembic revision --autogenerate` leaves modupy's tables alone and logs `Kept modupy's tables: ...`.
 An `autogenerate_plugins` list in the app's `env.py` must keep `"alembic.autogenerate.*"` or name `"alembic.autogenerate.modupy"`, or the revision drops the tables with every undelivered event.
@@ -153,16 +153,8 @@ A `publish()` is durable only when both hold: a session is bound in the current 
 
 | What you wrote | What happens |
 |---|---|
-<<<<<<< HEAD
-| bind, `publish()`, `commit()`, unbind | one row per listener is saved with your data; listeners run after the commit, in the background |
-| `publish()` with no session bound | delivered directly, as with the memory outbox; nothing is saved; the first one in a process logs `WARNING: OrderCreated was published with no session bound: ...` |
-||||||| 4145127
-| bind, `publish()`, `commit()`, unbind | one row per listener is saved with your data; listeners run after the commit, in the background |
-| `publish()` with no session bound | delivered directly, as with the memory outbox; nothing is saved; no warning |
-=======
 | `publish()` inside `transaction()`, or bind, `publish()`, `commit()`, unbind | one row per listener is saved with your data; listeners run after the commit, in the background |
 | `publish()` with no session bound | delivered directly, as with the memory outbox; nothing is saved; one WARNING per event type (`was not saved in the outbox`), unless a listener published it |
->>>>>>> 26ac8f8
 | bind, `publish()`, then rollback or close without a commit | the event is discarded and a WARNING is logged (text below) |
 | bind, `commit()`, then `publish()` with no later commit | same: discarded with the WARNING |
 | `session.add(order)`, `publish()`, `session.expunge_all()`, `commit()` | neither the order nor the event is saved, and a WARNING starts `dropped 1 outbox publication(s)`. Call `session.flush()` before `expunge_all()` |
@@ -179,45 +171,19 @@ More rules that follow from this:
 - `publish()` takes no `session=` argument and a listener receives only the event. The binding travels through the context, so pair every `bind_session` with `unbind_session` in a `try/finally`; `transaction()` does it for you.
 - **Only the hop you bind is durable.** When the `payments` listener publishes `PaymentReceived` with no session bound, that second event is delivered directly. To make it durable, the listener opens its own `transaction()`, exactly as `create_order` does.
 - Commit before the route returns. FastAPI runs a `yield` dependency's teardown after the response is sent, so a commit there can fail after the client already got a 200.
-<<<<<<< HEAD
-- Use `await publish()`. `publish_sync()` runs on another event loop, and one outbox engine must be used from one loop.
-- With no `outbox_url`, or with `auto_discover = false`, bootstrap binds no store. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly, with one WARNING per process that starts `outbox is 'postgres' but no outbox store is bound`.
-||||||| 4145127
-- Use `await publish()`. `publish_sync()` runs on another event loop, and one outbox engine must be used from one loop.
-- With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly, with one WARNING per process that starts `outbox is 'postgres' but no outbox store is bound`.
-=======
-- With `publish_sync()`, call `outbox.start()` in the lifespan. Otherwise the first publish starts the retry loop, and one made in a thread of your own starts it on another event loop than the server's, while one outbox engine must be used from one loop.
-- One commit can publish many events: `pool_size` of them (5) are delivered at a time, the rest wait their turn.
+- With `publish_sync()`, call `outbox.start()` in the lifespan. Otherwise the first publish starts the retry loop, and one made in a thread of your own starts it on another event loop than the server's, so your listeners use your async engine from two loops, which fails.
+- One commit can publish many events: `pool_size` of them (5; one fewer with `max_overflow = 0`) are delivered at a time, the rest wait their turn.
 - With `auto_discover = false`, bootstrap binds no store from `outbox_url`. Call `outbox.configure(store, serializer)` yourself, or a publish inside a session is delivered directly.
 - `outbox = "postgres"` with no store, for that reason or because `outbox_url` is missing, logs one WARNING per process, at `outbox.start()` or the first publish inside a session. It starts `outbox is 'postgres' but no outbox store is bound` and names the setting to add.
->>>>>>> 26ac8f8
 
 ## Delivery, retries and dead letters
 
-<<<<<<< HEAD
-- After the commit, each listener's row is delivered at once, in a background task. The publishing request does not wait for it. At most 10 deliveries run at once with the default pool; the rest wait their turn.
-- A listener that raises costs its row one attempt. The row is due again 1 s after the first failure, then 2 s, 4 s and so on, doubling up to `max_retry_backoff_seconds` (300), and the next sweep picks it up. The sweep runs every `retry_interval_seconds` (30).
-- After `dead_letter_after_attempts` (10) failed attempts the row becomes a **dead letter**: it is kept, never retried again on its own, and one ERROR is logged: `publication <id> dead-lettered after 10 attempt(s): <last error>`.
-- A failing listener logs nothing before that. Look with `modulith outbox failing`.
-||||||| 4145127
-- After the commit, each listener's row is delivered at once, in a background task. The publishing request does not wait for it.
-- A listener that raises costs its row one attempt. The row is due again 1 s after the first failure, then 2 s, 4 s and so on, doubling up to `max_retry_backoff_seconds` (300), and the next sweep picks it up. The sweep runs every `retry_interval_seconds` (30).
-- After `dead_letter_after_attempts` (10) failed attempts the row becomes a **dead letter**: it is kept, never retried again on its own, and one ERROR is logged: `publication <id> dead-lettered after 10 attempt(s): <last error>`.
-- A failing listener logs nothing before that. Look with `modulith outbox failing`.
-=======
 - After the commit, each listener's row is delivered at once, in a background task. The publishing request does not wait for it.
 - A listener that raises costs its row one attempt. The row is due again 1 s after the first failure, then 2 s, 4 s and so on, doubling up to `max_retry_backoff_seconds` (300), and the next sweep picks it up. The sweep runs every `retry_interval_seconds` (30), and again at once while it keeps finding full batches (`claim_batch_size`), so a backlog does not wait for the interval.
 - After `dead_letter_after_attempts` (10) failed attempts the row becomes a **dead letter**: it is kept, never retried again on its own, and one ERROR is logged: `publication <id> dead-lettered after 10 attempt(s): <last error> (event ..., listener ...)`, with the command that retries it.
 - Each failed attempt before that logs one WARNING: `listener <id> failed on <event> (publication <id>, attempt 1 of 10, next try within 60 s): <error type>: <message>`, with the traceback on the first attempt. `modulith outbox failing` lists the rows.
 - A listener that raises `asyncio.CancelledError` (a client library closed under it, say) has failed like any other.
-<<<<<<< HEAD
->>>>>>> 26ac8f8
-- A process that dies mid-delivery holds its row until its claim lease ends (`claim_lease_seconds`, 60); the next sweep then delivers it again.
-||||||| 26ac8f8
-- A process that dies mid-delivery holds its row until its claim lease ends (`claim_lease_seconds`, 60); the next sweep then delivers it again.
-=======
 - A process that dies mid-delivery holds its row until its claim lease ends (`claim_lease_seconds`, 60); the next sweep, or `modulith outbox retry <id>`, then delivers it again.
->>>>>>> 081e4a9
 - Each row is one (event, listener) pair, so one failing listener never blocks or repeats the others.
 - A row names its listener by Python path. When you rename or move a listener, map the old path to the new one in the same change, or the events saved before the deploy find no listener:
 
@@ -232,14 +198,8 @@ Every command runs in its own process against the database in `outbox_url`. Run 
 
 | Command | Use it to | Notes |
 |---|---|---|
-<<<<<<< HEAD
-| `modulith outbox status` | see how much is waiting | counts `incomplete`, `completed`, `dead-lettered`, and `no listener`: waiting rows whose listener was renamed or removed, so nothing delivers them |
-||||||| 4145127
-| `modulith outbox status` | see how much is waiting | counts `incomplete`, `completed`, `dead-lettered` |
-=======
-| `modulith outbox status` | see how much is waiting | counts `incomplete`, `completed`, `dead-lettered` |
+| `modulith outbox status` | see how much is waiting | counts `incomplete`, `completed`, `dead-lettered` and `no listener`: unfinished rows whose listener was renamed or removed, so nothing delivers them; each listener is named below the count |
 | `modulith outbox log <order id>` | see what happened to one order, listener by listener | also takes an event, a listener or a publication id, or nothing for everything; the last 24 h, `--since 7d` for more |
->>>>>>> 26ac8f8
 | `modulith outbox failing` | find what is failing right now | rows that failed at least once and are not dead letters yet, with last error and next retry time |
 | `modulith outbox dead-letter` | list what gave up | `--list` is the default; `--event OrderCreated` and `--listener payments` narrow it |
 | `modulith outbox dead-letter --retry-all` | replay every dead letter after fixing the cause | each gets a fresh attempt budget; `--event` and `--listener` narrow it |
@@ -265,40 +225,21 @@ $ modulith outbox dead-letter --retry-all
 outbox database: postgresql://db.internal:5432/shop
   e0dfa129-c145-4d62-b14b-7334612e192f  myapp.contracts.events.OrderCreated  listener=myapp.payments.charge  delivered
 resubmitted 1 dead-lettered publication(s)
-<<<<<<< HEAD
-delivered: 1
-failed:    0
-||||||| 4145127
-=======
 
 $ modulith outbox log ord-1
 2026-11-14T02:56:32+00:00  9m ago  OrderCreated  myapp.inventory.reserve  delivered in 0.045s
 2026-11-14T02:56:32+00:00  9m ago  OrderCreated  myapp.payments.charge    delivered in 541.382s
 2 publication(s): 2 delivered
->>>>>>> 26ac8f8
 ```
 
 What to know before running them:
 
 - `retry` and `dead-letter --retry-all` **run the listener inside the command's own process**. Run them where the listener's credentials, network access and environment are.
-<<<<<<< HEAD
-- `retry` exits 0 only when the event was delivered. When the listener raises again it prints the error and exits 1. It also exits 1 for an id that is not a UUID, an unknown or already completed row, or a row another process is delivering.
-- `dead-letter --retry-all` lists the events that failed again with their errors, and exits 1 if there are any.
-||||||| 4145127
-- `retry` exits 0 once the listener was run, even when it raised again. Check `modulith outbox status` afterwards. It exits 1 for an id that is not a UUID, an unknown or already completed row, or a row another process is delivering.
-=======
 - Both exit 1 when a listener failed again, and print its error. `--retry-all` prints one line per event: `delivered`, `failed again: <error>`, or `not attempted` for a row another process is delivering. `retry` also exits 1 for such a row, for an id that is not a UUID, and for an unknown or already completed row.
 - The commands that change something first print `outbox database: ...`. Check that it is the one you mean.
 - `log` finds an order only when the events carry its id. It does not print the stored data unless you add `--payload`, because that may be personal. A row marked `sent` went to the broker; failures in the workers behind it are in `modulith broker dead-letter`.
 - In a script, add `--json` to `status`, `log`, `failing` or `dead-letter`.
-<<<<<<< HEAD
->>>>>>> 26ac8f8
-- With no store bound the commands exit 1 with a message that starts `no outbox store:`. The usual cause is a missing `outbox_url`.
-||||||| 26ac8f8
-- With no store bound the commands exit 1 with a message that starts `no outbox store:`. The usual cause is a missing `outbox_url`.
-=======
 - With no store bound the commands exit 1 with a message that starts `no outbox store:` and names the setting to add.
->>>>>>> 081e4a9
 - `completed` stays 0 under `completion_mode = "delete"`, and `log` then shows only undelivered events.
 
 ## Listeners must be safe to run twice
