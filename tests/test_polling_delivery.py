@@ -804,7 +804,10 @@ async def test_a_failed_attempt_is_one_line_naming_the_listener_and_the_next_try
     await _dead_letter_of(broker, KeyError("sku"))
 
     failed = f"listener {__name__}._dead_letter_of.<locals>.triage failed for Ticket"
-    *attempts, dead_letter = caplog.records
+    # A slow disk adds lines of its own.
+    *attempts, dead_letter = (
+        r for r in caplog.records if not r.getMessage().startswith("SQLite busy on write")
+    )
     assert [(r.levelno, r.getMessage()) for r in attempts] == [
         (logging.ERROR, f"{failed} (attempt 1 of 3, next try in 50 ms): KeyError: 'sku'"),
         (logging.ERROR, f"{failed} (attempt 2 of 3, next try in 100 ms): KeyError: 'sku'"),

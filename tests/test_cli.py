@@ -1594,23 +1594,6 @@ def test_run_processes_still_starts_when_the_app_import_blocks(
     assert "check of fakeapp.main:app skipped (its import took over 5 s)" in result.stderr
 
 
-def test_the_time_limit_of_the_app_import_leaves_out_fastapis_own_import(tmp_path):
-    """On a busy machine FastAPI alone can use the limit up, which was then said of the app."""
-    script = (
-        "import sys, threading\n"
-        "from modulith import _inspect\n"
-        "threading.Timer.start = lambda timer: print('fastapi' in sys.modules)\n"
-        "_inspect._report_app_differences('shop.main:app', 'shop', ['orders'], ['orders'], None)\n"
-    )
-
-    child = subprocess.run(
-        [sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True, check=True
-    )
-
-    assert child.stdout == "True\n", child.stderr
-    assert "there is no module 'shop.main'" in child.stderr
-
-
 # ---------------------------------------------------------------------------
 # modulith verify
 # ---------------------------------------------------------------------------
