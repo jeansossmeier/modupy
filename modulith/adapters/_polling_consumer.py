@@ -341,8 +341,8 @@ class PollingConsumer(DeliveryDispatch):
             if self._should_stop():
                 return
             if not self._gate.has_room():
-                await self._gate.changed(
-                    min(self._gate.room_wait_s(), self._subscription_refresh_s)
+                await self._sleep_between_claims(
+                    self._gate.changed(min(self._gate.room_wait_s(), self._subscription_refresh_s))
                 )
                 continue
             try:

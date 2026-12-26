@@ -36,6 +36,7 @@ class StreamDispatch(DeliveryDispatch):
         consumer_name: str,
         group: str,
         concurrency: int,
+        max_attempts: int,
         reclaim_min_idle_ms: int,
         logger: logging.Logger,
     ) -> None:
@@ -44,6 +45,7 @@ class StreamDispatch(DeliveryDispatch):
         self._consumer_name = consumer_name
         self._group = group
         self._dispatch_concurrency = concurrency
+        self._max_attempts = max_attempts
         self._reclaim_stale_seconds = max(reclaim_min_idle_ms / 1000, _MIN_LEASE_S)
         self._logger = logger
         self._outages = consumer._outages
@@ -60,6 +62,7 @@ class StreamDispatch(DeliveryDispatch):
                 "id": f"{entry.message_id}@{entry.target}",
                 "target": entry.target,
                 "last_error": RECLAIMED_MID_DISPATCH if entry.suspect else None,
+                "attempts": entry.deliveries,
                 "entry": entry,
             }
             for entry in entries

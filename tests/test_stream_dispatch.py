@@ -57,9 +57,8 @@ def _consumer(
         bus=bus,
         serializer=JsonEventSerializer(allowed_event_types=[Job, OtherJob]),
         consumer_name=name,
-        group=_GROUP,
         targets=[_JOB, _OTHER],
-        **{"poll_block_ms": 10, "reclaim_min_idle_ms": 60_000, **options},
+        **{"group": _GROUP, "poll_block_ms": 10, "reclaim_min_idle_ms": 60_000, **options},
     )
 
 
@@ -326,6 +325,65 @@ async def test_entries_that_ran_beside_a_fatal_one_survive_its_crash_loop() -> N
     [(_id, dead)] = fake.streams[f"p.{_JOB}.dead"]
     assert dead[b"h:source_message_id"] == b"1-0"
     assert _pending(fake) == {}
+
+
+async def test_an_entry_charged_twice_runs_alone_in_the_whole_worker() -> None:
+    """A crash charges the entries of every module the worker hosts. From the second
+    charge on no listener of another module runs beside the entry."""
+    fake = StatefulFakeRedis()
+    broker = _broker(fake)
+    log: list[str] = []
+    crashes = 2
+    finish = asyncio.Event()
+
+    async def suspect(evt: Job) -> None:
+        nonlocal crashes
+        if crashes:
+            crashes -= 1
+            raise _WorkerKilled
+        log.append("suspect starts")
+        await asyncio.sleep(0.02)
+        log.append("suspect ends")
+
+    async def other_module(evt: Job) -> None:
+        log.append(f"other {evt.n} starts")
+        await finish.wait()
+        log.append(f"other {evt.n} ends")
+
+    other = _consumer(broker, other_module, group="modulith-billing", dispatch_concurrency=2)
+    for group in (_GROUP, "modulith-billing"):
+        await broker.ensure_group(_JOB, group)
+    await _publish(broker, Job(1))
+    worker = _consumer(broker, suspect, name="jobs:0")
+    worker._handle(_JOB, await worker._read(_JOB))
+    with pytest.raises(_WorkerKilled):
+        await worked_off(worker)
+    fake.advance(70_000)
+    with pytest.raises(_WorkerKilled):
+        await reclaim(_consumer(broker, suspect, name="jobs:1"), _JOB)
+    fake.advance(70_000)
+
+    other._handle(_JOB, await other._read(_JOB))
+    await _until(lambda: log == ["other 1 starts"])
+    worker = _consumer(broker, suspect, name="jobs:2")
+    await worker._reclaim(_JOB)
+    await asyncio.sleep(0.05)
+    await _publish(broker, Job(2))
+    other._handle(_JOB, await other._read(_JOB))
+    await asyncio.sleep(0.05)
+    assert log == ["other 1 starts"]
+    finish.set()
+    await worked_off(worker)
+    await worked_off(other)
+
+    assert log == [
+        "other 1 starts",
+        "other 1 ends",
+        "suspect starts",
+        "suspect ends",
+        "other 2 starts",
+        "other 2 ends",
+    ]
 
 
 async def test_a_listener_that_cancels_itself_counts_as_a_failed_delivery() -> None:

@@ -9,14 +9,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-<<<<<<< HEAD
 import sys
-import types
-||||||| 26ac8f8
-=======
 import time
 import traceback
->>>>>>> 081e4a9
+import types
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,15 +23,8 @@ import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-<<<<<<< HEAD
-from modulith import event
-from modulith.adapters import db_broker
-||||||| 26ac8f8
-from modulith import event
-=======
 from modulith import configure, event
 from modulith.adapters import _delivery_dispatch, db_broker
->>>>>>> 081e4a9
 from modulith.adapters._consumer_protocol import RECLAIMED_MID_DISPATCH
 from modulith.adapters._polling_consumer import PollingConsumer
 from modulith.adapters.db_broker import DatabaseBroker, DatabaseConsumer
@@ -72,12 +61,13 @@ class _Crashable:
     crashed = False
     acked = 0
     renewed = 0
-    # The next claim finds the claims of a dead consumer lapsed, however long they last.
-    claims_lapsed = False
+    # The next claim of these groups finds the claims of a dead consumer lapsed, however
+    # long they last.
+    lapsed: frozenset[str] = frozenset()
 
     async def claim_batch(self, group: str, **options: Any) -> list[dict[str, Any]]:
-        if self.claims_lapsed:
-            self.claims_lapsed = False
+        if group in self.lapsed:
+            self.lapsed -= {group}
             options["reclaim_stale_seconds"] = 0.0
         return await super().claim_batch(group, **options)  # type: ignore[misc, no-any-return]
 
@@ -154,14 +144,16 @@ async def broker(
         await engine.dispose()
 
 
-def _consumer(broker: Any, bus: InMemoryEventBus, name: str, **options: Any) -> PollingConsumer:
+def _consumer(
+    broker: Any, bus: InMemoryEventBus, name: str, *, group: str = GROUP, **options: Any
+) -> PollingConsumer:
     factory = ShmConsumer if isinstance(broker, ShmBroker) else DatabaseConsumer
     consumer: PollingConsumer = factory(
         broker=broker,
         bus=bus,
         serializer=SERIALIZER,
         consumer_name=name,
-        group=GROUP,
+        group=group,
         targets=[TARGET],
         poll_interval_s=0.01,
         **options,
@@ -227,7 +219,7 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
     for incarnation in range(1, 2 * max_attempts + 2):
         crashed.clear()
         broker.crashed = False
-        broker.claims_lapsed = True
+        broker.lapsed = {GROUP}
         consumer = _consumer(
             broker,
             bus,
@@ -259,6 +251,65 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
     (error,) = errors()
     assert "dead-lettered" in error
     assert EVENT_TYPE in error
+
+
+async def test_a_row_that_kills_its_process_spares_the_other_module_of_the_worker(
+    broker: Any,
+) -> None:
+    """A worker runs one consumer per hosted module, and a crash charges the rows
+    of all of them. Charged twice, the healthy row runs beside no other, so the
+    row that kills the process cannot use up its last attempt."""
+    max_attempts = 3
+    crashed = asyncio.Event()
+    billing = asyncio.Event()
+    billed: list[str] = []
+
+    async def kill(ticket: Ticket) -> None:
+        # The crash catches the other module's row running whenever both may run.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(billing.wait(), 0.5)
+        broker.crashed = True
+        crashed.set()
+        await asyncio.Event().wait()
+
+    async def bill(ticket: Ticket) -> None:
+        billing.set()
+        await asyncio.sleep(0.3)
+        if broker.crashed:
+            await asyncio.Event().wait()  # it died with its process
+        billed.append(ticket.name)
+
+    listeners = {GROUP: kill, "modulith-billing": bill}
+    for group in listeners:
+        await broker.subscribe([TARGET], group)
+    await _publish(broker, "a")
+
+    async def dead_groups() -> list[str]:
+        return sorted([row.consumer_group for row in await broker.list_dead_letters()])
+
+    for incarnation in range(1, 3 * max_attempts):
+        crashed.clear()
+        billing.clear()
+        broker.crashed = False
+        broker.lapsed = set(listeners)
+        consumers = []
+        for group, listener in listeners.items():
+            bus = InMemoryEventBus()
+            bus.register(Ticket, listener)
+            options = {"max_attempts": max_attempts, "reclaim_stale_seconds": 60.0}
+            consumers.append(_consumer(broker, bus, f"{incarnation}", group=group, **options))
+        await asyncio.gather(*(consumer.start() for consumer in consumers))
+        try:
+            deadline = asyncio.get_running_loop().time() + 60.0
+            while not crashed.is_set() and len(await dead_groups()) + len(billed) < 2:
+                assert asyncio.get_running_loop().time() < deadline, "no crash and no end"
+                await asyncio.sleep(0.02)
+        finally:
+            await asyncio.gather(*(consumer.stop() for consumer in consumers))
+        if not crashed.is_set():
+            break
+
+    assert (billed, await dead_groups()) == (["a"], [GROUP])
 
 
 @pytest.mark.parametrize("max_attempts", [1, 2])
