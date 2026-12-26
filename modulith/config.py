@@ -1329,7 +1329,7 @@ def _did_you_mean(name: str, known: Iterable[str], *, cutoff: float = 0.6) -> st
 def _variable_hint(variable: str, known: Collection[str]) -> str:
     """What to write instead of an environment variable nothing reads, or ""."""
     for name in sorted(known):
-        # MODULITH_OUTBOX_DSN is close to MODULITH_OUTBOX and means MODULITH_OUTBOX_URL.
+        # A wrong ..._OUTBOX_DSN is closest to ..._OUTBOX and means ..._OUTBOX_URL.
         longer = sorted(other for other in known if other.startswith(f"{name}_"))
         if longer and variable.startswith(f"{name}_"):
             return _did_you_mean(variable, longer, cutoff=_VARIABLE_CUTOFF) or (
