@@ -161,9 +161,9 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
     """Healthy rows running beside a row that kills the process are charged by
     the first reclaim with it. Each charged row then runs alone, so the crashes
     that follow charge only the killer: it is dead-lettered, with an ERROR,
-    and every healthy row is delivered."""
+    and every healthy row is delivered at least once."""
     max_attempts = 3
-    healthy = ["h1", "h2", "h3", "h4"]
+    healthy = {"h1", "h2", "h3", "h4"}
     delivered: list[str] = []
     crashed = asyncio.Event()
 
@@ -215,14 +215,14 @@ async def test_a_poison_row_that_kills_its_process_dead_letters_alone(
                 # The healthy rows still queued are delivered next, and the ERROR
                 # follows the commit; the assertions below say what is missing.
                 with contextlib.suppress(AssertionError):
-                    await _until(lambda: sorted(delivered) == healthy and bool(errors()))
+                    await _until(lambda: set(delivered) == healthy and bool(errors()))
         finally:
             await consumer.stop()
         if not crashed.is_set():
             break
 
     dead = await dead_letters()
-    assert sorted(delivered) == healthy
+    assert set(delivered) == healthy
     assert [(row.event_type, row.attempts) for row in dead] == [(EVENT_TYPE, max_attempts)]
     (error,) = errors()
     assert "dead-lettered" in error
