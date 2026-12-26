@@ -25,7 +25,8 @@ services:
     volumes:
       - modulith-postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U modulith"]
+      # Over TCP: the first start runs a temporary server that only the socket reaches.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U modulith"]
       interval: 1s
       timeout: 3s
       retries: 30

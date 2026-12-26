@@ -190,6 +190,7 @@ There is no migration to run. Check these before you upgrade:
 - pytest started above the project reads the `[tool.modulith]` of each test's project, and `breakpoint()` works in an isolated test
 - A test no longer leaves its outbox store, its database connections or an unloaded library behind for the next one, and the time modupy needs to start no longer counts against `.within()`
 - A test suite that turns `ResourceWarning` into an error no longer fails now and then with `unclosed database` when a test ends while the outbox opens a connection to SQLite
+- `docker compose up -d --wait postgres` in `examples/demo_app` and `examples/marketplace` waits until clients can connect. On the first start it could return a second too early, and `modulith migrate` then failed with `server closed the connection unexpectedly`
 
 ## [0.13.2] — 2026-10-22
 
