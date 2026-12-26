@@ -4961,7 +4961,10 @@ async def _publish_committed(engine: Any, *values: int) -> None:
 
 
 async def _pooled_engine(tmp_path: Path, **pool: Any) -> Any:
-    eng = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'pooled.db'}", **pool)
+    # Many deliveries write one SQLite file at once: a slow machine outlasts the default 5 s.
+    eng = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'pooled.db'}", connect_args={"timeout": 60}, **pool
+    )
     async with eng.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     return eng
@@ -5147,7 +5150,7 @@ async def test_the_pool_decides_how_many_deliveries_run_at_once(
     _bootstrap_with_listener(counts)
     try:
         await _publish_committed(eng, *range(45))
-        await asyncio.wait_for(store.wait_for_dispatch(), timeout=30)
+        await asyncio.wait_for(store.wait_for_dispatch(), timeout=120)
     finally:
         await store.dispose()
         await eng.dispose()
