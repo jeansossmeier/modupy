@@ -303,6 +303,9 @@ async def test_missing_tables_are_reported_once_with_the_command_that_creates_th
     _configure(empty_database, retry_interval_seconds=0.01)
     _bootstrap()
     outbox.start()
+    async with asyncio.timeout(60):
+        while not _messages(caplog, logging.ERROR):
+            await asyncio.sleep(0.01)
     await asyncio.sleep(1)
     [message] = _messages(caplog, logging.ERROR)
     assert "modulith migrate" in message
