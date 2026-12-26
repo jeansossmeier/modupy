@@ -523,6 +523,51 @@ def test_configure_in_a_module_says_where_to_put_it(run_app: RunApp) -> None:
     assert "at the top of the application package's __init__.py" in output, output
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs process groups")
+@pytest.mark.parametrize("where", ["shop/__init__.py", "shop/main.py"])
+def test_an_import_that_leaves_a_process_running_does_not_hold_the_inspection_up(
+    run_app: RunApp, where: str
+) -> None:
+    """The process inherits the output of the inspection and would keep it open."""
+    output = run_app(
+        {
+            **_CONFIGURED,
+            "shop/payments/__init__.py": """
+                from fastapi import APIRouter
+
+                router = APIRouter()
+
+                @router.get("/")
+                def index() -> None: ...
+            """,
+            where: """
+                import subprocess, sys
+
+                left = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+                print("started", left.pid)
+            """,
+            "main.py": """
+                from modulith import cli
+
+                found = cli._inspect_application(
+                    "shop", app_module="shop.main:app", log_level="error",
+                    verify_warn=False, isolate=None,
+                )
+                print("found", found.modules)
+            """,
+            "running.py": """
+                import subprocess, sys
+
+                state = subprocess.run(["ps", "-o", "stat=", "-p", sys.argv[1]], capture_output=True)
+                print("running", state.stdout.strip()[:1] not in (b"", b"Z"))
+            """,
+        },
+    )
+    assert "found ['payments']" in output, output
+    pid = output.partition("started ")[2].split()[0]
+    assert "running False" in run_app({}, "running.py", pid)
+
+
 _AWAY_FROM_DISCOVERY = {
     "pyproject.toml": """
         [tool.modulith]

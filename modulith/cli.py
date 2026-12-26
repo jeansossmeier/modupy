@@ -44,6 +44,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import traceback
@@ -441,12 +442,27 @@ class _Inspection(NamedTuple):
     configured: dict[str, Any]
 
 
+# How long the relay of an inspection may go on once the inspection has ended.
+_RELAY_TIMEOUT = 2.0
+
+
 def _run_inspection(*arguments: str) -> int:
-    """Run ``modulith._inspect``, relaying its stderr, and return its exit code."""
+    """Run ``modulith._inspect``, relaying its output, and return its exit code.
+
+    All of it goes to stderr, what the application prints when it is imported
+    included, because stdout is the command's own. A process the import started,
+    a ``multiprocessing.Manager`` for instance, holds the output open after the
+    child is gone, so the child leads a session that ends with it.
+    """
+    from .supervisor import _EXIT_POLL_INTERVAL, _end_descendants, _pdeathsig_preexec
+
     child = subprocess.Popen(
         [sys.executable, "-m", "modulith._inspect", *arguments],
         stdin=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        preexec_fn=_pdeathsig_preexec,  # None outside Linux
         encoding="utf-8",
         errors="replace",
         env={
@@ -455,25 +471,47 @@ def _run_inspection(*arguments: str) -> int:
             "PYTHONIOENCODING": "utf-8",
         },
     )
-    try:
-        assert child.stderr is not None  # stderr=PIPE
-        for line in child.stderr:
+
+    def relay() -> None:
+        assert child.stdout is not None  # stdout=PIPE
+        for line in child.stdout:
             typer.echo(line, err=True, nl=False)
+
+    relaying = threading.Thread(target=relay, daemon=True)
+    relaying.start()
+    try:
         return child.wait()
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
+        if sys.platform != "win32":
+            for _ in _end_descendants(child.pid):
+                time.sleep(_EXIT_POLL_INTERVAL)
+        relaying.join(_RELAY_TIMEOUT)
+
+
+# What builds an ASGI app: a class, or a factory such as ``create_app``.
+_BUILDS_APP = re.compile(r"\b(FastAPI|Starlette)\(|^app\b.*=\s*[\w.]*app\w*\(", re.MULTILINE)
 
 
 def _find_app(package: str) -> str | None:
-    """The module that holds the app by the documented layout, or else beside pyproject.toml."""
+    """The module that holds the app by the documented layout, or else beside pyproject.toml.
+
+    There, ``main.py`` may be any script, which importing would run, so it counts
+    only when its source builds an app.
+    """
     for name in (f"{package}.main", f"{package}.app"):
         if _find_module(name) is not None:
             return name
     pyproject = _find_pyproject()
     root = pyproject.parent if pyproject is not None else Path.cwd()
-    return next((name for name in ("main", "app") if (root / f"{name}.py").is_file()), None)
+    for name in ("main", "app"):
+        with suppress(OSError):
+            source = (root / f"{name}.py").read_text(encoding="utf-8", errors="replace")
+            if _BUILDS_APP.search(source):
+                return name
+    return None
 
 
 def _warn_about_app(package: str, module: str = "") -> None:

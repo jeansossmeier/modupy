@@ -664,6 +664,49 @@ def test_k8s_manifest_cli_names_the_login_check_that_no_pod_runs(
     assert "app dependencies: require_login" in result.stderr
 
 
+def test_k8s_manifest_cli_keeps_what_the_app_prints_out_of_the_manifest(
+    make_fake_app, tmp_path
+) -> None:
+    main = "print('loading settings from .env')\n" + _LOGIN_IN_MAIN
+    make_fake_app({"orders": _ROUTER}, extra_files={"main.py": main})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+    )
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert set(_docs_by_kind(result.stdout)) == {"Deployment", "Service", "Ingress"}
+    assert "loading settings from .env" in result.stderr
+    assert "app dependencies: require_login" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("source", "runs"),
+    [
+        ("print('did run')\n", False),
+        ("print('did run')\nfrom fastapi import FastAPI\napp = FastAPI()\n", True),
+        ("print('did run')\nfrom fakeapp.web import create_app\napp = create_app()\n", True),
+    ],
+    ids=["a script", "an app", "an app factory elsewhere"],
+)
+def test_k8s_manifest_cli_runs_a_root_main_only_when_it_builds_an_app(
+    make_fake_app, tmp_path, source, runs
+) -> None:
+    web = "from fastapi import FastAPI\ndef create_app():\n    return FastAPI()\n"
+    make_fake_app({"orders": _ROUTER}, extra_files={"web.py": web})
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.modulith]\npackage = "fakeapp"\nbroker = "database"\n'
+    )
+    (tmp_path / "main.py").write_text(source)
+
+    result = runner.invoke(app, ["k8s-manifest", "--output", "-"])
+
+    assert result.exit_code == 0, result.output
+    assert ("did run" in result.stderr) is runs
+    assert ("there is no fakeapp.main:app to check" in result.stderr) is not runs
+
+
 def test_k8s_manifest_cli_keeps_stdout_a_manifest_when_the_app_cannot_be_read(
     make_fake_app, tmp_path
 ) -> None:

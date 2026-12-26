@@ -1279,11 +1279,13 @@ application modules to derive artifacts; they are build-time tools for trusted
 source. Extraction writes a wheel-buildable project through a staging
 directory and rejects output symlinks, output inside the source package,
 non-empty targets, and any symlink in the copied source. `extract` and
-`k8s-manifest` also read the app in `<package>/main.py`, in a process of its own,
+`k8s-manifest` also read the app in `<package>/main.py`, or in a `main.py` beside
+`pyproject.toml` that builds one, in a process of its own,
 and warn on stderr about what it sets up that no worker runs. Kubernetes
 names are RFC-1123 labels with stable hashes for long inputs, ports must be
 1–65535, only supported broker environment contracts are emitted, the outbox and
-the other settings a pod reads from its environment are passed when they are set,
+the other settings a pod reads from its environment are passed when
+`pyproject.toml` sets them to something other than their default,
 settings without an environment variable are named for the image to carry, and the
 contracts module is passed explicitly. OpenAPI generation requires the
 `fastapi` extra and rejects incompatible collisions or duplicate operation IDs
