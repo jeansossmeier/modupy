@@ -25,6 +25,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from uuid import UUID, uuid4
 import click
 import pytest
 import typer
+from rich.text import Text
 from typer.testing import CliRunner
 
 from modulith import EventPublication, Violation, hookimpl
@@ -5664,6 +5666,7 @@ def test_migrate_help_contains_literal_tool_modulith() -> None:
         ("run", "(default: [tool.modulith] worker_port_base, else 9001)"),
         ("dev", "(default: [tool.modulith] worker_port_base, else 9001)"),
         ("migrate", "(default: [tool.modulith] outbox_url)"),
+        ("openapi", "(default: [project] version in pyproject.toml, else 0.0.0)"),
     ],
 )
 def test_option_help_names_the_pyproject_key_it_defaults_to(
@@ -5676,3 +5679,19 @@ def test_option_help_names_the_pyproject_key_it_defaults_to(
 
     assert result.exit_code == 0, result.output
     assert default_note in result.output
+
+
+def _commands(command: Any, *path: str) -> Iterator[tuple[tuple[str, ...], Any]]:
+    yield path, command
+    for name, nested in getattr(command, "commands", {}).items():
+        yield from _commands(nested, *path, name)
+
+
+def test_no_help_text_loses_a_bracket_to_rich() -> None:
+    lost = [
+        (path, text)
+        for path, command in _commands(typer.main.get_command(app))
+        for text in (command.help, *(getattr(param, "help", None) for param in command.params))
+        if text and Text.from_markup(text).plain != text.replace("\\[", "[")
+    ]
+    assert lost == []

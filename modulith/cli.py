@@ -2255,7 +2255,7 @@ def events(
         False,
         "--json",
         help='Print {"events": [{name, type, location, externalized, publishers: [{module, '
-        'function, location, status}], listeners: [the same and note}]}], "not_connected": '
+        'function, location, status}], listeners: \\[the same and note}]}], "not_connected": '
         "[{problem, event, message, location, fix}]}",
     ),
     update_schemas: bool = typer.Option(
@@ -2814,7 +2814,7 @@ def openapi(
     output: Path = typer.Option(Path("openapi.json"), help="Output path, or '-' for stdout"),
     title: str | None = typer.Option(None, help="Spec title (default: the app package name)"),
     api_version: str | None = typer.Option(
-        None, help="Spec version (default: [project].version, else 0.0.0)"
+        None, help=r"Spec version (default: \[project] version in pyproject.toml, else 0.0.0)"
     ),
 ) -> None:
     """Write one OpenAPI document for the routes of every module.
