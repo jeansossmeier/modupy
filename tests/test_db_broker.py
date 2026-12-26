@@ -4369,6 +4369,17 @@ async def test_a_server_engine_takes_the_callers_pool_class() -> None:
     assert isinstance(engine.sync_engine.pool, NullPool)
 
 
+async def test_the_pool_logs_under_sqlalchemys_name(caplog: pytest.LogCaptureFixture) -> None:
+    """An application that logs at INFO does not see the pool's own lines."""
+    caplog.set_level(logging.INFO)
+    engine = _create_server_engine("postgresql+asyncpg://user:pass@localhost/db", True)
+
+    await engine.dispose()
+
+    assert caplog.messages == []
+    assert engine.sync_engine.pool.logger.name == "sqlalchemy.pool.impl.AsyncAdaptedQueuePool"
+
+
 async def test_the_pool_frees_the_slot_when_a_cancel_interrupts_dropping_a_closed_connection(
     tmp_path: Path,
 ) -> None:

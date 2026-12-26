@@ -1118,6 +1118,10 @@ def _checkin_safe_pool() -> Any:
                     self.checkin(_fairy_was_created=_fairy_was_created)
 
     class Pool(AsyncAdaptedQueuePool):
+        # SQLAlchemy names a pool's logger after its class, and sets the level of
+        # its own names to WARNING.
+        _sqla_logger_namespace = "sqlalchemy.pool.impl.AsyncAdaptedQueuePool"
+
         def _create_connection(self) -> ConnectionPoolEntry:
             return Record(self)
 
