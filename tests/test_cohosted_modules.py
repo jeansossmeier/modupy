@@ -325,8 +325,7 @@ async def test_an_event_consumed_elsewhere_the_wire_refuses_fails_its_cohosted_p
     with caplog.at_level(logging.WARNING, logger="modulith"), pytest.raises(TypeError) as excinfo:
         await orders.refund(status)
 
-    assert "fakeapp.orders.Refunded" in str(excinfo.value)
-    assert "field 'status'" in str(excinfo.value)
+    assert "fakeapp.orders.Refunded.status" in str(excinfo.value)
     assert fake.published == []
     assert "cannot be sent" not in caplog.text
 
@@ -346,7 +345,7 @@ async def test_a_transactional_event_consumed_elsewhere_the_wire_refuses_fails_i
 
     token = outbox._current_session.set(Session())
     try:
-        with pytest.raises(TypeError, match=r"field 'status' of fakeapp\.orders\.Refunded"):
+        with pytest.raises(TypeError, match=r"fakeapp\.orders\.Refunded\.status"):
             await orders.refund("refunded")
     finally:
         outbox._current_session.reset(token)
@@ -445,7 +444,7 @@ async def test_a_publish_the_wire_refuses_fails_before_any_listener_runs(
 
     if fail:
         orders.fail.append(True)
-    with pytest.raises(TypeError, match=rf"field 'status' of fakeapp\.orders\.{event_name}"):
+    with pytest.raises(TypeError, match=rf"fakeapp\.orders\.{event_name}\.status"):
         await _runtime.publish(getattr(orders, event_name)(status="refunded"))
 
     assert orders.seen == []
@@ -695,15 +694,9 @@ async def test_the_retry_copy_fails_no_publish_whose_listeners_succeed(
 
 _ENCODE_ERROR_ORDERS = """
         import asyncio
-        from dataclasses import dataclass, field
+        from dataclasses import dataclass
         from typing import Any
         from modulith import event, listener
-
-        @event
-        @dataclass
-        class Unset:
-            note: str
-            later: str = field(init=False)
 
         @event
         @dataclass
@@ -715,16 +708,10 @@ _ENCODE_ERROR_ORDERS = """
         hanging = []
 
         @listener
-        async def on_unset(evt: Unset) -> None:
+        async def on_deep(evt: Deep) -> None:
             seen.append(evt)
             if hanging:
                 await asyncio.Event().wait()
-            if failing:
-                raise RuntimeError("listener failed")
-
-        @listener
-        async def on_deep(evt: Deep) -> None:
-            seen.append(evt)
             if failing:
                 raise RuntimeError("listener failed")
     """
@@ -761,7 +748,7 @@ def _host_encode_error_orders(make_fake_app):
 @pytest.mark.parametrize(
     ("problem", "error"),
     [
-        ("unset-init-false", AttributeError),
+        ("attribute-error", AttributeError),
         ("past-the-recursion-limit", RecursionError),
         ("not-an-exception", _NotAnException),
         ("cancelled-error", asyncio.CancelledError),
@@ -779,9 +766,7 @@ async def test_an_encode_error_of_the_retry_copy_surfaces_only_once_a_listener_f
     nested: list[object] = []
     for _ in range(sys.getrecursionlimit() * 2):
         nested = [nested]
-    if problem == "unset-init-false":
-        published = orders.Unset(note="n")
-    elif problem == "past-the-recursion-limit":
+    if problem == "past-the-recursion-limit":
         published = orders.Deep(nested)
     else:
         published = orders.Deep(_RaisingDict(error))
@@ -849,7 +834,7 @@ async def test_a_publish_frees_its_event_at_once_when_its_retry_copy_failed_to_e
         orders.failing.append(True)
     if ending == "cancelled":
         orders.hanging.append(True)
-    published = orders.Unset(note="n")
+    published = orders.Deep(_RaisingDict(AttributeError))
     freed = weakref.ref(published)
 
     gc.disable()
