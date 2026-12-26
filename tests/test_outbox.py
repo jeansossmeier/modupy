@@ -4181,10 +4181,19 @@ def test_outbox_url_completion_mode_delete_leaves_no_row_for_a_delivered_publica
 
 
 def test_outbox_url_retry_keys_shorten_every_wait_of_a_failing_delivery(
-    make_fake_app: Any, tmp_path: Path
+    make_fake_app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Any of the three keys left at its default makes the tenth attempt come after
-    270 seconds or more."""
+    """The interval or the backoff left at its default makes the tenth attempt come
+    after 270 seconds or more. The stale limit delays only the first retry, so the
+    test reads the one the sweeps use."""
+    stale_limits: set[timedelta] = set()
+    sweep = outbox._sweep
+
+    async def recording_sweep(older_than: timedelta) -> bool:
+        stale_limits.add(older_than)
+        return await sweep(older_than)
+
+    monkeypatch.setattr(outbox, "_sweep", recording_sweep)
     orders, rows, _ = _publish_after_bootstrap_from_outbox_url(
         make_fake_app,
         tmp_path,
@@ -4199,6 +4208,7 @@ def test_outbox_url_retry_keys_shorten_every_wait_of_a_failing_delivery(
     )
 
     assert (orders.ATTEMPTS, [done for done, _, _ in rows]) == (["o1"] * 10, [True])
+    assert max(stale_limits) == timedelta(seconds=0.05)
 
 
 def test_explicitly_configured_store_wins_over_outbox_url(
