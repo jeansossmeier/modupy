@@ -575,7 +575,8 @@ the engine built from `outbox_url` follows the rules in
 that gets no answer within 60 s fails with `TimeoutError: the database at ... did
 not answer within 60s`, and its connection is dropped. The retry loop logs
 `outbox sweep failed — retrying on the next interval` and goes on, so delivery
-resumes by itself when the database is back. A sweep that was cut off gets twice
+resumes by itself when the database is back. A stop at such a moment takes up to
+about 30 s. A sweep that was cut off gets twice
 as long the next time, up to ten times, so that a slow sweep of a very large table still
 finishes. Queries of your own sessions have no such limit: set one on your
 engine, for asyncpg `connect_args={"command_timeout": 60}`.
