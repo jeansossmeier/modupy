@@ -33,8 +33,10 @@ import time
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import httpx
 import pytest
 
 from modulith import (
@@ -626,3 +628,55 @@ def test_background_work_started_under_a_nested_publish_finishes() -> None:
     publish_sync(Placed("o-1"), timeout=20)
 
     assert finished.wait(10), "the task died with the loop of the nested publish"
+
+
+def test_a_shared_async_client_works_across_nested_publishes() -> None:
+    """A connection pool is bound to the event loop it was first used on, so every async
+    listener that publish_sync() reaches has to run on one loop."""
+
+    @event
+    @dataclass(frozen=True)
+    class Ordered:
+        number: int
+
+    @event
+    @dataclass(frozen=True)
+    class Invoiced:
+        number: int
+
+    class Answer(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # keeps the connection open for the next request
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args: Any) -> None: ...
+
+    client = httpx.AsyncClient()
+    answers: list[tuple[int, str]] = []
+
+    def legacy(number: int) -> None:
+        publish_sync(Invoiced(number), timeout=20)
+
+    @listener
+    async def on_ordered(evt: Ordered) -> None:
+        await client.get(url)
+        await asyncio.to_thread(legacy, evt.number)
+
+    @listener
+    async def on_invoiced(evt: Invoiced) -> None:
+        answers.append((evt.number, (await client.get(url)).text))
+
+    configure(package="modulith", auto_discover=False)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Answer) as server:
+        server.daemon_threads = True
+        url = f"http://127.0.0.1:{server.server_port}/"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        for number in range(4):
+            publish_sync(Ordered(number), timeout=30)
+        server.shutdown()
+
+    assert answers == [(number, "ok") for number in range(4)]

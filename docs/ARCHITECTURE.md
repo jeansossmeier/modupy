@@ -410,8 +410,7 @@ retries.
 - **Async, inside a bound session** → durable outbox path.
 - **Sync code** → `publish_sync()` detects its context (SPEC §5.2): it refuses
   to run on a thread that already has a running loop (use `await publish`), runs
-  a publish made from inside a dispatch (by a sync listener, or by sync code an
-  async one runs with `asyncio.to_thread`) on a fresh short-lived loop to avoid
+  a publish made from inside a sync listener on a fresh short-lived loop to avoid
   exhausting the shared executor, and otherwise dispatches on a persistent daemon-thread
   loop and blocks. A budget timeout (default 30s) protects against listener
   deadlocks and raises `PublishSyncTimeout` — a subclass of `TimeoutError` that
