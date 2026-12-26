@@ -577,7 +577,7 @@ not answer within 60s`, and its connection is dropped. The retry loop logs
 `outbox sweep failed — retrying on the next interval` and goes on, so delivery
 resumes by itself when the database is back. A sweep that was cut off gets twice
 as long the next time, up to ten times, so that a slow sweep of a very large
-table still finishes. A stop while the database is silent waits up to 22 s for
+table still finishes. A stop while the database is silent waits up to about 25 s for
 the outbox. Queries of your own sessions have no limit, so a request that runs
 one holds the stop up until it is cut off as described under
 [Graceful Shutdown](#graceful-shutdown): set a limit on your engine, for asyncpg
