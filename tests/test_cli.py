@@ -5624,6 +5624,41 @@ def test_cli_help_output_has_no_raw_double_backticks(command_path: list[str]) ->
     )
 
 
+_HELP_PANELS = {
+    "Start a project": ["init", "add", "skill"],
+    "Develop": ["dev", "events", "docs", "info"],
+    "Check": ["verify", "audit", "doctor"],
+    "Deploy": ["run", "extract", "k8s-manifest", "openapi", "migrate"],
+    "Operate": ["outbox", "broker"],
+}
+
+
+@pytest.mark.parametrize("rich", ["1", "0"], ids=["rich", "plain"])
+def test_help_groups_the_commands_by_what_they_are_for(rich: str) -> None:
+    """In a child, since typer decides on rich as it is imported."""
+    env = {**os.environ, "TYPER_USE_RICH": rich, "COLUMNS": "80", "PYTHONIOENCODING": "utf-8"}
+    if rich == "0":
+        code = "import sys; sys.modules['rich'] = None; import modulith.cli as c; c.app(['--help'])"
+    else:
+        code = "import modulith.cli as c; c.app(['--help'])"
+
+    shown = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, encoding="utf-8", check=True
+    ).stdout
+
+    panels: dict[str, list[str]] = {}
+    current = ""
+    for line in shown.splitlines():
+        text = line.strip("│╭╰─╮╯ :")
+        if text in _HELP_PANELS:
+            current = text
+        elif current and text:
+            name, _, description = text.partition(" ")
+            assert description.strip().endswith("."), line  # whole, on one line
+            panels.setdefault(current, []).append(name)
+    assert panels == _HELP_PANELS
+
+
 def test_migrate_help_contains_literal_tool_modulith() -> None:
     """Verify that migrate --help contains the literal text [tool.modulith]."""
     result = runner.invoke(app, ["migrate", "--help"])
