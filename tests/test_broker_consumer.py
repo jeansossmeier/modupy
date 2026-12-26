@@ -569,7 +569,8 @@ async def test_broker_outage_backs_off_instead_of_busy_spinning() -> None:
         # exponential backoff (base 0.05s) allows ~5-6. Generous 2x headroom —
         # scheduling jitter can only lengthen sleeps, i.e. REDUCE the count.
         assert attempts <= 12, f"busy-retry spin: {attempts} broker calls in 0.4s"
-        assert attempts >= 2, "loop must keep retrying during the outage"
+        # The loop must keep retrying during the outage.
+        await _until(lambda: len(broker.read_calls) + broker.reclaim_calls >= 2)
         assert consumer._task is not None and not consumer._task.done(), (
             "consumer task must survive a sustained broker outage"
         )
