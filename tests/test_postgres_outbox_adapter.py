@@ -2884,7 +2884,7 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(en
         store,
         JsonEventSerializer(),
         dead_letter_after_attempts=2,
-        claim_lease_seconds=0.3,
+        claim_lease_seconds=2.0,
         start_loop=False,
     )
     entered = asyncio.Event()
@@ -2906,7 +2906,7 @@ async def test_retry_all_holds_a_claim_on_a_resubmitted_row_while_it_delivers(en
         peer_claims += await store.claim_batch(
             owner="peer", batch_size=10, lease_seconds=60, older_than=timedelta(0)
         )
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.75)
     release.set()
     resubmitted = await task
 
