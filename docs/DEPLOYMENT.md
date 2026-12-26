@@ -205,6 +205,12 @@ A committed `pyproject.toml` should carry no password. Put the full URL in
   from `outbox_url`. A delivery still running 10 s after the call is
   cancelled, with a WARNING; its row is released uncharged and delivered
   again. Give the platform's stop timeout a few seconds more than that. The
+  cancellation reaches only an `async def` listener that lets it through. A
+  plain `def` listener keeps running on its thread, and the process does not
+  exit before it returns, unless the platform kills it. Its row is released
+  all the same, so another process can run the listener again meanwhile. An
+  `async def` listener that catches the cancellation and carries on holds up
+  `shutdown()` itself. Give calls that can hang a timeout of their own. The
   runtime's own shutdown does the same in
   process-topology workers. `outbox.shutdown()` never disposes a store you
   bound with `outbox.configure()`, or its engine: dispose those yourself, in
@@ -362,15 +368,15 @@ listeners in the other workers made of it is in `modulith broker dead-letter`.
 advisory lock the sweep takes. A dead-lettered row first gets a fresh attempt
 budget. When the listener fails again, the command prints its error and exits 1.
 A row another dispatcher holds is left to its holder: the command
-prints that and exits 1, like an unknown id, and a row whose lease has lapsed
-is left to the next sweep. Run it again once the holder has finished or the
-sweep has taken the row.
+prints that and exits 1, like an unknown id. Run it again once the holder has
+finished. When the holder was a process that died, its lease ends within
+`claim_lease_seconds` (60), and the command delivers the row from then on.
 
 `dead-letter --retry-all` does the same for every dead letter, or for those
 `--event OrderCreated` and `--listener myapp.payments.charge` select (a module's
 name selects all its listeners). It prints one line per event, `delivered`,
 `failed again` with the error, or `not attempted` for a row another process
-holds, and exits 1 when any failed again. Run both where the listeners have
+holds or was faster to retry, and exits 1 when any failed again. Run both where the listeners have
 their credentials and network: they run inside the command. Both, and `purge`,
 begin with the name of the database they change.
 

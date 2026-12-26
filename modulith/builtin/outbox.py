@@ -2183,7 +2183,9 @@ async def shutdown() -> None:
 
     Everything in flight, a sweep's delivery and the after-commit ones, shares
     one ``_shutdown_grace_seconds`` to finish and is then cancelled. Its rows
-    are released uncharged.
+    are released uncharged. Python cannot stop the thread of a ``def`` listener:
+    it runs on after its row was released, and the process exits when it returns.
+    An ``async def`` listener that swallows the cancellation is waited for here.
 
     See ``_stop_retry_loop`` for how the loop is stopped.
     """
@@ -2351,9 +2353,10 @@ async def force_retry(publication_id: UUID) -> ForceRetryOutcome:
     row first gets a fresh attempt budget. Returns ``"retried"`` once the row
     was delivered here, ``"failed"`` when the delivery ran here and failed
     again (the retry loop goes on with it), ``"held"`` when another dispatcher
-    holds its claim or lock (or the lock pool had no free connection) and the
-    row was left to it, and ``"not_found"`` for an unknown or already completed
-    id.
+    holds its claim or lock, or reopened it first (or the lock pool had no free
+    connection), and the row was left to it, and ``"not_found"`` for an unknown
+    or already completed id. A claim that lapsed, as that of a process that
+    died, holds nothing: the row is delivered.
 
     Uses the store's ``find_by_id`` capability (a direct point lookup) when
     available: ``find_incomplete``/``find_dead_lettered`` are both capped
@@ -2384,8 +2387,8 @@ async def _force_retry(
     if pub is None:
         logger.warning("force_retry: publication %s not found or already complete", publication_id)
         return None, "not_found"
-    if _is_dead_lettered(pub):
-        await _reopen(pub)
+    if _is_dead_lettered(pub) and not await _reopen(pub):
+        return pub, "held"
     return pub, await _dispatch_resubmitted(pub)
 
 
@@ -2470,10 +2473,11 @@ async def list_failing() -> list[EventPublication]:
 async def retry_all_dead_lettered() -> int:
     """Resubmit every dead-lettered publication with a fresh retry budget.
 
-    Each record's ``attempt_count``/``last_error`` is reset and re-saved before
-    dispatch, so a transient failure that exhausted the budget gets a clean
-    start rather than immediately re-dead-lettering. Returns the number of
-    publications resubmitted.
+    Each record's ``attempt_count``/``last_error`` is reset before dispatch, so
+    a transient failure that exhausted the budget gets a clean start rather
+    than immediately re-dead-lettering. Returns the number of publications
+    resubmitted, without those that another process resubmitted since they were
+    listed.
 
     Each reopened row is delivered under the fence the configured claim
     strategy gives a sweep (``_dispatch_resubmitted``), so a sweep in another
@@ -2481,16 +2485,17 @@ async def retry_all_dead_lettered() -> int:
     the peer's to deliver, and a row whose listener fails again goes back to
     the retry loop; both still count as resubmitted.
     """
-    return len([pub async for pub, _ in _retry_dead_lettered(await list_dead_lettered())])
+    outcomes = [o async for _, o in _retry_dead_lettered(await list_dead_lettered())]
+    return len(outcomes) - outcomes.count("not_found")
 
 
 async def _retry_dead_lettered(
     dead: list[EventPublication],
 ) -> AsyncIterator[tuple[EventPublication, ForceRetryOutcome]]:
-    """Reopen and deliver each of ``dead``, yielding every row with its outcome."""
+    """Reopen and deliver each of ``dead``, yielding every row with its outcome:
+    ``"not_found"`` for one that is not a dead letter any more."""
     for pub in dead:
-        await _reopen(pub)
-        yield pub, await _dispatch_resubmitted(pub)
+        yield pub, await _dispatch_resubmitted(pub) if await _reopen(pub) else "not_found"
 
 
 def _is_dead_lettered(publication: EventPublication) -> bool:
@@ -2499,13 +2504,20 @@ def _is_dead_lettered(publication: EventPublication) -> bool:
     return publication.is_dead_lettered or publication.attempt_count >= _dead_letter_after_attempts
 
 
-async def _reopen(publication: EventPublication) -> None:
-    """Give a dead-lettered row a fresh retry budget and save it."""
+async def _reopen(publication: EventPublication) -> bool:
+    """Give a dead-lettered row a fresh retry budget. False, with nothing
+    changed, when another process took the row since it was read, which a store
+    without the ``reopen`` capability cannot tell."""
     assert _store is not None
+    reopen = getattr(_store, "reopen", None)
+    if reopen is not None and not await reopen(publication.id):
+        return False
     publication.attempt_count = 0
     publication.last_error = None
     publication.is_dead_lettered = False
-    await _store.save(publication)
+    if reopen is None:
+        await _store.save(publication)
+    return True
 
 
 async def _dispatch_resubmitted(publication: EventPublication) -> ForceRetryOutcome:
@@ -2530,7 +2542,10 @@ async def _attempt_resubmitted(publication: EventPublication) -> None:
     store_any: Any = _store
     if _claim_strategy == "lease" and hasattr(_store, "claim_publication"):
         claimed = await store_any.claim_publication(
-            publication.id, owner=_claim_owner, lease_seconds=_claim_lease_seconds
+            publication.id,
+            owner=_claim_owner,
+            lease_seconds=_claim_lease_seconds,
+            **_optional_kwargs(store_any.claim_publication, take_lapsed=True),
         )
         if claimed is not None:
             await _dispatch_with_lease_renewal(claimed)

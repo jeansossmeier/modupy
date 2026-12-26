@@ -243,6 +243,33 @@ def test_retry_all_exits_0_when_every_event_was_delivered(shop: Shop) -> None:
     assert "error:" not in result.stderr
 
 
+def test_retry_all_says_when_another_process_was_faster(shop: Shop) -> None:
+    now = datetime.now(UTC)
+    first = shop.dead("o-1", published_at=now - timedelta(minutes=1))
+    second = shop.dead("o-2", published_at=now)
+    (shop.root / "shop/payments/__init__.py").write_text(f"""
+from uuid import UUID
+
+from modulith import listener
+from modulith.builtin import outbox
+
+from shop.contracts.events import OrderPlaced
+
+
+@listener
+async def charge(event: OrderPlaced) -> None:
+    if event.order_id == "o-1":
+        await outbox.force_retry(UUID("{second}"))
+""")
+
+    result = shop.outbox("dead-letter", "--retry-all")
+
+    assert result.exit_code == 0, result.stderr
+    lines = {line.split()[0]: line for line in result.stdout.splitlines()}
+    assert lines[str(first)].endswith("  delivered")
+    assert lines[str(second)].endswith("not attempted: another process has already retried it")
+
+
 @pytest.mark.parametrize(
     ("options", "delivered"),
     [

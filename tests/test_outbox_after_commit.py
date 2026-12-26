@@ -12,9 +12,10 @@ import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import anyio.to_thread
 import pytest
@@ -28,7 +29,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import Session, sessionmaker
 
-from modulith import event, publish, publish_sync
+from modulith import EventPublication, _outbox_cli, event, publish, publish_sync
 from modulith.adapters import postgres_outbox
 from modulith.adapters.postgres_outbox import Base, EventPublicationRow, PostgresPublicationStore
 from modulith.builtin import outbox
@@ -223,6 +224,43 @@ async def test_a_commit_with_many_events_delivers_each_once_on_a_small_pool(
     assert [r.getMessage() for r in caplog.records] == []
     assert delivered == Counter(range(300))
     assert await _completed(engine) == 300
+
+
+@pytest.mark.parametrize("retry_all", [False, True])
+async def test_a_retry_command_ends_after_the_deliveries_its_listener_set_off(
+    database_url: str, engines: Callable[..., AsyncEngine], retry_all: bool
+) -> None:
+    """They run on the command's event loop, which would cut them off when it ends."""
+    engine = engines(database_url)
+    store = _configure(engine, start_loop=False)
+
+    async def import_the_next(event: ItemImported) -> None:
+        if event.item_id == 1:
+            async with transaction(async_sessionmaker(engine)):
+                await publish(ItemImported(2))
+        else:
+            await asyncio.sleep(0.2)
+        delivered[event.item_id] += 1
+
+    assert _runtime.event_bus is not None
+    _runtime.event_bus.register(ItemImported, import_the_next)
+    dead = EventPublication(
+        id=uuid4(),
+        payload=b'{"item_id": 1}',
+        event_type=f"{ItemImported.__module__}.{ItemImported.__qualname__}",
+        listener=outbox._listener_id(import_the_next),
+        published_at=datetime.now(UTC),
+        attempt_count=10,
+    )
+    await store.save(dead)
+
+    if retry_all:
+        await _outbox_cli.retry_dead_letters(event=None, listener=None, echo=lambda line: None)
+    else:
+        await _outbox_cli.retry_one(dead.id)
+
+    assert delivered == Counter({1: 1, 2: 2})  # the second one has two listeners
+    assert await _completed(engine) == 3
 
 
 def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:

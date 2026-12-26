@@ -884,9 +884,8 @@ class PostgresPublicationStore:
         attempt/error/dead-letter fields. It never reopens an
         already-completed row: a stale failed re-save (e.g. the crash sweep
         racing the after-commit task) must not resurrect a delivered
-        publication by blanking ``completed_at``. Reopening a dead-lettered
-        row clears ``dispatch_started``, so the fresh budget is not charged
-        for an interruption from before the row died.
+        publication by blanking ``completed_at``. ``reopen`` is what gives a
+        dead-lettered row a fresh budget.
         """
         session = _bound_session()
         dead = publication.attempt_count >= self.dead_letter_after_attempts
@@ -910,8 +909,6 @@ class PostgresPublicationStore:
             if existing.completed_at is not None:
                 # Already delivered — never reopen. Drop this stale re-save.
                 return
-            if existing.is_dead_lettered and not dead:
-                existing.dispatch_started = False
             existing.attempt_count = publication.attempt_count
             existing.last_error = publication.last_error
             existing.last_attempt_at = _to_utc(publication.last_attempt_at)
@@ -1438,22 +1435,35 @@ class PostgresPublicationStore:
         return [claimed[row.id] for row in rows if row.id in claimed]
 
     async def claim_publication(
-        self, publication_id: UUID, *, owner: str, lease_seconds: float
+        self,
+        publication_id: UUID,
+        *,
+        owner: str,
+        lease_seconds: float,
+        take_lapsed: bool = False,
     ) -> EventPublication | None:
         """Claim one row with the same lease-conditional UPDATE as
         ``claim_batch`` and commit. Returns the claimed publication carrying
         its ``claim_token``, or None when the row is completed, dead-lettered,
-        gone, or claimed by anyone — a lapsed claim is left to ``claim_batch``,
-        which charges it. The caller delivers the row at once, so the claim
-        marks its dispatch as started."""
+        gone, or claimed by anyone. A lapsed claim, which a dead process or an
+        endless listener leaves behind, is left to ``claim_batch``, which
+        charges it, unless ``take_lapsed``: a retry somebody asked for takes
+        it uncharged. The caller delivers the row at once, so the claim marks
+        its dispatch as started."""
         now = datetime.now(UTC)
         until = now + timedelta(seconds=lease_seconds)
         token = uuid4().hex
         async with self._open_session() as s:
+            previous_token = None
+            if take_lapsed:
+                token_of_row = select(EventPublicationRow.claim_token).where(
+                    EventPublicationRow.id == publication_id
+                )
+                previous_token = (await s.execute(token_of_row)).scalar_one_or_none()
             claimed = await _try_claim_row(
                 s,
                 publication_id,
-                previous_token=None,
+                previous_token=previous_token,
                 now=now,
                 values={
                     "claim_owner": owner,
@@ -1471,6 +1481,34 @@ class PostgresPublicationStore:
             pub = _row_to_pub(row)
             pub.claim_token = token
             return pub
+
+    async def reopen(self, publication_id: UUID) -> bool:
+        """Give a dead-lettered row a fresh retry budget. Returns False (no
+        write applied) when it is not a dead letter any more: another process
+        reopened or delivered it after the caller read it, and saving that
+        reading again would bring back a row its delivery removed. Its attempt
+        time stays, and ``dispatch_started`` is cleared, so the fresh budget is
+        not charged for an interruption from before the row died."""
+        async with self._open_session() as s:
+            result = await s.execute(
+                update(EventPublicationRow)
+                .where(
+                    EventPublicationRow.id == publication_id,
+                    EventPublicationRow.completed_at.is_(None),
+                    or_(
+                        EventPublicationRow.is_dead_lettered.is_(True),
+                        EventPublicationRow.attempt_count >= self.dead_letter_after_attempts,
+                    ),
+                )
+                .values(
+                    attempt_count=0,
+                    last_error=None,
+                    is_dead_lettered=False,
+                    dispatch_started=False,
+                )
+            )
+            await s.commit()
+            return bool(cast(CursorResult[Any], result).rowcount)
 
     async def renew_claim(self, publication_id: UUID, token: str, lease_seconds: float) -> bool:
         """Extend a still-held claim's lease. Returns False (no write applied)
@@ -1932,9 +1970,10 @@ class PostgresPublicationStore:
     async def dispose(self, *, timeout: float = 10.0) -> None:
         """Drain in-flight dispatches and deactivate this store.
 
-        A delivery still running after ``timeout`` seconds is cancelled, so a
-        listener that never returns cannot hold up the process's exit. Its row
-        is released uncharged and delivered again by the next sweep.
+        A delivery still running after ``timeout`` seconds is cancelled. Its
+        row is released uncharged and delivered again by the next sweep. The
+        thread of a ``def`` listener runs on until the listener returns, and a
+        listener that swallows the cancellation is waited for here.
 
         Removes this store from the live-store stack — wherever it sits, so
         disposal in any order is safe (nested construct/dispose restores the

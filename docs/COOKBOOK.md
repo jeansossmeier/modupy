@@ -665,7 +665,8 @@ batch at once, uncharged. Only a stop that outlasts the 10 s shutdown
 grace period cancels the sweep, and a delivery right after a commit the same
 way: the row being delivered is then released
 at once, and only the rows not yet reached stay leased until the lease
-expires.
+expires. A plain `def` listener cannot be cancelled: it keeps running on its
+thread after its row was released, and the process exits only when it returns.
 
 Under `"lease"` a fork-started child can also keep a crashed process's row
 locks. A claim or completion transaction holds row locks until it commits. If
