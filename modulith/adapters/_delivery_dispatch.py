@@ -7,19 +7,26 @@ import json
 import logging
 import math
 import time
+import weakref
 from collections import deque
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast, runtime_checkable
 
 from .._consumer import is_foreign_event_type, listened_event_type_name
 from .._error_text import error_text, storable_text
 from ..runtime import _PUBLISHER_MODULE_HEADER, _runtime
-from ._consumer_protocol import RECLAIMED_MID_DISPATCH, OutageLog, PollingBroker
+from ._consumer_protocol import (
+    RECLAIMED_MID_DISPATCH,
+    OutageLog,
+    PollingBroker,
+    log_failed_attempt,
+)
 
 _MAX_LEASE_EXTENSION_FACTOR = 10.0
 _MAX_MALFORMED_ROW_LOGS = 10
 _MAX_STUCK_ROWS_NAMED = 5
+_EXCLUSIVE_AFTER_ATTEMPTS = 2
 
 
 def _describe_rows(rows: list[dict[str, Any]]) -> str:
@@ -40,10 +47,29 @@ class _Admission:
     claimed_at: float
     started_at: float | None = None
     dispatch_started: bool = False
+    # A suspect that no listener of any other consumer in the process may run beside.
+    exclusive: bool = False
+    live_until: float = -math.inf
 
     @property
     def suspect(self) -> bool:
         return self.row.get("last_error") == RECLAIMED_MID_DISPATCH
+
+
+class _Process:
+    """What the gates on one event loop share: a listener that kills the process
+    ends the listeners of all its consumers."""
+
+    def __init__(self) -> None:
+        self.running: set[_Admission] = set()
+        # Waiting or running, in the order they start.
+        self.exclusive: list[_Admission] = []
+        self.waiters: set[asyncio.Future[None]] = set()
+
+
+_processes: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Process] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class _DispatchGate:
@@ -57,6 +83,13 @@ class _DispatchGate:
     ``stuck_after_s`` after it starts. Past that its claim is no longer
     renewed, so a claim charges it whatever runs beside it, and it no longer
     holds a suspect back; it keeps its slot until it returns.
+
+    A worker that hosts several modules has a gate for each, and one crash
+    charges the rows of all of them. After it, each module runs its suspects
+    alone while the others go on, so one slow suspect does not hold up the
+    whole worker. A suspect charged twice, or on its last attempt, is
+    ``exclusive``: it runs alone in the process, so the row of another module
+    that keeps killing the process cannot use up its attempts.
     """
 
     def __init__(self, limit: int, stuck_after_s: float) -> None:
@@ -70,22 +103,30 @@ class _DispatchGate:
     def admit(self, admission: _Admission) -> None:
         self._queue.append(admission)
 
+    @property
+    def _process(self) -> _Process:
+        return _processes.setdefault(asyncio.get_running_loop(), _Process())
+
     def has_room(self) -> bool:
         """Whether a row claimed now would start at once."""
-        return not self._queue and self._wait_s(suspect=False) == 0.0
+        return not self._queue and self._wait_s(None) == 0.0
 
     def room_wait_s(self) -> float:
         """How long until time alone makes room: a live suspect turning stuck."""
-        return math.inf if self._queue else self._wait_s(suspect=False)
+        return math.inf if self._queue else self._wait_s(None)
 
     async def enter(self, admission: _Admission) -> None:
         """Wait for ``admission``'s turn, then count its listener as running."""
+        process = self._process
         if admission not in self._queue:
             self._queue.append(admission)
         try:
             while True:
-                head = self._queue[0] is admission
-                wait_s = self._wait_s(admission.suspect) if head else math.inf
+                wait_s = math.inf
+                if self._queue[0] is admission:
+                    if admission.exclusive and admission not in process.exclusive:
+                        process.exclusive.append(admission)
+                    wait_s = self._wait_s(admission)
                 if wait_s == 0.0:
                     break
                 await self.changed(wait_s)
@@ -94,39 +135,62 @@ class _DispatchGate:
             raise
         self._queue.popleft()
         admission.started_at = self.last_start = time.monotonic()
+        admission.live_until = admission.started_at + self._stuck_after_s
         self.running.add(admission)
+        process.running.add(admission)
         self._notify()
 
     def leave(self, admission: _Admission) -> None:
         """Forget ``admission``, started or not."""
+        process = self._process
         self.running.discard(admission)
+        process.running.discard(admission)
         if admission in self._queue:
             self._queue.remove(admission)
         self._notify()
+        if admission in process.exclusive:
+            process.exclusive.remove(admission)
+            self._wake(process.waiters)
 
     async def changed(self, timeout_s: float) -> None:
         """Return once a row starts or leaves, or after ``timeout_s``."""
+        process = self._process
         waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._waiters.add(waiter)
+        process.waiters.add(waiter)
         try:
             await asyncio.wait({waiter}, timeout=None if math.isinf(timeout_s) else timeout_s)
         finally:
             self._waiters.discard(waiter)
+            process.waiters.discard(waiter)
 
-    def _wait_s(self, suspect: bool) -> float:
-        """0.0 when a row may start now, else how long until time alone can change that."""
+    def _wait_s(self, admission: _Admission | None) -> float:
+        """0.0 when ``admission``, or a fresh row for None, may start now, else how
+        long until time alone can change that."""
         if len(self.running) >= self._limit:
             return math.inf
+        process = self._process
+        suspect = admission is not None and admission.suspect
+        beside = [other for other in self.running if suspect or other.suspect]
+        if admission is not None and admission.exclusive:
+            beside += process.running
+        for exclusive in process.exclusive:
+            if exclusive is admission:
+                break
+            if exclusive.started_at is None:
+                return math.inf
+            beside.append(exclusive)
         now = time.monotonic()
-        live_since: list[float] = []
-        for admission in self.running:
-            started_at = cast(float, admission.started_at)
-            if (suspect or admission.suspect) and now - started_at < self._stuck_after_s:
-                live_since.append(started_at)
-        return min(live_since) + self._stuck_after_s - now if live_since else 0.0
+        live = [other.live_until for other in beside if other.live_until > now]
+        return min(live) - now if live else 0.0
 
     def _notify(self) -> None:
-        for waiter in self._waiters:
+        process = self._process
+        self._wake(process.waiters if process.exclusive else self._waiters)
+
+    @staticmethod
+    def _wake(waiters: set[asyncio.Future[None]]) -> None:
+        for waiter in waiters:
             if not waiter.done():
                 waiter.set_result(None)
 
@@ -250,13 +314,21 @@ class DeliveryDispatch:
         if not valid_rows:
             return None
         claimed_at = time.monotonic()
-        admissions = [_Admission(row, claimed_at) for row in valid_rows]
+        admissions = [
+            _Admission(row, claimed_at, exclusive=self._runs_exclusively(row)) for row in valid_rows
+        ]
         for admission in admissions:
             self._gate.admit(admission)
         batch = asyncio.create_task(self._dispatch_admitted(admissions))
         self._batches.add(batch)
         batch.add_done_callback(self._batches.discard)
         return batch
+
+    def _runs_exclusively(self, row: dict[str, Any]) -> bool:
+        attempts = cast(int, row.get("attempts") or 0)
+        return row.get("last_error") == RECLAIMED_MID_DISPATCH and attempts >= min(
+            _EXCLUSIVE_AFTER_ATTEMPTS, self._max_attempts - 1
+        )
 
     async def _dispatch_admitted(self, admissions: list[_Admission]) -> None:
         """Dispatch queued rows as the gate admits them while renewing their claims.
@@ -477,6 +549,21 @@ class DeliveryDispatch:
             await self._settle(row_id, self._dead_letter(row_id, error, target))
             return
         dispatched_at = time.monotonic()
+        attempt = cast(int, row.get("attempts", 0)) + 1
+        failures: list[tuple[Callable[..., Any], BaseException]] = []
+
+        def log_attempt(error: BaseException) -> None:
+            log_failed_attempt(
+                self._logger,
+                event=event,
+                failures=failures,
+                error=error,
+                row_id=row_id,
+                attempt=attempt,
+                max_attempts=self._max_attempts,
+                retry_in_s=self._retry_delay_s(attempt),
+            )
+
         try:
             # Runtime.dispatch_local, not bus.publish: a message consumed from
             # another process must fire the same per-listener lifecycle hooks
@@ -494,30 +581,25 @@ class DeliveryDispatch:
                 traceparent=headers.get("traceparent"),
                 tracestate=headers.get("tracestate"),
                 publisher_module=headers.get(_PUBLISHER_MODULE_HEADER),
+                failures=failures,
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             task = asyncio.current_task()
             if self._should_stop() or (task is not None and task.cancelling() > 0):
                 await self._release_interrupted(row_id, time.monotonic() - dispatched_at)
                 raise
-            self._logger.warning("listener cancelled delivery for %s", row_id)
+            log_attempt(exc)
             await self._fail(row_id, "listener cancelled", target)
             return
         except Exception as exc:
-            attempts = cast(int, row.get("attempts", 0))
-            error = error_text(exc)
-            self._logger.warning(
-                "dispatch failed for %s (attempt %d of %d) -- %s",
-                row_id,
-                attempts + 1,
-                self._max_attempts,
-                error,
-                # A retry fails at the same place; its line is enough.
-                exc_info=exc if attempts == 0 else None,
-            )
-            await self._fail(row_id, error, target)
+            log_attempt(exc)
+            await self._fail(row_id, error_text(exc), target)
             return
         await self._settle(row_id, self._ack(row_id, target))
+
+    def _retry_delay_s(self, attempt: int) -> float | None:
+        """How long the broker holds a delivery back after ``attempt`` failed, when known."""
+        return None
 
     async def _settle(self, row_id: str, completion: Awaitable[None]) -> None:
         """Await the ack or dead-letter of a row whose listener did not fail.

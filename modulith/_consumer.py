@@ -40,7 +40,8 @@ or stuck one holds only its own slot. What follows from that:
   * **Poison.** An entry that kills the worker stays owned by the dead
     consumer, along with up to ``dispatch_concurrency`` - 1 entries that ran
     beside it, and all of them are charged. Whoever reclaims an entry that was
-    not handed back runs it alone: a repeat crash then charges only the entry
+    not handed back runs it alone, and from its second charge alone among all
+    modules the worker hosts: a repeat crash then charges only the entry
     that causes it, and that one is dead-lettered after
     ``max_delivery_attempts`` deliveries.
   * **Stop.** Reading ends at once and running listeners get
@@ -80,7 +81,7 @@ from typing import Any
 from ._error_text import error_text, exception_text
 from ._health_failures import HealthFailures
 from ._shutdown import DEFAULT_STOP_TIMEOUT_S, cancel_and_wait
-from .adapters._consumer_protocol import OutageLog, log_dead_letter
+from .adapters._consumer_protocol import OutageLog, log_dead_letter, log_failed_attempt
 from .brokers import _split_broker_target
 from .config import (
     DEFAULT_RETRY_BACKOFF_BASE_SECONDS,
@@ -254,6 +255,7 @@ class StreamEntry:
     reclaimed: bool = False
     released: bool = False
     suspect: bool = False
+    deliveries: int = 0
 
 
 class BrokerConsumer:
@@ -327,6 +329,7 @@ class BrokerConsumer:
             consumer_name=consumer_name,
             group=group,
             concurrency=dispatch_concurrency,
+            max_attempts=max_delivery_attempts,
             reclaim_min_idle_ms=reclaim_min_idle_ms,
             logger=logger,
         )
@@ -671,6 +674,7 @@ class BrokerConsumer:
                         reclaimed=True,
                         released=released,
                         suspect=not released and 1 <= deliveries < self._max_delivery_attempts,
+                        deliveries=deliveries,
                     )
                 )
             if not due:
@@ -1054,6 +1058,7 @@ class BrokerConsumer:
             await self._dead_letter(target, mid, fields)
             return
 
+        failures: list[tuple[Callable[..., Any], BaseException]] = []
         try:
             await _runtime.dispatch_local(
                 event,
@@ -1063,6 +1068,7 @@ class BrokerConsumer:
                 publisher_module=_optional_str(
                     fields.get(b"h:" + _PUBLISHER_MODULE_HEADER.encode())
                 ),
+                failures=failures,
             )
         except (Exception, asyncio.CancelledError) as exc:
             # A listener can raise CancelledError itself (it awaited a future
@@ -1074,19 +1080,19 @@ class BrokerConsumer:
             ):
                 raise
             attempts = await self._failed_delivery_attempts(target, mid, key)
+            log_failed_attempt(
+                logger,
+                event=event,
+                failures=failures,
+                error=exc,
+                row_id=f"{mid} on {target}",
+                attempt=attempts,
+                max_attempts=self._max_delivery_attempts,
+                retry_in_s=(self._reclaim_min_idle_ms + self._retry_backoff_ms(attempts or 0))
+                / 1000,
+            )
             if attempts is None:
                 return
-            error = error_text(exc)
-            logger.warning(
-                "dispatch failed for %s on %s (attempt %d of %d) -- %s",
-                mid,
-                target,
-                attempts,
-                self._max_delivery_attempts,
-                error,
-                # A retry fails at the same place; its line is enough.
-                exc_info=exc if attempts == 1 else None,
-            )
             if attempts >= self._max_delivery_attempts:
                 log_dead_letter(
                     logger,
@@ -1095,7 +1101,7 @@ class BrokerConsumer:
                     target=target,
                     group=self._group,
                     attempts=attempts,
-                    reason=error,
+                    reason=error_text(exc),
                 )
                 await self._dead_letter(target, mid, fields)
             else:
