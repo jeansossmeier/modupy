@@ -116,20 +116,10 @@ see that class for what cancellation can and cannot stop. A plain ``def``
 listener rejects a timeout: its thread cannot be stopped, so the retried
 delivery would run alongside the call still running.
 
-<<<<<<< HEAD
-Errors in registration (missing annotation, a required parameter besides
-the event, a timeout on a sync listener, etc.) raise TypeError with a
-message explaining what to fix; an out-of-range timeout raises ValueError.
-||||||| 4145127
-Errors in registration (missing annotation, a timeout on a sync listener,
-etc.) raise TypeError with a message explaining what to fix; an
-out-of-range timeout raises ValueError.
-=======
 A handler that no publish could run (no event annotation, one naming ``Any``
 or a union, a required second parameter, a ``yield``, an undecorated class)
 and a timeout on a sync listener raise TypeError with a message explaining
 what to fix; an out-of-range timeout raises ValueError.
->>>>>>> 26ac8f8
 
 ### `publish`
 
@@ -227,14 +217,14 @@ immediately instead of deadlocking against the bootstrap lock until the
 timeout expires. What ``publish()`` refuses with a TypeError, such as a class
 in place of an event instance, raises it here too.
 
-Example::
-
-    publish_sync(OrderCreated(order_id="o-1"))
-
 From an ``atexit`` handler, only async listeners run. Python shuts its
 thread pools down before atexit handlers run, so a plain-def listener,
 which runs in one, fails at once with RuntimeError ("cannot schedule new
 futures after interpreter shutdown").
+
+Example::
+
+    publish_sync(OrderCreated(order_id="o-1"))
 
 ### `PublishSyncTimeout`
 
@@ -308,13 +298,15 @@ retry, dead-letter and completion keys (``claim_strategy``,
 ``claim_lease_seconds``, ``claim_batch_size``,
 ``dead_letter_after_attempts``, ``retry_interval_seconds``,
 ``retry_stale_seconds``, ``max_retry_backoff_seconds`` and
-``completion_mode``), ``sqlite_wal`` and ``pool_pre_ping`` are validated,
-and the runtime applies them only when it binds the outbox store from
+``completion_mode``), ``renamed_listeners`` and the engine's ``pool_size``,
+``max_overflow``, ``pool_pre_ping`` and ``sqlite_wal`` are validated, and
+the runtime applies them only when it binds the outbox store from
 ``outbox_url``. Any other key in ``outbox_options`` is rejected with a
-``ConfigurationError`` that lists the valid keys and suggests the closest one. An
+``ConfigurationError`` that lists the valid keys and suggests the closest
+one. An
 application that binds its own store passes the outbox settings to
 ``modulith.builtin.outbox.configure()`` as keyword arguments, and sets
-the journal mode and connection test on its own engine.
+the journal mode, the pool and its connection test on its own engine.
 
 ### `bootstrap`
 
@@ -607,11 +599,16 @@ sweeper whose duplicate delivery failed inserts again a record its peer
 already delivered and removed; that record is then delivered again until
 it dead-letters. ``count_unknown_listeners(known) -> dict[str, int]``
 counts the pending records of each listener id outside ``known``
-(broker-route records aside), so ``modulith outbox status`` and a
-process-per-module worker can report records whose listener no module
-registers as it is imported. ``find_incomplete`` takes optional
-keywords the same way (see there); ``modulith._claims`` describes the
-claim capabilities.
+(broker-route records aside), so ``modulith outbox status`` can report
+records whose listener no module registers as it is imported.
+``find_untaken_listeners(idle)`` names the listeners whose records nobody
+tried for ``idle``, which a process-per-module worker reports.
+``reopen(publication_id) -> bool`` gives a dead-lettered record a
+fresh attempt budget only while it is still dead-lettered, in place of a
+``save``. ``find_recent(since)`` and ``count_purgeable(older_than)`` serve
+the ``modulith outbox`` commands. ``find_incomplete``
+takes optional keywords the same way (see there); ``modulith._claims``
+describes the claim capabilities.
 
 **Methods:**
 
