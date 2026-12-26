@@ -68,7 +68,6 @@ except ImportError:
     )
     sys.exit(1)
 
-from . import _events, _schemas
 from ._bootstrap_failure import _traceback_frames, bootstrap_failure
 from ._error_text import error_text, store_failure
 from ._error_text import masked_url as _masked_url
@@ -89,9 +88,7 @@ from ._outbox_cli import (
 )
 from ._terminal import make_printable
 from ._uvicorn import KEEP_ALIVE_S, timeout_options
-from .builtin import outbox, verifier
-from .builtin._source import scan_module, shared_scan, source_files
-from .builtin.docs import remove_stale_pages
+from .builtin import outbox
 from .config import (
     Configuration,
     ConfigurationError,
@@ -242,6 +239,8 @@ def _project_root() -> Path:
 
 def _warn_about_stale_copy(rt: Runtime) -> None:
     """Say so when the installed application differs from the project's source."""
+    from .builtin import verifier
+    from .builtin._source import source_files
     from .extract import installed_copy_location
 
     assert rt.config is not None and rt.config.package is not None
@@ -761,6 +760,8 @@ def _from_cwd(rt: Runtime, text: str) -> str:
     Violations carry paths relative to the directory holding the application
     package, which is ``src/`` in a ``src`` layout.
     """
+    from .builtin import verifier
+
     assert rt.config is not None and rt.config.package is not None
     package_dir = verifier._package_dir(rt.config.package)
     if package_dir is None:
@@ -825,6 +826,8 @@ def _print_violations(rt: Runtime, violations: list[Violation], coverage: str) -
 
 def _coverage(rt: Runtime) -> dict[str, Any]:
     """What the boundary check read, and what it did not."""
+    from .builtin._source import scan_module
+
     scans = [scan_module(module) for module in rt.modules]
     left_out = [name for scan in scans for name in scan.skipped]
     left_out += [file.location for scan in scans for file in scan.unreadable]
@@ -850,6 +853,8 @@ def _coverage_text(coverage: dict[str, Any], baselined: int | None) -> str:
 
 def _exit_without_modules(rt: Runtime) -> NoReturn:
     """A check of zero modules is a misconfiguration, never a clean result."""
+    from .builtin import verifier
+
     assert rt.config is not None and rt.config.package is not None
     directory = verifier._package_dir(rt.config.package)
     found = [] if directory is None else sorted(directory.iterdir())
@@ -884,6 +889,8 @@ def _write_baseline_or_exit(
     is a user error per the documented exit codes — exit 1 with guidance,
     never the raw traceback + exit 2 reserved for internal bugs.
     """
+    from .builtin import verifier
+
     try:
         verifier.write_baseline(baseline, violations)
     except OSError as exc:
@@ -898,6 +905,8 @@ def _write_baseline_or_exit(
 
 def _collect_violations(rt: Runtime) -> list[Violation]:
     """Aggregate every boundary rule: plugin verify hooks + cycle detection."""
+    from .builtin import verifier
+
     return verifier.collect_violations(rt.modules, rt.plugin_manager)
 
 
@@ -2184,6 +2193,8 @@ def verify(
     """
     # Argument validation precedes bootstrap: a typo'd mode would otherwise
     # fall through to strict semantics, ignoring the baseline.
+    from .builtin._source import scan_module, shared_scan
+
     if mode not in ("strict", "ratchet"):
         _fail(f"invalid --mode {mode!r}: expected 'strict' or 'ratchet'")
 
@@ -2240,6 +2251,8 @@ def verify(
 
 def _against_baseline(baseline: Path, violations: list[Violation]) -> tuple[list[Violation], int]:
     """The violations *baseline* does not cover, and how many it does."""
+    from .builtin import verifier
+
     try:
         recorded = verifier.load_baseline(baseline)
     except ConfigurationError as exc:
@@ -2310,6 +2323,9 @@ def events(
     Exit code 0, also with unconnected events; `modulith verify` is the check
     for CI. Exit code 1 for a name that is no event and no module.
     """
+    from . import _events
+    from .builtin._source import scan_module
+
     if update_schemas and (name is not None or as_json):
         _fail("--update-schemas records every event and prints no list; use it alone")
     _mute_broker_default_announcements()  # this command uses no broker
@@ -2356,6 +2372,8 @@ def events(
 
 def _update_schemas_or_exit(rt: Runtime) -> None:
     """Record every event class as it is now, naming the breaking changes this accepts."""
+    from . import _schemas
+
     path = _schemas.record_path()
     try:
         recorded = _schemas.load_record(path) or {}
@@ -2402,6 +2420,8 @@ def docs(
     hook produced duplicate or unsafe module names — see the built-in docs
     generator's validation), 2 on unexpected internal errors.
     """
+    from .builtin.docs import remove_stale_pages
+
     rt = _bootstrap_or_exit(inspection=True)
     modules = rt.modules
     pm = rt.plugin_manager
@@ -2489,6 +2509,7 @@ def extract(
     stderr when it is an installed copy. A module-level import of another module therefore fails
     even with --force.
     """
+    from .builtin import verifier
     from .extract import (
         extraction_blockers,
         import_closure,
